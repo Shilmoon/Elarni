@@ -79,6 +79,12 @@ new automatic entry and the old group is active, the selection follows the new
 entry. A manual selection stays in place. If a member is blocked by configuration
 or the group exceeds the client's limits, the client leaves out the reserves.
 
+On iOS and macOS, automatic switching requires the existing **Strict** kill
+switch setting and full IPv4 and IPv6 routes without exclusions. macOS also
+requires the native tun2proxy backend. The subscription cannot enable Strict.
+See [Kill switch](KILL_SWITCH.md) for the effects on direct routes and local
+network access.
+
 - Elarni checks each server through itself with its own HTTPS pages, which must
   answer `204` with a verified certificate and no redirect. Pages a provider or
   user supplies are not used for the group.
@@ -96,10 +102,11 @@ or the group exceeds the client's limits, the client leaves out the reserves.
 - A server whose name does not resolve for now stays in the group. Elarni
   starts on the next ordinary server, or on a reserve when no ordinary server's
   name resolves, and looks the name up again after 30 seconds, 1 minute and
-  then every 3 minutes, and at once after a network change or wake. Once it
-  resolves, the server passes the same checks before Elarni moves back to it.
-- After resolving the servers, Elarni waits up to 62 seconds for the first verdict. If no server passes
-  at connect time, the connection fails.
+  then every 3 minutes. A network change triggers an immediate check. macOS
+  also checks on wake. iOS and Android treat at least ten minutes asleep as a
+  network change. The server must pass the same checks before Elarni returns.
+- After resolving the servers, Elarni waits up to 62 seconds for the first
+  verdict. If no server passes at connect time, the connection fails.
 
 The policy is a preference, not a quota: Elarni does not cap, meter or bill
 reserve traffic.
