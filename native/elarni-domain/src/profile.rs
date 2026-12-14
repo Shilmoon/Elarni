@@ -2347,9 +2347,9 @@ pub fn prepare_config(
 }
 
 /// `prepare_config` for a tunnel whose core runs a selector on `failover`'s balancer among its
-/// members (libXray's failover.go): that balancer stays when its pool empties, as when a
-/// provider's reserve group starts while its first server's name has no address, and its members
-/// that have an address count as reached.
+/// members (libXray's failover.go): that balancer stays with its closed selector when its pool
+/// empties, as when a provider's reserve group starts while its first server's name has no
+/// address, and its members that have an address count as reached.
 pub fn prepare_config_with_failover(
     mut config: Value,
     resolved: &BTreeMap<String, String>,
@@ -2421,6 +2421,7 @@ pub fn prepare_config_with_failover(
                 let selectors = balancer["selector"]
                     .as_array_mut()
                     .ok_or(CompileError::InvalidRoute)?;
+                let closed = selectors.clone();
                 let removed = selectors
                     .iter()
                     .filter_map(Value::as_str)
@@ -2431,7 +2432,11 @@ pub fn prepare_config_with_failover(
                         failed.iter().any(|tag| selector_matches(tag, selector))
                     })
                 });
-                if selectors.is_empty() && !selected {
+                if selectors.is_empty() && selected {
+                    // Xray refuses a balancer without a selector: it keeps the closed one, and
+                    // the selector moves to a member that has an address.
+                    *selectors = closed;
+                } else if selectors.is_empty() {
                     // A surviving explicit fallback still serves an empty pool.
                     let fallback = balancer["fallbackTag"]
                         .as_str()
@@ -2478,6 +2483,11 @@ pub fn prepare_config_with_failover(
                     })
                 });
             }
+        }
+        // The core restores a missing group member in place. Its routing and DNS
+        // must already be installed when its outbound comes back.
+        if let Some((_, members)) = failover {
+            failed.retain(|tag| !members.contains(tag));
         }
         cleanup_failed_rule_sets(&mut config, &failed);
         // Do not report a usable tunnel when its only client path is closed. A

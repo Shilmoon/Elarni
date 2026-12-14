@@ -2065,3 +2065,39 @@ fn r2_2_3_and_r2_2_15_ech_sockopt_rename_and_prepare_config_cleans_rule_sets() {
         prepared["elarniRuleSets"]
     );
 }
+
+#[test]
+fn reserve_member_keeps_its_own_rules_while_waiting_for_dns() {
+    let group = compile_with(
+        json!({"outbounds": [node("proxy", "a.example.com")]}),
+        None,
+        json!({"failoverCandidates": [
+            {"server": node("b", "b.example.com"), "routes": routes("local.example", "127.0.0.53")},
+            {"server": node("r", "r.example.com")}
+        ]}),
+        None,
+    );
+    let spec = group.failover.as_ref().unwrap();
+    let members = spec["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["tag"].as_str().unwrap().to_owned())
+        .collect();
+    let rules = group.sets();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["members"], json!([group.tags()[0]]));
+    let prepared = crate::profile::prepare_config_with_failover(
+        group.config,
+        &BTreeMap::from([
+            ("a.example.com".into(), "127.0.0.1".into()),
+            ("r.example.com".into(), "127.0.0.3".into()),
+        ]),
+        &BTreeSet::from(["b.example.com".into()]),
+        true,
+        &BTreeSet::new(),
+        Some((spec["balancer"].as_str().unwrap(), &members)),
+    )
+    .unwrap();
+    assert_eq!(prepared["elarniRuleSets"]["sets"], json!(rules));
+}
