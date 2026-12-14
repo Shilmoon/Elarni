@@ -547,3 +547,32 @@ fn a_selected_anchor_follows_the_new_anchor() {
     assert_eq!(reply["selection"]["action"], "replace", "{reply}");
     assert_eq!(reply["selection"]["candidates"][0], json!({"position": 2}));
 }
+
+/// A member whose own profile cannot stand in a failover group (its rules choose among its
+/// servers, or it dials through another outbound) refuses the policy before any selection
+/// follows it; the servers stay, and a selected old anchor stays selected.
+#[test]
+fn a_reserve_member_that_cannot_join_failover_refuses_the_policy() {
+    let chooser = json!({"outbounds": [
+        {"tag": "proxy", "protocol": "trojan", "settings": {"servers": [{"address": "c1.example", "port": 443, "password": "p"}]}},
+        {"tag": "other", "protocol": "trojan", "settings": {"servers": [{"address": "c2.example", "port": 443, "password": "p"}]}}],
+        "routing": {"rules": [{"type": "field", "domain": ["full:x.example"], "outboundTag": "other"}]}});
+    let chained = json!({"outbounds": [
+        {"tag": "proxy", "protocol": "trojan", "settings": {"servers": [{"address": "d1.example", "port": 443, "password": "p"}]},
+            "streamSettings": {"sockopt": {"dialerProxy": "hop"}}},
+        {"tag": "hop", "protocol": "trojan", "settings": {"servers": [{"address": "d2.example", "port": 443, "password": "p"}]}}]});
+    for (place, config) in [(2, chooser), (4, chained)] {
+        let mut imported = reserve_imported(5);
+        imported[place]["config"] = config;
+        let (status, reply) = call(
+            "subscriptionMerge",
+            json!({"previous": reserve_previous(5), "imported": imported, "now": 1.0,
+                "selected": "id0", "previousAnchor": "id0",
+                "reserve": {"primary": [2, 0], "reserve": [4]}}),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert!(reply.get("reserve").is_none(), "{reply}");
+        assert_eq!(reply["selection"]["action"], "keep", "{reply}");
+        assert_eq!(reply["nodes"].as_array().unwrap().len(), 5, "{reply}");
+    }
+}

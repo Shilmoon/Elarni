@@ -702,7 +702,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 next += 1;
             }
         }
-        reserve_group(group, &kept, &formats, &nodes)
+        reserve_group(group, &kept, &formats, &nodes, &accepted)
     });
     let mut selection = select_after_merge(&request, &formats, &nodes);
     if let Some(anchor) = reserve
@@ -720,12 +720,14 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
 }
 
 /// The group over kept positions: 1 to 3 primaries and 1 to 2 reserves, each once, every one a
-/// kept, shown Xray profile; else none, and the subscription has no reserve policy.
+/// kept, shown Xray profile that compiles and can join a failover group; else none, and the
+/// subscription has no reserve policy while its servers stay.
 fn reserve_group(
     group: &ReserveGroup,
     kept: &[Option<usize>],
     formats: &[&str],
     nodes: &[MergedNode],
+    accepted: &[&ImportedNode],
 ) -> Option<ReserveGroup> {
     if !(1..=3).contains(&group.primary.len()) || !(1..=2).contains(&group.reserve.len()) {
         return None;
@@ -736,10 +738,16 @@ fn reserve_group(
             .iter()
             .map(|&index| {
                 let position = (*kept.get(index)?)?;
+                let config = nodes[position]
+                    .config
+                    .as_ref()
+                    .unwrap_or(&accepted[position].config);
                 (seen.insert(index)
                     && formats[position] == "xrayProfile"
-                    && !nodes[position].hidden)
-                    .then_some(position)
+                    && !nodes[position].hidden
+                    && crate::rule_sets::can_stand_in(config)
+                    && compiles(config))
+                .then_some(position)
             })
             .collect()
     };
