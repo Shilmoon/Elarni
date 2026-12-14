@@ -171,10 +171,8 @@ func routingDiff(running, next string) (routingChange, error) {
 		if !kept {
 			change.added = append(change.added, tag)
 		} else if settings != settingsAfter[tag] {
-			var closed struct {
-				Protocol string `json:"protocol"`
-			}
-			if json.Unmarshal([]byte(settings), &closed) != nil || closed.Protocol != "blackhole" {
+			// Only a closed one may open, and only to a server that is not closed itself.
+			if !closedOutbound(json.RawMessage(settings)) || closedOutbound(rawsAfter[tag]) {
 				return change, ErrRestartNeeded
 			}
 			if change.reopened == nil {
@@ -287,6 +285,15 @@ func perAppRulesChanged(running, next string) bool {
 // ErrRestartNeeded says the configuration differs in more than that, and nothing was changed; a
 // reload that fails ends no connection.
 func ReloadRouting(configJSON string) error {
+	return ReloadRoutingRestoring(configJSON, "")
+}
+
+// ReloadRoutingRestoring is ReloadRouting for a configuration that may also open the outbounds of
+// a reserve policy's missing servers (RestoreFailover), under restoreToken, the selector's
+// FailoverStatus.RestoreToken the host's lookups were made under. A reload that opens one with a
+// token of another path or selector changes nothing (ErrRestoreStale); one that opens none takes no
+// token. The restored servers, the rules and the outbounds change all together, or nothing does.
+func ReloadRoutingRestoring(configJSON, restoreToken string) error {
 	coreServerMu.Lock()
 	running, held, alive := runningConfig, coreRuleSets, coreServer != nil && coreServer.IsHealthy()
 	coreServerMu.Unlock()
@@ -355,7 +362,9 @@ func ReloadRouting(configJSON string) error {
 	}
 	var restoreTo *failover
 	if len(reopened) != 0 {
-		if restoreTo, err = restorable(reopened); err != nil {
+		if restoreTo, err = restorable(reopened, restoreToken); errors.Is(err, ErrRestoreStale) {
+			return err
+		} else if err != nil {
 			return ErrRestartNeeded
 		}
 	}
@@ -393,17 +402,19 @@ func ReloadRouting(configJSON string) error {
 			}
 		}
 	}
-	// The missing servers' outbounds before the rules: a restore that fails changes no rule, and
-	// the ones it put in place before it failed are what runs.
+	// The missing servers' outbounds before the rules, which may name them; a restore or rules
+	// that fail leave the closed outbounds as they were.
+	var swap *restoreSwap
 	if restoreTo != nil {
-		done, err := restoreOutbounds(reopened)
-		restoreTo.restoredAll(done)
-		for _, restored := range done {
-			runningConfig = withOutbound(runningConfig, restored.tag, change.reopened[restored.tag])
-		}
-		if err != nil {
+		if swap, err = restoreOutbounds(reopened); err != nil {
 			undo()
 			return err
+		}
+		// The path may have changed while the outbounds were put in place.
+		if restoreTo.token() != restoreToken {
+			swap.undo()
+			undo()
+			return ErrRestoreStale
 		}
 	}
 	// Rules first, outbounds last: no rule may name an outbound that is gone. With rule sets, all
@@ -416,6 +427,9 @@ func ReloadRouting(configJSON string) error {
 		return routes.ReloadRules(rules, false)
 	})
 	if err != nil {
+		if swap != nil {
+			swap.undo()
+		}
 		undo()
 		return fmt.Errorf("xray_reload_failed: %w", err)
 	}
@@ -423,6 +437,10 @@ func ReloadRouting(configJSON string) error {
 		remove(tag)
 	}
 	runningConfig = configJSON
+	if swap != nil {
+		swap.keep()
+		restoreTo.restoredAll(swap.done)
+	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	// The rules and outbounds are in place: an app whose per-app route changed reconnects by the

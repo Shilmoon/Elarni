@@ -58,6 +58,10 @@ type failoverServer struct {
 	fake atomic.Bool
 	// answers, when above 0, is how many more "/204" answers come before the server goes silent.
 	answers atomic.Int64
+	// delay is how long a "/204" answer waits, in nanoseconds.
+	delay atomic.Int64
+	// downloads counts the "/big" requests it was asked.
+	downloads atomic.Int64
 
 	// accepted counts the connections it took, and left those of them that began with a TLS hello
 	// and were closed from the other end.
@@ -202,6 +206,7 @@ func (s *failoverServer) answer(connection net.Conn) {
 		if s.answers.Load() > 0 && s.answers.Add(-1) == 0 {
 			defer s.silent.Store(true)
 		}
+		time.Sleep(time.Duration(s.delay.Load()))
 		if s.fake.Load() {
 			send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 		} else {
@@ -212,6 +217,7 @@ func (s *failoverServer) answer(connection net.Conn) {
 	}
 	body := s.name
 	if request.URL.Path == "/big" {
+		s.downloads.Add(1)
 		if s.unavailable.Load() {
 			send("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 			_ = connection.Close()

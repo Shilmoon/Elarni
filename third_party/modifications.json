@@ -720,6 +720,7 @@
         "Vendor/libXray/update/update_test.go",
         "Vendor/libXray/xray/connections.go",
         "Vendor/libXray/xray/failover.go",
+        "Vendor/libXray/xray/failover_reserve_guard_test.go",
         "Vendor/libXray/xray/failover_reserve_test.go",
         "Vendor/libXray/xray/failover_test.go",
         "Vendor/libXray/xray/listener.go",
