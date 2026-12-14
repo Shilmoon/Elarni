@@ -326,6 +326,9 @@ struct IOSTunnelSettings: Codable, Equatable {
   var preferredIP = "ipv4"
   var profilePreferredIP = "inherit"
   var profileDNSMode = "inherit"
+  /// Settings > DNS's own resolvers as the domain's checked JSON text (RoutingDomainDecoder.customDNSText); in
+  /// force only while profileDNSMode is "custom", and kept as a draft under another choice.
+  var customDNS: String?
   var resolveServer = false
   var fragmentationEnabled = false
   var fragmentPackets = "tlshello"
@@ -342,6 +345,18 @@ struct IOSTunnelSettings: Codable, Equatable {
   var udpMaxConnections = 1_024
   var includedRoutes = ["0.0.0.0/0", "::/0"]
   var excludedRoutes: [String] = []
+
+  /// Custom DNS's resolvers in a line, as the Routing tab's DNS card names them; nil when it is not set up.
+  var customDNSSummary: String? {
+    guard let fields = RoutingDomainDecoder.customDNSFields(customDNS) else { return nil }
+    func resolver(_ role: String) -> String {
+      let doh = fields["\(role)DNSType"] as? String == "DoH"
+      let host = doh ? URL(string: fields["\(role)DNSDomain"] as? String ?? "")?.host ?? "" : ""
+      return "\(host.isEmpty ? fields["\(role)DNSIP"] as? String ?? "" : host) · \(doh ? "DoH" : "UDP")"
+    }
+    let remote = resolver("Remote"), domestic = resolver("Domestic")
+    return remote == domestic ? remote : "\(remote), \(domestic)"
+  }
 
   static func validRange(_ text: String, low: Int, high: Int) -> Bool {
     let parts = text.split(separator: "-", omittingEmptySubsequences: false)
@@ -365,7 +380,8 @@ struct IOSTunnelSettings: Codable, Equatable {
           !httpInboundEnabled || socksPort != httpPort, !allowLAN || inboundAuthEnabled,
           !inboundAuthEnabled || inboundCredentialRef != nil,
           ["inherit", "automatic", "ipv4", "ipv6"].contains(profilePreferredIP),
-          ["inherit", "routing", "default"].contains(profileDNSMode),
+          ["inherit", "routing", "default", "custom"].contains(profileDNSMode),
+          customDNS == nil || RoutingDomainDecoder.customDNSFields(customDNS).flatMap(RoutingDomainDecoder.customDNSText) != nil,
           tlsFingerprint == nil || TunnelRuntimeSettings.tlsFingerprints.contains(tlsFingerprint!),
           Self.validFragmentPackets(fragmentPackets),
           Self.validRange(fragmentLength, low: 1, high: 65535), Self.validRange(fragmentInterval, low: 0, high: 1000),
@@ -389,17 +405,21 @@ struct IOSTunnelSettings: Codable, Equatable {
     if profilePreferredIP != "inherit" { map["profilePreferredIP"] = profilePreferredIP }
     if let nodePreference { map["profilePreferredIP"] = nodePreference; map["preferredIP"] = nodePreference }
     map["useDNSFromJSON"] = profileDNSMode != "default"
+    // A Custom DNS draft reaches the tunnel only while it is chosen.
+    if profileDNSMode == "custom", let customDNS { map["customDNS"] = customDNS }
     return try JSONDecoder().decode(TunnelRuntimeSettings.self, from: JSONSerialization.data(withJSONObject: map))
   }
 
   var compilerRuntime: [String: Any] {
-    ["fragmentationEnabled": fragmentationEnabled, "fragmentPackets": fragmentPackets,
+    var runtime: [String: Any] = ["fragmentationEnabled": fragmentationEnabled, "fragmentPackets": fragmentPackets,
      "fragmentLength": fragmentLength, "fragmentInterval": fragmentInterval, "muxEnabled": muxEnabled,
      "tlsFingerprint": tlsFingerprint ?? "server",
      "preferredIp": preferredIP, "connectionIdleSeconds": idleTimeoutSeconds, "sniffingEnabled": sniffingEnabled,
      "httpInboundEnabled": httpInboundEnabled, "httpPort": httpPort, "allowLan": allowLAN,
      "useDnsFromJson": profileDNSMode != "default", "profileDnsMode": profileDNSMode,
      "perAppMode": "off", "perAppProcesses": []]
+    if profileDNSMode == "custom", let custom = RoutingDomainDecoder.customDNSFields(customDNS) { runtime["customDns"] = custom }
+    return runtime
   }
 
   static func validCIDR(_ value: String) -> Bool {

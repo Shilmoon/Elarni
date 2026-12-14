@@ -359,6 +359,36 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(IOSExpiryReminders.plan(sources: [source], enabled: true, recorded: [:], now: now.addingTimeInterval(6 * 86400)).additions.isEmpty)
   }
 
+  // Custom DNS is checked by the domain before it is saved, reaches the tunnel only while chosen, and there replaces
+  // the routing profile's resolvers.
+  func testCustomDNSReachesTheTunnelOnlyWhileChosen() throws {
+    let outbound: [String: Any] = ["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]]]
+    XCTAssertNil(RoutingDomainDecoder.customDNSText(["RemoteDNSType": "DoU", "RemoteDNSIP": "dns.example"]))
+    XCTAssertNil(RoutingDomainDecoder.customDNSText(["DirectSites": ["domain:example.com"]]))
+    var settings = IOSTunnelSettings()
+    settings.customDNS = try XCTUnwrap(RoutingDomainDecoder.customDNSText(
+      ["RemoteDNSType": "DoU", "RemoteDNSIP": "9.9.9.9", "DomesticDNSType": "DoU", "DomesticDNSIP": "9.9.9.9"]))
+    func servers() throws -> [String] {
+      let result = try RoutingDomainDecoder.request("compileProfile", payload: [
+        "profile": ["outbounds": [outbound]],
+        "routes": ["rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"],
+        "socksPort": 10890, "packetBackend": "nativeTun2Proxy", "runtime": settings.compilerRuntime])
+      let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(XCTUnwrap(result["configUtf8"] as? String).utf8)) as? [String: Any])
+      return ((config["dns"] as? [String: Any])?["servers"] as? [Any] ?? []).map { "\($0)" }
+    }
+    settings.profileDNSMode = "routing"
+    XCTAssertNoThrow(try settings.validate())
+    XCTAssertNil(try settings.runtime().customDNS, "a draft reached the tunnel")
+    XCTAssertEqual(try servers(), ["192.0.2.53"])
+    settings.profileDNSMode = "custom"
+    XCTAssertNoThrow(try settings.validate())
+    XCTAssertEqual(try settings.runtime().customDNS, settings.customDNS)
+    XCTAssertTrue(try servers().contains { $0.contains("9.9.9.9") } && !servers().contains { $0.contains("192.0.2.53") })
+    XCTAssertEqual(settings.customDNSSummary, "9.9.9.9 · UDP")
+    settings.customDNS = #"{"RemoteDNSType":"DoU","RemoteDNSIP":"dns.example"}"#
+    XCTAssertThrowsError(try settings.validate())
+  }
+
   // Exercise the iOS adapter against the actual Rust ABI. Provider traffic
   // cannot establish that preflight uses the same IP and DNS settings.
   func testCompilerPreservesNodeIPAndRoutingDNS() throws {

@@ -376,6 +376,49 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     }
 }
 
+/** Settings > DNS's Custom DNS: the routing editor's DNS tab for resolvers used with every server and profile, which need
+ *  no routing profile. Save stores them and chooses Custom DNS; Back drops the draft. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable fun CustomDnsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity) {
+    val original = remember { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: DnsChoice.CUSTOM_DEFAULTS) }
+    var encoded by rememberDraft(activity, "custom-dns-draft") { RoutingDraft.open(original).encode() }
+    val draft = remember(encoded) { RoutingDraft.decode(encoded) }
+    fun update(next: RoutingDraft) { encoded = next.encode() }
+    val baseline = remember { canonical(DnsChoice.customFields(RoutingDraft.open(original).compose()).toString()) }
+    val dirty = remember(encoded) { canonical(DnsChoice.customFields(draft.compose()).toString()) != baseline }
+    var error by remember { mutableStateOf<String?>(null) }
+    fun save() {
+        val fields = try { DnsChoice.customFields(RoutingDraft.decode(encoded).compose(strict = true)) }
+            catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
+        error = null
+        // The settings check refuses resolvers the tunnel could not read; the editor then stays open with the draft.
+        activity.saveReviewed("settings", obj("settings" to obj("customDNS" to fields, "profileDNSMode" to "custom")))
+    }
+    val latestSave by rememberUpdatedState(::save)
+    DisposableEffect(activity.interaction) {
+        activity.interaction.editorSave = { latestSave() }
+        onDispose { activity.interaction.editorSave = null }
+    }
+    var leaving by rememberSaveable { mutableStateOf<String?>(null) }
+    DisposableEffect(activity.interaction, dirty) {
+        activity.interaction.leaveSave = if (dirty) { move -> leaving = move } else null
+        onDispose { activity.interaction.leaveSave = null }
+    }
+    Column(Modifier.fillMaxSize().testTag("custom-dns-editor")) {
+        // Its scope before Save: every server and profile, and only while it is chosen.
+        Text(tr(R.string.custom_dns_scope), Modifier.padding(horizontal = 20.dp, vertical = 4.dp).testTag("custom-dns-scope"),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        error?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 4.dp).testTag("routing-editor-error"), color = MaterialTheme.colorScheme.error) }
+        Box(Modifier.weight(1f)) { DnsTab(draft, null, emptyMap(), busy, ::update) { _, next -> update(next) } }
+    }
+    leaving?.let { move ->
+        AlertDialog({ leaving = null }, title = { Text(tr(R.string.discard_routing_changes)) }, text = { Text(tr(R.string.discard_routing_changes_message, tr(R.string.custom_dns))) },
+            confirmButton = { TextButton({ leaving = null; activity.interaction.leaveSave = null; activity.interaction.leave = move },
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) { Text(tr(R.string.discard)) } },
+            dismissButton = { TextButton({ leaving = null }) { Text(tr(R.string.keep_editing)) } })
+    }
+}
+
 /** The Rules tab: a check of a site, the groups in the order they are checked, the downloaded lists and what no rule takes. */
 @Composable private fun RulesTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, unreadable: Boolean, profileText: String, files: JSONObject,
     busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, add: (PathAction) -> Unit,

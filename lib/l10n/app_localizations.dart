@@ -1748,6 +1748,48 @@ abstract class AppLocalizations {
   /// **'From the server’s configuration, else 1.1.1.1.'**
   String get routingDnsNoProfile;
 
+  /// No description provided for @customDns.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom DNS'**
+  String get customDns;
+
+  /// No description provided for @customDnsHelp.
+  ///
+  /// In en, this message translates to:
+  /// **'Your own DNS servers for every server and routing profile, used while Custom DNS is chosen above. It needs no routing profile.'**
+  String get customDnsHelp;
+
+  /// No description provided for @customDnsScope.
+  ///
+  /// In en, this message translates to:
+  /// **'Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.'**
+  String get customDnsScope;
+
+  /// No description provided for @customDnsNotSet.
+  ///
+  /// In en, this message translates to:
+  /// **'Not set up yet'**
+  String get customDnsNotSet;
+
+  /// No description provided for @setUp.
+  ///
+  /// In en, this message translates to:
+  /// **'Set up'**
+  String get setUp;
+
+  /// No description provided for @routingDnsCustom.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom DNS, chosen in Settings → DNS.'**
+  String get routingDnsCustom;
+
+  /// No description provided for @editProfileDns.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit profile DNS'**
+  String get editProfileDns;
+
   /// No description provided for @routingProfilesCount.
   ///
   /// In en, this message translates to:

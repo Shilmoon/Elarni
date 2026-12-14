@@ -1062,6 +1062,8 @@ final class DesktopProxy {
         'sniffingEnabled': settings.sniffingEnabled,
         'useDnsFromJson': settings.useDNSFromJSON,
         'profileDnsMode': settings.profileDNSMode,
+        if (settings.profileDNSMode == 'custom' && settings.customDNS != null)
+          'customDns': settings.customDNS,
         'perAppMode': settings.perAppMode,
         'perAppProcesses': settings.perAppProcesses,
         'perAppTargets': catalog.perAppTargets(settings),

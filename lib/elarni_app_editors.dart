@@ -2275,12 +2275,47 @@ extension _HomeEditors on _ElarniHomeState {
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
         draft: RoutingEditorDraft(),
+        customDns: false,
       );
       _page = DesktopPage.routing;
       _routingTab = 3;
       _routesNotice = null;
     });
   }
+
+  /// Opens Custom DNS's editor as a view of the Routing page, as a profile's
+  /// DNS opens: Settings > DNS's own resolvers for every server. Save stores
+  /// them and chooses Custom DNS; Cancel and Save go back to the view it was
+  /// opened from.
+  Future<void> _editCustomDns() async {
+    if (!await _leaveRoutingView() || !mounted) return;
+    _set(() {
+      final reopened = _page == DesktopPage.routing && _routingTab == 3;
+      _routingEditing = (
+        id: null,
+        name: l10n.customDns,
+        json: jsonEncode(_settings.customDNS ?? newCustomDns),
+        section: 1,
+        from: reopened ? _routingEditing?.from ?? _page : _page,
+        back: reopened ? _routingEditing?.back : _routingTab,
+        draft: RoutingEditorDraft(),
+        customDns: true,
+      );
+      _page = DesktopPage.routing;
+      _routingTab = 3;
+      _routesNotice = null;
+    });
+  }
+
+  /// Custom DNS's Save: its fields, checked by the domain where they are
+  /// saved, and the choice of them for every server, in one settings change.
+  Future<bool> _saveCustomDns(String content) => _saveSettings(
+    _settings.copyWith(
+      customDNS: Map<String, Object?>.from(jsonDecode(content) as Map),
+      profileDNSMode: 'custom',
+      useDNSFromJSON: true,
+    ),
+  );
 
   Widget _routingEditor(_RoutingEditing editing) => RoutingEditor(
     // Each opening starts from the profile as saved.
@@ -2296,7 +2331,9 @@ extension _HomeEditors on _ElarniHomeState {
         const [],
     draft: editing.draft,
     serverCarriesUdp: _selectedNode?.protocol != 'HTTP',
+    customDns: editing.customDns,
     onSave: (content) => switch (editing.id) {
+      _ when editing.customDns => _saveCustomDns(content),
       final id? => _runRouting(
         () => widget.tunnelControl.updateRoutingProfile(id, content),
       ),

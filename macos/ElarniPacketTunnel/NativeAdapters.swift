@@ -402,6 +402,7 @@ private enum ElarniDomainCompiler {
       "perAppProcesses": settings.perAppProcesses ?? [],
     ]
     if let port = settings.httpPort { result["httpPort"] = port }
+    if let custom = settings.customDNSFields { result["customDns"] = custom }
     return result
   }
 }

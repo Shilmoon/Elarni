@@ -54,6 +54,29 @@ const russianSitesPreset = <String>[
   'domain:alfabank.st',
 ];
 
+/// The fields Custom DNS keeps of a profile's DNS section, as the domain's
+/// `customDns` reads them (compiler.rs CUSTOM_DNS_FIELDS).
+const customDnsFields = <String>[
+  'RemoteDNSType',
+  'RemoteDNSDomain',
+  'RemoteDNSIP',
+  'DomesticDNSType',
+  'DomesticDNSDomain',
+  'DomesticDNSIP',
+  'DomesticDNSDomains',
+  'DnsHosts',
+  'FakeDNS',
+];
+
+/// What Custom DNS starts with: the app's default resolver.
+const newCustomDns = <String, Object?>{
+  'RemoteDNSType': 'DoU',
+  'RemoteDNSIP': '1.1.1.1',
+  'DomesticDNSType': 'DoU',
+  'DomesticDNSIP': '1.1.1.1',
+  'FakeDNS': 'false',
+};
+
 /// What the app asks an open editor before it leaves it.
 final class RoutingEditorDraft {
   /// Whether Save would change the profile.
@@ -76,8 +99,13 @@ class RoutingEditor extends StatefulWidget {
     this.overviewSettle = const Duration(milliseconds: 150),
     this.describeSettle,
     this.checkSettle,
+    this.customDns = false,
   });
   final String json;
+
+  /// Settings > DNS's Custom DNS: the DNS section alone, under its own title
+  /// and scope, with no geodata lists; Save gives only [customDnsFields].
+  final bool customDns;
 
   /// App-lifetime explanation client backed by `elarni-domain`.
   final RoutingExplainClient explain;
@@ -458,7 +486,14 @@ class _RoutingEditorState extends State<RoutingEditor> {
         return;
       }
     }
-    final content = jsonEncode(profile);
+    final content = jsonEncode(
+      widget.customDns
+          ? {
+              for (final key in customDnsFields)
+                if (profile[key] case final value?) key: value,
+            }
+          : profile,
+    );
     final route = ModalRoute.of(context);
     setState(() => _saving = true);
     try {
@@ -819,6 +854,16 @@ class _RoutingEditorState extends State<RoutingEditor> {
               },
               child: Text(l10n.addList),
             );
+            // Custom DNS has no profile whose geodata files a list reads.
+            if (widget.customDns) {
+              return Row(
+                children: [
+                  Expanded(child: field),
+                  const SizedBox(width: 8),
+                  add,
+                ],
+              );
+            }
             if (constraints.maxWidth >= 380) {
               return Row(
                 children: [
@@ -1226,7 +1271,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
     final side = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        RuleCheckPanel(
+        if (!widget.customDns)
+          RuleCheckPanel(
           key: const Key('routing-check-panel'),
           explain: widget.explain,
           profileJson: profileJson,
@@ -1240,7 +1286,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     );
     final content = KeyedSubtree(
       key: ValueKey('routing-section:$_section'),
-      child: switch (_section) {
+      child: switch (widget.customDns ? 1 : _section) {
         0 => _rules(overview, unreadable: unreadable),
         1 => _dns(overview?.dns, unreadable: unreadable),
         _ => _advanced(),
@@ -1254,7 +1300,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
             final title = Semantics(
               header: true,
               child: Text(
-                _profile['Name']?.toString() ?? l10n.routingAndDns,
+                widget.customDns
+                    ? l10n.customDns
+                    : _profile['Name']?.toString() ?? l10n.routingAndDns,
                 style: elarniTitleStyle(context),
               ),
             );
@@ -1294,7 +1342,17 @@ class _RoutingEditorState extends State<RoutingEditor> {
           },
         ),
         const SizedBox(height: 4),
-        Align(
+        // Its scope, before Save: every server, while it is chosen.
+        if (widget.customDns)
+          Text(
+            l10n.customDnsScope,
+            key: const Key('custom-dns-scope'),
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          )
+        else
+          Align(
           alignment: AlignmentDirectional.centerStart,
           child: SegmentSwitch<int>(
             key: const Key('routing-editor-tabs'),

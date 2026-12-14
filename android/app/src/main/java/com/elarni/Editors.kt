@@ -278,6 +278,11 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
     // What the draft started from: a save sends only the edits made here, so a setting changed elsewhere since, such as Home's sort, stays.
     val base = remember(section, activity.interaction) { activity.interaction.fields("settings-$section-base") { values.toMap() } }
     fun edited(key: String) = values[key] != base[key]
+    // A setting saved elsewhere while this page is open, such as Custom DNS's Save choosing it, is where an unedited
+    // field starts from, so picking the earlier value again is an edit to save.
+    LaunchedEffect(current) {
+        current.forEach { (key, value) -> if (key in values && !edited(key) && base[key] != value) { base[key] = value; values[key] = value } }
+    }
     var localError by remember { mutableStateOf<String?>(null) }
     var routesOpen by rememberSaveable { mutableStateOf(false) }
     var askOpenProxy by rememberSaveable { mutableStateOf(false) }
@@ -357,7 +362,7 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     "sort" -> listOf(tr(R.string.provider_order), tr(R.string.alphabetical), tr(R.string.lowest_latency))
                     "probeMode" -> listOf(tr(R.string.proxy), tr(R.string.direct_tcp_2), tr(R.string.direct_icmp_2))
                     "probeVariant" -> listOf(tr(R.string.single_request), tr(R.string.double_request), "Keep-alive")
-                    "profileDNSMode" -> listOf(tr(R.string.provider_profile), "1.1.1.1", tr(R.string.routing_profile))
+                    "profileDNSMode" -> listOf(tr(R.string.provider_profile), "1.1.1.1", tr(R.string.routing_profile), tr(R.string.custom_dns))
                     "tlsFingerprint" -> listOf(tr(R.string.from_the_server), "Chrome", "Firefox", "Safari", tr(R.string.random_browser), tr(R.string.randomized))
                     else -> field.choices
                 }
@@ -365,6 +370,8 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                     { Text(field.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
                 SettingsChoice(field.title, value, field.choices, labels, below = detail) {
+                    // Custom DNS not set up yet opens its editor, whose Save chooses it; a saved one is chosen again as it was.
+                    if (field.key == "profileDNSMode" && it == "custom" && saved.optJSONObject("customDNS") == null) { navigate("customDNS", ""); return@SettingsChoice }
                     values[field.key] = it
                     if (field.key == "profilePreferredIP" && it != "inherit") values["preferredIP"] = it
                     if (field.key == "probeMethod" && it == "HEAD") values["probeExpectedBody"] = ""
@@ -465,6 +472,11 @@ internal fun canonical(json: String) = JSONObject(json).let { value -> value.key
                         tr(R.string.one_per_line), lines = 3, enabled = !busy && !overridden) { values[key] = it }
                 }
             }
+        }
+        // Opens with no server or profile, and keeps its resolvers while another choice is in force.
+        if (section == "DNS") SettingsGroup(footer = tr(R.string.custom_dns_help)) {
+            SettingsTile(tr(R.string.custom_dns), saved.optJSONObject("customDNS")?.let(DnsChoice::customSummary) ?: tr(R.string.custom_dns_not_set),
+                modifier = Modifier.testTag("settings-custom-dns"), enabled = !busy) { navigate("customDNS", "") }
         }
         if (section == "DNS" && values["profileDNSMode"] == "routing") {
             val enabled = catalog.routes.filter { it.optBoolean("enabled", true) }

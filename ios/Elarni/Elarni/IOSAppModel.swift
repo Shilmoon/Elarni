@@ -1472,6 +1472,10 @@ final class IOSAppModel {
       connectionSettings.connectOnUntrustedWiFi = previous.connectOnUntrustedWiFi
       connectionSettings.trustedWiFiNetworks = previous.trustedWiFiNetworks
       connectionSettings.monitoringEnabled = previous.monitoringEnabled
+      // A Custom DNS draft changes no connection while another DNS choice is in force.
+      if next.profileDNSMode != "custom" && previous.profileDNSMode != "custom" {
+        connectionSettings.customDNS = previous.customDNS
+      }
       // Policy/UI-only edits update preferences and On-Demand rules without tearing down an active VPN.
       let policyOnly = connectionSettings == previous
       guard policyOnly || vpn.connected || !vpn.active else { throw IOSAppError.busy }

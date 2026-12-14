@@ -27,6 +27,12 @@ struct RoutingDraft {
   ]
   /// The most downloaded lists the decoder accepts.
   static let maxSources = 125
+  /// The fields Custom DNS keeps of the DNS tab, as the domain's customDns reads them (compiler.rs CUSTOM_DNS_FIELDS).
+  static let customDNSFields: Set<String> = ["RemoteDNSType", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSType",
+    "DomesticDNSDomain", "DomesticDNSIP", "DomesticDNSDomains", "DnsHosts", "FakeDNS"]
+  /// What Custom DNS starts with: the app's default resolver.
+  static let newCustomDNS: [String: Any] = ["RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU",
+    "DomesticDNSIP": "1.1.1.1", "FakeDNS": "false"]
   /// The flags the decoder reads as true or false, written either way.
   static let flags: [String: Bool] = ["GlobalProxy": true, "UseChunkFiles": true, "FakeDNS": false]
 

@@ -11,6 +11,8 @@ struct RoutingEditor: View {
   var backTitle: String
   /// Shown as a sheet's root (Settings › DNS): Cancel instead of Back.
   var inSheet = false
+  /// Settings › DNS's Custom DNS: the DNS tab alone, for every server, saved into the settings.
+  private var custom = false
 
   @State private var draft: RoutingDraft
   @State private var baseline: [String: Any]
@@ -40,6 +42,18 @@ struct RoutingEditor: View {
     _section = State(initialValue: initialSection)
   }
 
+  /// Custom DNS's editor, as a sheet: its saved fields, or the app's default resolver to start from.
+  init(customDNS fields: [String: Any]?) {
+    profile = nil
+    backTitle = String(localized: "Settings")
+    inSheet = true
+    custom = true
+    let draft = RoutingDraft(object: fields ?? RoutingDraft.newCustomDNS)
+    _draft = State(initialValue: draft)
+    _baseline = State(initialValue: draft.composed())
+    _section = State(initialValue: "dns")
+  }
+
   struct RuleSelection: Identifiable { let action: RuleAction; let rule: String; var id: String { "\(action.rawValue):\(rule)" } }
   struct GroupSelection: Identifiable { let action: RuleAction; var id: String { action.rawValue } }
   private struct OverviewInput: Equatable { let json: String; let files: RoutingFiles; let udp: Bool }
@@ -51,6 +65,7 @@ struct RoutingEditor: View {
   private var changes: [RoutingChange] { RoutingChanges.describe(baseline, composed, name: ruleName) }
   private var dirty: Bool { !changes.isEmpty || !RoutingChanges.same(baseline, composed) }
   private var title: String {
+    if custom { return String(localized: "Custom DNS") }
     let name = draft.string("Name").trimmingCharacters(in: .whitespaces)
     return name.isEmpty ? (profile == nil ? String(localized: "New routing profile") : String(localized: "Edit routing")) : name
   }
@@ -58,12 +73,20 @@ struct RoutingEditor: View {
   var body: some View {
     let changes = changes
     AppForm {
-      Section {
-        Picker("Section", selection: $section) {
-          Text("Rules").tag("rules"); Text("DNS").tag("dns"); Text("Advanced").tag("advanced")
-        }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.section")
+      if custom {
+        // Its scope, before Save: every server, while it is chosen.
+        Section {} footer: {
+          Text("Used for every server and routing profile while Custom DNS is chosen in Settings → DNS. Saving chooses it; rules and profile assignments stay as they are.")
+            .accessibilityIdentifier("routing.editor.customScope")
+        }
+      } else {
+        Section {
+          Picker("Section", selection: $section) {
+            Text("Rules").tag("rules"); Text("DNS").tag("dns"); Text("Advanced").tag("advanced")
+          }.pickerStyle(.segmented).accessibilityIdentifier("routing.editor.section")
+        }
       }
-      switch section {
+      switch custom ? "dns" : section {
       case "dns": dnsTab
       case "advanced": advancedTab
       default: rulesTab
@@ -408,7 +431,8 @@ struct RoutingEditor: View {
         }
       }
       HStack {
-        TextField("Add a site or a list…", text: $dnsAdd).onSubmit { add(dnsAdd) }
+        // Custom DNS has no profile whose geodata files a list reads.
+        TextField(custom ? "Add a site…" : "Add a site or a list…", text: $dnsAdd).onSubmit { add(dnsAdd) }
           .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("routing.editor.dns.add")
         Button("Add") { add(dnsAdd) }.buttonStyle(.borderless).disabled(dnsAdd.trimmingCharacters(in: .whitespaces).isEmpty)
       }
@@ -497,6 +521,7 @@ struct RoutingEditor: View {
 
   /// Saves as the previous editor did; a profile the store refuses keeps the page open with the error.
   private func save() {
+    if custom { return saveCustomDNS() }
     model.launch {
       let text = try prettyJSON(draft.validated())
       let known = Set(model.routingProfiles.map(\.id))
@@ -511,6 +536,24 @@ struct RoutingEditor: View {
         if let id = model.routingProfiles.map(\.id).first(where: { !known.contains($0) }) { model.routingViewedID = id }
       }
       // A page under a sheet does not go back: the change list closes first.
+      if showChanges { showChanges = false; try? await Task.sleep(for: .milliseconds(450)) }
+      dismiss()
+    }
+  }
+}
+
+extension RoutingEditor {
+  /// Custom DNS's Save: its DNS fields as the domain checks them, and the choice of them for every server, in one
+  /// settings change. A refusal keeps the page open with the error and the working settings as they were.
+  fileprivate func saveCustomDNS() {
+    model.launch {
+      let fields = try draft.validated().filter { RoutingDraft.customDNSFields.contains($0.key) }
+      guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw IOSAppError.invalidSettings }
+      var next = model.settings
+      next.customDNS = text
+      next.profileDNSMode = "custom"
+      try await model.saveSettings(next)
+      baseline = draft.composed()
       if showChanges { showChanges = false; try? await Task.sleep(for: .milliseconds(450)) }
       dismiss()
     }

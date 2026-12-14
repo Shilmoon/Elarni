@@ -516,9 +516,23 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
             })
         }
         item(key = "dns") {
-            val fromProfile = settings.optBoolean("useDNSFromJSON", true)
-            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = profileInactive,
-                onClick = active?.takeIf { !busy && fromProfile }?.let { { navigate("routeDNS", it.string("id")) } }) { Dns(fromProfile, overview, active != null && ready == null) }
+            val custom = settings.optString("profileDNSMode") == "custom"
+            val fromProfile = settings.optBoolean("useDNSFromJSON", true) && !custom
+            // Custom DNS holds with or without a profile, so it is not dimmed with one off.
+            PathStep(null, Settings.sectionTitle("DNS"), "routing-dns", dim = profileInactive && !custom,
+                onClick = active?.takeIf { !busy && fromProfile }?.let { { navigate("routeDNS", it.string("id")) } }) {
+                if (custom) {
+                    Subtle(tr(R.string.routing_dns_custom))
+                    settings.optJSONObject("customDNS")?.let { Text(DnsChoice.customSummary(it), Modifier.testTag("routing-dns-custom-summary"), style = MaterialTheme.typography.bodyMedium) }
+                } else Dns(fromProfile, overview, active != null && ready == null)
+                // Always an action: the shown profile's DNS (one that is off is edited without turning it on), and Custom DNS for every server and profile.
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (fromProfile) shown?.let { profile ->
+                        TextButton({ navigate("routeDNS", profile.string("id")) }, Modifier.testTag("routing-dns-edit-profile"), enabled = !busy) { Text(tr(R.string.edit_profile_dns)) }
+                    }
+                    TextButton({ navigate("customDNS", "") }, Modifier.testTag("routing-dns-custom"), enabled = !busy) { Text(tr(R.string.custom_dns)) }
+                }
+            }
         }
     }
     if (picking) ModalBottomSheet(onDismissRequest = { picking = false }, modifier = Modifier.testTag("routing-picker-sheet")) {

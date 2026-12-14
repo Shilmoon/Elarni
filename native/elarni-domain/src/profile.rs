@@ -949,7 +949,11 @@ pub(crate) fn compile_tunnel(
     owned_runtime.per_app_mode = crate::model::PerAppMode::Off;
     owned_runtime.fragmentation_enabled = false;
     owned_runtime.preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
-    if runtime.profile_dns_mode == ProfileDnsMode::Default {
+    // Custom without resolvers takes the app's default, as Default does.
+    if matches!(
+        runtime.profile_dns_mode,
+        ProfileDnsMode::Default | ProfileDnsMode::Custom
+    ) {
         owned_runtime.use_dns_from_json = false;
     }
     let provider_dns = profile
