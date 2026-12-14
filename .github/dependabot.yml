@@ -27,8 +27,8 @@ updates:
     cooldown:
       default-days: 7
     ignore:
-      # Pinned country names: 2.2.0 renamed Nauru to "Naoero" in English. Update by hand and regenerate
-      # android/app/src/main/assets/server-locations.json (scripts/export-android-locations.dart).
+      # Pinned country names: 2.2.0 renamed Nauru to "Naoero" in English. Update by hand and keep
+      # native/elarni-domain/src/server_location.rs (derived from it) in step.
       - dependency-name: l10n_countries
   - package-ecosystem: gradle
     directory: /android

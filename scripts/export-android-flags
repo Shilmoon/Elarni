@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Export the desktop's pinned flag images for Android Home (macOS with Homebrew librsvg and webp).
 
-Run after flutter pub get and scripts/export-android-locations.dart; licenses are in THIRD_PARTY_NOTICES.
+Run after flutter pub get; region codes come from native/elarni-domain/src/server_location.rs and licenses are in THIRD_PARTY_NOTICES.
 """
 import json
 from pathlib import Path
+import re
 from urllib.parse import unquote, urlparse
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / 'android/app/src/main/assets'
+LOCATION_SOURCE = ROOT / 'native/elarni-domain/src/server_location.rs'
 
 
 def main():
@@ -20,7 +22,9 @@ def main():
     packages = json.loads((ROOT / '.dart_tool/package_config.json').read_text())['packages']
     package = next(entry for entry in packages if entry['name'] == 'country_flags')
     flags = Path(unquote(urlparse(package['rootUri']).path)) / 'res/svg'
-    codes = [row['code'] for row in json.loads((ASSETS / 'server-locations.json').read_text())]
+    codes = re.findall(r'^\s*\("([A-Z]{2})",\s*"[A-Z]*",', LOCATION_SOURCE.read_text(), re.M)
+    if not codes:
+        raise SystemExit(f'No region codes found in {LOCATION_SOURCE.relative_to(ROOT)}.')
     missing = [code for code in codes if not (flags / f'{code.lower()}.svg').is_file()]
     if missing:
         raise SystemExit(f'country_flags has no flag for {", ".join(missing)}.')
