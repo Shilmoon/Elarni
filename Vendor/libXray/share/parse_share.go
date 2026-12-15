@@ -252,6 +252,21 @@ func (proxy xrayShareLink) shadowsocksOutbound() (*conf.OutboundDetourConfig, er
 		if err != nil {
 			return nil, err
 		}
+		// The plugin's stream is all the link gets, so an "fm" is read as on any other link and one
+		// that names a mask is refused: the server would import without it.
+		text, hasMask, err := linkFinalMask(proxy.link.RawQuery, proxy.link.Query())
+		if err != nil {
+			return nil, err
+		}
+		if hasMask {
+			var mask conf.FinalMask
+			if _, err := strictFinalMask(text); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal([]byte(text), &mask); err != nil || len(mask.Tcp) > 0 || len(mask.Udp) > 0 || mask.QuicParams != nil {
+				return nil, fmt.Errorf("a shadowsocks plugin link takes no FinalMask")
+			}
+		}
 		outbound.StreamSetting = stream
 		return outbound, nil
 	}
@@ -603,6 +618,7 @@ func (proxy xrayShareLink) hysteriaOutbound() (*conf.OutboundDetourConfig, error
 		if err != nil {
 			return nil, errHy2MaskInvalid
 		}
+		spellHy2MaskKeys(explicit)
 		if err := moveLegacyUDPHop(explicit); err != nil {
 			return nil, err
 		}
@@ -774,7 +790,7 @@ func plusKeptQueryValue(rawQuery, key, parsed string) string {
 // form-encode the mask need) and whether the link has one. A link that names "fm" twice, or in a
 // part the parse left out for a malformed escape, does not say which mask its server has, so it is
 // an error and not a link without a mask. An empty or null "fm" says there is none: generators
-// write it for servers without a mask.
+// write it for servers without a mask. Only spaces are not that: they are a mask no reader takes.
 func linkFinalMask(rawQuery string, parsed url.Values) (string, bool, error) {
 	parts := 0
 	for _, part := range strings.Split(rawQuery, "&") {
@@ -790,7 +806,7 @@ func linkFinalMask(rawQuery string, parsed url.Values) (string, bool, error) {
 	if parts != 1 || len(values) != 1 {
 		return "", false, fmt.Errorf("the link names its FinalMask twice or in a malformed escape")
 	}
-	if text := strings.Trim(values[0], " \t\r\n"); text == "" || text == "null" {
+	if values[0] == "" || strings.Trim(values[0], " \t\r\n") == "null" {
 		return "", false, nil
 	}
 	return values[0], true, nil

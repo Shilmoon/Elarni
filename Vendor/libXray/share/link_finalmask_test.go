@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -48,6 +49,8 @@ func TestLinkFinalMaskIsKeptOrRefused(t *testing.T) {
 	carriers := map[string]string{
 		"vless":     "vless://00000000-0000-4000-8000-000000000001@203.0.113.9:443?encryption=none&security=tls&sni=v.example.com&type=kcp",
 		"trojan":    "trojan://fixture@203.0.113.9:443?security=tls&sni=v.example.com&type=kcp",
+		"vmess":     "vmess://00000000-0000-4000-8000-000000000001@203.0.113.9:443?security=tls&sni=v.example.com&type=kcp",
+		"ss":        "ss://YWVzLTI1Ni1nY206Zml4dHVyZQ@203.0.113.9:443?type=kcp",
 		"hysteria2": "hy2://fixture@203.0.113.9:443?sni=v.example.com",
 		"hop list":  "hy2://fixture@203.0.113.9:443,20000-20009?sni=v.example.com",
 		"wireguard": "wireguard://" + url.PathEscape(key) + "@203.0.113.9:51820?address=10.20.0.2/32&publickey=" + url.QueryEscape(key),
@@ -75,11 +78,19 @@ func TestLinkFinalMaskIsKeptOrRefused(t *testing.T) {
 			"a repeated password": "&fm=" + url.QueryEscape(`{"udp":[{"type":"salamander","settings":{"password":"secret","password":"other"}}]}`),
 			"text after the mask": "&fm=" + url.QueryEscape(linkMaskSalamander+`{}`),
 			"an invalid byte":     "&fm=" + strings.Replace(url.QueryEscape(linkMaskSalamander), "secret", "%FF", 1),
+			"a space":             "&fm=+",
+			"an escaped space":    "&fm=%20",
+			"a line break":        "&fm=%0A",
 		} {
 			if imported, err := ImportClientProfiles(base + query); err == nil {
 				t.Errorf("%s with %s: imported with masks %v", carrier, name, linkMaskPasswords(t, imported))
 			}
 		}
+	}
+	// A hop list adds its mask to the link's, under whichever case the link spells "udp" in.
+	spelled := "&fm=" + url.QueryEscape(strings.Replace(linkMaskSalamander, `"udp"`, `"UDP"`, 1))
+	if imported, err := ImportClientProfiles(carriers["hop list"] + spelled); err != nil || !slices.Equal(linkMaskPasswords(t, imported), []string{"salamander:secret", "udphop:"}) {
+		t.Errorf("a hop list with a mask under UDP: imported %v, %v", imported, err)
 	}
 	// An empty or null "fm" is a link without a mask, as generators write it for such servers. A
 	// WireGuard link refused it before and still does.
@@ -103,9 +114,29 @@ func TestLinkFinalMaskIsKeptOrRefused(t *testing.T) {
 			}
 		}
 	}
-	// A WireGuard link's keys are read in any case; its mask has the one spelling the reader takes.
-	if _, err := ImportClientProfiles(carriers["wireguard"] + "&FM=" + url.QueryEscape(linkMaskSalamander)); err == nil {
-		t.Error("a WireGuard link with FM was imported")
+	// A WireGuard link's keys are read in any case, its mask's too: one of them, however spelled.
+	for _, name := range []string{"FM", "fM", "Fm", "%66M"} {
+		imported, err := ImportClientProfiles(carriers["wireguard"] + "&" + name + "=" + url.QueryEscape(linkMaskSalamander))
+		if err != nil || len(imported.Profiles) != 1 || !strings.Contains(string(imported.Profiles[0].Config), `"salamander"`) {
+			t.Errorf("a WireGuard link with %s: %v", name, err)
+		}
+		for problem, query := range map[string]string{
+			"beside fm":     one + "&" + name + "=" + url.QueryEscape(linkMaskSalamander),
+			"before fm":     "&" + name + "=" + url.QueryEscape(linkMaskSalamander) + one,
+			"beside Fm":     "&Fm=" + url.QueryEscape(linkMaskOther) + "&" + name + "=" + url.QueryEscape(linkMaskSalamander),
+			"empty":         "&" + name + "=",
+			"null":          "&" + name + "=null",
+			"an array":      "&" + name + "=" + url.QueryEscape(`[]`),
+			"a folded key":  "&" + name + "=" + url.QueryEscape(`{"udp":[{"type":"salamander","settings":{"password":"secret"}}],"UDP":[]}`),
+			"asks for XDNS": "&" + name + "=" + url.QueryEscape(`{"udp":[{"type":"xdns","settings":{"domain":"t.example.com"}}]}`),
+		} {
+			if name == "Fm" && problem == "beside Fm" {
+				continue
+			}
+			if _, err := ImportClientProfiles(carriers["wireguard"] + query); err == nil {
+				t.Errorf("a WireGuard link with %s %s was imported", name, problem)
+			}
+		}
 	}
 }
 
@@ -132,5 +163,34 @@ func TestLegacyVMessLinkLeavesAnotherMaskUnread(t *testing.T) {
 	imported, err := ImportClientProfiles("vmess://" + base64.StdEncoding.EncodeToString([]byte(qr)))
 	if err != nil || len(imported.Profiles) != 1 || len(linkMaskPasswords(t, imported)) != 0 {
 		t.Fatalf("imported %v, %v", imported, err)
+	}
+}
+
+// A Shadowsocks plugin link takes the plugin's stream, which holds no FinalMask: an "fm" it cannot
+// keep refuses the link, as a malformed one does on every other reader.
+func TestShadowsocksPluginLinkKeepsNoFinalMask(t *testing.T) {
+	for _, plugin := range []string{"obfs-local;obfs=http;obfs-host=example.com", "v2ray-plugin;mode=websocket;host=cdn.example;path=/ws"} {
+		base := "ss://YWVzLTI1Ni1nY206Zml4dHVyZQ@203.0.113.9:8388/?plugin=" + url.QueryEscape(plugin)
+		for name, query := range map[string]string{"no fm": "", "an empty fm": "&fm=", "a null fm": "&fm=null", "an empty mask": "&fm=" + url.QueryEscape(`{}`)} {
+			if imported, err := ImportClientProfiles(base + query); err != nil || len(imported.Profiles) != 1 {
+				t.Errorf("%s with %s: not imported: %v", plugin, name, err)
+			}
+		}
+		for name, query := range map[string]string{
+			"a UDP mask":         "&fm=" + url.QueryEscape(linkMaskSalamander),
+			"a TCP mask":         "&fm=" + url.QueryEscape(`{"tcp":[{"type":"fragment"}]}`),
+			"a TCP mask as TCP":  "&fm=" + url.QueryEscape(`{"TCP":[{"type":"fragment"}]}`),
+			"QUIC parameters":    "&fm=" + url.QueryEscape(`{"quicParams":{"congestion":"bbr"}}`),
+			"a malformed escape": "&fm=%ZZ",
+			"an array":           "&fm=" + url.QueryEscape(`[]`),
+			"the same fm twice":  "&fm=" + url.QueryEscape(`{}`) + "&fm=" + url.QueryEscape(`{}`),
+			"an escaped key":     "&fm=" + url.QueryEscape(`{}`) + "&%66m=" + url.QueryEscape(linkMaskSalamander),
+			"a repeated key":     "&fm=" + url.QueryEscape(`{"tcp":[],"tcp":[]}`),
+			"a space":            "&fm=+",
+		} {
+			if imported, err := ImportClientProfiles(base + query); err == nil {
+				t.Errorf("%s with %s: imported as %s", plugin, name, imported.Profiles[0].Config)
+			}
+		}
 	}
 }

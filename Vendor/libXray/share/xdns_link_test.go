@@ -138,11 +138,6 @@ func TestXDNSLinkRefusals(t *testing.T) {
 	}
 	fm := func(text string) string { return "&fm=" + url.QueryEscape(text) }
 	swap := func(old, new string) string { return strings.Replace(head, old, new, 1) }
-	qr := func(fm string) string {
-		return "vmess://" + base64.StdEncoding.EncodeToString([]byte(
-			`{"add":"192.0.2.10","port":53,"id":"00000000-0000-4000-8000-000000000001","net":"kcp","fm":`+fm+`}`))
-	}
-	quoted, _ := json.Marshal(mask)
 	cases := map[string]string{
 		"fm twice":             head + "&fm=" + escaped,
 		"fm malformed":         bare + "&fm=%ZZ",
@@ -170,8 +165,6 @@ func TestXDNSLinkRefusals(t *testing.T) {
 		"trojan":               "trojan://fixture@192.0.2.10:53?security=tls&sni=vpn.example.com&type=kcp&fm=" + escaped,
 		"trojan, type XDNS":    "trojan://fixture@192.0.2.10:53?security=tls&sni=vpn.example.com&type=kcp" + fm(strings.Replace(mask, `"xdns"`, `"XDNS"`, 1)),
 		"vmess":                "vmess://00000000-0000-4000-8000-000000000001@192.0.2.10:53?security=tls&sni=vpn.example.com&type=kcp&fm=" + escaped,
-		"legacy vmess":         qr(mask),
-		"legacy vmess, text":   qr(string(quoted)),
 		"shadowsocks":          "ss://YWVzLTI1Ni1nY206Zml4dHVyZQ@192.0.2.10:53?type=kcp&fm=" + escaped,
 		"shadowsocks plugin":   "ss://YWVzLTI1Ni1nY206Zml4dHVyZQ@192.0.2.10:53?plugin=obfs-local%3Bobfs%3Dhttp&fm=" + escaped,
 		"hysteria2":            "hy2://fixture@192.0.2.10:53?sni=vpn.example.com&fm=" + escaped,
@@ -208,6 +201,65 @@ func TestXDNSLinkRefusals(t *testing.T) {
 		}
 		if imported, err := ImportClientProfiles(link); err != nil || len(imported.Profiles) != 1 {
 			t.Errorf("%s: not imported as an ordinary link: %v", name, err)
+		}
+	}
+}
+
+// A legacy VMess link is Base64 of JSON no reader takes a mask from, so one that asks for XDNS
+// under any reading of it is refused: beside a repeated field, in one of two "fm" members, or under
+// a repeated key of the mask or of its text. Another mask stays unread.
+func TestLegacyVMessLinkAskingXDNSIsRefused(t *testing.T) {
+	_, escaped, _ := strings.Cut(strings.Split(xdnsLinkC, "#")[0], "&fm=")
+	mask, err := url.QueryUnescape(escaped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := func(mask string) string {
+		quoted, _ := json.Marshal(mask)
+		return string(quoted)
+	}
+	link := func(members string) string {
+		return "vmess://" + base64.StdEncoding.EncodeToString([]byte(
+			`{"add":"192.0.2.10","port":53,"id":"00000000-0000-4000-8000-000000000001","net":"kcp",`+members+`}`))
+	}
+	twice := strings.Replace(mask, `{"udp":`, `{"udp":[],"udp":`, 1)
+	folded := strings.Replace(strings.TrimSuffix(mask, "}"), `{"udp":`, `{"UDP":`, 1) + `,"udp":[]}`
+	typed := strings.Replace(mask, `"type":"xdns"`, `"type":"salamander","Type":"XDNS"`, 1)
+	if twice == mask || !strings.HasPrefix(folded, `{"UDP":`) || typed == mask {
+		t.Fatalf("example C's mask is not written as expected: %s", mask)
+	}
+	for name, members := range map[string]string{
+		"an object":                    `"fm":` + mask,
+		"its text":                     `"fm":` + text(mask),
+		"under FM":                     `"FM":` + mask,
+		"beside a repeated ps":         `"ps":"a","ps":"b","fm":` + mask,
+		"its text beside a repeated v": `"v":"2","V":2,"fm":` + text(mask),
+		"the second fm":                `"fm":` + linkMaskSalamander + `,"fm":` + mask,
+		"the first fm":                 `"fm":` + mask + `,"fm":{}`,
+		"fm beside FM":                 `"FM":` + text(mask) + `,"fm":null`,
+		"a repeated udp":               `"fm":` + twice,
+		"a folded udp":                 `"fm":` + folded,
+		"a repeated type":              `"fm":` + typed,
+		"a repeated udp in its text":   `"fm":` + text(twice),
+		"a folded udp in its text":     `"fm":` + text(folded),
+		"a repeated type in its text":  `"fm":` + text(typed),
+	} {
+		if imported, err := ImportClientProfiles(link(members)); err == nil || !strings.Contains(err.Error(), "invalid or unsupported client link on line 1") {
+			t.Errorf("%s: imported %v, %v", name, imported, err)
+		}
+	}
+	for name, members := range map[string]string{
+		"no fm":                              `"ps":"a"`,
+		"a repeated ps":                      `"ps":"a","ps":"b"`,
+		"another mask":                       `"fm":` + linkMaskSalamander,
+		"another mask beside a repeated ps":  `"ps":"a","ps":"b","fm":` + linkMaskSalamander,
+		"another mask twice":                 `"fm":` + linkMaskSalamander + `,"FM":` + text(linkMaskOther),
+		"another mask with a repeated key":   `"fm":` + strings.Replace(linkMaskSalamander, `{"udp":`, `{"udp":[],"udp":`, 1),
+		"xdns that is not a UDP mask's type": `"fm":{"tcp":[{"type":"xdns"}],"udp":[{"settings":{"type":"xdns"}}],"type":"xdns"}`,
+		"text that is not a mask":            `"fm":"xdns"`,
+	} {
+		if imported, err := ImportClientProfiles(link(members)); err != nil || len(imported.Profiles) != 1 || len(linkMaskPasswords(t, imported)) != 0 {
+			t.Errorf("%s: imported %v, %v", name, imported, err)
 		}
 	}
 }

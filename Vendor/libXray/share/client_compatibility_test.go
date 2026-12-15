@@ -1396,6 +1396,14 @@ func TestHysteria2LinkParametersMergeWithItsFinalMask(t *testing.T) {
 		{name: "bandwidth beside fm bbr", link: base + "&up=100%20mbps" + fm(`{"quicParams":{"congestion":"bbr"}}`), err: "conflicting"},
 		{name: "udpHop not an object", link: base + fm(`{"quicParams":{"udpHop":"20000-20009"}}`), err: "invalid"},
 		{name: "udp not a list", link: base + obfs + fm(`{"udp":{"type":"salamander"}}`), err: "invalid"},
+		// Xray reads a key in any case, so the merge does too: a layer or setting under another
+		// spelling is the mask's own, not one the link's parameters may replace.
+		{name: "ports beside an fm salamander under UDP", link: base + "&ports=20000-20009" + fm(`{"UDP":[{"type":"salamander","settings":{"password":"secret"}}]}`), masks: []string{"salamander", "udphop"}, interval: 30},
+		{name: "obfs and the same fm under Type and Settings", link: base + obfs + fm(`{"Udp":[{"Type":"salamander","Settings":{"password":"secret"}}]}`), masks: []string{"salamander"}},
+		{name: "another password under Settings", link: base + obfs + fm(`{"udp":[{"type":"salamander","Settings":{"password":"other"}}]}`), err: "conflicting"},
+		{name: "another password under Type", link: base + obfs + fm(`{"udp":[{"Type":"salamander","settings":{"password":"other"}}]}`), err: "conflicting"},
+		{name: "bandwidth beside fm bbr under QuicParams", link: base + "&up=100%20mbps" + fm(`{"QuicParams":{"congestion":"bbr"}}`), err: "conflicting"},
+		{name: "fm udpHop under QuicParams", link: base + fm(`{"QUICPARAMS":{"udpHop":{"ports":"20000-20009"}}}`), masks: []string{"udphop"}, interval: 30},
 	} {
 		link, err := parseClientLink(test.link)
 		if err != nil {

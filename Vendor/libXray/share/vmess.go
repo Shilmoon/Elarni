@@ -45,19 +45,52 @@ func parseVMessQrCode(text string) (*conf.OutboundDetourConfig, error) {
 	if err := json.Unmarshal([]byte(text), &qrcode); err != nil {
 		return nil, err
 	}
-	// The format has no FinalMask field, so an "fm" is left unread. One that asks for XDNS, as an
-	// object or as its text, would import as a plain mKCP server.
-	if value, err := decodeStrictJSON([]byte(text)); err == nil {
-		fields, _ := value.(map[string]any)
-		fm := foldedValue(fields, "fm")
-		if mask, isText := fm.(string); isText {
-			fm, _ = decodeStrictJSON([]byte(mask))
-		}
-		if xdnsLinkFinalMask(fm) {
-			return nil, errXDNSCarrier
-		}
+	// The format has no FinalMask field, so an "fm" is left unread. One that asks for XDNS would
+	// import as a plain mKCP server.
+	if legacyVMessAsksXDNS([]byte(text)) {
+		return nil, errXDNSCarrier
 	}
 	return qrcode.outbound()
+}
+
+// legacyVMessAsksXDNS reports a legacy VMess link with an "fm" that asks for XDNS: an object, or
+// the text of one, whose udp list has an entry of type xdns. No reader says which of two members
+// with one name it takes, so every "fm", "udp" and "type" member counts, in any case and whatever
+// else the link repeats.
+func legacyVMessAsksXDNS(text []byte) (asks bool) {
+	members := func(object []byte, name string, each func(json.RawMessage)) {
+		decoder := json.NewDecoder(bytes.NewReader(object))
+		if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
+			return
+		}
+		for decoder.More() {
+			key, err := decoder.Token()
+			var value json.RawMessage
+			if err != nil || decoder.Decode(&value) != nil {
+				return
+			}
+			if text, _ := key.(string); jsonKey(text) == name {
+				each(value)
+			}
+		}
+	}
+	members(text, "fm", func(mask json.RawMessage) {
+		var written string
+		if json.Unmarshal(mask, &written) == nil {
+			mask = json.RawMessage(written)
+		}
+		members(mask, "udp", func(udp json.RawMessage) {
+			var layers []json.RawMessage
+			_ = json.Unmarshal(udp, &layers)
+			for _, layer := range layers {
+				members(layer, "type", func(kind json.RawMessage) {
+					var name string
+					asks = asks || (json.Unmarshal(kind, &name) == nil && strings.EqualFold(name, "xdns"))
+				})
+			}
+		})
+	})
+	return asks
 }
 
 func (proxy vmessQrCode) outbound() (*conf.OutboundDetourConfig, error) {

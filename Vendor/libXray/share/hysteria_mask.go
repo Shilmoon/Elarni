@@ -212,6 +212,29 @@ func mergeMaskSettings(current any, added json.RawMessage, typed func() any) (ma
 	return merged, nil
 }
 
+// spellHy2MaskKeys renames the keys the merge and moveLegacyUDPHop look up to the spelling they
+// look them up in. Xray reads a key in any case and a strict "fm" has it once, so "UDP" is the mask's
+// one udp list: left as written, the merge would add a second beside it and the core would read one.
+func spellHy2MaskKeys(explicit map[string]any) {
+	spell := func(object map[string]any, names ...string) {
+		for key, value := range object {
+			for _, name := range names {
+				if key != name && jsonKey(key) == jsonKey(name) {
+					delete(object, key)
+					object[name] = value
+				}
+			}
+		}
+	}
+	spell(explicit, "quicParams", "udp")
+	layers, _ := explicit["udp"].([]any)
+	for _, layer := range layers {
+		if entry, ok := layer.(map[string]any); ok {
+			spell(entry, "type", "settings")
+		}
+	}
+}
+
 // moveLegacyUDPHop moves the port hopping that older cores read from "fm" quicParams.udpHop, which
 // Remnawave and PasarGuard still write, to the udphop layer that replaced it (Xray-core #6327). The core
 // ignores the old key, so the server would lose its hopping without a word.
