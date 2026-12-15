@@ -46,6 +46,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- For contributors: the XDNS transport no longer looks up or opens a UDP socket toward the logical server address of its outbound, which it never used or closed; it opens sockets to its resolvers only, and its config build no longer logs the tunnel suffix. The app still refuses XDNS profiles.
 - Windows: a DNS answer too large for one UDP packet, sent without the truncation flag, is asked again over TCP instead of failing the lookup.
 - All platforms: clearing out old routing geofile downloads no longer stops at the first folder it cannot delete (for example one an antivirus holds open), so the other unused downloads are still removed and stop taking disk space.
 - All platforms: the Routing page refuses a damaged geofile whose number field runs past 64 bits, as Xray does, instead of reading wrong list sizes and entries from it.
