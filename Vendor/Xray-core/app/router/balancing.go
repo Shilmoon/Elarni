@@ -95,6 +95,13 @@ type Balancer struct {
 
 // PickOutbound picks the tag of a outbound
 func (b *Balancer) PickOutbound() (string, error) {
+	return b.pickWithOverride(b.override.Get())
+}
+
+// pickWithOverride picks an outbound using overrideTag instead of reading b.override mutably
+// (Elarni: pinned snapshots capture non-policy balancer overrides at publication time so later
+// Select or SetOverrideTarget calls cannot mutate an already-pinned flow).
+func (b *Balancer) pickWithOverride(overrideTag string) (string, error) {
 	candidates, err := b.SelectOutbounds()
 	if err != nil {
 		if b.fallbackTag != "" {
@@ -103,10 +110,8 @@ func (b *Balancer) PickOutbound() (string, error) {
 		}
 		return "", err
 	}
-	var tag string
-	if o := b.override.Get(); o != "" {
-		tag = o
-	} else {
+	tag := overrideTag
+	if tag == "" {
 		tag = b.strategy.PickOutbound(candidates)
 	}
 	if tag == "" {
@@ -159,16 +164,20 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 	defer r.mu.Unlock()
 	// Elarni: managed policy balancers are updated through policy selection APIs only, so legacy
 	// balancer overrides cannot mutate policy state or advance global recoverySequence.
-	chosen := r.current.Load()
+	st := r.loadState()
+	chosen := st.current
 	if chosen != nil && chosen.isManagedPolicy(tag) {
 		return errors.New("balancer ", tag, " is managed by policy selection")
 	}
 	// Elarni: of the rule set in use, and the decisions that begin from now read the target with
 	// their rules and their DNS, in one step (rule_sets.go).
-	if b, ok := r.balancersOf(r.inUse())[tag]; ok {
+	activeSet := r.inUse()
+	if b, ok := r.balancersOf(activeSet)[tag]; ok {
 		b.override.Put(target)
 		if chosen == nil || chosen.balancer == "" || chosen.balancer == tag {
-			r.publish(r.inUse(), tag, target)
+			r.publish(activeSet, tag, target)
+		} else {
+			r.refreshOverridesLocked()
 		}
 		return nil
 	}
@@ -177,9 +186,12 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 
 // GetOverrideTarget implements routing.BalancerOverrider
 func (r *Router) GetOverrideTarget(tag string) (string, error) {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		if choice, ok := chosen.policies[tag]; ok {
-			return choice.effectiveTag(), nil
+			if choice.member != "" && choice.available && r.policyMemberAvailable(choice.member) {
+				return choice.member, nil
+			}
+			return choice.blockTag, nil
 		}
 		if blockTag, ok := chosen.invalidated[tag]; ok {
 			return blockTag, nil

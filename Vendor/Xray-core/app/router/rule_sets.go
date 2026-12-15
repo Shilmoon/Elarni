@@ -17,8 +17,9 @@ import (
 // tunnel, and a move names the server, its rule set and with it its DNS in one step. Managed
 // policy groups select their own members independently inside the same immutable router snapshot,
 // with separate F5 sequence/generation counters so policy switches never advance global Recovery
-// or flush unrelated DNS. A routing decision reads the snapshot once where it begins and keeps it
-// to its end.
+// or flush unrelated DNS. All published routing state (current snapshot, routeGeneration,
+// immutable rule slices, non-policy overrides, and per-rule-set snapshots) is published in one
+// atomic routerState store so every reader observes a single coherent point-in-time view.
 
 var (
 	_ routing.Pinner       = (*Router)(nil)
@@ -32,7 +33,7 @@ type PolicyGroupConfig struct {
 	Balancer string   // managed balancer tag (non-empty, unique)
 	Member   string   // initial selected outbound tag, or "" when blocked/unselected
 	BlockTag string   // reserved blackhole outbound tag; defaults to PolicyConfig.BlockTag
-	Members  []string // optional allowlist of selectable outbound tags
+	Members  []string // declared selectable outbound tags; empty/nil means zero allowed members
 }
 
 // PolicyConfig describes the installed policy manifest revision and managed policy balancers.
@@ -55,11 +56,27 @@ type ruleSet struct {
 	name      string
 	strategy  Config_DomainStrategy
 	dns       dns.Client
-	rules     atomic.Pointer[[]*Rule]
 	balancers atomic.Pointer[map[string]*Balancer]
-	// The last global move that named this set, and a cached snapshot before any global move.
-	latest atomic.Pointer[selection]
-	pinned atomic.Pointer[selection]
+}
+
+// ruleSetState is the immutable per-rule-set state inside a published routerState.
+type ruleSetState struct {
+	set    *ruleSet
+	rules  []*Rule
+	latest *selection // last global move on this set (with current rules, overrides & policy state)
+	pinned *selection // cached snapshot for this set before any global move
+}
+
+// routerState is the router's entire published snapshot, swapped atomically in one store under
+// r.mu so RouteGeneration, Pin, Repin (ordinary and rule-set-bound), Snapshot, PickRoute, and
+// MatchRoute always observe one coherent point-in-time state.
+type routerState struct {
+	routeGen  uint64
+	current   *selection
+	ownRules  []*Rule
+	ownLatest *selection
+	ownPinned *selection
+	sets      map[string]*ruleSetState
 }
 
 // policyChoice is one managed policy balancer's immutable selection inside a snapshot.
@@ -68,18 +85,19 @@ type policyChoice struct {
 	member     string
 	blockTag   string
 	generation uint64
+	available  bool
 	members    []string
 }
 
 func (p policyChoice) effectiveTag() string {
-	if p.member != "" {
+	if p.member != "" && p.available {
 		return p.member
 	}
 	return p.blockTag
 }
 
 func (p policyChoice) allows(member string) bool {
-	return member == "" || len(p.members) == 0 || slices.Contains(p.members, member)
+	return member == "" || slices.Contains(p.members, member)
 }
 
 func (p policyChoice) snapshot() routing.PolicyGroupSnapshot {
@@ -89,9 +107,9 @@ func (p policyChoice) snapshot() routing.PolicyGroupSnapshot {
 	}
 }
 
-// selection is an immutable router snapshot holding the global Recovery server/rule set,
-// copy-on-write policy group selections, manifest revision, and independent F5 counters.
-// Once published, a selection and its maps are never mutated.
+// selection is an immutable router snapshot holding the global Recovery server/rule set, the
+// immutable rule slice and non-policy balancer overrides captured at publication, copy-on-write
+// policy group selections, manifest revision, and independent F5 counters.
 type selection struct {
 	recoverySeq uint64
 	set         *ruleSet
@@ -99,6 +117,10 @@ type selection struct {
 	member      string
 	// Of a check alone (PinTo): the DNS of its rule set as it answers for a server that stands by.
 	standby dns.Client
+
+	// Immutable rule slice and non-policy balancer overrides captured when this snapshot was built.
+	rules     []*Rule
+	overrides map[string]string
 
 	hasPolicies      bool
 	manifestRevision uint64
@@ -113,6 +135,49 @@ type selection struct {
 
 // A test waits here, in a decision that has read the snapshot in use and nothing else yet.
 var decisionPinned func()
+
+func (r *Router) loadState() *routerState {
+	if st := r.state.Load(); st != nil {
+		return st
+	}
+	return &routerState{}
+}
+
+func (st *routerState) rulesOf(set *ruleSet) []*Rule {
+	if set == nil {
+		return st.ownRules
+	}
+	if entry := st.sets[set.name]; entry != nil {
+		return entry.rules
+	}
+	return nil
+}
+
+func (st *routerState) latestOf(name string) *selection {
+	if name == "" {
+		if st.ownLatest != nil {
+			return st.ownLatest
+		}
+		if st.current == nil || st.current.set == nil {
+			return st.current
+		}
+		if st.ownPinned != nil {
+			return st.ownPinned
+		}
+		return &selection{rules: st.ownRules, routeGen: st.routeGen}
+	}
+	entry := st.sets[name]
+	if entry == nil {
+		return st.current
+	}
+	if entry.latest != nil {
+		return entry.latest
+	}
+	if entry.pinned != nil {
+		return entry.pinned
+	}
+	return &selection{set: entry.set, rules: entry.rules, routeGen: st.routeGen}
+}
 
 func (s *selection) copyPolicyFrom(src *selection) {
 	if src == nil || !src.hasPolicies {
@@ -137,33 +202,80 @@ func (s *selection) isManagedPolicy(balancer string) bool {
 	return ok
 }
 
-// content is what a decision that began under chosen routes by.
-func (r *Router) content(chosen *selection) ([]*Rule, Config_DomainStrategy, dns.Client) {
-	if chosen == nil || chosen.set == nil {
-		if chosen != nil && chosen.standby != nil {
-			return *r.rules.Load(), r.domainStrategy, chosen.standby
+func snapshotOverrides(balancers map[string]*Balancer, policies map[string]policyChoice, invalidated map[string]string) map[string]string {
+	var overrides map[string]string
+	for tag, b := range balancers {
+		if _, managed := policies[tag]; managed {
+			continue
 		}
-		return *r.rules.Load(), r.domainStrategy, r.dns
+		if _, inv := invalidated[tag]; inv {
+			continue
+		}
+		if target := b.override.Get(); target != "" {
+			if overrides == nil {
+				overrides = make(map[string]string)
+			}
+			overrides[tag] = target
+		}
 	}
-	if chosen.standby != nil {
-		return *chosen.set.rules.Load(), chosen.set.strategy, chosen.standby
-	}
-	return *chosen.set.rules.Load(), chosen.set.strategy, chosen.set.dns
+	return overrides
 }
 
-// policyMemberAvailable reports whether member is registered when r.ohm is populated; a missing
-// outbound causes managed policy resolution to fail closed to blockTag instead of returning an
-// unknown tag or falling back to the default handler.
-func (r *Router) policyMemberAvailable(member, blockTag string) bool {
-	if r.ohm == nil || r.ohm.GetHandler(member) != nil {
+func makeSelection(set *ruleSet, rules []*Rule, balancers map[string]*Balancer, global, pol *selection, routeGen uint64) *selection {
+	s := &selection{set: set, rules: rules, routeGen: routeGen}
+	if global != nil {
+		s.recoverySeq = global.recoverySeq
+		s.balancer = global.balancer
+		s.member = global.member
+	}
+	s.copyPolicyFrom(pol)
+	s.overrides = snapshotOverrides(balancers, s.policies, s.invalidated)
+	return s
+}
+
+// content is what a decision that began under chosen routes by. When currentRules is false
+// (PickRoute), a pinned snapshot uses its own immutable rules slice so concurrent reloads cannot
+// combine new rules with old selections; when currentRules is true (MatchRoute), the rule set's
+// current rules in st are evaluated instead (app/dispatcher/open_connections.go).
+func (r *Router) content(st *routerState, chosen *selection, currentRules bool) ([]*Rule, Config_DomainStrategy, dns.Client) {
+	var rules []*Rule
+	if !currentRules && chosen != nil && chosen.rules != nil {
+		rules = chosen.rules
+	} else {
+		var set *ruleSet
+		if chosen != nil {
+			set = chosen.set
+		}
+		rules = st.rulesOf(set)
+	}
+	if chosen == nil || chosen.set == nil {
+		if chosen != nil && chosen.standby != nil {
+			return rules, r.domainStrategy, chosen.standby
+		}
+		return rules, r.domainStrategy, r.dns
+	}
+	if chosen.standby != nil {
+		return rules, chosen.set.strategy, chosen.standby
+	}
+	return rules, chosen.set.strategy, chosen.set.dns
+}
+
+// policyMemberAvailable reports whether member is currently registered in r.ohm (when r.ohm is
+// present). Missing handlers always fail closed.
+func (r *Router) policyMemberAvailable(member string) bool {
+	if member == "" {
+		return false
+	}
+	if r.ohm == nil {
 		return true
 	}
-	return r.ohm.GetDefaultHandler() == nil && r.ohm.GetHandler(blockTag) == nil
+	return r.ohm.GetHandler(member) != nil
 }
 
 // resolveTag resolves rule's outbound under chosen. Managed policy balancers always resolve from
 // the pinned immutable snapshot and fail closed (successfully) to their reserved blockTag when
-// empty, blocked, missing, or invalidated.
+// empty, unavailable, missing, or invalidated. Non-policy balancers under a pinned snapshot use
+// the snapshot's captured override rather than mutable Balancer.override.
 func (r *Router) resolveTag(chosen *selection, rule *Rule) (tag, policyGroup string, groupGen uint64, err error) {
 	if rule.Balancer == nil {
 		return rule.Tag, "", 0, nil
@@ -174,7 +286,7 @@ func (r *Router) resolveTag(chosen *selection, rule *Rule) (tag, policyGroup str
 			return chosen.member, "", 0, nil
 		}
 		if choice, managed := chosen.policies[btag]; managed {
-			if choice.member != "" && r.policyMemberAvailable(choice.member, choice.blockTag) {
+			if choice.member != "" && choice.available && r.policyMemberAvailable(choice.member) {
 				return choice.member, btag, choice.generation, nil
 			}
 			return choice.blockTag, btag, choice.generation, nil
@@ -182,6 +294,8 @@ func (r *Router) resolveTag(chosen *selection, rule *Rule) (tag, policyGroup str
 		if blockTag, invalidated := chosen.invalidated[btag]; invalidated {
 			return blockTag, btag, 0, nil
 		}
+		tag, err = rule.Balancer.pickWithOverride(chosen.overrides[btag])
+		return tag, "", 0, err
 	}
 	tag, err = rule.GetTag()
 	return tag, "", 0, err
@@ -197,84 +311,124 @@ func (r *Router) balancersOf(set *ruleSet) map[string]*Balancer {
 
 // inUse is the rule set in use, nil for the router's own.
 func (r *Router) inUse() *ruleSet {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		return chosen.set
 	}
 	return nil
 }
 
-func snapshotForRuleSetLocked(set *ruleSet, prevLatest, cur *selection) *selection {
-	s := &selection{set: set}
-	if prevLatest != nil {
-		s.recoverySeq, s.balancer, s.member, s.routeGen = prevLatest.recoverySeq, prevLatest.balancer, prevLatest.member, prevLatest.routeGen
+// buildNextStateLocked constructs one complete immutable routerState so current, routeGen,
+// immutable rule slices, overrides, and per-rule-set latest/pinned snapshots publish atomically.
+// Holds r.mu.
+func (r *Router) buildNextStateLocked(prev *routerState, ownRules []*Rule, setRules map[string][]*Rule, currentGlobal, pol *selection, routeGen uint64, hasCurrent bool) *routerState {
+	ownBalancers := *r.balancers.Load()
+	rulesFor := func(name string, fallback []*Rule) []*Rule {
+		if updated, ok := setRules[name]; ok {
+			return updated
+		}
+		return fallback
 	}
-	if cur != nil {
-		s.routeGen = cur.routeGen
-		s.copyPolicyFrom(cur)
+	if !hasCurrent {
+		var nextSets map[string]*ruleSetState
+		if len(prev.sets) > 0 {
+			nextSets = make(map[string]*ruleSetState, len(prev.sets))
+			for name, oldEntry := range prev.sets {
+				rules := rulesFor(name, oldEntry.rules)
+				bal := *oldEntry.set.balancers.Load()
+				nextSets[name] = &ruleSetState{
+					set:    oldEntry.set,
+					rules:  rules,
+					pinned: makeSelection(oldEntry.set, rules, bal, nil, nil, routeGen),
+				}
+			}
+		}
+		return &routerState{routeGen: routeGen, ownRules: ownRules, sets: nextSets}
 	}
-	return s
+
+	var activeSet *ruleSet
+	if currentGlobal != nil {
+		activeSet = currentGlobal.set
+	}
+	activeRules := ownRules
+	if activeSet != nil {
+		activeRules = rulesFor(activeSet.name, prev.sets[activeSet.name].rules)
+	}
+	current := makeSelection(activeSet, activeRules, r.balancersOf(activeSet), currentGlobal, pol, routeGen)
+
+	var ownLatest *selection
+	if activeSet == nil && current.balancer != "" {
+		ownLatest = current
+	} else if prev.ownLatest != nil {
+		ownLatest = makeSelection(nil, ownRules, ownBalancers, prev.ownLatest, pol, routeGen)
+	}
+	ownPinned := makeSelection(nil, ownRules, ownBalancers, nil, pol, routeGen)
+
+	var nextSets map[string]*ruleSetState
+	if len(prev.sets) > 0 {
+		nextSets = make(map[string]*ruleSetState, len(prev.sets))
+		for name, oldEntry := range prev.sets {
+			rules := rulesFor(name, oldEntry.rules)
+			bal := *oldEntry.set.balancers.Load()
+			var latest *selection
+			if activeSet == oldEntry.set && current.balancer != "" {
+				latest = current
+			} else if oldEntry.latest != nil {
+				latest = makeSelection(oldEntry.set, rules, bal, oldEntry.latest, pol, routeGen)
+			}
+			nextSets[name] = &ruleSetState{
+				set:    oldEntry.set,
+				rules:  rules,
+				latest: latest,
+				pinned: makeSelection(oldEntry.set, rules, bal, nil, pol, routeGen),
+			}
+		}
+	}
+	return &routerState{
+		routeGen:  routeGen,
+		current:   current,
+		ownRules:  ownRules,
+		ownLatest: ownLatest,
+		ownPinned: ownPinned,
+		sets:      nextSets,
+	}
 }
 
-func refreshLatest(slot *atomic.Pointer[selection], set *ruleSet, cur *selection) {
-	latest := slot.Load()
-	if latest == nil {
-		return
+func (r *Router) commitRulesReloadLocked(prev *routerState, ownRules []*Rule, setRules map[string][]*Rule, bumpGen bool) {
+	routeGen := prev.routeGen
+	if bumpGen {
+		routeGen++
 	}
-	if cur.set == set && cur.recoverySeq == latest.recoverySeq && cur.balancer == latest.balancer && cur.member == latest.member {
-		slot.Store(cur)
-	} else {
-		slot.Store(snapshotForRuleSetLocked(set, latest, cur))
-	}
+	next := r.buildNextStateLocked(prev, ownRules, setRules, prev.current, prev.current, routeGen, prev.current != nil)
+	r.state.Store(next)
 }
 
-func (r *Router) refreshRuleSetSnapshotsLocked(cur *selection) {
-	if cur == nil {
+func (r *Router) refreshOverridesLocked() {
+	prev := r.loadState()
+	if prev.current == nil {
 		return
 	}
-	refreshLatest(&r.ownLatest, nil, cur)
-	r.ownPinned.Store(snapshotForRuleSetLocked(nil, nil, cur))
-	for _, set := range r.sets {
-		refreshLatest(&set.latest, set, cur)
-		set.pinned.Store(snapshotForRuleSetLocked(set, nil, cur))
-	}
-}
-
-func (r *Router) bumpRouteGenOnReloadLocked() {
-	routeGen := r.routeGen.Add(1)
-	prev := r.current.Load()
-	if prev == nil {
-		return
-	}
-	next := *prev
-	next.standby, next.routeGen = nil, routeGen
-	r.current.Store(&next)
-	r.refreshRuleSetSnapshotsLocked(&next)
+	next := r.buildNextStateLocked(prev, prev.ownRules, nil, prev.current, prev.current, prev.routeGen+1, true)
+	r.state.Store(next)
 }
 
 // publish makes member, reached by balancer under set, the global Recovery server in use while
 // preserving any installed policy group selections. Holds r.mu.
 func (r *Router) publish(set *ruleSet, balancer, member string) uint64 {
-	prev := r.current.Load()
+	prev := r.loadState()
 	seq := uint64(1)
-	if prev != nil {
-		seq = prev.recoverySeq + 1
+	if prev.current != nil {
+		seq = prev.current.recoverySeq + 1
 	}
-	chosen := &selection{
-		recoverySeq: seq, set: set, balancer: balancer, member: member,
-		routeGen: r.routeGen.Add(1),
-	}
-	chosen.copyPolicyFrom(prev)
 	var before *selection
 	client := r.dns
 	if set == nil {
-		before = r.ownLatest.Swap(chosen)
+		before = prev.ownLatest
 	} else {
-		before, client = set.latest.Swap(chosen), set.dns
-		if r.ownLatest.Load() == nil && chosen.hasPolicies {
-			r.ownPinned.Store(snapshotForRuleSetLocked(nil, nil, chosen))
-		}
+		before, client = prev.sets[set.name].latest, set.dns
 	}
-	r.current.Store(chosen)
+	global := &selection{recoverySeq: seq, set: set, balancer: balancer, member: member}
+	next := r.buildNextStateLocked(prev, prev.ownRules, nil, global, prev.current, prev.routeGen+1, true)
+	r.state.Store(next)
 	// What that set's DNS sends its name servers goes by this server from now: its connections to
 	// them made through the server before take no new query.
 	if before == nil || before.balancer != balancer || before.member != member {
@@ -286,14 +440,14 @@ func (r *Router) publish(set *ruleSet, balancer, member string) uint64 {
 }
 
 // pinnedOf is what the decision for ctx is made by: what the flow was pinned to where it entered
-// (Pin), or what is in use now.
-func (r *Router) pinnedOf(ctx routing.Context) *selection {
+// (Pin), or what is in use in st.
+func (r *Router) pinnedOf(ctx routing.Context, st *routerState) *selection {
 	if flow, ok := ctx.(interface{ GetPinned() any }); ok {
 		if chosen, ok := flow.GetPinned().(*selection); ok && chosen != nil {
 			return chosen
 		}
 	}
-	return r.current.Load()
+	return st.current
 }
 
 // routing.Pinned and routing.PolicyPinned implementations on *selection.
@@ -352,95 +506,65 @@ func (r *Router) Pin(ctx context.Context) context.Context {
 
 // Repin implements routing.Pinner.
 func (r *Router) Repin(ctx context.Context) context.Context {
-	chosen := r.current.Load()
+	st := r.loadState()
+	chosen := st.current
 	if name, bound := routing.RuleSetFromContext(ctx); bound {
-		chosen = r.latestOf(name, chosen)
+		chosen = st.latestOf(name)
 	}
 	if chosen == nil {
 		// A router with its own rules alone, before any move or policy install: as it ever was.
 		return ctx
 	}
-	_, _, client := r.content(chosen)
+	_, _, client := r.content(st, chosen, false)
 	return dns.ContextWithFlowClient(routing.ContextWithPinned(ctx, chosen), client)
 }
 
 // routing.Pinner and routing.PolicyPinner sequence/snapshot accessors on *Router.
 func (r *Router) Moves() uint64 {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		return chosen.recoverySeq
 	}
 	return 0
 }
 func (r *Router) RecoverySequence() uint64 { return r.Moves() }
 func (r *Router) PolicySequence() uint64 {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		return chosen.policySeq
 	}
 	return 0
 }
-func (r *Router) RouteGeneration() uint64 { return r.routeGen.Load() }
+func (r *Router) RouteGeneration() uint64 { return r.loadState().routeGen }
 func (r *Router) ManifestRevision() uint64 {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		return chosen.manifestRevision
 	}
 	return 0
 }
 func (r *Router) GroupGeneration(balancer string) (uint64, bool) {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		return chosen.GroupGeneration(balancer)
 	}
 	return 0, false
 }
 func (r *Router) PolicySelection(balancer string) (routing.PolicyGroupSnapshot, bool) {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		return chosen.PolicySelection(balancer)
 	}
 	return routing.PolicyGroupSnapshot{}, false
 }
 func (r *Router) Snapshot() routing.PolicyPinned {
-	if chosen := r.current.Load(); chosen != nil {
+	if chosen := r.loadState().current; chosen != nil {
 		return chosen
 	}
 	return nil
 }
 
-// latestOf is what the rule set named name sends itself by; inUse where the router does not
-// hold that set.
-func (r *Router) latestOf(name string, inUse *selection) *selection {
-	if name == "" {
-		if latest := r.ownLatest.Load(); latest != nil {
-			return latest
-		}
-		if inUse == nil || inUse.set == nil {
-			return inUse
-		}
-		if pinned := r.ownPinned.Load(); pinned != nil {
-			return pinned
-		}
-		// Its own rules have not been in use yet: their balancers choose for themselves.
-		return &selection{}
-	}
-	var set *ruleSet
-	if sets := r.setsByName.Load(); sets != nil {
-		set = (*sets)[name]
-	}
-	if set == nil {
-		return inUse
-	}
-	if latest := set.latest.Load(); latest != nil {
-		return latest
-	}
-	if pinned := set.pinned.Load(); pinned != nil {
-		return pinned
-	}
-	return &selection{set: set}
-}
-
 // everyRule is the rules of every set the router holds. Holds r.mu.
 func (r *Router) everyRule() []*Rule {
-	rules := *r.rules.Load()
-	for _, set := range r.sets {
-		rules = append(rules[:len(rules):len(rules)], *set.rules.Load()...)
+	st := r.loadState()
+	rules := st.ownRules
+	for _, entry := range st.sets {
+		rules = append(rules[:len(rules):len(rules)], entry.rules...)
 	}
 	return rules
 }
@@ -463,15 +587,15 @@ func balancerExistsIn(mapsList []map[string]*Balancer, tag string) bool {
 	return false
 }
 
-func (r *Router) isGlobalRecoveryBalancerLocked(tag string) bool {
-	if cur := r.current.Load(); cur != nil && cur.balancer == tag {
+func (r *Router) isGlobalRecoveryBalancerLocked(st *routerState, tag string) bool {
+	if st.current != nil && st.current.balancer == tag {
 		return true
 	}
-	if own := r.ownLatest.Load(); own != nil && own.balancer == tag {
+	if st.ownLatest != nil && st.ownLatest.balancer == tag {
 		return true
 	}
-	for _, set := range r.sets {
-		if latest := set.latest.Load(); latest != nil && latest.balancer == tag {
+	for _, entry := range st.sets {
+		if entry.latest != nil && entry.latest.balancer == tag {
 			return true
 		}
 	}
@@ -492,13 +616,14 @@ func (r *Router) recordGroupGenerationsLocked(policies map[string]policyChoice) 
 	}
 }
 
-func (r *Router) buildPolicyStateLocked(prev *selection, config PolicyConfig, balancers []map[string]*Balancer) (map[string]policyChoice, map[string]string, error) {
+func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, balancers []map[string]*Balancer) (map[string]policyChoice, map[string]string, error) {
 	if r.script != nil {
 		return nil, nil, errors.New("a routing script routes by itself: it has no policy groups")
 	}
 	if len(config.Groups) == 0 && config.BlockTag == "" {
 		return nil, nil, errors.New("a policy configuration requires a reserved block tag")
 	}
+	prev := st.current
 	policies := make(map[string]policyChoice, len(config.Groups))
 	for _, group := range config.Groups {
 		if group.Balancer == "" {
@@ -514,15 +639,15 @@ func (r *Router) buildPolicyStateLocked(prev *selection, config PolicyConfig, ba
 		if blockTag == "" {
 			return nil, nil, errors.New("policy group ", group.Balancer, " requires a reserved block tag")
 		}
-		if r.isGlobalRecoveryBalancerLocked(group.Balancer) {
+		if r.isGlobalRecoveryBalancerLocked(st, group.Balancer) {
 			return nil, nil, errors.New("policy group balancer ", group.Balancer, " collides with global recovery balancer")
 		}
 		if !balancerExistsIn(balancers, group.Balancer) {
 			return nil, nil, errors.New("cannot find policy balancer ", group.Balancer)
 		}
 		var members []string
+		seen := make(map[string]struct{}, len(group.Members))
 		if len(group.Members) > 0 {
-			seen := make(map[string]struct{}, len(group.Members))
 			members = make([]string, 0, len(group.Members))
 			for _, m := range group.Members {
 				if m == "" {
@@ -534,16 +659,18 @@ func (r *Router) buildPolicyStateLocked(prev *selection, config PolicyConfig, ba
 				seen[m] = struct{}{}
 				members = append(members, m)
 			}
-			if group.Member != "" {
-				if _, ok := seen[group.Member]; !ok {
-					return nil, nil, errors.New("initial member ", group.Member, " is not declared in policy group ", group.Balancer)
-				}
+		}
+		// Empty/nil Members means zero allowed members: only "" (blocked) is permitted.
+		if group.Member != "" {
+			if _, ok := seen[group.Member]; !ok {
+				return nil, nil, errors.New("initial member ", group.Member, " is not declared in policy group ", group.Balancer)
 			}
 		}
+		avail := group.Member != "" && r.policyMemberAvailable(group.Member)
 		gen := r.lastGroupGen[group.Balancer] + 1
 		if prev != nil {
 			if old, existed := prev.policies[group.Balancer]; existed {
-				if old.member == group.Member && old.blockTag == blockTag {
+				if old.member == group.Member && old.available == avail && old.blockTag == blockTag {
 					gen = old.generation
 				} else {
 					gen = max(old.generation, r.lastGroupGen[group.Balancer]) + 1
@@ -552,7 +679,7 @@ func (r *Router) buildPolicyStateLocked(prev *selection, config PolicyConfig, ba
 		}
 		policies[group.Balancer] = policyChoice{
 			balancer: group.Balancer, member: group.Member, blockTag: blockTag,
-			generation: gen, members: members,
+			generation: gen, available: avail, members: members,
 		}
 	}
 	var invalidated map[string]string
@@ -575,19 +702,19 @@ func (r *Router) buildPolicyStateLocked(prev *selection, config PolicyConfig, ba
 	return policies, invalidated, nil
 }
 
-func (r *Router) publishPolicySnapshotLocked(prev *selection, revision uint64, blockTag string, policies map[string]policyChoice, invalidated map[string]string) *selection {
-	chosen := &selection{
+func (r *Router) commitPolicyStateLocked(prev *routerState, ownRules []*Rule, setRules map[string][]*Rule, revision uint64, blockTag string, policies map[string]policyChoice, invalidated map[string]string) *selection {
+	policySeq := uint64(1)
+	if prev.current != nil {
+		policySeq = prev.current.policySeq + 1
+	}
+	pol := &selection{
 		hasPolicies: true, manifestRevision: revision, blockTag: blockTag,
-		policySeq: 1, routeGen: r.routeGen.Add(1), policies: policies, invalidated: invalidated,
+		policySeq: policySeq, policies: policies, invalidated: invalidated,
 	}
-	if prev != nil {
-		chosen.recoverySeq, chosen.set, chosen.balancer, chosen.member = prev.recoverySeq, prev.set, prev.balancer, prev.member
-		chosen.policySeq = prev.policySeq + 1
-	}
+	next := r.buildNextStateLocked(prev, ownRules, setRules, prev.current, pol, prev.routeGen+1, true)
 	r.recordGroupGenerationsLocked(policies)
-	r.current.Store(chosen)
-	r.refreshRuleSetSnapshotsLocked(chosen)
-	return chosen
+	r.state.Store(next)
+	return next.current
 }
 
 // InstallPolicyGroups atomically installs or updates the router's managed policy groups and
@@ -596,12 +723,12 @@ func (r *Router) publishPolicySnapshotLocked(prev *selection, revision uint64, b
 func (r *Router) InstallPolicyGroups(config PolicyConfig) (routing.PolicyPinned, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	prev := r.current.Load()
+	prev := r.loadState()
 	policies, invalidated, err := r.buildPolicyStateLocked(prev, config, r.allBalancersLocked())
 	if err != nil {
 		return nil, err
 	}
-	return r.publishPolicySnapshotLocked(prev, config.Revision, config.BlockTag, policies, invalidated), nil
+	return r.commitPolicyStateLocked(prev, prev.ownRules, nil, config.Revision, config.BlockTag, policies, invalidated), nil
 }
 
 // SelectPolicyGroup atomically updates one managed policy group's selected member ("" fails closed
@@ -617,21 +744,23 @@ func (r *Router) SelectPolicyGroup(balancer, member string) (routing.PolicyPinne
 func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routing.PolicyPinned, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	prev := r.current.Load()
-	if prev == nil || !prev.hasPolicies {
+	prev := r.loadState()
+	cur := prev.current
+	if cur == nil || !cur.hasPolicies {
 		return nil, errors.New("no policy groups installed")
 	}
 	if len(updates) == 0 {
-		return prev, nil
+		return cur, nil
 	}
 	seen := make(map[string]struct{}, len(updates))
+	avails := make([]bool, len(updates))
 	changed := false
-	for _, upd := range updates {
+	for i, upd := range updates {
 		if _, dup := seen[upd.Balancer]; dup {
 			return nil, errors.New("duplicate update for policy group ", upd.Balancer)
 		}
 		seen[upd.Balancer] = struct{}{}
-		old, ok := prev.policies[upd.Balancer]
+		old, ok := cur.policies[upd.Balancer]
 		if !ok {
 			return nil, errors.New("cannot find policy group ", upd.Balancer)
 		}
@@ -641,22 +770,62 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 		if !old.allows(upd.Member) {
 			return nil, errors.New("member ", upd.Member, " is not allowed in policy group ", upd.Balancer)
 		}
-		if old.member != upd.Member {
+		avail := upd.Member != "" && r.policyMemberAvailable(upd.Member)
+		avails[i] = avail
+		if old.member != upd.Member || old.available != avail {
 			changed = true
 		}
 	}
 	if !changed {
-		return prev, nil
+		return cur, nil
 	}
-	nextPolicies := maps.Clone(prev.policies)
-	for _, upd := range updates {
-		if choice := nextPolicies[upd.Balancer]; choice.member != upd.Member {
+	nextPolicies := maps.Clone(cur.policies)
+	for i, upd := range updates {
+		choice := nextPolicies[upd.Balancer]
+		if choice.member != upd.Member || choice.available != avails[i] {
 			choice.member = upd.Member
+			choice.available = avails[i]
 			choice.generation++
 			nextPolicies[upd.Balancer] = choice
 		}
 	}
-	return r.publishPolicySnapshotLocked(prev, prev.manifestRevision, prev.blockTag, nextPolicies, prev.invalidated), nil
+	return r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated), nil
+}
+
+// ReconcilePolicyAvailability atomically reconciles every managed policy group's effective
+// availability against r.ohm (for example after adding or removing an outbound handler). Groups
+// whose availability changed advance their groupGeneration along with policySequence and
+// routeGeneration; unaffected groups, recoverySequence, and DNS PathMoved stay untouched. When no
+// group's availability changed, the current snapshot is returned with no counter advanced.
+func (r *Router) ReconcilePolicyAvailability() (routing.PolicyPinned, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	prev := r.loadState()
+	cur := prev.current
+	if cur == nil || !cur.hasPolicies {
+		return nil, nil
+	}
+	changed := false
+	for _, old := range cur.policies {
+		avail := old.member != "" && r.policyMemberAvailable(old.member)
+		if avail != old.available {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return cur, nil
+	}
+	nextPolicies := maps.Clone(cur.policies)
+	for tag, choice := range nextPolicies {
+		avail := choice.member != "" && r.policyMemberAvailable(choice.member)
+		if avail != choice.available {
+			choice.available = avail
+			choice.generation++
+			nextPolicies[tag] = choice
+		}
+	}
+	return r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated), nil
 }
 
 // AdvancePolicySequence advances only F5 policySequence for non-routing group status events,
@@ -664,15 +833,16 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 func (r *Router) AdvancePolicySequence() (routing.PolicyPinned, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	prev := r.current.Load()
-	if prev == nil || !prev.hasPolicies {
+	prev := r.loadState()
+	cur := prev.current
+	if cur == nil || !cur.hasPolicies {
 		return nil, errors.New("no policy groups installed")
 	}
-	next := *prev
-	next.standby, next.policySeq = nil, prev.policySeq+1
-	r.current.Store(&next)
-	r.refreshRuleSetSnapshotsLocked(&next)
-	return &next, nil
+	pol := *cur
+	pol.policySeq = cur.policySeq + 1
+	next := r.buildNextStateLocked(prev, prev.ownRules, nil, cur, &pol, prev.routeGen, true)
+	r.state.Store(next)
+	return next.current, nil
 }
 
 // InstallRuleSet gives the router the rules of another tunnel, to route by when a move names
@@ -696,14 +866,21 @@ func (r *Router) InstallRuleSet(name string, config *Config, client dns.Client) 
 	}
 	set := &ruleSet{name: name, strategy: config.DomainStrategy, dns: client}
 	set.balancers.Store(&balancers)
-	set.rules.Store(&rules)
-	set.pinned.Store(snapshotForRuleSetLocked(set, nil, r.current.Load()))
 	if r.sets == nil {
 		r.sets = make(map[string]*ruleSet)
 	}
 	r.sets[name] = set
-	cloned := maps.Clone(r.sets)
-	r.setsByName.Store(&cloned)
+	prev := r.loadState()
+	nextSets := make(map[string]*ruleSetState, len(prev.sets)+1)
+	maps.Copy(nextSets, prev.sets)
+	nextSets[name] = &ruleSetState{
+		set:    set,
+		rules:  rules,
+		pinned: makeSelection(set, rules, balancers, nil, prev.current, prev.routeGen),
+	}
+	next := *prev
+	next.sets = nextSets
+	r.state.Store(&next)
 	r.holdOwnerPrefetch(r.everyRule())
 	return nil
 }
@@ -717,7 +894,7 @@ func (r *Router) Select(balancer, member, set string) (uint64, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if cur := r.current.Load(); cur != nil && cur.isManagedPolicy(balancer) {
+	if cur := r.loadState().current; cur != nil && cur.isManagedPolicy(balancer) {
 		return 0, errors.New("balancer ", balancer, " is managed by policy selection")
 	}
 	var target *ruleSet
@@ -738,7 +915,7 @@ func (r *Router) Select(balancer, member, set string) (uint64, error) {
 // Selected is the last global Recovery move: its number, the rule set in use ("" for the router's
 // own), and the balancer and the server it named. The number is 0 before the first global move.
 func (r *Router) Selected() (seq uint64, set, balancer, member string) {
-	chosen := r.current.Load()
+	chosen := r.loadState().current
 	if chosen == nil {
 		return 0, "", "", ""
 	}
@@ -772,6 +949,7 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 	if base.DomainStrategy != r.domainStrategy {
 		return errors.New("a reload does not change how names are resolved")
 	}
+	prev := r.loadState()
 	type staged struct {
 		set        *ruleSet
 		old, rules []*Rule
@@ -792,7 +970,7 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 		all = append(all, staged{set: set, old: old, rules: rules, balancers: balancers})
 		return nil
 	}
-	if err := stage(nil, base, *r.rules.Load()); err != nil {
+	if err := stage(nil, base, prev.ownRules); err != nil {
 		return discard(err)
 	}
 	for name, config := range sets {
@@ -806,7 +984,7 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 		if config.DomainStrategy != set.strategy || config.Script != "" {
 			return discard(errors.New("a reload does not change how names are resolved"))
 		}
-		if err := stage(set, config, *set.rules.Load()); err != nil {
+		if err := stage(set, config, prev.sets[name].rules); err != nil {
 			return discard(err)
 		}
 	}
@@ -814,11 +992,11 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 	for _, built := range all {
 		stagedBalancers = append(stagedBalancers, built.balancers)
 	}
-	prev := r.current.Load()
+	cur := prev.current
 	// The server in use is reached by a balancer: its rule set keeps that one.
-	if prev != nil && prev.balancer != "" {
+	if cur != nil && cur.balancer != "" {
 		for _, built := range all {
-			if _, kept := built.balancers[prev.balancer]; built.set == prev.set && !kept {
+			if _, kept := built.balancers[cur.balancer]; built.set == cur.set && !kept {
 				return discard(errors.New("the rules lose the balancer of the server in use"))
 			}
 		}
@@ -832,28 +1010,34 @@ func (r *Router) ReloadRuleSetsWithPolicy(base *Config, sets map[string]*Config,
 		if newPolicies, newInvalidated, err = r.buildPolicyStateLocked(prev, *policy, stagedBalancers); err != nil {
 			return discard(err)
 		}
-	} else if prev != nil && prev.hasPolicies {
-		for btag := range prev.policies {
+	} else if cur != nil && cur.hasPolicies {
+		for btag := range cur.policies {
 			if !balancerExistsIn(stagedBalancers, btag) {
 				return discard(errors.New("the rules lose the policy balancer ", btag))
 			}
 		}
 	}
+	var newOwnRules []*Rule
+	var newSetRules map[string][]*Rule
+	if len(r.sets) > 0 {
+		newSetRules = make(map[string][]*Rule, len(r.sets))
+	}
 	for _, built := range all {
 		if built.set == nil {
 			r.balancers.Store(&built.balancers)
 			r.rules.Store(&built.rules)
+			newOwnRules = built.rules
 		} else {
 			built.set.balancers.Store(&built.balancers)
-			built.set.rules.Store(&built.rules)
+			newSetRules[built.set.name] = built.rules
 		}
 	}
-	r.holdOwnerPrefetch(r.everyRule())
 	if policy != nil {
-		r.publishPolicySnapshotLocked(prev, policy.Revision, policy.BlockTag, newPolicies, newInvalidated)
+		r.commitPolicyStateLocked(prev, newOwnRules, newSetRules, policy.Revision, policy.BlockTag, newPolicies, newInvalidated)
 	} else {
-		r.bumpRouteGenOnReloadLocked()
+		r.commitRulesReloadLocked(prev, newOwnRules, newSetRules, true)
 	}
+	r.holdOwnerPrefetch(r.everyRule())
 	for _, built := range all {
 		closeWebhooks(built.old)
 	}
@@ -870,8 +1054,8 @@ func (r *Router) PinTo(ctx context.Context, balancer, member, set string) (conte
 		return ctx, errors.New("a check names a server")
 	}
 	r.mu.Lock()
-	inUse := r.current.Load()
-	if inUse != nil && inUse.isManagedPolicy(balancer) {
+	st := r.loadState()
+	if st.current != nil && st.current.isManagedPolicy(balancer) {
 		r.mu.Unlock()
 		return ctx, errors.New("balancer ", balancer, " is managed by policy selection")
 	}
@@ -882,17 +1066,16 @@ func (r *Router) PinTo(ctx context.Context, balancer, member, set string) (conte
 			return ctx, errors.New("cannot find the rule set ", set)
 		}
 	}
-	_, found := r.balancersOf(target)[balancer]
-	r.mu.Unlock()
+	balancers := r.balancersOf(target)
+	_, found := balancers[balancer]
 	if !found {
+		r.mu.Unlock()
 		return ctx, errors.New("cannot find tag")
 	}
-	chosen := &selection{set: target, balancer: balancer, member: member}
-	if inUse != nil {
-		chosen.routeGen = inUse.routeGen
-		chosen.copyPolicyFrom(inUse)
-	}
-	_, _, client := r.content(chosen)
+	global := &selection{set: target, balancer: balancer, member: member}
+	chosen := makeSelection(target, st.rulesOf(target), balancers, global, st.current, st.routeGen)
+	r.mu.Unlock()
+	_, _, client := r.content(st, chosen, false)
 	if standby, ok := client.(dns.StandbyClient); ok {
 		client = standby.Standby()
 		chosen.standby = client
