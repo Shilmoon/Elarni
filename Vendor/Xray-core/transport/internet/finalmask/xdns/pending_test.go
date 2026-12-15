@@ -17,12 +17,17 @@ type fakeResolver struct {
 	addr *net.UDPAddr
 	mu   sync.Mutex
 	sent [][]byte
-	// at has the time of each send; a send waits for gate, when there is one, or for Close
+	// at has the time of each send; a send waits for gate, when there is one, or for Close, as for a socket,
+	// before the question takes its turn to leave
 	at   []time.Time
 	gate chan struct{}
-	// entered has, by the clock now, when each send began, which is when the client let its question go
-	entered []time.Time
-	now     func() time.Time
+	// wrote has, by the clock now, when each question was sent, right after its turn to leave
+	wrote []time.Time
+	now   func() time.Time
+	// fail, when there is one, tells of each send, by its number, whether it fails, and whether the question
+	// takes its turn to leave before that
+	fail    func(n int) (err error, departed bool)
+	calls   int
 	answers chan []byte
 	closeCh chan struct{}
 	once    sync.Once
@@ -43,22 +48,35 @@ func (f *fakeResolver) Read(p []byte) (int, error) {
 	}
 }
 
-func (f *fakeResolver) Send(p []byte, _ time.Time) error {
-	if f.now != nil {
-		f.mu.Lock()
-		f.entered = append(f.entered, f.now())
-		f.mu.Unlock()
-	}
+func (f *fakeResolver) Send(p []byte, _ time.Time, depart func() error) error {
+	f.mu.Lock()
+	n := f.calls
+	f.calls++
+	f.mu.Unlock()
 	if f.gate != nil {
 		select {
 		case <-f.gate:
 		case <-f.closeCh:
 		}
 	}
+	if f.fail != nil {
+		if err, departed := f.fail(n); err != nil {
+			if departed {
+				_ = depart()
+			}
+			return err
+		}
+	}
+	if err := depart(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent = append(f.sent, append([]byte(nil), p...))
 	f.at = append(f.at, time.Now())
+	if f.now != nil {
+		f.wrote = append(f.wrote, f.now())
+	}
 	return nil
 }
 

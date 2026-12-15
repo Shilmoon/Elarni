@@ -168,11 +168,17 @@ func (r *UDPResolver) Read(p []byte) (n int, err error) {
 	return 0, io.ErrClosedPipe
 }
 
-func (r *UDPResolver) Send(p []byte, deadline time.Time) error {
+// Send has the query take its turn to leave when the socket is there, after a redial too, so that the write
+// is what keeps the rate, and writes it by deadline or not at all (Elarni).
+func (r *UDPResolver) Send(p []byte, deadline time.Time, depart func() error) error {
 	conn, udpAddr, err := r.socket(deadline)
 	if err != nil {
 		return err
 	}
+	if err := leave(deadline, depart); err != nil {
+		return err
+	}
+	_ = conn.SetWriteDeadline(deadline)
 	_, err = conn.WriteTo(p, udpAddr)
 	return err
 }

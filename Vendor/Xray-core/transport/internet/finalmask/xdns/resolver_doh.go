@@ -284,24 +284,27 @@ func (r *DOHResolver) Read(p []byte) (n int, err error) {
 	return 0, io.ErrClosedPipe
 }
 
-func (r *DOHResolver) Send(p []byte, deadline time.Time) error {
+// Send has the query take its turn to leave before a worker takes it. Elarni: with every worker busy the query
+// waits until deadline and no longer, and is dropped then; one that a worker takes late may leave next to the
+// query after it, which had its turn meanwhile.
+func (r *DOHResolver) Send(p []byte, deadline time.Time, depart func() error) error {
+	if r.closed() {
+		return io.ErrClosedPipe
+	}
+	if err := leave(deadline, depart); err != nil {
+		return err
+	}
+	b := make([]byte, len(p))
+	copy(b, p)
+	expired, stop := expiry(deadline)
+	defer stop()
 	select {
 	case <-r.closeCh:
 		return io.ErrClosedPipe
-	default:
-		b := make([]byte, len(p))
-		copy(b, p)
-		// Elarni: with every worker busy the query waits until deadline and no longer, and is dropped then
-		expired, stop := expiry(deadline)
-		defer stop()
-		select {
-		case <-r.closeCh:
-			return io.ErrClosedPipe
-		case <-expired:
-			return errSendDeadline
-		case r.sendCh <- b:
-			return nil
-		}
+	case <-expired:
+		return errSendDeadline
+	case r.sendCh <- b:
+		return nil
 	}
 }
 

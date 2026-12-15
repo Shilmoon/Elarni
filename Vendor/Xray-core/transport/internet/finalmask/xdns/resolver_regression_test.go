@@ -109,10 +109,13 @@ type enteredResolver struct {
 	entered chan struct{}
 }
 
-func (r *enteredResolver) Send(p []byte, deadline time.Time) error {
+func (r *enteredResolver) Send(p []byte, deadline time.Time, depart func() error) error {
 	r.entered <- struct{}{}
-	return r.Resolver.Send(p, deadline)
+	return r.Resolver.Send(p, deadline, depart)
 }
+
+// atOnce is the turn to leave of a query that no account holds back.
+func atOnce() error { return nil }
 
 // closeEndsABlockedWrite has the one worker of resolver wait for an answer that never comes and blocks the
 // send of a second write on it, with a third write queued behind. The writes themselves did not wait. The
@@ -170,11 +173,11 @@ func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan stru
 	if _, err := c.WriteTo([]byte("late"), nil); err != io.ErrClosedPipe {
 		t.Fatalf("a write after Close returned %v, want %v", err, io.ErrClosedPipe)
 	}
-	if s := a.stats(); s.inFlight != 2 || s.clients != 1 || s.reserved != 7 || s.released != 5 {
+	if s := a.stats(); s.queued != 0 || s.inFlight != 2 || s.clients != 1 || s.reserved != 7 || s.released != 5 {
 		t.Fatalf("after Close: %+v, want 5 of 7 credits back, the two of the other client out, and that client", s)
 	}
 	other.Close()
-	if s := a.stats(); s.inFlight != 0 || s.clients != 0 || s.released != 7 {
+	if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.clients != 0 || s.released != 7 {
 		t.Fatalf("after Close of both clients: %+v, want no question unanswered and no client", s)
 	}
 }
@@ -220,7 +223,7 @@ func TestQuestionThatDidNotLeaveReturnsItsCredit(t *testing.T) {
 				if k%2 == 0 {
 					eventually(t, "the questions that were not sent keep their credits", func() bool {
 						s := a.stats()
-						return s.dispatched == uint64(k) && s.inFlight == 0
+						return s.queued == 0 && s.inFlight == 0
 					})
 				}
 				if _, err := c.WriteTo([]byte("ping"), nil); err != nil {
@@ -228,7 +231,7 @@ func TestQuestionThatDidNotLeaveReturnsItsCredit(t *testing.T) {
 				}
 			}
 			c.Close()
-			if s := a.stats(); s.inFlight != 0 || s.reserved != 6 || s.released != 6 {
+			if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.reserved != 6 || s.released != 6 {
 				t.Fatalf("after Close: %+v, want 6 credits taken and returned", s)
 			}
 		})
@@ -277,29 +280,42 @@ func TestClientCloseEndsAWriteBlockedOnABusyDOHResolver(t *testing.T) {
 	closeEndsABlockedWrite(t, resolver, queried)
 }
 
-// A resolver whose workers are busy takes a query until its deadline and no longer, and none after Close.
-func TestBusyResolverTakesNoQueryAfterItsDeadline(t *testing.T) {
+// A resolver takes no query whose deadline has passed, with a worker that waits for one either; one whose
+// workers are busy takes a query until its deadline and no longer; and none takes one after Close.
+func TestResolverTakesNoQueryAfterItsDeadline(t *testing.T) {
 	for name, busy := range busyResolvers {
 		t.Run(name, func(t *testing.T) {
 			resolver, queried := busy(t)
-			if err := resolver.Send([]byte("held"), time.Time{}); err != nil {
+			time.Sleep(10 * time.Millisecond) // the worker has started and waits for a query
+			for range 20 {
+				if err := resolver.Send([]byte("expired"), time.Now().Add(-time.Second), atOnce); err != errSendDeadline {
+					t.Fatalf("a query past its deadline, with a worker that waits for one, returned %v, want %v", err, errSendDeadline)
+				}
+			}
+			if err := resolver.Send([]byte("held"), time.Time{}, atOnce); err != nil {
 				t.Fatal(err)
 			}
 			await(t, queried, "the first query never reached the server")
-			if err := resolver.Send([]byte("late"), time.Now().Add(10*time.Millisecond)); err != errSendDeadline {
+			if err := resolver.Send([]byte("late"), time.Now().Add(10*time.Millisecond), atOnce); err != errSendDeadline {
 				t.Fatalf("a query to a busy resolver returned %v, want %v", err, errSendDeadline)
 			}
 			resolver.Close()
-			if err := resolver.Send([]byte("after Close"), time.Time{}); err != io.ErrClosedPipe || len(queried) != 0 {
+			if err := resolver.Send([]byte("after Close"), time.Time{}, atOnce); err != io.ErrClosedPipe || len(queried) != 0 {
 				t.Fatalf("a query after Close returned %v, and %d more queries reached the server", err, len(queried))
 			}
 		})
 	}
 }
 
-// A UDP resolver tells of a query that did not leave: without a socket after a redial that failed, when a
-// redial outlasts the deadline, when the write fails, and after Close.
+// A UDP resolver tells of a query that did not leave: past its deadline, without a socket after a redial that
+// failed, when a redial outlasts the deadline, when the write fails, and after Close. The query takes its turn
+// to leave only when all that is left is the write.
 func TestUDPResolverTellsOfAQueryThatDidNotLeave(t *testing.T) {
+	turns := 0
+	turn := func() error {
+		turns++
+		return nil
+	}
 	first := newNotedPacketConn()
 	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
 	release := make(chan struct{})
@@ -318,20 +334,26 @@ func TestUDPResolverTellsOfAQueryThatDidNotLeave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := resolver.Send([]byte("query"), time.Now().Add(-time.Second), turn); err != errSendDeadline || len(first.wrote) != 0 {
+		t.Fatalf("a query past its deadline returned %v and %d were written, want %v and none", err, len(first.wrote), errSendDeadline)
+	}
 	first.die(t)
-	if err := resolver.Send([]byte("query"), time.Time{}); err != errNoSocket {
+	if err := resolver.Send([]byte("query"), time.Time{}, turn); err != errNoSocket {
 		t.Fatalf("a query after a redial that failed returned %v, want %v", err, errNoSocket)
 	}
-	if err := resolver.Send([]byte("query"), time.Now().Add(10*time.Millisecond)); err != errSendDeadline {
+	if err := resolver.Send([]byte("query"), time.Now().Add(10*time.Millisecond), turn); err != errSendDeadline {
 		t.Fatalf("a query during a redial that outlasts its deadline returned %v, want %v", err, errSendDeadline)
 	}
+	if turns != 0 {
+		t.Fatalf("%d queries that had no socket, or no time, took their turn to leave", turns)
+	}
 	close(release)
-	if err := resolver.Send([]byte("query"), time.Time{}); err == nil || err.Error() != "refused" {
+	if err := resolver.Send([]byte("query"), time.Time{}, turn); err == nil || err.Error() != "refused" {
 		t.Fatalf("a query whose write failed returned %v, want the error of the write", err)
 	}
 	resolver.Close()
-	if err := resolver.Send([]byte("query"), time.Time{}); err != io.ErrClosedPipe {
-		t.Fatalf("a query after Close returned %v, want %v", err, io.ErrClosedPipe)
+	if err := resolver.Send([]byte("query"), time.Time{}, turn); err != io.ErrClosedPipe || turns != 1 {
+		t.Fatalf("a query after Close returned %v, want %v, and %d queries took their turn, want the one that was written", err, io.ErrClosedPipe, turns)
 	}
 }
 
@@ -400,7 +422,7 @@ func TestUDPResolverCloseDoesNotWaitForARedial(t *testing.T) {
 	first.die(t)
 	sent := make(chan struct{})
 	go func() {
-		resolver.Send([]byte("query"), time.Time{})
+		resolver.Send([]byte("query"), time.Time{}, atOnce)
 		close(sent)
 	}()
 	await(t, dialing, "a send on a dead socket did not redial")
@@ -508,7 +530,7 @@ func TestUDPResolverRedialsADeadSocket(t *testing.T) {
 		}
 	}()
 	first.die(t)
-	resolver.Send([]byte("query"), time.Time{})
+	resolver.Send([]byte("query"), time.Time{}, atOnce)
 	await(t, second.wrote, "the query did not go out on the new socket")
 	close(stop)
 	<-stopped

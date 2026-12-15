@@ -60,7 +60,7 @@ func TestDOHResolverClosesThePacketConnOfAFailedHTTP3Dial(t *testing.T) {
 	}
 	defer resolver.Close()
 
-	resolver.Send([]byte("query"), time.Time{})
+	resolver.Send([]byte("query"), time.Time{}, atOnce)
 	select {
 	case <-conn.closed:
 	case <-time.After(5 * time.Second):

@@ -63,7 +63,7 @@ func TestTCPResolverFramesQueriesAndAnswersEach(t *testing.T) {
 	queries := []string{"first query", "second query", "third query"}
 	go func() {
 		for _, q := range queries {
-			resolver.Send([]byte(q), time.Time{})
+			resolver.Send([]byte(q), time.Time{}, atOnce)
 		}
 	}()
 	answers := make(chan string)
@@ -200,7 +200,7 @@ func TestTCPResolverCloseEndsAWorkerWaitingForAnAnswer(t *testing.T) {
 		_, err := resolver.Read(make([]byte, 4096))
 		read <- err
 	}()
-	resolver.Send([]byte("a query that gets no answer"), time.Time{})
+	resolver.Send([]byte("a query that gets no answer"), time.Time{}, atOnce)
 	await(t, server.queried, "the query never reached the server")
 
 	closed := make(chan struct{})
@@ -243,9 +243,9 @@ func TestTCPResolverWorkerGivesUpOnAnAnswerThatNeverComes(t *testing.T) {
 		}
 	}()
 
-	resolver.Send([]byte("dropped"), time.Time{})
+	resolver.Send([]byte("dropped"), time.Time{}, atOnce)
 	await(t, server.queried, "the first query never reached the server")
-	go resolver.Send([]byte("answered"), time.Time{})
+	go resolver.Send([]byte("answered"), time.Time{}, atOnce)
 	select {
 	case a := <-answers:
 		if a != "answered" {

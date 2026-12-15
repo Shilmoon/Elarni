@@ -6,7 +6,6 @@ import (
 	"math"
 	mrand "math/rand"
 	"runtime"
-	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,23 +34,29 @@ func reserver(endpoints ...string) *xdnsClient {
 	return &xdnsClient{endpoints: endpoints, resolverSends: make([]atomic.Uint32, len(endpoints))}
 }
 
-// one reserves a question and returns how long after the clock its slot is, or -1 when it is refused.
-func one(a *account, c *xdnsClient, cl class) time.Duration {
-	tickets, ok := a.reserve(c, 1, cl)
-	if !ok {
-		return -1
+// one has the account admit a question of c, and tells whether it did.
+func one(a *account, c *xdnsClient, cl class) bool {
+	_, ok := a.reserve(c, 1, cl)
+	return ok
+}
+
+// leaves has a queued question to endpoint leave as soon as the account lets it, as a pacer that is never
+// late does, and returns how long after the start of the account that is.
+func leaves(a *account, clock *testClock, endpoint string) time.Duration {
+	for wait := a.depart(endpoint); wait > 0; wait = a.depart(endpoint) {
+		clock.advance(wait)
 	}
-	return tickets[0].slot.Sub(a.now())
+	return clock.now().Sub(accountStart)
 }
 
 // state prints all that a reservation changes.
 func state(a *account, c *xdnsClient) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	s := fmt.Sprint(a.tat, a.inFlight, c.resolverIndex.Load())
+	s := fmt.Sprint(a.next, a.queued, a.inFlight, c.resolverIndex.Load())
 	for i, endpoint := range c.endpoints {
 		if e := a.endpoints[endpoint]; e != nil {
-			s += fmt.Sprint(" ", e.tat, e.inFlight)
+			s += fmt.Sprint(" ", e.next, e.queued, e.inFlight)
 		}
 		s += fmt.Sprint(" ", c.resolverSends[i].Load())
 	}
@@ -61,28 +66,26 @@ func state(a *account, c *xdnsClient) string {
 func TestAccountSpacesQuestions(t *testing.T) {
 	for _, burst := range []int{1, 4} {
 		for _, together := range []bool{false, true} {
-			a, _ := testAccount(paced(100, burst))
+			a, clock := testAccount(paced(100, burst))
 			c := reserver(resolverA)
-			var tickets []ticket
 			if together {
-				tickets, _ = a.reserve(c, 20, control)
+				a.reserve(c, 20, control)
 			} else {
 				for range 20 {
-					one, _ := a.reserve(c, 1, control)
-					tickets = append(tickets, one...)
+					one(a, c, control)
 				}
 			}
-			if len(tickets) != 20 {
-				t.Fatalf("burst %d: %d of 20 questions admitted", burst, len(tickets))
+			if s := a.stats(); s.reserved != 20 || s.queued != 20 || s.inFlight != 20 || s.refused != 0 {
+				t.Fatalf("burst %d: %+v after 20 questions", burst, s)
 			}
-			for k, ticket := range tickets {
+			for k := range 20 {
 				want := time.Duration(max(0, k-burst+1)) * 10 * time.Millisecond
-				if got := ticket.slot.Sub(accountStart); got != want {
-					t.Errorf("burst %d, together %v: question %d goes after %v, want %v", burst, together, k, got, want)
+				if got := leaves(a, clock, resolverA); got != want {
+					t.Errorf("burst %d, together %v: question %d leaves after %v, want %v", burst, together, k, got, want)
 				}
 			}
-			if s := a.stats(); s.reserved != 20 || s.inFlight != 20 || s.refused != 0 {
-				t.Errorf("burst %d: %+v after 20 questions", burst, s)
+			if s := a.stats(); s.queued != 0 || s.inFlight != 20 || s.dispatched != 20 {
+				t.Errorf("burst %d: %+v after the 20 questions left", burst, s)
 			}
 		}
 	}
@@ -93,7 +96,7 @@ func TestAccountRefusalChangesNothing(t *testing.T) {
 	l.InFlight, l.EndpointInFlight = 80, 60
 	a, _ := testAccount(l)
 	c := reserver(resolverA, resolverB)
-	if _, ok := a.reserve(c, 50, data); !ok { // slots 0, 0, 10, ... 480 ms
+	if _, ok := a.reserve(c, 50, data); !ok { // the last one behind 49 others, 490 ms of sending
 		t.Fatal("50 questions refused")
 	}
 	before := state(a, c)
@@ -101,7 +104,7 @@ func TestAccountRefusalChangesNothing(t *testing.T) {
 		n   int
 		cl  class
 		why string
-	}{{31, control, "over the unanswered cap"}, {28, data, "past the wait of a data question"}} {
+	}{{31, control, "over the unanswered cap"}, {27, data, "past the wait of a data question"}} {
 		if tickets, ok := a.reserve(c, tc.n, tc.cl); ok || tickets != nil {
 			t.Fatalf("%d more questions admitted, %s", tc.n, tc.why)
 		}
@@ -109,11 +112,11 @@ func TestAccountRefusalChangesNothing(t *testing.T) {
 			t.Fatalf("a refusal of %d questions changed the account:\n%s\n%s", tc.n, before, after)
 		}
 	}
-	if s := a.stats(); s.reserved != 50 || s.refused != 59 || s.inFlight != 50 {
-		t.Errorf("%+v, want 50 reserved, 59 refused, 50 unanswered", s)
+	if s := a.stats(); s.reserved != 50 || s.refused != 58 || s.queued != 50 || s.inFlight != 50 {
+		t.Errorf("%+v, want 50 reserved, 58 refused, 50 queued and unanswered", s)
 	}
-	if _, ok := a.reserve(c, 27, data); !ok || state(a, c) == before {
-		t.Fatal("27 more questions, which fit, refused")
+	if _, ok := a.reserve(c, 26, data); !ok || state(a, c) == before {
+		t.Fatal("26 more questions, which fit, refused")
 	}
 }
 
@@ -122,46 +125,60 @@ func TestAccountKeepsTheLastQuarterForControl(t *testing.T) {
 	a, clock := testAccount(paced(100, 1))
 	c := reserver(resolverA)
 	count := func(cl class) (n int) {
-		for one(a, c, cl) >= 0 {
+		for one(a, c, cl) {
 			n++
 		}
 		return n
 	}
-	if n := count(data); n != 76 { // slots 0, 10, ... 750 ms
+	if n := count(data); n != 76 { // behind 0, 1, ... 75 others: 750 ms of sending
 		t.Fatalf("%d data questions admitted, want 76", n)
 	}
-	if n := count(control); n != 25 { // slots 760 ... 1000 ms
+	if n := count(control); n != 25 { // behind 76 ... 100 others
 		t.Fatalf("%d control questions admitted after the data, want 25", n)
 	}
+	// time alone makes no room: a question has to leave
 	clock.advance(10 * time.Millisecond)
-	if d := one(a, c, data); d != -1 {
-		t.Errorf("a data question admitted %v ahead", d)
+	if one(a, c, control) {
+		t.Error("a control question admitted behind 101 others")
 	}
-	if d := one(a, c, control); d != time.Second {
-		t.Errorf("a control question goes after %v, want 1s", d)
+	if leaves(a, clock, resolverA); one(a, c, control) {
+		t.Error("a control question admitted behind 100 others right after one left")
+	}
+	clock.advance(10 * time.Millisecond)
+	if one(a, c, data) || !one(a, c, control) {
+		t.Error("behind 100 others whose turn has come a data question is admitted, or a control question is not")
 	}
 }
 
 func TestAccountSharesAResolverBetweenClients(t *testing.T) {
 	l := paced(1000, 1)
 	l.EndpointRate, l.EndpointInFlight = 100, 3
-	a, _ := testAccount(l)
+	a, clock := testAccount(l)
 	first, second, other := reserver(resolverA), reserver(resolverA), reserver(resolverB)
-	for k, c := range []*xdnsClient{first, second, first} {
-		if d, want := one(a, c, control), time.Duration(k)*10*time.Millisecond; d != want {
-			t.Fatalf("question %d to the shared resolver goes after %v, want %v", k, d, want)
-		}
+	if !one(a, first, control) || !one(a, second, control) || !one(a, first, control) {
+		t.Fatal("three questions to the shared resolver refused")
 	}
-	if d := one(a, second, control); d != -1 {
+	if one(a, second, control) {
 		t.Fatal("a fourth unanswered question to a resolver that takes three")
 	}
 	// the other resolver has its own bucket and cap, under the total rate
-	if d := one(a, other, control); d != 21*time.Millisecond {
-		t.Fatalf("the question to the other resolver goes after %v, want 21ms", d)
+	if !one(a, other, control) {
+		t.Fatal("a question to the other resolver refused")
+	}
+	for k, want := range []time.Duration{0, 10 * time.Millisecond, 20 * time.Millisecond} {
+		if d := leaves(a, clock, resolverA); d != want {
+			t.Fatalf("question %d to the shared resolver leaves after %v, want %v", k, d, want)
+		}
+	}
+	if d := leaves(a, clock, resolverB); d != 21*time.Millisecond {
+		t.Fatalf("the question to the other resolver leaves after %v, want 21ms", d)
 	}
 	a.release(resolverA, 1)
-	if d := one(a, second, control); d != 30*time.Millisecond {
-		t.Fatalf("after an answer the shared resolver's next question goes after %v, want 30ms", d)
+	if !one(a, second, control) {
+		t.Fatal("a question to the shared resolver refused after an answer")
+	}
+	if d := leaves(a, clock, resolverA); d != 30*time.Millisecond {
+		t.Fatalf("after an answer the shared resolver's next question leaves after %v, want 30ms", d)
 	}
 }
 
@@ -178,7 +195,7 @@ func TestAccountCapsUnansweredQuestionsInTotal(t *testing.T) {
 	if !ok || tickets[0].resolver != 1 || c.resolverSends[0].Load() != 0 || c.resolverSends[1].Load() != 1 {
 		t.Fatalf("%v %v: the question did not go to the resolver with room", tickets, ok)
 	}
-	if d := one(a, c, control); d != -1 {
+	if one(a, c, control) {
 		t.Fatal("a fifth unanswered question under a total of four")
 	}
 	a.release(resolverA, 2)
@@ -200,14 +217,16 @@ func TestAccountNeverCountsBelowZero(t *testing.T) {
 	a.release(resolverA, 2)
 	a.release(resolverA, 5)
 	a.release(resolverB, 1)
+	a.unqueue(resolverA, 5)
+	a.unqueue(resolverB, 1)
 	a.dismiss()
-	if s := a.stats(); s.inFlight != 0 || s.released != 3 || s.clients != 0 {
-		t.Fatalf("%+v, want nothing unanswered, 3 released and no clients", s)
+	if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.released != 3 || s.clients != 0 {
+		t.Fatalf("%+v, want nothing queued or unanswered, 3 released and no clients", s)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if e := a.endpoints[resolverA]; e.inFlight != 0 {
-		t.Fatalf("%d questions unanswered at the resolver", e.inFlight)
+	if e := a.endpoints[resolverA]; e.queued != 0 || e.inFlight != 0 {
+		t.Fatalf("%d questions queued and %d unanswered at the resolver", e.queued, e.inFlight)
 	}
 }
 
@@ -215,10 +234,15 @@ func TestAccountGivesOnlyItsBurstAfterIdle(t *testing.T) {
 	a, clock := testAccount(paced(100, 4))
 	c := reserver(resolverA)
 	a.reserve(c, 30, control)
+	for range 30 {
+		leaves(a, clock, resolverA)
+	}
 	clock.advance(10 * time.Second)
+	idle := clock.now().Sub(accountStart)
+	a.reserve(c, 10, control)
 	for k := range 10 {
-		if d, want := one(a, c, control), time.Duration(max(0, k-3))*10*time.Millisecond; d != want {
-			t.Fatalf("question %d after the idle time goes after %v, want %v", k, d, want)
+		if d, want := leaves(a, clock, resolverA)-idle, time.Duration(max(0, k-3))*10*time.Millisecond; d != want {
+			t.Fatalf("question %d after the idle time leaves after %v, want %v", k, d, want)
 		}
 	}
 }
@@ -266,53 +290,83 @@ func TestAccountAdmitsClientsUpToItsCap(t *testing.T) {
 	third.Close()
 }
 
-// Whatever is reserved, by whom and when: any interval has at most burst + floor(rate x interval) slots, in
-// total and at each resolver, and no question waits longer than MaxWait.
+// Whatever is admitted, by whom and when, and whenever the questions ask to leave: any interval has at most
+// burst + floor(rate x interval) departures, in total and at each resolver, and the questions queued are no
+// more than leave within MaxWait at the rate.
 func TestAccountBoundsEveryInterval(t *testing.T) {
 	for seed := range int64(6) {
 		r := mrand.New(mrand.NewSource(seed))
 		l := paced([]float64{7, 50, 100, 333}[r.Intn(4)], 1+r.Intn(5))
 		l.EndpointRate, l.EndpointBurst = l.Rate/float64(1+r.Intn(3)), 1+r.Intn(l.Burst)
 		a, clock := testAccount(l)
+		interval, _ := spacing(l.Rate, l.Burst)
 		endpoints := []string{resolverA, resolverB, "tcp:192.0.2.55:53"}
 		clients := []*xdnsClient{reserver(endpoints...), reserver(endpoints[1:]...), reserver(endpoints[0])}
-		slots := map[string][]time.Time{}
+		left := map[string][]time.Time{}
+		var queue []string
 		for range 1500 {
 			c := clients[r.Intn(len(clients))]
-			now := clock.now()
 			tickets, _ := a.reserve(c, 1+r.Intn(12), class(r.Intn(2)))
 			for _, ticket := range tickets {
-				if ticket.slot.Before(now) || ticket.slot.After(now.Add(l.MaxWait)) {
-					t.Fatalf("seed %d: a slot %v after its reservation", seed, ticket.slot.Sub(now))
-				}
-				slots[""] = append(slots[""], ticket.slot)
-				slots[c.endpoints[ticket.resolver]] = append(slots[c.endpoints[ticket.resolver]], ticket.slot)
+				queue = append(queue, c.endpoints[ticket.resolver])
+			}
+			if s := a.stats(); s.queued != len(queue) || time.Duration(s.queued-1)*interval > l.MaxWait {
+				t.Fatalf("seed %d: %d questions queued, the account has %d, with a wait of %v at %v apart", seed, len(queue), s.queued, l.MaxWait, interval)
 			}
 			if r.Intn(3) > 0 {
 				clock.advance(time.Duration(r.Intn(40)) * time.Millisecond)
 			} else if r.Intn(20) == 0 {
 				clock.advance(time.Duration(r.Intn(5)) * time.Second)
 			}
+			// the pacer comes when it comes, and sends what may leave then
+			for len(queue) > 0 && a.depart(queue[0]) == 0 {
+				left[""] = append(left[""], clock.now())
+				left[queue[0]] = append(left[queue[0]], clock.now())
+				a.release(queue[0], 1)
+				queue = queue[1:]
+			}
 		}
-		for endpoint, at := range slots {
-			rate, burst := l.EndpointRate, l.EndpointBurst
+		for endpoint, at := range left {
 			if endpoint == "" {
-				rate, burst = l.Rate, l.Burst
-			}
-			slices.SortFunc(at, time.Time.Compare)
-			// slots i..j are at most burst + rate x (at[j] - at[i]) for every i <= j, which is to say that
-			// f(j) - f(i) <= burst - 1 for f(k) = k - rate x at[k]
-			lowest := math.Inf(1)
-			for k, slot := range at {
-				f := float64(k) - rate*slot.Sub(accountStart).Seconds()
-				if lowest = min(lowest, f); f-lowest > float64(burst-1)+1e-6 {
-					t.Fatalf("seed %d, %q at %v/s burst %d: slot %d of %d is %.3f questions over the bound", seed, endpoint, rate, burst, k, len(at), f-lowest-float64(burst-1))
-				}
+				requireRate(t, fmt.Sprint("seed ", seed, ", all questions"), at, l.Rate, l.Burst)
+			} else {
+				requireRate(t, fmt.Sprint("seed ", seed, ", ", endpoint), at, l.EndpointRate, l.EndpointBurst)
 			}
 		}
-		if len(slots[""]) < 100 {
-			t.Fatalf("seed %d: only %d questions admitted", seed, len(slots[""]))
+		if len(left[""]) < 100 {
+			t.Fatalf("seed %d: only %d questions left", seed, len(left[""]))
 		}
+	}
+}
+
+// A pacer that is 30% late at every question, under writes at the full rate: the account refuses writes, the
+// queue stays within MaxWait of sending, and no question waits until it expires.
+func TestLateDeparturesGrowNoBacklog(t *testing.T) {
+	l := paced(100, 1)
+	a, clock := testAccount(l)
+	c := reserver(resolverA)
+	var admitted []time.Time
+	wake := 0
+	for ms := 0; ms < 60_000; ms++ {
+		now := clock.now()
+		if len(admitted) > 0 && ms >= wake && a.depart(resolverA) == 0 {
+			if waited := now.Sub(admitted[0]); waited >= pendingTTL {
+				t.Fatalf("after %d ms a question left %v after it was admitted: it had expired", ms, waited)
+			}
+			admitted = admitted[1:]
+			a.release(resolverA, 1)
+			wake = ms + 13
+		}
+		if ms%10 == 0 && one(a, c, control) {
+			admitted = append(admitted, now)
+		}
+		if s := a.stats(); s.queued != len(admitted) || time.Duration(s.queued-1)*10*time.Millisecond > l.MaxWait {
+			t.Fatalf("after %d ms %d questions are queued, the account has %d, with a wait of %v at most", ms, len(admitted), s.queued, l.MaxWait)
+		}
+		clock.advance(time.Millisecond)
+	}
+	if s := a.stats(); s.refused == 0 || s.dispatched < 4000 {
+		t.Fatalf("%+v: want writes refused, and the questions that a late pacer can send sent", s)
 	}
 }
 
@@ -325,8 +379,8 @@ func TestAccountKeepsTheSlowestRateItAccepts(t *testing.T) {
 	}
 	a, _ := testAccount(hourly)
 	c := reserver(resolverA)
-	if first, second := one(a, c, control), one(a, c, control); first != 0 || second != time.Hour {
-		t.Fatalf("at one question an hour the slots are %v and %v ahead, want 0 and 1h", first, second)
+	if !one(a, c, control) || !one(a, c, control) || a.depart(resolverA) != 0 || a.depart(resolverA) != time.Hour {
+		t.Fatal("at one question an hour two questions are not admitted, or do not leave an hour apart")
 	}
 	for _, rate := range []float64{math.Nextafter(1.0/3600, 0), 0.0001} {
 		slow := hourly

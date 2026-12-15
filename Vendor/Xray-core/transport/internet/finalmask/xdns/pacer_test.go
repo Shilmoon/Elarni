@@ -4,25 +4,18 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"golang.org/x/net/dns/dnsmessage"
 )
-
-// queued has the slots of the questions that wait for the pacer, in their order.
-func (h *clientHarness) queued() []time.Time {
-	h.c.mu.Lock()
-	defer h.c.mu.Unlock()
-	var slots []time.Time
-	for _, q := range h.c.queue[h.c.qhead:] {
-		slots = append(slots, q.slot)
-	}
-	return slots
-}
 
 // sentTo tells what resolver i was sent, in order: "poll", the place of a fragment, or the payload of a packet.
 func (h *clientHarness) sentTo(i int) []string {
@@ -48,12 +41,9 @@ func (h *clientHarness) sentTo(i int) []string {
 	return kinds
 }
 
-// The questions leave in the order they were written, none before its slot.
-func TestPacerSendsInOrderNoEarlierThanTheSlots(t *testing.T) {
+// The questions leave in the order they were written.
+func TestPacerSendsInOrder(t *testing.T) {
 	h := newHarnessOn(t, newAccount(paced(1000, 1), time.Now), nil, 0, 1, TypeTXT)
-	f := h.resolvers[0]
-	f.gate = make(chan struct{})
-	start := time.Now()
 	var want []string
 	for k := range 20 {
 		want = append(want, fmt.Sprintf("p%02d", k))
@@ -61,21 +51,9 @@ func TestPacerSendsInOrderNoEarlierThanTheSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// the pacer holds the first question at the gate; the others wait in the queue with their slots
-	eventually(t, "the pacer did not take the first question", func() bool { return len(h.queued()) == 19 })
-	slots := append([]time.Time{start}, h.queued()...)
-	close(f.gate)
-	eventually(t, "the 20 questions were not sent", func() bool { return f.sends() == 20 })
+	eventually(t, "the 20 questions were not sent", func() bool { return h.resolvers[0].sends() == 20 })
 	if got := h.sentTo(0); !slices.Equal(got, want) {
 		t.Fatalf("sent %v, want %v", got, want)
-	}
-	for k := range 20 {
-		if f.at[k].Before(slots[k]) {
-			t.Errorf("question %d left %v before its slot", k, slots[k].Sub(f.at[k]))
-		}
-		if k > 1 && slots[k].Sub(slots[k-1]) < time.Millisecond {
-			t.Errorf("the slots of questions %d and %d are %v apart, want 1ms or more", k-1, k, slots[k].Sub(slots[k-1]))
-		}
 	}
 }
 
@@ -83,10 +61,10 @@ func TestPacerSendsInOrderNoEarlierThanTheSlots(t *testing.T) {
 func requireRate(t *testing.T, what string, at []time.Time, rate float64, burst int) {
 	t.Helper()
 	slices.SortFunc(at, time.Time.Compare)
-	// as for the slots: f(j) - f(i) <= burst - 1 for f(k) = k - rate x at[k]
+	// f(j) - f(i) <= burst - 1 for f(k) = k - rate x at[k]
 	lowest := math.Inf(1)
 	for k, sent := range at {
-		f := float64(k) - rate*sent.Sub(accountStart).Seconds()
+		f := float64(k) - rate*sent.Sub(at[0]).Seconds()
 		if lowest = min(lowest, f); f-lowest > float64(burst-1)+1e-6 {
 			t.Errorf("%s at %v/s burst %d: question %d of %d left %.3f questions over the bound", what, rate, burst, k, len(at), f-lowest-float64(burst-1))
 			return
@@ -94,82 +72,248 @@ func requireRate(t *testing.T, what string, at []time.Time, rate float64, burst 
 	}
 }
 
-// Questions that are late leave at the rate too, in total and to each resolver: the pacers of two clients that
-// their resolvers held up send no batch to catch up.
-func TestLateQuestionsLeaveAtTheRate(t *testing.T) {
-	l := paced(200, 1)
-	l.EndpointRate = 100
-	a, clock := testAccount(l)
-	gate := make(chan struct{})
-	clients := []*clientHarness{newHarnessOn(t, a, clock, 0, 2, TypeTXT), newHarnessOn(t, a, clock, 0, 2, TypeTXT)}
-	// left has when the questions to each of the two resolvers left, and when all of them did
-	left := func() (at [3][]time.Time) {
-		for _, h := range clients {
-			for i, f := range h.resolvers {
-				f.mu.Lock()
-				at[i] = append(at[i], f.entered...)
-				at[2] = append(at[2], f.entered...)
-				f.mu.Unlock()
+// stampedPacketConn tells of each write.
+type stampedPacketConn struct {
+	inertPacketConn
+	wrote func()
+}
+
+func (c *stampedPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.wrote()
+	return len(p), nil
+}
+
+// heldClients are two clients of an account whose resolvers hold their questions up before they send them, with
+// what tells when, by the clock of the account, the questions to each of two resolvers and all of them were
+// sent, what tells that a resolver holds a question, and what has the resolvers go on.
+var heldClients = map[string]func(t *testing.T, a *account) (clients []*xdnsClient, wrote func() [3][]time.Time, holds func() bool, release func()){
+	"by a gate": func(t *testing.T, a *account) ([]*xdnsClient, func() [3][]time.Time, func() bool, func()) {
+		gate := make(chan struct{})
+		var clients []*xdnsClient
+		var resolvers []*fakeResolver
+		for range 2 {
+			h := newHarnessOn(t, a, nil, 0, 2, TypeTXT)
+			for _, f := range h.resolvers {
+				f.gate = gate
 			}
+			clients, resolvers = append(clients, h.c), append(resolvers, h.resolvers...)
 		}
-		return at
-	}
-	count := func() int { return len(left()[2]) }
-	// step moves the clock while no question is between its turn to leave and its resolver, and has the
-	// pacers look at it
-	step := func(d time.Duration) {
-		eventually(t, "a question got its turn to leave and did not reach its resolver", func() bool {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			if uint64(count()) != a.dispatched.Load() {
-				return false
-			}
-			clock.advance(d)
-			return true
-		})
-		for _, h := range clients {
-			select {
-			case h.c.wake <- struct{}{}:
-			default:
-			}
+		return clients, func() (at [3][]time.Time) {
+				for i, f := range resolvers {
+					f.mu.Lock()
+					at[i%2], at[2] = append(at[i%2], f.wrote...), append(at[2], f.wrote...)
+					f.mu.Unlock()
+				}
+				return at
+			}, func() bool {
+				return slices.ContainsFunc(resolvers, func(f *fakeResolver) bool {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					return f.calls > 0
+				})
+			}, func() { close(gate) }
+	},
+	"by a UDP redial": func(t *testing.T, a *account) ([]*xdnsClient, func() [3][]time.Time, func() bool, func()) {
+		domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	for _, h := range clients {
-		for _, f := range h.resolvers {
-			f.gate = gate
+		dest := &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}
+		held := make(chan struct{})
+		release := sync.OnceFunc(func() { close(held) })
+		t.Cleanup(release)
+		var mu sync.Mutex
+		var at []time.Time
+		stamp := func() {
+			mu.Lock()
+			defer mu.Unlock()
+			at = append(at, a.now())
 		}
-		for k := range 6 {
-			if _, err := h.c.WriteTo([]byte(fmt.Sprint("p", k)), nil); err != nil {
+		var clients []*xdnsClient
+		var redials atomic.Int32
+		for range 2 {
+			first := newNotedPacketConn()
+			var dials atomic.Int32
+			resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+				if dials.Add(1) == 1 {
+					return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+				}
+				redials.Add(1)
+				<-held
+				return &net.PacketConnWrapper{PacketConn: &stampedPacketConn{inertPacketConn{done: make(chan struct{})}, stamp}, Dest: dest}, nil
+			}})
+			if err != nil {
 				t.Fatal(err)
 			}
+			first.die(t)
+			c := newTestClient(a, domain, 0, resolver)
+			t.Cleanup(func() { c.Close() })
+			clients = append(clients, c)
+		}
+		return clients, func() (w [3][]time.Time) {
+			mu.Lock()
+			defer mu.Unlock()
+			w[0], w[2] = slices.Clone(at), slices.Clone(at)
+			return w
+		}, func() bool { return redials.Load() > 0 }, release
+	},
+}
+
+// Questions that their resolvers held up, for a socket that a redial brings say, leave at the rate, in total
+// and to each resolver, by the time of the write itself: the pacers of two clients send no batch to catch up.
+func TestHeldQuestionsLeaveAtTheRate(t *testing.T) {
+	for name, hold := range heldClients {
+		t.Run(name, func(t *testing.T) {
+			l := paced(200, 1)
+			l.EndpointRate = 100
+			clock := &testClock{t: time.Now()}
+			a := newAccount(l, clock.now)
+			clients, wrote, holds, release := hold(t, a)
+			count := func() int { return len(wrote()[2]) }
+			// step moves the clock while no question is between its turn to leave and its write, and has
+			// the pacers look at it
+			step := func(d time.Duration) {
+				eventually(t, "a question took its turn to leave and was not written", func() bool {
+					a.mu.Lock()
+					defer a.mu.Unlock()
+					if uint64(count()) != a.dispatched.Load() {
+						return false
+					}
+					clock.advance(d)
+					return true
+				})
+				for _, c := range clients {
+					select {
+					case c.wake <- struct{}{}:
+					default:
+					}
+				}
+			}
+			for _, c := range clients {
+				for k := range 6 {
+					if _, err := c.WriteTo([]byte(fmt.Sprint("p", k)), nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// the resolvers hold the first question of each client while the turns of all the others pass
+			eventually(t, "no resolver holds a question", holds)
+			clock.advance(200 * time.Millisecond)
+			release()
+			eventually(t, "no question left after the resolvers let go", func() bool { return count() >= 1 })
+			time.Sleep(5 * time.Millisecond)
+			if n := count(); n != 1 {
+				t.Fatalf("with the clock standing still %d of the 12 late questions left, want 1", n)
+			}
+			eventually(t, "the 12 questions did not leave", func() bool {
+				if count() == 12 {
+					return true
+				}
+				step(5 * time.Millisecond)
+				return false
+			})
+			at := wrote()
+			requireRate(t, "all questions", at[2], l.Rate, l.Burst)
+			requireRate(t, "the questions to the first resolver", at[0], l.EndpointRate, l.EndpointBurst)
+			requireRate(t, "the questions to the second resolver", at[1], l.EndpointRate, l.EndpointBurst)
+		})
+	}
+}
+
+// A question that waited pendingTTL since it was admitted is not sent: neither the one that its resolver held
+// up nor the one behind it in the queue. Both return their credits.
+func TestExpiredQuestionIsNotSent(t *testing.T) {
+	h := newClientHarness(t, 1, TypeTXT)
+	f := h.resolvers[0]
+	f.gate = make(chan struct{})
+	for _, payload := range []string{"first", "second"} {
+		if _, err := h.c.WriteTo([]byte(payload), nil); err != nil {
+			t.Fatal(err)
 		}
 	}
-	// each pacer is held in its first send, while the slots of all the other questions pass
-	eventually(t, "the first questions of the two clients did not leave", func() bool {
-		if count() == 2 {
-			return true
-		}
-		step(5 * time.Millisecond)
-		return false
-	})
-	step(200 * time.Millisecond)
-	close(gate)
-	eventually(t, "no question left after the resolvers let go", func() bool { return count() >= 3 })
-	time.Sleep(5 * time.Millisecond)
-	if n := count(); n != 3 {
-		t.Fatalf("with the clock standing still %d of the 10 late questions left, want 1", n-2)
+	given := func() int {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.calls
 	}
-	eventually(t, "the 12 questions did not leave", func() bool {
-		if count() == 12 {
-			return true
-		}
-		step(5 * time.Millisecond)
-		return false
+	eventually(t, "the resolver did not get the first question", func() bool { return given() == 1 })
+	h.clock.advance(pendingTTL)
+	close(f.gate)
+	eventually(t, "the expired questions keep their credits", func() bool {
+		s := h.acct.stats()
+		return s.queued == 0 && s.inFlight == 0
 	})
-	at := left()
-	requireRate(t, "all questions", at[2], l.Rate, l.Burst)
-	requireRate(t, "the questions to the first resolver", at[0], l.EndpointRate, l.EndpointBurst)
-	requireRate(t, "the questions to the second resolver", at[1], l.EndpointRate, l.EndpointBurst)
+	if s := h.acct.stats(); f.sends() != 0 || s.dispatched != 0 || s.released != 2 {
+		t.Fatalf("%d questions were sent after they had expired: %+v", f.sends(), s)
+	}
+	// the one that expired in the queue never reaches its resolver
+	if n := given(); n != 1 {
+		t.Fatalf("the resolver was given %d questions, want only the one it held", n)
+	}
+}
+
+// Whatever becomes of a question, its place in the queue and its credit return once: with its expiry, when its
+// resolver has no socket, fails to write it or runs out of time, with its answer, and at Close for the one
+// that waits for an answer, the one in a send and the one in the queue. Another client of the resolver keeps
+// what it has.
+func TestEveryCreditReturnsOnce(t *testing.T) {
+	clock := &testClock{t: accountStart}
+	a := newAccount(roomy(), clock.now)
+	a.sweepEvery = time.Millisecond
+	h := newHarnessOn(t, a, clock, 0, 1, TypeTXT)
+	f := h.resolvers[0]
+	f.fail = func(n int) (error, bool) {
+		switch n {
+		case 1:
+			return errNoSocket, false
+		case 2:
+			return errors.New("write failed"), true
+		case 3:
+			return errSendDeadline, false
+		case 6:
+			<-f.closeCh
+			return io.ErrClosedPipe, false
+		}
+		return nil, false
+	}
+	state := func(why string, queued, unanswered int) {
+		t.Helper()
+		eventually(t, why, func() bool {
+			s := a.stats()
+			return s.queued == queued && s.inFlight == unanswered
+		})
+	}
+	h.write("expires")
+	clock.advance(pendingTTL)
+	state("the expired question keeps its credit", 0, 0)
+	// the other client has one question in a send that its resolver holds up, and two in its queue
+	other := newHarnessOn(t, a, clock, 0, 1, TypeTXT)
+	other.resolvers[0].gate = make(chan struct{})
+	for k, payload := range []string{"held", "held", "held", "no socket", "write fails", "out of time"} {
+		if _, err := []*xdnsClient{other.c, h.c}[k/3].WriteTo([]byte(payload), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state("the questions that were not sent keep their credits", 3, 3)
+	i, query := h.write("answered")
+	h.resolvers[i].answer(t, h.answer(query, "pong", nil))
+	h.expect("pong")
+	h.write("waits for an answer")
+	for _, payload := range []string{"in a send", "in the queue"} {
+		if _, err := h.c.WriteTo([]byte(payload), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state("the last three questions do not have their credits", 5, 6)
+	h.c.Close()
+	// the poll loop, which the answer started, may have asked a question of its own
+	if s := a.stats(); s.queued != 3 || s.inFlight != 3 || s.clients != 1 || s.reserved < 11 || s.released != s.reserved-3 {
+		t.Fatalf("after Close: %+v, want every credit back but the three of the other client", s)
+	}
+	other.c.Close()
+	if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.clients != 0 || s.released != s.reserved {
+		t.Fatalf("after Close of both clients: %+v, want every credit back", s)
+	}
 }
 
 // A write without credit is refused at once and sends nothing. The queue holds what the account admitted, no
@@ -188,14 +332,13 @@ func TestRefusedWriteSendsNothingAndCloseReturnsEveryCredit(t *testing.T) {
 		}
 		break
 	}
-	if admitted != 101 { // slots 0, 10, ... 1000 ms
+	if admitted != 101 { // behind 0, 1, ... 100 others: 1 s of sending
 		t.Fatalf("%d writes admitted, want 101", admitted)
 	}
-	// the clock stands still: the pacer sends the question whose slot is now and keeps the others
+	// the clock stands still: the pacer sends the first question and keeps the others for their turns
 	eventually(t, "the first question was not sent", func() bool { return h.resolvers[0].sends() == 1 })
-	queued := h.queued()
-	if len(queued) != 100 || queued[99].After(clock.now().Add(a.lim.MaxWait)) {
-		t.Fatalf("%d questions queued, the last for %v ahead, want 100 within 1s", len(queued), queued[len(queued)-1].Sub(clock.now()))
+	if s := a.stats(); s.queued != 100 || s.inFlight != 101 {
+		t.Fatalf("%+v, want 100 questions queued, 1 s of sending", s)
 	}
 	start := time.Now()
 	h.c.Close()
@@ -219,8 +362,8 @@ func TestWriteReservesAllItsQuestionsOrNone(t *testing.T) {
 	if n, err := h.c.WriteTo(six, nil); n != 0 || !errors.Is(err, finalmask.ErrBackpressure) {
 		t.Fatalf("a packet of six fragments with credit for five returned %d, %v", n, err)
 	}
-	if s := a.stats(); s.inFlight != 0 || s.refused != 6 || len(h.queued()) != 0 {
-		t.Fatalf("after the refused packet: %+v, %d questions queued", s, len(h.queued()))
+	if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.refused != 6 {
+		t.Fatalf("after the refused packet: %+v", s)
 	}
 	four := six[:4*(h.domain.cap-15)]
 	if n, err := h.c.WriteTo(four, nil); n != len(four) || err != nil {
@@ -229,7 +372,7 @@ func TestWriteReservesAllItsQuestionsOrNone(t *testing.T) {
 	if s := a.stats(); s.inFlight != 5 || s.reserved != 5 || s.refused != 7 {
 		t.Fatalf("after the packet and its two extra polls: %+v, want 5 reserved and one poll refused", s)
 	}
-	// the slots are 10 ms apart, and so are the turns to leave
+	// the turns to leave are 10 ms apart
 	for sent := 1; sent <= 5; sent++ {
 		eventually(t, fmt.Sprintf("question %d was not sent", sent), func() bool { return h.resolvers[0].sends() == sent })
 		clock.advance(10 * time.Millisecond)

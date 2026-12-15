@@ -23,7 +23,8 @@ type Limits struct {
 	EndpointInFlight int
 	// Clients caps the clients that live at a time
 	Clients int
-	// MaxWait is how far ahead a question may get its turn; a write that would wait longer is refused
+	// MaxWait is how long a question may wait in the queue for its turn to leave, as far as the account can
+	// tell when it admits it; a write that would wait longer is refused
 	MaxWait time.Duration
 }
 
@@ -76,45 +77,46 @@ const (
 	data                 // an mKCP data segment
 )
 
-// ticket is the credit of one question: the resolver of the client that gets it, and when.
+// ticket is the credit of one question: the resolver of the client that gets it, and when it was admitted. A
+// question is sent within pendingTTL of that or not at all.
 type ticket struct {
 	resolver int
-	slot     time.Time
+	admitted time.Time
 }
 
-// bucket has the rate state of one resolver, by its type and address, and its unanswered questions.
+// bucket has what one resolver, by its type and address, has of the account: next is, as in GCRA, when the
+// next question may leave at the earliest if none leaves before its turn; queued are the questions admitted
+// that have not left; inFlight are those admitted that have no answer and did not expire or fail.
 type bucket struct {
-	tat      time.Time
+	next     time.Time
+	queued   int
 	inFlight int
-	// sent is as tat, for the questions that left
-	sent time.Time
-	// what tat and inFlight become if the reservation under way is admitted
-	newTat      time.Time
+	// what queued and inFlight become if the reservation under way is admitted
+	newQueued   int
 	newInFlight int
 }
 
 type accountStats struct {
 	reserved, refused, dispatched, released uint64
-	inFlight, clients                       int
+	queued, inFlight, clients               int
 }
 
-// account gives the questions of its clients their turns (Elarni). The rate is kept as in GCRA: tat is when
-// the next question may go at the earliest if none goes before its turn, and a burst lets a question go up
-// to burst-1 intervals before that. tat never trails the clock by more, so idle time earns no more than the
-// burst.
+// account admits the questions of its clients and gives them their turns to leave (Elarni). There is one
+// state, of the questions that actually left: next, queued and inFlight as in a bucket, for all the resolvers.
+// A burst lets a question leave up to burst-1 intervals before next, and next never trails the clock by more,
+// so idle time earns no more than the burst. A question is admitted while those queued before it leave within
+// MaxWait at the rate, so a pacer that is late makes the account refuse writes and the queue grow no longer.
 type account struct {
 	mu  sync.Mutex
 	now func() time.Time
-	// sweepEvery is how often a client looks for expired questions while it sends nothing
+	// sweepEvery is how often a client looks for expired questions
 	sweepEvery time.Duration
 	lim        Limits
-	tat        time.Time
-	// sent is as tat, for the questions that left: they keep the rate and the burst as their slots do, so
-	// that late ones leave in no batch
-	sent      time.Time
-	inFlight  int
-	clients   int
-	endpoints map[string]*bucket
+	next       time.Time
+	queued     int
+	inFlight   int
+	clients    int
+	endpoints  map[string]*bucket
 
 	reserved, refused, dispatched, released atomic.Uint64
 }
@@ -133,25 +135,35 @@ func spacing(rate float64, burst int) (interval, tolerance time.Duration) {
 	return interval, time.Duration(burst-1) * interval
 }
 
-func latest(t time.Time, others ...time.Time) time.Time {
-	for _, other := range others {
-		if other.After(t) {
-			t = other
-		}
+// delay is how long from now a question admitted behind queued others is in leaving, by next and the rate.
+func delay(next time.Time, tolerance, interval time.Duration, queued int, now time.Time) time.Duration {
+	ahead := max(0, next.Add(-tolerance).Sub(now))
+	if int64(queued) > int64(math.MaxInt64-ahead)/int64(interval) {
+		return math.MaxInt64
 	}
-	return t
+	return ahead + time.Duration(queued)*interval
 }
 
-// reserve gives the n questions of one packet of c their turns, or none of them and changes nothing. Each
-// question goes to the resolver the stock selector is at, or to the first after it that has room and a slot
+// bucket is the bucket of endpoint, under mu.
+func (a *account) bucket(endpoint string) *bucket {
+	b := a.endpoints[endpoint]
+	if b == nil {
+		b = &bucket{}
+		a.endpoints[endpoint] = b
+	}
+	return b
+}
+
+// reserve admits the n questions of one packet of c, or none of them and changes nothing. Each question goes
+// to the resolver the stock selector is at, or to the first after it that has room and where it would leave
 // within the wait of the class.
 func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now, lim := a.now(), a.lim
-	deadline := now.Add(lim.MaxWait)
+	budget := lim.MaxWait
 	if cl == data {
-		deadline = now.Add(lim.MaxWait * 3 / 4)
+		budget = lim.MaxWait * 3 / 4
 	}
 	interval, tolerance := spacing(lim.Rate, lim.Burst)
 	endpointInterval, endpointTolerance := spacing(lim.EndpointRate, lim.EndpointBurst)
@@ -163,24 +175,18 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 	}
 	resolvers := make([]resolver, len(c.endpoints))
 	for i, endpoint := range c.endpoints {
-		b := a.endpoints[endpoint]
-		if b == nil {
-			b = &bucket{}
-			a.endpoints[endpoint] = b
-		}
-		b.newTat, b.newInFlight = b.tat, b.inFlight
+		b := a.bucket(endpoint)
+		b.newQueued, b.newInFlight = b.queued, b.inFlight
 		resolvers[i] = resolver{bucket: b, sends: c.resolverSends[i].Load()}
 	}
-	index, tat := int(c.resolverIndex.Load()), a.tat
+	index, queued := int(c.resolverIndex.Load()), a.queued
 	tickets := make([]ticket, 0, n)
 	for a.inFlight+n <= lim.InFlight && len(tickets) < n {
-		chosen, slot := -1, time.Time{}
+		chosen := -1
 		for k := range resolvers {
 			i := (index + k) % len(resolvers)
-			if resolvers[i].newInFlight >= lim.EndpointInFlight {
-				continue
-			}
-			if slot = latest(now, tat.Add(-tolerance), resolvers[i].newTat.Add(-endpointTolerance)); !slot.After(deadline) {
+			if r := &resolvers[i]; r.newInFlight < lim.EndpointInFlight &&
+				max(delay(a.next, tolerance, interval, queued, now), delay(r.next, endpointTolerance, endpointInterval, r.newQueued, now)) <= budget {
 				chosen = i
 				break
 			}
@@ -189,7 +195,8 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 			break
 		}
 		r := &resolvers[chosen]
-		tat, r.newTat = latest(tat, slot).Add(interval), latest(r.newTat, slot).Add(endpointInterval)
+		queued++
+		r.newQueued++
 		r.newInFlight++
 		r.taken++
 		// the stock selector: a resolver keeps its turn until it has sent more than the next one
@@ -197,45 +204,55 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 		for index = (chosen + 1) % len(resolvers); index != chosen && r.sends <= resolvers[index].sends; {
 			index = (index + 1) % len(resolvers)
 		}
-		tickets = append(tickets, ticket{resolver: chosen, slot: slot})
+		tickets = append(tickets, ticket{resolver: chosen, admitted: now})
 	}
 	if len(tickets) < n {
 		a.refused.Add(uint64(n))
 		return nil, false
 	}
 	for i, r := range resolvers {
-		r.tat, r.inFlight = r.newTat, r.newInFlight
+		r.queued, r.inFlight = r.newQueued, r.newInFlight
 		c.resolverSends[i].Add(r.taken)
 	}
 	c.resolverIndex.Store(uint32(index))
-	a.tat, a.inFlight = tat, a.inFlight+n
+	a.queued, a.inFlight = queued, a.inFlight+n
 	a.reserved.Add(uint64(n))
 	return tickets, true
 }
 
-// depart takes the turn of a question to endpoint to leave now, and returns 0, or tells how long the question
-// still has to wait for it. The slot of the question has come: this keeps the rate when questions leave later
-// than their slots.
+// depart takes the turn of a queued question to endpoint to leave now, and returns 0, or tells how long the
+// question still has to wait for it. The questions that leave keep the rate and the burst, in total and to
+// each resolver, whenever they ask.
 func (a *account) depart(endpoint string) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := a.now()
+	now, b := a.now(), a.bucket(endpoint)
 	interval, tolerance := spacing(a.lim.Rate, a.lim.Burst)
 	endpointInterval, endpointTolerance := spacing(a.lim.EndpointRate, a.lim.EndpointBurst)
-	b := a.endpoints[endpoint]
-	if b == nil {
-		b = &bucket{}
-		a.endpoints[endpoint] = b
-	}
-	if wait := latest(now, a.sent.Add(-tolerance), b.sent.Add(-endpointTolerance)).Sub(now); wait > 0 {
+	if wait := max(a.next.Add(-tolerance).Sub(now), b.next.Add(-endpointTolerance).Sub(now)); wait > 0 {
 		return wait
 	}
-	a.sent, b.sent = latest(a.sent, now).Add(interval), latest(b.sent, now).Add(endpointInterval)
+	if a.next.Before(now) {
+		a.next = now
+	}
+	if b.next.Before(now) {
+		b.next = now
+	}
+	a.next, b.next = a.next.Add(interval), b.next.Add(endpointInterval)
+	a.queued, b.queued = max(a.queued-1, 0), max(b.queued-1, 0)
 	a.dispatched.Add(1)
 	return 0
 }
 
-// release returns the credit of n questions to endpoint that are answered, expired or never sent. It never
+// unqueue takes n questions to endpoint that will not leave out of the queued ones.
+func (a *account) unqueue(endpoint string, n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	b := a.bucket(endpoint)
+	a.queued, b.queued = max(a.queued-n, 0), max(b.queued-n, 0)
+}
+
+// release returns the credit of n questions to endpoint that are answered, expired or not sent. It never
 // returns more than are out.
 func (a *account) release(endpoint string, n int) {
 	if n <= 0 {
@@ -265,7 +282,7 @@ func (a *account) admit() bool {
 	// resolvers of clients long gone do not add up
 	now := a.now()
 	for endpoint, b := range a.endpoints {
-		if b.inFlight == 0 && !b.tat.After(now) && !b.sent.After(now) {
+		if b.inFlight == 0 && b.queued == 0 && !b.next.After(now) {
 			delete(a.endpoints, endpoint)
 		}
 	}
@@ -284,5 +301,5 @@ func (a *account) dismiss() {
 func (a *account) stats() accountStats {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return accountStats{a.reserved.Load(), a.refused.Load(), a.dispatched.Load(), a.released.Load(), a.inFlight, a.clients}
+	return accountStats{a.reserved.Load(), a.refused.Load(), a.dispatched.Load(), a.released.Load(), a.queued, a.inFlight, a.clients}
 }
