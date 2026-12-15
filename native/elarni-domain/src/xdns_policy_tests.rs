@@ -24,7 +24,7 @@ fn cases(file: &str) -> Vec<Value> {
     file["cases"].as_array().expect("cases").clone()
 }
 
-fn example_a() -> String {
+pub(crate) fn example_a() -> String {
     let cases = cases(GO_CASES);
     let case = cases
         .iter()
