@@ -88,10 +88,12 @@ type ticket struct {
 
 // bucket has what one resolver, by its type and address, has of the account: next is, as in GCRA, when the
 // next question may leave at the earliest if none leaves before its turn; queued are the questions admitted
-// that have not left; inFlight are those admitted that have no answer and did not expire or fail.
+// that have not taken their turn; writing are those that took it and whose write has not ended; inFlight are
+// those admitted that have no answer and did not expire or fail.
 type bucket struct {
 	next     time.Time
 	queued   int
+	writing  int
 	inFlight int
 	// what queued and inFlight become if the reservation under way is admitted
 	newQueued   int
@@ -100,14 +102,16 @@ type bucket struct {
 
 type accountStats struct {
 	reserved, refused, dispatched, released uint64
-	queued, inFlight, clients               int
+	queued, writing, inFlight, clients      int
 }
 
 // account admits the questions of its clients and gives them their turns to leave (Elarni). There is one
-// state, of the questions that actually left: next, queued and inFlight as in a bucket, for all the resolvers.
-// A burst lets a question leave up to burst-1 intervals before next, and next never trails the clock by more,
-// so idle time earns no more than the burst. A question is admitted while those queued before it leave within
-// MaxWait at the rate, so a pacer that is late makes the account refuse writes and the queue grow no longer.
+// state, of the questions that actually left: next, queued, writing and inFlight as in a bucket, for all the
+// resolvers. A question leaves when its write ends, which may be long after its turn: a write under way
+// counts as one that ends now, and next goes on from the end of each write. A burst lets a question leave up
+// to burst-1 intervals before next, and next never trails the clock by more, so idle time earns no more than
+// the burst. A question is admitted while those queued before it leave within MaxWait at the rate, so a pacer
+// that is late makes the account refuse writes and the queue grow no longer.
 type account struct {
 	mu  sync.Mutex
 	now func() time.Time
@@ -116,6 +120,7 @@ type account struct {
 	lim        Limits
 	next       time.Time
 	queued     int
+	writing    int
 	inFlight   int
 	clients    int
 	endpoints  map[string]*bucket
@@ -137,13 +142,14 @@ func spacing(rate float64, burst int) (interval, tolerance time.Duration) {
 	return interval, time.Duration(burst-1) * interval
 }
 
-// delay is how long from now a question admitted behind queued others is in leaving, by next and the rate.
-func delay(next time.Time, tolerance, interval time.Duration, queued int, now time.Time) time.Duration {
-	ahead := max(0, next.Add(-tolerance).Sub(now))
-	if int64(queued) > int64(math.MaxInt64-ahead)/int64(interval) {
+// delay is how long from now a question admitted behind queued others is in leaving, by next, the writes under
+// way, each as one that ends now, and the rate.
+func delay(next time.Time, tolerance, interval time.Duration, writing, queued int, now time.Time) time.Duration {
+	ahead := max(0, next.Sub(now))
+	if int64(writing+queued) > int64(math.MaxInt64-ahead)/int64(interval) {
 		return math.MaxInt64
 	}
-	return ahead + time.Duration(queued)*interval
+	return max(0, ahead+time.Duration(writing)*interval-tolerance) + time.Duration(queued)*interval
 }
 
 // bucket is the bucket of endpoint, under mu.
@@ -191,7 +197,7 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 		for k := range resolvers {
 			i := (index + k) % len(resolvers)
 			if r := &resolvers[i]; r.newInFlight < lim.EndpointInFlight &&
-				max(delay(a.next, tolerance, interval, queued, now), delay(r.next, endpointTolerance, endpointInterval, r.newQueued, now)) <= budget {
+				max(delay(a.next, tolerance, interval, a.writing, queued, now), delay(r.next, endpointTolerance, endpointInterval, r.writing, r.newQueued, now)) <= budget {
 				chosen = i
 				break
 			}
@@ -226,17 +232,32 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 }
 
 // depart takes the turn of a queued question to endpoint to leave now, and returns 0, or tells how long the
-// question still has to wait for it. The questions that leave keep the rate and the burst, in total and to
-// each resolver, whenever they ask.
+// question still has to wait for it. Its write is under way from then on, until wrote. The questions that
+// leave keep the rate and the burst, in total and to each resolver, by the end of their writes, whenever they
+// ask and however long their writes take.
 func (a *account) depart(endpoint string) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now, b := a.now(), a.bucket(endpoint)
 	interval, tolerance := spacing(a.lim.Rate, a.lim.Burst)
 	endpointInterval, endpointTolerance := spacing(a.lim.EndpointRate, a.lim.EndpointBurst)
-	if wait := max(a.next.Add(-tolerance).Sub(now), b.next.Add(-endpointTolerance).Sub(now)); wait > 0 {
+	if wait := max(delay(a.next, tolerance, interval, a.writing, 0, now), delay(b.next, endpointTolerance, endpointInterval, b.writing, 0, now)); wait > 0 {
 		return wait
 	}
+	a.writing, b.writing = a.writing+1, b.writing+1
+	a.queued, b.queued = max(a.queued-1, 0), max(b.queued-1, 0)
+	a.dispatched.Add(1)
+	return 0
+}
+
+// wrote tells that the write of a question to endpoint that took its turn has ended, whether it sent the
+// question or not: the question left now, and the next turns are counted from here.
+func (a *account) wrote(endpoint string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now, b := a.now(), a.bucket(endpoint)
+	interval, _ := spacing(a.lim.Rate, a.lim.Burst)
+	endpointInterval, _ := spacing(a.lim.EndpointRate, a.lim.EndpointBurst)
 	if a.next.Before(now) {
 		a.next = now
 	}
@@ -244,9 +265,7 @@ func (a *account) depart(endpoint string) time.Duration {
 		b.next = now
 	}
 	a.next, b.next = a.next.Add(interval), b.next.Add(endpointInterval)
-	a.queued, b.queued = max(a.queued-1, 0), max(b.queued-1, 0)
-	a.dispatched.Add(1)
-	return 0
+	a.writing, b.writing = max(a.writing-1, 0), max(b.writing-1, 0)
 }
 
 // unqueue takes n questions to endpoint that will not leave out of the queued ones.
@@ -287,7 +306,7 @@ func (a *account) admit() bool {
 	// resolvers of clients long gone do not add up
 	now := a.now()
 	for endpoint, b := range a.endpoints {
-		if b.inFlight == 0 && b.queued == 0 && !b.next.After(now) {
+		if b.inFlight == 0 && b.queued == 0 && b.writing == 0 && !b.next.After(now) {
 			delete(a.endpoints, endpoint)
 		}
 	}
@@ -306,5 +325,5 @@ func (a *account) dismiss() {
 func (a *account) stats() accountStats {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return accountStats{a.reserved.Load(), a.refused.Load(), a.dispatched.Load(), a.released.Load(), a.queued, a.inFlight, a.clients}
+	return accountStats{a.reserved.Load(), a.refused.Load(), a.dispatched.Load(), a.released.Load(), a.queued, a.writing, a.inFlight, a.clients}
 }

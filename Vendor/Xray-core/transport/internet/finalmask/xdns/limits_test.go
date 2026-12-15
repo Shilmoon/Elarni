@@ -41,11 +41,12 @@ func one(a *account, c *xdnsClient, cl class) bool {
 }
 
 // leaves has a queued question to endpoint leave as soon as the account lets it, as a pacer that is never
-// late does, and returns how long after the start of the account that is.
+// late does and a write that takes no time, and returns how long after the start of the account that is.
 func leaves(a *account, clock *testClock, endpoint string) time.Duration {
 	for wait := a.depart(endpoint); wait > 0; wait = a.depart(endpoint) {
 		clock.advance(wait)
 	}
+	a.wrote(endpoint)
 	return clock.now().Sub(accountStart)
 }
 
@@ -352,6 +353,7 @@ func TestAccountBoundsEveryInterval(t *testing.T) {
 			}
 			// the pacer comes when it comes, and sends what may leave then
 			for len(queue) > 0 && a.depart(queue[0]) == 0 {
+				a.wrote(queue[0])
 				left[""] = append(left[""], clock.now())
 				left[queue[0]] = append(left[queue[0]], clock.now())
 				a.release(queue[0], 1)
@@ -382,6 +384,7 @@ func TestLateDeparturesGrowNoBacklog(t *testing.T) {
 	for ms := 0; ms < 60_000; ms++ {
 		now := clock.now()
 		if len(admitted) > 0 && ms >= wake && a.depart(resolverA) == 0 {
+			a.wrote(resolverA)
 			if waited := now.Sub(admitted[0]); waited >= pendingTTL {
 				t.Fatalf("after %d ms a question left %v after it was admitted: it had expired", ms, waited)
 			}

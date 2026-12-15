@@ -568,3 +568,220 @@ func TestClientCloseJoinsItsGoroutines(t *testing.T) {
 		}
 	}
 }
+
+// heldPacketConn holds every write until release or Close, as the full pipe of a dialerProxy stream does,
+// and its write deadline does nothing, as theirs. A write that ends with release tells of it on wrote.
+type heldPacketConn struct {
+	*notedPacketConn
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newHeldPacketConn() *heldPacketConn {
+	return &heldPacketConn{newNotedPacketConn(), make(chan struct{}, 8), make(chan struct{})}
+}
+
+func (c *heldPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.entered <- struct{}{}
+	select {
+	case <-c.release:
+		c.wrote <- struct{}{}
+		return len(p), nil
+	case <-c.done:
+		return 0, io.ErrClosedPipe
+	}
+}
+
+// A write that its socket holds past the deadline of the query, on a socket whose write deadline does nothing,
+// ends at the deadline and does not send the query: the socket is closed then, and the next query goes out
+// on a new one. Close ends a held write too.
+func TestUDPResolverEndsAWriteHeldPastItsDeadline(t *testing.T) {
+	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
+	conns := make(chan *heldPacketConn, 4)
+	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+		c := newHeldPacketConn()
+		conns <- c
+		return &net.PacketConnWrapper{PacketConn: c, Dest: dest}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resolver.Close()
+	send := func(payload string, deadline time.Time) <-chan error {
+		done := make(chan error, 1)
+		go func() { done <- resolver.Send([]byte(payload), deadline, atOnce) }()
+		return done
+	}
+	first := <-conns
+	defer close(first.release)
+	done := send("late", time.Now().Add(50*time.Millisecond))
+	await(t, first.entered, "the query did not reach its socket")
+	select {
+	case err := <-done:
+		if err != errSendDeadline {
+			t.Fatalf("a write held past its deadline returned %v, want %v", err, errSendDeadline)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a write held past its deadline is still under way 2 s after it")
+	}
+	// closed at the deadline, and once more as the resolver drops it
+	await(t, first.closed, "the socket was not closed at the deadline")
+	await(t, first.closed, "the resolver did not drop the socket closed at the deadline")
+	if len(first.wrote) != 0 {
+		t.Fatal("the query held past its deadline was written")
+	}
+
+	done = send("next", time.Time{})
+	var second *heldPacketConn
+	select {
+	case second = <-conns:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the query after a write cut off at its deadline did not redial")
+	}
+	close(second.release)
+	if err := <-done; err != nil || len(second.wrote) != 1 {
+		t.Fatalf("the query after a held write returned %v and %d were written on the new socket, want it written", err, len(second.wrote))
+	}
+
+	second.release = make(chan struct{})
+	done = send("at Close", time.Now().Add(time.Minute))
+	await(t, second.entered, "the query did not reach its socket")
+	closed := make(chan struct{})
+	go func() {
+		resolver.Close()
+		close(closed)
+	}()
+	await(t, closed, "Close waits for a held write")
+	select {
+	case err := <-done:
+		if err == nil || len(second.wrote) != 1 {
+			t.Fatalf("a write that Close ended returned %v, and %d queries were written, want an error and 1", err, len(second.wrote))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a held write outlived Close")
+	}
+}
+
+// A question whose write its socket holds past the deadline of the question is not sent, and returns its
+// place in the queue, its turn and its credit, each once.
+func TestWriteHeldPastItsDeadlineReturnsItsCreditOnce(t *testing.T) {
+	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
+	conn := newHeldPacketConn()
+	defer close(conn.release)
+	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+		return &net.PacketConnWrapper{PacketConn: conn, Dest: dest}, nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the question was admitted long enough ago that its deadline is 100 ms on
+	clock := &testClock{t: time.Now().Add(100*time.Millisecond - pendingTTL)}
+	a := newAccount(paced(100, 1), clock.now)
+	a.sweepEvery = time.Millisecond
+	c := newTestClient(a, domain, 0, resolver)
+	defer c.Close()
+	if _, err := c.WriteTo([]byte("held"), nil); err != nil {
+		t.Fatal(err)
+	}
+	await(t, conn.entered, "the question did not reach its socket")
+	eventually(t, "the question held past its deadline keeps its credit", func() bool {
+		s := a.stats()
+		return s.queued == 0 && s.inFlight == 0 && s.released == 1
+	})
+	c.Close()
+	if s := a.stats(); s.queued != 0 || s.writing != 0 || s.inFlight != 0 || s.reserved != 1 || s.released != 1 || s.dispatched != 1 || len(conn.wrote) != 0 {
+		t.Fatalf("after Close: %+v and %d written, want the one credit back once and nothing written", s, len(conn.wrote))
+	}
+}
+
+// workerQueue is where Send of a resolver with workers hands its queries over.
+func workerQueue(t *testing.T, resolver Resolver) chan *query {
+	switch r := resolver.(type) {
+	case *TCPResolver:
+		return r.sendCh
+	case *DOHResolver:
+		return r.sendCh
+	}
+	t.Fatalf("%T has no workers", resolver)
+	return nil
+}
+
+// Send may find a free worker and the deadline of its query both at once, and hand the query over as the
+// deadline passes: the worker sends no such query, nor one whose deadline passes while it waits for its
+// turn, and Send tells of it. The query takes no turn it does not use, and the worker goes on.
+func TestWorkerSendsNoQueryPastItsDeadline(t *testing.T) {
+	for name, busy := range busyResolvers {
+		t.Run(name, func(t *testing.T) {
+			resolver, queried := busy(t)
+			defer resolver.Close()
+			turns := 0
+			// as the select of Send hands it over when it picks the worker
+			q := &query{p: []byte("expired"), deadline: time.Now().Add(-time.Millisecond), left: make(chan error, 1), depart: func() error {
+				turns++
+				return nil
+			}}
+			workerQueue(t, resolver) <- q
+			if err := <-q.left; err != errSendDeadline || turns != 0 {
+				t.Fatalf("a worker that got a query past its deadline told %v, and %d turns were taken, want %v and none", err, turns, errSendDeadline)
+			}
+			late := func() error {
+				time.Sleep(40 * time.Millisecond)
+				return nil
+			}
+			if err := resolver.Send([]byte("turn too late"), time.Now().Add(20*time.Millisecond), late); err != errSendDeadline {
+				t.Fatalf("a query whose turn came after its deadline returned %v, want %v", err, errSendDeadline)
+			}
+			if err := resolver.Send([]byte("in time"), time.Now().Add(2*time.Second), atOnce); err != nil {
+				t.Fatalf("a query in time after the expired ones: %v", err)
+			}
+			await(t, queried, "the query in time never reached the server")
+			if len(queried) != 0 {
+				t.Fatalf("%d expired queries reached the server", len(queried))
+			}
+		})
+	}
+}
+
+// Close of the client ends the wait of a worker for the turn of a query, which a worker now takes: the query
+// is not sent, and returns its place in the queue and its credit, each once.
+func TestClientCloseEndsATurnAWorkerWaitsFor(t *testing.T) {
+	for name, busy := range busyResolvers {
+		t.Run(name, func(t *testing.T) {
+			resolver, queried := busy(t)
+			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clock := &testClock{t: time.Now()}
+			a := newAccount(paced(100, 1), clock.now)
+			// a question of another client has just left: the next turn is 10 ms on, and the clock stands still
+			a.depart("test:0")
+			a.wrote("test:0")
+			c := newTestClient(a, domain, 0, resolver)
+			defer c.Close()
+			if _, err := c.WriteTo([]byte("waits"), nil); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "the question was not handed to its resolver", func() bool {
+				table := &c.pending[0]
+				table.mu.Lock()
+				defer table.mu.Unlock()
+				return len(table.m) == 1
+			})
+			time.Sleep(20 * time.Millisecond) // the worker waits for the turn meanwhile
+			closed := make(chan struct{})
+			go func() {
+				c.Close()
+				close(closed)
+			}()
+			await(t, closed, "Close waits for a worker that waits for a turn")
+			if s := a.stats(); s.queued != 0 || s.writing != 0 || s.inFlight != 0 || s.reserved != 1 || s.released != 1 || s.dispatched != 1 || len(queried) != 0 {
+				t.Fatalf("after Close: %+v and %d queries sent, want the credit back once and nothing sent", s, len(queried))
+			}
+		})
+	}
+}

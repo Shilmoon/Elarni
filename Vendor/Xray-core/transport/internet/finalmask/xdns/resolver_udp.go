@@ -3,6 +3,7 @@ package xdns
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/net"
@@ -169,7 +170,9 @@ func (r *UDPResolver) Read(p []byte) (n int, err error) {
 }
 
 // Send has the query take its turn to leave when the socket is there, after a redial too, so that the write
-// is what keeps the rate, and writes it by deadline or not at all (Elarni).
+// is what keeps the rate, and writes it by deadline or not at all. A write still under way at deadline, on a
+// socket whose write deadline does nothing as that of a dialerProxy stream, ends as the socket is closed;
+// the next query redials (Elarni).
 func (r *UDPResolver) Send(p []byte, deadline time.Time, depart func() error) error {
 	conn, udpAddr, err := r.socket(deadline)
 	if err != nil {
@@ -179,7 +182,22 @@ func (r *UDPResolver) Send(p []byte, deadline time.Time, depart func() error) er
 		return err
 	}
 	_ = conn.SetWriteDeadline(deadline)
+	if deadline.IsZero() {
+		_, err = conn.WriteTo(p, udpAddr)
+		return err
+	}
+	// 0 while the write is under way, 1 once it has ended, 2 once deadline has cut it off
+	var state atomic.Int32
+	cutOff := time.AfterFunc(time.Until(deadline), func() {
+		if state.CompareAndSwap(0, 2) {
+			_ = conn.Close()
+		}
+	})
+	defer cutOff.Stop()
 	_, err = conn.WriteTo(p, udpAddr)
+	if !state.CompareAndSwap(0, 1) && err != nil {
+		return errSendDeadline
+	}
 	return err
 }
 

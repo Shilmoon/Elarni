@@ -296,9 +296,9 @@ func (c *xdnsClient) expire() {
 }
 
 // dispatch sends a question to its resolver, unless it was admitted pendingTTL ago: such a question is never
-// sent. The resolver has the question take its turn to leave right before it sends it. The credit of the
-// question is with the table of the resolver from here on, until its answer, its expiry or Close, or until the
-// resolver tells that it did not send it.
+// sent. The resolver has the question take its turn to leave right before it sends it, and its write is under
+// way until Send returns. The credit of the question is with the table of the resolver from here on, until its
+// answer, its expiry or Close, or until the resolver tells that it did not send it.
 func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	table, endpoint, deadline := &c.pending[q.resolver], c.endpoints[q.resolver], q.admitted.Add(pendingTTL)
 	if !c.now().Before(deadline) {
@@ -337,7 +337,8 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	id, dropped := table.add(key, c.now())
 	msg.Header.ID = id
 	c.acct.release(endpoint, dropped)
-	// depart waits, under no lock, for the turn of the question to leave, for its deadline or for Close
+	// depart waits, under no lock, for the turn of the question to leave, for its deadline or for Close. The
+	// resolver may call it on a goroutine of its own, before Send returns
 	departed := false
 	depart := func() error {
 		for {
@@ -361,11 +362,14 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	}
 	var buf [512]byte
 	err := c.resolvers[q.resolver].Send(common.Must2(msg.AppendPack(buf[:0])), deadline, depart)
-	if !departed {
+	// the write of a question that took its turn has ended: the next turns are counted from now, and a turn is
+	// used up whether the question left or not
+	if departed {
+		c.acct.wrote(endpoint)
+	} else {
 		c.acct.unqueue(endpoint, 1)
 	}
-	// a question that did not leave gets no answer: its credit goes back now, unless it has expired meanwhile.
-	// A turn to leave that it took is used up
+	// a question that did not leave gets no answer: its credit goes back now, unless it has expired meanwhile
 	if err != nil && table.remove(id, key) {
 		c.acct.release(endpoint, 1)
 	}

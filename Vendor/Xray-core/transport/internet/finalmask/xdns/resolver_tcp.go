@@ -26,7 +26,7 @@ type TCPResolver struct {
 
 	udpAddr *net.UDPAddr
 	readCh  chan []byte
-	sendCh  chan []byte
+	sendCh  chan *query
 	closeCh chan struct{}
 	wg      sync.WaitGroup
 	mu      sync.Mutex
@@ -52,7 +52,7 @@ func newTCPResolver(config *ResolverProto, dialer *finalmask.Dialer, timeout tim
 		dialer:  dialer,
 		timeout: timeout,
 		readCh:  make(chan []byte),
-		sendCh:  make(chan []byte),
+		sendCh:  make(chan *query),
 		closeCh: make(chan struct{}),
 		conns:   make(map[net.Conn]struct{}),
 	}
@@ -183,7 +183,7 @@ func (r *TCPResolver) worker() {
 		}
 	}()
 	var buf [4096 + 2]byte
-	var p []byte
+	var q *query
 	for {
 		select {
 		case <-r.closeCh:
@@ -192,10 +192,13 @@ func (r *TCPResolver) worker() {
 			select {
 			case <-r.closeCh:
 				return
-			case p = <-r.sendCh:
+			case q = <-r.sendCh:
 			}
 		}
-		if err := r.do(&conn, &buf, p); err != nil && !r.closed() {
+		if !q.take() {
+			continue
+		}
+		if err := r.do(&conn, &buf, q.p); err != nil && !r.closed() {
 			errors.LogErrorInner(context.Background(), err, "do err")
 		}
 	}
@@ -217,28 +220,14 @@ func (r *TCPResolver) Read(p []byte) (n int, err error) {
 	return 0, io.ErrClosedPipe
 }
 
-// Send has the query take its turn to leave before a worker takes it. Elarni: with every worker busy the query
-// waits until deadline and no longer, and is dropped then; one that a worker takes late may leave next to the
-// query after it, which had its turn meanwhile.
+// Send hands the query to a free worker, where it takes its turn to leave, by its deadline. Elarni: with every
+// worker busy the query waits until deadline and no longer, and is dropped then. A worker without a
+// connection dials before it writes, so a query may leave after its turn by as long as the dial takes.
 func (r *TCPResolver) Send(p []byte, deadline time.Time, depart func() error) error {
 	if r.closed() {
 		return io.ErrClosedPipe
 	}
-	if err := leave(deadline, depart); err != nil {
-		return err
-	}
-	b := make([]byte, len(p))
-	copy(b, p)
-	expired, stop := expiry(deadline)
-	defer stop()
-	select {
-	case <-r.closeCh:
-		return io.ErrClosedPipe
-	case <-expired:
-		return errSendDeadline
-	case r.sendCh <- b:
-		return nil
-	}
+	return handOver(r.sendCh, r.closeCh, p, deadline, depart)
 }
 
 // Close ends the workers and Read. Elarni: it closes the workers' connections and waits for the workers, as

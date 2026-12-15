@@ -311,7 +311,7 @@ func TestEveryCreditReturnsOnce(t *testing.T) {
 		t.Fatalf("after Close: %+v, want every credit back but the three of the other client", s)
 	}
 	other.c.Close()
-	if s := a.stats(); s.queued != 0 || s.inFlight != 0 || s.clients != 0 || s.released != s.reserved {
+	if s := a.stats(); s.queued != 0 || s.writing != 0 || s.inFlight != 0 || s.clients != 0 || s.released != s.reserved {
 		t.Fatalf("after Close of both clients: %+v, want every credit back", s)
 	}
 }
@@ -474,4 +474,129 @@ func TestPollWithoutCreditIsSkipped(t *testing.T) {
 	h.resolvers[i].answer(t, h.answer(query, "pong", nil))
 	h.expect("pong")
 	eventually(t, "no poll after the answer", func() bool { return a.stats().reserved == 2 })
+}
+
+// stall holds the first write on any of its sockets until release, and tells by the clock of the account when
+// each write ended, to each of two resolvers and in all.
+type stall struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	held    bool
+	entered chan struct{}
+	release chan struct{}
+	wrote   [3][]time.Time
+}
+
+func (s *stall) writes() [3][]time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return [3][]time.Time{slices.Clone(s.wrote[0]), slices.Clone(s.wrote[1]), slices.Clone(s.wrote[2])}
+}
+
+// stallingPacketConn is a socket to resolver i of a stall.
+type stallingPacketConn struct {
+	inertPacketConn
+	s *stall
+	i int
+}
+
+func (c *stallingPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	s := c.s
+	s.mu.Lock()
+	first := !s.held
+	s.held = true
+	s.mu.Unlock()
+	if first {
+		close(s.entered)
+		select {
+		case <-s.release:
+		case <-c.done:
+			return 0, io.ErrClosedPipe
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at := s.now()
+	s.wrote[c.i], s.wrote[2] = append(s.wrote[c.i], at), append(s.wrote[2], at)
+	return len(p), nil
+}
+
+// A write that its socket holds up while five turns pass, the clock going on, sends no batch to catch up when
+// it ends: the next turn is counted from the end of the write, in total and to each resolver, with one client
+// and with two. The clock moves at any time after, during writes too.
+func TestStalledWriteSendsNoCatchUpBurst(t *testing.T) {
+	for _, clients := range []int{1, 2} {
+		t.Run(fmt.Sprint(clients, " clients"), func(t *testing.T) {
+			l := paced(200, 1)
+			l.EndpointRate = 100
+			clock := &testClock{t: time.Now()}
+			a := newAccount(l, clock.now)
+			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &stall{now: a.now, entered: make(chan struct{}), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(s.release) })
+			t.Cleanup(release)
+			dest := &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}
+			var cs []*xdnsClient
+			for range clients {
+				var resolvers []Resolver
+				for i := range 2 {
+					conn := &stallingPacketConn{inertPacketConn{done: make(chan struct{})}, s, i}
+					resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+						return &net.PacketConnWrapper{PacketConn: conn, Dest: dest}, nil
+					}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					resolvers = append(resolvers, resolver)
+				}
+				c := newTestClient(a, domain, 0, resolvers...)
+				t.Cleanup(func() { c.Close() })
+				cs = append(cs, c)
+			}
+			wake := func() {
+				for _, c := range cs {
+					select {
+					case c.wake <- struct{}{}:
+					default:
+					}
+				}
+			}
+			for _, c := range cs {
+				for k := range 6 {
+					if _, err := c.WriteTo([]byte(fmt.Sprint("p", k)), nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			await(t, s.entered, "no write reached a socket")
+			// five turns of a resolver pass while the socket holds the write
+			clock.advance(50 * time.Millisecond)
+			wake()
+			time.Sleep(20 * time.Millisecond)
+			release()
+			eventually(t, "the held write did not end", func() bool { return len(s.writes()[2]) >= 1 })
+			wake()
+			time.Sleep(20 * time.Millisecond)
+			if n := len(s.writes()[2]); n != 1 {
+				t.Fatalf("with the clock standing still %d writes ended after the socket let go of the held one, want 1", n)
+			}
+			want := 6 * clients
+			eventually(t, fmt.Sprintf("the %d questions did not leave", want), func() bool {
+				if len(s.writes()[2]) == want {
+					return true
+				}
+				clock.advance(time.Millisecond)
+				wake()
+				time.Sleep(50 * time.Microsecond)
+				return false
+			})
+			at := s.writes()
+			requireRate(t, "all questions", at[2], l.Rate, l.Burst)
+			requireRate(t, "the questions to the first resolver", at[0], l.EndpointRate, l.EndpointBurst)
+			requireRate(t, "the questions to the second resolver", at[1], l.EndpointRate, l.EndpointBurst)
+		})
+	}
 }
