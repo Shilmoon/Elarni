@@ -131,10 +131,9 @@ func TestDialClosesEarlierResolversWhenALaterOneFails(t *testing.T) {
 		net.UDPDestination(net.ParseAddress("192.0.2.10"), 53)); err == nil {
 		t.Fatal("the dial succeeded without its second resolver")
 	}
-	for _, dest := range dialer.dialed {
-		if dest.Address.String() == "192.0.2.10" {
-			t.Errorf("a socket was asked for toward the logical address: %v", dialer.dialed)
-		}
+	first := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
+	if len(dialer.dialed) != 2 || dialer.dialed[0] != first || dialer.dialed[1] != second || len(dialer.conns) != 1 {
+		t.Fatalf("sockets asked for: %v (%d opened), want %v then %v (1 opened)", dialer.dialed, len(dialer.conns), first, second)
 	}
 	dialer.requireAllClosed(t)
 }
