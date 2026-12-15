@@ -464,6 +464,33 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(_) => (ELARNI_STATUS_PARSE_ERROR, json!({"code": "invalidDns"})),
             }
         }
+        "routingPresets" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Payload {}
+            if !envelope.payload.is_object()
+                || serde_json::from_value::<Payload>(envelope.payload).is_err()
+            {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid routing presets payload"}),
+                );
+            }
+            (
+                ELARNI_STATUS_OK,
+                json!({
+                    "schemaVersion": 1,
+                    "presets": {
+                        "russianSites": crate::routing::RUSSIAN_SITES_PRESET.as_slice(),
+                    },
+                    "defaults": {
+                        "profile": crate::routing::default_routing_profile(),
+                        "customDns": crate::routing::default_custom_dns(),
+                        "customDnsFields": crate::compiler::CUSTOM_DNS_FIELDS.as_slice(),
+                    },
+                }),
+            )
+        }
         "decodeRouting" => {
             let payload: RoutingRequest = match serde_json::from_value(envelope.payload) {
                 Ok(payload) => payload,

@@ -335,7 +335,8 @@ use crate::compiler::{CompileError, compile_xray_config};
 use crate::ffi::*;
 use crate::model::{CompileRequest, PacketBackend, RouteAction, RuntimeOptions, SecretMaterial};
 use crate::routing::{
-    HappRoutingProfile, ManagedMatchMode, RoutingImport, decode_routing, merge_managed_routing,
+    HappRoutingProfile, ManagedMatchMode, RUSSIAN_SITES_PRESET, RoutingImport, apply_site_preset,
+    decode_routing, default_custom_dns, default_routing_profile, merge_managed_routing,
     parse_managed_domains,
 };
 use base64::{Engine as _, engine::general_purpose};
@@ -2299,4 +2300,112 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
         handle.request(unknown.to_string().as_bytes()).0,
         ELARNI_STATUS_INVALID_ARGUMENT
     );
+}
+
+const ROUTING_PRESETS_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/routing_presets.json"
+);
+
+#[test]
+fn routing_presets_fixture_matches_ffi_response() {
+    let handle = FfiHandle::new();
+    let request = json!({"schemaVersion": 1, "operation": "routingPresets", "payload": {}});
+    let (status, response) = handle.request(request.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_OK, "{response:?}");
+    let response = response.unwrap();
+
+    let expected_text = format!("{}\n", serde_json::to_string_pretty(&response).unwrap());
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(ROUTING_PRESETS_FIXTURE, &expected_text).unwrap();
+    }
+    let committed_text = std::fs::read_to_string(ROUTING_PRESETS_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_presets_fixture_matches_ffi_response",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(
+        committed, response,
+        "stale fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_presets_fixture_matches_ffi_response"
+    );
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_presets_fixture_matches_ffi_response"
+    );
+
+    assert_eq!(response["schemaVersion"], 1);
+    assert_eq!(RUSSIAN_SITES_PRESET.len(), 38);
+    let mut default_profile = default_routing_profile();
+    assert!(matches!(
+        decode_routing(&default_profile.to_string()),
+        Ok(RoutingImport::Add { .. })
+    ));
+    default_profile["DirectSites"] = json!(RUSSIAN_SITES_PRESET.as_slice());
+    assert!(matches!(
+        decode_routing(&default_profile.to_string()),
+        Ok(RoutingImport::Add { .. })
+    ));
+    assert!(crate::compiler::validate_custom_dns(&default_custom_dns()).is_ok());
+}
+
+#[test]
+fn routing_presets_apply_site_preset_preserves_order_and_is_idempotent() {
+    let from_empty = apply_site_preset(&[], &RUSSIAN_SITES_PRESET);
+    let preset_strings: Vec<String> = RUSSIAN_SITES_PRESET
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(from_empty, preset_strings);
+
+    let existing: Vec<String> = [
+        " domain:example.test ",
+        "",
+        "   ",
+        " domain:vk.com\r\n",
+        "domain:example.test",
+        "full:a.example",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let once = apply_site_preset(&existing, &RUSSIAN_SITES_PRESET);
+    let mut expected = vec![
+        "domain:example.test".to_owned(),
+        "domain:vk.com".to_owned(),
+        "full:a.example".to_owned(),
+    ];
+    expected.extend(
+        RUSSIAN_SITES_PRESET
+            .iter()
+            .filter(|site| **site != "domain:vk.com")
+            .map(|site| (*site).to_owned()),
+    );
+    assert_eq!(once, expected);
+    assert_eq!(apply_site_preset(&once, &RUSSIAN_SITES_PRESET), once);
+    assert_eq!(
+        apply_site_preset(
+            &["  a.test ".to_owned()],
+            &["", "  b.test ", "a.test", "b.test"]
+        ),
+        vec!["a.test".to_owned(), "b.test".to_owned()]
+    );
+}
+
+#[test]
+fn routing_presets_ffi_rejects_unknown_fields_and_invalid_payloads() {
+    let handle = FfiHandle::new();
+    for payload in [
+        json!({"unknown": 1}),
+        json!(null),
+        json!([]),
+        json!("text"),
+        json!(42),
+        json!(true),
+    ] {
+        let request =
+            json!({"schemaVersion": 1, "operation": "routingPresets", "payload": payload});
+        let (status, response) = handle.request(request.to_string().as_bytes());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}");
+        assert_eq!(response.unwrap()["code"], "invalidPayload", "{payload}");
+    }
 }

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:flutter/material.dart';
@@ -63,6 +64,27 @@ Future<void> openEditor(
 }
 
 void main() {
+  test('presets and Custom DNS defaults match the Rust domain fixture', () {
+    final fixture =
+        jsonDecode(
+              File(
+                'native/elarni-domain/tests/fixtures/routing_presets.json',
+              ).readAsStringSync(),
+            )
+            as Map<String, Object?>;
+    expect(fixture['schemaVersion'], 1);
+    final presets = fixture['presets']! as Map<String, Object?>;
+    final russianSites = List<String>.from(presets['russianSites']! as List);
+    expect(russianSites, hasLength(38));
+    expect(russianSitesPreset, russianSites);
+    final defaults = fixture['defaults']! as Map<String, Object?>;
+    expect(
+      customDnsFields,
+      List<String>.from(defaults['customDnsFields']! as List),
+    );
+    expect(newCustomDns, defaults['customDns']);
+  });
+
   testWidgets(
     'saving normalizes aliases and duplicates while preserving routing metadata',
     (tester) async {

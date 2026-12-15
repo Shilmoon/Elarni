@@ -1,0 +1,77 @@
+{
+  "defaults": {
+    "customDns": {
+      "DomesticDNSIP": "1.1.1.1",
+      "DomesticDNSType": "DoU",
+      "FakeDNS": "false",
+      "RemoteDNSIP": "1.1.1.1",
+      "RemoteDNSType": "DoU"
+    },
+    "customDnsFields": [
+      "DnsLookups",
+      "RemoteDNSType",
+      "RemoteDNSDomain",
+      "RemoteDNSIP",
+      "DomesticDNSType",
+      "DomesticDNSDomain",
+      "DomesticDNSIP",
+      "DomesticDNSDomains",
+      "DnsHosts",
+      "FakeDNS"
+    ],
+    "profile": {
+      "DomainStrategy": "AsIs",
+      "DomesticDNSIP": "1.1.1.1",
+      "DomesticDNSType": "DoU",
+      "GlobalProxy": "true",
+      "Name": "My routing",
+      "RemoteDNSIP": "1.1.1.1",
+      "RemoteDNSType": "DoU",
+      "RouteOrder": "block-direct-proxy",
+      "UseChunkFiles": "true"
+    }
+  },
+  "presets": {
+    "russianSites": [
+      "domain:ru",
+      "domain:xn--p1ai",
+      "domain:su",
+      "domain:ozon.com",
+      "domain:ozonusercontent.com",
+      "domain:ozon.kz",
+      "domain:wbstatic.net",
+      "domain:wbcontent.net",
+      "domain:wb.kz",
+      "domain:paywb.com",
+      "domain:yandex.net",
+      "domain:yandex.com",
+      "domain:yastatic.net",
+      "domain:yastat.net",
+      "domain:yandexcloud.net",
+      "domain:yandex.cloud",
+      "domain:ya.cc",
+      "domain:yadi.sk",
+      "domain:naydex.net",
+      "domain:vk.com",
+      "domain:vk.me",
+      "domain:userapi.com",
+      "domain:vkuser.net",
+      "domain:vk-cdn.net",
+      "domain:vkuseraudio.net",
+      "domain:vkuservideo.net",
+      "domain:vkuserlive.net",
+      "domain:vkcache.com",
+      "domain:mycdn.me",
+      "domain:mvk.com",
+      "domain:sberbank.com",
+      "domain:tbank-online.com",
+      "domain:tinkoff-group.com",
+      "domain:tinkoffmobile.com",
+      "domain:vtb.com",
+      "domain:vtb-direct.com",
+      "domain:alfa.me",
+      "domain:alfabank.st"
+    ]
+  },
+  "schemaVersion": 1
+}

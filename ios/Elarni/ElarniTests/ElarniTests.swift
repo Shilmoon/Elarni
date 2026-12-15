@@ -3467,6 +3467,67 @@ final class ElarniTests: XCTestCase {
     }
   }
 
+  // Routing presets and Custom DNS defaults match both the Rust golden fixture and the live FFI operation.
+  func testRoutingPresetsMatchDomainFixtureAndLiveFFI() throws {
+    let repoRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let fixtureURL = repoRoot.appendingPathComponent("native/elarni-domain/tests/fixtures/routing_presets.json")
+    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any])
+    let live = try RoutingDomainDecoder.request("routingPresets", payload: [:])
+    XCTAssertEqual(
+      try JSONSerialization.data(withJSONObject: live, options: [.sortedKeys]),
+      try JSONSerialization.data(withJSONObject: fixture, options: [.sortedKeys]),
+      "live routingPresets response drifted from golden fixture"
+    )
+    XCTAssertEqual(
+      try RoutingDomainDecoder.requestStatus("routingPresets", payload: ["unexpected": 1]).status,
+      ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT)
+    )
+
+    let defaultDraft = RoutingDraft.draft(nil)
+    for (source, response) in [("fixture", fixture), ("live", live)] {
+      XCTAssertEqual(response["schemaVersion"] as? Int, 1, source)
+      let presets = try XCTUnwrap(response["presets"] as? [String: Any], source)
+      let expectedSites = try XCTUnwrap(presets["russianSites"] as? [String], source)
+      XCTAssertEqual(expectedSites.count, 38, source)
+      XCTAssertEqual(RoutingDraft.russianSitesPreset, expectedSites, source)
+
+      let defaults = try XCTUnwrap(response["defaults"] as? [String: Any], source)
+      let expectedFields = try XCTUnwrap(defaults["customDnsFields"] as? [String], source)
+      XCTAssertEqual(Set(expectedFields).count, expectedFields.count, source)
+      XCTAssertEqual(RoutingDraft.customDNSFields, Set(expectedFields), source)
+      let expectedCustomDNS = try XCTUnwrap(defaults["customDns"] as? [String: String], source)
+      XCTAssertEqual(RoutingDraft.newCustomDNS as? [String: String], expectedCustomDNS, source)
+
+      let expectedProfile = try XCTUnwrap(defaults["profile"] as? [String: String], source)
+      for (key, value) in expectedProfile {
+        if key == "GlobalProxy" {
+          // Swift initializes GlobalProxy as Bool(true), whereas Rust/Android/Dart use "true";
+          // both are accepted by RoutingDraft.flag and Rust's deserialize_text_bool.
+          XCTAssertEqual(defaultDraft[key] as? Bool, value == "true", "\(source): \(key)")
+        } else {
+          XCTAssertEqual(defaultDraft[key] as? String, value, "\(source): \(key)")
+        }
+      }
+    }
+
+    var emptyDraft = RoutingDraft(nil)
+    emptyDraft.addRussianSites()
+    XCTAssertEqual(emptyDraft.lines("DirectSites"), RoutingDraft.russianSitesPreset)
+
+    var draft = RoutingDraft(nil)
+    draft.setText(.direct, network: false, " domain:example.test \n\n domain:vk.com\r\nfull:a.example")
+    draft.addRussianSites()
+    let expectedApplied = ["domain:example.test", "domain:vk.com", "full:a.example"]
+      + RoutingDraft.russianSitesPreset.filter { $0 != "domain:vk.com" }
+    XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "user entries must stay first without duplicates")
+    draft.addRussianSites()
+    XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "re-applying the preset must be idempotent")
+  }
+
   // A routing link that turns a profile on needs a selected server, and says so.
   func testRoutingLinkWithoutSelectedServerAsksForOne() async throws {
     let model = IOSAppModel()
