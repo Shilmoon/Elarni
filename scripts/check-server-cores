@@ -3,7 +3,8 @@
 
 Downloads each project's latest server core for this host (once per release), checks
 it against the published digest, records and re-verifies the cached executable's SHA-256
-on every reuse, prints its version and runs TestImportedClientsReachUpstreamServerCores.
+on every reuse, prints its version and runs TestImportedClientsReachUpstreamServerCores and
+TestXDNSClientReachesUpstreamServerCores (the fork's XDNS client against each server).
 --download-only fetches and verifies the cores without executing them (for separating
 authenticated download steps from unprivileged execution steps in CI).
 --cached reuses the last downloads instead of looking up the latest releases.
@@ -267,7 +268,7 @@ def main(argv=None):
         print(f"{entry['name']} {entry['tag']}: {version}", flush=True)
         payload.append({'name': entry['name'], 'path': entry['path'], 'env': entry['env']})
     test_env = sanitized_subprocess_env(ELARNI_SERVER_CORES=json.dumps(payload))
-    return subprocess.call(['go', 'test', '-count=1', '-v', '-run', '^TestImportedClientsReachUpstreamServerCores$', './Vendor/libXray/share'], env=test_env)
+    return subprocess.call(['go', 'test', '-count=1', '-v', '-run', '^(TestImportedClientsReachUpstreamServerCores|TestXDNSClientReachesUpstreamServerCores)$', './Vendor/libXray/share'], env=test_env)
 
 
 if __name__ == '__main__':
