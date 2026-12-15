@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod geodata;
 pub mod model;
 pub mod parser;
+pub mod policy;
 pub mod profile;
 pub mod routing;
 pub mod routing_explain;
@@ -52,3 +53,6 @@ mod dns_legacy_tests;
 
 #[cfg(test)]
 mod dns_lookups_tests;
+
+#[cfg(test)]
+mod policy_tests;

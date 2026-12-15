@@ -1,0 +1,94 @@
+{
+  "about": "Closed typed local policy, shared server group, repair state, and RouteModelV2 contract fixtures (PER_RULE_ROUTING_PLAN §3.1, §3.2, §3.8).",
+  "catalogNodes": [
+    {"server": {"subscriptionId": "s1", "nodeId": "n1"}, "node": {"hidden": false, "eligibility": "eligible"}},
+    {"server": {"subscriptionId": "s1", "nodeId": "n2"}, "node": {"hidden": false, "eligibility": "eligible"}},
+    {"server": {"subscriptionId": "s2", "nodeId": "n7"}, "node": {"hidden": false, "eligibility": "eligible"}},
+    {"server": {"subscriptionId": "s2", "nodeId": "n8"}, "node": {"hidden": false, "eligibility": "eligible"}},
+    {"server": {"subscriptionId": "s3", "nodeId": "n-hidden"}, "node": {"hidden": true, "eligibility": "eligible"}},
+    {"server": {"subscriptionId": "s3", "nodeId": "n-telegram"}, "node": {"hidden": false, "eligibility": "ineligible"}},
+    {"server": {"subscriptionId": "s3", "nodeId": "n-chained"}, "node": {"hidden": false, "eligibility": "chained"}},
+    {"server": {"subscriptionId": "s3", "nodeId": "n-ambiguous"}, "node": {"hidden": false, "eligibility": "ambiguous"}},
+    {"server": {"subscriptionId": "s3", "nodeId": "n-cycle"}, "node": {"hidden": false, "eligibility": "groupCycle"}},
+    {"server": {"subscriptionId": "s3", "nodeId": "n-changed"}, "node": {"hidden": false, "eligibility": "identityChanged"}}
+  ],
+  "healthyGroups": [
+    {"id": "g-media", "name": "Media", "strategy": "url-test", "members": [{"id": "m-a", "server": {"subscriptionId": "s1", "nodeId": "n1"}}, {"id": "m-b", "server": {"subscriptionId": "s2", "nodeId": "n7"}}]},
+    {"id": "g-office", "name": "Office", "strategy": "select", "selectedMemberId": "m-c", "members": [{"id": "m-c", "server": {"subscriptionId": "s1", "nodeId": "n2"}}, {"id": "m-d", "server": {"subscriptionId": "s2", "nodeId": "n8"}}]},
+    {"id": "g-backup", "name": "Ordered Backup", "strategy": "fallback", "members": [{"id": "m-e", "server": {"subscriptionId": "s2", "nodeId": "n7"}}, {"id": "m-f", "server": {"subscriptionId": "s1", "nodeId": "n1"}}]}
+  ],
+  "repairGroups": [
+    {"id": "g-lost-choice", "name": "Office Lost Choice", "strategy": "select", "blockedReason": "missing", "members": [{"id": "m-d", "server": {"subscriptionId": "s2", "nodeId": "n8"}}]},
+    {"id": "g-empty-select", "name": "Excluded Office", "strategy": "select", "blockedReason": "excluded", "members": []},
+    {"id": "g-empty-urltest", "name": "Empty Media", "strategy": "url-test", "blockedReason": "missing", "members": []},
+    {"id": "g-empty-fallback", "name": "Empty Fallback", "strategy": "fallback", "members": []}
+  ],
+  "healthyPolicies": [
+    {"version": 1, "rules": [
+      {"kind": "builtin", "action": "block"},
+      {"kind": "custom", "id": "r1", "domains": ["geosite:youtube"], "ips": [], "target": {"kind": "group", "groupId": "g-media"}},
+      {"kind": "custom", "id": "r2", "domains": ["domain:office.example.invalid"], "ips": ["10.20.0.0/16", "2001:db8::/32"], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n2"}}},
+      {"kind": "builtin", "action": "proxy"},
+      {"kind": "builtin", "action": "direct"},
+      {"kind": "managed", "sourceId": "list1", "target": {"kind": "group", "groupId": "g-office"}}
+    ]},
+    {"version": 1, "rules": [
+      {"kind": "custom", "id": "r-block", "domains": ["geosite:category-ads-all"], "ips": [], "target": {"kind": "block"}},
+      {"kind": "custom", "id": "r-direct", "domains": ["domain:пример.рф", "dotless:intranet"], "ips": ["!geoip:ru", "ext:lists/geoip.dat:cn"], "target": {"kind": "direct"}},
+      {"kind": "custom", "id": "r-proxy", "domains": ["regexp:^cdn[0-9]+\\.example$"], "ips": [], "target": {"kind": "proxy"}},
+      {"kind": "builtin", "action": "direct"},
+      {"kind": "builtin", "action": "block"},
+      {"kind": "builtin", "action": "proxy"}
+    ]}
+  ],
+  "repairPolicies": [
+    {"version": 1, "rules": [
+      {"kind": "builtin", "action": "block"},
+      {"kind": "custom", "id": "r-missing", "domains": ["domain:a.example.invalid"], "ips": [], "target": {"kind": "unavailable", "reason": "missing"}},
+      {"kind": "custom", "id": "r-changed", "domains": ["domain:b.example.invalid"], "ips": [], "target": {"kind": "unavailable", "reason": "identityChanged"}},
+      {"kind": "custom", "id": "r-chain", "domains": ["domain:c.example.invalid"], "ips": [], "target": {"kind": "unavailable", "reason": "unsupportedChain"}},
+      {"kind": "builtin", "action": "proxy"},
+      {"kind": "builtin", "action": "direct"},
+      {"kind": "managed", "sourceId": "list1", "target": {"kind": "unavailable", "reason": "excluded"}}
+    ]}
+  ],
+  "routeModelsV2": [
+    {"version": 2, "rules": [
+      {"id": "r1", "target": {"kind": "group", "slot": 0}, "domains": ["geosite:youtube"], "ips": [], "origin": {"kind": "custom", "index": 1}},
+      {"id": "r2", "target": {"kind": "server", "slot": 2}, "domains": ["domain:office.example.invalid"], "ips": [], "origin": {"kind": "custom", "index": 2}}
+    ], "fallbackAction": "proxy", "domainStrategy": "IPIfNonMatch"},
+    {"version": 2, "rules": [
+      {"id": "builtin:block", "target": {"kind": "block"}, "domains": ["geosite:category-ads-all"], "ips": [], "origin": {"kind": "builtin", "action": "block", "index": 0}},
+      {"id": "r-unavail", "target": {"kind": "unavailable", "reason": "identityChanged"}, "domains": ["domain:corp.example.invalid"], "ips": ["192.0.2.0/24"], "origin": {"kind": "custom", "index": 1}},
+      {"id": "managed:list1", "target": {"kind": "direct"}, "domains": ["domain:local.example.invalid"], "ips": [], "origin": {"kind": "managed", "sourceId": "list1", "index": 2}},
+      {"id": "builtin:proxy", "target": {"kind": "proxy"}, "domains": ["full:api.example.invalid"], "ips": [], "origin": {"kind": "builtin", "action": "proxy", "index": 3}}
+    ], "dnsServers": ["https://1.1.1.1/dns-query", "8.8.8.8"], "staticHosts": {"office.example.invalid": ["198.51.100.10"]}, "fallbackAction": "direct", "domainStrategy": "IPOnDemand", "fakeDns": true, "dnsPolicy": {"remote": {"address": "https://1.1.1.1/dns-query", "bootstrapIps": ["1.1.1.1"]}, "domestic": {"address": "8.8.8.8", "bootstrapIps": []}, "lookups": [{"address": "https://1.1.1.1/dns-query", "bootstrapIps": ["1.1.1.1"]}, {"address": "8.8.8.8", "bootstrapIps": [], "domains": ["domain:ru"], "lists": ["dns1"]}], "systemDomains": ["internal.lan"]}}
+  ],
+  "rejectDeserialize": [
+    {"name": "ServerRef unknown field", "type": "serverRef", "json": "{\"subscriptionId\":\"s1\",\"nodeId\":\"n1\",\"extra\":true}"},
+    {"name": "PolicyGroup unknown field", "type": "group", "json": "{\"id\":\"g1\",\"name\":\"A\",\"strategy\":\"fallback\",\"members\":[],\"unknown\":1}"},
+    {"name": "PolicyGroupMember nested groupId", "type": "group", "json": "{\"id\":\"g1\",\"name\":\"A\",\"strategy\":\"fallback\",\"members\":[{\"id\":\"m1\",\"groupId\":\"g2\"}]}"},
+    {"name": "PolicyGroupMember direct action", "type": "group", "json": "{\"id\":\"g1\",\"name\":\"A\",\"strategy\":\"fallback\",\"members\":[{\"id\":\"m1\",\"target\":{\"kind\":\"direct\"}}]}"},
+    {"name": "PolicyGroupMember string server", "type": "group", "json": "{\"id\":\"g1\",\"name\":\"A\",\"strategy\":\"fallback\",\"members\":[{\"id\":\"m1\",\"server\":\"direct\"}]}"},
+    {"name": "PolicyGroup unknown strategy", "type": "group", "json": "{\"id\":\"g1\",\"name\":\"A\",\"strategy\":\"load-balance\",\"members\":[]}"},
+    {"name": "PolicyGroup underscore strategy", "type": "group", "json": "{\"id\":\"g1\",\"name\":\"A\",\"strategy\":\"url_test\",\"members\":[]}"},
+    {"name": "PolicyGroup wrong selectedMemberId type", "type": "group", "json": "{\"id\":\"g1\",\"name\":\"A\",\"strategy\":\"select\",\"selectedMemberId\":42,\"members\":[]}"},
+    {"name": "PolicyTarget unit extra field", "type": "target", "json": "{\"kind\":\"block\",\"extra\":1}"},
+    {"name": "PolicyTarget unit cross-variant field", "type": "target", "json": "{\"kind\":\"direct\",\"groupId\":\"g1\"}"},
+    {"name": "PolicyTarget unit null cross-variant", "type": "target", "json": "{\"kind\":\"proxy\",\"server\":null}"},
+    {"name": "PolicyTarget duplicate kind", "type": "target", "json": "{\"kind\":\"block\",\"kind\":\"direct\"}"},
+    {"name": "PolicyTarget duplicate groupId", "type": "target", "json": "{\"kind\":\"group\",\"groupId\":\"g1\",\"groupId\":\"g2\"}"},
+    {"name": "PolicyTarget unknown reason", "type": "target", "json": "{\"kind\":\"unavailable\",\"reason\":\"offline\"}"},
+    {"name": "PolicyRule builtin unexpected target", "type": "rule", "json": "{\"kind\":\"builtin\",\"action\":\"block\",\"target\":{\"kind\":\"direct\"}}"},
+    {"name": "PolicyRule custom unexpected action", "type": "rule", "json": "{\"kind\":\"custom\",\"id\":\"r1\",\"action\":\"block\",\"domains\":[\"a.com\"],\"target\":{\"kind\":\"block\"}}"},
+    {"name": "PolicyRule custom null domains", "type": "rule", "json": "{\"kind\":\"custom\",\"id\":\"r1\",\"domains\":null,\"target\":{\"kind\":\"block\"}}"},
+    {"name": "PolicyRule managed unknown key", "type": "rule", "json": "{\"kind\":\"managed\",\"sourceId\":\"l1\",\"target\":{\"kind\":\"block\"},\"extra\":1}"},
+    {"name": "RoutingPolicy string version", "type": "policy", "json": "{\"version\":\"1\",\"rules\":[]}"},
+    {"name": "RoutingPolicy unknown field", "type": "policy", "json": "{\"version\":1,\"rules\":[],\"extra\":true}"},
+    {"name": "EffectiveTarget unit extra slot", "type": "effectiveTarget", "json": "{\"kind\":\"block\",\"slot\":0}"},
+    {"name": "EffectiveTarget negative slot", "type": "effectiveTarget", "json": "{\"kind\":\"group\",\"slot\":-1}"},
+    {"name": "EffectiveTarget duplicate kind", "type": "effectiveTarget", "json": "{\"kind\":\"direct\",\"kind\":\"proxy\"}"},
+    {"name": "RouteModelV2 unknown field", "type": "routeModelV2", "json": "{\"version\":2,\"rules\":[],\"extra\":1}"},
+    {"name": "EffectiveRouteOrigin custom unexpected sourceId", "type": "routeModelV2", "json": "{\"version\":2,\"rules\":[{\"id\":\"r1\",\"target\":{\"kind\":\"block\"},\"domains\":[\"a.com\"],\"ips\":[],\"origin\":{\"kind\":\"custom\",\"index\":0,\"sourceId\":\"l1\"}}]}"}
+  ]
+}
