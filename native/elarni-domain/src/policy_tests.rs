@@ -177,12 +177,14 @@ fn fixture_healthy_and_repair_states_round_trip_and_validate() {
             destination: ManagedDestination::Dns,
             match_mode: ManagedMatchMode::Subdomains,
         },
-    ]);
+    ])
+    .unwrap();
+    let empty_managed = ManagedSourcesContext::empty();
 
     for (idx, raw) in f.healthy_policies.iter().enumerate() {
         let p: RoutingPolicy = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(serde_json::to_value(&p).unwrap(), *raw);
-        let src = (idx == 0).then_some(&managed);
+        let src = if idx == 0 { &managed } else { &empty_managed };
         catalog.validate_policy(&p, Edit, src).unwrap();
         catalog.validate_policy(&p, Repair, src).unwrap();
     }
@@ -191,10 +193,10 @@ fn fixture_healthy_and_repair_states_round_trip_and_validate() {
         let p: RoutingPolicy = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(serde_json::to_value(&p).unwrap(), *raw);
         err_code(
-            catalog.validate_policy(&p, Edit, Some(&managed)),
+            catalog.validate_policy(&p, Edit, &managed),
             PolicyErrorCode::PolicyInvalid,
         );
-        catalog.validate_policy(&p, Repair, Some(&managed)).unwrap();
+        catalog.validate_policy(&p, Repair, &managed).unwrap();
     }
 
     for raw in &f.route_models_v2 {
@@ -418,13 +420,17 @@ fn catalog_validation_rejects_hidden_ineligible_dangling_and_dns_sources() {
             &[],
             PolicyTarget::Server { server },
         )]);
-        err_code(catalog.validate_policy(&p, edit, None), want);
+        err_code(
+            catalog.validate_policy(&p, edit, &ManagedSourcesContext::empty()),
+            want,
+        );
     }
 
     let managed = ManagedSourcesContext {
         routing_ids: BTreeSet::from(["list1".into()]),
         dns_ids: BTreeSet::from(["dns1".into()]),
     };
+    let empty = ManagedSourcesContext::empty();
     let dangling = policy_with([custom(
         "r1",
         &["domain:t.example"],
@@ -439,19 +445,23 @@ fn catalog_validation_rejects_hidden_ineligible_dangling_and_dns_sources() {
     ]);
     let unknown_src = policy_with([managed_rule("unknown", PolicyTarget::Block)]);
     err_code(
-        catalog.validate_policy(&dangling, edit, None),
+        catalog.validate_policy(&dangling, edit, &empty),
         PolicyReferenceMissing,
     );
     err_code(
-        catalog.validate_policy(&dns_rule, edit, Some(&managed)),
+        catalog.validate_policy(&dns_rule, edit, &managed),
         PolicyInvalid,
     );
     err_code(
-        catalog.validate_policy(&unknown_src, edit, Some(&managed)),
+        catalog.validate_policy(&unknown_src, edit, &managed),
         PolicyReferenceMissing,
     );
     err_code(
-        catalog.validate_policy(&policy_with([]), edit, Some(&managed)),
+        catalog.validate_policy(&unknown_src, edit, &empty),
+        PolicyReferenceMissing,
+    );
+    err_code(
+        catalog.validate_policy(&policy_with([]), edit, &managed),
         PolicyInvalid,
     );
 
@@ -747,4 +757,328 @@ fn v1_route_model_and_compiler_remain_unchanged() {
     let cfg: Value = serde_json::from_slice(&compiled).unwrap();
     assert_eq!(cfg["routing"]["domainStrategy"], "IPIfNonMatch");
     assert_eq!(cfg["routing"]["rules"][0]["outboundTag"], "elarni-block");
+}
+
+#[test]
+fn rejects_non_string_wire_enums_and_non_object_catalog_nodes() {
+    assert!(serde_json::from_str::<PolicyGroupStrategy>(r#"{"fallback":null}"#).is_err());
+    assert!(serde_json::from_str::<PolicyGroupStrategy>(r#"["fallback"]"#).is_err());
+    assert!(serde_json::from_str::<UnavailableReason>(r#"{"missing":null}"#).is_err());
+    assert!(serde_json::from_str::<PolicyErrorCode>(r#"{"policy_invalid":null}"#).is_err());
+    assert!(serde_json::from_str::<NodeEligibility>(r#"{"eligible":null}"#).is_err());
+    assert!(serde_json::from_str::<CatalogNode>(r#"[false,"eligible"]"#).is_err());
+    assert!(
+        serde_json::from_str::<CatalogNode>(r#"{"hidden":false,"eligibility":{"eligible":null}}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn rejects_empty_matcher_payloads_and_preserves_dotless() {
+    let edit = ValidationMode::UserEdit;
+    let v2_with_domain = |domain: &str| RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules: vec![EffectiveRuleV2 {
+            id: "r1".into(),
+            target: EffectiveTarget::Block,
+            domains: vec![domain.into()],
+            ips: vec![],
+            origin: EffectiveRouteOrigin::Custom { index: 0 },
+        }],
+        dns_servers: vec![],
+        static_hosts: BTreeMap::new(),
+        fallback_action: None,
+        domain_strategy: None,
+        fake_dns: false,
+        dns_policy: None,
+    };
+
+    for empty_payload in [
+        "domain:",
+        "domain:.",
+        "domain:..",
+        "full:",
+        "keyword:",
+        "regexp:",
+        "geosite:",
+        "ext:a.dat:",
+    ] {
+        err_field(
+            policy_with([custom("r1", &[empty_payload], &[], PolicyTarget::Block)]).validate(edit),
+            "domains",
+        );
+        err_field(v2_with_domain(empty_payload).validate(), "domains");
+    }
+
+    for valid_dotless in ["dotless:", "dotless:intranet"] {
+        policy_with([custom("r1", &[valid_dotless], &[], PolicyTarget::Block)])
+            .validate(edit)
+            .unwrap();
+        v2_with_domain(valid_dotless).validate().unwrap();
+    }
+}
+
+#[test]
+fn catalog_rejects_duplicate_and_invalid_server_refs_in_either_order() {
+    let hidden = CatalogNode {
+        hidden: true,
+        eligibility: NodeEligibility::Eligible,
+    };
+    let eligible = CatalogNode {
+        hidden: false,
+        eligibility: NodeEligibility::Eligible,
+    };
+    let s = srv("s1", "n1");
+    for dup_nodes in [
+        vec![(s.clone(), hidden), (s.clone(), eligible)],
+        vec![(s.clone(), eligible), (s.clone(), hidden)],
+        vec![(s.clone(), eligible), (s.clone(), eligible)],
+    ] {
+        err_field(
+            PolicyCatalogContext::from_nodes_and_groups(
+                dup_nodes,
+                vec![],
+                ValidationMode::UserEdit,
+            ),
+            "nodes",
+        );
+    }
+    err_field(
+        PolicyCatalogContext::from_nodes_and_groups(
+            [(srv("bad/id", "n1"), eligible)],
+            vec![],
+            ValidationMode::UserEdit,
+        ),
+        "subscriptionId",
+    );
+}
+
+#[test]
+fn managed_sources_reject_duplicates_and_match_routing_id_syntax() {
+    let src = |id: &str, destination| ManagedSource {
+        id: id.into(),
+        url: "https://lists.example.invalid/list.txt".into(),
+        destination,
+        match_mode: ManagedMatchMode::Subdomains,
+    };
+
+    // Duplicate IDs rejected across routing-routing, dns-dns, and routing-dns.
+    for dup in [
+        vec![
+            src("list1", ManagedDestination::Block),
+            src("list1", ManagedDestination::Direct),
+        ],
+        vec![
+            src("dns1", ManagedDestination::Dns),
+            src("dns1", ManagedDestination::Dns),
+        ],
+        vec![
+            src("shared", ManagedDestination::Block),
+            src("shared", ManagedDestination::Dns),
+        ],
+    ] {
+        err_field(ManagedSourcesContext::from_sources(&dup), "managedSources");
+    }
+
+    // Manually constructed overlapping context is rejected on catalog validation.
+    let catalog = fixture_catalog(&fixture());
+    let overlapping = ManagedSourcesContext {
+        routing_ids: BTreeSet::from(["list1".into()]),
+        dns_ids: BTreeSet::from(["list1".into()]),
+    };
+    err_field(
+        catalog.validate_policy(
+            &policy_with([managed_rule("list1", PolicyTarget::Block)]),
+            ValidationMode::UserEdit,
+            &overlapping,
+        ),
+        "managedSources",
+    );
+
+    // Managed sourceId syntax matches routing.rs:743-749 (allows "..", rejects paths/controls/empty).
+    let dotted =
+        ManagedSourcesContext::from_sources(&[src("list..1", ManagedDestination::Block)]).unwrap();
+    catalog
+        .validate_policy(
+            &policy_with([managed_rule("list..1", PolicyTarget::Block)]),
+            ValidationMode::UserEdit,
+            &dotted,
+        )
+        .unwrap();
+    for bad_id in ["", "a/b", "a\\b", "a\nb", "a b", &"x".repeat(129)] {
+        err_field(
+            ManagedSourcesContext::from_sources(&[src(bad_id, ManagedDestination::Block)]),
+            "sourceId",
+        );
+    }
+}
+
+#[test]
+fn route_model_v2_rejects_contradictory_identities_targets_and_indices() {
+    let make_rule =
+        |id: &str, target: EffectiveTarget, origin: EffectiveRouteOrigin| EffectiveRuleV2 {
+            id: id.into(),
+            target,
+            domains: vec!["domain:a.example.invalid".into()],
+            ips: vec![],
+            origin,
+        };
+    let make_v2 = |rules: Vec<EffectiveRuleV2>| RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules,
+        dns_servers: vec![],
+        static_hosts: BTreeMap::new(),
+        fallback_action: None,
+        domain_strategy: None,
+        fake_dns: false,
+        dns_policy: None,
+    };
+
+    // Valid non-contiguous strictly increasing indices within 0..128.
+    make_v2(vec![
+        make_rule(
+            "builtin:block",
+            EffectiveTarget::Block,
+            EffectiveRouteOrigin::Builtin {
+                action: RouteAction::Block,
+                index: 1,
+            },
+        ),
+        make_rule(
+            "managed:list..1",
+            EffectiveTarget::Server { slot: 0 },
+            EffectiveRouteOrigin::Managed {
+                source_id: "list..1".into(),
+                index: 5,
+            },
+        ),
+        make_rule(
+            "r-last",
+            EffectiveTarget::Direct,
+            EffectiveRouteOrigin::Custom { index: 127 },
+        ),
+    ])
+    .validate()
+    .unwrap();
+
+    // Duplicate rule ID rejected.
+    err_field(
+        make_v2(vec![
+            make_rule(
+                "r1",
+                EffectiveTarget::Block,
+                EffectiveRouteOrigin::Custom { index: 0 },
+            ),
+            make_rule(
+                "r1",
+                EffectiveTarget::Direct,
+                EffectiveRouteOrigin::Custom { index: 1 },
+            ),
+        ])
+        .validate(),
+        "ruleId",
+    );
+
+    // Contradictory Builtin origin vs target rejected.
+    for (action, bad_target) in [
+        (RouteAction::Block, EffectiveTarget::Direct),
+        (RouteAction::Block, EffectiveTarget::Proxy),
+        (RouteAction::Block, EffectiveTarget::Server { slot: 0 }),
+        (RouteAction::Block, EffectiveTarget::Group { slot: 0 }),
+        (
+            RouteAction::Block,
+            EffectiveTarget::Unavailable {
+                reason: UnavailableReason::Missing,
+            },
+        ),
+        (RouteAction::Direct, EffectiveTarget::Block),
+        (RouteAction::Proxy, EffectiveTarget::Direct),
+    ] {
+        err_field(
+            make_v2(vec![make_rule(
+                "builtin:bad",
+                bad_target,
+                EffectiveRouteOrigin::Builtin { action, index: 0 },
+            )])
+            .validate(),
+            "target",
+        );
+    }
+
+    // Duplicate Builtin action origin and duplicate Managed sourceId rejected.
+    err_field(
+        make_v2(vec![
+            make_rule(
+                "builtin:b1",
+                EffectiveTarget::Block,
+                EffectiveRouteOrigin::Builtin {
+                    action: RouteAction::Block,
+                    index: 0,
+                },
+            ),
+            make_rule(
+                "builtin:b2",
+                EffectiveTarget::Block,
+                EffectiveRouteOrigin::Builtin {
+                    action: RouteAction::Block,
+                    index: 1,
+                },
+            ),
+        ])
+        .validate(),
+        "origin",
+    );
+    err_field(
+        make_v2(vec![
+            make_rule(
+                "m1",
+                EffectiveTarget::Block,
+                EffectiveRouteOrigin::Managed {
+                    source_id: "list1".into(),
+                    index: 0,
+                },
+            ),
+            make_rule(
+                "m2",
+                EffectiveTarget::Direct,
+                EffectiveRouteOrigin::Managed {
+                    source_id: "list1".into(),
+                    index: 1,
+                },
+            ),
+        ])
+        .validate(),
+        "sourceId",
+    );
+
+    // Out-of-bounds, duplicate, and out-of-order origin indices rejected.
+    for bad_index in [MAX_POLICY_RULES as u32, u32::MAX] {
+        err_field(
+            make_v2(vec![make_rule(
+                "r-oob",
+                EffectiveTarget::Block,
+                EffectiveRouteOrigin::Custom { index: bad_index },
+            )])
+            .validate(),
+            "origin",
+        );
+    }
+    for (i0, i1) in [(1, 1), (2, 1)] {
+        err_field(
+            make_v2(vec![
+                make_rule(
+                    "r1",
+                    EffectiveTarget::Block,
+                    EffectiveRouteOrigin::Custom { index: i0 },
+                ),
+                make_rule(
+                    "r2",
+                    EffectiveTarget::Direct,
+                    EffectiveRouteOrigin::Custom { index: i1 },
+                ),
+            ])
+            .validate(),
+            "origin",
+        );
+    }
 }

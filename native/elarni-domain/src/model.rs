@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::policy::{
-    MAX_POLICY_RULES, PolicyError, UnavailableReason, ensure_limit, some_non_null,
-    validate_effective_rule_id, validate_id, validate_rule_matchers,
+    MAX_POLICY_RULES, PolicyError, UnavailableReason, deserialize_object, deserialize_unique_map,
+    ensure_limit, impl_object_serde, some_non_null, some_object, some_string_enum,
+    validate_effective_rule_id, validate_managed_source_id, validate_rule_matchers,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -489,15 +490,14 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-pub const ROUTE_MODEL_V2_VERSION: u32 = 2;
+pub(crate) const ROUTE_MODEL_V2_VERSION: u32 = 2;
 
 /// Typed destination of an effective v2 routing rule (Plan §3.2).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    try_from = "RawEffectiveTarget"
+    rename_all_fields = "camelCase"
 )]
 pub enum EffectiveTarget {
     Block,
@@ -518,38 +518,41 @@ struct RawEffectiveTarget {
     reason: Option<UnavailableReason>,
 }
 
-impl TryFrom<RawEffectiveTarget> for EffectiveTarget {
-    type Error = &'static str;
-
-    fn try_from(raw: RawEffectiveTarget) -> Result<Self, Self::Error> {
+impl<'de> Deserialize<'de> for EffectiveTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawEffectiveTarget = deserialize_object(deserializer)?;
         match raw.kind.as_str() {
             "block" if raw.slot.is_none() && raw.reason.is_none() => Ok(Self::Block),
             "direct" if raw.slot.is_none() && raw.reason.is_none() => Ok(Self::Direct),
             "proxy" if raw.slot.is_none() && raw.reason.is_none() => Ok(Self::Proxy),
             "server" if raw.reason.is_none() => Ok(Self::Server {
-                slot: raw.slot.ok_or("missing field `slot`")?,
+                slot: raw.slot.ok_or_else(|| de::Error::missing_field("slot"))?,
             }),
             "group" if raw.reason.is_none() => Ok(Self::Group {
-                slot: raw.slot.ok_or("missing field `slot`")?,
+                slot: raw.slot.ok_or_else(|| de::Error::missing_field("slot"))?,
             }),
             "unavailable" if raw.slot.is_none() => Ok(Self::Unavailable {
-                reason: raw.reason.ok_or("missing field `reason`")?,
+                reason: raw
+                    .reason
+                    .ok_or_else(|| de::Error::missing_field("reason"))?,
             }),
-            "block" | "direct" | "proxy" | "server" | "group" | "unavailable" => {
-                Err("unexpected field for effective target kind")
-            }
-            _ => Err("unknown effective target kind"),
+            "block" | "direct" | "proxy" | "server" | "group" | "unavailable" => Err(
+                de::Error::custom("unexpected field for effective target kind"),
+            ),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &["block", "direct", "proxy", "server", "group", "unavailable"],
+            )),
         }
     }
 }
 
 /// Origin of an effective v2 rule in the logical policy or legacy profile sequence.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    try_from = "RawEffectiveRouteOrigin"
+    rename_all_fields = "camelCase"
 )]
 pub enum EffectiveRouteOrigin {
     Builtin { action: RouteAction, index: u32 },
@@ -561,31 +564,39 @@ pub enum EffectiveRouteOrigin {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEffectiveRouteOrigin {
     kind: String,
-    #[serde(default, deserialize_with = "some_non_null")]
+    #[serde(default, deserialize_with = "some_string_enum")]
     action: Option<RouteAction>,
     #[serde(default, deserialize_with = "some_non_null")]
     source_id: Option<String>,
     index: u32,
 }
 
-impl TryFrom<RawEffectiveRouteOrigin> for EffectiveRouteOrigin {
-    type Error = &'static str;
-
-    fn try_from(raw: RawEffectiveRouteOrigin) -> Result<Self, Self::Error> {
+impl<'de> Deserialize<'de> for EffectiveRouteOrigin {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawEffectiveRouteOrigin = deserialize_object(deserializer)?;
         match raw.kind.as_str() {
             "builtin" if raw.source_id.is_none() => Ok(Self::Builtin {
-                action: raw.action.ok_or("missing field `action`")?,
+                action: raw
+                    .action
+                    .ok_or_else(|| de::Error::missing_field("action"))?,
                 index: raw.index,
             }),
             "custom" if raw.action.is_none() && raw.source_id.is_none() => {
                 Ok(Self::Custom { index: raw.index })
             }
             "managed" if raw.action.is_none() => Ok(Self::Managed {
-                source_id: raw.source_id.ok_or("missing field `sourceId`")?,
+                source_id: raw
+                    .source_id
+                    .ok_or_else(|| de::Error::missing_field("sourceId"))?,
                 index: raw.index,
             }),
-            "builtin" | "custom" | "managed" => Err("unexpected field for route origin kind"),
-            _ => Err("unknown route origin kind"),
+            "builtin" | "custom" | "managed" => {
+                Err(de::Error::custom("unexpected field for route origin kind"))
+            }
+            other => Err(de::Error::unknown_variant(
+                other,
+                &["builtin", "custom", "managed"],
+            )),
         }
     }
 }
@@ -603,7 +614,7 @@ impl fmt::Debug for EffectiveRouteOrigin {
 
 /// One resolved v2 routing rule carrying its typed target, matchers, and logical origin.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct EffectiveRuleV2 {
     pub id: String,
     pub target: EffectiveTarget,
@@ -613,6 +624,7 @@ pub struct EffectiveRuleV2 {
     pub ips: Vec<String>,
     pub origin: EffectiveRouteOrigin,
 }
+impl_object_serde!(EffectiveRuleV2);
 
 // Rules carry user domains, IPs and local rule IDs; redact them in debug formatting.
 impl fmt::Debug for EffectiveRuleV2 {
@@ -630,23 +642,40 @@ impl fmt::Debug for EffectiveRuleV2 {
 
 /// Internal v2 effective route model (Plan §3.2); leaves v1 [`RouteModel`] untouched.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteModelV2 {
     pub version: u32,
     pub rules: Vec<EffectiveRuleV2>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dns_servers: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_map"
+    )]
     pub static_hosts: BTreeMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_string_enum"
+    )]
     pub fallback_action: Option<RouteAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_string_enum"
+    )]
     pub domain_strategy: Option<RouteDomainStrategy>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub fake_dns: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_object"
+    )]
     pub dns_policy: Option<DnsPolicy>,
 }
+impl_object_serde!(RouteModelV2);
 
 // Preserves DNS and route settings without exposing user domains, hosts or resolver URLs in logs.
 impl fmt::Debug for RouteModelV2 {
@@ -675,12 +704,45 @@ impl RouteModelV2 {
             });
         }
         ensure_limit("rules", self.rules.len(), MAX_POLICY_RULES)?;
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_builtins = [false; 3];
+        let mut seen_managed = BTreeSet::new();
+        let mut prev_index: Option<u32> = None;
         let mut total_matchers = 0usize;
         for rule in &self.rules {
             validate_effective_rule_id(&rule.id, "ruleId")?;
-            if let EffectiveRouteOrigin::Managed { source_id, .. } = &rule.origin {
-                validate_id(source_id, "sourceId")?;
+            if !seen_ids.insert(rule.id.as_str()) {
+                return Err(PolicyError::InvalidField("ruleId"));
             }
+            let index = match &rule.origin {
+                EffectiveRouteOrigin::Builtin { action, index } => {
+                    let (expected_target, slot) = match action {
+                        RouteAction::Block => (EffectiveTarget::Block, 0),
+                        RouteAction::Direct => (EffectiveTarget::Direct, 1),
+                        RouteAction::Proxy => (EffectiveTarget::Proxy, 2),
+                    };
+                    if rule.target != expected_target {
+                        return Err(PolicyError::InvalidField("target"));
+                    }
+                    if std::mem::replace(&mut seen_builtins[slot], true) {
+                        return Err(PolicyError::InvalidField("origin"));
+                    }
+                    *index
+                }
+                EffectiveRouteOrigin::Custom { index } => *index,
+                EffectiveRouteOrigin::Managed { source_id, index } => {
+                    validate_managed_source_id(source_id)?;
+                    if !seen_managed.insert(source_id.as_str()) {
+                        return Err(PolicyError::InvalidField("sourceId"));
+                    }
+                    *index
+                }
+            };
+            if (index as usize) >= MAX_POLICY_RULES || prev_index.is_some_and(|prev| index <= prev)
+            {
+                return Err(PolicyError::InvalidField("origin"));
+            }
+            prev_index = Some(index);
             validate_rule_matchers(&rule.domains, &rule.ips, &mut total_matchers)?;
         }
         Ok(())

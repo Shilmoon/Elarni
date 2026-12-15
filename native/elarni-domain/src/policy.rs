@@ -11,19 +11,50 @@ use thiserror::Error;
 use crate::model::RouteAction;
 use crate::routing::{MAX_ROUTING_TARGETS, ManagedDestination, ManagedSource, RouteOrder};
 
-pub const POLICY_CATALOG_VERSION: u32 = 2;
-pub const ROUTING_POLICY_VERSION: u32 = 1;
-pub const MAX_POLICY_GROUPS: usize = 128;
-pub const MAX_POLICY_GROUP_MEMBERS: usize = 64;
-pub const MAX_POLICY_TOTAL_MEMBERSHIPS: usize = 1_024;
-pub const MAX_POLICY_GROUP_NAME_BYTES: usize = 128;
-pub const MAX_POLICY_RULES: usize = 128;
-pub const MAX_POLICY_ID_BYTES: usize = 128;
-pub const MAX_POLICY_MATCHER_BYTES: usize = 512;
+pub(crate) const ROUTING_POLICY_VERSION: u32 = 1;
+pub(crate) const MAX_POLICY_GROUPS: usize = 128;
+pub(crate) const MAX_POLICY_GROUP_MEMBERS: usize = 64;
+pub(crate) const MAX_POLICY_TOTAL_MEMBERSHIPS: usize = 1_024;
+pub(crate) const MAX_POLICY_GROUP_NAME_BYTES: usize = 128;
+pub(crate) const MAX_POLICY_RULES: usize = 128;
+pub(crate) const MAX_POLICY_ID_BYTES: usize = 128;
+pub(crate) const MAX_POLICY_MATCHER_BYTES: usize = 512;
+
+macro_rules! impl_object_serde {
+    ($ty:ty) => {
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                Self::serialize(self, s)
+            }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                $crate::policy::deserialize_object_with(d, Self::deserialize)
+            }
+        }
+    };
+}
+pub(crate) use impl_object_serde;
+
+macro_rules! impl_string_enum_serde {
+    ($ty:ty) => {
+        impl Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                Self::serialize(self, s)
+            }
+        }
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let text = String::deserialize(d)?;
+                Self::deserialize(de::value::StringDeserializer::new(text))
+            }
+        }
+    };
+}
 
 /// Stable machine-readable error codes defined in Plan §3.8.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(remote = "Self", rename_all = "snake_case")]
 pub enum PolicyErrorCode {
     PolicyInvalid,
     PolicyReferenceMissing,
@@ -44,6 +75,7 @@ pub enum PolicyErrorCode {
     PolicySessionChanged,
     RoutingExportNotRepresentable,
 }
+impl_string_enum_serde!(PolicyErrorCode);
 
 impl PolicyErrorCode {
     pub const fn as_str(self) -> &'static str {
@@ -126,11 +158,12 @@ pub enum ValidationMode {
 
 /// Closed catalog reference to a server node in a subscription or local source.
 #[derive(Clone, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerRef {
     pub subscription_id: String,
     pub node_id: String,
 }
+impl_object_serde!(ServerRef);
 
 impl fmt::Debug for ServerRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -147,30 +180,33 @@ impl ServerRef {
 
 /// Strategy of a shared local server group (Plan §3.1).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(remote = "Self", rename_all = "kebab-case")]
 pub enum PolicyGroupStrategy {
     Select,
     Fallback,
     UrlTest,
 }
+impl_string_enum_serde!(PolicyGroupStrategy);
 
 /// Repair reason when a fixed target or manual group choice is unavailable (Plan §3.1, §8).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum UnavailableReason {
     Missing,
     IdentityChanged,
     UnsupportedChain,
     Excluded,
 }
+impl_string_enum_serde!(UnavailableReason);
 
 /// One ordered server-only member inside a local [`PolicyGroup`] (Owner Decision #2).
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyGroupMember {
     pub id: String,
     pub server: ServerRef,
 }
+impl_object_serde!(PolicyGroupMember);
 
 impl fmt::Debug for PolicyGroupMember {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -187,17 +223,26 @@ impl PolicyGroupMember {
 
 /// Shared catalog-level server group referenced by one or more routing policies (Plan §3.1).
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicyGroup {
     pub id: String,
     pub name: String,
     pub strategy: PolicyGroupStrategy,
     pub members: Vec<PolicyGroupMember>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_non_null"
+    )]
     pub selected_member_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_non_null"
+    )]
     pub blocked_reason: Option<UnavailableReason>,
 }
+impl_object_serde!(PolicyGroup);
 
 impl fmt::Debug for PolicyGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -320,7 +365,7 @@ struct RawPolicyTarget {
 
 impl<'de> Deserialize<'de> for PolicyTarget {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let r = RawPolicyTarget::deserialize(deserializer)?;
+        let r: RawPolicyTarget = deserialize_object(deserializer)?;
         let bare = r.server.is_none() && r.group_id.is_none() && r.reason.is_none();
         match r.kind.as_str() {
             "block" if bare => Ok(Self::Block),
@@ -417,7 +462,7 @@ pub enum PolicyRule {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPolicyRule {
     kind: String,
-    #[serde(default, deserialize_with = "some_non_null")]
+    #[serde(default, deserialize_with = "some_string_enum")]
     action: Option<RouteAction>,
     #[serde(default, deserialize_with = "some_non_null")]
     id: Option<String>,
@@ -433,7 +478,7 @@ struct RawPolicyRule {
 
 impl<'de> Deserialize<'de> for PolicyRule {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let r = RawPolicyRule::deserialize(deserializer)?;
+        let r: RawPolicyRule = deserialize_object(deserializer)?;
         let no_custom = r.id.is_none() && r.domains.is_none() && r.ips.is_none();
         match r.kind.as_str() {
             "builtin" if no_custom && r.source_id.is_none() && r.target.is_none() => {
@@ -497,11 +542,12 @@ impl PolicyRule {
 
 /// Profile-local versioned routing policy stored beside the portable Happ profile (Plan §3.1).
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoutingPolicy {
     pub version: u32,
     pub rules: Vec<PolicyRule>,
 }
+impl_object_serde!(RoutingPolicy);
 
 impl fmt::Debug for RoutingPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -515,17 +561,20 @@ impl fmt::Debug for RoutingPolicy {
 }
 
 impl RoutingPolicy {
+    /// Structural-only policy validation without catalog node/group or managed-source context.
     pub fn validate(&self, mode: ValidationMode) -> Result<(), PolicyError> {
         self.validate_with(mode, None, None)
     }
 
+    /// Full policy validation against a validated catalog snapshot and profile managed sources.
     pub fn validate_in_catalog(
         &self,
         mode: ValidationMode,
         catalog: &PolicyCatalogContext,
-        managed_sources: Option<&ManagedSourcesContext>,
+        managed_sources: &ManagedSourcesContext,
     ) -> Result<(), PolicyError> {
-        self.validate_with(mode, Some(catalog), managed_sources)
+        managed_sources.validate()?;
+        self.validate_with(mode, Some(catalog), Some(managed_sources))
     }
 
     fn validate_with(
@@ -572,7 +621,7 @@ impl RoutingPolicy {
                     validate_target(target, mode, catalog)?;
                 }
                 PolicyRule::Managed { source_id, target } => {
-                    validate_id(source_id, "sourceId")?;
+                    validate_managed_source_id(source_id)?;
                     if !managed_ids.insert(source_id.as_str()) {
                         return Err(PolicyError::InvalidField("sourceId"));
                     }
@@ -646,7 +695,7 @@ impl RoutingPolicy {
 
 /// Eligibility of a catalog server node for local policy targeting (Plan §2.1, §2.2, §2.4).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(remote = "Self", rename_all = "camelCase")]
 pub enum NodeEligibility {
     #[default]
     Eligible,
@@ -656,16 +705,18 @@ pub enum NodeEligibility {
     GroupCycle,
     IdentityChanged,
 }
+impl_string_enum_serde!(NodeEligibility);
 
 /// Catalog metadata for one server node without carrying credentials or raw configs.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
 pub struct CatalogNode {
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
     pub eligibility: NodeEligibility,
 }
+impl_object_serde!(CatalogNode);
 
 /// Profile-scoped managed source sets separating routing lists from DNS lists.
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -686,16 +737,35 @@ impl fmt::Debug for ManagedSourcesContext {
 }
 
 impl ManagedSourcesContext {
-    pub fn from_sources(sources: &[ManagedSource]) -> Self {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn from_sources(sources: &[ManagedSource]) -> Result<Self, PolicyError> {
         let mut ctx = Self::default();
+        let mut seen = BTreeSet::new();
         for source in sources {
+            validate_managed_source_id(&source.id)?;
+            if !seen.insert(source.id.as_str()) {
+                return Err(PolicyError::InvalidField("managedSources"));
+            }
             if source.destination == ManagedDestination::Dns {
                 ctx.dns_ids.insert(source.id.clone());
             } else {
                 ctx.routing_ids.insert(source.id.clone());
             }
         }
-        ctx
+        Ok(ctx)
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        for id in self.routing_ids.iter().chain(&self.dns_ids) {
+            validate_managed_source_id(id)?;
+        }
+        if !self.routing_ids.is_disjoint(&self.dns_ids) {
+            return Err(PolicyError::InvalidField("managedSources"));
+        }
+        Ok(())
     }
 }
 
@@ -723,17 +793,26 @@ impl PolicyCatalogContext {
         groups: Vec<PolicyGroup>,
         mode: ValidationMode,
     ) -> Result<Self, PolicyError> {
-        let nodes: BTreeMap<ServerRef, CatalogNode> = nodes.into_iter().collect();
-        validate_policy_groups(&groups, mode, Some(&nodes))?;
+        let mut node_map = BTreeMap::new();
+        for (server, node) in nodes {
+            server.validate()?;
+            if node_map.insert(server, node).is_some() {
+                return Err(PolicyError::InvalidField("nodes"));
+            }
+        }
+        validate_policy_groups(&groups, mode, Some(&node_map))?;
         let groups = groups.into_iter().map(|g| (g.id.clone(), g)).collect();
-        Ok(Self { nodes, groups })
+        Ok(Self {
+            nodes: node_map,
+            groups,
+        })
     }
 
     pub fn validate_policy(
         &self,
         policy: &RoutingPolicy,
         mode: ValidationMode,
-        managed_sources: Option<&ManagedSourcesContext>,
+        managed_sources: &ManagedSourcesContext,
     ) -> Result<(), PolicyError> {
         policy.validate_in_catalog(mode, self, managed_sources)
     }
@@ -877,7 +956,22 @@ pub(crate) fn validate_effective_rule_id(
     value: &str,
     field: &'static str,
 ) -> Result<(), PolicyError> {
+    if let Some(source_id) = value.strip_prefix("managed:") {
+        return validate_managed_source_id(source_id).map_err(|_| PolicyError::InvalidField(field));
+    }
     validate_id_chars(value, field, true)
+}
+
+/// Matches existing `ManagedSource.id` validation in `routing.rs:743-749` (1..=128 ASCII
+/// alphanumeric or `-_.`, rejecting empty values, path separators, whitespace, and controls).
+pub(crate) fn validate_managed_source_id(value: &str) -> Result<(), PolicyError> {
+    let ok = !value.is_empty()
+        && value.len() <= MAX_POLICY_ID_BYTES
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    ok.then_some(())
+        .ok_or(PolicyError::InvalidField("sourceId"))
 }
 
 fn validate_id_chars(
@@ -960,22 +1054,34 @@ fn validate_matcher_base(target: &str, field: &'static str) -> Result<(), Policy
 
 fn validate_domain_matcher(target: &str) -> Result<(), PolicyError> {
     validate_matcher_base(target, "domains")?;
-    if crate::compiler::invalid_regexp(target) {
-        return Err(PolicyError::InvalidField("domains"));
-    }
-    if !target.starts_with("regexp:") {
-        let bare = target.trim_start_matches('!');
-        let is_ext = bare.starts_with("ext:")
-            || bare.starts_with("ext-domain:")
-            || bare.starts_with("ext-site:");
-        if bare.starts_with("geoip:")
-            || bare.starts_with("ext-ip:")
-            || target.contains("://")
-            || target.contains('\\')
-            || (!is_ext && target.contains('/'))
-        {
+    if let Some(pattern) = target.strip_prefix("regexp:") {
+        if pattern.is_empty() || crate::compiler::invalid_regexp(target) {
             return Err(PolicyError::InvalidField("domains"));
         }
+        return Ok(());
+    }
+    if let Some(rest) = target.strip_prefix("domain:") {
+        if rest.trim_start_matches('.').is_empty() {
+            return Err(PolicyError::InvalidField("domains"));
+        }
+    } else if let Some(rest) = target
+        .strip_prefix("full:")
+        .or_else(|| target.strip_prefix("keyword:"))
+        && rest.is_empty()
+    {
+        return Err(PolicyError::InvalidField("domains"));
+    }
+    let bare = target.trim_start_matches('!');
+    let is_ext = bare.starts_with("ext:")
+        || bare.starts_with("ext-domain:")
+        || bare.starts_with("ext-site:");
+    if bare.starts_with("geoip:")
+        || bare.starts_with("ext-ip:")
+        || target.contains("://")
+        || target.contains('\\')
+        || (!is_ext && target.contains('/'))
+    {
+        return Err(PolicyError::InvalidField("domains"));
     }
     Ok(())
 }
@@ -991,4 +1097,91 @@ pub(crate) fn some_non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
+}
+
+/// Forces struct deserialization to accept only a JSON object (rejecting positional arrays).
+pub(crate) fn deserialize_object_with<'de, D, T, F>(
+    deserializer: D,
+    deserialize_fn: F,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    F: FnOnce(MapOnlyDeserializer<D>) -> Result<T, D::Error>,
+{
+    deserialize_fn(MapOnlyDeserializer(deserializer))
+}
+
+pub(crate) fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    deserialize_object_with(deserializer, T::deserialize)
+}
+
+pub(crate) fn some_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    deserialize_object(deserializer).map(Some)
+}
+
+pub(crate) struct MapOnlyDeserializer<D>(D);
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnlyDeserializer<D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    fn deserialize_struct<V: de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+        byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+        enum identifier ignored_any
+    }
+}
+
+/// Enforces string-only wire representation for optional enum fields (rejecting `{"v": null}` and `null`).
+pub(crate) fn some_string_enum<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    T::deserialize(de::value::StringDeserializer::new(text)).map(Some)
+}
+
+/// Deserializes a JSON object into a `BTreeMap`, rejecting positional arrays and duplicate keys.
+pub(crate) fn deserialize_unique_map<'de, D, K, V>(
+    deserializer: D,
+) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    struct Visitor<K, V>(std::marker::PhantomData<(K, V)>);
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> de::Visitor<'de> for Visitor<K, V> {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON object with unique keys")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if entries.insert(key, value).is_some() {
+                    return Err(de::Error::custom("duplicate object key"));
+                }
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Visitor(std::marker::PhantomData))
 }
