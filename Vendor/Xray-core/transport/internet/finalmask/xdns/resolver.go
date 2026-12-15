@@ -3,6 +3,7 @@ package xdns
 import (
 	"errors"
 	"net"
+	"time"
 
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 )
@@ -10,8 +11,25 @@ import (
 type Resolver interface {
 	Addr() *net.UDPAddr
 	Read(p []byte) (int, error)
-	Send(p []byte)
+	// Send hands p over to be sent and returns an error for a query that will not leave: after Close, when
+	// the resolver could not take it before deadline, or when it could not send it. The zero time is no
+	// deadline (Elarni)
+	Send(p []byte, deadline time.Time) error
 	Close()
+}
+
+var (
+	errSendDeadline = errors.New("xdns: the resolver took no query before the deadline")
+	errNoSocket     = errors.New("xdns: no socket to the resolver")
+)
+
+// expiry is a channel that gets a time at deadline, none for the zero time, and what stops its timer.
+func expiry(deadline time.Time) (<-chan time.Time, func() bool) {
+	if deadline.IsZero() {
+		return nil, func() bool { return false }
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	return timer.C, timer.Stop
 }
 
 func NewResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {

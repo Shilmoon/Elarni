@@ -18,8 +18,11 @@ type fakeResolver struct {
 	mu   sync.Mutex
 	sent [][]byte
 	// at has the time of each send; a send waits for gate, when there is one, or for Close
-	at      []time.Time
-	gate    chan struct{}
+	at   []time.Time
+	gate chan struct{}
+	// entered has, by the clock now, when each send began, which is when the client let its question go
+	entered []time.Time
+	now     func() time.Time
 	answers chan []byte
 	closeCh chan struct{}
 	once    sync.Once
@@ -40,7 +43,12 @@ func (f *fakeResolver) Read(p []byte) (int, error) {
 	}
 }
 
-func (f *fakeResolver) Send(p []byte) {
+func (f *fakeResolver) Send(p []byte, _ time.Time) error {
+	if f.now != nil {
+		f.mu.Lock()
+		f.entered = append(f.entered, f.now())
+		f.mu.Unlock()
+	}
 	if f.gate != nil {
 		select {
 		case <-f.gate:
@@ -51,6 +59,7 @@ func (f *fakeResolver) Send(p []byte) {
 	defer f.mu.Unlock()
 	f.sent = append(f.sent, append([]byte(nil), p...))
 	f.at = append(f.at, time.Now())
+	return nil
 }
 
 func (f *fakeResolver) sends() int {
@@ -149,7 +158,7 @@ func newHarnessOn(t *testing.T, a *account, clock *testClock, extraPoll int32, r
 	h := &clientHarness{t: t, acct: a, domain: domain, clock: clock, got: make(chan string, 16), readEnded: make(chan struct{})}
 	rs := make([]Resolver, resolvers)
 	for i := range rs {
-		f := &fakeResolver{addr: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53 + i}, answers: make(chan []byte), closeCh: make(chan struct{})}
+		f := &fakeResolver{addr: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53 + i}, now: a.now, answers: make(chan []byte), closeCh: make(chan struct{})}
 		h.resolvers = append(h.resolvers, f)
 		rs[i] = f
 	}

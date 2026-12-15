@@ -36,11 +36,15 @@ func DefaultLimits(mobile bool) Limits {
 	return l
 }
 
+// maxInterval is the longest time between two questions that an account keeps: SetLimits refuses a rate below
+// one question in it, which the questions would exceed.
+const maxInterval = time.Hour
+
 func (l Limits) validate() error {
-	rate := func(r float64) bool { return r > 0 && !math.IsInf(r, 0) }
+	rate := func(r float64) bool { return r >= float64(time.Second)/float64(maxInterval) && !math.IsInf(r, 0) }
 	if !rate(l.Rate) || !rate(l.EndpointRate) || l.Burst <= 0 || l.EndpointBurst <= 0 || l.InFlight <= 0 ||
 		l.EndpointInFlight <= 0 || l.Clients <= 0 || l.MaxWait <= 0 {
-		return errors.New("xdns: every limit must be above zero")
+		return errors.New("xdns: every limit must be above zero, and a rate at one question an hour or above")
 	}
 	if l.EndpointRate > l.Rate || l.EndpointBurst > l.Burst || l.EndpointInFlight > l.InFlight {
 		return errors.New("xdns: a limit of one resolver is above the total")
@@ -82,6 +86,8 @@ type ticket struct {
 type bucket struct {
 	tat      time.Time
 	inFlight int
+	// sent is as tat, for the questions that left
+	sent time.Time
 	// what tat and inFlight become if the reservation under way is admitted
 	newTat      time.Time
 	newInFlight int
@@ -103,9 +109,12 @@ type account struct {
 	sweepEvery time.Duration
 	lim        Limits
 	tat        time.Time
-	inFlight   int
-	clients    int
-	endpoints  map[string]*bucket
+	// sent is as tat, for the questions that left: they keep the rate and the burst as their slots do, so
+	// that late ones leave in no batch
+	sent      time.Time
+	inFlight  int
+	clients   int
+	endpoints map[string]*bucket
 
 	reserved, refused, dispatched, released atomic.Uint64
 }
@@ -117,7 +126,7 @@ func newAccount(l Limits, now func() time.Time) *account {
 
 // spacing is the time between two questions at rate, and how far ahead of it a burst may go.
 func spacing(rate float64, burst int) (interval, tolerance time.Duration) {
-	interval = time.Duration(min(math.Ceil(float64(time.Second)/rate), float64(time.Hour)))
+	interval = time.Duration(min(math.Ceil(float64(time.Second)/rate), float64(maxInterval)))
 	if int64(burst-1) > math.MaxInt64/int64(interval) {
 		return interval, math.MaxInt64
 	}
@@ -204,6 +213,28 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 	return tickets, true
 }
 
+// depart takes the turn of a question to endpoint to leave now, and returns 0, or tells how long the question
+// still has to wait for it. The slot of the question has come: this keeps the rate when questions leave later
+// than their slots.
+func (a *account) depart(endpoint string) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	interval, tolerance := spacing(a.lim.Rate, a.lim.Burst)
+	endpointInterval, endpointTolerance := spacing(a.lim.EndpointRate, a.lim.EndpointBurst)
+	b := a.endpoints[endpoint]
+	if b == nil {
+		b = &bucket{}
+		a.endpoints[endpoint] = b
+	}
+	if wait := latest(now, a.sent.Add(-tolerance), b.sent.Add(-endpointTolerance)).Sub(now); wait > 0 {
+		return wait
+	}
+	a.sent, b.sent = latest(a.sent, now).Add(interval), latest(b.sent, now).Add(endpointInterval)
+	a.dispatched.Add(1)
+	return 0
+}
+
 // release returns the credit of n questions to endpoint that are answered, expired or never sent. It never
 // returns more than are out.
 func (a *account) release(endpoint string, n int) {
@@ -234,7 +265,7 @@ func (a *account) admit() bool {
 	// resolvers of clients long gone do not add up
 	now := a.now()
 	for endpoint, b := range a.endpoints {
-		if b.inFlight == 0 && !b.tat.After(now) {
+		if b.inFlight == 0 && !b.tat.After(now) && !b.sent.After(now) {
 			delete(a.endpoints, endpoint)
 		}
 	}

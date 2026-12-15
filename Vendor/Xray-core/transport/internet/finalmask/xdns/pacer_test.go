@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -78,6 +79,99 @@ func TestPacerSendsInOrderNoEarlierThanTheSlots(t *testing.T) {
 	}
 }
 
+// requireRate fails unless every interval has at most burst + rate x interval of the times.
+func requireRate(t *testing.T, what string, at []time.Time, rate float64, burst int) {
+	t.Helper()
+	slices.SortFunc(at, time.Time.Compare)
+	// as for the slots: f(j) - f(i) <= burst - 1 for f(k) = k - rate x at[k]
+	lowest := math.Inf(1)
+	for k, sent := range at {
+		f := float64(k) - rate*sent.Sub(accountStart).Seconds()
+		if lowest = min(lowest, f); f-lowest > float64(burst-1)+1e-6 {
+			t.Errorf("%s at %v/s burst %d: question %d of %d left %.3f questions over the bound", what, rate, burst, k, len(at), f-lowest-float64(burst-1))
+			return
+		}
+	}
+}
+
+// Questions that are late leave at the rate too, in total and to each resolver: the pacers of two clients that
+// their resolvers held up send no batch to catch up.
+func TestLateQuestionsLeaveAtTheRate(t *testing.T) {
+	l := paced(200, 1)
+	l.EndpointRate = 100
+	a, clock := testAccount(l)
+	gate := make(chan struct{})
+	clients := []*clientHarness{newHarnessOn(t, a, clock, 0, 2, TypeTXT), newHarnessOn(t, a, clock, 0, 2, TypeTXT)}
+	// left has when the questions to each of the two resolvers left, and when all of them did
+	left := func() (at [3][]time.Time) {
+		for _, h := range clients {
+			for i, f := range h.resolvers {
+				f.mu.Lock()
+				at[i] = append(at[i], f.entered...)
+				at[2] = append(at[2], f.entered...)
+				f.mu.Unlock()
+			}
+		}
+		return at
+	}
+	count := func() int { return len(left()[2]) }
+	// step moves the clock while no question is between its turn to leave and its resolver, and has the
+	// pacers look at it
+	step := func(d time.Duration) {
+		eventually(t, "a question got its turn to leave and did not reach its resolver", func() bool {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if uint64(count()) != a.dispatched.Load() {
+				return false
+			}
+			clock.advance(d)
+			return true
+		})
+		for _, h := range clients {
+			select {
+			case h.c.wake <- struct{}{}:
+			default:
+			}
+		}
+	}
+	for _, h := range clients {
+		for _, f := range h.resolvers {
+			f.gate = gate
+		}
+		for k := range 6 {
+			if _, err := h.c.WriteTo([]byte(fmt.Sprint("p", k)), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// each pacer is held in its first send, while the slots of all the other questions pass
+	eventually(t, "the first questions of the two clients did not leave", func() bool {
+		if count() == 2 {
+			return true
+		}
+		step(5 * time.Millisecond)
+		return false
+	})
+	step(200 * time.Millisecond)
+	close(gate)
+	eventually(t, "no question left after the resolvers let go", func() bool { return count() >= 3 })
+	time.Sleep(5 * time.Millisecond)
+	if n := count(); n != 3 {
+		t.Fatalf("with the clock standing still %d of the 10 late questions left, want 1", n-2)
+	}
+	eventually(t, "the 12 questions did not leave", func() bool {
+		if count() == 12 {
+			return true
+		}
+		step(5 * time.Millisecond)
+		return false
+	})
+	at := left()
+	requireRate(t, "all questions", at[2], l.Rate, l.Burst)
+	requireRate(t, "the questions to the first resolver", at[0], l.EndpointRate, l.EndpointBurst)
+	requireRate(t, "the questions to the second resolver", at[1], l.EndpointRate, l.EndpointBurst)
+}
+
 // A write without credit is refused at once and sends nothing. The queue holds what the account admitted, no
 // more, and Close returns the credits of the questions still in it.
 func TestRefusedWriteSendsNothingAndCloseReturnsEveryCredit(t *testing.T) {
@@ -135,8 +229,12 @@ func TestWriteReservesAllItsQuestionsOrNone(t *testing.T) {
 	if s := a.stats(); s.inFlight != 5 || s.reserved != 5 || s.refused != 7 {
 		t.Fatalf("after the packet and its two extra polls: %+v, want 5 reserved and one poll refused", s)
 	}
-	clock.advance(time.Second)
-	eventually(t, "the five questions were not sent", func() bool { return h.resolvers[0].sends() == 5 })
+	// the slots are 10 ms apart, and so are the turns to leave
+	for sent := 1; sent <= 5; sent++ {
+		eventually(t, fmt.Sprintf("question %d was not sent", sent), func() bool { return h.resolvers[0].sends() == sent })
+		clock.advance(10 * time.Millisecond)
+		h.c.wake <- struct{}{}
+	}
 	want := []string{"fragment 0 of 4", "fragment 1 of 4", "fragment 2 of 4", "fragment 3 of 4", "poll"}
 	if got := h.sentTo(0); !slices.Equal(got, want) {
 		t.Fatalf("sent %v, want %v", got, want)

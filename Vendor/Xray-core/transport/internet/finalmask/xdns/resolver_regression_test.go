@@ -109,31 +109,57 @@ type enteredResolver struct {
 	entered chan struct{}
 }
 
-func (r *enteredResolver) Send(p []byte) {
+func (r *enteredResolver) Send(p []byte, deadline time.Time) error {
 	r.entered <- struct{}{}
-	r.Resolver.Send(p)
+	return r.Resolver.Send(p, deadline)
 }
 
-// closeEndsABlockedWrite has the one worker of resolver wait for an answer that never comes, blocks the
-// send of a second write on it, and closes the client: Close returns, with the pacer that was in that send.
-// The write itself did not wait: it queued its question. A write after Close fails.
+// closeEndsABlockedWrite has the one worker of resolver wait for an answer that never comes and blocks the
+// send of a second write on it, with a third write queued behind. The writes themselves did not wait. The
+// questions expire all the same, the one in the blocked send too, and return their credits; Close then returns,
+// with the pacer that was in that send, and returns the credits that are left, each once: those of another
+// client of the resolver stay out. A write after Close fails.
 func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan struct{}) {
 	t.Helper()
 	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// the clock is the real one, which the resolver has, moved ahead by what the test adds
+	clock := &testClock{t: time.Now()}
+	a := newAccount(roomy(), clock.now)
+	a.sweepEvery = time.Millisecond
 	entered := make(chan struct{}, 8)
-	c := newTestClient(newAccount(roomy(), time.Now), domain, 0, &enteredResolver{resolver, entered})
-	if _, err := c.WriteTo([]byte("first"), nil); err != nil {
-		t.Fatal(err)
+	c := newTestClient(a, domain, 0, &enteredResolver{resolver, entered})
+	silent := &fakeResolver{addr: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53}, answers: make(chan []byte), closeCh: make(chan struct{})}
+	other := newTestClient(a, domain, 0, silent)
+	defer other.Close()
+	ask := func(c *xdnsClient, payload string) {
+		t.Helper()
+		if _, err := c.WriteTo([]byte(payload), nil); err != nil {
+			t.Fatal(err)
+		}
 	}
+	unanswered := func(want int, why string) {
+		t.Helper()
+		eventually(t, why, func() bool { return a.stats().inFlight == want })
+	}
+	ask(c, "first")
 	await(t, entered, "the first write never reached the resolver")
 	await(t, queried, "the first query never reached the server")
-	if _, err := c.WriteTo([]byte("second"), nil); err != nil {
-		t.Fatal(err)
-	}
+	ask(c, "second")
 	await(t, entered, "the second write never reached the resolver")
+	ask(c, "third")
+	ask(other, "fourth")
+	eventually(t, "the question of the other client was not sent", func() bool { return silent.sends() == 1 })
+	unanswered(4, "the four questions do not have their credits")
+
+	clock.advance(pendingTTL)
+	unanswered(0, "questions keep their credits past their expiry while the pacer is in a blocked send")
+	ask(c, "fifth")
+	ask(other, "sixth")
+	ask(other, "seventh")
+	eventually(t, "the questions of the other client were not sent", func() bool { return silent.sends() == 3 })
 
 	closed := make(chan struct{})
 	go func() {
@@ -141,41 +167,172 @@ func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan stru
 		close(closed)
 	}()
 	await(t, closed, "Close waits for the send its busy resolver blocks")
-	if _, err := c.WriteTo([]byte("third"), nil); err != io.ErrClosedPipe {
+	if _, err := c.WriteTo([]byte("late"), nil); err != io.ErrClosedPipe {
 		t.Fatalf("a write after Close returned %v, want %v", err, io.ErrClosedPipe)
 	}
-	if s := c.acct.stats(); s.inFlight != 0 || s.clients != 0 {
-		t.Fatalf("after Close: %+v, want no question unanswered and no client", s)
+	if s := a.stats(); s.inFlight != 2 || s.clients != 1 || s.reserved != 7 || s.released != 5 {
+		t.Fatalf("after Close: %+v, want 5 of 7 credits back, the two of the other client out, and that client", s)
 	}
+	other.Close()
+	if s := a.stats(); s.inFlight != 0 || s.clients != 0 || s.released != 7 {
+		t.Fatalf("after Close of both clients: %+v, want no question unanswered and no client", s)
+	}
+}
+
+// A question that its resolver did not send waits for no answer and returns its credit at once: sends that
+// fail do not use up the room of a resolver.
+func TestQuestionThatDidNotLeaveReturnsItsCredit(t *testing.T) {
+	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
+	for name, dialer := range map[string]func(t *testing.T) (*finalmask.Dialer, func()){
+		"after a redial that failed": func(t *testing.T) (*finalmask.Dialer, func()) {
+			first := newNotedPacketConn()
+			var dials atomic.Int32
+			return &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+				if dials.Add(1) == 1 {
+					return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+				}
+				return nil, io.ErrUnexpectedEOF
+			}}, func() { first.die(t) }
+		},
+		"after a write that failed": func(*testing.T) (*finalmask.Dialer, func()) {
+			return &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+				return &net.PacketConnWrapper{PacketConn: &refusingPacketConn{closed: make(chan struct{})}, Dest: dest}, nil
+			}}, func() {}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dialer, breakSocket := dialer(t)
+			resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := roomy()
+			l.InFlight, l.EndpointInFlight = 2, 2
+			a := newAccount(l, time.Now)
+			c := newTestClient(a, domain, 0, resolver)
+			defer c.Close()
+			breakSocket()
+			for k := range 6 {
+				if k%2 == 0 {
+					eventually(t, "the questions that were not sent keep their credits", func() bool {
+						s := a.stats()
+						return s.dispatched == uint64(k) && s.inFlight == 0
+					})
+				}
+				if _, err := c.WriteTo([]byte("ping"), nil); err != nil {
+					t.Fatalf("write %d, with room for two unanswered questions and none sent: %v", k, err)
+				}
+			}
+			c.Close()
+			if s := a.stats(); s.inFlight != 0 || s.reserved != 6 || s.released != 6 {
+				t.Fatalf("after Close: %+v, want 6 credits taken and returned", s)
+			}
+		})
+	}
+}
+
+// busyResolvers are a TCP and a DoH resolver whose one worker gets no answer to its query, and what tells of
+// each query that reaches the server.
+var busyResolvers = map[string]func(t *testing.T) (Resolver, <-chan struct{}){
+	"TCP": func(t *testing.T) (Resolver, <-chan struct{}) {
+		server := newSilentDNSOverTCP(t, func(int) bool { return false })
+		resolver, err := newTCPResolver(&ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resolver, server.queried
+	},
+	"DoH": func(t *testing.T) (Resolver, <-chan struct{}) {
+		queried, release := make(chan struct{}, 8), make(chan struct{})
+		server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			queried <- struct{}{}
+			<-release
+		}))
+		t.Cleanup(server.Close)
+		t.Cleanup(func() { close(release) })
+		resolver, err := NewDOHResolver(&ResolverProto{
+			Type:      "https",
+			Addr:      server.URL + "/dns-query",
+			Worker:    1,
+			TlsConfig: &tls.Config{AllowInsecure: true},
+		}, loopbackTCPDialer())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resolver, queried
+	},
 }
 
 func TestClientCloseEndsAWriteBlockedOnABusyTCPResolver(t *testing.T) {
-	server := newSilentDNSOverTCP(t, func(int) bool { return false })
-	resolver, err := newTCPResolver(&ResolverProto{Type: "tcp", Addr: server.addr, Worker: 1}, loopbackTCPDialer(), time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closeEndsABlockedWrite(t, resolver, server.queried)
+	resolver, queried := busyResolvers["TCP"](t)
+	closeEndsABlockedWrite(t, resolver, queried)
 }
 
 func TestClientCloseEndsAWriteBlockedOnABusyDOHResolver(t *testing.T) {
-	queried, release := make(chan struct{}, 8), make(chan struct{})
-	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		queried <- struct{}{}
+	resolver, queried := busyResolvers["DoH"](t)
+	closeEndsABlockedWrite(t, resolver, queried)
+}
+
+// A resolver whose workers are busy takes a query until its deadline and no longer, and none after Close.
+func TestBusyResolverTakesNoQueryAfterItsDeadline(t *testing.T) {
+	for name, busy := range busyResolvers {
+		t.Run(name, func(t *testing.T) {
+			resolver, queried := busy(t)
+			if err := resolver.Send([]byte("held"), time.Time{}); err != nil {
+				t.Fatal(err)
+			}
+			await(t, queried, "the first query never reached the server")
+			if err := resolver.Send([]byte("late"), time.Now().Add(10*time.Millisecond)); err != errSendDeadline {
+				t.Fatalf("a query to a busy resolver returned %v, want %v", err, errSendDeadline)
+			}
+			resolver.Close()
+			if err := resolver.Send([]byte("after Close"), time.Time{}); err != io.ErrClosedPipe || len(queried) != 0 {
+				t.Fatalf("a query after Close returned %v, and %d more queries reached the server", err, len(queried))
+			}
+		})
+	}
+}
+
+// A UDP resolver tells of a query that did not leave: without a socket after a redial that failed, when a
+// redial outlasts the deadline, when the write fails, and after Close.
+func TestUDPResolverTellsOfAQueryThatDidNotLeave(t *testing.T) {
+	first := newNotedPacketConn()
+	dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
+	release := make(chan struct{})
+	var dials atomic.Int32
+	dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+		switch dials.Add(1) {
+		case 1:
+			return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+		case 2:
+			return nil, io.ErrUnexpectedEOF
+		}
 		<-release
-	}))
-	t.Cleanup(server.Close)
-	t.Cleanup(func() { close(release) })
-	resolver, err := NewDOHResolver(&ResolverProto{
-		Type:      "https",
-		Addr:      server.URL + "/dns-query",
-		Worker:    1,
-		TlsConfig: &tls.Config{AllowInsecure: true},
-	}, loopbackTCPDialer())
+		return &net.PacketConnWrapper{PacketConn: &refusingPacketConn{closed: make(chan struct{})}, Dest: dest}, nil
+	}}
+	resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeEndsABlockedWrite(t, resolver, queried)
+	first.die(t)
+	if err := resolver.Send([]byte("query"), time.Time{}); err != errNoSocket {
+		t.Fatalf("a query after a redial that failed returned %v, want %v", err, errNoSocket)
+	}
+	if err := resolver.Send([]byte("query"), time.Now().Add(10*time.Millisecond)); err != errSendDeadline {
+		t.Fatalf("a query during a redial that outlasts its deadline returned %v, want %v", err, errSendDeadline)
+	}
+	close(release)
+	if err := resolver.Send([]byte("query"), time.Time{}); err == nil || err.Error() != "refused" {
+		t.Fatalf("a query whose write failed returned %v, want the error of the write", err)
+	}
+	resolver.Close()
+	if err := resolver.Send([]byte("query"), time.Time{}); err != io.ErrClosedPipe {
+		t.Fatalf("a query after Close returned %v, want %v", err, io.ErrClosedPipe)
+	}
 }
 
 // notedPacketConn reads nothing until Close and tells of each Close, WriteTo and ReadFrom call.
@@ -243,7 +400,7 @@ func TestUDPResolverCloseDoesNotWaitForARedial(t *testing.T) {
 	first.die(t)
 	sent := make(chan struct{})
 	go func() {
-		resolver.Send([]byte("query"))
+		resolver.Send([]byte("query"), time.Time{})
 		close(sent)
 	}()
 	await(t, dialing, "a send on a dead socket did not redial")
@@ -351,7 +508,7 @@ func TestUDPResolverRedialsADeadSocket(t *testing.T) {
 		}
 	}()
 	first.die(t)
-	resolver.Send([]byte("query"))
+	resolver.Send([]byte("query"), time.Time{})
 	await(t, second.wrote, "the query did not go out on the new socket")
 	close(stop)
 	<-stopped

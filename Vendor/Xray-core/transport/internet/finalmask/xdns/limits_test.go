@@ -316,6 +316,30 @@ func TestAccountBoundsEveryInterval(t *testing.T) {
 	}
 }
 
+// One question an hour is the slowest rate an account keeps. A slower one, which it would exceed, is refused.
+func TestAccountKeepsTheSlowestRateItAccepts(t *testing.T) {
+	hourly := paced(1.0/3600, 1)
+	hourly.MaxWait = 2 * time.Hour
+	if err := hourly.validate(); err != nil {
+		t.Fatalf("one question an hour: %v", err)
+	}
+	a, _ := testAccount(hourly)
+	c := reserver(resolverA)
+	if first, second := one(a, c, control), one(a, c, control); first != 0 || second != time.Hour {
+		t.Fatalf("at one question an hour the slots are %v and %v ahead, want 0 and 1h", first, second)
+	}
+	for _, rate := range []float64{math.Nextafter(1.0/3600, 0), 0.0001} {
+		slow := hourly
+		slow.EndpointRate = rate
+		if err := slow.validate(); err == nil {
+			t.Errorf("a rate of %v questions a second for a resolver is accepted", rate)
+		}
+		if slow.Rate = rate; slow.validate() == nil {
+			t.Errorf("a rate of %v questions a second is accepted", rate)
+		}
+	}
+}
+
 func TestProcessAccountStartsWithThePlatformLimits(t *testing.T) {
 	mobile := runtime.GOOS == "android" || runtime.GOOS == "ios"
 	if want := DefaultLimits(mobile); process.lim != want || want.Clients != map[bool]int{true: 4, false: 8}[mobile] {

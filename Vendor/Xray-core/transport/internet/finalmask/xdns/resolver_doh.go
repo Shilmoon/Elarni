@@ -284,17 +284,23 @@ func (r *DOHResolver) Read(p []byte) (n int, err error) {
 	return 0, io.ErrClosedPipe
 }
 
-func (r *DOHResolver) Send(p []byte) {
+func (r *DOHResolver) Send(p []byte, deadline time.Time) error {
 	select {
 	case <-r.closeCh:
-		return
+		return io.ErrClosedPipe
 	default:
 		b := make([]byte, len(p))
 		copy(b, p)
+		// Elarni: with every worker busy the query waits until deadline and no longer, and is dropped then
+		expired, stop := expiry(deadline)
+		defer stop()
 		select {
 		case <-r.closeCh:
-			return
+			return io.ErrClosedPipe
+		case <-expired:
+			return errSendDeadline
 		case r.sendCh <- b:
+			return nil
 		}
 	}
 }

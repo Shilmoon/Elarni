@@ -3,6 +3,7 @@ package xdns
 import (
 	"io"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
@@ -56,12 +57,17 @@ func (r *UDPResolver) closed() bool {
 }
 
 // socket returns the socket and the address it sends to. Without a socket it starts a redial, if none runs,
-// and waits for it or for Close: it returns nil after Close and after a dial that failed (Elarni).
-func (r *UDPResolver) socket() (net.PacketConn, *net.UDPAddr) {
+// and waits for it, for Close or for deadline: it returns an error after Close, at the deadline and after a
+// dial that failed (Elarni).
+func (r *UDPResolver) socket(deadline time.Time) (net.PacketConn, *net.UDPAddr, error) {
 	r.mu.Lock()
-	if r.conn != nil || r.closed() {
+	if r.closed() {
+		r.mu.Unlock()
+		return nil, nil, io.ErrClosedPipe
+	}
+	if r.conn != nil {
 		defer r.mu.Unlock()
-		return r.conn, r.udpAddr
+		return r.conn, r.udpAddr, nil
 	}
 	if r.dialing == nil {
 		r.dialing = make(chan struct{})
@@ -69,14 +75,21 @@ func (r *UDPResolver) socket() (net.PacketConn, *net.UDPAddr) {
 	}
 	dialing := r.dialing
 	r.mu.Unlock()
+	expired, stop := expiry(deadline)
+	defer stop()
 	select {
 	case <-r.closeCh:
-		return nil, nil
+		return nil, nil, io.ErrClosedPipe
+	case <-expired:
+		return nil, nil, errSendDeadline
 	case <-dialing:
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.conn, r.udpAddr
+	if r.conn == nil {
+		return nil, nil, errNoSocket
+	}
+	return r.conn, r.udpAddr, nil
 }
 
 // redial dials a socket in place of a dead one. Close does not wait for it (Elarni).
@@ -155,10 +168,13 @@ func (r *UDPResolver) Read(p []byte) (n int, err error) {
 	return 0, io.ErrClosedPipe
 }
 
-func (r *UDPResolver) Send(p []byte) {
-	if conn, udpAddr := r.socket(); conn != nil {
-		_, _ = conn.WriteTo(p, udpAddr)
+func (r *UDPResolver) Send(p []byte, deadline time.Time) error {
+	conn, udpAddr, err := r.socket(deadline)
+	if err != nil {
+		return err
 	}
+	_, err = conn.WriteTo(p, udpAddr)
+	return err
 }
 
 func (r *UDPResolver) Close() {

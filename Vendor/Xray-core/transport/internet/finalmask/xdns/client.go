@@ -63,7 +63,7 @@ type xdnsClient struct {
 	readCh  chan packet
 	poolCh  chan struct{}
 	closeCh chan struct{}
-	// done is closed when the receive and poll loops and the pacer have ended (Elarni)
+	// done is closed when the receive and poll loops, the pacer and the expiry loop have ended (Elarni)
 	done      chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
@@ -231,8 +231,8 @@ func (c *xdnsClient) enqueue(p []byte, cl class) error {
 	return nil
 }
 
-// next takes the question at the head of the queue if its slot has come. If not, it tells how long the head
-// still waits, or 0 with an empty queue.
+// next takes the question at the head of the queue if its slot has come and the account lets it leave now. If
+// not, it tells how long the head still waits, or 0 with an empty queue.
 func (c *xdnsClient) next(q *question) (ready bool, wait time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -242,6 +242,9 @@ func (c *xdnsClient) next(q *question) (ready bool, wait time.Duration) {
 	if wait = c.queue[c.qhead].slot.Sub(c.now()); wait > 0 {
 		return false, wait
 	}
+	if wait = c.acct.depart(c.endpoints[c.queue[c.qhead].resolver]); wait > 0 {
+		return false, wait
+	}
 	*q = c.queue[c.qhead]
 	if c.qhead++; c.qhead == len(c.queue) {
 		c.queue, c.qhead = c.queue[:0], 0
@@ -249,14 +252,11 @@ func (c *xdnsClient) next(q *question) (ready bool, wait time.Duration) {
 	return true, 0
 }
 
-// pace sends the queued questions, each when its slot has come, and returns the credits of the questions
-// that expire while nothing is sent (Elarni).
+// pace sends the queued questions, each when its slot and its turn to leave have come (Elarni).
 func (c *xdnsClient) pace() {
 	defer c.wg.Done()
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
-	ticker := time.NewTicker(c.acct.sweepEvery)
-	defer ticker.Stop()
 	var q question
 	for !c.closed() {
 		ready, wait := c.next(&q)
@@ -273,17 +273,42 @@ func (c *xdnsClient) pace() {
 		case <-c.closeCh:
 		case <-c.wake:
 		case <-slot:
-		case <-ticker.C:
-			now := c.now()
-			for i := range c.pending {
-				c.acct.release(c.endpoints[i], c.pending[i].sweep(now))
-			}
 		}
 	}
 }
 
+// expire returns the credits of the questions that got no answer within pendingTTL, and of the queued ones
+// whose slot is that old. It calls no resolver, so a resolver that holds the pacer up does not hold it (Elarni).
+func (c *xdnsClient) expire() {
+	defer c.wg.Done()
+	ticker := time.NewTicker(c.acct.sweepEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-ticker.C:
+		}
+		now := c.now()
+		for i := range c.pending {
+			c.acct.release(c.endpoints[i], c.pending[i].sweep(now))
+		}
+		c.mu.Lock()
+		live := c.queue[:c.qhead]
+		for _, q := range c.queue[c.qhead:] {
+			if now.Sub(q.slot) < pendingTTL {
+				live = append(live, q)
+				continue
+			}
+			c.acct.release(c.endpoints[q.resolver], 1)
+		}
+		c.queue = live
+		c.mu.Unlock()
+	}
+}
+
 // dispatch sends a question to its resolver. The credit of the question is with the table of the resolver
-// from here on, until its answer, its expiry or Close.
+// from here on, until its answer, its expiry or Close, or until the resolver tells that it did not send it.
 func (c *xdnsClient) dispatch(q *question) {
 	msg := dnsmessage.Message{
 		Header: dnsmessage.Header{
@@ -312,12 +337,16 @@ func (c *xdnsClient) dispatch(q *question) {
 	}
 	// the question waits in the table of the resolver that gets it before it is sent, under an ID that
 	// no other question waiting there has (Elarni)
-	id, dropped := c.pending[q.resolver].add(questionKey(c.seed, &msg.Questions[0]), c.now())
+	table, endpoint, key := &c.pending[q.resolver], c.endpoints[q.resolver], questionKey(c.seed, &msg.Questions[0])
+	id, dropped := table.add(key, c.now())
 	msg.Header.ID = id
-	c.acct.release(c.endpoints[q.resolver], dropped)
-	c.acct.dispatched.Add(1)
+	c.acct.release(endpoint, dropped)
 	var buf [512]byte
-	c.resolvers[q.resolver].Send(common.Must2(msg.AppendPack(buf[:0])))
+	// a question that did not leave gets no answer: its credit goes back now, unless it has expired meanwhile.
+	// Its turn at the rate is used up
+	if err := c.resolvers[q.resolver].Send(common.Must2(msg.AppendPack(buf[:0])), q.slot.Add(pendingTTL)); err != nil && table.remove(id, key) {
+		c.acct.release(endpoint, 1)
+	}
 }
 
 // read takes what resolver i received. Only the answer to a question that was sent to this resolver and
@@ -414,9 +443,10 @@ func (c *xdnsClient) run() {
 		go c.recv(i)
 	}
 
-	c.wg.Add(2)
+	c.wg.Add(3)
 	go c.poll()
 	go c.pace()
+	go c.expire()
 
 	c.wg.Wait()
 	// nothing reserves, sends or receives now: the credits of the questions never sent and of those without

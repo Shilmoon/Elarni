@@ -154,3 +154,15 @@ func (t *pendingTable) take(id uint16, key uint64, now time.Time) (ok, gone bool
 	delete(t.m, id)
 	return true, true
 }
+
+// remove forgets the question under id with this key, which its resolver did not send, and tells whether it
+// still waited (Elarni).
+func (t *pendingTable) remove(id uint16, key uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if q, waits := t.m[id]; !waits || q.key != key {
+		return false
+	}
+	delete(t.m, id)
+	return true
+}
