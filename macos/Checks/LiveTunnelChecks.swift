@@ -665,6 +665,9 @@ struct LiveTunnelChecks {
         "the own server's name without an address: prepared \(started != nil), failure \(ProviderBoundaryEvidence.failed(own))")
     }
     guard let failover = prepared.failover else { throw Failure(message: "a plan with a backup server compiled without one") }
+    var adopted = prepared
+    adopted.addressesByTag = ["after-adoption": Set(prepared.addresses)]
+    try require(prepared.sameEndpointAddresses(as: adopted), "ordinary recovery restarted on a tag-only change")
     try require(failover.members.count == 2 && failover.servers[failover.members[0]] == "failover-a" &&
       failover.servers[failover.members[1]] == "failover-b" && failover.targets == [page] && failover.transfers.isEmpty,
       "the core's failover request: \(failover)")

@@ -853,6 +853,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     if told, let toldPath { noteCorePath(toldPath, clearStalled: false) }
     let restoring = told && oldCore.failover?.missing.isEmpty == false
     let token = restoring ? await xray.failover()?.restoreToken : nil
+    var rollbackCore = oldCore
     var coreStopped = false
     var settingsAttempted = false
     do {
@@ -861,9 +862,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       let candidate = try await prepareAgain(plan, attempt: attempt)
       try requireActive(generation)
       let settingsChanged = plan.dnsServers != oldPlan.dnsServers || !candidate.sameEndpointAddresses(as: oldCore)
-      // A standby server's new address restarts the core and changes no route (PreparedXray.routeExclusions).
-      let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
-        routeExclusions(candidate).sorted() != routeExclusions(oldCore).sorted()
       // The core keeps its connections; one that cannot be told restarts.
       if restoring {
         guard let token, await xray.failover()?.restoreToken == token else { throw NativeAdapterError.notRunning }
@@ -896,8 +894,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         switchCommitted = generation
         coreStops &+= 1
       }
-      await runtime.pauseMonitor(generation)
+      rollbackCore = await runtime.pauseMonitor(generation) {
+        backendLock.withLock { activeConfiguration?.1 ?? oldCore }
+      }
       try requireActive(generation)
+      let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
+        routeExclusions(candidate).sorted() != routeExclusions(rollbackCore).sorted()
       reasserting = true
       coreStopped = true
       try await xray.stop()
@@ -946,7 +948,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           stopConfirmed = true
           try requireActive(generation)
           if settingsAttempted {
-            try await apply(TunnelSettingsFactory.make(plan: oldPlan, excludedEndpointAddresses: routeExclusions(oldCore), keepDiscovery: protocolConfiguration.includeAllNetworks))
+            try await apply(TunnelSettingsFactory.make(plan: oldPlan, excludedEndpointAddresses: routeExclusions(rollbackCore), keepDiscovery: protocolConfiguration.includeAllNetworks))
           }
           try requireActive(generation)
 #if DEBUG
@@ -956,7 +958,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           }
 #endif
           let restorePath = toldPath ?? backendLock.withLock { pathTracker.token() }
-          try await xray.start(oldCore, attempt: attempt)
+          try await xray.start(rollbackCore, attempt: attempt)
           noteCorePath(restorePath)
           try requireActive(generation)
         } catch {

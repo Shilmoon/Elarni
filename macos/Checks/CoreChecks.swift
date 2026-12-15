@@ -418,7 +418,7 @@ struct CoreChecks {
       }
       try expect(launched, "monitor launch")
       await firstPollDone.wait()
-      await runtime.pauseMonitor(generation)
+      await runtime.pauseMonitor(generation) {}
       try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
                  "committed switch pause let monitor stop core or fire callback")
     }
@@ -1946,11 +1946,46 @@ struct CoreChecks {
         back.routeExclusions(includeAllNetworks: true) != running.routeExclusions(includeAllNetworks: true),
         "a standby that came back: \(back.addresses), \(back.routeExclusions(includeAllNetworks: false))")
       let whole = back.restoring(["proxy"], config: "{}", from: started)
+      // One of a missing standby's peers had an old address. Its second peer now resolves too.
+      let oldPeer = "203.0.113.14", newPeer = "203.0.113.15"
+      let partial = prepared(["proxy": [entry], "elarni-failover-1": [oldPeer, entry], "elarni-app-1a": [app]])
+      let resolved = prepared(["proxy": [entry], "elarni-failover-1": [primary, newPeer], "elarni-app-1a": [app]])
+      let updated = partial.restoring(["elarni-failover-1"], config: "{}", from: resolved)
+      try expect(updated.sameEndpointAddresses(as: resolved) && updated.routeExclusions(includeAllNetworks: false) == [entry, app],
+        "a restored peer left its old address excluded or removed a shared address")
       let alsoMoved = prepared(["proxy": [entry], "elarni-failover-1": [reserve], "elarni-failover-2": [primary]])
       try expect(whole.addresses == alsoMoved.addresses && !whole.sameEndpointAddresses(as: alsoMoved),
         "a partial restore hid a change to an existing endpoint")
       try expect(whole.failover?.missing == [] && whole.routeExclusions(includeAllNetworks: false) == [entry] &&
         whole.addresses == [entry, primary, reserve].sorted(), "the plan's own server came back: \(whole.routeExclusions(includeAllNetworks: false))")
+    }
+    try await checkAsync("a switch takes its routes and rollback core after a monitor restore commits") {
+      let lifecycle = ProviderLifecycleCoordinator(), runtime = ProviderLifecycleRuntime()
+      let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      let address = "203.0.113.7"
+      let original = PreparedXray(config: "missing", addresses: [], memoryLimitBytes: 0)
+      let updated = PreparedXray(config: "restored", addresses: [address], memoryLimitBytes: 0)
+      let candidate = PreparedXray(config: "next", addresses: [address], memoryLimitBytes: 0,
+        addressesByTag: ["standby": [address]], standbyTags: ["standby"])
+      let running = Locked(original), routes = Locked<[String]>([])
+      let applied = Signal(), finish = Signal()
+      let launched = runtime.launchMonitor(generation: generation) {
+        routes.withValue { $0 = updated.routeExclusions(includeAllNetworks: false) }
+        await applied.fire()
+        // A blocking core operation already under way finishes even when the monitor is cancelled.
+        await withTaskCancellationHandler { await finish.wait() } onCancel: { Task { await finish.fire() } }
+        running.withValue { $0 = updated }
+      }
+      try expect(launched, "monitor launch")
+      await applied.wait()
+      try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
+      let rollback = await runtime.pauseMonitor(generation) { running.snapshot }
+      let previous = rollback.routeExclusions(includeAllNetworks: false)
+      let next = candidate.routeExclusions(includeAllNetworks: false)
+      if next != previous { routes.withValue { $0 = next } }
+      try expect(routes.snapshot.isEmpty, "switch left a standby-only address excluded")
+      try expect(rollback.config == updated.config && previous == [address], "rollback used the pre-restore core or routes")
     }
     try check("a reserve group's restored members commit only on the path the core was told of") {
       var tracker = ProviderPathTracker()

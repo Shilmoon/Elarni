@@ -304,7 +304,7 @@ struct PreparedXray: Sendable {
   /// Whether a per-app target server's hostname failed resolution and was closed to a blackhole outbound.
   var perAppTargetUnresolved: Bool = false
   var addressesByTag: [String: Set<String>] = [:]
-  /// The outbounds of the servers that stand in for the plan's own (the compile's "failover" after its first member).
+  /// Standby outbounds in a provider group. Ordinary recovery can adopt a new entry without recompiling.
   var standbyTags: Set<String> = []
 
   /// A DNS refresh can move an address between the entry and a standby without changing their union.
@@ -332,8 +332,14 @@ struct PreparedXray: Sendable {
   /// `config`. Whose address each is stays known, for the routes of the next change.
   func restoring(_ tags: [String], config: String, from next: PreparedXray) -> PreparedXray {
     var byTag = addressesByTag
-    for tag in tags { byTag[tag] = next.addressesByTag[tag] }
-    return PreparedXray(config: config, addresses: Set(addresses).union(tags.flatMap { next.addressesByTag[$0] ?? [] }).sorted(),
+    var updated = Set(addresses)
+    for tag in tags {
+      // A closed multi-peer outbound may have resolved only some of its addresses.
+      if let old = byTag[tag] { updated.subtract(old) }
+      byTag[tag] = next.addressesByTag[tag]
+    }
+    for owned in byTag.values { updated.formUnion(owned) }
+    return PreparedXray(config: config, addresses: updated.sorted(),
                         memoryLimitBytes: memoryLimitBytes, failover: failover?.restored(tags),
                         perAppTargetUnresolved: perAppTargetUnresolved, addressesByTag: byTag, standbyTags: standbyTags)
   }

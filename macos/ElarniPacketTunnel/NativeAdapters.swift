@@ -179,8 +179,11 @@ private struct CompiledEndpoint: Sendable {
               outbounds.contains(where: { $0["tag"] as? String == entry && $0["protocol"] as? String != "blackhole" })
         else { throw NativeAdapterError.resolutionFailed }
       }
-      // Every server the compiler took behind the plan's own, whether or not the core's request keeps it.
-      let standbyTags = Set((compiled?["members"] as? [[String: Any]] ?? []).dropFirst().compactMap { $0["tag"] as? String })
+      // Keep every compiled provider standby, even if the group was incomplete.
+      var standbyTags = Set<String>()
+      if plan.failover?.reserve?.isEmpty == false, let members = compiled?["members"] as? [[String: Any]] {
+        standbyTags = Set(members.dropFirst().compactMap { $0["tag"] as? String })
+      }
       return (String(decoding: rewritten, as: UTF8.self), selector,
               PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable), addressesByTag, standbyTags)
     }
@@ -704,7 +707,7 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       digest.update(data: try JSONSerialization.data(withJSONObject: ["resolved": resolved, "unavailable": unavailable,
         "pin": pin, "pinHosts": pinHosts.sorted()], options: [.sortedKeys]))
       // Route exclusions depend on every answer for each member, even when the first IP stays the same.
-      if plan.failover != nil {
+      if plan.failover?.reserve?.isEmpty == false {
         digest.update(data: try JSONSerialization.data(withJSONObject: candidatesByPath.mapValues { $0.sorted() },
                                                        options: [.sortedKeys]))
       }
