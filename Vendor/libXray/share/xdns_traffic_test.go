@@ -116,17 +116,20 @@ func (f *xdnsFixture) inbound(host string, port int, mask bool) map[string]any {
 
 // startServer runs the inbound in this process. Its only reachable targets are
 // the two echoes: a lab authority may listen on a public address, and the
-// fixture credentials are public. A blocked target closes at once instead of
-// after Freedom's 30-90 s blackhole.
+// fixture credentials are public. Routing sends only the echoes' literal
+// addresses to Freedom, so a name never reaches it (Freedom checks a name's
+// addresses only after it connects when its own lookup fails), and Freedom
+// blocks the rest again. A blocked target closes at once.
 func (f *xdnsFixture) startServer(host string, port int, mask bool) {
 	type object = map[string]any
-	echo := func(network string, addr net.Addr) object {
+	echo := func(network string, addr net.Addr, key, value string) object {
 		_, port, _ := net.SplitHostPort(addr.String())
-		return object{"action": "allow", "network": network, "ip": []string{"127.0.0.1/32"}, "port": port}
+		return object{"network": network, "ip": []string{"127.0.0.1/32"}, "port": port, key: value}
 	}
 	startTrafficCore(f.t, object{"log": object{"loglevel": "none"}, "inbounds": []any{f.inbound(host, port, mask)},
-		"outbounds": []any{object{"protocol": "freedom", "settings": object{"finalRules": []any{
-			echo("tcp", f.tcpEcho), echo("udp", f.udpEcho), object{"action": "block", "delay": 0}}}}}})
+		"outbounds": []any{object{"protocol": "blackhole", "tag": "block"}, object{"protocol": "freedom", "tag": "echo", "settings": object{"finalRules": []any{
+			echo("tcp", f.tcpEcho, "action", "allow"), echo("udp", f.udpEcho, "action", "allow"), object{"action": "block", "delay": 0}}}}},
+		"routing": object{"rules": []any{echo("tcp", f.tcpEcho, "outboundTag", "echo"), echo("udp", f.udpEcho, "outboundTag", "echo")}}})
 }
 
 type xdnsClient struct {
@@ -154,13 +157,13 @@ func (f *xdnsFixture) profile(c xdnsClient) map[string]any {
 
 // xdnsExchange sends a random payload to an echo target through the client core and
 // returns what came back before the deadline.
-func xdnsExchange(t *testing.T, instance *core.Instance, target net.Addr, size int, deadline time.Duration) ([]byte, []byte, error) {
+func xdnsExchange(t *testing.T, instance *core.Instance, target xnet.Destination, size int, deadline time.Duration) ([]byte, []byte, error) {
 	t.Helper()
 	payload := make([]byte, size)
 	rand.Read(payload)
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
-	conn, err := core.Dial(ctx, instance, xnet.DestinationFromAddr(target))
+	conn, err := core.Dial(ctx, instance, target)
 	if err != nil {
 		return payload, nil, err
 	}
@@ -170,7 +173,7 @@ func xdnsExchange(t *testing.T, instance *core.Instance, target net.Addr, size i
 		return payload, nil, err
 	}
 	reply := make([]byte, size+1)
-	if target.Network() == "udp" {
+	if target.Network == xnet.Network_UDP {
 		// One read is one datagram: two shorter replies must not pass for the echo.
 		n, err := conn.Read(reply)
 		if err == nil && n != size {
@@ -184,7 +187,7 @@ func xdnsExchange(t *testing.T, instance *core.Instance, target net.Addr, size i
 
 func requireEcho(t *testing.T, instance *core.Instance, target net.Addr, size int) {
 	t.Helper()
-	payload, reply, err := xdnsExchange(t, instance, target, size, 20*time.Second)
+	payload, reply, err := xdnsExchange(t, instance, xnet.DestinationFromAddr(target), size, 20*time.Second)
 	if err != nil {
 		t.Fatalf("%s %d bytes: %d came back: %v", target.Network(), size, len(reply), err)
 	}
@@ -308,8 +311,13 @@ func TestXDNSCarriesVerifiedTraffic(t *testing.T) {
 			peer.Close()
 		}
 	}()
-	if _, reply, err := xdnsExchange(t, client, other.Addr(), 16, 3*time.Second); err == nil || len(reply) > 0 || otherAccepted.Load() > 0 {
-		t.Errorf("another loopback port was reached: %d bytes, %d connections (%v)", len(reply), otherAccepted.Load(), err)
+	// By address and by name.
+	byName := xnet.DestinationFromAddr(other.Addr())
+	byName.Address = xnet.DomainAddress("localhost")
+	for _, target := range []xnet.Destination{xnet.DestinationFromAddr(other.Addr()), byName} {
+		if _, reply, err := xdnsExchange(t, client, target, 16, 3*time.Second); err == nil || len(reply) > 0 || otherAccepted.Load() > 0 {
+			t.Errorf("%v was reached: %d bytes, %d connections (%v)", target, len(reply), otherAccepted.Load(), err)
+		}
 	}
 
 	// Evidence for the ownership fix (plan PR 02): stock FinalMask also opens a
@@ -355,7 +363,7 @@ func TestXDNSRefusesWrongIdentity(t *testing.T) {
 			client, _ := startTrafficCore(t, f.profile(xdnsClient{address: "127.0.0.1", port: authority, id: fixture.id,
 				serverName: fixture.serverName, resolvers: []string{"udp://" + resolver}}))
 			// A refused session ends early; a silent resolver runs to the deadline.
-			_, reply, err := xdnsExchange(t, client, f.tcpEcho, 1024, 3*time.Second)
+			_, reply, err := xdnsExchange(t, client, xnet.DestinationFromAddr(f.tcpEcho), 1024, 3*time.Second)
 			if err == nil || len(reply) > 0 {
 				t.Fatalf("%d bytes came back (%v)", len(reply), err)
 			}
