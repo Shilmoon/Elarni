@@ -71,15 +71,22 @@ code,pre{font-family:var(--mono);font-size:.9em}
 h1{margin:0 0 24px}
 h2{font-weight:var(--h-weight);font-size:clamp(26px,2.7vw,32px);line-height:1.15;letter-spacing:-.02em;margin:0 0 22px}
 .lede{font-size:20px;line-height:1.5;margin:0 0 30px;max-width:31em}
-.actions{display:flex;gap:22px;align-items:center;flex-wrap:wrap}
+.download-heading{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:14px}
+.download-heading h2{margin:0;font-size:21px;font-weight:600;letter-spacing:-.01em}
+.download-heading a{font-size:16px}
+.actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
+.actions small{display:block;font-size:15px;font-weight:400}
 .btn{display:inline-block;background:var(--btn);color:var(--btn-ink);font-weight:600;padding:13px 22px;border-radius:7px;text-decoration:none}
 .btn:hover{filter:brightness(1.1)}
+[aria-busy=true]{cursor:progress;text-decoration:underline}
 section{padding-top:104px}
 table{border-collapse:collapse;width:100%}
 .files th,.files td{text-align:left;padding:15px 18px 15px 0;border-top:1px solid var(--rule);vertical-align:baseline;font-weight:400}
 .files th{font-weight:600;width:150px}
 .files td:nth-child(2){color:var(--muted);width:31%}
-.files td:last-child{text-align:right;padding-right:0;white-space:nowrap}
+.files td:last-child{text-align:right;padding-right:0}
+.formats{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:11px}
+.formats .btn{font-size:16px;padding:13px 16px}
 .files tr:last-child>*{border-bottom:1px solid var(--rule)}
 .small{font-size:16px;color:var(--muted);max-width:46em;margin:18px 0 0}
 .does{display:grid;grid-template-columns:1fr 1fr;gap:38px 72px}
@@ -107,6 +114,8 @@ footer a{color:var(--muted)}
   .files th{padding:16px 0 0;border-top:1px solid var(--rule)}
   .files td{border:0!important;padding:2px 0;text-align:left!important}
   .files td:last-child{padding-bottom:16px}
+  .formats{justify-content:flex-start;padding-top:6px}
+  .files tr:last-child>th{border-bottom:0}
   .files tr:last-child{border-bottom:1px solid var(--rule)}
   .top-bar nav{gap:20px}
 }
@@ -118,8 +127,11 @@ footer a{color:var(--muted)}
 .hero{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,4fr);gap:56px;align-items:start;padding-top:64px}
 h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;margin-bottom:28px}
 .top .lede{color:#cfdcd5}
-.top .btn{background:#F5F6F1;color:#1c3a31}
-.top .ghost{color:#F5F6F1}
+.top .btn{background:#F5F6F1;color:#1c3a31;text-align:center;padding-inline:0}
+.top .btn.secondary{background:transparent;color:inherit;box-shadow:inset 0 0 0 1px currentColor}
+.top .btn:hover{text-decoration:underline}
+.top .btn:focus-visible{outline-color:#F5F6F1}
+.top .ghost,.top .small{color:inherit}
 .shots{position:relative;margin-top:calc(var(--h1)*.115);padding-bottom:46px}
 .shots .desk{display:block;width:100%;height:auto;border-radius:10px;box-shadow:0 30px 70px rgba(5,18,14,.45)}
 .shots .phone{position:absolute;left:-12px;bottom:0;width:25%;height:auto;border-radius:20px;box-shadow:0 0 0 1px rgba(0,0,0,.6),0 22px 46px rgba(5,18,14,.5)}
@@ -155,13 +167,19 @@ h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;ma
 <div class="top">
 <header><div class="w top-bar">
   <a class="brand" href="/"><img src="/assets/mark-white.png" alt="" style="border-radius:0">Elarni</a>
-  <nav><a href="#download">Download</a><a href="https://github.com/Shilmoon/Elarni">Source</a></nav>
+  <nav><a href="#download">Downloads</a><a href="https://github.com/Shilmoon/Elarni">Source</a></nav>
 </div></header>
 <div class="w hero">
   <div>
     <h1>An open-source VPN and proxy client.</h1>
-    <p class="lede">Connect on Windows, macOS, Linux, Android and iPhone with VLESS, Hysteria2, WireGuard or six other protocols.</p>
-    <div class="actions"><a class="btn" href="#download">Download</a><a class="ghost" href="https://github.com/Shilmoon/Elarni">Source on GitHub</a></div>
+    <p class="lede">Import a link or QR code from your provider. On desktop and Android, choose which apps use the VPN.</p>
+    <div class="download-heading"><h2 id="get">Download Elarni</h2><a class="ghost" href="#download">All formats</a></div>
+    <div class="actions" role="group" aria-labelledby="get">
+      <a class="btn" data-package="msi" href="https://github.com/Shilmoon/Elarni/releases/latest">Windows <small>MSI x64</small></a>
+      <a class="btn" data-package="appimage" href="https://github.com/Shilmoon/Elarni/releases/latest">Linux <small>AppImage</small></a>
+      <a class="btn" data-package="apk" href="https://github.com/Shilmoon/Elarni/releases/latest">Android <small>APK arm64</small></a>
+    </div>
+    <p class="small"><a class="ghost" href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">macOS</a> and <a class="ghost" href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">iPhone</a> are source only.</p>
   </div>
   <div class="shots">
     <img class="desk" fetchpriority="high" src="/assets/desktop.webp" width="2240" height="1480" alt="Elarni on a desktop, connected to a server, with the server list grouped by country">
@@ -187,15 +205,25 @@ h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;ma
 </div></section>
 
 <section id="download"><div class="w">
-  <h2>Download</h2>
+  <h2>All downloads</h2>
   <table class="files"><tbody>
-    <tr><th scope="row">Windows</th><td>x64</td><td>MSI installer or portable ZIP</td><td><a href="https://github.com/Shilmoon/Elarni/releases/latest">Latest release</a></td></tr>
-    <tr><th scope="row">Linux</th><td>Ubuntu 22.04 or newer, x86-64</td><td><code>.deb</code>, AppImage or portable archive</td><td><a href="https://github.com/Shilmoon/Elarni/releases/latest">Latest release</a></td></tr>
-    <tr><th scope="row">Android</th><td>Android 11 or newer, ARM64</td><td>APK</td><td><a href="https://github.com/Shilmoon/Elarni/releases/latest">Latest release</a></td></tr>
-    <tr><th scope="row">macOS</th><td>Apple Silicon, macOS 13 or newer</td><td>No published build yet</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">Build from source</a></td></tr>
-    <tr><th scope="row">iPhone</th><td>iOS 18 or newer</td><td>No published build yet</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">Build with Xcode</a></td></tr>
+    <tr><th scope="row">Windows</th><td>x64. Unsigned, so SmartScreen may warn on first run.</td>
+      <td><div class="formats">
+        <a class="btn" data-package="msi" href="https://github.com/Shilmoon/Elarni/releases/latest">MSI installer</a>
+        <a class="btn" data-package="zip" href="https://github.com/Shilmoon/Elarni/releases/latest">Portable ZIP</a>
+      </div></td></tr>
+    <tr><th scope="row">Linux</th><td>Ubuntu 22.04 or newer, x86-64</td>
+      <td><div class="formats">
+        <a class="btn" data-package="deb" href="https://github.com/Shilmoon/Elarni/releases/latest">.deb</a>
+        <a class="btn" data-package="appimage" href="https://github.com/Shilmoon/Elarni/releases/latest">AppImage</a>
+        <a class="btn" data-package="tar" href="https://github.com/Shilmoon/Elarni/releases/latest">Portable tar.gz</a>
+      </div></td></tr>
+    <tr><th scope="row">Android</th><td>Android 11 or newer, ARM64</td>
+      <td><div class="formats"><a class="btn" data-package="apk" href="https://github.com/Shilmoon/Elarni/releases/latest">Download APK</a></div></td></tr>
+    <tr><th scope="row">macOS</th><td>Apple Silicon, macOS 13 or newer</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">Build from source</a></td></tr>
+    <tr><th scope="row">iPhone</th><td>iOS 18 or newer</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">Build with Xcode</a></td></tr>
   </tbody></table>
-  <p class="small">The Windows build is not code-signed, so SmartScreen asks before the first run. MSI, <code>.deb</code>, AppImage and APK installs update themselves.</p>
+  <p class="small">MSI, <code>.deb</code>, AppImage and APK installs update themselves. See <a href="https://github.com/Shilmoon/Elarni/releases/latest">release notes and checksums</a> on GitHub.</p>
 </div></section>
 
 
@@ -228,5 +256,6 @@ gh attestation verify &lt;file&gt; --repo Shilmoon/elarni</code></pre>
   <span>Elarni is free software under GPL-3.0-or-later.</span>
   <nav><a href="https://github.com/Shilmoon/Elarni">Source</a><a href="https://github.com/Shilmoon/Elarni/releases">Releases</a><a href="https://github.com/Shilmoon/Elarni/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/Shilmoon/Elarni/blob/main/SECURITY.md">Security</a></nav>
 </div></footer>
+<script src="/downloads.js"></script>
 </body>
 </html>
