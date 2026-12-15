@@ -630,7 +630,7 @@ const EDITOR_FIXTURE: &str = concat!(
     "/tests/fixtures/dns_editor.json"
 );
 
-fn compile_editor_dns(
+pub(crate) fn compile_editor_dns(
     profile: &Value,
     lists: &BTreeMap<String, Vec<String>>,
 ) -> Result<Value, RoutingError> {

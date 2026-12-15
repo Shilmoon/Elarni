@@ -130,6 +130,22 @@ fn default_tun_mtu() -> u16 {
     1500
 }
 
+fn dns_editor_reply<Req: serde::de::DeserializeOwned>(
+    payload: Value,
+    run: impl FnOnce(Req) -> Result<Value, &'static str>,
+) -> (ElarniStatus, Value) {
+    let res = serde_json::from_value(payload)
+        .map_err(|_| "invalid DNS editor payload")
+        .and_then(run);
+    match res {
+        Ok(reply) => (ELARNI_STATUS_OK, reply),
+        Err(err) => (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"code": "invalidPayload", "error": err}),
+        ),
+    }
+}
+
 /// A routing explanation's response object with "schemaVersion": 1.
 fn explained(response: impl serde::Serialize) -> (ElarniStatus, Value) {
     match serde_json::to_value(response) {
@@ -464,6 +480,8 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(_) => (ELARNI_STATUS_PARSE_ERROR, json!({"code": "invalidDns"})),
             }
         }
+        "dnsDraft" => dns_editor_reply(envelope.payload, crate::dns_editor::dns_draft),
+        "dnsCompose" => dns_editor_reply(envelope.payload, crate::dns_editor::dns_compose),
         "decodeRouting" => {
             let payload: RoutingRequest = match serde_json::from_value(envelope.payload) {
                 Ok(payload) => payload,

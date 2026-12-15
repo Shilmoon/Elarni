@@ -911,7 +911,7 @@ impl HappRoutingProfile {
 }
 
 /// A site rule of a resolver, as the compiler accepts one.
-fn dns_site(domain: &str) -> bool {
+pub(crate) fn dns_site(domain: &str) -> bool {
     !(domain.is_empty()
         || domain.len() > 512
         || domain.chars().any(char::is_whitespace)
@@ -1014,7 +1014,7 @@ fn validate_url(value: &str, field: &'static str) -> Result<(), RoutingError> {
     Ok(())
 }
 
-fn validate_dns(
+pub(crate) fn validate_dns(
     kind: DnsType,
     domain: &str,
     ip: &str,

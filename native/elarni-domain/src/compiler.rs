@@ -794,6 +794,14 @@ pub(crate) const CUSTOM_DNS_FIELDS: [&str; 10] = [
     "FakeDNS",
 ];
 
+/// Whether a site rule references an external or built-in geodata list, which Custom DNS forbids.
+pub(crate) fn is_geodata_site(site: &str) -> bool {
+    let s = site.trim_start_matches('!').to_ascii_lowercase();
+    "geosite: geoip: ext: ext-ip: ext-site: ext-domain:"
+        .split_whitespace()
+        .any(|p| s.starts_with(p))
+}
+
 /// Custom DNS read as a routing profile's DNS fields are, with their defaults and checks. It holds
 /// DNS fields only, and neither its sites nor its fixed names refer to a geodata list: no profile's
 /// files stand behind them. A fixed name is checked as Xray reads a site rule.
@@ -801,27 +809,15 @@ pub(crate) fn custom_dns_route_model(
     custom: &Value,
 ) -> Result<crate::model::RouteModel, CompileError> {
     let fields = custom.as_object().ok_or(CompileError::InvalidDns)?;
-    let geodata = |site: &str| {
-        let site = site.trim_start_matches('!').to_ascii_lowercase();
-        [
-            "geosite:",
-            "geoip:",
-            "ext:",
-            "ext-ip:",
-            "ext-site:",
-            "ext-domain:",
-        ]
-        .iter()
-        .any(|prefix| site.starts_with(prefix))
-    };
-    let site = |site: &str| geodata(site) || unreadable_geodata(site) || invalid_regexp(site);
+    let site =
+        |site: &str| is_geodata_site(site) || unreadable_geodata(site) || invalid_regexp(site);
     if fields
         .keys()
         .any(|key| !CUSTOM_DNS_FIELDS.contains(&key.as_str()))
         || fields
             .get("DomesticDNSDomains")
             .and_then(Value::as_array)
-            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(is_geodata_site))
         // Ordered lookups' resolvers: no downloaded list and no geodata site either.
         || fields
             .get("DnsLookups")
@@ -836,7 +832,9 @@ pub(crate) fn custom_dns_route_model(
                         || resolver
                             .get("Domains")
                             .and_then(Value::as_array)
-                            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+                            .is_some_and(|sites| {
+                                sites.iter().filter_map(Value::as_str).any(is_geodata_site)
+                            })
                 })
             })
         || fields

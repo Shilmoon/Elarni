@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: implemented pure Rust DNS editor operations (`dnsDraft` and `dnsCompose`) in `native/elarni-domain/src/dns_editor.rs` wired through the v1 FFI envelope, resolving all 15 cross-platform divergences from `dns_editor.json` with a pinned golden FFI fixture (`native/elarni-domain/tests/fixtures/dns_domain_ops.json`).
 - For contributors: added a shared DNS editor contract fixture (`native/elarni-domain/tests/fixtures/dns_editor.json`) replayed across Rust, Dart, Android JVM, and iOS XCTest with explicit cross-platform divergence tracking, and updated `scripts/check-changed` so shared domain fixture edits select Flutter checks locally.
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.

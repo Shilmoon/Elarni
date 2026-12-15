@@ -1,0 +1,369 @@
+//! End-to-end FFI contract tests for `dnsDraft` and `dnsCompose`: replays all 51 cases of
+//! `tests/fixtures/dns_editor.json`, checks Custom DNS & FFI error boundaries, and pins the
+//! golden FFI replay fixture `tests/fixtures/dns_domain_ops.json`.
+
+use std::collections::{BTreeMap, HashSet};
+
+use serde_json::{Value, json};
+
+use crate::compiler::{CUSTOM_DNS_FIELDS, validate_custom_dns};
+use crate::dns_lookups_tests::compile_editor_dns;
+use crate::ffi::{
+    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
+    ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+};
+use crate::routing_explain_tests::Handle;
+
+fn fixture_path(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn vec_mut(v: &mut Value) -> &mut Vec<Value> {
+    v.as_array_mut().unwrap()
+}
+
+fn issue_codes(reply: &Value) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    if let Some(a) = reply.get("issues").and_then(Value::as_array) {
+        out.extend(a.iter().filter_map(|i| i["code"].as_str()));
+    }
+    out
+}
+
+struct Driver<'a> {
+    h: &'a Handle,
+    mode: &'a str,
+    orig: Value,
+    draft: Value,
+    sources: Option<Value>,
+    saved_sources: Option<Value>,
+    next_id: usize,
+}
+
+impl<'a> Driver<'a> {
+    fn load(&mut self, profile: &Value, keep_imported: bool) {
+        let (st, mut next) = self.h.call("dnsDraft", json!({"profile": profile}));
+        assert_eq!((st, &next["schemaVersion"]), (ELARNI_STATUS_OK, &json!(1)));
+        if keep_imported {
+            for k in ["hosts", "importedHosts"] {
+                next[k] = self.draft[k].clone();
+            }
+        } else {
+            self.next_id = next["rows"].as_array().unwrap().len();
+        }
+        self.draft = next;
+    }
+
+    fn compose(&self, custom_dns: bool) -> Value {
+        let mut obj = self.draft.as_object().unwrap().clone();
+        obj.remove("schemaVersion");
+        obj.remove("placedRows");
+        if self.mode != "editor" {
+            for k in ["hosts", "importedHosts", "fakeDns"] {
+                obj.remove(k);
+            }
+        } else if let Some(list) = &self.sources {
+            let mut ids = Vec::new();
+            for s in list.as_array().unwrap() {
+                if s["destination"] == "dns" && s["id"].is_string() {
+                    ids.push(s["id"].clone());
+                }
+            }
+            obj.insert("managedListIds".into(), Value::Array(ids));
+        }
+        obj.insert("original".into(), self.orig.clone());
+        obj.insert("customDns".into(), json!(custom_dns));
+        let (st, reply) = self.h.call("dnsCompose", Value::Object(obj));
+        assert_eq!((st, &reply["schemaVersion"]), (ELARNI_STATUS_OK, &json!(1)));
+        reply
+    }
+
+    fn patched(&self, reply: &Value) -> Value {
+        let mut out = self.orig.as_object().unwrap().clone();
+        for k in reply["remove"].as_array().unwrap() {
+            out.remove(k.as_str().unwrap());
+        }
+        out.extend(reply["set"].as_object().unwrap().clone());
+        if let Some(src) = &self.sources {
+            out.insert("ManagedSources".into(), src.clone());
+        }
+        Value::Object(out)
+    }
+
+    fn apply(&mut self, e: &Value) {
+        let op = e["op"].as_str().unwrap();
+        let bake = matches!(op, "addRow" | "setScope" | "setSites" | "moveList")
+            || (self.mode == "editor" && matches!(op, "removeRow" | "moveRow"));
+        if bake {
+            self.draft["rows"] = self.compose(false)["placedRows"].clone();
+        }
+        let at = |k| e[k].as_u64().unwrap() as usize;
+        match op {
+            "addRow" => {
+                let d = e.get("domains").cloned().unwrap_or(Value::Null);
+                if !d.is_null() {
+                    self.draft["domesticDomainsAbsent"] = json!(false);
+                }
+                let s = |k| e[k].as_str().unwrap_or("");
+                let id = format!("r{}", self.next_id);
+                let row = json!({"id": id, "type": e["type"], "url": s("url"), "ip": s("ip"), "domains": d, "lists": []});
+                vec_mut(&mut self.draft["rows"]).push(row);
+                self.next_id += 1;
+            }
+            "removeRow" => {
+                vec_mut(&mut self.draft["rows"]).remove(at("index"));
+            }
+            "moveRow" => {
+                let (i, step) = (at("index"), e["step"].as_i64().unwrap() as isize);
+                let rows = vec_mut(&mut self.draft["rows"]);
+                let row = rows.remove(i);
+                rows.insert((i as isize + step) as usize, row);
+            }
+            "setRow" => {
+                let row = &mut self.draft["rows"][at("index")];
+                for k in ["type", "url", "ip"] {
+                    if let Some(v) = e.get(k) {
+                        row[k] = v.clone();
+                    }
+                }
+            }
+            "setScope" => {
+                let row = &mut self.draft["rows"][at("index")];
+                if e["scoped"] != true {
+                    (row["domains"], row["lists"]) = (Value::Null, json!([]));
+                } else if row["domains"].is_null() {
+                    row["domains"] = json!([]);
+                }
+                self.draft["domesticDomainsAbsent"] = json!(false);
+            }
+            "setSites" => self.draft["rows"][at("index")]["domains"] = e["domains"].clone(),
+            "moveList" => {
+                let id = e["id"].as_str().unwrap();
+                let rows = vec_mut(&mut self.draft["rows"]);
+                for r in rows.iter_mut() {
+                    vec_mut(&mut r["lists"]).retain(|v| v.as_str() != Some(id));
+                }
+                vec_mut(&mut rows[at("to")]["lists"]).push(json!(id));
+            }
+            "setSystem" => self.draft["system"] = e["names"].clone(),
+            "setSources" => self.sources = Some(e["sources"].clone()),
+            "addDnsSource" => {
+                let src = self.sources.as_ref().or(self.orig.get("ManagedSources"));
+                let mut list = src.and_then(Value::as_array).cloned().unwrap_or_default();
+                let s = json!({"id": e["id"], "url": e["url"], "destination": "dns", "matchMode": "subdomains"});
+                list.push(s);
+                self.sources = Some(Value::Array(list));
+            }
+            "setHosts" => {
+                let hs = e["hosts"].as_array().unwrap().iter();
+                let mapped = hs.map(|p| json!({"host": p[0], "address": p[1]})).collect();
+                self.draft["hosts"] = Value::Array(mapped);
+            }
+            "checkpoint" | "reload" => {
+                let r = self.compose(false);
+                if op == "checkpoint" {
+                    assert_eq!(r["ok"], true);
+                }
+                if r["ok"] == true {
+                    let next = self.patched(&r);
+                    if op == "checkpoint" {
+                        self.saved_sources = next.get("ManagedSources").cloned();
+                        (self.orig, self.sources) = (next.clone(), None);
+                    }
+                    self.load(&next, op == "reload");
+                }
+            }
+            "undoRemovedSource" => self.sources = self.saved_sources.clone(),
+            other => panic!("unsupported op {other}"),
+        }
+    }
+}
+
+fn has_key(v: &Value, target: &str) -> bool {
+    match v {
+        Value::Object(m) => m.contains_key(target) || m.values().any(|x| has_key(x, target)),
+        Value::Array(a) => a.iter().any(|x| has_key(x, target)),
+        _ => false,
+    }
+}
+
+fn expected_issue(name: &str, outcome: &Value) -> Option<&'static str> {
+    match name {
+        "helper-unknown-version-v2" | "editor-unknown-version-v2" => Some("unsupportedDnsLookups"),
+        "helper-implicit-lists-remove-owner" => Some("missingListOwner"),
+        "editor-reject-non-ip-host-address" => Some("invalidHostAddress"),
+        "editor-reject-non-https-doh-url" => Some("invalidResolverUrl"),
+        _ if outcome["ok"] == true => None,
+        _ => Some(match outcome["issue"].as_str().unwrap() {
+            "noGeneral" => "noGeneralResolver",
+            "emptySystem" => "emptySystemNames",
+            "invalidSystemName" => "invalidSystemName",
+            "duplicateSystemName" => "duplicateSystemName",
+            "blankDohUrl" => "invalidResolverUrl",
+            "blankDouIp" => "invalidResolverIp",
+            "invalidHost" => "invalidHostName",
+            "duplicateHost" => "duplicateHostName",
+            "emptyHostAddress" => "invalidHostAddress",
+            other => panic!("unexpected {other}"),
+        }),
+    }
+}
+
+#[test]
+fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
+    let raw = std::fs::read_to_string(fixture_path("dns_editor.json")).unwrap();
+    let fixture: Value = serde_json::from_str(&raw).unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 51);
+    let h = Handle::new();
+    let dart_saved = "editor-implicit-lists-reorder-to-first helper-implicit-lists-direct-reorder editor-reassign-only-list-to-third-row editor-hosts-omitted-vs-empty-map editor-undo-keeps-list-owner-and-explicit-empty-scope";
+
+    for case in cases {
+        let (name, initial) = (case["name"].as_str().unwrap(), case["initial"].clone());
+        let raw_lists = case.get("managedLists").cloned().unwrap_or(json!({}));
+        let lists: BTreeMap<String, Vec<String>> = serde_json::from_value(raw_lists).unwrap();
+        let mut drv = Driver {
+            h: &h,
+            mode: case["mode"].as_str().unwrap(),
+            orig: initial.clone(),
+            draft: Value::Null,
+            sources: None,
+            saved_sources: None,
+            next_id: 0,
+        };
+        drv.load(&initial, false);
+        for edit in case["edits"].as_array().unwrap() {
+            drv.apply(edit);
+        }
+        let reply = drv.compose(false);
+
+        assert!(!has_key(&reply["set"], "id"), "{name}: id leaked");
+        let set = reply["set"].as_object().unwrap();
+        assert!(set.keys().all(|k| CUSTOM_DNS_FIELDS.contains(&k.as_str())));
+        let dart = &case["divergences"]["dart"];
+        let dart_div = name == "helper-implicit-lists-direct-reorder";
+        let src = if dart_div { dart } else { case };
+        if let Some(exp) = src.get("expectedDraft") {
+            let mut stripped = reply["placedRows"].clone();
+            for r in stripped.as_array_mut().unwrap() {
+                r.as_object_mut().unwrap().remove("id");
+            }
+            assert_eq!(stripped, exp["rows"], "{name}: placedRows");
+            assert_eq!(drv.draft["system"], exp["system"], "{name}");
+            let k = "domesticDomainsAbsent";
+            assert_eq!(drv.draft[k], exp[k], "{name}");
+        }
+
+        if let Some(code) = expected_issue(name, &case["outcome"]) {
+            assert_eq!(reply["ok"], false, "{name}");
+            assert_eq!(reply["set"], json!({}), "{name}");
+            assert_eq!(reply["remove"], json!([]), "{name}");
+            assert!(
+                issue_codes(&reply).contains(code),
+                "{name}: {code} not in {reply}"
+            );
+            assert_eq!(drv.orig, initial, "{name}");
+            continue;
+        }
+
+        assert_eq!(reply["ok"], true, "{name}: {reply}");
+        assert_eq!(reply["issues"], json!([]), "{name}");
+        let composed = drv.patched(&reply);
+        let use_dart = dart_saved.split_whitespace().any(|n| n == name);
+        let exp_saved = &(if use_dart { dart } else { case })["outcome"]["saved"];
+        assert_eq!(&composed, exp_saved, "{name}: saved");
+
+        let compiled = compile_editor_dns(&composed, &lists).expect(name);
+        assert_eq!(&compiled, &src["compiledDns"], "{name}: compiledDns");
+        if case.get("unchangedLegacy") == Some(&json!(true)) {
+            let base = compile_editor_dns(&initial, &lists).expect(name);
+            assert_eq!(base, compiled, "{name}");
+        }
+        if case.get("projectCustomDns") == Some(&json!(true)) {
+            let custom = drv.compose(true);
+            assert_eq!(custom["ok"], true, "{name}");
+            assert_eq!(custom["set"], case["expectedCustomDns"], "{name}");
+            validate_custom_dns(&custom["set"]).expect(name);
+        }
+    }
+}
+
+#[test]
+fn ffi_error_boundaries_and_extra_validation_cases() {
+    let handle = Handle::new();
+    let check_raw = |body: &str, want| {
+        let (h, mut out) = (elarni_handle_new(), ElarniBuffer::default());
+        let st = unsafe {
+            let s = elarni_request(h, body.as_ptr(), body.len(), &mut out);
+            elarni_buffer_free(out);
+            elarni_handle_free(h);
+            s
+        };
+        assert_eq!(st, want);
+    };
+    let v2 = r#"{"schemaVersion":2,"operation":"dnsDraft","payload":{"profile":{}}}"#;
+    let unk = r#"{"schemaVersion":1,"operation":"dnsDraft","payload":{"profile":{}},"x":1}"#;
+    check_raw(v2, ELARNI_STATUS_UNSUPPORTED_VERSION);
+    check_raw(unk, ELARNI_STATUS_INVALID_ARGUMENT);
+    check_raw("{bad", ELARNI_STATUS_INVALID_ARGUMENT);
+    let err = |op, p| assert_eq!(handle.call(op, p).0, ELARNI_STATUS_INVALID_ARGUMENT);
+    err("dnsDraft", json!({"profile": []}));
+    err("dnsDraft", json!({"profile": {}, "extra": true}));
+    err("dnsCompose", json!({"original": "bad", "rows": []}));
+    err("dnsCompose", json!({"original": {}}));
+    let bad = json!({"original": {}, "rows": [{"type": "DoU", "ip": "1.1.1.1", "pending": "x"}]});
+    err("dnsCompose", bad);
+
+    let hosts: Vec<Value> = (0..4097)
+        .map(|i| json!({"host": format!("h{i}.lan"), "address": "192.0.2.1"}))
+        .collect();
+    let req = json!({"original": {}, "rows": [{"type": "DoU", "ip": "1.1.1.1"}], "hosts": hosts});
+    let (st, r) = handle.call("dnsCompose", req);
+    assert_eq!(st, ELARNI_STATUS_OK);
+    assert_eq!(r["issues"][0]["code"], "tooManyHosts");
+
+    let p: Value = serde_json::from_str(r#"{"original":{"DnsHosts":{"full:*.lan":"192.0.2.1","a..lan.":"192.0.2.2"}},"rows":[{"type":"DoH","url":"https://dns.example/dns-query#frag","ip":"bad"}],"hosts":[{"host":"*.lan","address":"192.0.2.0/24"},{"host":"full:*.lan","address":"192.0.2.1"},{"host":"a..lan.","address":"192.0.2.2"}]}"#).unwrap();
+    let (st, r) = handle.call("dnsCompose", p);
+    assert_eq!(st, ELARNI_STATUS_OK);
+    let got = issue_codes(&r);
+    let want =
+        "invalidResolverUrl invalidResolverIp invalidHostAddress duplicateHostName invalidHostName";
+    for c in want.split_whitespace() {
+        assert!(got.contains(c), "missing {c} in {got:?}");
+    }
+}
+
+#[test]
+fn dns_domain_ops_fixture_matches_the_library() {
+    let path = fixture_path("dns_domain_ops.json");
+    let committed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let handle = Handle::new();
+    let (mut seen, mut ops, mut codes, mut lines) =
+        (HashSet::new(), HashSet::new(), HashSet::new(), Vec::new());
+    for case in committed["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let op = case["operation"].as_str().unwrap();
+        assert!(seen.insert(name.to_owned()), "duplicate case: {name}");
+        ops.insert(op.to_owned());
+        let (st, actual) = handle.call(op, case["payload"].clone());
+        assert_eq!(st, ELARNI_STATUS_OK, "{name}: {actual}");
+        codes.extend(issue_codes(&actual).into_iter().map(str::to_owned));
+        let rec =
+            json!({"name": name, "operation": op, "payload": case["payload"], "response": actual});
+        lines.push(format!("  {}", serde_json::to_string(&rec).unwrap()));
+    }
+    assert!(ops.contains("dnsDraft") && ops.contains("dnsCompose"));
+    for req in "unsupportedDnsLookups emptyResolvers tooManyResolvers invalidResolverType invalidResolverUrl invalidResolverIp invalidResolverDomain noGeneralResolver missingListOwner emptySystemNames tooManySystemNames invalidSystemName duplicateSystemName invalidHostName invalidHostAddress duplicateHostName customDnsListsForbidden".split_whitespace() {
+        assert!(codes.contains(req), "fixture missing issue {req}");
+    }
+    let about = json!(committed["about"]);
+    let body = lines.join(",\n");
+    let expected = format!("{{\n \"about\": {about},\n \"cases\": [\n{body}\n ]\n}}\n");
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).unwrap();
+    }
+    let latest = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(latest, expected);
+}
