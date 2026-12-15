@@ -69,12 +69,14 @@ var errTooManyClients = errors.New("xdns: too many clients")
 // process is the account of every client NewClient makes.
 var process = newAccount(DefaultLimits(runtime.GOOS == "android" || runtime.GOOS == "ios"), time.Now)
 
-// class tells the questions that may use the last quarter of MaxWait from those that may not.
+// class is how long a question may wait at most: an ACK or ping all of MaxWait, a data segment three quarters
+// of it, and a poll, which only lets the server answer, one quarter, so polls never hold up ACKs.
 type class uint8
 
 const (
-	control class = iota // an mKCP ACK or ping, a poll
+	control class = iota // an mKCP ACK or ping
 	data                 // an mKCP data segment
+	poll                 // an empty question that only lets the server answer
 )
 
 // ticket is the credit of one question: the resolver of the client that gets it, and when it was admitted. A
@@ -162,8 +164,11 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 	defer a.mu.Unlock()
 	now, lim := a.now(), a.lim
 	budget := lim.MaxWait
-	if cl == data {
+	switch cl {
+	case data:
 		budget = lim.MaxWait * 3 / 4
+	case poll:
+		budget = lim.MaxWait / 4
 	}
 	interval, tolerance := spacing(lim.Rate, lim.Burst)
 	endpointInterval, endpointTolerance := spacing(lim.EndpointRate, lim.EndpointBurst)

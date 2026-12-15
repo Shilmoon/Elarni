@@ -540,7 +540,7 @@ func (c *xdnsClient) poll() {
 		ticker.Reset(delay)
 		// a poll without credit is left out; the next tick asks again (Elarni)
 		for range 1 + c.extraPoll {
-			_ = c.enqueue(nil, control)
+			_ = c.enqueue(nil, poll)
 		}
 	}
 }
@@ -573,7 +573,7 @@ func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	}
 	// an extra poll without credit is left out
 	for range c.extraPoll {
-		_ = c.enqueue(nil, control)
+		_ = c.enqueue(nil, poll)
 	}
 	return len(p), nil
 }

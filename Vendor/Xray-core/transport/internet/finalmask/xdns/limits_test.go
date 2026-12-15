@@ -150,6 +150,38 @@ func TestAccountKeepsTheLastQuarterForControl(t *testing.T) {
 	}
 }
 
+// A poll only lets the server answer, and every answer asks for one: polls that queued without end
+// held the ACKs of the data they brought a whole MaxWait behind them, so the server sent its window
+// again and again and nothing new came through (§13.3 d128). A poll waits a quarter of MaxWait at most.
+func TestAccountAdmitsAPollOnlyBehindAShortQueue(t *testing.T) {
+	a, clock := testAccount(paced(100, 1))
+	c := reserver(resolverA)
+	count := func(cl class) (n int) {
+		for one(a, c, cl) {
+			n++
+		}
+		return n
+	}
+	if n := count(poll); n != 26 { // behind 0, 1, ... 25 others: 250 ms of sending
+		t.Fatalf("%d polls admitted, want 26", n)
+	}
+	// the ACKs and the data still have their room behind them
+	if n := count(data); n != 50 {
+		t.Fatalf("%d data questions admitted after the polls, want 50", n)
+	}
+	if n := count(control); n != 25 {
+		t.Fatalf("%d control questions admitted after the polls and the data, want 25", n)
+	}
+	for range 76 {
+		leaves(a, clock, resolverA)
+		clock.advance(10 * time.Millisecond)
+	}
+	// 25 still queued: 250 ms of sending, as far as a poll may wait
+	if !one(a, c, poll) || one(a, c, poll) {
+		t.Error("a poll is refused behind 25 others, or admitted behind 26")
+	}
+}
+
 func TestAccountSharesAResolverBetweenClients(t *testing.T) {
 	l := paced(1000, 1)
 	l.EndpointRate, l.EndpointInFlight = 100, 3
