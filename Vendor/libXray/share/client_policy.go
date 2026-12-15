@@ -31,7 +31,12 @@ const maxJSONNestingDepth = 128
 // (identical, case-folded, or Unicode-folded) are rejected before Go map or typed struct
 // unmarshaling can overwrite or merge earlier members.
 func decodeStrictJSON(raw []byte) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	return decodeStrictJSONFrom(json.NewDecoder(bytes.NewReader(raw)))
+}
+
+// decodeStrictJSONFrom is decodeStrictJSON on a decoder the caller set up, such as one that
+// keeps number literals (UseNumber).
+func decodeStrictJSONFrom(dec *json.Decoder) (any, error) {
 	val, err := decodeStrictJSONValue(dec, 0)
 	if err != nil {
 		return nil, err

@@ -43,6 +43,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - Windows and Linux: the Trusted Wi-Fi networks editor shows the network this computer has joined ("Connected now") and whether it is trusted, with a Trust button that adds it to the list.
 - Linux: **Connect without administrator approval** (Settings > Connection, with systemd) lets an administrator approve once so this account connects System-wide VPN without a password, as on Windows.
 - For contributors: XDNS fixtures (`Vendor/libXray/share/xdns_traffic_test.go`) pin what the unchanged DNS tunnel transport does before the app accepts it: TCP and UDP through a loopback authority with verified TLS, no bytes with a wrong TLS name, UUID or a silent resolver, and an opt-in run through lab recursive resolvers. `scripts/check-server-cores` also runs the XDNS client against the upstream server cores. Imports still refuse XDNS profiles.
+- For contributors: a closed grammar for one provider XDNS profile (`validateXDNSCandidate` in `Vendor/libXray/share/xdns_policy.go`) with a case corpus the Rust side will share (`share/testdata/xdns_cases.json`): VLESS with verified TLS over mKCP, one to four tunnel names, one or two public UDP resolvers, and a stable category for each refusal. Nothing calls it yet, so XDNS profiles stay unavailable in the app.
 
 ### Fixed
 
