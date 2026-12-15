@@ -364,22 +364,16 @@ enum RoutingExplain {
 
   /// One request through the domain crate's JSON envelope; blocks, so call it off the main actor.
   nonisolated static func request(_ operation: String, payload: [String: Any]) throws -> Data {
-    guard elarni_abi_version() == ELARNI_ABI_VERSION,
-          JSONSerialization.isValidJSONObject(payload),
-          let request = try? JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": operation, "payload": payload]),
-          let handle = elarni_handle_new() else { throw Failure.failed }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes { bytes in
-      elarni_request(handle, bytes.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+    let reply: DomainBridge.RawReply
+    do {
+      reply = try DomainBridge.request(operation, payload: payload, checkABI: true)
+    } catch {
+      throw Failure.failed
     }
-    defer { elarni_buffer_free(output) }
-    guard let bytes = output.data else { throw Failure.failed }
-    let data = Data(bytes: bytes, count: output.len)
-    guard status == ELARNI_STATUS_OK else {
-      let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-      guard status == ELARNI_STATUS_PARSE_ERROR else { throw Failure.failed }
-      switch body?["code"] as? String {
+    guard let data = reply.data else { throw Failure.failed }
+    guard reply.status == ELARNI_STATUS_OK else {
+      guard reply.status == ELARNI_STATUS_PARSE_ERROR else { throw Failure.failed }
+      switch reply.jsonObject()?["code"] as? String {
       case "invalidRouting": throw Failure.invalidRouting
       case "notAListRule": throw Failure.notAList
       default: throw Failure.failed

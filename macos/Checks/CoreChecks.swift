@@ -229,6 +229,17 @@ struct CoreChecks {
         try expect(TunnelCommandCoordinator.connectionAction(from: value) == nil, "non-control link accepted")
       }
     }
+    try check("asset revision validator accepts 64-hex and legacy lowercase UUID and rejects malformed values") {
+      let hex = String(repeating: "0123456789abcdef", count: 4)
+      let uuid = "01234567-89ab-cdef-0123-456789abcdef"
+      try expect(AssetRevision.isHex(hex) && !AssetRevision.isLegacyUUID(hex) && TunnelPlan.validAssetRevision(hex), "64-hex")
+      try expect(!AssetRevision.isHex(uuid) && AssetRevision.isLegacyUUID(uuid) && TunnelPlan.validAssetRevision(uuid), "legacy UUID")
+      for bad in ["", hex.uppercased(), uuid.uppercased(), String(hex.dropLast()), hex + "0",
+                  String(uuid.dropLast()), uuid + "0", "0123456-789ab-cdef-0123-456789abcdef",
+                  String(hex.dropLast()) + "g", "01234567-89ab-cdef-0123-456789abcdeg"] {
+        try expect(!AssetRevision.isValid(bad) && !TunnelPlan.validAssetRevision(bad), "accepted invalid revision: \(bad)")
+      }
+    }
 
     try await checkConcurrentCommands()
     passed += 1
