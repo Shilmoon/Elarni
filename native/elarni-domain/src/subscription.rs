@@ -756,7 +756,8 @@ fn reserve_group(
     })
 }
 
-/// A selection on the last policy's automatic entry is the provider's automatic choice: it
+/// An explicit import into an empty selection starts on the automatic entry, even when
+/// the first listed server is metered. A selection on the last policy's automatic entry
 /// follows the entry this feed names, unless the user's own recovery list decides. A removed
 /// entry hands over to the new one first; one that stays a server is no longer selected, so that
 /// it does not become a manual, maybe metered, connection.
@@ -766,19 +767,23 @@ fn follow_anchor(
     anchor: usize,
     selection: &mut Selection,
 ) {
+    if request.automation.enabled {
+        return;
+    }
+    let first = Candidate::Here { position: anchor };
+    if selection.action == "select" {
+        selection.candidates = vec![first];
+        return;
+    }
     let (Some(selected), Some(previous)) = (
         request.selected.as_deref(),
         request.previous_anchor.as_deref(),
     ) else {
         return;
     };
-    if selected != previous
-        || request.automation.enabled
-        || nodes[anchor].previous_id.as_deref() == Some(selected)
-    {
+    if selected != previous || nodes[anchor].previous_id.as_deref() == Some(selected) {
         return;
     }
-    let first = Candidate::Here { position: anchor };
     if selection.action == "replace" {
         selection.candidates.retain(|candidate| candidate != &first);
         selection.candidates.insert(0, first);

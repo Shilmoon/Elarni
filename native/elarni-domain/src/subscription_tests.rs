@@ -511,6 +511,38 @@ fn a_reserve_policy_follows_the_kept_servers() {
     assert!(reply.get("reserve").is_none(), "{reply}");
 }
 
+#[test]
+fn an_empty_import_selects_the_automatic_entry_even_when_a_reserve_is_first() {
+    let mut imported = reserve_imported(5);
+    imported[1]["refused"] = json!(true);
+    let mut request = json!({
+        "imported": imported, "now": 1.0, "explicitImport": true,
+        "reserve": {"primary": [4, 2], "reserve": [0]}
+    });
+    let selection = |request: &Value| {
+        let (status, reply) = call("subscriptionMerge", request.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        reply["selection"].clone()
+    };
+    // The automatic entry is fourth among the servers actually kept.
+    assert_eq!(
+        selection(&request),
+        json!({"action": "select", "candidates": [{"position": 3}]})
+    );
+    request["explicitImport"] = json!(false);
+    assert_eq!(selection(&request)["action"], "keep");
+    request["explicitImport"] = json!(true);
+    request["selected"] = json!("another-subscription");
+    assert_eq!(selection(&request)["action"], "keep");
+    request["selected"] = Value::Null;
+    request["automation"] = json!({"enabled": true, "nodeIDs": ["mine"]});
+    let ordinary = json!({"action": "select", "candidates": [{"position": 0}]});
+    assert_eq!(selection(&request), ordinary);
+    request["automation"]["enabled"] = json!(false);
+    request["reserve"]["primary"] = json!([1]);
+    assert_eq!(selection(&request), ordinary);
+}
+
 /// A selected automatic entry follows the provider's new entry; any other selection stays.
 #[test]
 fn a_selected_anchor_follows_the_new_anchor() {
