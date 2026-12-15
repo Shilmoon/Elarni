@@ -41,8 +41,8 @@ at most 4096 encoded bytes:
 - `v` is `1`. Any other version, an unknown field, a repeated key or trailing
   data makes the whole policy count as absent.
 - `primary` lists one to three ordinary servers. The first is the automatic
-  entry. Put that server first in the feed so a new subscriber can use it
-  immediately. Give it a stable, recognizable name such as "Auto".
+  entry. Give it a stable, recognizable name such as "Auto". Its position
+  in the subscription list does not matter.
   `reserve` lists one or two reserve servers.
 - Names are the exact server names in the same response, such as a link's
   `#name`. Each must name exactly one server. A name may be up to 128 bytes, with
@@ -71,19 +71,23 @@ A `304 Not Modified` answer keeps the stored copy, including its old policy.
 
 ### What clients do
 
-The policy takes effect when the user has selected the automatic entry and has
-not turned on their own connection recovery. A user's own recovery, even a
-fixed server, wins. Hiding or deleting any server of the group turns the policy
+On a fresh install, importing the subscription selects the automatic entry.
+The user just presses Connect. Importing another subscription preserves an
+existing selection. A background refresh never fills an empty selection.
+
+The policy applies while the automatic entry is selected and the user's own
+connection recovery is off. A user's own recovery, even a fixed server, wins.
+Hiding or deleting any server of the group turns the policy
 off until the server is shown again. When a refresh names a
 new automatic entry and the old group is active, the selection follows the new
 entry. A manual selection stays in place. If a member is blocked by configuration
 or the group exceeds the client's limits, the client leaves out the reserves.
 
-On iOS and macOS, automatic switching requires the existing **Strict** kill
-switch setting and full IPv4 and IPv6 routes without exclusions. macOS also
-requires the native tun2proxy backend. The subscription cannot enable Strict.
-See [Kill switch](KILL_SWITCH.md) for the effects on direct routes and local
-network access.
+On iOS and macOS, the core can switch servers inside the running tunnel with
+the [kill switch](KILL_SWITCH.md) set to Off, Standard or Strict. The subscription
+does not change that setting or the user's route choices. On macOS, use the
+default native tun2proxy backend. The optional Xray TUN backend does not
+support these groups.
 
 - Elarni checks each server through itself with its own HTTPS pages, which must
   answer `204` with a verified certificate and no redirect. Pages a provider or
