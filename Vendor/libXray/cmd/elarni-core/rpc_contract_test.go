@@ -7,24 +7,17 @@ import (
 	"io"
 	"os"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 )
-
-type rpcEnvelope struct {
-	Success bool           `json:"success"`
-	Error   string         `json:"error,omitempty"`
-	Data    map[string]any `json:"data,omitempty"`
-}
 
 type rpcContractFixture struct {
 	APIVersion, MaxMessageBytes int
 	Cases                       []struct {
 		Name            string
 		Request         json.RawMessage
-		Response        rpcEnvelope
+		Response        map[string]any
 		DynamicDataKeys []string
 	}
 	Boundaries struct {
@@ -47,28 +40,35 @@ func loadRPCContractFixture(t *testing.T) rpcContractFixture {
 	return fixture
 }
 
-func assertRPCEnvelope(t *testing.T, raw string, want rpcEnvelope, dynamicKeys []string) {
+func assertRPCEnvelope(t *testing.T, raw string, want map[string]any, dynamicKeys []string) {
 	t.Helper()
-	var got rpcEnvelope
-	if err := json.Unmarshal([]byte(raw), &got); err != nil || got.Success != want.Success || got.Error != want.Error {
-		t.Fatalf("got %q (%+v), want %+v (err=%v)", raw, got, want, err)
+	var got map[string]any
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("unmarshal %q: %v", raw, err)
 	}
-	if !want.Success {
-		return
-	}
-	for _, key := range dynamicKeys {
-		if value, ok := got.Data[key].(string); !ok || value == "" {
-			t.Fatalf("missing non-empty dynamic key %q in %s", key, raw)
+	if len(dynamicKeys) > 0 {
+		gotData, okGot := got["data"].(map[string]any)
+		wantData, okWant := want["data"].(map[string]any)
+		if !okGot || !okWant {
+			t.Fatalf("missing data object in %s", raw)
+		}
+		for _, key := range dynamicKeys {
+			if value, ok := gotData[key].(string); !ok || value == "" {
+				t.Fatalf("missing non-empty dynamic key %q in %s", key, raw)
+			}
+			gotData[key] = wantData[key]
 		}
 	}
-	for key, wantValue := range want.Data {
-		if !slices.Contains(dynamicKeys, key) && !reflect.DeepEqual(got.Data[key], wantValue) {
-			t.Fatalf("data[%q] = %#v, want %#v (raw=%s)", key, got.Data[key], wantValue, raw)
-		}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %s (%#v), want %#v", raw, got, want)
 	}
 }
 
 func runServeOneShot(t *testing.T, line string, invoke func(string) response) (string, int) {
+	return runServe(t, line, false, invoke)
+}
+
+func runServe(t *testing.T, line string, closeInput bool, invoke func(string) response) (string, int) {
 	t.Helper()
 	input, parent := io.Pipe()
 	output, child := io.Pipe()
@@ -78,7 +78,13 @@ func runServeOneShot(t *testing.T, line string, invoke func(string) response) (s
 		done <- serve(input, child, invoke, func() error { return nil }, func() bool { return false }, nil)
 		_ = child.Close()
 	}()
-	go func() { _, _ = io.WriteString(parent, line); close(writeDone) }()
+	go func() {
+		_, _ = io.WriteString(parent, line)
+		if closeInput {
+			_ = parent.Close()
+		}
+		close(writeDone)
+	}()
 	var out bytes.Buffer
 	go func() { _, err := io.Copy(&out, output); readDone <- err }()
 	select {
@@ -125,28 +131,41 @@ func TestRpcContractMessageSizeBoundaries(t *testing.T) {
 	pad := fixture.MaxMessageBytes - len(prefix) - len(suffix)
 	exact := prefix + strings.Repeat(" ", pad) + suffix
 	gotExact := dispatch(exact)
-	assertRPCEnvelope(t, gotExact.text, rpcEnvelope{Success: true, Data: map[string]any{"version": ""}}, []string{"version"})
+	assertRPCEnvelope(t, gotExact.text, map[string]any{"success": true, "data": map[string]any{"version": ""}}, []string{"version"})
 	if wire, code := runServeOneShot(t, exact+"\n", dispatch); code != 0 || wire != gotExact.text+"\n" {
 		t.Fatalf("exact 16 MiB serve exit=%d len=%d", code, len(wire))
 	}
 	oversized := prefix + strings.Repeat(" ", pad+1) + suffix
-	assertRPCEnvelope(t, dispatch(oversized).text, rpcEnvelope{Success: false, Error: fixture.Boundaries.OversizedRequestError.Go}, nil)
+	assertRPCEnvelope(t, dispatch(oversized).text, map[string]any{"success": false, "error": fixture.Boundaries.OversizedRequestError.Go}, nil)
 	invoked := false
 	if wire, code := runServeOneShot(t, oversized+"\n", func(raw string) response { invoked = true; return dispatch(raw) }); invoked || code != 0 || wire != "" {
 		t.Fatalf("oversized serve: invoked=%v code=%d wire=%q", invoked, code, wire)
 	}
 	overResp := nativeResponse(map[string]string{"pad": strings.Repeat("a", fixture.MaxMessageBytes)}, nil)
-	assertRPCEnvelope(t, overResp, rpcEnvelope{Success: false, Error: fixture.Boundaries.OversizedResponseError.Go}, nil)
+	assertRPCEnvelope(t, overResp, map[string]any{"success": false, "error": fixture.Boundaries.OversizedResponseError.Go}, nil)
 }
 
 func TestRpcContractMalformedPartialAndCancel(t *testing.T) {
 	fixture := loadRPCContractFixture(t)
 	for _, raw := range fixture.Boundaries.MalformedRequests {
 		result := dispatch(raw)
-		assertRPCEnvelope(t, result.text, rpcEnvelope{Success: false, Error: "invalid_request"}, nil)
+		assertRPCEnvelope(t, result.text, map[string]any{"success": false, "error": "invalid_request"}, nil)
 		if wire, code := runServeOneShot(t, raw+"\n", dispatch); code != 0 || wire != result.text+"\n" {
 			t.Fatalf("malformed %q: code=%d wire=%q", raw, code, wire)
 		}
+	}
+	var partialBuf bytes.Buffer
+	if err := json.Compact(&partialBuf, fixture.Cases[0].Request); err != nil {
+		t.Fatal(err)
+	}
+	partial := partialBuf.String()[:partialBuf.Len()/2]
+	if wire, code := runServe(t, partial, true, dispatch); code != 0 {
+		t.Fatalf("partial EOF: code=%d wire=%q", code, wire)
+	} else if wire != "" {
+		if !strings.HasSuffix(wire, "\n") {
+			t.Fatalf("partial EOF wrote unterminated %q", wire)
+		}
+		assertRPCEnvelope(t, strings.TrimSuffix(wire, "\n"), map[string]any{"success": false, "error": "invalid_request"}, nil)
 	}
 	invoked := false
 	var emptyOut bytes.Buffer

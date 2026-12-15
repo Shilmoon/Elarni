@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -13,6 +15,7 @@ final class _ContractCore implements Process {
   final FutureOr<void> Function(String line, _ContractCore core) _onLine;
   final _output = StreamController<List<int>>();
   final _exit = Completer<int>();
+  Future<void> Function()? onKill;
   bool killed = false;
   void add(List<int> bytes) { if (!_output.isClosed) _output.add(bytes); }
   void addText(String text) => add(utf8.encode(text));
@@ -28,7 +31,9 @@ final class _ContractCore implements Process {
   @override
   bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
     killed = true;
-    finish(0);
+    final cleanup = onKill;
+    onKill = null;
+    if (cleanup != null) { unawaited(cleanup().whenComplete(() => finish(0))); } else { finish(0); }
     return true;
   }
 }
@@ -43,15 +48,29 @@ final class _ContractStdin implements IOSink {
   @override dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
 }
 
-DesktopProxy _makeProxy(Future<Process> Function(String) startProcess) => DesktopProxy(
+DesktopProxy _makeProxy(Future<Process> Function(String) startProcess, {CatalogMap? catalog, DesktopRequest? domainIO}) => DesktopProxy(
   corePath: 'unused-core',
   domainPath: 'unused-domain',
   startProcess: startProcess,
-  catalogIO: (_, _) async => {},
-  platformIO: (_, _) async => {},
+  catalogIO: (method, _) async => switch (method) {
+    'loadCatalog' when catalog != null => {'revision': 'r1', 'catalog': {'version': 1, 'committed': catalog}},
+    'saveCatalog' => {'revision': 'r2'},
+    'staleVPNGuard' => {'stale': false},
+    _ => const {},
+  },
+  platformIO: (_, _) async => const {},
+  domainIO: domainIO,
+  domainSync: (op, _) => op == 'decodeRouting' ? (throw const FormatException()) : const {},
   replyTimeout: const Duration(seconds: 3),
   helperExitGrace: const Duration(milliseconds: 50),
 );
+
+CatalogMap _seedCatalog({int port = 10890, List<CatalogMap> subs = const [], String? selected}) => {
+  ...DesktopCatalog.empty(),
+  'selectedNodeId': selected,
+  'settings': TunnelSettings(xrayTunEnabled: false, httpInboundEnabled: false, socksPort: port, httpPort: port == 10891 ? 10892 : 10891, memoryLimitMB: 0, inboundAuthEnabled: true).toMap(),
+  'subscriptions': subs,
+};
 
 Matcher _throwsCode(String code) =>
     throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
@@ -66,31 +85,92 @@ void main() {
   final cases = (fixture['cases']! as List).cast<Map<String, Object?>>();
   final boundaries = fixture['boundaries']! as Map<String, Object?>;
 
-  test('replays shared fixture envelopes and error mapping', () async {
+  test('replays shared fixture requests, envelopes, and error mapping', () async {
     expect(apiVersion, 1);
     expect(maxBytes, 16 * 1024 * 1024);
     expect(cases, isNotEmpty);
-    late void Function(String, _ContractCore) handler;
-    final proxy = _makeProxy((_) async => _ContractCore((l, c) => handler(l, c)));
-    addTearDown(proxy.dispose);
+    // Requests DesktopProxy's public API cannot construct (bad apiVersion, unknown/disallowed
+    // method, client-blocked options, invalid catalog URL, or unparseable configJSON).
+    const unreachable = {
+      'wrong_api_version', 'missing_api_version', 'unknown_method', 'disallowed_method',
+      'error_invalid_settings', 'error_invalid_target', 'error_invalid_configuration',
+    };
+    void replySplit(_ContractCore core, String wire) {
+      final mid = wire.length ~/ 2;
+      core..addText(wire.substring(0, mid))..addText('${wire.substring(mid)}\n')..finish(0);
+    }
 
     for (final item in cases) {
-      final response = item['response']! as Map<String, Object?>;
+      final name = item['name']! as String;
+      final req = (item['request']! as Map).cast<String, Object?>();
+      final payload = (req['payload']! as Map).cast<String, Object?>();
+      final response = (item['response']! as Map).cast<String, Object?>();
       final wire = jsonEncode(response);
-      Map<String, Object?>? sent;
-      handler = (line, core) {
-        sent = jsonDecode(line) as Map<String, Object?>;
-        final mid = wire.length ~/ 2;
-        core..addText(wire.substring(0, mid))..addText('${wire.substring(mid)}\n')..finish(0);
-      };
-      if (response['success'] == true) {
-        expect(await proxy.request('updateStatus'), response['data'], reason: item['name']! as String);
-        expect(sent, {'apiVersion': apiVersion, 'method': 'updateStatus', 'payload': <String, Object?>{}});
-      } else {
-        final wantDart = item['dartError']! as String;
-        expect(desktopFailureCode(response['error'], runtime: false), wantDart, reason: item['name']! as String);
-        await expectLater(proxy.request('updateStatus'), _throwsCode(wantDart));
+      final targetMethod = req['method']! as String;
+      Map<String, Object?>? captured;
+      int? bindPort;
+
+      Future<void> runCore(String line, _ContractCore core) async {
+        final decoded = (jsonDecode(line) as Map).cast<String, Object?>();
+        switch (decoded['method']) {
+          case 'retireRoutingAssets': return replySplit(core, '{"success":true,"data":{}}');
+          case 'vpnServiceStatus': return replySplit(core, '{"success":true,"data":{"enabled":false,"supported":false}}');
+          case 'normalizeClientInput': return replySplit(core, jsonEncode({'success': true, 'data': {'text': (decoded['payload']! as Map)['text'], 'kind': 'profiles'}}));
+          case 'runXrayFromJson':
+            final sock = await ServerSocket.bind(InternetAddress.loopbackIPv4, bindPort!);
+            core..onKill = sock.close..addText('{"success":true,"data":{}}\n');
+            return;
+        }
+        if (!unreachable.contains(name) && decoded['method'] != targetMethod) fail('unexpected ${decoded['method']} in $name');
+        captured = decoded;
+        replySplit(core, wire);
       }
+
+      CatalogMap catalog = _seedCatalog();
+      DesktopRequest? domainIO;
+      if (name == 'valid_validate_config') {
+        final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+        bindPort = probe.port;
+        await probe.close();
+        final cfg = payload['configJSON']! as String;
+        catalog = _seedCatalog(port: bindPort, selected: 'n1', subs: [{'id': 'local-1', 'name': 'Local', 'nodes': [
+          {'id': 'n1', 'name': 'One', 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'freedom', 'tag': 'one'}]}},
+          {'id': 'n2', 'name': 'Two', 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'freedom', 'tag': 'two'}]}},
+        ]}]);
+        domainIO = (op, args) async => switch (op) {
+          'digests' => {for (final id in args['nodeIds']! as List) id as String: 'd-$id'},
+          'compileProfile' => {'configUtf8': cfg},
+          'profileEndpoints' => {'endpoints': const <Object?>[]},
+          'prepareConfig' => {'config': jsonDecode(cfg)},
+          _ => const {},
+        };
+      } else if (name == 'valid_subscription_fetch_options') {
+        catalog = _seedCatalog(subs: [{'id': 'sub-1', 'name': 'Sub', 'url': payload['url'], 'nodes': const <Object?>[]}]);
+      } else if (targetMethod == 'convertXrayJsonToShareLinks') {
+        final xray = (jsonDecode(payload['xrayJson']! as String) as Map).cast<String, Object?>();
+        final tag = ((xray['outbounds']! as List).single as Map)['tag']! as String;
+        catalog = _seedCatalog(subs: [{'id': 'local-1', 'name': 'Local', 'nodes': [{'id': 'n1', 'name': tag, 'format': 'xrayProfile', 'config': xray}]}]);
+      }
+
+      final proxy = _makeProxy((_) async => _ContractCore(runCore), catalog: catalog, domainIO: domainIO);
+      try {
+        final wantDart = item['dartError'] as String?;
+        if (wantDart != null) expect(desktopFailureCode(response['error'], runtime: false), wantDart, reason: name);
+        switch (name) {
+          case 'valid_xray_version': expect((await proxy.request('systemInfo'))['coreVersion'], (response['data']! as Map)['version']);
+          case 'valid_validate_config':
+            await proxy.request('connect');
+            expect((await proxy.request('selectNode', {'id': 'n2'}))['state'], 'connected');
+          case 'valid_subscription_fetch_options': await proxy.request('updateSubscriptionFetchOptions', {'id': 'sub-1', 'options': const <String, Object?>{}});
+          case 'valid_share_link_conversion': expect((await proxy.request('shareLinks', {'subscriptionId': 'local-1', 'nodeIds': ['n1']}))['text'], (response['data']! as Map)['links']);
+          case 'error_unsupported_profile' || 'error_unencrypted_server': await expectLater(proxy.request('importClientProfiles', {'source': 'text', 'content': payload['text']}), _throwsCode(wantDart!));
+          case 'error_invalid_backup': await expectLater(proxy.request('restoreCatalogBackup', {'headless': true, 'content': payload['text'], 'password': payload['password']}), _throwsCode(wantDart!));
+          case 'error_sharing_failed': await expectLater(proxy.request('shareLinks', {'subscriptionId': 'local-1', 'nodeIds': ['n1']}), _throwsCode('no_share_link')); // shareLinks maps only operation_failed
+          case _ when unreachable.contains(name): await expectLater(proxy.request('updateStatus'), _throwsCode(wantDart!));
+          default: fail('unhandled fixture case: $name');
+        }
+        if (!unreachable.contains(name)) expect(captured, req, reason: name);
+      } finally { await proxy.dispose(); }
     }
   });
 
@@ -127,11 +207,18 @@ void main() {
     final proxy = _makeProxy((_) async => _ContractCore((l, c) => handler(l, c)));
     addTearDown(proxy.dispose);
 
-    handler = (_, core) {
-      final chunk = List<int>.filled(65536, 97);
-      for (var i = 0; i < (maxBytes ~/ chunk.length); i++) { core.add(chunk); }
-      core..add(const [97, 10])..finish(0);
-    };
+    void emitPaddedReply(_ContractCore core, int jsonBytes) {
+      const head = '{"success":true,"data":{"ok":true}';
+      final spaces = List<int>.filled(65536, 32);
+      core.addText(head);
+      var pad = jsonBytes - head.length - 1;
+      while (pad >= spaces.length) { core.add(spaces); pad -= spaces.length; }
+      if (pad > 0) core.add(List<int>.filled(pad, 32));
+      core..add(const [125, 10])..finish(0);
+    }
+    handler = (_, core) => emitPaddedReply(core, maxBytes);
+    expect(await proxy.request('updateStatus'), {'ok': true});
+    handler = (_, core) => emitPaddedReply(core, maxBytes + 1);
     await expectLater(proxy.request('updateStatus'), _throwsCode(wantOverResp));
 
     for (final raw in [boundaries['missingNewlineStdout']! as String, ...(boundaries['invalidStdout']! as List).cast<String>()]) {

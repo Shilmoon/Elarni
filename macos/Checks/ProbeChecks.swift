@@ -175,16 +175,20 @@ struct ProbeChecks {
             let method = req["method"] as? String,
             let payload = req["payload"] as? [String: Any] else { continue }
       let got = try await ProbeProcess.invokeEnvelope(method: method, payload: payload, timeout: 10, executable: executable)
-      guard got["success"] as? Bool == want["success"] as? Bool else {
-        throw Failure(message: "\(name): success mismatch: \(got)")
+      guard Set(got.keys) == Set(want.keys),
+            got["success"] as? Bool == want["success"] as? Bool else {
+        throw Failure(message: "\(name): envelope keys/success mismatch: \(got)")
       }
-      if want["success"] as? Bool == false {
-        guard got["error"] as? String == want["error"] as? String else { throw Failure(message: "\(name): error mismatch") }
-        continue
+      if want["error"] != nil {
+        guard let wantError = want["error"] as? String, got["error"] as? String == wantError else {
+          throw Failure(message: "\(name): error mismatch: \(got)")
+        }
       }
+      if want["success"] as? Bool == false { continue }
       let dynamic = Set(item["dynamicDataKeys"] as? [String] ?? [])
-      guard let gotData = got["data"] as? [String: Any], let wantData = want["data"] as? [String: Any] else {
-        throw Failure(message: "\(name): missing data")
+      guard let gotData = got["data"] as? [String: Any], let wantData = want["data"] as? [String: Any],
+            Set(gotData.keys) == Set(wantData.keys) else {
+        throw Failure(message: "\(name): data keys mismatch")
       }
       for key in dynamic {
         guard let text = gotData[key] as? String, !text.isEmpty else { throw Failure(message: "\(name): empty \(key)") }
