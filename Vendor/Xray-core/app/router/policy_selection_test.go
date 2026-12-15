@@ -1,0 +1,738 @@
+package router
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xtls/xray-core/app/dispatcher"
+	"github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/geodata"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
+	featoutbound "github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	routingsession "github.com/xtls/xray-core/features/routing/session"
+	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
+)
+
+type recordingOutboundHandler struct {
+	tag      string
+	arrivals chan string
+	hits     *atomic.Int64
+}
+
+var _ featoutbound.Handler = (*recordingOutboundHandler)(nil)
+
+func (h *recordingOutboundHandler) Tag() string { return h.tag }
+func (h *recordingOutboundHandler) Dispatch(_ context.Context, link *transport.Link) {
+	if h.hits != nil {
+		h.hits.Add(1)
+	}
+	if h.arrivals != nil {
+		h.arrivals <- h.tag
+	}
+	common.Interrupt(link.Reader)
+	common.Close(link.Writer)
+}
+func (*recordingOutboundHandler) Start() error                         { return nil }
+func (*recordingOutboundHandler) Close() error                         { return nil }
+func (*recordingOutboundHandler) SenderSettings() *serial.TypedMessage { return nil }
+func (*recordingOutboundHandler) ProxySettings() *serial.TypedMessage  { return nil }
+
+type blockingFirstRead struct {
+	buf.TimeoutReader
+	once    sync.Once
+	asked   chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingFirstRead) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
+	r.once.Do(func() { close(r.asked) })
+	<-r.release
+	return r.TimeoutReader.ReadMultiBufferTimeout(timeout)
+}
+func (r *blockingFirstRead) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	r.once.Do(func() { close(r.asked) })
+	<-r.release
+	return r.TimeoutReader.ReadMultiBuffer()
+}
+
+func domainContext(host string, pinned any) *routingsession.Context {
+	return &routingsession.Context{
+		Outbound: &session.Outbound{Target: net.TCPDestination(net.DomainAddress(host), 443)},
+		Pinned:   pinned,
+	}
+}
+
+func policySetConfig(t *testing.T, proxiedCIDR, direct string, extraGroups ...string) *Config {
+	t.Helper()
+	serversIP, err := geodata.ParseIPRules([]string{proxiedCIDR})
+	common.Must(err)
+	groups := append([]string{"g1", "g2"}, extraGroups...)
+	balancers := []*BalancingRule{{Tag: "servers", OutboundSelector: []string{"none"}}}
+	rules := make([]*RoutingRule, 0, len(groups)+2)
+	for _, group := range groups {
+		dom, err := geodata.ParseDomainRules([]string{group + ".test"}, geodata.Domain_Full)
+		common.Must(err)
+		balancers = append(balancers, &BalancingRule{Tag: group, OutboundSelector: []string{"none"}})
+		rules = append(rules, &RoutingRule{
+			RuleTag:   "rule-" + group,
+			Domain:    dom,
+			TargetTag: &RoutingRule_BalancingTag{BalancingTag: group},
+		})
+	}
+	rules = append(rules,
+		&RoutingRule{RuleTag: "servers", Ip: serversIP, TargetTag: &RoutingRule_BalancingTag{BalancingTag: "servers"}},
+		&RoutingRule{RuleTag: "rest", Networks: []net.Network{net.Network_TCP}, TargetTag: &RoutingRule_Tag{Tag: direct}},
+	)
+	return &Config{DomainStrategy: Config_IpOnDemand, BalancingRule: balancers, Rule: rules}
+}
+
+func newPolicyRouter(t *testing.T, withSecondSet bool, extraGroups ...string) (*Router, *setDNS, *setDNS) {
+	t.Helper()
+	ohm, err := outbound.New(context.Background(), nil)
+	common.Must(err)
+	own, other := &setDNS{answer: "10.0.0.1"}, &setDNS{answer: "192.0.2.1"}
+	r := new(Router)
+	common.Must(r.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "own-direct", extraGroups...), own, ohm, nil))
+	if withSecondSet {
+		common.Must(r.InstallRuleSet("other", policySetConfig(t, "192.0.2.0/24", "other-direct", extraGroups...), other))
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return r, own, other
+}
+
+func assertRoutes(t *testing.T, r *Router, pinned any, want map[string]string) {
+	t.Helper()
+	for host, wantTag := range want {
+		route, err := r.PickRoute(domainContext(host, pinned))
+		if err != nil || route.GetOutboundTag() != wantTag {
+			t.Fatalf("PickRoute(%s) = (%v, %v), want %q", host, route, err, wantTag)
+		}
+	}
+}
+
+func pauseOneDecision(t *testing.T, r *Router, host string) (began <-chan struct{}, release func(), done <-chan routing.Route) {
+	t.Helper()
+	b, rel := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	decisionPinned = func() {
+		once.Do(func() { close(b); <-rel })
+	}
+	t.Cleanup(func() { decisionPinned = nil })
+	res := make(chan routing.Route, 1)
+	go func() {
+		route, err := r.PickRoute(domainContext(host, nil))
+		if err != nil {
+			t.Errorf("paused PickRoute(%s) failed: %v", host, err)
+			res <- nil
+			return
+		}
+		res <- route
+	}()
+	return b, func() { close(rel) }, res
+}
+
+func TestPolicyOnlySessionGetsNonNilPinAndKeepsPinnedChoiceThroughSwitch(t *testing.T) {
+	r, own, _ := newPolicyRouter(t, false)
+	if r.Snapshot() != nil || routing.PinnedFromContext(r.Pin(context.Background())) != nil ||
+		routing.PinnedFromContext(r.Repin(context.Background())) != nil {
+		t.Fatal("legacy router without moves or policy groups must not attach a pin")
+	}
+
+	snap, err := r.InstallPolicyGroups(PolicyConfig{
+		Revision: 42, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "m1", Members: []string{"m1", "m2"}},
+			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.HasPolicies() || snap.ManifestRevision() != 42 || snap.BlockTag() != "elarni-policy-block" ||
+		r.Moves() != 0 || r.RecoverySequence() != 0 || r.PolicySequence() != 1 || r.RouteGeneration() != 1 {
+		t.Fatalf("unexpected initial policy snapshot: rev=%d moves=%d pol=%d route=%d",
+			snap.ManifestRevision(), r.Moves(), r.PolicySequence(), r.RouteGeneration())
+	}
+	if seq, set, bal, mem := r.Selected(); seq != 0 || set != "" || bal != "" || mem != "" {
+		t.Fatalf("policy-only Selected() = (%d, %q, %q, %q), want zero", seq, set, bal, mem)
+	}
+
+	flow := r.Pin(context.Background())
+	pinned := routing.PolicyPinnedFromContext(flow)
+	if pinned == nil || pinned.Move() != 0 || pinned.PolicySequence() != 1 || pinned.RouteGeneration() != 1 || pinned.RuleSet() != "" {
+		t.Fatalf("unexpected policy-only Pin: %+v", pinned)
+	}
+	if routing.PolicyPinnedFromContext(r.Repin(context.Background())) == nil {
+		t.Fatal("policy-only Repin returned nil pin")
+	}
+
+	began, release, decided := pauseOneDecision(t, r, "g1.test")
+	<-began
+	after, err := r.SelectPolicyGroup("g1", "m2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.RecoverySequence() != 0 || after.PolicySequence() != 2 || after.RouteGeneration() != 2 {
+		t.Fatalf("unexpected counters after G1 switch: rec=%d pol=%d route=%d",
+			after.RecoverySequence(), after.PolicySequence(), after.RouteGeneration())
+	}
+	release()
+
+	paused := (<-decided).(routing.PolicyRoute)
+	if paused.GetOutboundTag() != "m1" || paused.PolicyGroup() != "g1" || paused.GroupGeneration() != 1 || paused.RouteGeneration() != 1 {
+		t.Fatalf("paused dispatch got tag=%q group=%q gen=%d route=%d, want m1/g1/1/1",
+			paused.GetOutboundTag(), paused.PolicyGroup(), paused.GroupGeneration(), paused.RouteGeneration())
+	}
+	if r.Pin(flow) != flow {
+		t.Fatal("Pin replaced an already pinned policy-only flow")
+	}
+	assertRoutes(t, r, routing.PinnedFromContext(flow), map[string]string{"g1.test": "m1", "g2.test": "k1"})
+	assertRoutes(t, r, routing.PinnedFromContext(r.Repin(flow)), map[string]string{"g1.test": "m2", "g2.test": "k1"})
+	if r.Moves() != 0 || own.moves() != 0 {
+		t.Fatalf("policy-only switches touched recovery/DNS: moves=%d dns=%d", r.Moves(), own.moves())
+	}
+}
+
+func TestFiveSwitchesOfG1LeaveRecoverySequenceG2AndDNSUntouched(t *testing.T) {
+	r, own, other := newPolicyRouter(t, true)
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 7, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "m0", Members: []string{"m0", "m1", "m2", "m3", "m4", "m5"}},
+			{Balancer: "g2", Member: "k0", Members: []string{"k0", "k1"}},
+		},
+	}))
+
+	checkFive := func(phase string, wantRec uint64, wantOwn, wantOther int) {
+		t.Helper()
+		g1Start, _ := r.GroupGeneration("g1")
+		g2Start, _ := r.GroupGeneration("g2")
+		polStart, routeStart := r.PolicySequence(), r.RouteGeneration()
+		for i, target := range []string{"m1", "m2", "m3", "m4", "m5"} {
+			snap, err := r.SelectPolicyGroup("g1", target)
+			if err != nil {
+				t.Fatalf("%s switch %d: %v", phase, i+1, err)
+			}
+			step := uint64(i + 1)
+			g1Gen, _ := snap.GroupGeneration("g1")
+			g2Gen, _ := snap.GroupGeneration("g2")
+			if r.Moves() != wantRec || snap.RecoverySequence() != wantRec || g1Gen != g1Start+step ||
+				g2Gen != g2Start || snap.PolicySequence() != polStart+step || snap.RouteGeneration() != routeStart+step ||
+				own.moves() != wantOwn || other.moves() != wantOther {
+				t.Fatalf("%s switch %d: rec=%d g1=%d g2=%d pol=%d route=%d dns=%d/%d",
+					phase, i+1, r.Moves(), g1Gen, g2Gen, snap.PolicySequence(), snap.RouteGeneration(), own.moves(), other.moves())
+			}
+		}
+		// Idempotent re-selection advances nothing; AdvancePolicySequence advances policySequence alone.
+		g1Now, _ := r.GroupGeneration("g1")
+		polNow, routeNow := r.PolicySequence(), r.RouteGeneration()
+		common.Must2(r.SelectPolicyGroup("g1", "m5"))
+		if g1After, _ := r.GroupGeneration("g1"); g1After != g1Now || r.PolicySequence() != polNow || r.RouteGeneration() != routeNow {
+			t.Fatalf("%s: idempotent re-selection advanced counters", phase)
+		}
+		common.Must2(r.AdvancePolicySequence())
+		if g1After, _ := r.GroupGeneration("g1"); g1After != g1Now || r.PolicySequence() != polNow+1 || r.RouteGeneration() != routeNow || r.Moves() != wantRec {
+			t.Fatalf("%s: AdvancePolicySequence touched wrong counters", phase)
+		}
+	}
+
+	checkFive("policy-only", 0, 0, 0)
+	if seq, err := r.Select("servers", "a1", ""); err != nil || seq != 1 || own.moves() != 1 {
+		t.Fatalf("Select a1: seq=%d err=%v ownMoves=%d", seq, err, own.moves())
+	}
+	common.Must2(r.SelectPolicyGroup("g1", "m0"))
+	checkFive("with-recovery", 1, 1, 0)
+}
+
+func TestFailClosedManagedPolicyGroupWithRealDispatcherAndFreedomFirst(t *testing.T) {
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	t.Cleanup(func() { _ = instance.Close() })
+
+	ohm, err := outbound.New(context.Background(), nil)
+	common.Must(err)
+	arrivals := make(chan string, 16)
+	var freedomHits atomic.Int64
+	// Register "freedom" FIRST so ohm.GetDefaultHandler() returns "freedom".
+	common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "freedom", arrivals: arrivals, hits: &freedomHits}))
+	for _, tag := range []string{"elarni-policy-block", "node-a", "node-b"} {
+		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag, arrivals: arrivals}))
+	}
+	if def := ohm.GetDefaultHandler(); def == nil || def.Tag() != "freedom" {
+		t.Fatalf("default handler = %v, want freedom", def)
+	}
+
+	r := new(Router)
+	common.Must(r.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "freedom", "g-empty", "g-missing"), &setDNS{answer: "10.0.0.1"}, ohm, nil))
+	t.Cleanup(func() { _ = r.Close() })
+
+	disp := new(dispatcher.DefaultDispatcher)
+	common.Must(disp.Init(&dispatcher.Config{}, ohm, r, nil, nil))
+	t.Cleanup(func() { _ = disp.Close() })
+
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 10, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "node-a"},
+			{Balancer: "g2", Member: ""},
+			{Balancer: "g-empty", Member: ""},
+			{Balancer: "g-missing", Member: "not-registered-in-ohm"},
+		},
+	}))
+
+	baseCtx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+	dispatchHost := func(host string) string {
+		t.Helper()
+		ctx := session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "app"})
+		reader, _ := pipe.New(pipe.WithoutSizeLimit())
+		_, writer := pipe.New(pipe.WithoutSizeLimit())
+		common.Must(disp.DispatchLink(ctx, net.TCPDestination(net.DomainAddress(host), 443), &transport.Link{Reader: reader, Writer: writer}))
+		select {
+		case got := <-arrivals:
+			return got
+		case <-time.After(5 * time.Second):
+			t.Fatalf("DispatchLink(%s) timed out", host)
+			return ""
+		}
+	}
+
+	for host, want := range map[string]string{
+		"g1.test":        "node-a",
+		"g2.test":        "elarni-policy-block",
+		"g-empty.test":   "elarni-policy-block",
+		"g-missing.test": "elarni-policy-block",
+	} {
+		if got := dispatchHost(host); got != want {
+			t.Fatalf("%s dispatched to %q, want %q", host, got, want)
+		}
+	}
+
+	// Sniffing-paused policy-only flow in DefaultDispatcher keeps its pre-switch pin (node-a).
+	ctx := session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "app"})
+	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
+		Enabled: true, RouteOnly: true, OverrideDestinationForProtocol: []string{"http", "tls"},
+	}})
+	uplink, toUplink := pipe.New(pipe.WithoutSizeLimit())
+	_, downlink := pipe.New(pipe.WithoutSizeLimit())
+	reader := &blockingFirstRead{TimeoutReader: uplink, asked: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() {
+		done <- disp.DispatchLink(ctx, net.TCPDestination(net.DomainAddress("g1.test"), 80), &transport.Link{Reader: reader, Writer: downlink})
+	}()
+	<-reader.asked
+	common.Must2(r.SelectPolicyGroup("g1", "node-b"))
+	common.Must(toUplink.WriteMultiBuffer(buf.MergeBytes(nil, []byte("GET / HTTP/1.1\r\nHost: g1.test\r\n\r\n"))))
+	close(reader.release)
+	if got := <-arrivals; got != "node-a" {
+		t.Fatalf("sniffing-paused policy flow went to %q, want node-a", got)
+	}
+	common.Must(<-done)
+	if got := dispatchHost("g1.test"); got != "node-b" {
+		t.Fatalf("post-switch g1.test went to %q, want node-b", got)
+	}
+
+	// Removing node-b from outbound.Manager, clearing g1, and invalidating g1 all fail closed.
+	common.Must(ohm.RemoveHandler(context.Background(), "node-b"))
+	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
+		t.Fatalf("removed member went to %q, want elarni-policy-block", got)
+	}
+	common.Must2(r.SelectPolicyGroup("g1", ""))
+	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
+		t.Fatalf("cleared g1 went to %q, want elarni-policy-block", got)
+	}
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 11, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "g2", Member: "node-a"}},
+	}))
+	if got := dispatchHost("g1.test"); got != "elarni-policy-block" {
+		t.Fatalf("invalidated g1 went to %q, want elarni-policy-block", got)
+	}
+	if freedomHits.Load() != 0 {
+		t.Fatalf("freedom received %d leaked policy flows, want 0", freedomHits.Load())
+	}
+	// Confirm the hazard itself: unmanaged empty balancer falls back to default freedom handler.
+	if got := dispatchHost("unmanaged.test"); got != "freedom" || freedomHits.Load() != 1 {
+		t.Fatalf("unmanaged balancer went to %q (freedom hits=%d), want freedom/1", got, freedomHits.Load())
+	}
+	// Re-installing g1 after invalidation strictly increases its groupGeneration (never resets to 1).
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 12, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "node-a"}, {Balancer: "g2", Member: "node-a"}},
+	}))
+	if gen, ok := r.GroupGeneration("g1"); !ok || gen <= 3 {
+		t.Fatalf("re-installed g1 generation = %d (ok=%v), want > 3", gen, ok)
+	}
+}
+
+func TestInterleavedGlobalSelectPolicySwitchesRuleSetsAndPinTo(t *testing.T) {
+	r, own, other := newPolicyRouter(t, true)
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 3, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "m1", Members: []string{"m1", "m2", "m3"}},
+			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2"}},
+		},
+	}))
+	common.Must2(r.Select("servers", "a1", ""))
+	flow1 := r.Pin(context.Background())
+
+	began, release, decided := pauseOneDecision(t, r, "g1.test")
+	<-began
+	seqB1 := common.Must2(r.Select("servers", "b1", "other"))
+	common.Must2(r.SelectPolicyGroup("g1", "m2"))
+	common.Must2(r.SelectPolicyGroup("g2", "k2"))
+	common.Must2(r.Select("servers", "a2", ""))
+	release()
+
+	if got := (<-decided).GetOutboundTag(); got != "m1" {
+		t.Fatalf("paused dispatch saw %q, want m1", got)
+	}
+	assertRoutes(t, r, routing.PinnedFromContext(flow1), map[string]string{"site.test": "a1", "g1.test": "m1", "g2.test": "k1"})
+	if dns.FlowClient(flow1, nil) != dns.Client(own) {
+		t.Fatal("flow1 lost own DNS client")
+	}
+	assertRoutes(t, r, routing.PinnedFromContext(r.Repin(flow1)), map[string]string{"site.test": "a2", "g1.test": "m2", "g2.test": "k2"})
+
+	// PinTo carries standby DNS and current policy choices without advancing any counter or PathMoved.
+	recB, polB, routeB := r.RecoverySequence(), r.PolicySequence(), r.RouteGeneration()
+	ownB, otherB := own.moves(), other.moves()
+	check, err := r.PinTo(context.Background(), "servers", "b1", "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dns.FlowClient(check, nil) != dns.Client(standbyDNS{other}) {
+		t.Fatal("PinTo did not carry standby DNS")
+	}
+	if pin := routing.PolicyPinnedFromContext(check); pin == nil || pin.RuleSet() != "other" || pin.Move() != 0 {
+		t.Fatalf("unexpected PinTo snapshot: %+v", pin)
+	}
+	assertRoutes(t, r, routing.PinnedFromContext(check), map[string]string{"site.test": "b1", "g1.test": "m2", "g2.test": "k2"})
+	if r.RecoverySequence() != recB || r.PolicySequence() != polB || r.RouteGeneration() != routeB ||
+		own.moves() != ownB || other.moves() != otherB {
+		t.Fatal("PinTo altered counters or DNS PathMoved state")
+	}
+
+	// ContextWithRuleSet("other") + Repin stays on "other" with server "b1" while tracking policy updates.
+	common.Must2(r.SelectPolicyGroup("g1", "m3"))
+	otherOwn := r.Repin(routing.ContextWithRuleSet(context.Background(), "other"))
+	if pin := routing.PolicyPinnedFromContext(otherOwn); pin == nil || pin.RuleSet() != "other" || pin.Move() != seqB1 || dns.FlowClient(otherOwn, nil) != dns.Client(other) {
+		t.Fatalf("rule-set bound Repin got %+v, want other/move %d", pin, seqB1)
+	}
+	assertRoutes(t, r, routing.PinnedFromContext(otherOwn), map[string]string{"site.test": "b1", "g1.test": "m3", "g2.test": "k2"})
+	// Moving back to b1 under "other" must not spuriously call PathMoved after policy refreshes.
+	otherB = other.moves()
+	common.Must2(r.Select("servers", "b1", "other"))
+	if other.moves() != otherB {
+		t.Fatalf("moving back to b1 under other spuriously called PathMoved (%d -> %d)", otherB, other.moves())
+	}
+}
+
+func TestConcurrentGlobalSelectAndPolicySwitchesMergeWithoutTornState(t *testing.T) {
+	// Concurrent global Select + SelectPolicyGroup preserve both updates.
+	for range 32 {
+		r, _, _ := newPolicyRouter(t, true)
+		common.Must2(r.InstallPolicyGroups(PolicyConfig{
+			Revision: 1, BlockTag: "elarni-policy-block",
+			Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "m1"}, {Balancer: "g2", Member: "k1"}},
+		}))
+		common.Must2(r.Select("servers", "a1", ""))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; common.Must2(r.Select("servers", "b1", "other")) }()
+		go func() { defer wg.Done(); <-start; common.Must2(r.SelectPolicyGroup("g1", "m2")) }()
+		close(start)
+		wg.Wait()
+		seq, set, bal, mem := r.Selected()
+		g1, ok := r.PolicySelection("g1")
+		if seq != 2 || set != "other" || bal != "servers" || mem != "b1" || !ok || g1.EffectiveTag != "m2" {
+			t.Fatalf("concurrent update lost: global=(%d,%q,%q,%q) g1=%+v", seq, set, bal, mem, g1)
+		}
+	}
+
+	r, _, _ := newPolicyRouter(t, true)
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "m1", Members: []string{"m1", "m2", "m3", "m4"}},
+			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2", "k3", "k4"}},
+		},
+	}))
+	common.Must2(r.Select("servers", "a1", ""))
+
+	const iterations = 150
+	var wg sync.WaitGroup
+	var failed atomic.Bool
+	fail := func(format string, args ...any) { failed.Store(true); t.Errorf(format, args...) }
+
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		moves := [][2]string{{"a1", ""}, {"b1", "other"}, {"a2", ""}, {"b2", "other"}}
+		for i := range iterations {
+			if _, err := r.Select("servers", moves[i%4][0], moves[i%4][1]); err != nil {
+				fail("Select: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		m := []string{"m1", "m2", "m3", "m4", ""}
+		for i := range iterations {
+			if _, err := r.SelectPolicyGroup("g1", m[i%len(m)]); err != nil {
+				fail("g1: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		m := []string{"k1", "k2", "", "k3", "k4"}
+		for i := range iterations {
+			if _, err := r.SelectPolicyGroup("g2", m[i%len(m)]); err != nil {
+				fail("g2: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range iterations / 2 {
+			u := []PolicySelectionUpdate{{Balancer: "g1", Member: "m1"}, {Balancer: "g2", Member: "k2"}}
+			if i%2 == 1 {
+				u[0].Member, u[1].Member = "m3", "k4"
+			}
+			if _, err := r.UpdatePolicySelections(u); err != nil {
+				fail("batch: %v", err)
+				return
+			}
+		}
+	}()
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				ctx := r.Pin(context.Background())
+				if i%3 == 0 {
+					ctx = r.Repin(ctx)
+				}
+				snap := routing.PolicyPinnedFromContext(ctx)
+				if snap == nil {
+					fail("nil pinned snapshot")
+					return
+				}
+				pin := routing.PinnedFromContext(ctx)
+				g1Want, ok1 := snap.PolicySelection("g1")
+				g2Want, ok2 := snap.PolicySelection("g2")
+				if !ok1 || !ok2 {
+					fail("missing policy group in snapshot")
+					return
+				}
+				if rt, err := r.PickRoute(domainContext("site.test", pin)); err != nil || rt.GetOutboundTag() != snap.RecoveryMember() {
+					fail("torn global route: got (%v,%v) want %q", rt, err, snap.RecoveryMember())
+					return
+				}
+				if rt, err := r.PickRoute(domainContext("g1.test", pin)); err != nil || rt.GetOutboundTag() != g1Want.EffectiveTag {
+					fail("torn g1 route: got (%v,%v) want %q", rt, err, g1Want.EffectiveTag)
+					return
+				}
+				if rt, err := r.MatchRoute(domainContext("g2.test", pin)); err != nil || rt.GetOutboundTag() != g2Want.EffectiveTag {
+					fail("torn g2 route: got (%v,%v) want %q", rt, err, g2Want.EffectiveTag)
+					return
+				}
+				if i%5 == 0 {
+					check, err := r.PinTo(context.Background(), "servers", "b1", "other")
+					if err != nil {
+						fail("PinTo: %v", err)
+						return
+					}
+					wantG1, _ := routing.PolicyPinnedFromContext(check).PolicySelection("g1")
+					if cr, err := r.PickRoute(domainContext("g1.test", routing.PinnedFromContext(check))); err != nil || cr.GetOutboundTag() != wantG1.EffectiveTag {
+						fail("torn PinTo g1: got (%v,%v) want %q", cr, err, wantG1.EffectiveTag)
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	if failed.Load() {
+		t.FailNow()
+	}
+	if r.Moves() != 1+iterations {
+		t.Fatalf("Moves() = %d, want %d", r.Moves(), 1+iterations)
+	}
+}
+
+func TestPolicyValidationGuardsBatchUpdatesAndAtomicReload(t *testing.T) {
+	r, _, _ := newPolicyRouter(t, false)
+	for i, bad := range []PolicyConfig{
+		{Revision: 1},
+		{Revision: 1, BlockTag: "block", Groups: []PolicyGroupConfig{{Balancer: ""}}},
+		{Revision: 1, Groups: []PolicyGroupConfig{{Balancer: "g1"}}},
+		{Revision: 1, BlockTag: "block", Groups: []PolicyGroupConfig{{Balancer: "g1"}, {Balancer: "g1"}}},
+		{Revision: 1, BlockTag: "block", Groups: []PolicyGroupConfig{{Balancer: "missing"}}},
+		{Revision: 1, BlockTag: "block", Groups: []PolicyGroupConfig{{Balancer: "g1", Members: []string{""}}}},
+		{Revision: 1, BlockTag: "block", Groups: []PolicyGroupConfig{{Balancer: "g1", Members: []string{"m1", "m1"}}}},
+		{Revision: 1, BlockTag: "block", Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "m9", Members: []string{"m1"}}}},
+	} {
+		if _, err := r.InstallPolicyGroups(bad); err == nil {
+			t.Fatalf("invalid config %d unexpectedly succeeded", i)
+		}
+	}
+	if r.Snapshot() != nil || r.PolicySequence() != 0 || r.RouteGeneration() != 0 {
+		t.Fatal("failed installs mutated router state")
+	}
+
+	snap := common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2"}},
+			{Balancer: "g1", Member: "m1", Members: []string{"m1", "m2"}},
+		},
+	}))
+	if list := snap.PolicySelections(); len(list) != 2 || list[0].Balancer != "g1" || list[1].Balancer != "g2" {
+		t.Fatalf("PolicySelections not sorted: %+v", list)
+	}
+
+	// F1 guards: global Select, SetOverrideTarget, and PinTo reject managed policy balancers.
+	if _, err := r.Select("g1", "m2", ""); err == nil {
+		t.Fatal("Select accepted managed policy balancer")
+	}
+	if err := r.SetOverrideTarget("g1", "m2"); err == nil {
+		t.Fatal("SetOverrideTarget accepted managed policy balancer")
+	}
+	if _, err := r.PinTo(context.Background(), "g1", "m2", ""); err == nil {
+		t.Fatal("PinTo accepted managed policy balancer")
+	}
+	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "m1" {
+		t.Fatalf("GetOverrideTarget(g1) = (%q, %v), want m1", got, err)
+	}
+
+	// Global SetOverrideTarget works in policy-only mode and preserves policy selections.
+	common.Must(r.SetOverrideTarget("servers", "a1"))
+	if seq, _, bal, mem := r.Selected(); seq != 1 || bal != "servers" || mem != "a1" {
+		t.Fatalf("SetOverrideTarget global move failed: (%d, %q, %q)", seq, bal, mem)
+	}
+	if _, err := r.InstallPolicyGroups(PolicyConfig{
+		Revision: 2, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "servers", Member: "a1"}},
+	}); err == nil {
+		t.Fatal("InstallPolicyGroups accepted global Recovery balancer collision")
+	}
+
+	// Atomic batch with ExpectedGeneration: stale generation rejects whole batch; matching commits both.
+	if _, err := r.UpdatePolicySelections([]PolicySelectionUpdate{
+		{Balancer: "g1", Member: "m2", ExpectedGeneration: 1},
+		{Balancer: "g2", Member: "k2", ExpectedGeneration: 99},
+	}); err == nil {
+		t.Fatal("stale ExpectedGeneration succeeded")
+	}
+	if g1, _ := r.PolicySelection("g1"); g1.Member != "m1" || g1.Generation != 1 {
+		t.Fatalf("failed batch partially updated g1: %+v", g1)
+	}
+	if _, err := r.SelectPolicyGroup("g1", "unlisted"); err == nil {
+		t.Fatal("SelectPolicyGroup accepted unlisted member")
+	}
+	polB, routeB := r.PolicySequence(), r.RouteGeneration()
+	batch := common.Must2(r.UpdatePolicySelections([]PolicySelectionUpdate{
+		{Balancer: "g1", Member: "m2", ExpectedGeneration: 1},
+		{Balancer: "g2", Member: "k2", ExpectedGeneration: 1},
+	}))
+	if batch.PolicySequence() != polB+1 || batch.RouteGeneration() != routeB+1 || batch.RecoverySequence() != 1 {
+		t.Fatalf("batch counters wrong: pol=%d route=%d rec=%d", batch.PolicySequence(), batch.RouteGeneration(), batch.RecoverySequence())
+	}
+
+	// ReloadRules preserves policies and rejects dropping an active policy balancer.
+	polB, routeB = r.PolicySequence(), r.RouteGeneration()
+	if err := r.ReloadRules(setRules(t, "10.0.0.0/8", "own-direct"), false); err == nil {
+		t.Fatal("ReloadRules dropped active policy balancers")
+	}
+	common.Must(r.ReloadRules(policySetConfig(t, "10.0.0.0/8", "own-2"), false))
+	if r.RouteGeneration() != routeB+1 || r.PolicySequence() != polB || r.RecoverySequence() != 1 {
+		t.Fatalf("ReloadRules counters wrong: route=%d pol=%d rec=%d", r.RouteGeneration(), r.PolicySequence(), r.RecoverySequence())
+	}
+
+	// Atomic ReloadRuleSetsWithPolicy keeps unchanged g1 gen, bumps changed g2, adds g3, rolls back on error.
+	common.Must(r.ReloadRuleSetsWithPolicy(policySetConfig(t, "10.0.0.0/8", "own-3", "g3"), nil, &PolicyConfig{
+		Revision: 2, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "m2", Members: []string{"m1", "m2"}},
+			{Balancer: "g2", Member: "k1", Members: []string{"k1", "k2"}},
+			{Balancer: "g3", Member: ""},
+		},
+	}))
+	g1, _ := r.PolicySelection("g1")
+	g2, _ := r.PolicySelection("g2")
+	g3, _ := r.PolicySelection("g3")
+	if r.ManifestRevision() != 2 || g1.Generation != 2 || g2.Generation != 3 || g3.Generation != 1 || g3.EffectiveTag != "elarni-policy-block" {
+		t.Fatalf("atomic reload state wrong: rev=%d g1=%+v g2=%+v g3=%+v", r.ManifestRevision(), g1, g2, g3)
+	}
+	routeB = r.RouteGeneration()
+	if err := r.ReloadRuleSetsWithPolicy(policySetConfig(t, "10.0.0.0/8", "bad"), nil, &PolicyConfig{
+		Revision: 3, BlockTag: "elarni-policy-block", Groups: []PolicyGroupConfig{{Balancer: "nope"}},
+	}); err == nil || r.ManifestRevision() != 2 || r.RouteGeneration() != routeB {
+		t.Fatalf("failed ReloadRuleSetsWithPolicy did not roll back cleanly: err=%v rev=%d", err, r.ManifestRevision())
+	}
+	common.Must(r.RemoveRule("rest"))
+	if r.RouteGeneration() != routeB+1 || r.RecoverySequence() != 1 {
+		t.Fatalf("RemoveRule counters wrong: route=%d rec=%d", r.RouteGeneration(), r.RecoverySequence())
+	}
+
+	// Multi-set policy-only ReloadRuleSets + ReloadRuleSetsWithPolicy with backup-set-only policy balancer.
+	multi, _, _ := newPolicyRouter(t, true)
+	common.Must2(multi.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "m1"}, {Balancer: "g2", Member: "k1"}},
+	}))
+	common.Must(multi.ReloadRuleSets(policySetConfig(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": policySetConfig(t, "192.0.2.0/24", "other-2")}))
+	if multi.Moves() != 0 {
+		t.Fatalf("policy-only multi-set reload advanced Moves to %d", multi.Moves())
+	}
+	common.Must2(multi.Select("servers", "b1", "other"))
+	common.Must(multi.ReloadRuleSetsWithPolicy(
+		policySetConfig(t, "10.0.0.0/8", "own-3"),
+		map[string]*Config{"other": policySetConfig(t, "192.0.2.0/24", "other-3", "g3")},
+		&PolicyConfig{
+			Revision: 5, BlockTag: "elarni-policy-block",
+			Groups: []PolicyGroupConfig{
+				{Balancer: "g1", Member: "m1"}, {Balancer: "g2", Member: "k2"}, {Balancer: "g3", Member: "z1"},
+			},
+		},
+	))
+	if seq, set, _, mem := multi.Selected(); seq != 1 || set != "other" || mem != "b1" {
+		t.Fatalf("multi-set ReloadRuleSetsWithPolicy altered global selection: (%d,%q,%q)", seq, set, mem)
+	}
+	assertRoutes(t, multi, nil, map[string]string{"g3.test": "z1"})
+}
+
+func TestLegacyNonPolicyRouterKeepsF5CountersAligned(t *testing.T) {
+	sets := newTwoSets(t)
+	snap := sets.router.Snapshot()
+	if snap == nil || snap.HasPolicies() || snap.RecoverySequence() != 1 || snap.PolicySequence() != 0 || snap.RouteGeneration() != 1 {
+		t.Fatalf("unexpected legacy snapshot: %+v", snap)
+	}
+	common.Must(sets.router.ReloadRuleSets(setRules(t, "10.0.0.0/8", "own-2"), map[string]*Config{"other": setRules(t, "192.0.2.0/24", "other-2")}))
+	if sets.router.Moves() != 1 || sets.router.PolicySequence() != 0 || sets.router.RouteGeneration() != 2 {
+		t.Fatalf("unexpected counters after reload: moves=%d pol=%d route=%d", sets.router.Moves(), sets.router.PolicySequence(), sets.router.RouteGeneration())
+	}
+	common.Must2(sets.router.Select("servers", "b1", "other"))
+	if sets.router.Moves() != 2 || sets.router.PolicySequence() != 0 || sets.router.RouteGeneration() != 3 {
+		t.Fatalf("unexpected counters after second Select: moves=%d pol=%d route=%d", sets.router.Moves(), sets.router.PolicySequence(), sets.router.RouteGeneration())
+	}
+}

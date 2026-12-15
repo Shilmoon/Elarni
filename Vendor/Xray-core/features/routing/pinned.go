@@ -29,6 +29,52 @@ type Pinned interface {
 	Move() uint64
 }
 
+// PolicyGroupSnapshot describes one managed policy balancer's state inside an immutable snapshot.
+type PolicyGroupSnapshot struct {
+	Balancer     string // managed policy balancer tag
+	Member       string // selected outbound tag, or "" when blocked/unselected
+	EffectiveTag string // resolved outbound tag (Member when selected, otherwise BlockTag)
+	BlockTag     string // reserved fail-closed blackhole outbound tag
+	Generation   uint64 // per-group F5 generation
+}
+
+// PolicyPinned extends Pinned with immutable policy selections and independent F5 counters.
+type PolicyPinned interface {
+	Pinned
+	RecoverySequence() uint64 // same as Move(); global set/member changes only
+	PolicySequence() uint64   // advances on any policy group install, switch, or status event
+	RouteGeneration() uint64  // advances on any effective route change (global, policy, reload)
+	ManifestRevision() uint64
+	BlockTag() string
+	RecoveryBalancer() string
+	RecoveryMember() string
+	GroupGeneration(balancer string) (uint64, bool)
+	PolicySelection(balancer string) (PolicyGroupSnapshot, bool)
+	PolicySelections() []PolicyGroupSnapshot
+	HasPolicies() bool
+}
+
+// PolicyPinner extends Pinner with current F5 sequence/generation and snapshot accessors.
+type PolicyPinner interface {
+	Pinner
+	RecoverySequence() uint64
+	PolicySequence() uint64
+	RouteGeneration() uint64
+	ManifestRevision() uint64
+	GroupGeneration(balancer string) (uint64, bool)
+	PolicySelection(balancer string) (PolicyGroupSnapshot, bool)
+	Snapshot() PolicyPinned
+}
+
+// PolicyRoute extends Route with balancer/policy ownership and F5 generation metadata.
+type PolicyRoute interface {
+	Route
+	BalancerTag() string
+	PolicyGroup() string
+	GroupGeneration() uint64
+	RouteGeneration() uint64
+}
+
 type (
 	pinnedKey  struct{}
 	ruleSetKey struct{}
@@ -45,6 +91,14 @@ func PinnedFromContext(ctx context.Context) any {
 		return nil
 	}
 	return ctx.Value(pinnedKey{})
+}
+
+// PolicyPinnedFromContext returns the PolicyPinned snapshot stored on ctx, or nil.
+func PolicyPinnedFromContext(ctx context.Context) PolicyPinned {
+	if pinned, ok := PinnedFromContext(ctx).(PolicyPinned); ok && pinned != nil {
+		return pinned
+	}
+	return nil
 }
 
 // ContextWithRuleSet returns ctx for what a rule set sends itself, as its DNS sends queries to its

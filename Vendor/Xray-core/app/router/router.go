@@ -34,13 +34,24 @@ type Router struct {
 	ownerPrefetch bool
 	// Elarni: the programs that serve the loopback proxies process rules send programs to.
 	ownProxies *proxyGuard
-	// Elarni: the rules of other tunnels, by name, under mu, and the server in use with the rule
-	// set it is used under (rule_sets.go). Nil before the first move: the router's own rules, and
-	// each balancer's own choice.
-	sets    map[string]*ruleSet
-	current atomic.Pointer[selection]
-	// Elarni: the last move that named the router's own rules.
+	// Elarni: the rules of other tunnels, by name, under mu, and an immutable snapshot of them
+	// for lock-free Repin lookups (rule_sets.go). current holds the immutable router snapshot:
+	// global Recovery selection, managed policy group selections, manifest revision, and F5
+	// sequence/generation counters. Nil before any global move or policy installation.
+	sets       map[string]*ruleSet
+	setsByName atomic.Pointer[map[string]*ruleSet]
+	current    atomic.Pointer[selection]
+	// Elarni: the last global move that named the router's own rules, and a cached immutable
+	// snapshot for own-rule queries when the router's own rules have never been globally selected.
 	ownLatest atomic.Pointer[selection]
+	ownPinned atomic.Pointer[selection]
+	// Elarni: F5 routeGeneration, monotonically incremented under mu on every effective route change.
+	routeGen atomic.Uint64
+	// Elarni: highest F5 groupGeneration ever assigned per policy balancer tag, under mu, so
+	// re-installing a previously removed group never reuses an earlier generation.
+	lastGroupGen map[string]uint64
+	// Elarni: true once Init finishes its initial ReloadRules, under mu.
+	initialized bool
 	// Elarni: a rule of some set matches processes.
 	processRules atomic.Bool
 }
@@ -59,7 +70,7 @@ func (r *Router) holdOwnerPrefetch(rules []*Rule) {
 	}
 }
 
-// Route is an implementation of routing.Route.
+// Route is an implementation of routing.Route and routing.PolicyRoute.
 type Route struct {
 	routing.Context
 	outboundGroupTags []string
@@ -67,7 +78,16 @@ type Route struct {
 	ruleTag           string
 	// Elarni: the rule that took this decision has a process condition.
 	matchedProcess bool
+	// Elarni: the balancer tag of the matched rule ("" for static tag rules), the managed policy
+	// group and pinned generation when resolved through a policy balancer, and the snapshot's
+	// F5 routeGeneration.
+	balancerTag     string
+	policyGroup     string
+	groupGeneration uint64
+	routeGeneration uint64
 }
+
+var _ routing.PolicyRoute = (*Route)(nil)
 
 // HasProcessRules reports whether a rule matches the process that owns a connection's socket
 // (Elarni: the DNS outbound's IPv6 check looks up the owner of a query's socket only then).
@@ -96,7 +116,14 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 
 	r.rules.Store(new([]*Rule))
 	r.balancers.Store(&map[string]*Balancer{})
-	return r.ReloadRules(config, false)
+	r.setsByName.Store(&map[string]*ruleSet{})
+	if err := r.ReloadRules(config, false); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.initialized = true
+	r.mu.Unlock()
+	return nil
 }
 
 // PickRoute implements routing.Router.
@@ -127,8 +154,8 @@ func (r *Router) matchRoute(ctx routing.Context) (routing.Route, *Rule, error) {
 		return route, nil, err
 	}
 
-	// Elarni: the server, the rules and the DNS of the flow, or for one that has none those in
-	// use, read once, here.
+	// Elarni: the server, policy selections, rules and DNS of the flow, or for one that has none
+	// those in use, read once, here.
 	chosen := r.pinnedOf(ctx)
 	if decisionPinned != nil {
 		decisionPinned()
@@ -137,11 +164,26 @@ func (r *Router) matchRoute(ctx routing.Context) (routing.Route, *Rule, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	tag, err := chosen.tag(rule)
+	tag, policyGroup, groupGen, err := r.resolveTag(chosen, rule)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, matchedProcess: rule.matchesProcess}, rule, nil
+	var routeGen uint64
+	if chosen != nil {
+		routeGen = chosen.routeGen
+	} else {
+		routeGen = r.routeGen.Load()
+	}
+	return &Route{
+		Context:         ctx,
+		outboundTag:     tag,
+		ruleTag:         rule.RuleTag,
+		matchedProcess:  rule.matchesProcess,
+		balancerTag:     rule.BalancingTag(),
+		policyGroup:     policyGroup,
+		groupGeneration: groupGen,
+		routeGeneration: routeGen,
+	}, rule, nil
 }
 
 // AddRule implements routing.Router.
@@ -173,10 +215,36 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	if err != nil {
 		return err
 	}
+	if !shouldAppend {
+		if chosen := r.current.Load(); chosen != nil {
+			if chosen.balancer != "" && chosen.set == nil {
+				if _, kept := newBalancers[chosen.balancer]; !kept {
+					closeWebhooks(newRules)
+					return errors.New("the rules lose the balancer of the server in use")
+				}
+			}
+			if chosen.hasPolicies {
+				allBalancers := make([]map[string]*Balancer, 0, 1+len(r.sets))
+				allBalancers = append(allBalancers, newBalancers)
+				for _, set := range r.sets {
+					allBalancers = append(allBalancers, *set.balancers.Load())
+				}
+				for btag := range chosen.policies {
+					if !balancerExistsIn(allBalancers, btag) {
+						closeWebhooks(newRules)
+						return errors.New("the rules lose the policy balancer ", btag)
+					}
+				}
+			}
+		}
+	}
 
 	r.balancers.Store(&newBalancers)
 	r.rules.Store(&newRules)
 	r.holdOwnerPrefetch(r.everyRule())
+	if r.initialized {
+		r.bumpRouteGenOnReloadLocked()
+	}
 	if !shouldAppend {
 		closeWebhooks(oldRules)
 	}
@@ -291,6 +359,9 @@ func (r *Router) RemoveRule(tag string) error {
 	}
 	r.rules.Store(&newRules)
 	r.holdOwnerPrefetch(newRules)
+	if len(removed) > 0 && r.initialized {
+		r.bumpRouteGenOnReloadLocked()
+	}
 	closeWebhooks(removed)
 	return nil
 }
@@ -494,6 +565,26 @@ func (r *Route) GetRuleTag() string {
 // (Elarni): only such a rule tells the route of one program from that of every other.
 func (r *Route) MatchedProcess() bool {
 	return r.matchedProcess
+}
+
+// BalancerTag implements routing.PolicyRoute.
+func (r *Route) BalancerTag() string {
+	return r.balancerTag
+}
+
+// PolicyGroup implements routing.PolicyRoute.
+func (r *Route) PolicyGroup() string {
+	return r.policyGroup
+}
+
+// GroupGeneration implements routing.PolicyRoute.
+func (r *Route) GroupGeneration() uint64 {
+	return r.groupGeneration
+}
+
+// RouteGeneration implements routing.PolicyRoute.
+func (r *Route) RouteGeneration() uint64 {
+	return r.routeGeneration
 }
 
 func init() {

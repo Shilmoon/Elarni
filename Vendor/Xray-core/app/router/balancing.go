@@ -157,12 +157,17 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 	// its place. A change made meanwhile would go to the one on its way out, and be lost.
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Elarni: managed policy balancers are updated through policy selection APIs only, so legacy
+	// balancer overrides cannot mutate policy state or advance global recoverySequence.
+	chosen := r.current.Load()
+	if chosen != nil && chosen.isManagedPolicy(tag) {
+		return errors.New("balancer ", tag, " is managed by policy selection")
+	}
 	// Elarni: of the rule set in use, and the decisions that begin from now read the target with
 	// their rules and their DNS, in one step (rule_sets.go).
-	chosen := r.current.Load()
 	if b, ok := r.balancersOf(r.inUse())[tag]; ok {
 		b.override.Put(target)
-		if chosen == nil || chosen.balancer == tag {
+		if chosen == nil || chosen.balancer == "" || chosen.balancer == tag {
 			r.publish(r.inUse(), tag, target)
 		}
 		return nil
@@ -172,6 +177,14 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 
 // GetOverrideTarget implements routing.BalancerOverrider
 func (r *Router) GetOverrideTarget(tag string) (string, error) {
+	if chosen := r.current.Load(); chosen != nil {
+		if choice, ok := chosen.policies[tag]; ok {
+			return choice.effectiveTag(), nil
+		}
+		if blockTag, ok := chosen.invalidated[tag]; ok {
+			return blockTag, nil
+		}
+	}
 	if b, ok := r.balancersOf(r.inUse())[tag]; ok {
 		return b.override.Get(), nil
 	}
