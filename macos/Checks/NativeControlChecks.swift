@@ -401,6 +401,7 @@ struct NativeControlChecks {
     await record("coreFailoverCheck") { try await coreFailoverCheck(defaults: defaults) }
     await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
     await record("providerReserveRefreshCheck") { try await providerReserveRefreshCheck(defaults: defaults) }
+    await record("providerReserveDefaultsCheck") { try await providerReserveRefreshCheck(defaults: defaults, strict: false) }
     await record("coreFailoverUnderRulesCheck") { try await coreFailoverUnderRulesCheck(defaults: defaults) }
     await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
@@ -3523,8 +3524,9 @@ struct NativeControlChecks {
 
   // A running tunnel on a provider's reserve group takes each refresh that changes what its core is asked: a policy that
   // only moves a server between the tiers, a new automatic entry the selection follows, and a server whose configuration
-  // changed under the same ID. The same feed again changes nothing.
-  static func providerReserveRefreshCheck(defaults: UserDefaults) async throws {
+  // changed under the same ID. The same feed again changes nothing. `strict`: under the Strict kill switch, or else as a
+  // fresh install has it, with no saved settings: a group asks for no level and no routes of the tunnel.
+  static func providerReserveRefreshCheck(defaults: UserDefaults, strict: Bool = true) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-refresh-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
     var values: [String: Data] = [:]
@@ -3600,9 +3602,12 @@ struct NativeControlChecks {
       defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
     }
     defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
-    // Backups are checked only through a tunnel that carries all traffic.
-    defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
-      forKey: "ElarniTunnelSettingsV1")
+    if strict {
+      defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+        forKey: "ElarniTunnelSettingsV1")
+    } else {
+      defaults.removeObject(forKey: "ElarniTunnelSettingsV1")
+    }
     try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
     let manager = SwitchManager(plan: Data("{}".utf8))
     let session = manager.fixtureSession
@@ -3627,6 +3632,46 @@ struct NativeControlChecks {
     let running = try controller.makePlan(secretRef: try ref(auto))
     guard try group(running) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(mobile)]) else {
       throw Failure(message: "the group's plan: \(try group(running))")
+    }
+    // The same two tiers at each kill switch level and under the user's own routes, which the plan keeps. The core's
+    // checks go through the member they check; what the app itself checks by, and Xray's own TUN, keep their limits.
+    var standard = AppTunnelSettings(), all = AppTunnelSettings(), routed = AppTunnelSettings(), ownTUN = AppTunnelSettings()
+    standard.protectOnFailure = true
+    all.includeAllNetworks = true
+    routed.includedRoutes = ["0.0.0.0/0"]
+    routed.excludedRoutes = ["192.168.0.0/16"]
+    ownTUN.xrayTunEnabled = true
+    for (name, settings) in [("defaults", AppTunnelSettings()), ("Standard", standard), ("Strict", all), ("own routes", routed)] {
+      let made = try controller.makePlan(secretRef: try ref(auto), settings: settings)
+      guard try group(made) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(mobile)]) else {
+        throw Failure(message: "the group's plan under \(name): \(try group(made))")
+      }
+      let kept = try plan(made)["settings"] as? [String: Any]
+      guard kept?["includedRoutes"] as? [String] == settings.includedRoutes,
+            kept?["excludedRoutes"] as? [String] == settings.excludedRoutes else {
+        throw Failure(message: "the group's plan changed the routes under \(name)")
+      }
+    }
+    guard try group(controller.makePlan(secretRef: try ref(auto), settings: ownTUN)).servers.isEmpty else {
+      throw Failure(message: "a group reached Xray's own TUN, whose core holds one server")
+    }
+    // The user's own recovery and a server picked by hand keep their rules: recovery moves only under Strict with
+    // the whole device in the tunnel, and names no reserve; a pick is that server alone.
+    var own = AutomationConfiguration()
+    own.enabled = true
+    own.policy = .orderedFallback
+    own.subscriptionID = id
+    own.nodeIDs = [auto, nl]
+    own.targets = AutomationConfiguration.builtInTargets
+    for settings in [AppTunnelSettings(), standard, routed] {
+      guard try group(controller.makePlan(secretRef: try ref(auto), automation: own, settings: settings)).servers.isEmpty else {
+        throw Failure(message: "the user's recovery moved servers without Strict")
+      }
+    }
+    guard try group(controller.makePlan(secretRef: try ref(auto), automation: own, settings: all)) == (try ref(auto), [try ref(nl)], []),
+          try group(controller.makePlan(secretRef: try ref(nl), settings: AppTunnelSettings())) == (try ref(nl), [], []),
+          try group(controller.makePlan(secretRef: try ref(nl), settings: all)) == (try ref(nl), [], []) else {
+      throw Failure(message: "the user's recovery or a picked server took the group's plan")
     }
     (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
     func refresh(_ text: String) async throws {
@@ -3674,7 +3719,8 @@ struct NativeControlChecks {
       _ = try await messenger.call("pingNode", arguments: ["nodeId": nl, "protocol": "activeProxy", "method": "GET",
         "mode": "default", "timeout": 5, "url": "https://127.0.0.1:9/generate_204"])
       throw Failure(message: "the entry's check went through the reserve")
-    } catch let failure as Failure where failure.message == "pingNode: disconnect_to_test" {}
+    // Without Strict the app checks no server through the tunnel, a group's included (requireProbePolicy).
+    } catch let failure as Failure where failure.message == (strict ? "pingNode: disconnect_to_test" : "pingNode: automation_unsupportedPolicy") {}
     session.failover?["reserveGroup"] = true
     session.failover?["exhausted"] = true
     let spent = try await messenger.call("state")
@@ -3714,7 +3760,7 @@ struct NativeControlChecks {
           try group(savedPlan()) == (try ref(nl), [], []) else {
       throw Failure(message: "a hidden reserve stayed in the saved plan: \(try group(savedPlan()))")
     }
-    print("PASS a running provider group takes a policy-only refresh, a new automatic entry and a member's new configuration")
+    print("PASS a running provider group takes a policy-only refresh, a new automatic entry and a member's new configuration\(strict ? "" : " (no saved settings)")")
   }
 
   // A tunnel that recovery may move names the other allowed servers in its plan, for its core to move to by

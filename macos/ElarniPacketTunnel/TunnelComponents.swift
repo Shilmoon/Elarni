@@ -304,6 +304,33 @@ struct PreparedXray: Sendable {
   /// Whether a per-app target server's hostname failed resolution and was closed to a blackhole outbound.
   var perAppTargetUnresolved: Bool = false
   var addressesByTag: [String: Set<String>] = [:]
+  /// The outbounds of the servers that stand in for the plan's own (the compile's "failover" after its first member).
+  var standbyTags: Set<String> = []
+
+
+  /// The server addresses that leave the tunnel's routes. Under Strict (Include all networks) all of them, as recovery
+  /// always had it. Without it only a provider's reserve group has standby servers, and theirs stay in the routes: a
+  /// feed must not open a way around the tunnel to the addresses it names, and the extension reaches a server it is
+  /// not excluded for by its own sockets, as it does a Direct destination. An address the plan's own server or a
+  /// per-app target is reached by too stays out.
+  func routeExclusions(includeAllNetworks: Bool) -> [String] {
+    guard !includeAllNetworks, !standbyTags.isEmpty else { return addresses }
+    var standby: Set<String> = [], needed: Set<String> = []
+    for (tag, its) in addressesByTag {
+      if standbyTags.contains(tag) { standby.formUnion(its) } else { needed.formUnion(its) }
+    }
+    return addresses.filter { needed.contains($0) || !standby.contains($0) }
+  }
+
+  /// This core once it took `tags` back (PreparedFailover.restoring) with the addresses `next` found for them, running
+  /// `config`. Whose address each is stays known, for the routes of the next change.
+  func restoring(_ tags: [String], config: String, from next: PreparedXray) -> PreparedXray {
+    var byTag = addressesByTag
+    for tag in tags { byTag[tag] = next.addressesByTag[tag] }
+    return PreparedXray(config: config, addresses: Set(addresses).union(tags.flatMap { next.addressesByTag[$0] ?? [] }).sorted(),
+                        memoryLimitBytes: memoryLimitBytes, failover: failover?.restored(tags),
+                        perAppTargetUnresolved: perAppTargetUnresolved, addressesByTag: byTag, standbyTags: standbyTags)
+  }
 
   private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
 

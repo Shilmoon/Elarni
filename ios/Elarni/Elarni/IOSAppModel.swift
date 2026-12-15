@@ -1417,13 +1417,14 @@ final class IOSAppModel {
   /// core can hold, the compiler: one left out is not moved to. None for a pinned server, and none where the tunnel's
   /// settings admit no recovery (`recoverySettingsHold`). Routing rules do not matter here as they do to the app's own
   /// checks (`requireRecoveryPolicy`): the core's probes go through the server they check. The extension works while
-  /// the app is closed, which recovery does not.
+  /// the app is closed, which recovery does not. A provider's reserve group (`reserve`) is the core's alone, with
+  /// nothing the app checks or moves by, so the kill switch level and the tunnel's routes do not matter to it either.
   private func coreFailover(nodeID: String, subscriptionID: String, automation: AutomationConfiguration,
                             store: SubscriptionStore, edited: Bool, reserve: [String] = [],
                             settings: IOSTunnelSettings? = nil) -> TunnelFailover? {
     let effectiveSettings = settings ?? self.settings
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
-          recoverySettingsHold(for: effectiveSettings) else { return nil }
+          !reserve.isEmpty || recoverySettingsHold(for: effectiveSettings) else { return nil }
     // A subscription's servers share its rules; a profile that cannot be read gives its servers no tunnel.
     var rules: [String: TunnelFailover.Member?] = [:]
     func ruled(_ source: String) -> TunnelFailover.Member? {

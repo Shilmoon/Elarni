@@ -871,7 +871,9 @@ extension TunnelMethodChannel {
   /// (native/elarni-domain/src/rule_sets.rs), and one it leaves out is not moved to. None for a pinned
   /// server, and none where the tunnel's settings admit no recovery (recoverySettingsHold). Routing rules
   /// do not matter here as they do to the app's own checks: the core's probes go through the server they
-  /// check.
+  /// check. A provider's reserve group (`reserve`) is the core's alone, with nothing the app checks or moves
+  /// by, so the kill switch level and the tunnel's routes do not matter to it either: it needs only the
+  /// backend whose core holds several servers.
   /// `edited`: for recovery as the user is changing it, whose order is taken as given.
   func coreFailover(nodeID: String, routingRevision: RuntimeRoutingRevision?, store: SubscriptionStore,
                     automation: AutomationConfiguration, edited: Bool, reserve: [String] = [],
@@ -879,7 +881,7 @@ extension TunnelMethodChannel {
     let effectiveSettings = overrideSettings ?? settingsStore.current
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
           let subscription = try? store.subscriptionID(nodeID: nodeID),
-          recoverySettingsHold(for: effectiveSettings) else { return nil }
+          reserve.isEmpty ? recoverySettingsHold(for: effectiveSettings) : !effectiveSettings.xrayTunEnabled else { return nil }
     // A subscription's servers share its rules; a profile that cannot be read gives its servers no tunnel.
     var rules: [String: [String: Any]?] = [:]
     func ruled(_ source: String) -> [String: Any]? {

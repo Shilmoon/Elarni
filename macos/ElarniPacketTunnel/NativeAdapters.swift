@@ -147,7 +147,8 @@ private struct CompiledEndpoint: Sendable {
   /// server that has no address is a closed outbound there, and the core is not told of it.
   func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
                 pinHosts: [String], excluded: Set<String> = [], candidatesByPath: [String: Set<String>] = [:])
-    throws -> (config: String, failover: PreparedFailover?, perAppTargetUnresolved: Bool, addressesByTag: [String: Set<String>]) {
+    throws -> (config: String, failover: PreparedFailover?, perAppTargetUnresolved: Bool, addressesByTag: [String: Set<String>],
+               standbyTags: Set<String>) {
     try autoreleasepool {
       guard let data = config.data(using: .utf8),
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -178,8 +179,10 @@ private struct CompiledEndpoint: Sendable {
               outbounds.contains(where: { $0["tag"] as? String == entry && $0["protocol"] as? String != "blackhole" })
         else { throw NativeAdapterError.resolutionFailed }
       }
+      // Every server the compiler took behind the plan's own, whether or not the core's request keeps it.
+      let standbyTags = Set((compiled?["members"] as? [[String: Any]] ?? []).dropFirst().compactMap { $0["tag"] as? String })
       return (String(decoding: rewritten, as: UTF8.self), selector,
-              PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable), addressesByTag)
+              PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable), addressesByTag, standbyTags)
     }
   }
 }
@@ -705,7 +708,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     if let source, let current = lock.withLock({ started }), current.source == source {
       return PreparedXray(config: current.config, addresses: addresses.sorted(),
                           memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: current.failover,
-                          perAppTargetUnresolved: current.perAppTargetUnresolved, addressesByTag: current.addressesByTag)
+                          perAppTargetUnresolved: current.perAppTargetUnresolved, addressesByTag: current.addressesByTag,
+                          standbyTags: current.standbyTags)
     }
     // The same inputs resolved to other addresses: compile again, as a first start does.
     let base: CompiledEndpoint
@@ -715,7 +719,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     return PreparedXray(
       config: prepared.config, addresses: addresses.sorted(),
       memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: prepared.failover,
-      perAppTargetUnresolved: prepared.perAppTargetUnresolved, addressesByTag: prepared.addressesByTag
+      perAppTargetUnresolved: prepared.perAppTargetUnresolved, addressesByTag: prepared.addressesByTag,
+      standbyTags: prepared.standbyTags
     )
   }
 

@@ -682,7 +682,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       do {
         let settings = try TunnelSettingsFactory.make(
           plan: plan,
-          excludedEndpointAddresses: prepared.addresses,
+          excludedEndpointAddresses: routeExclusions(prepared),
           keepDiscovery: protocolConfiguration.includeAllNetworks
         )
         try await apply(settings)
@@ -862,6 +862,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       try requireActive(generation)
       let settingsChanged = plan.dnsServers != oldPlan.dnsServers ||
         candidate.addresses.sorted() != oldCore.addresses.sorted()
+      // A standby server's new address restarts the core and changes no route (PreparedXray.routeExclusions).
+      let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
+        routeExclusions(candidate).sorted() != routeExclusions(oldCore).sorted()
       // The core keeps its connections; one that cannot be told restarts.
       if restoring {
         guard let token, await xray.failover()?.restoreToken == token else { throw NativeAdapterError.notRunning }
@@ -903,8 +906,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // Keep installed routes when only the core changes. If settings differ,
       // replace them completely and restore even after a partially failed apply.
       try requireLookupPath()
-      if settingsChanged {
-        let settings = try TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: candidate.addresses, keepDiscovery: protocolConfiguration.includeAllNetworks)
+      if routesChanged {
+        let settings = try TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: routeExclusions(candidate), keepDiscovery: protocolConfiguration.includeAllNetworks)
         settingsAttempted = true
         try await apply(settings)
       }
@@ -944,7 +947,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           stopConfirmed = true
           try requireActive(generation)
           if settingsAttempted {
-            try await apply(TunnelSettingsFactory.make(plan: oldPlan, excludedEndpointAddresses: oldCore.addresses, keepDiscovery: protocolConfiguration.includeAllNetworks))
+            try await apply(TunnelSettingsFactory.make(plan: oldPlan, excludedEndpointAddresses: routeExclusions(oldCore), keepDiscovery: protocolConfiguration.includeAllNetworks))
           }
           try requireActive(generation)
 #if DEBUG
@@ -982,6 +985,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
   }
 
+  /// The addresses `core` takes out of the tunnel's routes at this tunnel's kill switch level.
+  private func routeExclusions(_ core: PreparedXray) -> [String] {
+    core.routeExclusions(includeAllNetworks: protocolConfiguration.includeAllNetworks)
+  }
+
   /// `plan` prepared again for the core that runs it: its secrets read and its servers' addresses looked up now.
   private func prepareAgain(_ plan: TunnelPlan, attempt: ProviderBoundaryAttempt) async throws -> PreparedXray {
     var endpoint = try await ProviderLifecycleRuntime.runBlocking {
@@ -1012,8 +1020,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
   }
 
   /// Gives the running core the members of its reserve group that have an address in `next`, the running plan
-  /// prepared again (PreparedFailover.restoring), with no restart: their addresses leave the tunnel first, and the
-  /// core checks each before it moves traffic there. With `onlyMissing`, only when nothing else in `next` changed.
+  /// prepared again (PreparedFailover.restoring), with no restart: the addresses that leave the tunnel's routes for
+  /// them (PreparedXray.routeExclusions) do so first, and the core checks each before it moves traffic there. With `onlyMissing`, only when nothing else in `next` changed.
   /// `holds`: whether the lookups are still the running core's, on the network it was told of; checked before the
   /// tunnel's settings change and before the core takes the members. False when none came back.
   private func restoreMissing(plan: TunnelPlan, running: PreparedXray, next: PreparedXray, onlyMissing: Bool, token: String,
@@ -1026,30 +1034,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           let back = failover.restoring(running: ran, next: coming, nextFailover: next.failover),
           back.same || !onlyMissing else { return false }
     guard !token.isEmpty, await xray.failover()?.restoreToken == token else { throw NativeAdapterError.notRunning }
-    let addresses = Set(running.addresses).union(back.tags.flatMap { next.addressesByTag[$0] ?? [] }).sorted()
-    let changed = addresses != running.addresses.sorted()
+    let config = String(decoding: try JSONSerialization.data(withJSONObject: back.config, options: [.sortedKeys]), as: UTF8.self)
+    let excluded = routeExclusions(running.restoring(back.tags, config: config, from: next))
+    let changed = excluded != routeExclusions(running).sorted()
     let outbounds = try back.outbounds.map { try JSONSerialization.data(withJSONObject: $0) }
     do {
       guard holds() else { throw CancellationError() }
       if changed {
-        try await apply(TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: addresses,
+        try await apply(TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: excluded,
                                                    keepDiscovery: protocolConfiguration.includeAllNetworks))
         guard holds() else { throw CancellationError() }
       }
       try await xray.restoreFailover(outbounds, token: token)
     } catch {
       if changed, backendLock.withLock({ activeConfiguration?.1.config == running.config }) {
-        try await apply(TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: running.addresses,
+        try await apply(TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: routeExclusions(running),
                                                    keepDiscovery: protocolConfiguration.includeAllNetworks))
       }
       throw error
     }
-    let config = String(decoding: try JSONSerialization.data(withJSONObject: back.config, options: [.sortedKeys]), as: UTF8.self)
     backendLock.withLock {
       // Beside an adoption, which keeps this core and reorders its request.
       guard let (current, core) = activeConfiguration, core.config == running.config else { return }
-      activeConfiguration = (current, PreparedXray(config: config, addresses: addresses, memoryLimitBytes: core.memoryLimitBytes,
-        failover: core.failover?.restored(back.tags), perAppTargetUnresolved: core.perAppTargetUnresolved))
+      activeConfiguration = (current, core.restoring(back.tags, config: config, from: next))
     }
     DiagnosticLog.record("core_servers_restored", ["count": Int64(back.tags.count)])
     return true

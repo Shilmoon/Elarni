@@ -3074,6 +3074,110 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(model.vpn.widgetState, .connected)
   }
 
+  // A provider's reserve group on a fresh install: with its automatic entry selected and the user's recovery off, the
+  // plan names both tiers at every kill switch level and under the user's own routes, which it keeps. The core's
+  // checks go through the member they check. The user's own recovery and a server picked by hand keep their rules.
+  // A move of the core, a spent group and one that has a server again restart nothing and change no setting.
+  func testProviderGroupReachesTheCoreAtEveryKillSwitchLevel() async throws {
+    // A fresh install's storage. The policy is written as a refresh saves it (SubscriptionStore's `reserve`, by server
+    // ID): iOS reads feeds in process with no place to stand in for an HTTPS answer, and the feed's own path to the
+    // policy is the Mac checks' (the store is the same code).
+    let fixture = try makeStorageFixture()
+    addTeardownBlock { fixture.cleanup() }
+    let first = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await first.start()
+    try await first.importInput("socks://127.0.0.1:1080#Auto\nsocks://127.0.0.1:1081#NL\nsocks://127.0.0.1:1082#Mobile")
+    let imported = try XCTUnwrap(first.subscriptions.first)
+    func id(_ name: String) throws -> String { try XCTUnwrap(imported.nodes.first { $0.name == name }).id }
+    let files = FileManager.default.enumerator(at: fixture.dir, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+    let catalog = try XCTUnwrap(files.first { $0.lastPathComponent == "subscriptions-v1.json" })
+    var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: catalog)) as? [String: Any])
+    var sources = try XCTUnwrap(saved["subscriptions"] as? [[String: Any]])
+    let place = try XCTUnwrap(sources.firstIndex { $0["id"] as? String == imported.id })
+    sources[place]["reserve"] = ["primary": [try id("Auto"), try id("NL")], "reserve": [try id("Mobile")]]
+    saved["subscriptions"] = sources
+    try JSONSerialization.data(withJSONObject: saved).write(to: catalog, options: [.atomic])
+    let model = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await model.start()
+    addTeardownBlock { @MainActor in
+      await model.disconnect()
+      model.vpn.manager = nil
+    }
+    let store = try XCTUnwrap(model.store)
+    let group = try XCTUnwrap(model.subscriptions.first { $0.id == imported.id })
+    func node(_ name: String) throws -> ServerNode { try XCTUnwrap(group.nodes.first { $0.name == name }) }
+    let auto = try node("Auto"), nl = try node("NL"), mobile = try node("Mobile")
+    try await model.select(auto)
+    XCTAssertEqual(store.providerGroup(nodeID: auto.id)?.reserve, [mobile.id])
+    XCTAssertFalse(model.preferences.automation.enabled, "a fresh install's recovery is off")
+    XCTAssertEqual(model.settings.killSwitch, .off)
+    func plan(_ node: ServerNode, _ settings: IOSTunnelSettings? = nil, automation: AutomationConfiguration? = nil) async throws -> TunnelPlan {
+      try JSONDecoder().decode(TunnelPlan.self, from: try await model.makePlan(nodeID: node.id, automation: automation, settings: settings))
+    }
+    let nlRef = try store.outboundRef(nodeID: nl.id), mobileRef = try store.outboundRef(nodeID: mobile.id)
+    var standard = IOSTunnelSettings(), strict = IOSTunnelSettings(), routed = IOSTunnelSettings()
+    standard.killSwitch = .standard
+    strict.killSwitch = .strict
+    routed.includedRoutes = ["0.0.0.0/0"]
+    routed.excludedRoutes = ["192.168.0.0/16"]
+    for (name, settings) in [("defaults", IOSTunnelSettings()), ("Standard", standard), ("Strict", strict), ("own routes", routed)] {
+      let made = try await plan(auto, settings)
+      XCTAssertEqual(made.failover?.servers, [nlRef, mobileRef], name)
+      XCTAssertEqual(made.failover?.reserve, [mobileRef], name)
+      XCTAssertEqual(made.failover?.targets, AutomationConfiguration.builtInTargets.map(\.url), name)
+      XCTAssertEqual(made.runtimeSettings.includedRoutes, settings.includedRoutes, name)
+      XCTAssertEqual(made.runtimeSettings.excludedRoutes, settings.excludedRoutes, name)
+    }
+    var own = AutomationConfiguration()
+    own.enabled = true
+    own.policy = .orderedFallback
+    own.subscriptionID = group.id
+    own.nodeIDs = [auto.id, nl.id]
+    own.targets = AutomationConfiguration.builtInTargets
+    for settings in [IOSTunnelSettings(), standard, routed] {
+      let made = try await plan(auto, settings, automation: own)
+      XCTAssertNil(made.failover, "the user's recovery moved servers without Strict")
+    }
+    let recovery = try await plan(auto, strict, automation: own)
+    XCTAssertEqual(recovery.failover?.servers, [nlRef])
+    XCTAssertNil(recovery.failover?.reserve)
+    let picked = try await plan(nl, IOSTunnelSettings())
+    XCTAssertNil(picked.failover, "a server picked by hand took the group's plan")
+    // The saved settings of a fresh install, through Connect: the profile iOS starts from holds the group.
+    let fresh = model.settings
+    let started = try await model.makePlan(nodeID: auto.id)
+    let tunnel = FixtureTunnel(plan: started)
+    tunnel.session.running = Data(SHA256.hash(data: started)).base64EncodedString()
+    tunnel.session.fixtureStatus = .disconnected
+    model.vpn.manager = tunnel
+    await model.connect()
+    tunnel.session.fixtureStatus = .connected
+    try await model.vpn.refreshProvider()
+    let profile = try JSONDecoder().decode(TunnelPlan.self, from: try XCTUnwrap(model.vpn.savedPlan))
+    XCTAssertEqual(profile.failover?.reserve, [mobileRef])
+    XCTAssertFalse((tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks ?? true)
+    let before = (tunnel.session.starts, tunnel.session.stops, tunnel.session.switches)
+    func core(_ ref: String, exhausted: Bool = false) async throws {
+      tunnel.session.failover = ["active": ref, "switches": 1, "exhausted": exhausted, "reserveGroup": true]
+      try await model.vpn.refreshProvider()
+      await model.recoverIfNeeded()
+      await model.applyRecoveryPlan()
+    }
+    try await core(mobileRef)
+    XCTAssertEqual(model.runningNode?.id, mobile.id)
+    XCTAssertEqual(model.selectedID, auto.id)
+    XCTAssertFalse(model.vpn.failed)
+    try await core(mobileRef, exhausted: true)
+    XCTAssertTrue(model.vpn.failed)
+    try await core(nlRef)
+    XCTAssertFalse(model.vpn.failed)
+    XCTAssertEqual(model.runningNode?.id, nl.id)
+    XCTAssertTrue(before == (tunnel.session.starts, tunnel.session.stops, tunnel.session.switches), "a move of the core restarted the tunnel")
+    XCTAssertEqual(model.settings, fresh)
+    XCTAssertFalse(model.preferences.automation.enabled)
+    XCTAssertEqual(model.vpn.savedPlan, started)
+  }
+
   // Under a routing profile with rules the app cannot check a server itself: its check would follow the rules.
   // The extension's core can, since its probes go through the server they check. So the plan still names the
   // backups and the selection follows the core, while a round of recovery keeps the connection unchecked
