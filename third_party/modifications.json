@@ -695,6 +695,7 @@
         "Vendor/libXray/share/testdata/fuzz/FuzzImportClientProfiles/3b25af9d6f0c7201",
         "Vendor/libXray/share/testdata/fuzz/FuzzImportClientProfiles/b051b34d1577a015",
         "Vendor/libXray/share/testdata/provider_reply_cases.json",
+        "Vendor/libXray/share/testdata/xdns_capacity_cases.json",
         "Vendor/libXray/share/testdata/xdns_cases.json",
         "Vendor/libXray/share/transport_build.go",
         "Vendor/libXray/share/tuic.go",

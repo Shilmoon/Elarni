@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -11,15 +12,22 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
 // testdata/xdns_cases.json pins validateXDNSCandidate's answers. elarni-domain's copy of the
-// grammar reads the same file, so a case holds the input text itself and the stable category.
+// grammar (native/elarni-domain/src/xdns_policy.rs) reads the same file, so a case holds the input
+// text itself, the stable category and the detail this grammar gives.
+// ELARNI_WRITE_XDNS_CASES=1 rewrites the details, and testdata/xdns_capacity_cases.json, from this code.
 type xdnsCase struct {
 	Name     string `json:"name"`
 	Raw      string `json:"raw"`
 	Accept   bool   `json:"accept"`
 	Category string `json:"category"`
+	Detail   string `json:"detail"`
 	// The case runs with a predicate that also takes the documentation ranges as public.
 	DocumentationAddressesArePublic bool `json:"documentationAddressesArePublic"`
 }
@@ -50,8 +58,8 @@ func xdnsCases(t testing.TB) []xdnsCase {
 		if i > 0 && file.Cases[i-1].Name >= c.Name {
 			t.Fatalf("case %q is not sorted after %q", c.Name, file.Cases[i-1].Name)
 		}
-		if c.Accept != (c.Category == "") || (!c.Accept && !slices.Contains(xdnsCategories, c.Category)) {
-			t.Fatalf("case %q: accept %v with category %q", c.Name, c.Accept, c.Category)
+		if c.Accept != (c.Category == "") || (!c.Accept && !slices.Contains(xdnsCategories, c.Category)) || (c.Accept && c.Detail != "") {
+			t.Fatalf("case %q: accept %v with category %q and detail %q", c.Name, c.Accept, c.Category, c.Detail)
 		}
 	}
 	return file.Cases
@@ -92,13 +100,111 @@ func TestXDNSCandidateCorpus(t *testing.T) {
 		var refusal *xdnsRefusal
 		if !errors.As(err, &refusal) {
 			t.Errorf("%s: got %v, want a %s refusal", c.Name, err, c.Category)
-		} else if refusal.Category != c.Category || refusal.Detail == "" {
-			t.Errorf("%s: refused as %s (%q), want %s", c.Name, refusal.Category, refusal.Detail, c.Category)
+		} else if refusal.Category != c.Category || refusal.Detail == "" || refusal.Detail != c.Detail {
+			t.Errorf("%s: refused as %s (%q), want %s (%q)", c.Name, refusal.Category, refusal.Detail, c.Category, c.Detail)
 		}
 	}
 	for _, category := range append([]string{""}, xdnsCategories...) {
 		if seen[category] == 0 {
 			t.Errorf("no case for category %q", category)
+		}
+	}
+}
+
+// xdnsCapacityCase is one answer of the engine's xdns.NewDomain for a TXT question: the bytes a
+// question carries, or nil where the engine refuses the domain. elarni-domain's copy of that
+// arithmetic reads testdata/xdns_capacity_cases.json.
+type xdnsCapacityCase struct {
+	Name       string `json:"name"`
+	LenLimit   int    `json:"lenLimit"`
+	LabelLimit int    `json:"labelLimit"`
+	EDNS0      int    `json:"edns0"`
+	Capacity   *int   `json:"capacity"`
+}
+
+func xdnsCapacityCases() []xdnsCapacityCase {
+	var cases []xdnsCapacityCase
+	add := func(name string, lenLimit, labelLimit, edns0 int) {
+		c := xdnsCapacityCase{Name: name, LenLimit: lenLimit, LabelLimit: labelLimit, EDNS0: edns0}
+		if built, err := xdns.NewDomain(name, lenLimit, labelLimit, []uint16{xdns.TypeTXT}, uint16(edns0)); err == nil {
+			capacity := built.Capacity()
+			c.Capacity = &capacity
+		}
+		cases = append(cases, c)
+	}
+	for _, lenLimit := range []int{16, 45, 46, 47, 119, 120, 200, 255} {
+		for _, labelLimit := range []int{1, 2, 7, 31, 62, 63} {
+			add("t.example.com", lenLimit, labelLimit, 1232)
+		}
+	}
+	for _, limits := range [][2]int{{-1, 63}, {0, 63}, {256, 63}, {255, -1}, {255, 0}, {255, 64}} {
+		add("t.example.com", limits[0], limits[1], 1232)
+	}
+	long := strings.Repeat("a", 63)
+	for _, name := range []string{"a.bc", "xn--e1afmkfd.example.com", long + ".example.com", long + "a.example.com",
+		strings.Join([]string{long, long, long, long[:61]}, "."), "t..example.com", ""} {
+		add(name, 255, 63, 0)
+	}
+	for _, edns0 := range []int{0, 511, 512, 4096, 4097} {
+		add("t.example.com", 255, 63, edns0)
+	}
+	return cases
+}
+
+// xdnsFileLines is a case file: one case on a line and no byte outside ASCII.
+func xdnsFileLines[T any](t *testing.T, open string, cases []T) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	out.WriteString(open)
+	for i, c := range cases {
+		var line bytes.Buffer
+		encoder := json.NewEncoder(&line)
+		encoder.SetEscapeHTML(false)
+		if err := encoder.Encode(c); err != nil {
+			t.Fatal(err)
+		}
+		// ASCII only, so a confusable letter in a case shows as its code point.
+		for _, r := range strings.TrimSuffix(line.String(), "\n") {
+			if r < utf8.RuneSelf {
+				out.WriteRune(r)
+				continue
+			}
+			for _, unit := range utf16.Encode([]rune{r}) {
+				fmt.Fprintf(&out, "\\u%04x", unit)
+			}
+		}
+		if i < len(cases)-1 {
+			out.WriteByte(',')
+		}
+		out.WriteByte('\n')
+	}
+	out.WriteString("]}\n")
+	return out.Bytes()
+}
+
+// The case files are what this code answers now: a detail or a capacity that drifts fails here
+// until the files are rewritten, and elarni-domain's tests then hold the Rust copy to them.
+func TestXDNSCaseFilesAreCurrent(t *testing.T) {
+	cases := xdnsCases(t)
+	for i := range cases {
+		cases[i].Detail = ""
+		var refusal *xdnsRefusal
+		if errors.As(xdnsCandidate(cases[i]), &refusal) {
+			cases[i].Detail = refusal.Detail
+		}
+	}
+	for name, want := range map[string][]byte{
+		"xdns_cases.json":          xdnsFileLines(t, "{\"version\":1,\"cases\":[\n", cases),
+		"xdns_capacity_cases.json": xdnsFileLines(t, "{\"version\":1,\"cases\":[\n", xdnsCapacityCases()),
+	} {
+		path := filepath.Join("testdata", name)
+		if os.Getenv("ELARNI_WRITE_XDNS_CASES") == "1" {
+			if err := os.WriteFile(path, want, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s lags this code (%v); rewrite it with ELARNI_WRITE_XDNS_CASES=1", name, err)
 		}
 	}
 }

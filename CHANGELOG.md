@@ -94,6 +94,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - For contributors: `scripts/release_draft.py` accepts Android build-tools 37's `V3.0 Signer:` certificate digest format from `apksigner verify --verbose --print-certs`, and `.github/workflows/release.yml` filters `.status == "completed"` in `jq` so rerun attempts (`run_attempt >= 2`) of `Development checks` are recognized.
 - For contributors: the hourly runner health check now also fails, naming them, when the Mac's runner or the runner in WSL is offline or unregistered.
 - For contributors: the macOS live tunnel check no longer hangs until its 120-second watchdog after the core failover check. Its fixture servers now report their exit through a termination handler instead of `Process.waitUntilExit()`, which never returns in async code when the waiting pool thread once launched a freed `Process` whose address a new one reused. `scripts/check-live-tunnel` rejects `waitUntilExit()` in those checks.
+- For contributors: `elarni-domain` has its own copy of the closed XDNS grammar (`validate_xdns_candidate` in `native/elarni-domain/src/xdns_policy.rs`) over a strict JSON reader that refuses what Go's does (`strict_json.rs`). A Rust test holds it to every case of `Vendor/libXray/share/testdata/xdns_cases.json`, which now also carries the detail of each refusal, and to the engine's question capacities in `xdns_capacity_cases.json`; the Go tests fail when either file lags the Go code. Nothing calls the Rust grammar yet, so the app still refuses XDNS profiles.
 
 ## 0.7.0 - 2026-12-08
 
