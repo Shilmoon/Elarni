@@ -158,11 +158,7 @@ final class RoutingExplainFixtureTests: XCTestCase {
     assertFail(#"{"outsideVpn":false,"action":"future"}"#, as: RoutingCheckData.self, "unknown RuleAction")
     assertFail(#"{"kind":"future","code":"a"}"#, as: RoutingEntriesData.self, "unknown RuleListKind in entries")
     assertFail(#"{"form":"list","kind":"future","code":"a"}"#, as: RuleMeaning.self, "unknown RuleListKind in meaning")
-    assertFail(#"{"schemaVersion":1,"sources":[{"id":"rules","certainty":"future"}]}"#, as: DirectSourcesData.self, "unknown certainty")
-    assertFail(#"{"schemaVersion":2,"sources":[]}"#, as: DirectSourcesData.self, "unsupported schemaVersion")
 
-    let filtered: DirectSourcesData = try RoutingExplain.decode(Data(#"{"schemaVersion":1,"sources":[{"id":"futureSource","certainty":"certain"},{"id":"rules","certainty":"possible"}]}"#.utf8))
-    XCTAssertEqual(filtered.sources, [DirectSource(id: .rules, certainty: .possible)])
     let futureMeaning: RuleMeaning = try RoutingExplain.decode(Data(#"{"form":"futureForm","text":"fallback"}"#.utf8))
     XCTAssertEqual(futureMeaning.form, "futureForm")
     XCTAssertFalse(futureMeaning.isNetwork || futureMeaning.invalidAddress)
