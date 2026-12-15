@@ -103,6 +103,26 @@ func TestXDNSCandidateCorpus(t *testing.T) {
 	}
 }
 
+// Go's decoder reads an invalid byte as U+FFFD, so a JSON corpus cannot hold this case.
+func TestXDNSCandidateRefusesInvalidUTF8(t *testing.T) {
+	for _, c := range xdnsCases(t) {
+		if c.Name != "accept: example A" {
+			continue
+		}
+		broken := strings.Replace(c.Raw, `"tag": "proxy"`, "\"tag\": \"\xffroxy\"", 1)
+		if broken == c.Raw {
+			t.Fatal("example A has no proxy tag to break")
+		}
+		c.Raw = broken
+		var refusal *xdnsRefusal
+		if err := xdnsCandidate(c); !errors.As(err, &refusal) || refusal.Category != xdnsCategoryJSON {
+			t.Errorf("a tag with an invalid UTF-8 byte: got %v, want a json refusal", err)
+		}
+		return
+	}
+	t.Fatal("example A is not in the corpus")
+}
+
 // xdnsCaseProfile is the case as a full profile: a bare outbound is wrapped as import wraps it.
 func xdnsCaseProfile(raw string) []byte {
 	var root map[string]json.RawMessage

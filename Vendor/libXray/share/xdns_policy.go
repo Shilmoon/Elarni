@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 	"golang.org/x/net/idna"
@@ -59,6 +60,10 @@ const (
 func validateXDNSCandidate(raw []byte) error {
 	// The client policy reads the profile as every entry point decodes it. The grammar reads a
 	// second decode that keeps number literals, so it can tell 53 from 53.0.
+	// Go's decoder would read an invalid byte as U+FFFD instead of failing.
+	if !utf8.Valid(raw) {
+		return xdnsRefuse(xdnsCategoryJSON, "not valid UTF-8")
+	}
 	plain, err := decodeStrictJSON(raw)
 	if err != nil {
 		return xdnsRefuse(xdnsCategoryJSON, "not strict JSON")
@@ -105,12 +110,12 @@ func validateXDNSCandidate(raw []byte) error {
 			return xdnsRefuse(xdnsCategoryAddress, "resolver address is not public")
 		}
 	}
-	// The import policy skips provider inbounds, which compilation discards; the mask is refused there too.
-	if xdnsMaskWithin(foldedValue(root, "inbounds")) {
-		return xdnsRefuse(xdnsCategoryPolicy, "XDNS mask outside the first outbound")
-	}
 	restStream, _ := restOutbounds[0]["streamSettings"].(map[string]any)
 	delete(restStream, "finalmask")
+	// The client policy skips provider inbounds, remarks and header maps; the mask is refused there too.
+	if xdnsMaskWithin(rest) {
+		return xdnsRefuse(xdnsCategoryPolicy, "XDNS mask outside the first outbound")
+	}
 	if validateClientPolicy(rest, "", clientPolicyOptions{ignoreTopLevelInbounds: true}) != nil {
 		return xdnsRefuse(xdnsCategoryPolicy, "the rest of the profile fails the client policy")
 	}
@@ -210,11 +215,21 @@ func xdnsGraph(root map[string]any, outbounds []map[string]any) error {
 			return xdnsRefuse(xdnsCategoryGraph, "another outbound refers to the XDNS outbound")
 		}
 	}
+	// Anywhere else too, the XDNS outbound itself and the inbounds included.
+	if tag != "" && xdnsRefersTo(root, tag) {
+		return xdnsRefuse(xdnsCategoryGraph, "the profile refers to the XDNS outbound")
+	}
 	routing, _ := foldedValue(root, "routing").(map[string]any)
 	balancers, _ := foldedValue(routing, "balancers").([]any)
 	for _, item := range balancers {
 		balancer, _ := item.(map[string]any)
+		// Xray reads a selector as a list or as one comma-separated string (conf.StringList).
 		selectors, _ := foldedValue(balancer, "selector").([]any)
+		if text, ok := foldedValue(balancer, "selector").(string); ok {
+			for _, part := range strings.Split(text, ",") {
+				selectors = append(selectors, part)
+			}
+		}
 		for _, selector := range selectors {
 			if text, ok := selector.(string); ok && observatorySelectorMatches(tag, text) {
 				return xdnsRefuse(xdnsCategoryGraph, "a balancer selects the XDNS outbound")
