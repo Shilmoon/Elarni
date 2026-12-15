@@ -674,6 +674,21 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
+        "geodataRequirements" => {
+            let Ok(payload) = serde_json::from_value(envelope.payload) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid geodata requirements payload"}),
+                );
+            };
+            match crate::geodata::geodata_requirements(&payload) {
+                Ok(result) => explained(result),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": error}),
+                ),
+            }
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
