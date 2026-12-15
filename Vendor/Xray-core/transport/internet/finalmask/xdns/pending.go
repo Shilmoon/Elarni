@@ -58,24 +58,48 @@ func questionKey(seed maphash.Seed, q *dnsmessage.Question) uint64 {
 	return maphash.Bytes(seed, b[:n+4])
 }
 
+// prune drops, from the oldest on, the slots of questions that are gone, the questions that have expired, and
+// live ones while room or more wait. It returns the number of questions it dropped.
+func (t *pendingTable) prune(now time.Time, room int) (dropped int) {
+	for ; t.head < len(t.ring); t.head++ {
+		slot := t.ring[t.head]
+		if q, ok := t.m[slot.id]; ok && q.seq == slot.seq {
+			if now.Before(q.deadline) && len(t.m) < room {
+				break
+			}
+			delete(t.m, slot.id)
+			dropped++
+		}
+	}
+	return dropped
+}
+
+// sweep drops the questions that have expired and returns their number (Elarni).
+func (t *pendingTable) sweep(now time.Time) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.prune(now, maxPending+1)
+}
+
+// drain drops every question and returns their number (Elarni).
+func (t *pendingTable) drain() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := len(t.m)
+	t.m, t.ring, t.head = nil, nil, 0
+	return n
+}
+
 // add remembers a question until now+pendingTTL and returns the DNS ID to send it under: a random one that
-// no waiting question has.
-func (t *pendingTable) add(key uint64, now time.Time) uint16 {
+// no waiting question has. dropped is the number of questions that made way for it: expired ones, and live
+// ones of a full table, which get no answer now.
+func (t *pendingTable) add(key uint64, now time.Time) (id uint16, dropped int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.m == nil {
 		t.m = make(map[uint16]pendingQuestion)
 	}
-	// from the oldest on: drop the slots of questions that are gone, expired ones, and live ones while full
-	for ; t.head < len(t.ring); t.head++ {
-		slot := t.ring[t.head]
-		if q, ok := t.m[slot.id]; ok && q.seq == slot.seq {
-			if now.Before(q.deadline) && len(t.m) < maxPending {
-				break
-			}
-			delete(t.m, slot.id)
-		}
-	}
+	dropped = t.prune(now, maxPending)
 	if len(t.ring) == 2*maxPending {
 		// keep the slots of the waiting questions, which are fewer than maxPending
 		live := t.ring[:0]
@@ -92,38 +116,41 @@ func (t *pendingTable) add(key uint64, now time.Time) uint16 {
 		copy(ring, t.ring)
 		t.ring = ring
 	}
-	var id uint16
 	for tries := 0; ; tries++ {
 		var b [2]byte
 		common.Must2(rand.Read(b[:]))
 		id = binary.BigEndian.Uint16(b[:])
 		// after 64 IDs in use, the question under the last one gives way
 		if q, ok := t.m[id]; !ok || !now.Before(q.deadline) || tries == 64 {
+			if ok {
+				dropped++
+			}
 			break
 		}
 	}
 	t.seq++
 	t.m[id] = pendingQuestion{seq: t.seq, key: key, deadline: now.Add(pendingTTL)}
 	t.ring = append(t.ring, pendingSlot{id: id, seq: t.seq})
-	return id
+	return id, dropped
 }
 
 // take tells whether the question under id waits and has this key, and forgets it then: a question takes
-// one answer. An answer that does not match leaves the question waiting, unless it has expired.
-func (t *pendingTable) take(id uint16, key uint64, now time.Time) bool {
+// one answer. An answer that does not match leaves the question waiting, unless it has expired. gone tells
+// that the table dropped a question, answered or expired.
+func (t *pendingTable) take(id uint16, key uint64, now time.Time) (ok, gone bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	q, ok := t.m[id]
-	if !ok {
-		return false
+	q, waits := t.m[id]
+	if !waits {
+		return false, false
 	}
 	if !now.Before(q.deadline) {
 		delete(t.m, id)
-		return false
+		return false, true
 	}
 	if q.key != key {
-		return false
+		return false, false
 	}
 	delete(t.m, id)
-	return true
+	return true, true
 }

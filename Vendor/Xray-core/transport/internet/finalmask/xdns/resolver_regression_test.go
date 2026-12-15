@@ -114,8 +114,9 @@ func (r *enteredResolver) Send(p []byte) {
 	r.Resolver.Send(p)
 }
 
-// closeEndsABlockedWrite has the one worker of resolver wait for an answer that never comes, blocks a second
-// write on it, and closes the client: Close returns, and the write with it.
+// closeEndsABlockedWrite has the one worker of resolver wait for an answer that never comes, blocks the
+// send of a second write on it, and closes the client: Close returns, with the pacer that was in that send.
+// The write itself did not wait: it queued its question. A write after Close fails.
 func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan struct{}) {
 	t.Helper()
 	domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
@@ -123,17 +124,15 @@ func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan stru
 		t.Fatal(err)
 	}
 	entered := make(chan struct{}, 8)
-	c := newClient([]*Domain{domain}, []Resolver{&enteredResolver{resolver, entered}}, 0)
+	c := newTestClient(newAccount(roomy(), time.Now), domain, 0, &enteredResolver{resolver, entered})
 	if _, err := c.WriteTo([]byte("first"), nil); err != nil {
 		t.Fatal(err)
 	}
 	await(t, entered, "the first write never reached the resolver")
 	await(t, queried, "the first query never reached the server")
-	blocked := make(chan error, 1)
-	go func() {
-		_, err := c.WriteTo([]byte("second"), nil)
-		blocked <- err
-	}()
+	if _, err := c.WriteTo([]byte("second"), nil); err != nil {
+		t.Fatal(err)
+	}
 	await(t, entered, "the second write never reached the resolver")
 
 	closed := make(chan struct{})
@@ -141,14 +140,12 @@ func closeEndsABlockedWrite(t *testing.T, resolver Resolver, queried <-chan stru
 		c.Close()
 		close(closed)
 	}()
-	await(t, closed, "Close waits for the write its busy resolver blocks")
-	select {
-	case err := <-blocked:
-		if err != io.ErrClosedPipe {
-			t.Fatalf("the blocked write returned %v, want %v", err, io.ErrClosedPipe)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the blocked write outlived Close")
+	await(t, closed, "Close waits for the send its busy resolver blocks")
+	if _, err := c.WriteTo([]byte("third"), nil); err != io.ErrClosedPipe {
+		t.Fatalf("a write after Close returned %v, want %v", err, io.ErrClosedPipe)
+	}
+	if s := c.acct.stats(); s.inFlight != 0 || s.clients != 0 {
+		t.Fatalf("after Close: %+v, want no question unanswered and no client", s)
 	}
 }
 
@@ -265,8 +262,8 @@ func TestUDPResolverCloseDoesNotWaitForARedial(t *testing.T) {
 	}
 }
 
-// The client's Close waited for a redial that one of its sends was in: for the poll loop's, which Close
-// joins, with the write behind it. The wait of a send for a redial ends with the resolver now.
+// The client's Close waited for a redial that one of its sends was in. The pacer, which Close joins, sends
+// what a write and the poll loop queue: its wait for a redial ends with the resolver.
 func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
 	for _, owner := range []string{"a write", "the poll loop"} {
 		t.Run("of "+owner, func(t *testing.T) {
@@ -292,17 +289,14 @@ func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			c := newClient([]*Domain{domain}, []Resolver{resolver}, 0)
+			c := newTestClient(newAccount(roomy(), time.Now), domain, 0, resolver)
 			first.die(t)
-			wrote := make(chan error, 1)
 			if owner == "a write" {
-				go func() {
-					_, err := c.WriteTo([]byte("ping"), nil)
-					wrote <- err
-				}()
+				if _, err := c.WriteTo([]byte("ping"), nil); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				// the poll loop starts on the first wakeup and sends on the second
-				wrote <- io.ErrClosedPipe
 				c.poolCh <- struct{}{}
 				c.poolCh <- struct{}{}
 			}
@@ -314,13 +308,8 @@ func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
 				close(closed)
 			}()
 			await(t, closed, "Close waits for the redial")
-			select {
-			case err := <-wrote:
-				if err != io.ErrClosedPipe {
-					t.Fatalf("the write in the redial returned %v, want %v", err, io.ErrClosedPipe)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("the write waits for the redial after Close")
+			if _, err := c.WriteTo([]byte("late"), nil); err != io.ErrClosedPipe {
+				t.Fatalf("a write after Close returned %v, want %v", err, io.ErrClosedPipe)
 			}
 			free()
 			await(t, second.closed, "the socket of a redial that ended after Close is still open")

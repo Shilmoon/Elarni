@@ -2,9 +2,11 @@ package kcp
 
 import (
 	"container/list"
+	"errors"
 	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 )
 
 type SendingWindow struct {
@@ -107,7 +109,8 @@ func (sw *SendingWindow) Flush(current uint32, rto uint32, maxInFlightSize uint3
 		if current-segment.timeout >= 0x7FFFFFFF {
 			return true
 		}
-		if segment.transmit == 0 {
+		first, timeout, timestamp := segment.transmit == 0, segment.timeout, segment.Timestamp
+		if first {
 			// First time
 			sw.totalInFlightSize++
 		} else {
@@ -117,7 +120,18 @@ func (sw *SendingWindow) Flush(current uint32, rto uint32, maxInFlightSize uint3
 
 		segment.Timestamp = current
 		segment.transmit++
-		sw.writer.Write(segment)
+		if err := sw.writer.Write(segment); errors.Is(err, finalmask.ErrBackpressure) {
+			// the writer had no credit for the segment, so it was not sent: it is as it was before, and it
+			// and the segments after it wait for the next flush (Elarni)
+			segment.timeout, segment.Timestamp = timeout, timestamp
+			segment.transmit--
+			if first {
+				sw.totalInFlightSize--
+			} else {
+				lost--
+			}
+			return false
+		}
 		inFlightSize++
 		return inFlightSize < maxInFlightSize
 	})
