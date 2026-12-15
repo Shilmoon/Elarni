@@ -1,0 +1,30 @@
+{
+  "apiVersion": 1,
+  "maxMessageBytes": 16777216,
+  "cases": [
+    {"name": "valid_xray_version", "request": {"apiVersion": 1, "method": "xrayVersion", "payload": {}}, "response": {"success": true, "data": {"version": "fixture"}}, "dynamicDataKeys": ["version"]},
+    {"name": "valid_validate_config", "request": {"apiVersion": 1, "method": "validateConfig", "payload": {"configJSON": "{\"log\":{\"loglevel\":\"none\"},\"outbounds\":[{\"protocol\":\"freedom\"}]}"}}, "response": {"success": true, "data": {"valid": true}}},
+    {"name": "valid_subscription_fetch_options", "request": {"apiVersion": 1, "method": "validateSubscriptionFetchOptions", "payload": {"url": "https://sub.example/feed"}}, "response": {"success": true, "data": {"valid": true}}},
+    {"name": "valid_share_link_conversion", "request": {"apiVersion": 1, "method": "convertXrayJsonToShareLinks", "payload": {"xrayJson": "{\"outbounds\":[{\"protocol\":\"socks\",\"tag\":\"Contract\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":1080}]}}]}"}}, "response": {"success": true, "data": {"links": "socks://Og==@127.0.0.1:1080?security=none&type=raw#Contract"}}},
+    {"name": "wrong_api_version", "request": {"apiVersion": 2, "method": "xrayVersion", "payload": {}}, "response": {"success": false, "error": "invalid_request"}, "dartError": "invalid_request"},
+    {"name": "missing_api_version", "request": {"method": "xrayVersion", "payload": {}}, "response": {"success": false, "error": "invalid_request"}, "dartError": "invalid_request"},
+    {"name": "unknown_method", "request": {"apiVersion": 1, "method": "unknownContractMethod", "payload": {}}, "response": {"success": false, "error": "invalid_request"}, "dartError": "invalid_request"},
+    {"name": "disallowed_method", "request": {"apiVersion": 1, "method": "runXray", "payload": {"configPath": "/secret"}}, "response": {"success": false, "error": "invalid_request"}, "dartError": "invalid_request"},
+    {"name": "error_unsupported_profile", "request": {"apiVersion": 1, "method": "importClientProfiles", "payload": {"text": "vless://broken"}}, "response": {"success": false, "error": "unsupported_profile"}, "dartError": "unsupported_profile"},
+    {"name": "error_unencrypted_server", "request": {"apiVersion": 1, "method": "importClientProfiles", "payload": {"text": "vless://00000000-0000-4000-8000-000000000001@8.8.8.8:443?encryption=none&security=none"}}, "response": {"success": false, "error": "unencrypted_server"}, "dartError": "unencrypted_server"},
+    {"name": "error_invalid_settings", "request": {"apiVersion": 1, "method": "validateSubscriptionFetchOptions", "payload": {"approvedChain": ["not-hex"]}}, "response": {"success": false, "error": "invalid_settings"}, "dartError": "operation_failed"},
+    {"name": "error_invalid_backup", "request": {"apiVersion": 1, "method": "openCatalogBackup", "payload": {"text": "not-a-backup", "password": "secret"}}, "response": {"success": false, "error": "invalid_backup"}, "dartError": "invalid_backup"},
+    {"name": "error_invalid_target", "request": {"apiVersion": 1, "method": "subscriptionDeviceID", "payload": {"url": "not-a-url"}}, "response": {"success": false, "error": "invalid_target"}, "dartError": "invalid_target"},
+    {"name": "error_sharing_failed", "request": {"apiVersion": 1, "method": "convertXrayJsonToShareLinks", "payload": {"xrayJson": "{\"outbounds\":[{\"protocol\":\"wireguard\",\"tag\":\"WG\"}]}"}}, "response": {"success": false, "error": "sharing_failed"}, "dartError": "operation_failed"},
+    {"name": "error_invalid_configuration", "request": {"apiVersion": 1, "method": "validateConfig", "payload": {"configJSON": "{"}}, "response": {"success": false, "error": "invalid_configuration"}, "dartError": "invalid_configuration"}
+  ],
+  "boundaries": {
+    "malformedRequests": ["{", "{\"apiVersion\":1,\"method\":\"xrayVersion\"", ""],
+    "missingNewlineStdout": "{\"success\":true,\"data\":{}}",
+    "invalidStdout": ["{\"success\":true", "not-json\n", "[]\n", ""],
+    "oversizedRequestError": {"go": "invalid_request", "dart": "request_too_large", "swift": "invalidRequest"},
+    "oversizedResponseError": {"go": "response_too_large", "dart": "operation_failed", "swift": "failed"},
+    "nonZeroExitCode": 1,
+    "cancel": {"goExitCode": 0, "dart": "cancelled", "swift": "CancellationError"}
+  }
+}
