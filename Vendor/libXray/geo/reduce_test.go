@@ -623,6 +623,7 @@ func TestGeodataRequirementsParity(t *testing.T) {
 			}
 		}
 	}
+	divergentHosts := map[string]map[string]bool{}
 	for _, tc := range fx.Cases {
 		canon, _ := json.Marshal(map[string][]string{"optional": tc.Response.Optional, "selectors": tc.Response.Selectors})
 		if sum := sha256.Sum256(canon); hex.EncodeToString(sum[:]) != tc.Response.Digest {
@@ -675,6 +676,21 @@ func TestGeodataRequirementsParity(t *testing.T) {
 				collect(rel, false)
 			}
 		}
+		scenarioKey := ""
+		if hasRelExt || hasMixedExt {
+			keyBytes, err := json.Marshal(struct {
+				prof
+				RelatedProfiles []prof
+				IncludeRelated  bool
+			}{tc.Payload.prof, tc.Payload.RelatedProfiles, incRel})
+			if err != nil {
+				t.Fatalf("%s: marshal scenario key: %v", tc.Name, err)
+			}
+			scenarioKey = string(keyBytes)
+			if divergentHosts[scenarioKey] == nil {
+				divergentHosts[scenarioKey] = map[string]bool{}
+			}
+		}
 		for kind, data := range map[string][]byte{"geoip": geoipBytes, "geosite": geositeBytes} {
 			for _, reduce := range []bool{true, false} {
 				rb, rs, rsk, re := Reduce(kind, data, tc.Response.Selectors, tc.Response.Optional, reduce)
@@ -691,13 +707,16 @@ func TestGeodataRequirementsParity(t *testing.T) {
 						continue
 					}
 					checked++
+					if scenarioKey != "" {
+						divergentHosts[scenarioKey][p.label] = true
+					}
 					pb, ps, psk, pe := Reduce(kind, data, p.sel, p.opt, reduce)
 					if !bytes.Equal(rb, pb) || rs != ps || !slices.Equal(rsk, psk) || !sameReduceError(re, pe) {
 						t.Fatalf("%s (%s %s reduce=%v): %s/%s %v/%v %v/%v", tc.Name, kind, p.label, reduce, rs, ps, rsk, psk, re, pe)
 					}
 				}
-				if checked == 0 {
-					t.Fatalf("%s (%s reduce=%v): no platform matched payload boundary flags", tc.Name, kind, reduce)
+				if scenarioKey == "" && checked != 2 || scenarioKey != "" && checked == 0 {
+					t.Fatalf("%s (%s reduce=%v): unexpected host coverage count %d", tc.Name, kind, reduce, checked)
 				}
 				if kind == "geoip" && reduce {
 					switch tc.Name {
@@ -705,6 +724,14 @@ func TestGeodataRequirementsParity(t *testing.T) {
 						var m MissingError
 						if !errors.As(re, &m) || !slices.Equal(m, MissingError{"geoip:missing-req"}) {
 							t.Fatalf("%s: got %v", tc.Name, re)
+						}
+					case "mixed-case external selectors normalize to lowercase for Go reducer":
+						if rs != ReductionFullFileFallback || !bytes.Equal(rb, geoipBytes) {
+							t.Fatalf("%s: want fullFileFallback, got status=%s", tc.Name, rs)
+						}
+					case "mixed-case external selectors preserve case for Dart/Android":
+						if rs != ReductionReady || !bytes.Equal(rb, geoipBytes) {
+							t.Fatalf("%s: want ready (case-preserved non-matching EXT prefixes), got status=%s", tc.Name, rs)
 						}
 					case "mixed-case external selector with list preserves case for Dart/Android":
 						if rs != ReductionReady || !bytes.Equal(rb, usOnlyGeoIP) || len(rb) >= len(geoipBytes) {
@@ -725,6 +752,11 @@ func TestGeodataRequirementsParity(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+	for key, hosts := range divergentHosts {
+		if !hosts["dart"] || !hosts["apple"] {
+			t.Fatalf("divergent scenario missing host variant coverage (%v): %s", hosts, key)
 		}
 	}
 }

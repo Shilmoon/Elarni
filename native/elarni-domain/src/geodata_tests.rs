@@ -637,6 +637,7 @@ fn geodata_requirements_fixture_matches_the_library() {
         by["related profiles included by default"] == by["related profiles include external selectors for Dart/Android"],
         d("related profiles included by default") != d("related profiles excluded for iOS"),
         d("related profiles include external selectors for Dart/Android") != d("related profiles exclude external selectors for macOS"),
+        d("mixed-case external selectors normalize to lowercase for Go reducer") != d("mixed-case external selectors preserve case for Dart/Android"),
         d("mixed-case external selector with list preserves case for Dart/Android") != d("mixed-case external selector with list lowercases for Apple"),
         d("refresh invalidation: baseline") != d("refresh invalidation: related profile adds list"),
         d("refresh invalidation: baseline") == d("refresh invalidation: unrelated edit preserves digest"),
