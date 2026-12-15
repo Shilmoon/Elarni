@@ -409,6 +409,7 @@ final class DesktopProxy {
       if (!{
         'elarni',
         'happ',
+        'incy',
         'vless',
         'vmess',
         'trojan',
@@ -422,7 +423,6 @@ final class DesktopProxy {
         'shadowquic',
         'vpn',
         'wireguard',
-        'incy',
       }.contains(scheme))
         continue;
       if (_disposed) return;
