@@ -119,7 +119,8 @@ func (f *xdnsFixture) inbound(host string, port int, mask bool) map[string]any {
 // fixture credentials are public. Routing sends only the echoes' literal
 // addresses to Freedom, so a name never reaches it (Freedom checks a name's
 // addresses only after it connects when its own lookup fails), and Freedom
-// blocks the rest again. A blocked target closes at once.
+// blocks the rest again. A TCP target blocked either way closes at once; the
+// blackhole drains blocked UDP until the flow ends.
 func (f *xdnsFixture) startServer(host string, port int, mask bool) {
 	type object = map[string]any
 	echo := func(network string, addr net.Addr, key, value string) object {
