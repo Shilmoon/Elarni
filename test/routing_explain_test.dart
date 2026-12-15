@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui' show Locale;
 
 import 'package:elarni/desktop_proxy.dart';
@@ -297,6 +298,96 @@ void main() {
     expect(() => RuleMeaning.fromMap({'schemaVersion': 1, 'form': 'futureForm'}), throwsFormatException);
     expect(() => RoutingEntriesData.fromMap({'schemaVersion': 1, 'unread': false}), throwsFormatException);
     expect(() => CheckTarget.fromMap({'name': 'a', 'address': '1.1.1.1'}), throwsFormatException);
+  });
+
+  test('DTO decoders reject missing required fields and unknown enum values across all 5 operations', () {
+    Map<String, Object?> copyOf(String name) =>
+        jsonDecode(jsonEncode(fixture.cases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
+    Map<String, Object?> mutate(String name, void Function(Map<String, Object?> m) fn) { final m = copyOf(name); fn(m); return m; }
+
+    for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'domainStrategy', 'dns']) {
+      expect(() => RoutingOverviewData.fromMap(copyOf('overview: roscom with lists')..remove(k)), throwsFormatException, reason: 'overview -$k');
+    }
+    for (final k in const ['schemaVersion', 'outsideVpn', 'alsoMatch', 'unchecked', 'uncertain']) {
+      expect(() => RoutingCheckData.fromMap(copyOf('check: roscom site hit with later match')..remove(k)), throwsFormatException, reason: 'check -$k');
+    }
+    expect(() => RoutingCheckData.fromMap(copyOf('check: roscom site hit with later match')..['target'] = const <String, Object?>{}), throwsFormatException);
+    expect(() => RoutingListsData.fromMap(copyOf('lists: read site and network files')..remove('schemaVersion')), throwsFormatException);
+    expect(() => RoutingListsData.fromMap({'schemaVersion': 1, 'sites': [{'rule': 'geosite:a'}], 'networks': null}), throwsFormatException);
+    for (final k in const ['schemaVersion', 'kind', 'code', 'inverted', 'missing', 'count', 'examples']) {
+      expect(() => RoutingEntriesData.fromMap(copyOf('entries: site list with limit')..remove(k)), throwsFormatException, reason: 'entries -$k');
+    }
+    for (final m in [
+      {'schemaVersion': 1},
+      copyOf('describe: managed list url')..remove('url'),
+      copyOf('describe: read site list')..remove('state'),
+      copyOf('describe: valid address')..remove('valid'),
+    ]) {
+      expect(() => RuleMeaning.fromMap(m), throwsFormatException);
+    }
+
+    // Unknown enum values across every enum decoder.
+    for (final bad in [
+      copyOf('overview: roscom with lists')..['domainStrategy'] = 'Future',
+      copyOf('overview: roscom with lists')..['networkNote'] = 'Future',
+      mutate('overview: roscom with lists', (m) => ((m['groups']! as List).first as Map)['action'] = 'future'),
+      mutate('overview: roscom with lists', (m) => ((((m['groups']! as List).first as Map)['rules']! as List).first as Map)['field'] = 'future'),
+      mutate('overview: roscom with lists', (m) => (((((m['groups']! as List).first as Map)['rules']! as List).first as Map)['label']! as Map)['kind'] = 'future'),
+      mutate('overview: roscom with lists', (m) => (((m['dns']! as Map)['resolvers']! as List).first as Map)['type'] = 'DoQ'),
+      mutate('overview: roscom with lists', (m) => (((m['dns']! as Map)['resolvers']! as List).first as Map)['answers'] = 'some'),
+    ]) {
+      expect(() => RoutingOverviewData.fromMap(bad), throwsFormatException);
+    }
+    expect(() => RoutingCheckData.fromMap(copyOf('check: roscom site hit with later match')..['action'] = 'future'), throwsFormatException);
+    expect(() => RoutingCheckData.fromMap(copyOf('check: editor fallback notes addressNext')..['note'] = 'futureNote'), throwsFormatException);
+    expect(() => RoutingEntriesData.fromMap(copyOf('entries: site list with limit')..['kind'] = 'future'), throwsFormatException);
+    expect(() => RuleMeaning.fromMap(copyOf('describe: read site list')..['state'] = 'future'), throwsFormatException);
+    expect(() => RuleMeaning.fromMap(copyOf('describe: read site list')..['kind'] = 'future'), throwsFormatException);
+  });
+
+  test('RoutingExplainClient caches refused check/entries and drops stale in-flight results across clearCache', () async {
+    final fake = StandaloneFakeRoutingExplain();
+    final client = RoutingExplainClient(fake);
+    var failOverview = true;
+    fake.explainHandler = (op, payload) {
+      if (op == 'routingCheck' && payload['profile'] == '{bad') throw PlatformException(code: 'invalid_routing');
+      if (op == 'routingEntries' && payload['rule'] == 'domain:ru') throw PlatformException(code: 'not_a_list_rule');
+      if (op == 'routingOverview' && failOverview) throw PlatformException(code: 'invalid_routing');
+      return null;
+    };
+
+    for (var i = 0; i < 2; i++) {
+      await expectLater(client.routingCheck(profile: '{bad', target: 'example.com'),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')));
+    }
+    expect(client.peekCheck(profile: '{bad', target: 'example.com'), isNull);
+    expect(fake.explainCalls.where((c) => c.operation == 'routingCheck').length, 1);
+
+    expect(await client.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
+    expect(await client.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
+    expect(fake.explainCalls.where((c) => c.operation == 'routingEntries').length, 1);
+
+    // Stale success or invalid_routing completing after clearCache must not pollute the new epoch's cache.
+    final describeGate = Completer<void>();
+    fake.explainGate = (op, _) => op == 'routingDescribe' ? describeGate.future : Future<void>.value();
+    final staleDescribe = client.routingDescribe('domain:ru');
+    await Future<void>.delayed(Duration.zero);
+    client.clearCache();
+    describeGate.complete();
+    expect(await staleDescribe, const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru'));
+    expect(client.peekDescribe('domain:ru'), isNull);
+
+    final overviewGate = Completer<void>();
+    fake.explainGate = (op, _) => op == 'routingOverview' && !overviewGate.isCompleted ? overviewGate.future : Future<void>.value();
+    final ov = fixture.cases.firstWhere((c) => c.operation == 'routingOverview');
+    final profile = ov.payload['profile']! as String, files = _filesFromPayload(ov.payload), udp = ov.payload['serverCarriesUdp'] as bool? ?? true;
+    final staleOverview = client.routingOverview(profile: profile, files: files, serverCarriesUdp: udp);
+    await Future<void>.delayed(Duration.zero);
+    client.clearCache();
+    overviewGate.complete();
+    await expectLater(staleOverview, throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')));
+    failOverview = false;
+    expect(await client.routingOverview(profile: profile, files: files, serverCarriesUdp: udp), RoutingOverviewData.fromMap(ov.response));
   });
 
   group('effectiveRoutes', () {
