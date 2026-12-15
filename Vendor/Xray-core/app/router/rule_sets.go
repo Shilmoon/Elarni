@@ -119,7 +119,9 @@ type selection struct {
 	standby dns.Client
 
 	// Immutable rule slice and non-policy balancer overrides captured when this snapshot was built.
+	// hasRules distinguishes an explicitly captured empty rule set from an unset slice.
 	rules     []*Rule
+	hasRules  bool
 	overrides map[string]string
 
 	hasPolicies      bool
@@ -164,7 +166,7 @@ func (st *routerState) latestOf(name string) *selection {
 		if st.ownPinned != nil {
 			return st.ownPinned
 		}
-		return &selection{rules: st.ownRules, routeGen: st.routeGen}
+		return &selection{rules: st.ownRules, hasRules: true, routeGen: st.routeGen}
 	}
 	entry := st.sets[name]
 	if entry == nil {
@@ -176,7 +178,7 @@ func (st *routerState) latestOf(name string) *selection {
 	if entry.pinned != nil {
 		return entry.pinned
 	}
-	return &selection{set: entry.set, rules: entry.rules, routeGen: st.routeGen}
+	return &selection{set: entry.set, rules: entry.rules, hasRules: true, routeGen: st.routeGen}
 }
 
 func (s *selection) copyPolicyFrom(src *selection) {
@@ -222,7 +224,7 @@ func snapshotOverrides(balancers map[string]*Balancer, policies map[string]polic
 }
 
 func makeSelection(set *ruleSet, rules []*Rule, balancers map[string]*Balancer, global, pol *selection, routeGen uint64) *selection {
-	s := &selection{set: set, rules: rules, routeGen: routeGen}
+	s := &selection{set: set, rules: rules, hasRules: true, routeGen: routeGen}
 	if global != nil {
 		s.recoverySeq = global.recoverySeq
 		s.balancer = global.balancer
@@ -239,7 +241,7 @@ func makeSelection(set *ruleSet, rules []*Rule, balancers map[string]*Balancer, 
 // current rules in st are evaluated instead (app/dispatcher/open_connections.go).
 func (r *Router) content(st *routerState, chosen *selection, currentRules bool) ([]*Rule, Config_DomainStrategy, dns.Client) {
 	var rules []*Rule
-	if !currentRules && chosen != nil && chosen.rules != nil {
+	if !currentRules && chosen != nil && chosen.hasRules {
 		rules = chosen.rules
 	} else {
 		var set *ruleSet
@@ -805,25 +807,21 @@ func (r *Router) ReconcilePolicyAvailability() (routing.PolicyPinned, error) {
 	if cur == nil || !cur.hasPolicies {
 		return nil, nil
 	}
-	changed := false
-	for _, old := range cur.policies {
-		avail := old.member != "" && r.policyMemberAvailable(old.member)
-		if avail != old.available {
-			changed = true
-			break
-		}
-	}
-	if !changed {
-		return cur, nil
-	}
-	nextPolicies := maps.Clone(cur.policies)
-	for tag, choice := range nextPolicies {
+	var nextPolicies map[string]policyChoice
+	for tag, choice := range cur.policies {
 		avail := choice.member != "" && r.policyMemberAvailable(choice.member)
-		if avail != choice.available {
-			choice.available = avail
-			choice.generation++
-			nextPolicies[tag] = choice
+		if avail == choice.available {
+			continue
 		}
+		if nextPolicies == nil {
+			nextPolicies = maps.Clone(cur.policies)
+		}
+		choice.available = avail
+		choice.generation++
+		nextPolicies[tag] = choice
+	}
+	if nextPolicies == nil {
+		return cur, nil
 	}
 	return r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated), nil
 }

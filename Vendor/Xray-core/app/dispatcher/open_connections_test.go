@@ -16,6 +16,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
@@ -821,4 +822,149 @@ func TestReroutingRacesNoDispatch(t *testing.T) {
 	if n := f.tracked(); n != 0 {
 		t.Fatalf("%d connections tracked after all ended", n)
 	}
+}
+
+type blockingSniffReader struct {
+	buf.TimeoutReader
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingSniffReader) ReadMultiBufferTimeout(timeout time.Duration) (buf.MultiBuffer, error) {
+	r.once.Do(func() { close(r.entered) })
+	<-r.release
+	return r.TimeoutReader.ReadMultiBufferTimeout(timeout)
+}
+
+func (r *blockingSniffReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	r.once.Do(func() { close(r.entered) })
+	<-r.release
+	return r.TimeoutReader.ReadMultiBuffer()
+}
+
+// Round 2 Finding 2 regression: when a flow pins the router snapshot before sniffing (e.g., policy
+// groups installed or Recovery active) and a per-app Direct -> Block reload + CloseMovedPerAppConnections
+// completes while sniffing is waiting for the first bytes, DispatchLink's pre-pin generation must
+// trigger dispatchTracked's recheck so the connection is caught and never reaches the old Direct outbound.
+func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	t.Cleanup(func() { _ = instance.Close() })
+	baseCtx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+
+	initialCfg := &router.Config{
+		BalancingRule: []*router.BalancingRule{{Tag: "g1", OutboundSelector: []string{"none"}}},
+		Rule: []*router.RoutingRule{
+			fromPort("elarni-per-app-listed-0", 50001, "elarni-direct"),
+			fromPort("elarni-per-app-listed-1", 50002, "elarni-direct"),
+			fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+		},
+	}
+	f := newOpenFixture(t)
+	common.Must(f.router.ReloadRules(initialCfg, false))
+	common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 1, BlockTag: "elarni-block",
+		Groups: []router.PolicyGroupConfig{{Balancer: "g1", Member: "elarni-app-0", Members: []string{"elarni-app-0"}}},
+	}))
+
+	dispatchSniffing := func(port net.Port) (*heldOpen, *blockingSniffReader) {
+		ctx := c.ContextWithID(baseCtx, session.NewID())
+		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)})
+		ctx = session.ContextWithContent(ctx, &session.Content{
+			SniffingRequest: session.SniffingRequest{
+				Enabled:                        true,
+				RouteOnly:                      true,
+				OverrideDestinationForProtocol: []string{"http", "tls"},
+			},
+		})
+		uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
+		downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
+		blocker := &blockingSniffReader{
+			TimeoutReader: uplinkReader,
+			entered:       make(chan struct{}),
+			release:       make(chan struct{}),
+		}
+		held := &heldOpen{returned: make(chan struct{}), app: uplinkWriter, replies: downlinkReader}
+		go func() {
+			defer close(held.returned)
+			_ = f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: blocker, Writer: downlinkWriter})
+		}()
+		return held, blocker
+	}
+
+	// Sub-case 1: per-app Direct -> Block reload runs during sniffing (before d.open registration).
+	held, blocker := dispatchSniffing(50001)
+	select {
+	case <-blocker.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sniffing reader was never entered")
+	}
+
+	blockedCfg := &router.Config{
+		BalancingRule: []*router.BalancingRule{{Tag: "g1", OutboundSelector: []string{"none"}}},
+		Rule: []*router.RoutingRule{
+			fromPort("elarni-per-app-listed-0", 50001, "elarni-block"),
+			fromPort("elarni-per-app-listed-1", 50002, "elarni-direct"),
+			fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+		},
+	}
+	common.Must(f.router.ReloadRules(blockedCfg, false))
+	if ended := f.d.CloseMovedPerAppConnections(); ended != 0 {
+		t.Fatalf("CloseMovedPerAppConnections ended %d connections while sniffing, want 0", ended)
+	}
+	common.Must(held.app.WriteMultiBuffer(buf.MergeBytes(nil, []byte("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"))))
+	close(blocker.release)
+
+	select {
+	case opened := <-f.opened:
+		t.Fatalf("connection blocked during sniffing still reached old outbound %q", session.OutboundsFromContext(opened.ctx)[0].Tag)
+	case <-held.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked sniffing dispatch did not return")
+	}
+	if _, err := held.replies.ReadMultiBufferTimeout(5 * time.Second); err == nil || err == buf.ErrReadTimeout {
+		t.Fatalf("blocked sniffing flow's replies were not cut: %v", err)
+	}
+	if n := f.tracked(); n != 0 {
+		t.Fatalf("%d connections tracked after blocked sniffing flow, want 0", n)
+	}
+
+	// Sub-case 2: reload changing only an unrelated app during sniffing lets port 50002 proceed to elarni-direct.
+	held2, blocker2 := dispatchSniffing(50002)
+	select {
+	case <-blocker2.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second sniffing reader was never entered")
+	}
+	unrelatedCfg := &router.Config{
+		BalancingRule: []*router.BalancingRule{{Tag: "g1", OutboundSelector: []string{"none"}}},
+		Rule: []*router.RoutingRule{
+			fromPort("elarni-per-app-listed-0", 50001, "elarni-app-0"),
+			fromPort("elarni-per-app-listed-1", 50002, "elarni-direct"),
+			fromInbound("elarni-per-app-other", "elarni-tun", "elarni-app-0"),
+		},
+	}
+	common.Must(f.router.ReloadRules(unrelatedCfg, false))
+	if ended := f.d.CloseMovedPerAppConnections(); ended != 0 {
+		t.Fatalf("CloseMovedPerAppConnections ended %d connections, want 0", ended)
+	}
+	common.Must(held2.app.WriteMultiBuffer(buf.MergeBytes(nil, []byte("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"))))
+	close(blocker2.release)
+
+	select {
+	case held2.outbound = <-f.opened:
+		if got := session.OutboundsFromContext(held2.outbound.ctx)[0].Tag; got != "elarni-direct" {
+			t.Fatalf("unchanged sniffing flow routed to %q, want elarni-direct", got)
+		}
+	case <-held2.returned:
+		t.Fatal("unrelated reload during sniffing ended an unchanged connection")
+	case <-time.After(5 * time.Second):
+		t.Fatal("unchanged sniffing flow never reached outbound")
+	}
+	t.Cleanup(func() {
+		common.Interrupt(held2.app)
+		common.Interrupt(held2.replies)
+		<-held2.returned
+	})
 }

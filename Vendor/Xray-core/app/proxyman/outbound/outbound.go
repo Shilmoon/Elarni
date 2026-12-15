@@ -25,6 +25,48 @@ type Manager struct {
 	// Elarni: Select reads the cache outside the lock that AddHandler and RemoveHandler replace
 	// it under, for every connection a balancer routes.
 	tagsCache atomic.Pointer[sync.Map]
+	// Elarni: listeners notified strictly outside m.access after AddHandler, RemoveHandler, or Close.
+	listenersMu  sync.Mutex
+	nextListener uint64
+	listeners    map[uint64]func()
+}
+
+// AddHandlerChangeListener registers fn to be invoked after AddHandler, RemoveHandler, or Close
+// updates the manager's handlers (Elarni: automatic policy availability reconciliation). Callbacks
+// always run after m.access and m.listenersMu are released. The returned function unregisters fn.
+func (m *Manager) AddHandlerChangeListener(fn func()) func() {
+	if fn == nil {
+		return func() {}
+	}
+	m.listenersMu.Lock()
+	if m.listeners == nil {
+		m.listeners = make(map[uint64]func())
+	}
+	m.nextListener++
+	id := m.nextListener
+	m.listeners[id] = fn
+	m.listenersMu.Unlock()
+	return func() {
+		m.listenersMu.Lock()
+		delete(m.listeners, id)
+		m.listenersMu.Unlock()
+	}
+}
+
+func (m *Manager) notifyHandlerChange() {
+	m.listenersMu.Lock()
+	if len(m.listeners) == 0 {
+		m.listenersMu.Unlock()
+		return
+	}
+	fns := make([]func(), 0, len(m.listeners))
+	for _, fn := range m.listeners {
+		fns = append(fns, fn)
+	}
+	m.listenersMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
 }
 
 // New creates a new Manager.
@@ -78,6 +120,8 @@ func (m *Manager) Close() error {
 	m.tagsCache.Store(&sync.Map{})
 	m.access.Unlock()
 
+	m.notifyHandlerChange()
+
 	// Close handlers outside m.access so workers shutting down (e.g. VLESS testpre with dialerProxy)
 	// cannot deadlock waiting on Manager.GetHandler's read lock.
 	var errs []error
@@ -111,30 +155,36 @@ func (m *Manager) GetHandler(tag string) outbound.Handler {
 
 // AddHandler implements outbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) error {
-	m.access.Lock()
-	defer m.access.Unlock()
+	added, err := func() (bool, error) {
+		m.access.Lock()
+		defer m.access.Unlock()
 
-	m.tagsCache.Store(&sync.Map{})
+		m.tagsCache.Store(&sync.Map{})
 
-	if m.defaultHandler == nil {
-		m.defaultHandler = handler
-	}
-
-	tag := handler.Tag()
-	if len(tag) > 0 {
-		if _, found := m.taggedHandler[tag]; found {
-			return errors.New("existing tag found: " + tag)
+		if m.defaultHandler == nil {
+			m.defaultHandler = handler
 		}
-		m.taggedHandler[tag] = handler
-	} else {
-		m.untaggedHandlers = append(m.untaggedHandlers, handler)
-	}
 
-	if m.running {
-		return handler.Start()
-	}
+		tag := handler.Tag()
+		if len(tag) > 0 {
+			if _, found := m.taggedHandler[tag]; found {
+				return false, errors.New("existing tag found: " + tag)
+			}
+			m.taggedHandler[tag] = handler
+		} else {
+			m.untaggedHandlers = append(m.untaggedHandlers, handler)
+		}
 
-	return nil
+		if m.running {
+			return true, handler.Start()
+		}
+
+		return true, nil
+	}()
+	if added {
+		m.notifyHandlerChange()
+	}
+	return err
 }
 
 // RemoveHandler implements outbound.Manager.
@@ -142,16 +192,18 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	if tag == "" {
 		return common.ErrNoClue
 	}
-	m.access.Lock()
-	defer m.access.Unlock()
+	func() {
+		m.access.Lock()
+		defer m.access.Unlock()
 
-	m.tagsCache.Store(&sync.Map{})
+		m.tagsCache.Store(&sync.Map{})
 
-	delete(m.taggedHandler, tag)
-	if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
-		m.defaultHandler = nil
-	}
-
+		delete(m.taggedHandler, tag)
+		if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
+			m.defaultHandler = nil
+		}
+	}()
+	m.notifyHandlerChange()
 	return nil
 }
 

@@ -44,8 +44,14 @@ type Router struct {
 	lastGroupGen map[string]uint64
 	// Elarni: true once Init finishes its initial ReloadRules, under mu.
 	initialized bool
+	// Elarni: unregisters the outbound handler change listener installed in Init, under mu.
+	unregisterHandlerListener func()
 	// Elarni: a rule of some set matches processes.
 	processRules atomic.Bool
+}
+
+type handlerChangeNotifier interface {
+	AddHandlerChangeListener(fn func()) func()
 }
 
 // holdOwnerPrefetch keeps the socket-owner prefetch on while rules match processes. Holds r.mu.
@@ -106,15 +112,27 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	r.rules.Store(new([]*Rule))
+	emptyRules := []*Rule{}
+	r.rules.Store(&emptyRules)
 	r.balancers.Store(&map[string]*Balancer{})
-	r.state.Store(&routerState{})
+	r.state.Store(&routerState{ownRules: emptyRules})
 	if err := r.ReloadRules(config, false); err != nil {
 		return err
 	}
+	var unregister func()
+	if notifier, ok := ohm.(handlerChangeNotifier); ok {
+		unregister = notifier.AddHandlerChangeListener(func() {
+			_, _ = r.ReconcilePolicyAvailability()
+		})
+	}
 	r.mu.Lock()
+	oldUnregister := r.unregisterHandlerListener
+	r.unregisterHandlerListener = unregister
 	r.initialized = true
 	r.mu.Unlock()
+	if oldUnregister != nil {
+		oldUnregister()
+	}
 	return nil
 }
 
@@ -246,7 +264,11 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 // each rule set). A balancer that takes the place of one of oldBalancers keeps its override; with
 // shouldAppend the new rules follow oldRules, beside oldBalancers. Holds r.mu.
 func (r *Router) build(config *Config, oldRules []*Rule, oldBalancers map[string]*Balancer, shouldAppend bool) ([]*Rule, map[string]*Balancer, error) {
-	var newRules []*Rule
+	capHint := len(config.Rule)
+	if shouldAppend {
+		capHint += len(oldRules)
+	}
+	newRules := make([]*Rule, 0, capHint)
 	newBalancers := make(map[string]*Balancer)
 	existTags := make(map[string]bool, len(oldRules)+len(config.Rule))
 	if shouldAppend {
@@ -539,9 +561,14 @@ func (r *Router) Close() error {
 		r.script.close()
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	unregister := r.unregisterHandlerListener
+	r.unregisterHandlerListener = nil
 	closeWebhooks(r.everyRule())
 	r.holdOwnerPrefetch(nil)
+	r.mu.Unlock()
+	if unregister != nil {
+		unregister()
+	}
 	return nil
 }
 

@@ -434,6 +434,9 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
+	// Elarni: read before pinning the router snapshot, so a per-app rule reload that runs during
+	// sniffing or before registration is always caught by dispatchTracked's generation recheck.
+	generation := d.generation.Load()
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -452,7 +455,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	sniffingRequest := content.SniffingRequest
 	inbound, outbound := d.getLink(ctx)
 	if !sniffingRequest.Enabled {
-		go d.routedDispatch(ctx, outbound, destination)
+		go d.routedDispatchAt(ctx, outbound, destination, generation)
 	} else {
 		go func() {
 			cReader := &cachedReader{
@@ -486,7 +489,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 			} else if err != nil {
 				destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 			}
-			d.routedDispatch(ctx, outbound, destination)
+			d.routedDispatchAt(ctx, outbound, destination, generation)
 		}()
 	}
 	return inbound, nil
@@ -497,6 +500,9 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
+	// Elarni: read before pinning the router snapshot, so a per-app rule reload that runs during
+	// sniffing or before registration is always caught by dispatchTracked's generation recheck.
+	generation := d.generation.Load()
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -514,7 +520,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
-		d.routedDispatch(ctx, outbound, destination)
+		d.routedDispatchAt(ctx, outbound, destination, generation)
 	} else {
 		cReader := &cachedReader{
 			reader: outbound.Reader.(buf.TimeoutReader),
@@ -547,7 +553,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		} else if err != nil {
 			destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 		}
-		d.routedDispatch(ctx, outbound, destination)
+		d.routedDispatchAt(ctx, outbound, destination, generation)
 	}
 
 	return nil
@@ -621,6 +627,10 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 }
 
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+	d.routedDispatchAt(ctx, link, destination, d.generation.Load())
+}
+
+func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transport.Link, destination net.Destination, generation uint64) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 
@@ -630,8 +640,6 @@ func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.
 	inTag := routingLink.GetInboundTag()
 	isPickRoute := 0
 	ruleTag := ""
-	// Elarni: read before the rules are, so that a change of them that comes in between is seen.
-	generation := d.generation.Load()
 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {

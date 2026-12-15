@@ -918,13 +918,14 @@ func TestFirstRecoverySelectDoesNotMutatePinnedPolicyOnlyFlow(t *testing.T) {
 	}
 }
 
-// Finding 4 regression: missing handlers when r.ohm != nil always fail closed (even on an empty
-// outbound.Manager); ReconcilePolicyAvailability advances groupGeneration, policySequence, and
-// routeGeneration while keeping PolicySelection().EffectiveTag, GetOverrideTarget, and PickRoute
-// coherent; re-adding a removed outbound cannot silently restore it under the same generation.
+// Finding 4 + Round 2 Finding 3 regression: missing handlers when r.ohm != nil always fail closed
+// (even on an empty outbound.Manager); AddHandler, RemoveHandler, and Close on outbound.Manager
+// automatically notify Router to reconcile policy availability and publish F5 generations without
+// any manual ReconcilePolicyAvailability() call; Router.Close unregisters its listener; concurrent
+// handler mutations and policy switches/picks never deadlock or race.
 func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testing.T) {
 	// Strict empty-ohm check: with r.ohm != nil and zero handlers registered, a selected member is
-	// missing and must fail closed to blockTag.
+	// missing and must fail closed to blockTag; adding the handler automatically restores it.
 	emptyOhm, err := outbound.New(context.Background(), nil)
 	common.Must(err)
 	emptyRouter := new(Router)
@@ -934,12 +935,20 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 		Revision: 1, BlockTag: "elarni-policy-block",
 		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "node-a", Members: []string{"node-a"}}},
 	}))
-	if sel, _ := emptyRouter.PolicySelection("g1"); sel.EffectiveTag != "elarni-policy-block" {
-		t.Fatalf("empty-ohm PolicySelection.EffectiveTag = %q, want elarni-policy-block", sel.EffectiveTag)
+	if sel, _ := emptyRouter.PolicySelection("g1"); sel.EffectiveTag != "elarni-policy-block" || sel.Generation != 1 {
+		t.Fatalf("empty-ohm PolicySelection = %+v, want EffectiveTag=elarni-policy-block gen=1", sel)
 	}
 	assertRoutes(t, emptyRouter, nil, map[string]string{"g1.test": "elarni-policy-block"})
+	common.Must(emptyOhm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "node-a"}))
+	if sel, _ := emptyRouter.PolicySelection("g1"); sel.EffectiveTag != "node-a" || sel.Generation != 2 ||
+		emptyRouter.PolicySequence() != 2 || emptyRouter.RouteGeneration() != 2 || emptyRouter.RecoverySequence() != 0 {
+		t.Fatalf("empty-ohm auto-restore after AddHandler = %+v pol=%d route=%d rec=%d",
+			sel, emptyRouter.PolicySequence(), emptyRouter.RouteGeneration(), emptyRouter.RecoverySequence())
+	}
+	assertRoutes(t, emptyRouter, nil, map[string]string{"g1.test": "node-a"})
 
-	// Availability loss + re-addition lifecycle on a populated outbound.Manager.
+	// Availability loss + re-addition + Close lifecycle on a populated outbound.Manager, verified
+	// immediately after each outbound.Manager call WITHOUT any manual ReconcilePolicyAvailability().
 	ohm, err := outbound.New(context.Background(), nil)
 	common.Must(err)
 	for _, tag := range []string{"freedom", "elarni-policy-block", "node-a", "node-b", "k1"} {
@@ -959,49 +968,117 @@ func TestPolicyAvailabilityTransitionsAdvanceF5CountersAndStayCoherent(t *testin
 	}))
 	assertRoutes(t, r, nil, map[string]string{"g1.test": "node-b", "g2.test": "k1"})
 
-	// Remove node-b: immediate fail-closed on PickRoute & GetOverrideTarget, then ReconcilePolicyAvailability
-	// advances g1 generation (1->2), policySequence (1->2), and routeGeneration (1->2), leaving g2 & recovery untouched.
+	// Remove node-b: automatic notification immediately publishes g1 unavailable (gen 1->2),
+	// policySequence (1->2), routeGeneration (1->2), leaving g2, recoverySequence, and DNS untouched.
 	common.Must(ohm.RemoveHandler(context.Background(), "node-b"))
-	assertRoutes(t, r, nil, map[string]string{"g1.test": "elarni-policy-block"})
-	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "elarni-policy-block" {
-		t.Fatalf("GetOverrideTarget(g1) after handler removal = (%q, %v), want elarni-policy-block", got, err)
-	}
-	afterLoss := common.Must2(r.ReconcilePolicyAvailability())
-	g1Loss, _ := afterLoss.PolicySelection("g1")
-	g2Loss, _ := afterLoss.PolicySelection("g2")
+	g1Loss, _ := r.PolicySelection("g1")
+	g2Loss, _ := r.PolicySelection("g2")
 	if g1Loss.Member != "node-b" || g1Loss.EffectiveTag != "elarni-policy-block" || g1Loss.Generation != 2 ||
-		g2Loss.Generation != 1 || afterLoss.PolicySequence() != 2 || afterLoss.RouteGeneration() != 2 ||
-		afterLoss.RecoverySequence() != 0 || own.moves() != 0 {
-		t.Fatalf("unexpected state after availability loss: g1=%+v g2=%+v pol=%d route=%d rec=%d dns=%d",
-			g1Loss, g2Loss, afterLoss.PolicySequence(), afterLoss.RouteGeneration(), afterLoss.RecoverySequence(), own.moves())
+		g2Loss.EffectiveTag != "k1" || g2Loss.Generation != 1 || r.PolicySequence() != 2 || r.RouteGeneration() != 2 ||
+		r.RecoverySequence() != 0 || own.moves() != 0 {
+		t.Fatalf("unexpected state immediately after RemoveHandler: g1=%+v g2=%+v pol=%d route=%d rec=%d dns=%d",
+			g1Loss, g2Loss, r.PolicySequence(), r.RouteGeneration(), r.RecoverySequence(), own.moves())
 	}
-	// Repeating ReconcilePolicyAvailability is a no-op.
+	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "elarni-policy-block" {
+		t.Fatalf("GetOverrideTarget(g1) after RemoveHandler = (%q, %v), want elarni-policy-block", got, err)
+	}
+	routeLoss := common.Must2(r.PickRoute(domainContext("g1.test", nil)))
+	if pr := routeLoss.(routing.PolicyRoute); routeLoss.GetOutboundTag() != "elarni-policy-block" ||
+		pr.GroupGeneration() != 2 || pr.RouteGeneration() != 2 {
+		t.Fatalf("PickRoute(g1.test) after RemoveHandler = tag=%q groupGen=%d routeGen=%d",
+			routeLoss.GetOutboundTag(), pr.GroupGeneration(), pr.RouteGeneration())
+	}
+	assertRoutes(t, r, nil, map[string]string{"g2.test": "k1"})
+	// Manual ReconcilePolicyAvailability after automatic reconciliation is an idempotent no-op.
 	if same := common.Must2(r.ReconcilePolicyAvailability()); same.RouteGeneration() != 2 || same.PolicySequence() != 2 {
 		t.Fatalf("idempotent ReconcilePolicyAvailability advanced counters: pol=%d route=%d", same.PolicySequence(), same.RouteGeneration())
 	}
 
-	// Re-adding node-b WITHOUT reconciling MUST NOT silently restore node-b under generation 2.
+	// Re-add node-b: automatic notification immediately restores node-b and advances g1 generation
+	// (2->3), policySequence (2->3), and routeGeneration (2->3) without manual reconcile.
 	common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "node-b"}))
-	assertRoutes(t, r, nil, map[string]string{"g1.test": "elarni-policy-block"})
-	if sel, _ := r.PolicySelection("g1"); sel.EffectiveTag != "elarni-policy-block" || sel.Generation != 2 {
-		t.Fatalf("re-added handler silently changed status: %+v", sel)
+	g1Restored, _ := r.PolicySelection("g1")
+	g2Restored, _ := r.PolicySelection("g2")
+	if g1Restored.Member != "node-b" || g1Restored.EffectiveTag != "node-b" || g1Restored.Generation != 3 ||
+		g2Restored.Generation != 1 || r.PolicySequence() != 3 || r.RouteGeneration() != 3 ||
+		r.RecoverySequence() != 0 || own.moves() != 0 {
+		t.Fatalf("unexpected state immediately after AddHandler: g1=%+v g2=%+v pol=%d route=%d rec=%d dns=%d",
+			g1Restored, g2Restored, r.PolicySequence(), r.RouteGeneration(), r.RecoverySequence(), own.moves())
 	}
-	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "elarni-policy-block" {
-		t.Fatalf("re-added handler silently changed GetOverrideTarget: (%q, %v)", got, err)
+	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "node-b" {
+		t.Fatalf("GetOverrideTarget(g1) after AddHandler = (%q, %v), want node-b", got, err)
+	}
+	routeRestored := common.Must2(r.PickRoute(domainContext("g1.test", nil)))
+	if pr := routeRestored.(routing.PolicyRoute); routeRestored.GetOutboundTag() != "node-b" ||
+		pr.GroupGeneration() != 3 || pr.RouteGeneration() != 3 {
+		t.Fatalf("PickRoute(g1.test) after AddHandler = tag=%q groupGen=%d routeGen=%d",
+			routeRestored.GetOutboundTag(), pr.GroupGeneration(), pr.RouteGeneration())
 	}
 
-	// Explicit ReconcilePolicyAvailability restores node-b and advances g1 generation (2->3), policySeq (2->3), routeGen (2->3).
-	afterRestore := common.Must2(r.ReconcilePolicyAvailability())
-	g1Restored, _ := afterRestore.PolicySelection("g1")
-	g2Restored, _ := afterRestore.PolicySelection("g2")
-	if g1Restored.EffectiveTag != "node-b" || g1Restored.Generation != 3 || g2Restored.Generation != 1 ||
-		afterRestore.PolicySequence() != 3 || afterRestore.RouteGeneration() != 3 || afterRestore.RecoverySequence() != 0 || own.moves() != 0 {
-		t.Fatalf("unexpected state after availability restore: g1=%+v g2=%+v pol=%d route=%d rec=%d dns=%d",
-			g1Restored, g2Restored, afterRestore.PolicySequence(), afterRestore.RouteGeneration(), afterRestore.RecoverySequence(), own.moves())
+	// Concurrent handler add/remove + policy switches + PickRoute under -race must never deadlock.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 40 {
+			_ = ohm.RemoveHandler(context.Background(), "node-b")
+			_ = ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "node-b"})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 40 {
+			member := "node-a"
+			if i%2 == 0 {
+				member = "node-b"
+			}
+			_, _ = r.SelectPolicyGroup("g1", member)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 80 {
+			_, _ = r.PickRoute(domainContext("g1.test", nil))
+			_, _ = r.GetOverrideTarget("g1")
+			_, _ = r.PolicySelection("g1")
+		}
+	}()
+	wg.Wait()
+	// Stabilize g1 on node-b and verify ohm.Close() automatically marks both groups unavailable.
+	common.Must2(r.SelectPolicyGroup("g1", "node-b"))
+	polBeforeClose := r.PolicySequence()
+	routeBeforeClose := r.RouteGeneration()
+	g1BeforeClose, _ := r.GroupGeneration("g1")
+	g2BeforeClose, _ := r.GroupGeneration("g2")
+	common.Must(ohm.Close())
+	g1Closed, _ := r.PolicySelection("g1")
+	g2Closed, _ := r.PolicySelection("g2")
+	if g1Closed.EffectiveTag != "elarni-policy-block" || g1Closed.Generation != g1BeforeClose+1 ||
+		g2Closed.EffectiveTag != "elarni-policy-block" || g2Closed.Generation != g2BeforeClose+1 ||
+		r.PolicySequence() != polBeforeClose+1 || r.RouteGeneration() != routeBeforeClose+1 ||
+		r.RecoverySequence() != 0 || own.moves() != 0 {
+		t.Fatalf("unexpected state after ohm.Close(): g1=%+v g2=%+v pol=%d/%d route=%d/%d rec=%d dns=%d",
+			g1Closed, g2Closed, r.PolicySequence(), polBeforeClose, r.RouteGeneration(), routeBeforeClose, r.RecoverySequence(), own.moves())
 	}
-	assertRoutes(t, r, nil, map[string]string{"g1.test": "node-b", "g2.test": "k1"})
-	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "node-b" {
-		t.Fatalf("GetOverrideTarget(g1) after restore = (%q, %v), want node-b", got, err)
+
+	// Router.Close unregisters its handler listener from outbound.Manager.
+	ohm2, err := outbound.New(context.Background(), nil)
+	common.Must(err)
+	for _, tag := range []string{"elarni-policy-block", "node-b"} {
+		common.Must(ohm2.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
+	}
+	r2 := new(Router)
+	common.Must(r2.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "elarni-policy-block"), &setDNS{answer: "10.0.0.1"}, ohm2, nil))
+	common.Must2(r2.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "node-b", Members: []string{"node-b"}}},
+	}))
+	polAtClose, routeAtClose := r2.PolicySequence(), r2.RouteGeneration()
+	common.Must(r2.Close())
+	common.Must(ohm2.RemoveHandler(context.Background(), "node-b"))
+	if r2.PolicySequence() != polAtClose || r2.RouteGeneration() != routeAtClose {
+		t.Fatalf("closed router listener still fired: pol=%d->%d route=%d->%d",
+			polAtClose, r2.PolicySequence(), routeAtClose, r2.RouteGeneration())
 	}
 }
 
@@ -1114,4 +1191,93 @@ func TestSingleAtomicPublicationKeepsRouteGenAndRuleSetRepinCoherent(t *testing.
 		t.FailNow()
 	}
 	assertCoherentState("final")
+}
+
+// Round 2 Finding 1 regression: a valid config with balancers and zero routing rules captures an
+// authoritative empty rule slice in pinned snapshots; reloading to populate rules and update
+// policy selections must NOT cause a paused or pinned PickRoute to fall back to the new rules.
+func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
+	ohm, err := outbound.New(context.Background(), nil)
+	common.Must(err)
+	for _, tag := range []string{"elarni-policy-block", "m1", "m2"} {
+		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
+	}
+	emptyConfig := &Config{
+		DomainStrategy: Config_AsIs,
+		BalancingRule: []*BalancingRule{
+			{Tag: "servers", OutboundSelector: []string{"none"}},
+			{Tag: "g1", OutboundSelector: []string{"none"}},
+		},
+		Rule: nil,
+	}
+	r := new(Router)
+	common.Must(r.Init(context.Background(), emptyConfig, &setDNS{answer: "10.0.0.1"}, ohm, nil))
+	t.Cleanup(func() { _ = r.Close() })
+
+	// Policy-only pin on the empty rule set: g1 -> m1, zero rules.
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "m1", Members: []string{"m1", "m2"}}},
+	}))
+	pinnedEmpty := routing.PinnedFromContext(r.Pin(context.Background()))
+	if pinnedEmpty == nil {
+		t.Fatal("policy-only pin on empty rule set returned nil")
+	}
+
+	// Pause a PickRoute that has pinned the empty rule set right before rule evaluation.
+	began, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	decisionPinned = func() { once.Do(func() { close(began); <-release }) }
+	t.Cleanup(func() { decisionPinned = nil })
+
+	type routeResult struct {
+		route routing.Route
+		err   error
+	}
+	pausedDone := make(chan routeResult, 1)
+	go func() {
+		route, err := r.PickRoute(domainContext("g1.test", pinnedEmpty))
+		pausedDone <- routeResult{route: route, err: err}
+	}()
+	<-began
+
+	// Reload while paused: populate a rule g1.test -> g1 and switch g1 from m1 to m2.
+	dom, err := geodata.ParseDomainRules([]string{"g1.test"}, geodata.Domain_Full)
+	common.Must(err)
+	populatedConfig := &Config{
+		DomainStrategy: Config_AsIs,
+		BalancingRule: []*BalancingRule{
+			{Tag: "servers", OutboundSelector: []string{"none"}},
+			{Tag: "g1", OutboundSelector: []string{"none"}},
+		},
+		Rule: []*RoutingRule{{
+			RuleTag:   "rule-g1",
+			Domain:    dom,
+			TargetTag: &RoutingRule_BalancingTag{BalancingTag: "g1"},
+		}},
+	}
+	common.Must(r.ReloadRuleSetsWithPolicy(populatedConfig, nil, &PolicyConfig{
+		Revision: 2, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "m2", Members: []string{"m1", "m2"}}},
+	}))
+
+	// Release paused PickRoute: must evaluate the pinned empty rule set (ErrNoClue), never mixing
+	// the new g1.test -> g1 rule with the old m1 selection.
+	close(release)
+	res := <-pausedDone
+	if res.err != common.ErrNoClue || res.route != nil {
+		t.Fatalf("paused PickRoute on pinned empty rule set = (%v, %v), want (nil, ErrNoClue)", res.route, res.err)
+	}
+	// A subsequent PickRoute with the same empty pin also stays frozen to the empty rule set.
+	if route, err := r.PickRoute(domainContext("g1.test", pinnedEmpty)); err != common.ErrNoClue || route != nil {
+		t.Fatalf("PickRoute with old empty pin = (%v, %v), want (nil, ErrNoClue)", route, err)
+	}
+	// MatchRoute intentionally evaluates the rule set's current rules while keeping the pinned
+	// selection (open_connections.go recheck semantics).
+	matched := common.Must2(r.MatchRoute(domainContext("g1.test", pinnedEmpty)))
+	if matched.GetOutboundTag() != "m1" {
+		t.Fatalf("MatchRoute with old empty pin = %q, want m1", matched.GetOutboundTag())
+	}
+	// New unpinned PickRoute sees rev 2 rules and rev 2 selection (m2).
+	assertRoutes(t, r, nil, map[string]string{"g1.test": "m2"})
 }
