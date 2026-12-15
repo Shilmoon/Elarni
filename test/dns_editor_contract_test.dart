@@ -296,7 +296,14 @@ void main() {
           if (uiGuarded || issue == 'invalidSystemName') {
             expect(res.uiBlocked, isTrue);
             if (!uiGuarded) expect(res.saved, isNull);
-            final rows = [for (final r in readDnsLookups(initial).rows) r.toJson()];
+            final rows = <Map<String, Object?>>[
+              for (final role in ['Remote', 'Domestic'])
+                {
+                  'Type': initial['${role}DNSType'],
+                  if ('${initial['${role}DNSDomain'] ?? ''}'.isNotEmpty) 'Url': initial['${role}DNSDomain'],
+                  if ('${initial['${role}DNSIP'] ?? ''}'.isNotEmpty) 'IP': initial['${role}DNSIP'],
+                },
+            ];
             final invalid = _clone(initial)..['DnsLookups'] = {
               'Version': 1,
               'Resolvers': issue == 'noGeneral' ? [for (final r in rows) {...r, 'Domains': <String>[]}] : rows,
