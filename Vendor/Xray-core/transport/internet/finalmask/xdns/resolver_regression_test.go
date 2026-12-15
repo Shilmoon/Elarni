@@ -265,6 +265,72 @@ func TestUDPResolverCloseDoesNotWaitForARedial(t *testing.T) {
 	}
 }
 
+// The client's Close waited for a redial that one of its sends was in: for the poll loop's, which Close
+// joins, with the write behind it. The wait of a send for a redial ends with the resolver now.
+func TestClientCloseDoesNotWaitForAUDPRedial(t *testing.T) {
+	for _, owner := range []string{"a write", "the poll loop"} {
+		t.Run("of "+owner, func(t *testing.T) {
+			first, second := newNotedPacketConn(), newNotedPacketConn()
+			dest := &gonet.UDPAddr{IP: gonet.IPv4(192, 0, 2, 53), Port: 53}
+			dialing, release := make(chan struct{}), make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(free)
+			var dials atomic.Int32
+			dialer := &finalmask.Dialer{DialUDP: func(net.Destination) (net.Conn, error) {
+				if dials.Add(1) == 1 {
+					return &net.PacketConnWrapper{PacketConn: first, Dest: dest}, nil
+				}
+				close(dialing)
+				<-release
+				return &net.PacketConnWrapper{PacketConn: second, Dest: dest}, nil
+			}}
+			resolver, err := NewUDPResolver(&ResolverProto{Type: "udp", Addr: dest.String()}, dialer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			domain, err := NewDomain("t.example.com", 255, 63, []uint16{TypeTXT}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := newClient([]*Domain{domain}, []Resolver{resolver}, 0)
+			first.die(t)
+			wrote := make(chan error, 1)
+			if owner == "a write" {
+				go func() {
+					_, err := c.WriteTo([]byte("ping"), nil)
+					wrote <- err
+				}()
+			} else {
+				// the poll loop starts on the first wakeup and sends on the second
+				wrote <- io.ErrClosedPipe
+				c.poolCh <- struct{}{}
+				c.poolCh <- struct{}{}
+			}
+			await(t, dialing, "a send on a dead socket did not redial")
+
+			closed := make(chan struct{})
+			go func() {
+				c.Close()
+				close(closed)
+			}()
+			await(t, closed, "Close waits for the redial")
+			select {
+			case err := <-wrote:
+				if err != io.ErrClosedPipe {
+					t.Fatalf("the write in the redial returned %v, want %v", err, io.ErrClosedPipe)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the write waits for the redial after Close")
+			}
+			free()
+			await(t, second.closed, "the socket of a redial that ended after Close is still open")
+			if second.reads.Load() != 0 || len(second.wrote) != 0 {
+				t.Errorf("the socket of a redial that ended after Close was read %d times and written %d times", second.reads.Load(), len(second.wrote))
+			}
+		})
+	}
+}
+
 // A send on a dead socket dials a new one and goes out on it, to the address of the new dial. The receive
 // loop of the client asks for the address meanwhile, with no lock of its own.
 func TestUDPResolverRedialsADeadSocket(t *testing.T) {
