@@ -1,10 +1,16 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:elarni/elarni_widgets.dart' show ElarniSwitch, ElarniSwitchTile, SegmentSwitch;
 import 'package:elarni/routing_dns_lookups.dart';
-import 'package:elarni/routing_editor.dart' show customDnsFields;
-import 'package:elarni/routing_rules_editor.dart' show describeChanges, validIpTarget;
+import 'package:elarni/routing_editor.dart' show RoutingEditor, customDnsFields;
+import 'package:elarni/routing_explain.dart';
+import 'package:elarni/routing_rules_editor.dart' show RuleChip;
+import 'package:elarni/strings.dart' show l10n;
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'support/routing_explain_fixture.dart';
 
 Map<String, dynamic> _clone(Map<String, dynamic> v) =>
     Map<String, dynamic>.from(jsonDecode(jsonEncode(v)) as Map);
@@ -19,246 +25,207 @@ Map<String, Object?> _draftJson(List<DnsLookupRow> rows, List<String>? system, b
   'domesticDomainsAbsent': absent,
 };
 
-/// Mirrors `lib/routing_editor.dart`'s `_load`, `_keepPlaced`, `_compose`,
-/// `_dnsProblem`, undo (`describeChanges`), and Custom DNS projection.
-final class _EditorHarness {
-  _EditorHarness(Map<String, dynamic> initial) {
-    _load(_clone(initial));
-    _baseline = compose();
-  }
+String? _keyStr(Widget w) => w.key is ValueKey<String> ? (w.key! as ValueKey<String>).value : null;
+Finder _byKey(String p, [String s = '']) => find.byWidgetPredicate((w) => _keyStr(w)?.startsWith(p) == true && _keyStr(w)!.endsWith(s));
 
-  static const _ruleLists = ['DirectSites', 'DirectIp', 'ProxySites', 'ProxyIp', 'BlockSites', 'BlockIp'];
-  static const _aliases = ['RemoteDNSIp', 'RemoteDns', 'DomesticDNSIp', 'DomesticDns', 'FakeDns'];
-  static final _ipChars = RegExp(r'^[0-9A-Fa-f:.]+$');
+Object? _remapIds(Object? v, Map<String, String> map) => switch (v) {
+  final String s => map[s] ?? s,
+  final List l => [for (final item in l) _remapIds(item, map)],
+  final Map m => {for (final e in m.entries) e.key: _remapIds(e.value, map)},
+  _ => v,
+};
 
-  late Map<String, dynamic> _profile, _baseline;
-  Map<String, dynamic>? _checkpoint;
-  final List<DnsLookupRow> _rows = [];
-  final List<List<String>> _stash = [];
-  List<String>? _system;
-  bool _domesticDomainsAbsent = false;
-  List<Map<String, dynamic>> _sources = [];
-  List<(String, String)> _hosts = [];
-
-  void _load(Map<String, dynamic> profile) {
-    _profile = _clone(profile);
-    _sources = [
-      if (_profile['ManagedSources'] case final List items)
-        for (final item in items)
-          if (item is Map) Map<String, dynamic>.from(item),
-    ];
-    _hosts = [
-      if (_profile['DnsHosts'] case final Map hosts)
-        for (final e in hosts.entries) ('${e.key}', '${e.value}'),
-    ];
-    _profile['FakeDNS'] ??= _profile['FakeDns'] ?? 'false';
-    _profile['UseChunkFiles'] ??= 'true';
-    final dns = readDnsLookups(_profile);
-    _rows
-      ..clear()
-      ..addAll(dns.rows.map((r) => DnsLookupRow(
-        type: r.type, url: r.url, ip: r.ip, domains: r.domains?.toSet().toList(), lists: [...r.lists],
-      )));
-    _stash
-      ..clear()
-      ..addAll(List.generate(_rows.length, (_) => <String>[]));
-    _system = dns.system == null ? null : [...dns.system!];
-    _domesticDomainsAbsent = dns.domesticDomainsAbsent;
-  }
-
-  List<String> _dnsIds() => [
-    for (final s in _sources)
-      if (s['destination'] == 'dns' && s['id'] is String) s['id'] as String,
-  ];
-
-  List<DnsLookupRow> _trimmedRows() => [
-    for (final r in _rows)
-      DnsLookupRow(
-        type: r.type,
-        url: r.url.trim(),
-        ip: r.ip.trim(),
-        domains: r.domains == null ? null : [for (final s in r.domains!) if (s.trim().isNotEmpty) s.trim()].toSet().toList(),
-        lists: [...r.lists],
-      ),
-  ];
-
-  List<DnsLookupRow> placed() => placeDnsLookups(
-    DnsLookupsDraft(rows: _trimmedRows(), domesticDomainsAbsent: _domesticDomainsAbsent),
-    _dnsIds(),
-  );
-
-  void _keepPlaced() {
-    final current = placed();
-    for (var i = 0; i < _rows.length; i++) {
-      _rows[i].domains = current[i].domains;
-      _rows[i].lists = current[i].lists;
-    }
-  }
-
-  void apply(Map<String, dynamic> edit) {
-    switch (edit['op'] as String) {
-      case 'addRow':
-        _keepPlaced();
-        _rows.add(DnsLookupRow(
-          type: edit['type'] as String? ?? 'DoU', url: edit['url'] as String? ?? '', ip: edit['ip'] as String? ?? '',
-        ));
-        _stash.add([]);
-        if (edit['domains'] != null) {
-          final i = _rows.length - 1;
-          apply({'op': 'setScope', 'index': i, 'scoped': true});
-          apply({'op': 'setSites', 'index': i, 'domains': edit['domains']});
-        }
-      case 'removeRow':
-        final i = edit['index'] as int;
-        _keepPlaced();
-        _rows.removeAt(i);
-        _stash.removeAt(i);
-      case 'moveRow':
-        final i = edit['index'] as int, step = edit['step'] as int;
-        _keepPlaced();
-        _rows.insert(i + step, _rows.removeAt(i));
-        _stash.insert(i + step, _stash.removeAt(i));
-      case 'setRow':
-        final r = _rows[edit['index'] as int];
-        if (edit.containsKey('type')) r.type = edit['type'] as String?;
-        if (edit.containsKey('url')) r.url = edit['url'] as String;
-        if (edit.containsKey('ip')) r.ip = edit['ip'] as String;
-      case 'setScope':
-        final i = edit['index'] as int, scoped = edit['scoped'] as bool;
-        _keepPlaced();
-        _domesticDomainsAbsent = false;
-        if (scoped) {
-          _rows[i].domains = [..._stash[i]];
-        } else {
-          _stash[i] = [...?_rows[i].domains];
-          _rows[i].domains = null;
-          _rows[i].lists = [];
-        }
-      case 'setSites':
-        final i = edit['index'] as int, domains = _strings(edit['domains']).toSet().toList();
-        _keepPlaced();
-        _rows[i].domains = domains;
-        _stash[i] = [...domains];
-      case 'moveList':
-        final id = edit['id'] as String, to = edit['to'] as int;
-        _keepPlaced();
-        for (final r in _rows) {
-          r.lists = [...r.lists]..remove(id);
-        }
-        _rows[to].lists = [..._rows[to].lists, id];
-      case 'setSystem':
-        _system = edit['names'] == null ? null : _strings(edit['names']);
-      case 'setSources':
-        _sources = [for (final item in edit['sources'] as List) Map<String, dynamic>.from(item as Map)];
-      case 'addDnsSource':
-        _sources.add({'id': edit['id'] as String, 'url': edit['url'] as String, 'destination': 'dns', 'matchMode': 'subdomains'});
-      case 'setHosts':
-        _hosts = [for (final p in edit['hosts'] as List) ((p as List)[0] as String, p[1] as String)];
-      case 'checkpoint':
-        _checkpoint = compose();
-      case 'undoRemovedSource':
-        final host = edit['host'] as String;
-        final changes = describeChanges(_checkpoint ?? _baseline, compose());
-        _load(changes.firstWhere((c) => c.sign == '−' && c.text.contains(host)).revert());
-      case 'reload':
-        _load(compose());
-      default:
-        throw StateError('Unsupported editor op: ${edit['op']}');
-    }
-  }
-
-  Map<String, dynamic> compose() {
-    final profile = _clone(_profile);
-    for (final k in _ruleLists) {
-      profile[k] = _strings(profile[k]).map((s) => s.trim()).where((s) => s.isNotEmpty).toSet().toList();
-    }
-    if (profile.containsKey('Name')) {
-      final name = '${profile['Name'] ?? ''}'.trim();
-      profile['Name'] = name.isEmpty ? null : name;
-    }
-    for (final a in _aliases) {
-      profile.remove(a);
-    }
-    void edited(String k, Object v, {required bool empty}) {
-      if ((!empty || profile.containsKey(k)) && jsonEncode(v) != jsonEncode(profile[k])) profile[k] = v;
-    }
-
-    final sources = [for (final s in _sources) {...s, 'url': '${s['url'] ?? ''}'.trim()}];
-    edited('ManagedSources', sources, empty: sources.isEmpty);
-    final hosts = {for (final (h, a) in _hosts) h.trim(): a.trim()};
-    edited('DnsHosts', hosts, empty: hosts.isEmpty);
-    writeDnsLookups(
-      profile,
-      DnsLookupsDraft(rows: _trimmedRows(), system: _system?.toList(), domesticDomainsAbsent: _domesticDomainsAbsent),
-    );
-    return profile;
-  }
-
-  String? dnsProblem() {
-    for (final r in _rows) {
-      final ip = r.ip.trim(), type = r.type;
-      final validIp = ip.isEmpty ? type == 'DoH' : _ipChars.hasMatch(ip) && validIpTarget(ip);
-      if (!validIp || !const ['DoH', 'DoU'].contains(type)) {
-        return type == 'DoU' && ip.isEmpty ? 'blankDouIp' : 'invalidResolver';
-      }
-      if (type == 'DoH') {
-        final raw = r.url.trim(), url = Uri.tryParse(raw);
-        if (raw.isEmpty) return 'blankDohUrl';
-        if (url == null || url.scheme != 'https' || url.host.isEmpty || url.userInfo.isNotEmpty || url.hasFragment) {
-          return 'invalidResolver';
-        }
-      }
-    }
-    if (!_rows.any((r) => r.domains == null)) return 'noGeneral';
-    if (_system case final names?) {
-      if (names.isEmpty) return 'emptySystem';
-      if (names.length > maxSystemDnsNames) return 'tooManySystemNames';
-      final seen = <String>{};
-      for (final n in names) {
-        final key = dnsNameKey(n);
-        if (key == null) return 'invalidSystemName';
-        if (!seen.add(key)) return 'duplicateSystemName';
-      }
-    }
-    final seen = <String>{};
-    for (final (rawHost, rawAddr) in _hosts) {
-      final host = rawHost.trim(), addr = rawAddr.trim();
-      final imported = (_baseline['DnsHosts'] as Map?)?.containsKey(host) ?? false;
-      final key = dnsNameKey(host) ?? (imported ? host.toLowerCase() : null);
-      if (host.isEmpty || key == null) return 'invalidHost';
-      if (!seen.add(key)) return 'duplicateHost';
-      if (addr.isEmpty) return 'emptyHostAddress';
-      if (!_ipChars.hasMatch(addr) || !validIpTarget(addr)) return 'invalidHostAddress';
-    }
-    return null;
-  }
-
-  Map<String, Object?> draftJson() => _draftJson(placed(), _system, _domesticDomainsAbsent);
+Future<void> _act(WidgetTester t, Finder f, Future<void> Function() run) async {
+  await t.ensureVisible(f); await t.pumpAndSettle(); await run(); await t.pumpAndSettle();
+}
+Future<void> _tap(WidgetTester t, Finder f) => _act(t, f, () => t.tap(f));
+Future<void> _tapKey(WidgetTester t, String k) => _tap(t, find.byKey(ValueKey(k)));
+Future<void> _type(WidgetTester t, String k, String text) {
+  final f = find.byKey(ValueKey(k));
+  return _act(t, f, () => t.enterText(f, text));
+}
+Future<void> _clearKeys(WidgetTester t, String p) async {
+  while (_byKey(p).evaluate().isNotEmpty) { await _tap(t, _byKey(p).first); }
 }
 
-void _applyHelperEdit(Map<String, dynamic> profile, DnsLookupsDraft draft, Map<String, dynamic> edit) {
+Future<void> _section(WidgetTester t, int idx, String tab) async {
+  final tabs = find.byKey(const Key('routing-editor-tabs'));
+  if (tabs.evaluate().isEmpty || find.byKey(ValueKey('routing-section:$idx')).evaluate().isNotEmpty) return;
+  await _tap(t, find.descendant(of: tabs, matching: find.text(tab)));
+}
+
+List<String> _chipValues(WidgetTester t, Finder scope, String prefix) => [
+  for (final c in t.widgetList<RuleChip>(find.descendant(of: scope, matching: find.byType(RuleChip))))
+    if (_keyStr(c) case final k? when k.startsWith(prefix)) k.substring(prefix.length),
+];
+
+Future<String? Function()> _mountEditor(WidgetTester t, Map<String, dynamic> profile, {bool customDns = false}) async {
+  String? saved;
+  final explain = RoutingExplainClient(StandaloneFakeRoutingExplain(handler: editorDraftOverview));
+  await t.pumpWidget(MaterialApp(home: Scaffold(body: RoutingEditor(
+    key: UniqueKey(), json: jsonEncode(profile), explain: explain, initialSection: 1,
+    customDns: customDns, overviewSettle: Duration.zero,
+    onSave: (content) async { saved = content; return true; }, onClose: (_) {},
+  ))));
+  await t.pumpAndSettle();
+  return () => saved;
+}
+
+Future<void> _setRow(WidgetTester t, int i, Map<String, dynamic> edit) async {
+  await _section(t, 1, 'DNS');
+  final row = find.byKey(ValueKey('routing-dns:$i'));
+  final cur = t.widget<SegmentSwitch<String?>>(find.descendant(of: row, matching: find.byType(SegmentSwitch<String?>))).selected;
+  final target = edit.containsKey('type') ? edit['type'] as String? : cur;
+  if (edit.containsKey('type') && target != cur && target != null) await _tapKey(t, 'routing-dns-type:$i:$target');
+  if (edit.containsKey('url')) {
+    if (target != 'DoH') await _tapKey(t, 'routing-dns-type:$i:DoH');
+    await _type(t, 'routing-dns-url:$i', edit['url'] as String);
+    if (target != 'DoH') await _tapKey(t, 'routing-dns-type:$i:${target!}');
+  }
+  if (edit.containsKey('ip')) await _type(t, 'routing-dns-ip:$i', edit['ip'] as String);
+}
+
+Future<bool> _setScope(WidgetTester t, int i, bool scoped) async {
+  await _section(t, 1, 'DNS');
+  final f = find.byKey(ValueKey('routing-dns-explicit:$i')), tile = t.widget<ElarniSwitchTile>(f);
+  if (tile.value == scoped) return true;
+  if (tile.onChanged == null) return false;
+  await _tap(t, find.descendant(of: f, matching: find.byType(ElarniSwitch)));
+  return true;
+}
+
+Future<void> _setSites(WidgetTester t, int i, List<String> domains) async {
+  await _section(t, 1, 'DNS');
+  await _clearKeys(t, 'routing-dns-remove:$i:');
+  if (domains.isEmpty) return;
+  await _type(t, 'routing-field:dns-add:$i', domains.join(' '));
+  await _tapKey(t, 'routing-dns-add:$i');
+}
+
+Future<void> _undoLine(WidgetTester t, Finder match) => _tap(t, find.descendant(
+  of: find.ancestor(of: find.descendant(of: find.byKey(const Key('routing-changes')), matching: match), matching: find.byType(Row)).first,
+  matching: find.byType(IconButton),
+));
+
+void _expectDraft(WidgetTester t, Map<String, dynamic> expected, Map<String, String> reverseIds) {
+  final rows = [for (final r in expected['rows'] as List) r as Map<String, dynamic>];
+  for (var i = 0; i < rows.length; i++) {
+    final row = find.byKey(ValueKey('routing-dns:$i')), exp = rows[i];
+    expect(row, findsOneWidget);
+    final type = t.widget<SegmentSwitch<String?>>(find.descendant(of: row, matching: find.byType(SegmentSwitch<String?>))).selected;
+    expect(type, exp['type']);
+    expect(t.widget<TextField>(find.byKey(ValueKey('routing-dns-ip:$i'))).controller!.text, exp['ip']);
+    if (type == 'DoH') {
+      expect(t.widget<TextField>(find.byKey(ValueKey('routing-dns-url:$i'))).controller!.text, exp['url']);
+    } else {
+      expect(find.byKey(ValueKey('routing-dns-url:$i')), findsNothing);
+    }
+    final expDomains = exp['domains'] as List?;
+    expect(t.widget<ElarniSwitchTile>(find.byKey(ValueKey('routing-dns-explicit:$i'))).value, expDomains != null);
+    if (expDomains != null) expect(_chipValues(t, row, 'routing-dns-site:$i:'), expDomains);
+    expect([for (final id in _chipValues(t, row, 'routing-dns-list:$i:')) reverseIds[id] ?? id], exp['lists']);
+  }
+  expect(find.byKey(ValueKey('routing-dns:${rows.length}')), findsNothing);
+  final sys = expected['system'] as List?, sysRow = find.byKey(const Key('routing-dns-system'));
+  expect(sysRow, sys == null ? findsNothing : findsOneWidget);
+  if (sys != null) expect(_chipValues(t, sysRow, 'routing-dns-system:'), sys);
+}
+
+void _expectIssue(String issue) => expect(switch (issue) {
+  'noGeneral' => find.text(l10n.dnsKeepOneGeneral),
+  'emptySystem' => find.text(l10n.dnsSystemNeedsName),
+  'invalidSystemName' || 'duplicateSystemName' => find.textContaining('is not a site name'),
+  'blankDohUrl' || 'invalidResolver' => find.textContaining('needs an HTTPS URL'),
+  'blankDouIp' => find.textContaining('needs a resolver type and IP address'),
+  'invalidHost' || 'duplicateHost' || 'emptyHostAddress' || 'invalidHostAddress' => find.text(l10n.dnsHostsInvalid),
+  _ => throw StateError('Unexpected rejected issue: $issue'),
+}, findsOneWidget);
+
+Future<({String? saved, bool uiBlocked, Map<String, String> reverseIds})> _driveEditor(
+  WidgetTester t, Map<String, dynamic> initial, List<Map<String, dynamic>> edits, {
+  bool customDns = false, Map<String, dynamic>? expectedDraft, bool saveAtEnd = true,
+}) async {
+  var readSaved = await _mountEditor(t, initial, customDns: customDns);
+  final idMap = <String, String>{}, reverseIds = <String, String>{};
+  var uiBlocked = false;
+  Set<String> listIds() => {for (final id in _chipValues(t, find.byType(RoutingEditor), 'routing-dns-list:')) id.split(':').last};
+  for (final edit in edits) {
+    switch (edit['op'] as String) {
+      case 'addRow':
+        await _section(t, 1, 'DNS');
+        var idx = 0;
+        while (find.byKey(ValueKey('routing-dns:$idx')).evaluate().isNotEmpty) { idx++; }
+        await _tapKey(t, 'routing-dns-add-lookup'); await _tapKey(t, 'routing-dns-add-resolver');
+        await _setRow(t, idx, edit);
+        if (edit['domains'] != null) { expect(await _setScope(t, idx, true), isTrue); await _setSites(t, idx, _strings(edit['domains'])); }
+      case 'removeRow': await _section(t, 1, 'DNS'); await _tapKey(t, 'routing-dns-remove:${edit['index']}');
+      case 'moveRow':
+        await _section(t, 1, 'DNS');
+        var cur = edit['index'] as int; final step = edit['step'] as int;
+        for (var n = 0; n < step.abs(); n++) { await _tapKey(t, 'routing-dns-${step < 0 ? 'up' : 'down'}:$cur'); cur += step.sign; }
+      case 'setRow': await _setRow(t, edit['index'] as int, edit);
+      case 'setScope': if (!await _setScope(t, edit['index'] as int, edit['scoped'] as bool)) uiBlocked = true;
+      case 'setSites': await _setSites(t, edit['index'] as int, _strings(edit['domains']));
+      case 'moveList':
+        await _section(t, 1, 'DNS');
+        final id = idMap[edit['id'] as String] ?? edit['id'] as String;
+        await _tap(t, _byKey('routing-dns-list:', ':$id')); await _tapKey(t, 'routing-dns-list-to:$id:${edit['to']}');
+      case 'setSystem':
+        await _section(t, 1, 'DNS');
+        if (edit['names'] == null) {
+          if (find.byKey(const Key('routing-dns-system-remove')).evaluate().isNotEmpty) await _tapKey(t, 'routing-dns-system-remove');
+        } else {
+          if (find.byKey(const Key('routing-dns-system')).evaluate().isEmpty) {
+            await _tapKey(t, 'routing-dns-add-lookup'); await _tapKey(t, 'routing-dns-add-system');
+          }
+          await _clearKeys(t, 'routing-dns-system-remove:');
+          final names = _strings(edit['names']);
+          if (names.isNotEmpty) {
+            await _type(t, 'routing-field:dns-system-add', names.join(' ')); await _tapKey(t, 'routing-dns-system-add');
+            if (names.any((n) => find.byKey(ValueKey('routing-dns-system:$n')).evaluate().isEmpty)) uiBlocked = true;
+          }
+        }
+      case 'setSources':
+        await _section(t, 2, 'Advanced'); await _clearKeys(t, 'routing-source-remove:0'); expect(edit['sources'] as List, isEmpty);
+      case 'addDnsSource':
+        await _section(t, 1, 'DNS'); final before = listIds();
+        await _section(t, 2, 'Advanced');
+        var idx = 0; while (find.byKey(ValueKey('routing-source-url:$idx')).evaluate().isNotEmpty) { idx++; }
+        await _tapKey(t, 'routing-source-add'); await _type(t, 'routing-source-url:$idx', edit['url'] as String);
+        await _tapKey(t, 'routing-source-destination:$idx:dns'); await _section(t, 1, 'DNS');
+        final added = listIds().difference(before).single;
+        expect(added, matches(RegExp(r'^[0-9a-f]{64}$')));
+        idMap[edit['id'] as String] = added; reverseIds[added] = edit['id'] as String;
+      case 'setHosts':
+        await _section(t, 1, 'DNS'); await _clearKeys(t, 'routing-host-remove:0');
+        for (final (i, pair) in (edit['hosts'] as List).indexed) {
+          await _tapKey(t, 'routing-host-add');
+          await _type(t, 'routing-host:$i', (pair as List)[0] as String); await _type(t, 'routing-host-address:$i', pair[1] as String);
+        }
+      case 'checkpoint':
+        await _tap(t, find.text(l10n.validateAndSave));
+        final saved = readSaved(); expect(saved, isNotNull);
+        readSaved = await _mountEditor(t, Map<String, dynamic>.from(jsonDecode(saved!) as Map), customDns: customDns);
+      case 'undoRemovedSource':
+        final host = edit['host'] as String;
+        await _undoLine(t, find.byWidgetPredicate((w) => w is Text && (w.data ?? '').startsWith('− ') && (w.data ?? '').contains(host)));
+      case 'reload':
+        await _section(t, 1, 'DNS'); await _tapKey(t, 'routing-fake-dns'); await _undoLine(t, find.textContaining(l10n.keepDomainIdentity));
+      default: throw StateError('Unsupported editor op: ${edit['op']}');
+    }
+  }
+  if (expectedDraft != null) { await _section(t, 1, 'DNS'); _expectDraft(t, expectedDraft, reverseIds); }
+  if (saveAtEnd) await _tap(t, find.text(l10n.validateAndSave));
+  return (saved: readSaved(), uiBlocked: uiBlocked, reverseIds: reverseIds);
+}
+
+void _applyHelperEdit(DnsLookupsDraft draft, Map<String, dynamic> edit) {
   switch (edit['op'] as String) {
-    case 'addRow':
-      draft.rows.add(DnsLookupRow(
-        type: edit['type'] as String? ?? 'DoU',
-        url: edit['url'] as String? ?? '',
-        ip: edit['ip'] as String? ?? '',
-        domains: edit['domains'] == null ? null : _strings(edit['domains']),
-      ));
     case 'removeRow':
       draft.rows.removeAt(edit['index'] as int);
     case 'moveRow':
       final i = edit['index'] as int, step = edit['step'] as int;
       draft.rows.insert(i + step, draft.rows.removeAt(i));
-    case 'setRow':
-      final r = draft.rows[edit['index'] as int];
-      if (edit.containsKey('type')) r.type = edit['type'] as String?;
-      if (edit.containsKey('url')) r.url = edit['url'] as String;
-      if (edit.containsKey('ip')) r.ip = edit['ip'] as String;
-    case 'setSystem':
-      draft.system = edit['names'] == null ? null : _strings(edit['names']);
-    case 'setSources':
-      profile['ManagedSources'] = edit['sources'];
     default:
       throw StateError('Unsupported helper op: ${edit['op']}');
   }
@@ -288,14 +255,14 @@ void main() {
       final expectedDraft = (div?['expectedDraft'] ?? entry['expectedDraft']) as Map<String, dynamic>?;
       final expectedOutcome = Map<String, dynamic>.from((div?['outcome'] ?? entry['outcome']) as Map);
 
-      test(name, () {
+      testWidgets(name, (tester) async {
         if (div != null) expect((div['reason'] as String).trim(), isNotEmpty);
         final originalBefore = jsonEncode(initial);
         if (mode == 'helper') {
           final working = _clone(initial);
           final draft = readDnsLookups(working);
           for (final e in edits) {
-            _applyHelperEdit(working, draft, e);
+            _applyHelperEdit(draft, e);
           }
           if (expectedDraft != null) {
             expect(_draftJson(placeDnsLookups(draft, dnsListIds(working)), draft.system, draft.domesticDomainsAbsent), expectedDraft);
@@ -313,21 +280,34 @@ void main() {
           return;
         }
 
-        final harness = _EditorHarness(initial);
-        for (final e in edits) {
-          harness.apply(e);
-        }
-        if (expectedDraft != null) expect(harness.draftJson(), expectedDraft);
-        final problem = harness.dnsProblem();
-        if (expectedOutcome['ok'] == true) {
-          expect(problem, isNull);
-          final saved = harness.compose();
-          expect(saved, expectedOutcome['saved']);
+        await tester.binding.setSurfaceSize(const Size(1100, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final ok = expectedOutcome['ok'] == true, issue = expectedOutcome['issue'] as String?;
+        final uiGuarded = !ok && (issue == 'noGeneral' || issue == 'duplicateSystemName');
+        final res = await _driveEditor(tester, initial, edits, expectedDraft: expectedDraft, saveAtEnd: !uiGuarded);
+        if (ok) {
+          expect(res.uiBlocked, isFalse);
+          final actual = res.reverseIds.isEmpty ? jsonDecode(res.saved!) : _remapIds(jsonDecode(res.saved!), res.reverseIds);
+          expect(actual, expectedOutcome['saved']);
           if (entry['projectCustomDns'] == true) {
-            expect({for (final k in customDnsFields) if (saved[k] case final v?) k: v}, entry['expectedCustomDns']);
+            expect(jsonDecode((await _driveEditor(tester, initial, edits, customDns: true)).saved!), entry['expectedCustomDns']);
           }
         } else {
-          expect(problem, expectedOutcome['issue']);
+          if (uiGuarded || issue == 'invalidSystemName') {
+            expect(res.uiBlocked, isTrue);
+            if (!uiGuarded) expect(res.saved, isNull);
+            final rows = [for (final r in readDnsLookups(initial).rows) r.toJson()];
+            final invalid = _clone(initial)..['DnsLookups'] = {
+              'Version': 1,
+              'Resolvers': issue == 'noGeneral' ? [for (final r in rows) {...r, 'Domains': <String>[]}] : rows,
+              if (issue != 'noGeneral') 'SystemDomains': edits.last['names'],
+            };
+            expect((await _driveEditor(tester, invalid, const [])).saved, isNull);
+          } else {
+            expect(res.saved, isNull);
+          }
+          _expectIssue(issue!);
+          expect(find.byType(RoutingEditor), findsOneWidget);
           expect(jsonEncode(initial), originalBefore);
         }
       });

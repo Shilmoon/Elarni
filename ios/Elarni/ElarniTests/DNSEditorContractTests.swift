@@ -33,32 +33,15 @@ final class DNSEditorContractTests: XCTestCase {
     ]
   }
 
-  private func applyHelperEdit(_ profile: inout [String: Any], _ draft: inout DNSLookupsDraft, _ edit: [String: Any]) throws {
+  private func applyHelperEdit(_ draft: inout DNSLookupsDraft, _ edit: [String: Any]) throws {
     let op = try XCTUnwrap(edit["op"] as? String)
     switch op {
-    case "addRow":
-      let type = edit["type"] is NSNull ? nil : (edit["type"] as? String ?? "DoU")
-      draft.rows.append(DNSRow(
-        type: type,
-        url: edit["url"] as? String ?? "",
-        ip: edit["ip"] as? String ?? "",
-        domains: edit["domains"] as? [String]
-      ))
     case "removeRow":
       draft.rows.remove(at: try XCTUnwrap(edit["index"] as? Int))
     case "moveRow":
       let index = try XCTUnwrap(edit["index"] as? Int)
       let step = try XCTUnwrap(edit["step"] as? Int)
       draft.rows.insert(draft.rows.remove(at: index), at: index + step)
-    case "setRow":
-      let index = try XCTUnwrap(edit["index"] as? Int)
-      if let rawType = edit["type"] { draft.rows[index].type = rawType as? String }
-      if let url = edit["url"] as? String { draft.rows[index].url = url }
-      if let ip = edit["ip"] as? String { draft.rows[index].ip = ip }
-    case "setSystem":
-      draft.system = edit["names"] as? [String]
-    case "setSources":
-      profile["ManagedSources"] = edit["sources"] as? [[String: Any]] ?? []
     default:
       XCTFail("Unsupported helper op: \(op)")
     }
@@ -165,7 +148,7 @@ final class DNSEditorContractTests: XCTestCase {
       if mode == "helper" {
         var working = initial
         var draft = DNSLookups.read(working)
-        for edit in edits { try applyHelperEdit(&working, &draft, edit) }
+        for edit in edits { try applyHelperEdit(&draft, edit) }
         if let expectedDraft {
           let placed = DNSLookups.place(draft, DNSLookups.listIDs(working))
           XCTAssertEqual(try canonicalJSON(draftJSON(placed, draft.system, draft.domesticDomainsAbsent)),

@@ -24,26 +24,11 @@ class DnsEditorContractTest {
         assertTrue("$context\nExpected: $expected\nActual:   $actual", RoutingChanges.same(expected, actual))
     }
 
-    private fun applyHelperEdit(profile: JSONObject, draft: DnsLookupsDraft, edit: JSONObject): DnsLookupsDraft = when (val op = edit.string("op")) {
-        "addRow" -> draft.copy(rows = draft.rows + DnsRow(
-            type = if (edit.isNull("type")) null else edit.optString("type", "DoU"),
-            url = edit.optString("url", ""),
-            ip = edit.optString("ip", ""),
-            domains = if (edit.isNull("domains")) null else edit.strings("domains"),
-        ))
+    private fun applyHelperEdit(draft: DnsLookupsDraft, edit: JSONObject): DnsLookupsDraft = when (val op = edit.string("op")) {
         "removeRow" -> draft.copy(rows = draft.rows.toMutableList().apply { removeAt(edit.getInt("index")) })
         "moveRow" -> draft.copy(rows = draft.rows.toMutableList().apply {
             val i = edit.getInt("index"); add(i + edit.getInt("step"), removeAt(i))
         })
-        "setRow" -> draft.copy(rows = draft.rows.mapIndexed { idx, row ->
-            if (idx != edit.getInt("index")) row else row.copy(
-                type = if (!edit.has("type")) row.type else if (edit.isNull("type")) null else edit.string("type"),
-                url = if (edit.has("url")) edit.string("url") else row.url,
-                ip = if (edit.has("ip")) edit.string("ip") else row.ip,
-            )
-        })
-        "setSystem" -> draft.copy(system = if (edit.isNull("names")) null else edit.strings("names"))
-        "setSources" -> { profile.put("ManagedSources", JSONArray(edit.objects("sources").map(JSONObject::copy))); draft }
         else -> error("Unsupported helper op: $op")
     }
 
@@ -128,7 +113,7 @@ class DnsEditorContractTest {
             if (mode == "helper") {
                 val working = initial.copy()
                 var draft = DnsLookups.read(working)
-                for (edit in edits) draft = applyHelperEdit(working, draft, edit)
+                for (edit in edits) draft = applyHelperEdit(draft, edit)
                 if (expectedDraft != null) {
                     val placed = DnsLookups.place(draft, DnsLookups.listIds(working))
                     assertSameJson("$name (draft)", expectedDraft, draftJson(placed, draft.system, draft.domesticDomainsAbsent))
