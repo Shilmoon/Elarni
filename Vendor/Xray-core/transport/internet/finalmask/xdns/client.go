@@ -3,6 +3,7 @@ package xdns
 import (
 	"context"
 	"crypto/rand"
+	"hash/maphash"
 	"io"
 	mrand "math/rand"
 	"sync"
@@ -45,12 +46,20 @@ type xdnsClient struct {
 	resolvers     []Resolver
 	resolverSends []atomic.Uint32
 	resolverIndex atomic.Uint32
+	// pending has, for each resolver, the questions it is still to answer; an answer to anything else is
+	// dropped (Elarni)
+	pending []pendingTable
+	seed    maphash.Seed
+	now     func() time.Time
 
 	readCh  chan packet
 	poolCh  chan struct{}
 	closeCh chan struct{}
-	wg      sync.WaitGroup
-	mu      sync.Mutex
+	// done is closed when the receive and poll loops have ended (Elarni)
+	done      chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+	mu        sync.Mutex
 }
 
 func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
@@ -89,22 +98,30 @@ func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
 		}
 		resolvers = append(resolvers, resolver)
 	}
-	client := &xdnsClient{
-		dialer: dialer,
+	client := newClient(domains, resolvers, c.ExtraPoll)
+	client.dialer = dialer
+	return client, nil
+}
 
+func newClient(domains []*Domain, resolvers []Resolver, extraPoll int32) *xdnsClient {
+	client := &xdnsClient{
 		clientID:  NewClientID(),
 		domains:   domains,
-		extraPoll: c.ExtraPoll,
+		extraPoll: extraPoll,
 
 		resolvers:     resolvers,
-		resolverSends: make([]atomic.Uint32, len(c.Resolvers)),
+		resolverSends: make([]atomic.Uint32, len(resolvers)),
+		pending:       make([]pendingTable, len(resolvers)),
+		seed:          maphash.MakeSeed(),
+		now:           time.Now,
 
 		readCh:  make(chan packet),
 		poolCh:  make(chan struct{}, pollLimit),
 		closeCh: make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	go client.run()
-	return client, nil
+	return client
 }
 
 func (c *xdnsClient) closed() bool {
@@ -149,8 +166,6 @@ func (c *xdnsClient) send(p []byte) {
 				},
 			}
 		}
-		pack := common.Must2(msg.AppendPack(buf[:0]))
-		common.Must2(rand.Read(pack[:2]))
 
 		index := c.resolverIndex.Load()
 		cur := c.resolverSends[index].Add(1)
@@ -168,7 +183,10 @@ func (c *xdnsClient) send(p []byte) {
 			}
 		}
 		c.resolverIndex.Store(i)
-		c.resolvers[index].Send(pack)
+		// the question waits in the table of the resolver that gets it before it is sent, under an ID that
+		// no other question waiting there has (Elarni)
+		msg.Header.ID = c.pending[index].add(questionKey(c.seed, &msg.Questions[0]), c.now())
+		c.resolvers[index].Send(common.Must2(msg.AppendPack(buf[:0])))
 	}
 
 	if len(p) == 0 {
@@ -217,19 +235,35 @@ func (c *xdnsClient) send(p []byte) {
 	errors.LogError(context.Background(), "err size ", len(p))
 }
 
-func (c *xdnsClient) read(buf []byte, addr net.Addr) bool {
+// read takes what resolver i received. Only the answer to a question that was sent to this resolver and
+// still waits delivers anything or reports true; such an answer uses the question up, whatever it carries,
+// and any other leaves the questions as they are (Elarni).
+func (c *xdnsClient) read(buf []byte, i int) bool {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(buf)
+	if err != nil || !header.Response {
+		return false
+	}
+	questions, err := parser.AllQuestions()
+	if err != nil || len(questions) != 1 || questions[0].Class != dnsmessage.ClassINET {
+		return false
+	}
+	if !c.pending[i].take(header.ID, questionKey(c.seed, &questions[0]), c.now()) {
+		return false
+	}
+	if header.Truncated || header.RCode != dnsmessage.RCodeSuccess {
+		return false
+	}
 	msg := dnsmessage.Message{}
 	if err := msg.Unpack(buf); err != nil {
 		return false
 	}
-	if !msg.Header.Response || msg.Header.Truncated || msg.Header.RCode != dnsmessage.RCodeSuccess || len(msg.Questions) != 1 {
-		return false
-	}
+	addr := c.resolvers[i].Addr()
 
 	var domain *Domain
-	for i := range c.domains {
-		if c.domains[i].IsDomain(msg.Questions[0].Name) {
-			domain = c.domains[i]
+	for j := range c.domains {
+		if c.domains[j].IsDomain(msg.Questions[0].Name) {
+			domain = c.domains[j]
 			break
 		}
 	}
@@ -238,9 +272,9 @@ func (c *xdnsClient) read(buf []byte, addr net.Addr) bool {
 	}
 
 	edns0 := uint16(0)
-	for i := range msg.Additionals {
-		if msg.Additionals[i].Header.Type == dnsmessage.TypeOPT {
-			edns0 = uint16(msg.Additionals[i].Header.Class)
+	for j := range msg.Additionals {
+		if msg.Additionals[j].Header.Type == dnsmessage.TypeOPT {
+			edns0 = uint16(msg.Additionals[j].Header.Class)
 			break
 		}
 	}
@@ -275,11 +309,11 @@ func (c *xdnsClient) read(buf []byte, addr net.Addr) bool {
 	}
 	pool4K.Put(p[:cap(p)])
 
-	for i := range bs {
+	for j := range bs {
 		select {
 		case <-c.closeCh:
 			return true
-		case c.readCh <- packet{p: bs[i], addr: addr}:
+		case c.readCh <- packet{p: bs[j], addr: addr}:
 		}
 	}
 	return len(bs) > 0
@@ -297,6 +331,7 @@ func (c *xdnsClient) run() {
 	c.wg.Wait()
 	close(c.readCh)
 	close(c.poolCh)
+	close(c.done)
 }
 
 func (c *xdnsClient) recv(i int) {
@@ -312,7 +347,7 @@ func (c *xdnsClient) recv(i int) {
 			errors.LogErrorInner(context.Background(), err, "recv err ", i)
 			return
 		}
-		if c.read(buf[:n], c.resolvers[i].Addr()) {
+		if c.read(buf[:n], i) {
 			c.resolverSends[i].Store(0)
 			select {
 			case c.poolCh <- struct{}{}:
@@ -377,19 +412,23 @@ func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	for range c.extraPoll {
 		c.send(nil)
 	}
+	// a send that Close has ended sent nothing (Elarni)
+	if c.closed() {
+		return 0, io.ErrClosedPipe
+	}
 	return len(p), nil
 }
 
+// Close ends the resolvers and returns when the receive and poll loops have ended. It does not take mu,
+// which WriteTo holds across a send that a busy resolver blocks until it is closed (Elarni).
 func (c *xdnsClient) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed() {
-		return nil
-	}
-	close(c.closeCh)
-	for i := range c.resolvers {
-		c.resolvers[i].Close()
-	}
+	c.closeOnce.Do(func() {
+		close(c.closeCh)
+		for i := range c.resolvers {
+			c.resolvers[i].Close()
+		}
+	})
+	<-c.done
 	return nil
 }
 

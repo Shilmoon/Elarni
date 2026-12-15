@@ -227,12 +227,32 @@ func (r *Resp) Encode(encoded []byte, data []byte) []byte {
 	return common.Must2(msg.AppendPack(encoded[:0]))
 }
 
+// sameName tells whether two names are equal but for the case of their letters
+func sameName(a, b dnsmessage.Name) bool {
+	if a.Length != b.Length {
+		return false
+	}
+	for i := range int(a.Length) {
+		if Lower(a.Data[i]) != Lower(b.Data[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Decode writes the data of the answers into decoded and returns its length. It takes only the records
+// under the name of the question, and returns 0 for data longer than decoded can hold, which CNAME targets
+// written with compression pointers can be (Elarni).
 func (r *Resp) Decode(decoded []byte) int {
+	limit := cap(decoded)
 	decoded = decoded[:0]
 	msg := r.msg
 	if msg.Questions[0].Type == dnsmessage.TypeTXT {
-		if len(msg.Answers) == 1 && r.domain.IsDomain(msg.Answers[0].Header.Name) && msg.Answers[0].Header.Type == dnsmessage.TypeTXT {
+		if len(msg.Answers) == 1 && sameName(msg.Answers[0].Header.Name, msg.Questions[0].Name) && r.domain.IsDomain(msg.Answers[0].Header.Name) && msg.Answers[0].Header.Type == dnsmessage.TypeTXT {
 			for i := range msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT {
+				if len(decoded)+len(msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[i]) > limit {
+					return 0
+				}
 				decoded = append(decoded, msg.Answers[0].Body.(*dnsmessage.TXTResource).TXT[i]...)
 			}
 		}
@@ -240,7 +260,7 @@ func (r *Resp) Decode(decoded []byte) int {
 	} else {
 		var frags [][]byte
 		for i := range msg.Answers {
-			if !r.domain.IsDomain(msg.Answers[i].Header.Name) || msg.Answers[i].Header.Type != msg.Questions[0].Type {
+			if !sameName(msg.Answers[i].Header.Name, msg.Questions[0].Name) || !r.domain.IsDomain(msg.Answers[i].Header.Name) || msg.Answers[i].Header.Type != msg.Questions[0].Type {
 				continue
 			}
 			switch msg.Questions[0].Type {
@@ -260,13 +280,13 @@ func (r *Resp) Decode(decoded []byte) int {
 		sort.Slice(frags, func(i, j int) bool {
 			return frags[i][0] < frags[j][0]
 		})
-		if len(frags) < 1 || len(frags[0]) < 2 || int(frags[0][1]) > len(frags) {
+		if len(frags) < 1 || len(frags[0]) < 2 || int(frags[0][1]) > len(frags) || len(frags[0])-2 > limit {
 			return 0
 		}
 		decoded = append(decoded, frags[0][2:]...)
 		for i := range frags {
 			if i > 0 {
-				if frags[i][0] == frags[i-1][0] {
+				if frags[i][0] == frags[i-1][0] || len(decoded)+len(frags[i])-1 > limit {
 					return 0
 				}
 				decoded = append(decoded, frags[i][1:]...)
