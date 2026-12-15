@@ -111,6 +111,44 @@ func TestXDNSCandidateCorpus(t *testing.T) {
 	}
 }
 
+// A number is what strconv reads as a float64, and strconv keeps only the first digits of a long
+// exponent: a literal it reads out of range is not strict JSON, and one it reads as zero is still
+// a value to the policy. elarni-domain's reads_numbers_as_go_does holds the Rust copy to these.
+func TestXDNSCandidateNumbersAreWhatStrconvReads(t *testing.T) {
+	raws := map[string]string{}
+	for _, c := range xdnsCases(t) {
+		raws[c.Name] = c.Raw
+	}
+	remarks, files := `"Example DNS"`, `{"certificateFile":"/tmp/client.crt","keyFile":"/tmp/client.key"}`
+	zeros := func(n int) string { return strings.Repeat("0", n) }
+	for _, c := range []struct{ base, old, text, category, detail string }{
+		{"accept: A-label name", remarks, "0." + zeros(9999) + "1e100000", "", ""},
+		{"accept: A-label name", remarks, "0." + zeros(9691) + "1e100000", "", ""},
+		{"accept: A-label name", remarks, "0." + zeros(9690) + "1e100000", xdnsCategoryJSON, "not strict JSON"},
+		{"accept: A-label name", remarks, "1" + zeros(10308) + "e-100000", "", ""},
+		{"accept: A-label name", remarks, "1" + zeros(10309) + "e-100000", xdnsCategoryJSON, "not strict JSON"},
+		{"accept: A-label name", remarks, "1" + zeros(10400) + "e-100000", xdnsCategoryJSON, "not strict JSON"},
+		// The first 19 digits do not settle the rounding, so strconv places the point within the
+		// first 800 and reads about 1.8e288, where the literal says more than a float64 holds.
+		{"accept: A-label name", remarks, "17976931348623158079" + strings.Repeat("9", 800) + "e-511", "", ""},
+		{"policy: certificate file in a supporting outbound", files, `{"certificateFile":null}`, "", ""},
+		{"policy: certificate file in a supporting outbound", files, `{"certificateFile":0.` + zeros(99999) + "1e1000000}",
+			xdnsCategoryPolicy, "the rest of the profile fails the client policy"},
+	} {
+		if strings.Count(raws[c.base], c.old) != 1 {
+			t.Fatalf("case %q does not hold %s once", c.base, c.old)
+		}
+		err := xdnsCandidate(xdnsCase{Raw: strings.Replace(raws[c.base], c.old, c.text, 1), DocumentationAddressesArePublic: true})
+		got := &xdnsRefusal{}
+		if err != nil && !errors.As(err, &got) {
+			t.Fatalf("%.32s (%d bytes): %v is no refusal", c.text, len(c.text), err)
+		}
+		if got.Category != c.category || got.Detail != c.detail {
+			t.Errorf("%.32s (%d bytes): got %q (%q), want %q (%q)", c.text, len(c.text), got.Category, got.Detail, c.category, c.detail)
+		}
+	}
+}
+
 // xdnsCapacityCase is one answer of the engine's xdns.NewDomain for a TXT question: the bytes a
 // question carries, or nil where the engine refuses the domain. elarni-domain's copy of that
 // arithmetic reads testdata/xdns_capacity_cases.json.

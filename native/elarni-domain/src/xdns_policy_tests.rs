@@ -72,6 +72,114 @@ fn matches_go_on_the_shared_corpus() {
 }
 
 #[test]
+fn reads_numbers_as_go_does() {
+    // The literals and Go's answers of TestXDNSCandidateNumbersAreWhatStrconvReads: Go keeps only
+    // the first digits of a long exponent, so a number is not always what its literal says.
+    let cases = cases(GO_CASES);
+    let raw = |name: &str| {
+        let case = cases.iter().find(|case| case["name"] == name);
+        case.expect("case")["raw"].as_str().expect("raw").to_owned()
+    };
+    let remarks = "\"Example DNS\"";
+    let files = r#"{"certificateFile":"/tmp/client.crt","keyFile":"/tmp/client.key"}"#;
+    let supporting = "policy: certificate file in a supporting outbound";
+    let zeros = |count: usize| "0".repeat(count);
+    let file = |number: &str| format!("{{\"certificateFile\":{number}}}");
+    let mut wrong = Vec::new();
+    for (base, old, text, want) in [
+        (
+            "accept: A-label name",
+            remarks,
+            format!("0.{}1e100000", zeros(9999)),
+            Ok(()),
+        ),
+        (
+            "accept: A-label name",
+            remarks,
+            format!("0.{}1e100000", zeros(9691)),
+            Ok(()),
+        ),
+        (
+            "accept: A-label name",
+            remarks,
+            format!("0.{}1e100000", zeros(9690)),
+            refusal("json", "not strict JSON"),
+        ),
+        (
+            "accept: A-label name",
+            remarks,
+            format!("1{}e-100000", zeros(10308)),
+            Ok(()),
+        ),
+        (
+            "accept: A-label name",
+            remarks,
+            format!("1{}e-100000", zeros(10309)),
+            refusal("json", "not strict JSON"),
+        ),
+        (
+            "accept: A-label name",
+            remarks,
+            format!("1{}e-100000", zeros(10400)),
+            refusal("json", "not strict JSON"),
+        ),
+        // The first 19 digits do not settle the rounding, so Go places the point within the
+        // first 800 and reads about 1.8e288, where the literal says more than a float64 holds.
+        (
+            "accept: A-label name",
+            remarks,
+            format!("17976931348623158079{}e-511", "9".repeat(800)),
+            Ok(()),
+        ),
+        (supporting, files, file("null"), Ok(())),
+        (
+            supporting,
+            files,
+            file(&format!("0.{}1e1000000", zeros(99999))),
+            refusal("policy", "the rest of the profile fails the client policy"),
+        ),
+    ] {
+        let base = raw(base);
+        assert_eq!(base.matches(old).count(), 1, "{old}");
+        let got = validate_candidate(base.replacen(old, &text, 1).as_bytes(), true);
+        if got != want {
+            let shown: String = text.chars().take(32).collect();
+            wrong.push(format!(
+                "{shown} ({} bytes): got {got:?}, want {want:?}",
+                text.len()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let read = |literal: String| strict_json::go_float64(&literal);
+    assert_eq!(read(format!("0.{}1e100000", zeros(9999))), Some(1.0));
+    assert_eq!(read(format!("-0.{}1e1000000", zeros(99999))), Some(-0.0));
+    assert_eq!(read(format!("1{}e-100000", zeros(10400))), None);
+    let capped = read(format!("17976931348623158079{}e-511", "9".repeat(800)));
+    assert!(
+        matches!(capped, Some(value) if (1e288..2e288).contains(&value)),
+        "{capped:?}"
+    );
+    for (literal, value) in [
+        ("0", Some(0.0)),
+        ("-0", Some(-0.0)),
+        ("53", Some(53.0)),
+        ("5.3e1", Some(53.0)),
+        ("0e999999", Some(0.0)),
+        ("1.7976931348623157e308", Some(f64::MAX)),
+        ("1.7976931348623159e308", None),
+        ("-1e309", None),
+        ("4.9e-324", Some(f64::from_bits(1))),
+        ("2.4703282292062327e-324", Some(0.0)),
+        ("9007199254740993", Some(9_007_199_254_740_992.0)),
+    ] {
+        let got = strict_json::go_float64(literal);
+        assert_eq!(got.map(f64::to_bits), value.map(f64::to_bits), "{literal}");
+    }
+}
+
+#[test]
 fn documentation_addresses_are_public_only_on_request() {
     // The corpus takes the documentation ranges as public; production does not.
     let raw = example_a();

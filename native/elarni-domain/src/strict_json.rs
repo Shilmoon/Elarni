@@ -71,6 +71,70 @@ pub(crate) fn parse(raw: &[u8]) -> Result<Json, StrictJsonError> {
     Ok(value)
 }
 
+/// Go's `strconv.ParseFloat(literal, 64)` for a JSON number: the float64 Go 1.27 reads, or none
+/// where Go reports a value out of range. It is not always the float64 nearest to the literal:
+/// Go stops reading an exponent at 10000 (`readFloat`), and where the first 19 digits do not
+/// settle the rounding it places the point within the first 800 (`decimal.set`).
+pub(crate) fn go_float64(literal: &str) -> Option<f64> {
+    let (number, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, ""));
+    // readFloat counts every digit after the leading zeros and keeps 19; decimal.set keeps 800.
+    let (mut count, mut point, mut mantissa, mut held, mut cut) = (0i64, 0i64, 0u64, 0i64, false);
+    let (mut kept, mut kept_point, mut kept_cut) = (String::new(), 0i64, false);
+    for byte in number.bytes() {
+        match byte {
+            b'.' => (point, kept_point) = (count, kept.len() as i64),
+            b'0' if count == 0 => (point, kept_point) = (point - 1, kept_point - 1),
+            b'0'..=b'9' => {
+                count += 1;
+                if held < 19 {
+                    (mantissa, held) = (mantissa * 10 + u64::from(byte - b'0'), held + 1);
+                } else if byte != b'0' {
+                    cut = true;
+                }
+                if kept.len() < 800 {
+                    kept.push(char::from(byte));
+                } else if byte != b'0' {
+                    kept_cut = true;
+                }
+            }
+            _ => {} // the sign
+        }
+    }
+    if !number.contains('.') {
+        (point, kept_point) = (count, kept.len() as i64);
+    }
+    let moved = exponent
+        .trim_start_matches(['+', '-'])
+        .bytes()
+        .fold(0i64, |e, byte| {
+            if e < 10000 {
+                e * 10 + i64::from(byte - b'0')
+            } else {
+                e
+            }
+        });
+    let moved = if exponent.starts_with('-') {
+        -moved
+    } else {
+        moved
+    };
+    let sign = if literal.starts_with('-') { "-" } else { "" };
+    let read = |text: String| text.parse::<f64>().ok();
+    let power = point + moved - held;
+    if mantissa == 0 || power < -345 {
+        return read(format!("{sign}0"));
+    }
+    if power > 310 {
+        return None;
+    }
+    let mut value = read(format!("{sign}{mantissa}e{power}"))?;
+    if cut && read(format!("{sign}{}e{power}", mantissa + 1)) != Some(value) {
+        let more = if kept_cut { "1" } else { "" };
+        value = read(format!("{sign}0.{kept}{more}e{}", kept_point + moved))?;
+    }
+    value.is_finite().then_some(value)
+}
+
 /// Go's `jsonKey`: a key folded the way `encoding/json` matches field names. Each letter becomes
 /// the lowercase of the first letter in its simple case folding orbit, so U+017F (long s) reads
 /// as s and U+212A (Kelvin sign) as k.
@@ -219,10 +283,7 @@ impl Reader<'_> {
         }
         let literal = &self.text[start..self.at];
         // Go reads the number as a float64 as well and fails on one beyond its range.
-        literal
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())?;
+        go_float64(literal)?;
         Some(Json::Number(literal.to_owned()))
     }
 

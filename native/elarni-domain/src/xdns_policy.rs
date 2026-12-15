@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use serde_json::Value;
 
 use crate::profile::{selector_matches, validate_provider_policy_profile};
-use crate::strict_json::{self, Json, Members, StrictJsonError, json_key, member};
+use crate::strict_json::{self, Json, Members, StrictJsonError, go_float64, json_key, member};
 
 /// Why a profile is outside the grammar. The detail names a field class and never holds a name,
 /// an address, an ID or other input text.
@@ -102,7 +102,10 @@ pub(crate) fn validate_candidate(
     if mask_within(&rest) {
         return refuse(POLICY, "XDNS mask outside the first outbound");
     }
-    if validate_provider_policy_profile(&to_value(&rest)).is_err() {
+    let Some(rest) = to_value(&rest) else {
+        return refuse(JSON, "not strict JSON");
+    };
+    if validate_provider_policy_profile(&rest).is_err() {
         return refuse(POLICY, "the rest of the profile fails the client policy");
     }
     Ok(())
@@ -140,20 +143,26 @@ fn without_the_vetted_mask(root: &Members) -> Json {
     Json::Object(rest)
 }
 
-fn to_value(json: &Json) -> Value {
-    match json {
+/// The value for the provider policy, or none for a number that is no float64 to Go, which the
+/// strict reader has refused already. An integer stays one, as `serde_json` reads it; any other
+/// number is the float64 Go reads, which is not always the one `serde_json` would.
+fn to_value(json: &Json) -> Option<Value> {
+    Some(match json {
         Json::Null => Value::Null,
         Json::Bool(flag) => Value::Bool(*flag),
-        Json::Number(literal) => serde_json::from_str(literal).unwrap_or(Value::Null),
+        Json::Number(literal) => match serde_json::from_str::<Value>(literal) {
+            Ok(integer) if integer.is_u64() || integer.is_i64() => integer,
+            _ => Value::Number(serde_json::Number::from_f64(go_float64(literal)?)?),
+        },
         Json::String(text) => Value::String(text.clone()),
-        Json::Array(items) => Value::Array(items.iter().map(to_value).collect()),
+        Json::Array(items) => Value::Array(items.iter().map(to_value).collect::<Option<_>>()?),
         Json::Object(members) => Value::Object(
             members
                 .iter()
-                .map(|(key, value)| (key.clone(), to_value(value)))
-                .collect(),
+                .map(|(key, value)| Some((key.clone(), to_value(value)?)))
+                .collect::<Option<_>>()?,
         ),
-    }
+    })
 }
 
 /// An outbound whose stream FinalMask lists a UDP mask of type xdns, under keys and a type in
@@ -522,8 +531,9 @@ const RESERVED_LAST_LABELS: [&str; 9] = [
 ];
 
 /// A DNS name of the grammar in lowercase without its one optional trailing dot: ASCII
-/// letter-digit-hyphen labels, at least two, each A-label valid for lookup, and a last label that
-/// is neither reserved for local use nor numeric, as the last label of an IPv4 literal is.
+/// letter-digit-hyphen labels, at least two, each A-label valid for lookup and standing for text
+/// of a few letters only, and a last label that is neither reserved for local use nor numeric, as
+/// the last label of an IPv4 literal is.
 fn dns_name(text: &str) -> Option<String> {
     let name = text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
     if !text.is_ascii() || name.len() > 253 {
@@ -558,7 +568,11 @@ fn dns_name(text: &str) -> Option<String> {
 }
 
 /// Go's `idna.Lookup.ToASCII(label) == label` for a lowercase letter-digit-hyphen label that
-/// starts with xn--: the label decodes to valid text that encodes back to the same label.
+/// starts with xn--: the label decodes to valid text that encodes back to the same label. The
+/// text may hold only what Go's `xdnsOutsideALabelText` allows: lowercase ASCII letters, digits
+/// and hyphens with Russian letters or the lowercase letters of Latin-1 except the sharp s. It
+/// leaves out the joiners, combining marks and right-to-left scripts on which `url` and Go's
+/// `idna` disagree.
 fn is_lookup_a_label(label: &str) -> bool {
     if !matches!(url::Host::parse(label), Ok(url::Host::Domain(ascii)) if ascii == label) {
         return false;
@@ -569,7 +583,14 @@ fn is_lookup_a_label(label: &str) -> bool {
         return false;
     };
     let bytes = text.as_bytes();
-    !(text.starts_with('-') || text.ends_with('-') || (bytes.len() > 4 && &bytes[2..4] == b"--"))
+    let allowed = |c| {
+        matches!(c, 'a'..='z' | '0'..='9' | '-' | '\u{430}'..='\u{44f}' | '\u{451}')
+            || matches!(c, '\u{e0}'..='\u{f6}' | '\u{f8}'..='\u{ff}')
+    };
+    text.chars().all(allowed)
+        && !(text.starts_with('-')
+            || text.ends_with('-')
+            || (bytes.len() > 4 && &bytes[2..4] == b"--"))
 }
 
 /// The text a lowercase Punycode label stands for (RFC 3492, section 6.2).

@@ -450,8 +450,9 @@ var xdnsReservedLastLabels = map[string]bool{"local": true, "localhost": true, "
 	"test": true, "lan": true, "home": true, "arpa": true, "onion": true}
 
 // xdnsName returns a DNS name of the grammar in lowercase without its one optional trailing
-// dot: ASCII letter-digit-hyphen labels, at least two, each A-label valid for lookup, and a last
-// label that is neither reserved for local use nor numeric, as the last label of an IPv4 literal is.
+// dot: ASCII letter-digit-hyphen labels, at least two, each A-label valid for lookup and standing
+// for text of the few letters xdnsOutsideALabelText allows, and a last label that is neither
+// reserved for local use nor numeric, as the last label of an IPv4 literal is.
 func xdnsName(text string) (string, bool) {
 	name := strings.ToLower(strings.TrimSuffix(text, "."))
 	if !isASCII(text) || len(name) > 253 {
@@ -474,6 +475,9 @@ func xdnsName(text string) (string, bool) {
 			if ascii, err := idna.Lookup.ToASCII(label); err != nil || ascii != label {
 				return "", false
 			}
+			if text, err := idna.Lookup.ToUnicode(label); err != nil || strings.ContainsFunc(text, xdnsOutsideALabelText) {
+				return "", false
+			}
 		}
 	}
 	last := labels[len(labels)-1]
@@ -481,6 +485,21 @@ func xdnsName(text string) (string, bool) {
 		return "", false
 	}
 	return name, true
+}
+
+// xdnsOutsideALabelText reports a letter the text of an A-label may not hold. The text is
+// lowercase ASCII letters, digits and hyphens with Russian letters or the lowercase letters of
+// Latin-1 except the sharp s: no joiner, combining mark or right-to-left script, where IDNA
+// libraries disagree, and elarni-domain's copy of the grammar keeps the same list.
+func xdnsOutsideALabelText(r rune) bool {
+	switch {
+	case 'a' <= r && r <= 'z', '0' <= r && r <= '9', r == '-':
+	case 0x430 <= r && r <= 0x44f, r == 0x451:
+	case 0xe0 <= r && r <= 0xf6, 0xf8 <= r && r <= 0xff:
+	default:
+		return true
+	}
+	return false
 }
 
 // xdnsMask checks the FinalMask: one XDNS UDP mask, its tunnel names, the settings of each
