@@ -774,6 +774,69 @@ fn rejects_non_string_wire_enums_and_non_object_catalog_nodes() {
 }
 
 #[test]
+fn direct_type_deserialize_enforces_object_and_string_contracts() {
+    // Direct Type::deserialize calls must resolve to serde::Deserialize (no shadowing inherent
+    // `deserialize` method from #[serde(remote = "Self")]).
+    let mut de = serde_json::Deserializer::from_str(r#"["s1","n1"]"#);
+    assert!(ServerRef::deserialize(&mut de).is_err());
+    let mut de = serde_json::Deserializer::from_str(r#"{"subscriptionId":"s1","nodeId":"n1"}"#);
+    assert_eq!(ServerRef::deserialize(&mut de).unwrap(), srv("s1", "n1"));
+
+    let mut de =
+        serde_json::Deserializer::from_str(r#"["m1",{"subscriptionId":"s1","nodeId":"n1"}]"#);
+    assert!(PolicyGroupMember::deserialize(&mut de).is_err());
+
+    let mut de = serde_json::Deserializer::from_str(r#"["g1","A","fallback",[]]"#);
+    assert!(PolicyGroup::deserialize(&mut de).is_err());
+
+    let mut de = serde_json::Deserializer::from_str(r#"[1,[]]"#);
+    assert!(RoutingPolicy::deserialize(&mut de).is_err());
+
+    let mut de = serde_json::Deserializer::from_str(r#"[false,"eligible"]"#);
+    assert!(CatalogNode::deserialize(&mut de).is_err());
+
+    let mut de = serde_json::Deserializer::from_str(
+        r#"["r1",{"kind":"block"},["a.com"],[],{"kind":"custom","index":0}]"#,
+    );
+    assert!(EffectiveRuleV2::deserialize(&mut de).is_err());
+
+    let mut de = serde_json::Deserializer::from_str(r#"[2,[]]"#);
+    assert!(RouteModelV2::deserialize(&mut de).is_err());
+
+    let mut de = serde_json::Deserializer::from_str(r#"{"fallback":null}"#);
+    assert!(PolicyGroupStrategy::deserialize(&mut de).is_err());
+    let mut de = serde_json::Deserializer::from_str(r#""url-test""#);
+    assert_eq!(
+        PolicyGroupStrategy::deserialize(&mut de).unwrap(),
+        PolicyGroupStrategy::UrlTest
+    );
+
+    let mut de = serde_json::Deserializer::from_str(r#"{"missing":null}"#);
+    assert!(UnavailableReason::deserialize(&mut de).is_err());
+    let mut de = serde_json::Deserializer::from_str(r#""missing""#);
+    assert_eq!(
+        UnavailableReason::deserialize(&mut de).unwrap(),
+        UnavailableReason::Missing
+    );
+
+    let mut de = serde_json::Deserializer::from_str(r#"{"policy_invalid":null}"#);
+    assert!(PolicyErrorCode::deserialize(&mut de).is_err());
+    let mut de = serde_json::Deserializer::from_str(r#""policy_invalid""#);
+    assert_eq!(
+        PolicyErrorCode::deserialize(&mut de).unwrap(),
+        PolicyErrorCode::PolicyInvalid
+    );
+
+    let mut de = serde_json::Deserializer::from_str(r#"{"eligible":null}"#);
+    assert!(NodeEligibility::deserialize(&mut de).is_err());
+    let mut de = serde_json::Deserializer::from_str(r#""chained""#);
+    assert_eq!(
+        NodeEligibility::deserialize(&mut de).unwrap(),
+        NodeEligibility::Chained
+    );
+}
+
+#[test]
 fn rejects_empty_matcher_payloads_and_preserves_dotless() {
     let edit = ValidationMode::UserEdit;
     let v2_with_domain = |domain: &str| RouteModelV2 {

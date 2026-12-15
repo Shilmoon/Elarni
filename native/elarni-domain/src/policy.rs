@@ -20,41 +20,9 @@ pub(crate) const MAX_POLICY_RULES: usize = 128;
 pub(crate) const MAX_POLICY_ID_BYTES: usize = 128;
 pub(crate) const MAX_POLICY_MATCHER_BYTES: usize = 512;
 
-macro_rules! impl_object_serde {
-    ($ty:ty) => {
-        impl Serialize for $ty {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                Self::serialize(self, s)
-            }
-        }
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                $crate::policy::deserialize_object_with(d, Self::deserialize)
-            }
-        }
-    };
-}
-pub(crate) use impl_object_serde;
-
-macro_rules! impl_string_enum_serde {
-    ($ty:ty) => {
-        impl Serialize for $ty {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                Self::serialize(self, s)
-            }
-        }
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                let text = String::deserialize(d)?;
-                Self::deserialize(de::value::StringDeserializer::new(text))
-            }
-        }
-    };
-}
-
 /// Stable machine-readable error codes defined in Plan §3.8.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(remote = "Self", rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PolicyErrorCode {
     PolicyInvalid,
     PolicyReferenceMissing,
@@ -75,7 +43,55 @@ pub enum PolicyErrorCode {
     PolicySessionChanged,
     RoutingExportNotRepresentable,
 }
-impl_string_enum_serde!(PolicyErrorCode);
+
+impl<'de> Deserialize<'de> for PolicyErrorCode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        match text.as_str() {
+            "policy_invalid" => Ok(Self::PolicyInvalid),
+            "policy_reference_missing" => Ok(Self::PolicyReferenceMissing),
+            "policy_identity_changed" => Ok(Self::PolicyIdentityChanged),
+            "policy_target_chained" => Ok(Self::PolicyTargetChained),
+            "policy_target_ambiguous" => Ok(Self::PolicyTargetAmbiguous),
+            "policy_group_cycle" => Ok(Self::PolicyGroupCycle),
+            "policy_group_empty" => Ok(Self::PolicyGroupEmpty),
+            "policy_group_in_use" => Ok(Self::PolicyGroupInUse),
+            "policy_member_unavailable" => Ok(Self::PolicyMemberUnavailable),
+            "policy_strategy_unsupported" => Ok(Self::PolicyStrategyUnsupported),
+            "policy_budget_exceeded" => Ok(Self::PolicyBudgetExceeded),
+            "policy_assets_missing" => Ok(Self::PolicyAssetsMissing),
+            "policy_dns_conflict" => Ok(Self::PolicyDnsConflict),
+            "policy_runtime_unsupported" => Ok(Self::PolicyRuntimeUnsupported),
+            "connection_failed" => Ok(Self::ConnectionFailed),
+            "policy_revision_conflict" => Ok(Self::PolicyRevisionConflict),
+            "policy_session_changed" => Ok(Self::PolicySessionChanged),
+            "routing_export_not_representable" => Ok(Self::RoutingExportNotRepresentable),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &[
+                    "policy_invalid",
+                    "policy_reference_missing",
+                    "policy_identity_changed",
+                    "policy_target_chained",
+                    "policy_target_ambiguous",
+                    "policy_group_cycle",
+                    "policy_group_empty",
+                    "policy_group_in_use",
+                    "policy_member_unavailable",
+                    "policy_strategy_unsupported",
+                    "policy_budget_exceeded",
+                    "policy_assets_missing",
+                    "policy_dns_conflict",
+                    "policy_runtime_unsupported",
+                    "connection_failed",
+                    "policy_revision_conflict",
+                    "policy_session_changed",
+                    "routing_export_not_representable",
+                ],
+            )),
+        }
+    }
+}
 
 impl PolicyErrorCode {
     pub const fn as_str(self) -> &'static str {
@@ -157,13 +173,29 @@ pub enum ValidationMode {
 }
 
 /// Closed catalog reference to a server node in a subscription or local source.
-#[derive(Clone, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerRef {
     pub subscription_id: String,
     pub node_id: String,
 }
-impl_object_serde!(ServerRef);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawServerRef {
+    subscription_id: String,
+    node_id: String,
+}
+
+impl<'de> Deserialize<'de> for ServerRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawServerRef = deserialize_object(deserializer)?;
+        Ok(Self {
+            subscription_id: raw.subscription_id,
+            node_id: raw.node_id,
+        })
+    }
+}
 
 impl fmt::Debug for ServerRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -179,34 +211,77 @@ impl ServerRef {
 }
 
 /// Strategy of a shared local server group (Plan §3.1).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum PolicyGroupStrategy {
     Select,
     Fallback,
     UrlTest,
 }
-impl_string_enum_serde!(PolicyGroupStrategy);
+
+impl<'de> Deserialize<'de> for PolicyGroupStrategy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "select" => Ok(Self::Select),
+            "fallback" => Ok(Self::Fallback),
+            "url-test" => Ok(Self::UrlTest),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &["select", "fallback", "url-test"],
+            )),
+        }
+    }
+}
 
 /// Repair reason when a fixed target or manual group choice is unavailable (Plan §3.1, §8).
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum UnavailableReason {
     Missing,
     IdentityChanged,
     UnsupportedChain,
     Excluded,
 }
-impl_string_enum_serde!(UnavailableReason);
+
+impl<'de> Deserialize<'de> for UnavailableReason {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "missing" => Ok(Self::Missing),
+            "identityChanged" => Ok(Self::IdentityChanged),
+            "unsupportedChain" => Ok(Self::UnsupportedChain),
+            "excluded" => Ok(Self::Excluded),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &["missing", "identityChanged", "unsupportedChain", "excluded"],
+            )),
+        }
+    }
+}
 
 /// One ordered server-only member inside a local [`PolicyGroup`] (Owner Decision #2).
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PolicyGroupMember {
     pub id: String,
     pub server: ServerRef,
 }
-impl_object_serde!(PolicyGroupMember);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyGroupMember {
+    id: String,
+    server: ServerRef,
+}
+
+impl<'de> Deserialize<'de> for PolicyGroupMember {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyGroupMember = deserialize_object(deserializer)?;
+        Ok(Self {
+            id: raw.id,
+            server: raw.server,
+        })
+    }
+}
 
 impl fmt::Debug for PolicyGroupMember {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -222,27 +297,45 @@ impl PolicyGroupMember {
 }
 
 /// Shared catalog-level server group referenced by one or more routing policies (Plan §3.1).
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PolicyGroup {
     pub id: String,
     pub name: String,
     pub strategy: PolicyGroupStrategy,
     pub members: Vec<PolicyGroupMember>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "some_non_null"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_member_id: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "some_non_null"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<UnavailableReason>,
 }
-impl_object_serde!(PolicyGroup);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyGroup {
+    id: String,
+    name: String,
+    strategy: PolicyGroupStrategy,
+    members: Vec<PolicyGroupMember>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    selected_member_id: Option<String>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    blocked_reason: Option<UnavailableReason>,
+}
+
+impl<'de> Deserialize<'de> for PolicyGroup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyGroup = deserialize_object(deserializer)?;
+        Ok(Self {
+            id: raw.id,
+            name: raw.name,
+            strategy: raw.strategy,
+            members: raw.members,
+            selected_member_id: raw.selected_member_id,
+            blocked_reason: raw.blocked_reason,
+        })
+    }
+}
 
 impl fmt::Debug for PolicyGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -541,13 +634,29 @@ impl PolicyRule {
 }
 
 /// Profile-local versioned routing policy stored beside the portable Happ profile (Plan §3.1).
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RoutingPolicy {
     pub version: u32,
     pub rules: Vec<PolicyRule>,
 }
-impl_object_serde!(RoutingPolicy);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawRoutingPolicy {
+    version: u32,
+    rules: Vec<PolicyRule>,
+}
+
+impl<'de> Deserialize<'de> for RoutingPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawRoutingPolicy = deserialize_object(deserializer)?;
+        Ok(Self {
+            version: raw.version,
+            rules: raw.rules,
+        })
+    }
+}
 
 impl fmt::Debug for RoutingPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -694,8 +803,8 @@ impl RoutingPolicy {
 }
 
 /// Eligibility of a catalog server node for local policy targeting (Plan §2.1, §2.2, §2.4).
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum NodeEligibility {
     #[default]
     Eligible,
@@ -705,18 +814,57 @@ pub enum NodeEligibility {
     GroupCycle,
     IdentityChanged,
 }
-impl_string_enum_serde!(NodeEligibility);
+
+impl<'de> Deserialize<'de> for NodeEligibility {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "eligible" => Ok(Self::Eligible),
+            "ineligible" => Ok(Self::Ineligible),
+            "chained" => Ok(Self::Chained),
+            "ambiguous" => Ok(Self::Ambiguous),
+            "groupCycle" => Ok(Self::GroupCycle),
+            "identityChanged" => Ok(Self::IdentityChanged),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &[
+                    "eligible",
+                    "ineligible",
+                    "chained",
+                    "ambiguous",
+                    "groupCycle",
+                    "identityChanged",
+                ],
+            )),
+        }
+    }
+}
 
 /// Catalog metadata for one server node without carrying credentials or raw configs.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CatalogNode {
-    #[serde(default)]
     pub hidden: bool,
-    #[serde(default)]
     pub eligibility: NodeEligibility,
 }
-impl_object_serde!(CatalogNode);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawCatalogNode {
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default)]
+    eligibility: NodeEligibility,
+}
+
+impl<'de> Deserialize<'de> for CatalogNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawCatalogNode = deserialize_object(deserializer)?;
+        Ok(Self {
+            hidden: raw.hidden,
+            eligibility: raw.eligibility,
+        })
+    }
+}
 
 /// Profile-scoped managed source sets separating routing lists from DNS lists.
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -1100,21 +1248,10 @@ pub(crate) fn some_non_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 /// Forces struct deserialization to accept only a JSON object (rejecting positional arrays).
-pub(crate) fn deserialize_object_with<'de, D, T, F>(
-    deserializer: D,
-    deserialize_fn: F,
-) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    F: FnOnce(MapOnlyDeserializer<D>) -> Result<T, D::Error>,
-{
-    deserialize_fn(MapOnlyDeserializer(deserializer))
-}
-
 pub(crate) fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<T, D::Error> {
-    deserialize_object_with(deserializer, T::deserialize)
+    T::deserialize(MapOnlyDeserializer(deserializer))
 }
 
 pub(crate) fn some_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -1123,7 +1260,7 @@ pub(crate) fn some_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserialize_object(deserializer).map(Some)
 }
 
-pub(crate) struct MapOnlyDeserializer<D>(D);
+struct MapOnlyDeserializer<D>(D);
 
 impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnlyDeserializer<D> {
     type Error = D::Error;

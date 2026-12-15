@@ -5,8 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::policy::{
     MAX_POLICY_RULES, PolicyError, UnavailableReason, deserialize_object, deserialize_unique_map,
-    ensure_limit, impl_object_serde, some_non_null, some_object, some_string_enum,
-    validate_effective_rule_id, validate_managed_source_id, validate_rule_matchers,
+    ensure_limit, some_non_null, some_object, some_string_enum, validate_effective_rule_id,
+    validate_managed_source_id, validate_rule_matchers,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -613,18 +613,40 @@ impl fmt::Debug for EffectiveRouteOrigin {
 }
 
 /// One resolved v2 routing rule carrying its typed target, matchers, and logical origin.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EffectiveRuleV2 {
     pub id: String,
     pub target: EffectiveTarget,
-    #[serde(default)]
     pub domains: Vec<String>,
-    #[serde(default)]
     pub ips: Vec<String>,
     pub origin: EffectiveRouteOrigin,
 }
-impl_object_serde!(EffectiveRuleV2);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawEffectiveRuleV2 {
+    id: String,
+    target: EffectiveTarget,
+    #[serde(default)]
+    domains: Vec<String>,
+    #[serde(default)]
+    ips: Vec<String>,
+    origin: EffectiveRouteOrigin,
+}
+
+impl<'de> Deserialize<'de> for EffectiveRuleV2 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawEffectiveRuleV2 = deserialize_object(deserializer)?;
+        Ok(Self {
+            id: raw.id,
+            target: raw.target,
+            domains: raw.domains,
+            ips: raw.ips,
+            origin: raw.origin,
+        })
+    }
+}
 
 // Rules carry user domains, IPs and local rule IDs; redact them in debug formatting.
 impl fmt::Debug for EffectiveRuleV2 {
@@ -641,41 +663,59 @@ impl fmt::Debug for EffectiveRuleV2 {
 }
 
 /// Internal v2 effective route model (Plan §3.2); leaves v1 [`RouteModel`] untouched.
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(remote = "Self", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RouteModelV2 {
     pub version: u32,
     pub rules: Vec<EffectiveRuleV2>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns_servers: Vec<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "deserialize_unique_map"
-    )]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub static_hosts: BTreeMap<String, Vec<String>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "some_string_enum"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_action: Option<RouteAction>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "some_string_enum"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub domain_strategy: Option<RouteDomainStrategy>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "is_false")]
     pub fake_dns: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "some_object"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_policy: Option<DnsPolicy>,
 }
-impl_object_serde!(RouteModelV2);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawRouteModelV2 {
+    version: u32,
+    rules: Vec<EffectiveRuleV2>,
+    #[serde(default)]
+    dns_servers: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
+    static_hosts: BTreeMap<String, Vec<String>>,
+    #[serde(default, deserialize_with = "some_string_enum")]
+    fallback_action: Option<RouteAction>,
+    #[serde(default, deserialize_with = "some_string_enum")]
+    domain_strategy: Option<RouteDomainStrategy>,
+    #[serde(default)]
+    fake_dns: bool,
+    #[serde(default, deserialize_with = "some_object")]
+    dns_policy: Option<DnsPolicy>,
+}
+
+impl<'de> Deserialize<'de> for RouteModelV2 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawRouteModelV2 = deserialize_object(deserializer)?;
+        Ok(Self {
+            version: raw.version,
+            rules: raw.rules,
+            dns_servers: raw.dns_servers,
+            static_hosts: raw.static_hosts,
+            fallback_action: raw.fallback_action,
+            domain_strategy: raw.domain_strategy,
+            fake_dns: raw.fake_dns,
+            dns_policy: raw.dns_policy,
+        })
+    }
+}
 
 // Preserves DNS and route settings without exposing user domains, hosts or resolver URLs in logs.
 impl fmt::Debug for RouteModelV2 {
