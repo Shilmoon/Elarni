@@ -7,11 +7,13 @@ use std::collections::{BTreeMap, HashSet};
 use serde_json::{Value, json};
 
 use crate::compiler::{CUSTOM_DNS_FIELDS, validate_custom_dns};
+use crate::dns_editor::ISSUE_CODES;
 use crate::dns_lookups_tests::compile_editor_dns;
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
     ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
+use crate::routing::MAX_ROUTING_TARGETS;
 use crate::routing_explain_tests::Handle;
 
 fn fixture_path(name: &str) -> String {
@@ -313,6 +315,20 @@ fn ffi_error_boundaries_and_extra_validation_cases() {
     err("dnsCompose", json!({"original": {}}));
     let bad = json!({"original": {}, "rows": [{"type": "DoU", "ip": "1.1.1.1", "pending": "x"}]});
     err("dnsCompose", bad);
+    // Reject serde positional-array struct deserialization at every object boundary.
+    err("dnsDraft", json!([{}]));
+    err(
+        "dnsCompose",
+        json!([{}, [{"type": "DoU", "ip": "1.1.1.1"}]]),
+    );
+    err(
+        "dnsCompose",
+        json!({"original": {}, "rows": [["r0", "DoU", "", "192.0.2.1"]]}),
+    );
+    err(
+        "dnsCompose",
+        json!({"original": {}, "rows": [{"type": "DoU", "ip": "1.1.1.1"}], "hosts": [["a.lan", "192.0.2.1"]]}),
+    );
 
     let hosts: Vec<Value> = (0..4097)
         .map(|i| json!({"host": format!("h{i}.lan"), "address": "192.0.2.1"}))
@@ -331,6 +347,244 @@ fn ffi_error_boundaries_and_extra_validation_cases() {
     for c in want.split_whitespace() {
         assert!(got.contains(c), "missing {c} in {got:?}");
     }
+}
+
+#[test]
+fn compiler_invariants_reject_invalid_and_accept_boundaries() {
+    let h = Handle::new();
+    let reject = |req: Value, code: &str| {
+        let (st, r) = h.call("dnsCompose", req);
+        assert_eq!(st, ELARNI_STATUS_OK);
+        assert_eq!(
+            (&r["ok"], &r["set"], &r["remove"]),
+            (&json!(false), &json!({}), &json!([]))
+        );
+        assert!(issue_codes(&r).contains(code), "missing {code} in {r}");
+        r
+    };
+    let accept_all = |req: Value| {
+        let orig = req["original"].as_object().unwrap().clone();
+        let (st, r) = h.call("dnsCompose", req.clone());
+        assert_eq!(
+            (st, &r["ok"], &r["issues"]),
+            (ELARNI_STATUS_OK, &json!(true), &json!([]))
+        );
+        let mut patched = orig;
+        for k in r["remove"].as_array().unwrap() {
+            patched.remove(k.as_str().unwrap());
+        }
+        patched.extend(r["set"].as_object().unwrap().clone());
+        let content = serde_json::to_string(&Value::Object(patched)).unwrap();
+        let (dst, dr) = h.call(
+            "decodeRouting",
+            json!({"content": content, "keepSystemDns": true}),
+        );
+        assert_eq!(dst, ELARNI_STATUS_OK, "decodeRouting rejected: {dr}");
+
+        let mut custom_req = req;
+        custom_req["customDns"] = json!(true);
+        let (cst, cr) = h.call("dnsCompose", custom_req);
+        assert_eq!(
+            (cst, &cr["ok"], &cr["issues"]),
+            (ELARNI_STATUS_OK, &json!(true), &json!([]))
+        );
+        let (vst, vr) = h.call("customDns", json!({"customDns": cr["set"]}));
+        assert_eq!(vst, ELARNI_STATUS_OK, "customDns rejected: {vr}");
+    };
+    let make_domains = |prefix: &str, count: usize| -> Vec<String> {
+        (0..count).map(|i| format!("{prefix}{i}.x")).collect()
+    };
+    let wildcard = |total: usize| -> String {
+        let host = format!(
+            "*.{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(total - 194)
+        );
+        assert_eq!(host.len(), total);
+        host
+    };
+
+    // 1. DoH bootstrap conflicting with fixed DnsHosts (explicit and inherited) vs matching IP.
+    let r = reject(
+        json!({
+            "original": {},
+            "rows": [{"type": "DoH", "url": "https://dns.example/dns-query", "ip": "192.0.2.2"}],
+            "hosts": [{"host": "dns.example", "address": "192.0.2.1"}]
+        }),
+        "conflictingBootstrapHost",
+    );
+    assert_eq!(r["issues"][0]["rowIndex"], 0);
+    assert_eq!(r["issues"][0]["value"], "dns.example");
+    reject(
+        json!({
+            "original": {"DnsHosts": {"dns.example": "192.0.2.1"}},
+            "rows": [{"type": "DoH", "url": "https://dns.example/dns-query", "ip": "192.0.2.2"}]
+        }),
+        "conflictingBootstrapHost",
+    );
+    accept_all(json!({
+        "original": {},
+        "rows": [{"type": "DoH", "url": "https://dns.example/dns-query", "ip": "192.0.2.1"}],
+        "hosts": [{"host": "DNS.EXAMPLE.", "address": "192.0.2.1"}]
+    }));
+
+    // 2. Two DoH resolvers sharing a hostname with different vs matching bootstrap IPs.
+    let r = reject(
+        json!({
+            "original": {},
+            "rows": [
+                {"type": "DoH", "url": "https://dns.example/a", "ip": "192.0.2.1"},
+                {"type": "DoH", "url": "https://DNS.EXAMPLE/b", "ip": "192.0.2.2"}
+            ]
+        }),
+        "conflictingBootstrapHost",
+    );
+    assert_eq!(r["issues"][0]["rowIndex"], 1);
+    assert_eq!(r["issues"][0]["value"], "dns.example");
+    accept_all(json!({
+        "original": {},
+        "rows": [
+            {"type": "DoH", "url": "https://dns.example/a", "ip": "192.0.2.1"},
+            {"type": "DoH", "url": "https://DNS.EXAMPLE/b", "ip": "192.0.2.1"}
+        ]
+    }));
+
+    // 3. Aggregate resolver domains across scoped resolvers exceeding vs matching MAX_ROUTING_TARGETS.
+    // Generated in Rust rather than committed verbatim in `dns_domain_ops.json` (>1 MiB payload).
+    let half = MAX_ROUTING_TARGETS / 2;
+    reject(
+        json!({
+            "original": {},
+            "rows": [
+                {"type": "DoU", "ip": "1.1.1.1"},
+                {"type": "DoU", "ip": "8.8.8.8", "domains": make_domains("a", half)},
+                {"type": "DoU", "ip": "9.9.9.9", "domains": make_domains("b", half + 1)}
+            ]
+        }),
+        "tooManyDnsTargets",
+    );
+    accept_all(json!({
+        "original": {},
+        "rows": [
+            {"type": "DoU", "ip": "1.1.1.1"},
+            {"type": "DoU", "ip": "8.8.8.8", "domains": make_domains("a", half)},
+            {"type": "DoU", "ip": "9.9.9.9", "domains": make_domains("b", half)}
+        ]
+    }));
+
+    // 4. Combined resolver domains + System DNS names exceeding vs matching MAX_ROUTING_TARGETS.
+    reject(
+        json!({
+            "original": {},
+            "rows": [
+                {"type": "DoU", "ip": "1.1.1.1"},
+                {"type": "DoU", "ip": "8.8.8.8", "domains": make_domains("c", MAX_ROUTING_TARGETS)}
+            ],
+            "system": ["s.lan"]
+        }),
+        "tooManyDnsTargets",
+    );
+    accept_all(json!({
+        "original": {},
+        "rows": [
+            {"type": "DoU", "ip": "1.1.1.1"},
+            {"type": "DoU", "ip": "8.8.8.8", "domains": make_domains("c", MAX_ROUTING_TARGETS - 1)}
+        ],
+        "system": ["s.lan"]
+    }));
+
+    // 5. Wildcard fixed host >253-byte canonical key (fresh & imported) vs 253-byte boundary.
+    let too_long = wildcard(254);
+    reject(
+        json!({
+            "original": {},
+            "rows": [{"type": "DoU", "ip": "1.1.1.1"}],
+            "hosts": [{"host": &too_long, "address": "192.0.2.1"}]
+        }),
+        "invalidHostName",
+    );
+    reject(
+        json!({
+            "original": {"DnsHosts": {&too_long: "192.0.2.1"}},
+            "rows": [{"type": "DoU", "ip": "1.1.1.1"}],
+            "hosts": [{"host": &too_long, "address": "192.0.2.1"}]
+        }),
+        "invalidHostName",
+    );
+    accept_all(json!({
+        "original": {},
+        "rows": [{"type": "DoU", "ip": "1.1.1.1"}],
+        "hosts": [{"host": wildcard(253), "address": "192.0.2.1"}]
+    }));
+}
+
+#[test]
+fn dns_draft_preserves_raw_rows_for_restore_and_custom_dns() {
+    let h = Handle::new();
+    let profile = json!({
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+                {"Type": "DoU", "IP": "8.8.8.8", "Domains": ["domain:a.example"]},
+                {"Type": "DoU", "IP": "9.9.9.9", "Domains": ["domain:b.example"], "Lists": ["corp"]}
+            ]
+        },
+        "ManagedSources": [
+            {"id": "corp", "url": "https://lists.example/corp.txt", "destination": "dns", "matchMode": "subdomains"}
+        ]
+    });
+
+    // Removing managed lists leaves stored ownership intact on `rows` while settling `placedRows`.
+    let (st, draft) = h.call(
+        "dnsDraft",
+        json!({"profile": &profile, "managedListIds": []}),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK);
+    assert_eq!(draft["rows"][2]["lists"], json!(["corp"]));
+    assert_eq!(draft["placedRows"][2]["lists"], json!([]));
+
+    // Restoring `corp` and composing `rows` keeps ownership on r2 instead of moving it to r1.
+    let (st, composed) = h.call(
+        "dnsCompose",
+        json!({"original": &profile, "rows": draft["rows"], "managedListIds": ["corp"]}),
+    );
+    assert_eq!((st, &composed["ok"]), (ELARNI_STATUS_OK, &json!(true)));
+    assert_eq!(composed["placedRows"][1]["lists"], json!([]));
+    assert_eq!(composed["placedRows"][2]["lists"], json!(["corp"]));
+    assert_eq!(
+        composed["set"]["DnsLookups"]["Resolvers"][2]["Lists"],
+        json!(["corp"])
+    );
+
+    // Raw stored lists survive `dnsDraft` so Custom DNS validation still reports `customDnsListsForbidden`.
+    let stored_only = json!({
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+                {"Type": "DoU", "IP": "8.8.8.8", "Domains": [], "Lists": ["corp"]}
+            ]
+        }
+    });
+    let (st, draft) = h.call(
+        "dnsDraft",
+        json!({"profile": &stored_only, "managedListIds": []}),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK);
+    assert_eq!(draft["rows"][1]["lists"], json!(["corp"]));
+    let (st, custom) = h.call(
+        "dnsCompose",
+        json!({"original": &stored_only, "rows": draft["rows"], "managedListIds": [], "customDns": true}),
+    );
+    assert_eq!((st, &custom["ok"]), (ELARNI_STATUS_OK, &json!(false)));
+    assert_eq!(
+        (&custom["set"], &custom["remove"]),
+        (&json!({}), &json!([]))
+    );
+    assert!(issue_codes(&custom).contains("customDnsListsForbidden"));
 }
 
 #[test]
@@ -353,8 +607,20 @@ fn dns_domain_ops_fixture_matches_the_library() {
         lines.push(format!("  {}", serde_json::to_string(&rec).unwrap()));
     }
     assert!(ops.contains("dnsDraft") && ops.contains("dnsCompose"));
-    for req in "unsupportedDnsLookups emptyResolvers tooManyResolvers invalidResolverType invalidResolverUrl invalidResolverIp invalidResolverDomain noGeneralResolver missingListOwner emptySystemNames tooManySystemNames invalidSystemName duplicateSystemName invalidHostName invalidHostAddress duplicateHostName customDnsListsForbidden".split_whitespace() {
-        assert!(codes.contains(req), "fixture missing issue {req}");
+    // `tooManyDnsTargets` requires >100,000 targets (>1 MiB JSON), so it is generated and pinned
+    // in `compiler_invariants_reject_invalid_and_accept_boundaries` instead of committed verbatim
+    // in `dns_domain_ops.json`. Every other code emitted by `dns_editor` must appear here.
+    const RUST_ONLY_CODE: &str = "tooManyDnsTargets";
+    for &req in ISSUE_CODES {
+        if req != RUST_ONLY_CODE {
+            assert!(codes.contains(req), "fixture missing issue {req}");
+        }
+    }
+    for got in &codes {
+        assert!(
+            ISSUE_CODES.contains(&got.as_str()),
+            "fixture has unlisted issue {got}"
+        );
     }
     let about = json!(committed["about"]);
     let body = lines.join(",\n");

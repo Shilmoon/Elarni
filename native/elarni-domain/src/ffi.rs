@@ -132,10 +132,11 @@ fn default_tun_mtu() -> u16 {
 
 fn dns_editor_reply<Req: serde::de::DeserializeOwned>(
     payload: Value,
+    array_object_keys: &[&str],
     run: impl FnOnce(Req) -> Result<Value, &'static str>,
 ) -> (ElarniStatus, Value) {
-    let res = serde_json::from_value(payload)
-        .map_err(|_| "invalid DNS editor payload")
+    let res = crate::dns_editor::check_object_shape(&payload, array_object_keys)
+        .and_then(|()| serde_json::from_value(payload).map_err(|_| "invalid DNS editor payload"))
         .and_then(run);
     match res {
         Ok(reply) => (ELARNI_STATUS_OK, reply),
@@ -480,8 +481,12 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(_) => (ELARNI_STATUS_PARSE_ERROR, json!({"code": "invalidDns"})),
             }
         }
-        "dnsDraft" => dns_editor_reply(envelope.payload, crate::dns_editor::dns_draft),
-        "dnsCompose" => dns_editor_reply(envelope.payload, crate::dns_editor::dns_compose),
+        "dnsDraft" => dns_editor_reply(envelope.payload, &[], crate::dns_editor::dns_draft),
+        "dnsCompose" => dns_editor_reply(
+            envelope.payload,
+            &["rows", "hosts"],
+            crate::dns_editor::dns_compose,
+        ),
         "decodeRouting" => {
             let payload: RoutingRequest = match serde_json::from_value(envelope.payload) {
                 Ok(payload) => payload,

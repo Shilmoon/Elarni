@@ -3,14 +3,15 @@
 //! validates/composes edited drafts back into canonical DNS field patches without touching
 //! unrelated profile keys.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::compiler::{
-    CUSTOM_DNS_FIELDS, invalid_regexp, is_geodata_site, unreadable_geodata, valid_ip_target,
+    CUSTOM_DNS_FIELDS, doh_url_host, invalid_regexp, is_geodata_site, unreadable_geodata,
+    valid_ip_target, valid_static_host_key,
 };
 use crate::dns_names::{has_rule_prefix, parse_dns_name};
 use crate::routing::{
@@ -19,6 +20,49 @@ use crate::routing::{
 };
 
 const LEGACY_ALIASES: [&str; 4] = ["DomesticDNSIp", "DomesticDns", "RemoteDNSIp", "RemoteDns"];
+
+#[cfg(test)]
+pub(crate) const ISSUE_CODES: &[&str] = &[
+    "unsupportedDnsLookups",
+    "emptyResolvers",
+    "tooManyResolvers",
+    "invalidResolverType",
+    "invalidResolverUrl",
+    "invalidResolverIp",
+    "invalidResolverDomain",
+    "conflictingBootstrapHost",
+    "tooManyDnsTargets",
+    "noGeneralResolver",
+    "missingListOwner",
+    "emptySystemNames",
+    "tooManySystemNames",
+    "invalidSystemName",
+    "duplicateSystemName",
+    "tooManyHosts",
+    "invalidHostName",
+    "invalidHostAddress",
+    "duplicateHostName",
+    "customDnsListsForbidden",
+];
+
+/// Verifies JSON object shape on the top-level payload and on every element of listed array keys
+/// so serde does not accept positional JSON arrays in place of struct objects.
+pub(crate) fn check_object_shape(
+    payload: &Value,
+    array_object_keys: &[&str],
+) -> Result<(), &'static str> {
+    let Some(obj) = payload.as_object() else {
+        return Err("payload must be an object");
+    };
+    for &key in array_object_keys {
+        if let Some(items) = obj.get(key).and_then(Value::as_array)
+            && !items.iter().all(Value::is_object)
+        {
+            return Err("invalid DNS editor payload");
+        }
+    }
+    Ok(())
+}
 
 fn null_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
     d: D,
@@ -84,6 +128,8 @@ pub struct DnsIssue {
 }
 
 fn push(out: &mut Vec<DnsIssue>, code: &'static str, row_index: Option<usize>, val: Option<&str>) {
+    #[cfg(test)]
+    debug_assert!(ISSUE_CODES.contains(&code), "unlisted issue code: {code}");
     let value = val.map(str::to_owned);
     out.push(DnsIssue {
         code,
@@ -134,8 +180,7 @@ pub fn dns_draft(req: DnsDraftRequest) -> Result<Value, &'static str> {
             });
         }
     }
-    let rows = place(&raw, &ids, false, None);
-    let placed = place(&rows, &ids, absent, owner.as_deref());
+    let placed = place(&raw, &ids, absent, owner.as_deref());
     // `serde_json::Map` is backed by `BTreeMap`, so host keys are already sorted.
     let mut hosts = Vec::new();
     if let Some(m) = p.get("DnsHosts").and_then(Value::as_object) {
@@ -146,7 +191,7 @@ pub fn dns_draft(req: DnsDraftRequest) -> Result<Value, &'static str> {
     }
     let imported: Vec<_> = hosts.iter().map(|h| h.host.as_str()).collect();
     Ok(json!({
-        "schemaVersion": 1, "rows": rows, "placedRows": placed, "system": system, "hosts": hosts,
+        "schemaVersion": 1, "rows": raw, "placedRows": placed, "system": system, "hosts": hosts,
         "importedHosts": imported, "fakeDns": fake_flag(p).unwrap_or(false),
         "domesticDomainsAbsent": absent, "implicitOwnerId": owner, "unsupported": unsup,
     }))
@@ -193,6 +238,15 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
         if let Some(names) = &system {
             check_system(names, &mut issues);
         }
+        let dns_targets = placed
+            .iter()
+            .filter_map(|r| r.domains.as_ref())
+            .map(Vec::len)
+            .sum::<usize>()
+            + system.as_ref().map_or(0, Vec::len);
+        if dns_targets > MAX_ROUTING_TARGETS {
+            push(&mut issues, "tooManyDnsTargets", None, None);
+        }
         if let Some(hosts) = req.hosts {
             let map = orig.get("DnsHosts").and_then(Value::as_object);
             let keys = req
@@ -201,6 +255,13 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
             let imp: HashSet<String> = keys.into_iter().collect();
             hosts_map = Some(check_hosts(&hosts, &imp, req.custom_dns, &mut issues));
         }
+        check_bootstrap_conflicts(
+            &placed,
+            hosts_map.as_ref(),
+            orig,
+            req.custom_dns,
+            &mut issues,
+        );
     }
 
     let ok = issues.is_empty();
@@ -326,9 +387,6 @@ fn check_resolvers(rows: &[DraftRow], ids: &[String], custom: bool, out: &mut Ve
             _ => add("invalidResolverType", Some(i), r.kind.as_deref()),
         }
         if let Some(domains) = &r.domains {
-            if domains.len() > MAX_ROUTING_TARGETS {
-                add("invalidResolverDomain", Some(i), None);
-            }
             for d in domains.iter().filter(|d| bad(d)) {
                 add("invalidResolverDomain", Some(i), Some(d));
             }
@@ -344,6 +402,54 @@ fn check_resolvers(rows: &[DraftRow], ids: &[String], custom: bool, out: &mut Ve
             let used = claimed_lists(rows);
             if ids.iter().any(|id| !used.contains(id.as_str())) {
                 add("missingListOwner", None, None);
+            }
+        }
+    }
+}
+
+fn check_bootstrap_conflicts(
+    rows: &[DraftRow],
+    hosts_map: Option<&Map<String, Value>>,
+    orig: &Map<String, Value>,
+    custom: bool,
+    out: &mut Vec<DnsIssue>,
+) {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let fixed = hosts_map.or_else(|| {
+        (!custom)
+            .then(|| orig.get("DnsHosts").and_then(Value::as_object))
+            .flatten()
+    });
+    if let Some(map) = fixed {
+        for (k, v) in map {
+            if let Some(addr) = v.as_str().map(str::trim)
+                && addr.parse::<IpAddr>().is_ok()
+            {
+                seen.entry(host_key(k).to_ascii_lowercase())
+                    .or_insert_with(|| addr.to_owned());
+            }
+        }
+    }
+    for (i, r) in rows.iter().enumerate() {
+        if r.kind.as_deref() != Some("DoH") || r.ip.is_empty() || r.ip.parse::<IpAddr>().is_err() {
+            continue;
+        }
+        let Ok(url) = url::Url::parse(&r.url) else {
+            continue;
+        };
+        if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+            continue;
+        }
+        let Some(host) = doh_url_host(&url) else {
+            continue;
+        };
+        match seen.get(host) {
+            Some(existing) if existing != &r.ip => {
+                push(out, "conflictingBootstrapHost", Some(i), Some(host));
+            }
+            Some(_) => {}
+            None => {
+                seen.insert(host.to_owned(), r.ip.clone());
             }
         }
     }
@@ -408,14 +514,17 @@ fn host_canonical(h: &str, imported: bool, custom: bool) -> Option<String> {
             && bare.trim_matches('.') == bare
             && !bare.contains("..");
         if has_rule_prefix(bare) || plain {
-            (h.len() <= 253 && h.is_ascii())
-                .then(|| parsed.map_or_else(|| host_key(h), |n| n.key()))?
+            valid_static_host_key(h).then(|| parsed.map_or_else(|| host_key(h), |n| n.key()))?
         } else {
             parsed?.key()
         }
     } else {
         parse_dns_name(h)?.key()
     };
+    let compiled = host_key(h);
+    if !valid_static_host_key(&key) || !valid_static_host_key(&compiled) {
+        return None;
+    }
     let low = h.to_ascii_lowercase();
     let bad = custom && (is_geodata_site(&low) || unreadable_geodata(&low) || invalid_regexp(&low));
     (!bad).then_some(key)

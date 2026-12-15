@@ -794,6 +794,19 @@ pub(crate) const CUSTOM_DNS_FIELDS: [&str; 10] = [
     "FakeDNS",
 ];
 
+/// Whether a compiled `DnsHosts` key satisfies Xray's static-host key bounds.
+pub(crate) fn valid_static_host_key(domain: &str) -> bool {
+    !domain.is_empty() && domain.len() <= 253 && domain.is_ascii()
+}
+
+/// The unbracketed host of an HTTPS DoH URL, matching the key pinned in `static_hosts`.
+pub(crate) fn doh_url_host(url: &url::Url) -> Option<&str> {
+    (url.scheme() == "https")
+        .then(|| url.host_str())
+        .flatten()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+}
+
 /// Whether a site rule references an external or built-in geodata list, which Custom DNS forbids.
 pub(crate) fn is_geodata_site(site: &str) -> bool {
     let s = site.trim_start_matches('!').to_ascii_lowercase();
@@ -950,12 +963,7 @@ pub(crate) fn compile_owned_config(
         .static_hosts
         .iter()
         .map(|(domain, addresses)| {
-            if domain.is_empty()
-                || domain.len() > 253
-                || !domain.is_ascii()
-                || addresses.is_empty()
-                || addresses.len() > 4
-            {
+            if !valid_static_host_key(domain) || addresses.is_empty() || addresses.len() > 4 {
                 return Err(CompileError::InvalidStaticHost);
             }
             let addresses = addresses
@@ -1021,9 +1029,7 @@ pub(crate) fn compile_owned_config(
             if !resolver.bootstrap_ips.is_empty() || named_doh {
                 let host = url
                     .as_ref()
-                    .filter(|url| url.scheme() == "https")
-                    .and_then(|url| url.host_str())
-                    .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+                    .and_then(doh_url_host)
                     .ok_or(CompileError::InvalidDns)?;
                 let port = url
                     .as_ref()
@@ -1090,11 +1096,9 @@ pub(crate) fn compile_owned_config(
                             "ip": [resolver.address], "outboundTag": "elarni-proxy"
                         }),
                     );
-                } else if let Some(url) = url.as_ref().filter(|url| url.scheme() == "https")
-                    && let Some(host) = url
-                        .host_str()
-                        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
-                        .filter(|host| host.parse::<IpAddr>().is_ok())
+                } else if let Some(url) = url.as_ref()
+                    && let Some(host) =
+                        doh_url_host(url).filter(|host| host.parse::<IpAddr>().is_ok())
                     && let Some(port) = url.port_or_known_default()
                 {
                     if resolver.bootstrap_ips.is_empty() {
