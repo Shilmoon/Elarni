@@ -597,6 +597,8 @@ fn geodata_requirements_helpers_and_validation() {
         json!({"routeModel": "bad"}),
         json!({"routeModel": {}, "relatedProfiles": [{"routeModel": 42}]}),
         json!({"routeModel": {}, "includeRelated": "yes"}),
+        json!({"routeModel": {}, "includeRelatedExternal": "yes"}),
+        json!({"routeModel": {}, "preserveExternalCase": 1}),
     ];
     for bad in bad_cases {
         assert_eq!(
@@ -632,7 +634,10 @@ fn geodata_requirements_fixture_matches_the_library() {
     #[rustfmt::skip]
     let checks = [
         by["assigned servers as full config JSON"] == by["assigned servers as pre-extracted selector strings"],
+        by["related profiles included by default"] == by["related profiles include external selectors for Dart/Android"],
         d("related profiles included by default") != d("related profiles excluded for iOS"),
+        d("related profiles include external selectors for Dart/Android") != d("related profiles exclude external selectors for macOS"),
+        d("mixed-case external selector with list preserves case for Dart/Android") != d("mixed-case external selector with list lowercases for Apple"),
         d("refresh invalidation: baseline") != d("refresh invalidation: related profile adds list"),
         d("refresh invalidation: baseline") == d("refresh invalidation: unrelated edit preserves digest"),
     ];

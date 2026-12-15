@@ -29,19 +29,25 @@ void main() {
       catalog.data..['subscriptions'] = subs..['assignments'] = assign;
       final (:needed, :skipped) = DesktopAutomation.geodataNames(catalog, {'id': 'own', 'enabled': true, 'routeModel': payload['routeModel'] ?? {}});
       final dartOpt = {...skipped};
+      final incRelExt = payload['includeRelatedExternal'] != false;
+      final presExtCase = payload['preserveExternalCase'] == true;
+      String normExt(String s) { final bare = s.replaceFirst(RegExp('^!+'), ''); return presExtCase ? bare : bare.toLowerCase(); }
       if (payload['includeRelated'] != false) {
         for (final other in relRoutes) {
           final theirs = DesktopAutomation.geodataNames(catalog, other);
-          for (final s in [...theirs.needed, ...theirs.skipped]) dartOpt.add(DesktopAutomation.geodataList(s) ?? s);
+          for (final s in [...theirs.needed, ...theirs.skipped]) {
+            if (!incRelExt && _isExt(s)) continue;
+            dartOpt.add(DesktopAutomation.geodataList(s) ?? s);
+          }
         }
       }
       final ownAll = [...needed, ...skipped];
       expect(ownAll.map(DesktopAutomation.geodataList).whereType<String>().toSet().toList()..sort(), want['lists'], reason: name);
       expect(ownAll.any(_isExt), want['hasExternal'], reason: name);
       final req = <String>{}, opt = <String>{};
-      for (final s in needed) { if (_isExt(s)) { req.add(s.replaceFirst(RegExp('^!+'), '').toLowerCase()); } else if (DesktopAutomation.geodataList(s) case final l?) { req.add(l); } }
+      for (final s in needed) { if (_isExt(s)) { req.add(normExt(s)); } else if (DesktopAutomation.geodataList(s) case final l?) { req.add(l); } }
       for (final s in dartOpt) {
-        if (_isExt(s)) { (skipped.contains(s) ? req : opt).add(s.replaceFirst(RegExp('^!+'), '').toLowerCase()); }
+        if (_isExt(s)) { (skipped.contains(s) ? req : opt).add(normExt(s)); }
         else if (DesktopAutomation.geodataList(s) case final l?) { (skipped.contains(s) && _isNeg(s) ? req : opt).add(l); }
       }
       opt.removeAll(req);
@@ -54,5 +60,8 @@ void main() {
     expect(digests['refresh invalidation: baseline'], digests['refresh invalidation: unrelated edit preserves digest']);
     expect(digests['refresh invalidation: baseline'], isNot(digests['refresh invalidation: related profile adds list']));
     expect(digests['related profiles included by default'], isNot(digests['related profiles excluded for iOS']));
+    expect(digests['related profiles included by default'], digests['related profiles include external selectors for Dart/Android']);
+    expect(digests['related profiles include external selectors for Dart/Android'], isNot(digests['related profiles exclude external selectors for macOS']));
+    expect(digests['mixed-case external selector with list preserves case for Dart/Android'], isNot(digests['mixed-case external selector with list lowercases for Apple']));
   });
 }

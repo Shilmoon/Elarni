@@ -1159,6 +1159,8 @@ pub struct GeodataRequirementsRequest {
     pub servers: Vec<Value>,
     pub related_profiles: Vec<RelatedGeodataProfile>,
     pub include_related: Option<bool>,
+    pub include_related_external: Option<bool>,
+    pub preserve_external_case: Option<bool>,
 }
 
 /// Canonical geodata requirements for a profile, its servers, and optional related profiles.
@@ -1175,16 +1177,24 @@ pub struct GeodataRequirements {
 /// Canonical list name (`geoip:<code>` or `geosite:<code>`, lowercase, without `!` or `@attr`),
 /// or `None` for external, non-list, or empty-code selectors.
 pub fn geodata_list(selector: &str) -> Option<String> {
-    parse_selector(selector).and_then(|(v, ext, _)| (!ext).then_some(v))
+    parse_selector(selector, false).and_then(|(v, ext, _)| (!ext).then_some(v))
 }
 
-fn parse_selector(raw: &str) -> Option<(String, bool, bool)> {
+fn parse_selector(raw: &str, preserve_external_case: bool) -> Option<(String, bool, bool)> {
     let bare = raw.trim_start_matches('!');
     let lower = bare.to_lowercase();
     let (kind, rest) = lower.split_once(':')?;
     let neg = bare.len() != raw.len();
     match kind {
-        "ext" | "ext-ip" | "ext-site" | "ext-domain" => Some((lower, true, neg)),
+        "ext" | "ext-ip" | "ext-site" | "ext-domain" => Some((
+            if preserve_external_case {
+                bare.to_owned()
+            } else {
+                lower
+            },
+            true,
+            neg,
+        )),
         "geoip" | "geosite" => {
             let after = rest.trim_start_matches('!');
             let code = after.split('@').next().unwrap_or("");
@@ -1232,15 +1242,19 @@ pub fn geodata_requirements(
     if !ok(&req.route_model) || req.related_profiles.iter().any(|p| !ok(&p.route_model)) {
         return Err("routeModel must be an object or null");
     }
+    let include_related_external = req.include_related_external.unwrap_or(true);
+    let preserve_external_case = req.preserve_external_case.unwrap_or(false);
     let (mut sel, mut opt, mut lists) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let mut has_external = false;
     let mut collect = |model: &Value, servers: &[Value], own: bool| {
         let mut visit = |raw: &str, skip: bool| {
-            let Some((val, ext, neg)) = parse_selector(raw) else {
+            let Some((val, ext, neg)) = parse_selector(raw, preserve_external_case) else {
                 return;
             };
             if !own {
-                opt.insert(val);
+                if !ext || include_related_external {
+                    opt.insert(val);
+                }
             } else if ext {
                 has_external = true;
                 sel.insert(val);

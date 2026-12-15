@@ -48,9 +48,12 @@ class GeodataRequirementsContractTest {
             val (rawSel, rawOpt) = Automation.assetSelectors(src, rts, asg, "own")
             assertEquals("$name: lists", strs(w.getJSONArray("lists")), (ownNeeded + ownSkipped).mapNotNull(Automation::geodataList).toSortedSet().toList())
             assertEquals("$name: hasExternal", w.getBoolean("hasExternal"), (ownNeeded + ownSkipped).any(::isExt))
+            val incRelExt = p.optBoolean("includeRelatedExternal", true)
+            val presExtCase = p.optBoolean("preserveExternalCase", false)
+            val normExt = { s: String -> s.trimStart('!').let { if (presExtCase) it else it.lowercase() } }
             val req = sortedSetOf<String>(); val opt = sortedSetOf<String>()
-            for (s in rawSel) if (isExt(s)) req.add(s.trimStart('!').lowercase()) else Automation.geodataList(s)?.let(req::add)
-            for (s in rawOpt) if (isExt(s)) (if (s in ownSkipped) req else opt).add(s.trimStart('!').lowercase())
+            for (s in rawSel) if (isExt(s)) req.add(normExt(s)) else Automation.geodataList(s)?.let(req::add)
+            for (s in rawOpt) if (isExt(s)) { if (s in ownSkipped) req.add(normExt(s)) else if (incRelExt) opt.add(normExt(s)) }
                 else Automation.geodataList(s)?.let { (if (s in ownSkipped && isNeg(s)) req else opt).add(it) }
             opt.removeAll(req)
             assertEquals("$name: selectors", wSel, req.toList()); assertEquals("$name: optional", wOpt, opt.toList())
@@ -64,5 +67,8 @@ class GeodataRequirementsContractTest {
         }
         assertEquals(digests["refresh invalidation: baseline"], digests["refresh invalidation: unrelated edit preserves digest"])
         assertNotEquals(digests["refresh invalidation: baseline"], digests["refresh invalidation: related profile adds list"])
+        assertEquals(digests["related profiles included by default"], digests["related profiles include external selectors for Dart/Android"])
+        assertNotEquals(digests["related profiles include external selectors for Dart/Android"], digests["related profiles exclude external selectors for macOS"])
+        assertNotEquals(digests["mixed-case external selector with list preserves case for Dart/Android"], digests["mixed-case external selector with list lowercases for Apple"])
     }
 }

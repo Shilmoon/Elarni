@@ -51,8 +51,9 @@ final class GeodataRequirementsContractTests: XCTestCase {
       let rawSel = try XCTUnwrap(captured?["selectors"] as? [String]), rawOpt = try XCTUnwrap(captured?["optional"] as? [String])
       // Pin Swift collectAssetSelectors:1469 quirk on "geosite:@cn" (omittingEmptySubsequences defaults to true).
       if name == "empty-code selectors are ignored" { XCTAssertEqual(rawSel, ["geosite:@cn", "geosite:test"]); XCTAssertEqual(rawOpt, []); continue }
-      var iosPayload = payload; iosPayload["includeRelated"] = false
+      var iosPayload = payload; iosPayload["includeRelated"] = false; iosPayload["preserveExternalCase"] = false
       let iosWant = try RoutingDomainDecoder.request("geodataRequirements", payload: iosPayload)
+      if name == "mixed-case external selector with list lowercases for Apple" { XCTAssertTrue(rawSel.contains("ext:custom.dat:foo"), name) }
       let storeReq = Set(rawSel.compactMap(canonicalize)), storeOpt = Set(rawOpt.compactMap(canonicalize)).subtracting(storeReq)
       XCTAssertEqual(storeReq.sorted(), iosWant["selectors"] as? [String], "\(name): iOS selectors"); XCTAssertEqual(storeOpt.sorted(), iosWant["optional"] as? [String], "\(name): iOS optional")
     }
