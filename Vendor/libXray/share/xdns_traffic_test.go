@@ -22,6 +22,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // XDNS phase 0 fixtures: VLESS with verified TLS over mKCP, carried in DNS
@@ -113,11 +114,19 @@ func (f *xdnsFixture) inbound(host string, port int, mask bool) map[string]any {
 		"settings": object{"clients": []any{object{"id": xdnsFixtureID}}, "decryption": "none"}, "streamSettings": stream}
 }
 
-// startServer runs the inbound in this process; only loopback targets are allowed.
+// startServer runs the inbound in this process. Its only reachable targets are
+// the two echoes: a lab authority may listen on a public address, and the
+// fixture credentials are public. A blocked target closes at once instead of
+// after Freedom's 30-90 s blackhole.
 func (f *xdnsFixture) startServer(host string, port int, mask bool) {
 	type object = map[string]any
+	echo := func(network string, addr net.Addr) object {
+		_, port, _ := net.SplitHostPort(addr.String())
+		return object{"action": "allow", "network": network, "ip": []string{"127.0.0.1/32"}, "port": port}
+	}
 	startTrafficCore(f.t, object{"log": object{"loglevel": "none"}, "inbounds": []any{f.inbound(host, port, mask)},
-		"outbounds": []any{object{"protocol": "freedom", "settings": object{"finalRules": []any{object{"action": "allow", "ip": []string{"127.0.0.1/32"}}}}}}})
+		"outbounds": []any{object{"protocol": "freedom", "settings": object{"finalRules": []any{
+			echo("tcp", f.tcpEcho), echo("udp", f.udpEcho), object{"action": "block", "delay": 0}}}}}})
 }
 
 type xdnsClient struct {
@@ -160,8 +169,16 @@ func xdnsExchange(t *testing.T, instance *core.Instance, target net.Addr, size i
 	if _, err := conn.Write(payload); err != nil {
 		return payload, nil, err
 	}
-	reply := make([]byte, size)
-	n, err := io.ReadFull(conn, reply)
+	reply := make([]byte, size+1)
+	if target.Network() == "udp" {
+		// One read is one datagram: two shorter replies must not pass for the echo.
+		n, err := conn.Read(reply)
+		if err == nil && n != size {
+			err = fmt.Errorf("a %d-byte datagram came back", n)
+		}
+		return payload, reply[:n], err
+	}
+	n, err := io.ReadFull(conn, reply[:size])
 	return payload, reply[:n], err
 }
 
@@ -199,8 +216,9 @@ func recordUDPDials(t *testing.T) func() []string {
 	}
 }
 
-// countingUDP is a loopback UDP socket that counts datagrams and never answers.
-func countingUDP(t *testing.T) (string, *atomic.Int32) {
+// countingUDP is a loopback UDP socket that never answers. It counts the
+// datagrams that count accepts.
+func countingUDP(t *testing.T, count func([]byte) bool) (string, *atomic.Int32) {
 	t.Helper()
 	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -211,13 +229,32 @@ func countingUDP(t *testing.T) (string, *atomic.Int32) {
 	go func() {
 		packet := make([]byte, 4096)
 		for {
-			if _, _, err := socket.ReadFrom(packet); err != nil {
+			n, _, err := socket.ReadFrom(packet)
+			if err != nil {
 				return
 			}
-			received.Add(1)
+			if count(packet[:n]) {
+				received.Add(1)
+			}
 		}
 	}()
 	return socket.LocalAddr().String(), &received
+}
+
+func anyDatagram([]byte) bool { return true }
+
+// xdnsQuestion reports whether packet is a DNS query with one TXT question under domain.
+func xdnsQuestion(domain string) func([]byte) bool {
+	suffix := "." + strings.ToLower(domain) + "."
+	return func(packet []byte) bool {
+		var query dnsmessage.Message
+		if query.Unpack(packet) != nil || query.Header.Response || len(query.Questions) != 1 {
+			return false
+		}
+		question := query.Questions[0]
+		return question.Type == dnsmessage.TypeTXT && question.Class == dnsmessage.ClassINET &&
+			strings.HasSuffix(strings.ToLower(question.Name.String()), suffix)
+	}
 }
 
 // TestXDNSCarriesVerifiedTraffic is the functional baseline: application TCP and
@@ -227,7 +264,7 @@ func TestXDNSCarriesVerifiedTraffic(t *testing.T) {
 	f := newXDNSFixture(t)
 	authority := trafficPort(t)
 	f.startServer("127.0.0.1", authority, true)
-	nominal, nominalReceived := countingUDP(t)
+	nominal, nominalReceived := countingUDP(t, anyDatagram)
 	host, rawPort, _ := net.SplitHostPort(nominal)
 	nominalPort, _ := strconv.Atoi(rawPort)
 	resolver := net.JoinHostPort("127.0.0.1", strconv.Itoa(authority))
@@ -254,6 +291,27 @@ func TestXDNSCarriesVerifiedTraffic(t *testing.T) {
 	if resolverDials == 0 {
 		t.Errorf("no UDP socket went through the socket controller to the resolver: %v", inventory)
 	}
+	// The authority's outbound reaches the echoes only.
+	other, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	var otherAccepted atomic.Int32
+	go func() {
+		for {
+			peer, err := other.Accept()
+			if err != nil {
+				return
+			}
+			otherAccepted.Add(1)
+			peer.Close()
+		}
+	}()
+	if _, reply, err := xdnsExchange(t, client, other.Addr(), 16, 3*time.Second); err == nil || len(reply) > 0 || otherAccepted.Load() > 0 {
+		t.Errorf("another loopback port was reached: %d bytes, %d connections (%v)", len(reply), otherAccepted.Load(), err)
+	}
+
 	// Evidence for the ownership fix (plan PR 02): stock FinalMask also opens a
 	// UDP socket toward the logical address, which XDNS never uses or closes.
 	t.Logf("UDP sockets through the controller: %d to the resolver, %d to the logical address", resolverDials, nominalDials)
@@ -292,7 +350,7 @@ func TestXDNSRefusesWrongIdentity(t *testing.T) {
 			resolver := net.JoinHostPort("127.0.0.1", strconv.Itoa(authority))
 			var questions *atomic.Int32
 			if fixture.silent {
-				resolver, questions = countingUDP(t)
+				resolver, questions = countingUDP(t, xdnsQuestion(f.domain))
 			}
 			client, _ := startTrafficCore(t, f.profile(xdnsClient{address: "127.0.0.1", port: authority, id: fixture.id,
 				serverName: fixture.serverName, resolvers: []string{"udp://" + resolver}}))
@@ -305,7 +363,7 @@ func TestXDNSRefusesWrongIdentity(t *testing.T) {
 				t.Errorf("the application destination accepted %d connections", n)
 			}
 			if questions != nil && questions.Load() == 0 {
-				t.Error("the client sent no DNS question to its resolver")
+				t.Error("the client sent no TXT question under the tunnel suffix to its resolver")
 			}
 		})
 	}
