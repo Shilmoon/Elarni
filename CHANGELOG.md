@@ -47,6 +47,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- A server link whose FinalMask (`fm`) is given twice, cannot be decoded, or is not one well-formed JSON object is now refused instead of being imported without its mask or with only part of it. This covers VLESS, VMess, Trojan, Shadowsocks, Hysteria 2 and WireGuard links.
+- For contributors: the bounded VLESS share form of an XDNS profile (`xdnsLinkProfile` and `xdnsShareLink` in `Vendor/libXray/share/xdns_link.go`) converts to the profile and back with the mask exactly as the link sends it. An XDNS mask on any other link is refused where the link is converted, and an XDNS profile the link form cannot say in full is shared as its JSON. Imports still refuse XDNS profiles.
 - For contributors: the XDNS transport no longer looks up or opens a UDP socket toward the logical server address of its outbound, which it never used or closed; it opens sockets to its resolvers only, and its config build no longer logs the tunnel suffix. The app still refuses XDNS profiles.
 - Windows: a DNS answer too large for one UDP packet, sent without the truncation flag, is asked again over TCP instead of failing the lookup.
 - All platforms: clearing out old routing geofile downloads no longer stops at the first folder it cannot delete (for example one an antivirus holds open), so the other unused downloads are still removed and stop taking disk space.

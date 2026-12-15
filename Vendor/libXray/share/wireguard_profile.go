@@ -361,8 +361,17 @@ func importWireGuardLink(text string) (ClientProfile, error) {
 			continue
 		case "fm":
 			// 3x-ui and v2rayN carry the server's FinalMask; WireGuard dials UDP, so only UDP masks apply.
-			if err := json.Unmarshal([]byte(values[0]), &mask); err != nil || mask == nil {
+			// The other keys are read in any case; the mask has the one spelling its reader takes.
+			text, present, err := linkFinalMask(u.RawQuery, q)
+			if err != nil || !present || key != "fm" {
 				return ClientProfile{}, fmt.Errorf("invalid WireGuard FinalMask")
+			}
+			strict, err := strictFinalMask(text)
+			if err != nil || json.Unmarshal([]byte(text), &mask) != nil || mask == nil {
+				return ClientProfile{}, fmt.Errorf("invalid WireGuard FinalMask")
+			}
+			if xdnsLinkFinalMask(strict) {
+				return ClientProfile{}, errXDNSCarrier
 			}
 			if len(mask.Tcp) > 0 || mask.QuicParams != nil {
 				return ClientProfile{}, fmt.Errorf("WireGuard FinalMask takes only UDP masks")

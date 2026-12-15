@@ -192,6 +192,11 @@ type xrayShareLink struct {
 }
 
 func (proxy xrayShareLink) outbound() (*conf.OutboundDetourConfig, error) {
+	// On every scheme, whether or not it reads "fm". The VLESS form is xdnsLinkProfile's: a typed
+	// outbound cannot hold its mask as sent.
+	if linkAsksXDNS(proxy.link) {
+		return nil, errXDNSCarrier
+	}
 	switch proxy.link.Scheme {
 	case "ss":
 		return proxy.shadowsocksOutbound()
@@ -564,7 +569,11 @@ func (proxy xrayShareLink) hysteriaOutbound() (*conf.OutboundDetourConfig, error
 	// The official URI names no gecko packet sizes: Hysteria's own client defaults stand for them
 	// (geckoPacketSize), unless the link's "fm" names them. The link's layer then says gecko of no size.
 	obfs := query.Get("obfs")
-	unsizedGecko := obfs == "gecko" && query.Get("minPacketSize") == "" && query.Get("maxPacketSize") == "" && query.Get("fm") != ""
+	rawMask, hasMask, err := linkFinalMask(proxy.link.RawQuery, query)
+	if err != nil {
+		return nil, err
+	}
+	unsizedGecko := obfs == "gecko" && query.Get("minPacketSize") == "" && query.Get("maxPacketSize") == "" && hasMask
 	if unsizedGecko {
 		obfs = "salamander"
 	}
@@ -589,9 +598,9 @@ func (proxy xrayShareLink) hysteriaOutbound() (*conf.OutboundDetourConfig, error
 		return nil, mErr
 	}
 	streamSettings.FinalMask = finalMask
-	if rawMask := query.Get("fm"); rawMask != "" {
-		var explicit map[string]any
-		if err := json.Unmarshal([]byte(rawMask), &explicit); err != nil || explicit == nil {
+	if hasMask {
+		explicit, err := strictFinalMask(rawMask)
+		if err != nil {
 			return nil, errHy2MaskInvalid
 		}
 		if err := moveLegacyUDPHop(explicit); err != nil {
@@ -696,9 +705,9 @@ func parseShareURL(line string) (*url.URL, error) {
 	if link, err = url.Parse(scheme + "://" + rest[:colon+1] + first + rest[end:]); err != nil {
 		return nil, err
 	}
-	if query := keepSemicolons(link).Query(); query.Get("ports") == "" {
-		query.Set("ports", ports)
-		link.RawQuery = query.Encode()
+	if keepSemicolons(link).Query().Get("ports") == "" {
+		// Put before the query as written: linkFinalMask reads the parts a parse leaves out.
+		link.RawQuery = strings.TrimSuffix("ports="+url.QueryEscape(ports)+"&"+link.RawQuery, "&")
 	}
 	return link, nil
 }
@@ -759,6 +768,43 @@ func plusKeptQueryValue(rawQuery, key, parsed string) string {
 		}
 	}
 	return parsed
+}
+
+// linkFinalMask is a link's "fm" as url.ParseQuery decodes it ("+" is a space, as generators that
+// form-encode the mask need) and whether the link has one. A link that names "fm" twice, or in a
+// part the parse left out for a malformed escape, does not say which mask its server has, so it is
+// an error and not a link without a mask. An empty or null "fm" says there is none: generators
+// write it for servers without a mask.
+func linkFinalMask(rawQuery string, parsed url.Values) (string, bool, error) {
+	parts := 0
+	for _, part := range strings.Split(rawQuery, "&") {
+		name, _, _ := strings.Cut(part, "=")
+		if key, err := url.QueryUnescape(name); err == nil && key == "fm" {
+			parts++
+		}
+	}
+	if parts == 0 {
+		return "", false, nil
+	}
+	values := parsed["fm"]
+	if parts != 1 || len(values) != 1 {
+		return "", false, fmt.Errorf("the link names its FinalMask twice or in a malformed escape")
+	}
+	if text := strings.Trim(values[0], " \t\r\n"); text == "" || text == "null" {
+		return "", false, nil
+	}
+	return values[0], true, nil
+}
+
+// strictFinalMask reads an "fm" value as the one object it must be, before a typed decode could
+// drop a repeated or case-folded key or turn an invalid byte into U+FFFD.
+func strictFinalMask(text string) (map[string]any, error) {
+	value, err := decodeStrictJSON([]byte(text))
+	mask, ok := value.(map[string]any)
+	if err != nil || !ok || !utf8.ValidString(text) {
+		return nil, fmt.Errorf("the link's FinalMask is not one strict JSON object")
+	}
+	return mask, nil
 }
 
 func clientPort(link *url.URL) (uint16, error) {

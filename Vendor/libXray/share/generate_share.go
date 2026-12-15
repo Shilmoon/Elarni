@@ -33,6 +33,14 @@ func ConvertXrayJsonToShareLinks(xrayBytes []byte) (string, error) {
 		xray.Policy != nil || xray.Observatory != nil || xray.BurstObservatory != nil
 	links := make([]string, 0, len(outbounds))
 	for _, outbound := range outbounds {
+		// An XDNS profile is shared as its bounded VLESS link when that says all of it, and whole
+		// otherwise: the typed link below would rewrite its mask.
+		if xdnsStream(outbound.StreamSetting) {
+			if link, ok := xdnsShareLink(xrayBytes); ok {
+				return link, nil
+			}
+			return string(bytes.TrimSpace(xrayBytes)), nil
+		}
 		link, err := shareLink(outbound)
 		if outbound.Protocol == "tuic" && (err != nil || len(outbounds) != 1 || hasProfileSections) {
 			// The callers tell the profile from links by its first character.

@@ -45,6 +45,18 @@ func parseVMessQrCode(text string) (*conf.OutboundDetourConfig, error) {
 	if err := json.Unmarshal([]byte(text), &qrcode); err != nil {
 		return nil, err
 	}
+	// The format has no FinalMask field, so an "fm" is left unread. One that asks for XDNS, as an
+	// object or as its text, would import as a plain mKCP server.
+	if value, err := decodeStrictJSON([]byte(text)); err == nil {
+		fields, _ := value.(map[string]any)
+		fm := foldedValue(fields, "fm")
+		if mask, isText := fm.(string); isText {
+			fm, _ = decodeStrictJSON([]byte(mask))
+		}
+		if xdnsLinkFinalMask(fm) {
+			return nil, errXDNSCarrier
+		}
+	}
 	return qrcode.outbound()
 }
 
