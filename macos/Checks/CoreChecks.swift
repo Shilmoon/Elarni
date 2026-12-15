@@ -1916,6 +1916,10 @@ struct CoreChecks {
       // An address the plan's own server shares with a standby one stays the plan's own.
       let shared = prepared(["proxy": [entry], "elarni-failover-1": [entry], "elarni-failover-2": [reserve]])
       try expect(shared.routeExclusions(includeAllNetworks: false) == [entry], "a shared address left the exclusions")
+      // The old entry address becomes standby-only even though the set of addresses is unchanged.
+      let swapped = prepared(["proxy": [primary], "elarni-failover-1": [entry], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
+      try expect(started.addresses == swapped.addresses && !started.sameEndpointAddresses(as: swapped) &&
+        swapped.routeExclusions(includeAllNetworks: false) == [primary, app], "a DNS swap kept the old entry exclusion")
       // No group: every address, at each level.
       let plain = prepared(["proxy": [entry], "elarni-app-1a": [app]], failover: nil, standby: [])
       try expect(plain.routeExclusions(includeAllNetworks: false) == plain.addresses && plain.routeExclusions(includeAllNetworks: true) == plain.addresses,
@@ -1942,6 +1946,9 @@ struct CoreChecks {
         back.routeExclusions(includeAllNetworks: true) != running.routeExclusions(includeAllNetworks: true),
         "a standby that came back: \(back.addresses), \(back.routeExclusions(includeAllNetworks: false))")
       let whole = back.restoring(["proxy"], config: "{}", from: started)
+      let alsoMoved = prepared(["proxy": [entry], "elarni-failover-1": [reserve], "elarni-failover-2": [primary]])
+      try expect(whole.addresses == alsoMoved.addresses && !whole.sameEndpointAddresses(as: alsoMoved),
+        "a partial restore hid a change to an existing endpoint")
       try expect(whole.failover?.missing == [] && whole.routeExclusions(includeAllNetworks: false) == [entry] &&
         whole.addresses == [entry, primary, reserve].sorted(), "the plan's own server came back: \(whole.routeExclusions(includeAllNetworks: false))")
     }

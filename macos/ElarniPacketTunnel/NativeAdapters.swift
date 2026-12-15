@@ -703,6 +703,11 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       digest.update(data: inputs)
       digest.update(data: try JSONSerialization.data(withJSONObject: ["resolved": resolved, "unavailable": unavailable,
         "pin": pin, "pinHosts": pinHosts.sorted()], options: [.sortedKeys]))
+      // Route exclusions depend on every answer for each member, even when the first IP stays the same.
+      if plan.failover != nil {
+        digest.update(data: try JSONSerialization.data(withJSONObject: candidatesByPath.mapValues { $0.sorted() },
+                                                       options: [.sortedKeys]))
+      }
       return Data(digest.finalize())
     }
     if let source, let current = lock.withLock({ started }), current.source == source {

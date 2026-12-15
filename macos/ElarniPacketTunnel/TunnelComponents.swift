@@ -307,6 +307,12 @@ struct PreparedXray: Sendable {
   /// The outbounds of the servers that stand in for the plan's own (the compile's "failover" after its first member).
   var standbyTags: Set<String> = []
 
+  /// A DNS refresh can move an address between the entry and a standby without changing their union.
+  func sameEndpointAddresses(as other: PreparedXray) -> Bool {
+    guard addresses.sorted() == other.addresses.sorted() else { return false }
+    if standbyTags.isEmpty && other.standbyTags.isEmpty { return true }
+    return standbyTags == other.standbyTags && addressesByTag == other.addressesByTag
+  }
 
   /// The server addresses that leave the tunnel's routes. Under Strict (Include all networks) all of them, as recovery
   /// always had it. Without it only a provider's reserve group has standby servers, and theirs stay in the routes: a

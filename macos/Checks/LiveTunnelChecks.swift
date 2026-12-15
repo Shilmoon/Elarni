@@ -21,6 +21,7 @@ struct LiveTunnelChecks {
   static func run() async throws {
     try await resolverCancellation()
     try await preparedReuse()
+    try await standbyAddressRefresh()
     try await coreFailover()
     try await coreFailoverUnderOwnRules()
     try await backupOwnHosts()
@@ -489,6 +490,46 @@ struct LiveTunnelChecks {
     try require(stopped.config == first.config && storage(stopped.config) != storage(first.config),
       "a stopped core's configuration was kept, or a compile after Stop differed from the first")
     print("PASS a restart with unchanged inputs reuses the running configuration and other inputs compile")
+  }
+
+  static func standbyAddressRefresh() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "entry", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: ["reserve"], targets: ["https://127.0.0.1/"], reserve: ["reserve"]))
+    func profile(_ host: String) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "socks", "settings": ["servers": [["address": host, "port": 1080]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    let core = NativeXrayCore()
+    func prepare(_ reserve: [String]) async throws -> PreparedXray {
+      core.lookup = { name, _ in name == "entry.invalid" ? ["127.0.0.1"] : reserve }
+      var endpoint = try profile("entry.invalid")
+      defer { endpoint.clear() }
+      return try await core.prepare(plan: plan, endpoint: &endpoint, servers: ["reserve": try profile("reserve.invalid")],
+                                    inboundCredentials: nil, attempt: attempt)
+    }
+    var start = try await prepare(["127.0.0.2"])
+    try require(start.failover?.reserve.count == 1 && start.routeExclusions(includeAllNetworks: false) == ["127.0.0.1"],
+                "the group did not start with one exclusion")
+    // Exercise the running configuration cache without starting public connectivity probes.
+    start.failover = nil
+    try await core.start(start, attempt: attempt)
+    do {
+      let changed = try await prepare(["127.0.0.2", "127.0.0.3"])
+      let routes = changed.routeExclusions(includeAllNetworks: false)
+      try require(routes == ["127.0.0.1"], "a second address of a standby escaped the tunnel: \(routes)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS a standby's extra DNS answer stays inside the tunnel")
   }
 
   /// Runs a fixture process; the semaphore is signalled when it exits. Async checks must not call

@@ -860,8 +860,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
       // the retained configuration and never depends on new DNS or Keychain work.
       let candidate = try await prepareAgain(plan, attempt: attempt)
       try requireActive(generation)
-      let settingsChanged = plan.dnsServers != oldPlan.dnsServers ||
-        candidate.addresses.sorted() != oldCore.addresses.sorted()
+      let settingsChanged = plan.dnsServers != oldPlan.dnsServers || !candidate.sameEndpointAddresses(as: oldCore)
       // A standby server's new address restarts the core and changes no route (PreparedXray.routeExclusions).
       let routesChanged = plan.dnsServers != oldPlan.dnsServers ||
         routeExclusions(candidate).sorted() != routeExclusions(oldCore).sorted()
@@ -1035,7 +1034,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
           back.same || !onlyMissing else { return false }
     guard !token.isEmpty, await xray.failover()?.restoreToken == token else { throw NativeAdapterError.notRunning }
     let config = String(decoding: try JSONSerialization.data(withJSONObject: back.config, options: [.sortedKeys]), as: UTF8.self)
-    let excluded = routeExclusions(running.restoring(back.tags, config: config, from: next))
+    let restored = running.restoring(back.tags, config: config, from: next)
+    if onlyMissing && !restored.sameEndpointAddresses(as: next) { return false }
+    let excluded = routeExclusions(restored)
     let changed = excluded != routeExclusions(running).sorted()
     let outbounds = try back.outbounds.map { try JSONSerialization.data(withJSONObject: $0) }
     do {
