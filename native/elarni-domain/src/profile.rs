@@ -523,6 +523,36 @@ pub(crate) fn chooses_among_servers(profile: &Value, outbounds: &[Value]) -> boo
         })
 }
 
+pub(crate) fn chooses_among_servers_with_imported(
+    profile: &Value,
+    outbounds: &[Value],
+    imported: &ImportedGroupPlan,
+) -> bool {
+    if chooses_among_servers(profile, outbounds) {
+        return true;
+    }
+    if imported.tag_to_auto_group.is_empty() {
+        return false;
+    }
+    if outbounds
+        .first()
+        .and_then(|outbound| outbound["tag"].as_str())
+        .is_some_and(|tag| imported.tag_to_auto_group.contains_key(tag))
+    {
+        return true;
+    }
+    profile
+        .pointer("/routing/rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|rule| {
+            rule["outboundTag"]
+                .as_str()
+                .is_some_and(|tag| imported.tag_to_auto_group.contains_key(tag))
+        })
+}
+
 /// What a profile says beyond its first server: its DNS, its rules, the outbounds those rules
 /// lead to and the other sections the compile reads. The tunnel that runs is the first
 /// outbound's, so a server stands in for it only when its own profile says the same of these
@@ -854,10 +884,24 @@ where
 /// profile's own hosts give the names it connects to. None for what cannot stand in: no client,
 /// one that names no server, one that dials through another outbound, which is not copied
 /// with it, or one whose profile says otherwise than `rules`, the first outbound's `own_rules`.
-fn failover_outbound(server: &Value, rules: &OwnRules) -> Option<(Value, Vec<FailoverHost>)> {
+fn failover_outbound(
+    server: &Value,
+    rules: &OwnRules,
+    policy_group_import_version: u32,
+) -> Option<(Value, Vec<FailoverHost>)> {
     let mut profile = server_profile(server);
     crate::compiler::reject_ambiguous_keys(&profile).ok()?;
-    apply_group_selections(&mut profile).ok()?;
+    let imported =
+        apply_group_selections_with_version(&mut profile, policy_group_import_version).ok()?;
+    if chooses_among_servers_with_imported(
+        &profile,
+        profile["outbounds"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice),
+        &imported,
+    ) {
+        return None;
+    }
     if !own_rules(&profile, rules.reads_dns).same(rules) {
         return None;
     }
@@ -1057,6 +1101,12 @@ fn compile_profile_internal(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<CompiledProfileReconciled, CompileError> {
+    if !matches!(
+        runtime.policy_group_import_version,
+        POLICY_GROUP_IMPORT_DISABLED | POLICY_GROUP_IMPORT_V1
+    ) {
+        return Err(CompileError::InvalidOutbound);
+    }
     if let Some(v2) = routes_v2 {
         crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
@@ -1152,6 +1202,7 @@ fn compile_profile_internal(
             policy_limits,
             own.policy_routing.as_ref(),
             policy_draft.as_ref(),
+            own.policy_group_import_version,
             retained,
             restart_reasons,
             |server, candidate_routes, candidate_routes_v2, same_routes, candidate_preferred_ip| {
@@ -1311,6 +1362,12 @@ fn compile_tunnel_internal(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
+    if !matches!(
+        runtime.policy_group_import_version,
+        POLICY_GROUP_IMPORT_DISABLED | POLICY_GROUP_IMPORT_V1
+    ) {
+        return Err(CompileError::InvalidOutbound);
+    }
     let mut charged_inputs = crate::compiler::ChargedPolicyInputs::default();
     let policy_limits = if let Some(v2) = routes_v2 {
         crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
@@ -1333,7 +1390,8 @@ fn compile_tunnel_internal(
     let scaffold_routes = routes_v2.map(RouteModelV2::dns_scaffold);
     let routes = scaffold_routes.as_ref().or(routes);
     crate::compiler::reject_ambiguous_keys(&profile)?;
-    apply_group_selections(&mut profile)?;
+    let imported_plan =
+        apply_group_selections_with_version(&mut profile, runtime.policy_group_import_version)?;
     let inherit_dns_settings = reads_profile_dns(runtime, routes);
     let profile_own_rules = own_rules(&profile, inherit_dns_settings);
     let root = profile
@@ -1430,7 +1488,7 @@ fn compile_tunnel_internal(
     let led = outbounds[0]["protocol"]
         .as_str()
         .is_some_and(is_client_protocol)
-        && !chooses_among_servers(&profile, &outbounds);
+        && !chooses_among_servers_with_imported(&profile, &outbounds, &imported_plan);
     let mut known: Vec<ServerIdentity> = Vec::new();
     // Effective tunnel DNS hosts for server-identity bootstrap resolution: app/routing static hosts
     // win when the tunnel does not inherit the provider's DNS; provider hosts fill the rest.
@@ -1605,7 +1663,11 @@ fn compile_tunnel_internal(
                 },
                 None => 0,
             };
-            let Some((outbound, hosts)) = failover_outbound(&server.0, &profile_own_rules) else {
+            let Some((outbound, hosts)) = failover_outbound(
+                &server.0,
+                &profile_own_rules,
+                runtime.policy_group_import_version,
+            ) else {
                 continue;
             };
             // Effective bootstrap addresses for this backup as `profile_endpoints` resolves it
@@ -1741,7 +1803,8 @@ fn compile_tunnel_internal(
                 .as_array()
                 .is_some_and(|servers| !servers.is_empty())
         });
-    let mut dns_proxy = effective_dns_proxy(&profile, &outbounds, led);
+    let mut dns_proxy =
+        effective_dns_proxy_with_imported(&profile, &outbounds, led, &imported_plan);
     let dns_proxy_protocol = dns_proxy
         .as_ref()
         .map_or("http", DnsProxyTarget::protocol_hint);
@@ -1785,6 +1848,7 @@ fn compile_tunnel_internal(
     if let Some(strategy) = routes.and_then(|routes| routes.domain_strategy) {
         routing_object.insert("domainStrategy".into(), json!(strategy));
     }
+    let emits_policy = routes_v2.is_some() || !imported_plan.auto_groups.is_empty();
     let mut original_balancer_tags = BTreeSet::new();
     let mut final_balancer_tags = BTreeSet::new();
     let mut renamed_balancers: BTreeMap<String, String> = BTreeMap::new();
@@ -1797,7 +1861,7 @@ fn compile_tunnel_internal(
                 .as_str()
                 .filter(|tag| {
                     !tag.is_empty()
-                        && (routes_v2.is_none()
+                        && (!emits_policy
                             || (tag.len() <= 256 && !tag.chars().any(char::is_control)))
                 })
                 .ok_or(CompileError::InvalidRoute)?;
@@ -1814,7 +1878,7 @@ fn compile_tunnel_internal(
         }
     }
     final_balancer_tags.extend(original_balancer_tags.iter().cloned());
-    if routes_v2.is_some()
+    if emits_policy
         && let Some(balancers) = routing_object
             .get_mut("balancers")
             .filter(|value| !value.is_null())
@@ -1860,7 +1924,7 @@ fn compile_tunnel_internal(
         if let Some(tag) = rule.get("ruleTag").and_then(Value::as_str).filter(|tag| {
             tag.starts_with(crate::compiler::PER_APP_RULE_PREFIX)
                 || tag.starts_with(crate::outbound_registry::POLICY_RULE_PREFIX)
-                || (routes_v2.is_some() && crate::policy_manifest::has_policy_prefix_fold(tag))
+                || (emits_policy && crate::policy_manifest::has_policy_prefix_fold(tag))
         }) {
             let mut renamed = format!("provider-{tag}");
             while !rule_tags.insert(renamed.clone()) {
@@ -1921,6 +1985,12 @@ fn compile_tunnel_internal(
         }
     }
     provider_rules.retain(|rule| rule != &json!({}));
+    let reachable_auto_groups = collect_reachable_imported_auto_groups(
+        &imported_plan,
+        &first_tag,
+        &provider_rules,
+        &dns_proxy,
+    );
     // Expand selectors against provider members before app helper outbounds are added.
     if let Some(balancers) = routing_object
         .get_mut("balancers")
@@ -1930,7 +2000,7 @@ fn compile_tunnel_internal(
             let selectors = balancer["selector"]
                 .as_array()
                 .ok_or(CompileError::InvalidRoute)?;
-            if routes_v2.is_some() && selectors.iter().any(|selector| !selector.is_string()) {
+            if emits_policy && selectors.iter().any(|selector| !selector.is_string()) {
                 return Err(CompileError::InvalidRoute);
             }
             let members: Vec<&String> = tags
@@ -2146,6 +2216,16 @@ fn compile_tunnel_internal(
     let mut policy_reachable_groups = 0usize;
     let mut policy_max_members_per_group = 0usize;
     let mut dns_warnings = Vec::new();
+    if routes_v2.is_some() || !reachable_auto_groups.is_empty() {
+        for helper in &helper_outbounds {
+            if let Some(tag) = helper["tag"].as_str() {
+                registry.namespace_mut().add_occupied(tag.to_owned());
+            }
+        }
+        for bal_tag in &final_balancer_tags {
+            registry.namespace_mut().add_occupied(bal_tag.clone());
+        }
+    }
     if let Some(v2) = routes_v2 {
         if let Some(raw_sys) = owned
             .pointer("/dns/systemLookup/domains")
@@ -2218,19 +2298,11 @@ fn compile_tunnel_internal(
                 &block_tag_for_dns,
             )?;
         }
-        for helper in &helper_outbounds {
-            if let Some(tag) = helper["tag"].as_str() {
-                registry.namespace_mut().add_occupied(tag.to_owned());
-            }
-        }
-        for bal_tag in &final_balancer_tags {
-            registry.namespace_mut().add_occupied(bal_tag.clone());
-        }
         let provider_graph_has_client = provider_graph_has_client(
             &outbounds[..provider_outbound_count],
             routing_object.get("balancers").and_then(Value::as_array),
             &provider_rules,
-        );
+        ) || !reachable_auto_groups.is_empty();
         let direct_tag = format!("{prefix}direct");
         let block_tag = format!("{prefix}block");
         let finalized_tunnel_hosts = owned["dns"]["hosts"].clone();
@@ -2298,10 +2370,42 @@ fn compile_tunnel_internal(
             .and_then(Value::as_array)
             .is_some_and(|ips| !ips.is_empty())
     });
+    let mut imported_http_balancers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let trailing_fallback_rules = if reachable_auto_groups.is_empty() {
+        vec![fallback_rule(first_tag.clone())]
+    } else {
+        let finalized_tunnel_hosts = owned["dns"]["hosts"].clone();
+        let compiled_imported = compile_imported_auto_groups(
+            &imported_plan,
+            &reachable_auto_groups,
+            &outbounds[..provider_outbound_count],
+            &first_tag,
+            &finalized_tunnel_hosts,
+            effective_preferred_ip,
+            routes,
+            routes_v2.is_some(),
+            &mut registry,
+            retained,
+            &mut restart_reasons,
+            routing_object,
+            &mut rules,
+            provider_rules,
+            &mut rule_tags,
+            &mut dns_proxy,
+            &mut policy_outbounds,
+            &mut policy_marker,
+            &mut policy_draft,
+            &mut policy_reachable_groups,
+            &mut policy_max_members_per_group,
+        )?;
+        provider_rules = compiled_imported.provider_rules;
+        imported_http_balancers = compiled_imported.http_balancers;
+        compiled_imported.fallback_rules
+    };
     rules.extend(provider_rules);
     // An explicit rule preserves Xray's original first-outbound fallback even
     // after generated helpers are appended, including after loopback re-entry.
-    rules.push(fallback_rule(first_tag.clone()));
+    rules.extend(trailing_fallback_rules);
     let failover = if failover_members.is_empty() {
         None
     } else {
@@ -2410,7 +2514,11 @@ fn compile_tunnel_internal(
                             enqueue_ob(tag, &mut queue, &mut visited_obs);
                         }
                         DnsProxyTarget::Balancer { tag, .. } => {
-                            visited_bals.insert(tag.clone());
+                            if let Some(http_tags) = imported_http_balancers.get(tag) {
+                                tags_http.extend(http_tags.iter().cloned());
+                            } else {
+                                visited_bals.insert(tag.clone());
+                            }
                         }
                     }
                 }
@@ -2421,10 +2529,12 @@ fn compile_tunnel_internal(
                         {
                             enqueue_ob(t, &mut queue, &mut visited_obs);
                         }
-                        if let Some(b) = rule["balancerTag"].as_str()
-                            && !crate::policy_manifest::has_policy_prefix_fold(b)
-                        {
-                            visited_bals.insert(b.to_owned());
+                        if let Some(b) = rule["balancerTag"].as_str() {
+                            if let Some(http_tags) = imported_http_balancers.get(b) {
+                                tags_http.extend(http_tags.iter().cloned());
+                            } else if !crate::policy_manifest::has_policy_prefix_fold(b) {
+                                visited_bals.insert(b.to_owned());
+                            }
                         }
                     }
                 }
@@ -2507,10 +2617,12 @@ fn compile_tunnel_internal(
                                 {
                                     enqueue_ob(t, &mut queue, &mut visited_obs);
                                 }
-                                if let Some(b) = rule["balancerTag"].as_str()
-                                    && !crate::policy_manifest::has_policy_prefix_fold(b)
-                                {
-                                    visited_bals.insert(b.to_owned());
+                                if let Some(b) = rule["balancerTag"].as_str() {
+                                    if let Some(http_tags) = imported_http_balancers.get(b) {
+                                        tags_http.extend(http_tags.iter().cloned());
+                                    } else if !crate::policy_manifest::has_policy_prefix_fold(b) {
+                                        visited_bals.insert(b.to_owned());
+                                    }
                                 }
                             }
                         }
@@ -3203,9 +3315,21 @@ pub fn validate_elarni_groups(
     }
 
     if !auto_groups.is_empty() {
+        let mut auto_reaching: BTreeSet<&str> = auto_groups.clone();
+        loop {
+            let before = auto_reaching.len();
+            for (&name, opts) in &group_options {
+                if opts.iter().any(|opt| auto_reaching.contains(opt)) {
+                    auto_reaching.insert(name);
+                }
+            }
+            if auto_reaching.len() == before {
+                break;
+            }
+        }
         for &ob in outbound_by_tag.values() {
             let targets = collect_outbound_dialer_targets(ob)?;
-            if targets.iter().any(|target| auto_groups.contains(target)) {
+            if targets.iter().any(|target| auto_reaching.contains(target)) {
                 return Err(CompileError::InvalidOutbound);
             }
         }
@@ -3217,12 +3341,12 @@ pub fn validate_elarni_groups(
                     continue;
                 };
                 if let Some(fb) = bal_obj.get("fallbackTag").and_then(Value::as_str)
-                    && auto_groups.contains(fb)
+                    && auto_reaching.contains(fb)
                 {
                     return Err(CompileError::InvalidOutbound);
                 }
                 if let Some(sel) = bal_obj.get("selector")
-                    && selector_matches_any_tag(sel, &auto_groups)
+                    && selector_matches_any_tag(sel, &auto_reaching)
                 {
                     return Err(CompileError::InvalidOutbound);
                 }
@@ -3231,7 +3355,7 @@ pub fn validate_elarni_groups(
         for section_key in ["observatory", "burstObservatory"] {
             if let Some(section) = root.get(section_key).and_then(Value::as_object)
                 && let Some(sel) = section.get("subjectSelector")
-                && selector_matches_any_tag(sel, &auto_groups)
+                && selector_matches_any_tag(sel, &auto_reaching)
             {
                 return Err(CompileError::InvalidOutbound);
             }
@@ -3241,17 +3365,593 @@ pub fn validate_elarni_groups(
     Ok(parsed_groups)
 }
 
+/// Provider-local imported automatic group plan resolved from `elarniGroups` under the trusted F7
+/// capability gate.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImportedGroupPlan {
+    pub(crate) auto_groups: Vec<ImportedPolicyGroup>,
+    pub(crate) tag_to_auto_group: BTreeMap<String, String>,
+}
+
+const IMPORTED_AUTO_DNS_PREFIX: &str = "\0elarni-imported-auto:";
+
+struct CompiledImportedAutoGroups {
+    provider_rules: Vec<Value>,
+    fallback_rules: Vec<Value>,
+    http_balancers: BTreeMap<String, Vec<String>>,
+}
+
+fn collect_reachable_imported_auto_groups<'a>(
+    imported_plan: &'a ImportedGroupPlan,
+    first_tag: &Value,
+    provider_rules: &[Value],
+    dns_proxy: &Option<DnsProxyTarget>,
+) -> Vec<&'a ImportedPolicyGroup> {
+    if imported_plan.tag_to_auto_group.is_empty() {
+        return Vec::new();
+    }
+    let mut reachable: BTreeSet<&str> = BTreeSet::new();
+    if let Some(tag) = first_tag.as_str()
+        && let Some(auto_name) = imported_plan.tag_to_auto_group.get(tag)
+    {
+        reachable.insert(auto_name.as_str());
+    }
+    for rule in provider_rules {
+        if let Some(tag) = rule.get("outboundTag").and_then(Value::as_str)
+            && let Some(auto_name) = imported_plan.tag_to_auto_group.get(tag)
+        {
+            reachable.insert(auto_name.as_str());
+        }
+    }
+    if let Some(DnsProxyTarget::Balancer { tag, .. }) = dns_proxy
+        && let Some(auto_name) = tag.strip_prefix(IMPORTED_AUTO_DNS_PREFIX)
+    {
+        reachable.insert(auto_name);
+    }
+    imported_plan
+        .auto_groups
+        .iter()
+        .filter(|group| reachable.contains(group.name.as_str()))
+        .collect()
+}
+
+fn rule_tcp_udp_coverage(rule: &Value) -> (bool, bool) {
+    match rule.get("network") {
+        None | Some(Value::Null) => (true, true),
+        Some(Value::String(s)) => {
+            let (mut tcp, mut udp) = (false, false);
+            for part in s.split(',') {
+                match part.trim().to_ascii_lowercase().as_str() {
+                    "tcp" => tcp = true,
+                    "udp" => udp = true,
+                    _ => {}
+                }
+            }
+            (tcp, udp)
+        }
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return (true, true);
+            }
+            let (mut tcp, mut udp) = (false, false);
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "tcp" => tcp = true,
+                        "udp" => udp = true,
+                        _ => {}
+                    }
+                }
+            }
+            (tcp, udp)
+        }
+        _ => (true, true),
+    }
+}
+
+fn provider_default_target_uses_proxy(
+    provider_outbounds: &[Value],
+    balancers: Option<&Vec<Value>>,
+    provider_rules: &[Value],
+    first_tag: &Value,
+    imported_plan: &ImportedGroupPlan,
+) -> bool {
+    let by_tag: BTreeMap<&str, &Value> = provider_outbounds
+        .iter()
+        .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
+        .collect();
+    let outbound_uses_client = |root_tag: &str| -> bool {
+        if imported_plan.tag_to_auto_group.contains_key(root_tag) {
+            return true;
+        }
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![root_tag];
+        while let Some(tag) = stack.pop() {
+            if !visited.insert(tag) {
+                continue;
+            }
+            let Some(ob) = by_tag.get(tag) else {
+                continue;
+            };
+            if ob["protocol"].as_str().is_some_and(is_client_protocol) {
+                return true;
+            }
+            for dep in outbound_dependencies(ob) {
+                stack.push(dep);
+            }
+            if let Some(dep) = nonempty_tag(ob.pointer("/proxySettings/tag")) {
+                stack.push(dep);
+            }
+        }
+        false
+    };
+    let catchall = provider_rules.iter().find(|rule| {
+        rule_is_unconditional_catchall(rule)
+            && rule
+                .get("inboundTag")
+                .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+    });
+    if let Some(rule) = catchall {
+        if let Some(out_tag) = nonempty_tag(rule.get("outboundTag")) {
+            return outbound_uses_client(out_tag);
+        }
+        if let Some(bal_tag) = nonempty_tag(rule.get("balancerTag")) {
+            return balancers
+                .into_iter()
+                .flatten()
+                .find(|bal| bal["tag"].as_str() == Some(bal_tag))
+                .is_some_and(|bal| {
+                    bal["fallbackTag"]
+                        .as_str()
+                        .is_some_and(&outbound_uses_client)
+                        || bal["selector"].as_array().is_some_and(|sels| {
+                            sels.iter().filter_map(Value::as_str).any(|sel| {
+                                by_tag.keys().any(|tag| {
+                                    selector_matches(tag, sel) && outbound_uses_client(tag)
+                                })
+                            })
+                        })
+                });
+        }
+        return false;
+    }
+    first_tag.as_str().is_some_and(outbound_uses_client)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_imported_auto_groups(
+    imported_plan: &ImportedGroupPlan,
+    reachable_auto_groups: &[&ImportedPolicyGroup],
+    provider_outbounds: &[Value],
+    first_tag: &Value,
+    finalized_tunnel_hosts: &Value,
+    effective_preferred_ip: PreferredIp,
+    routes: Option<&RouteModel>,
+    routes_v2_present: bool,
+    registry: &mut crate::outbound_registry::OutboundRegistry,
+    retained: &[crate::outbound_registry::RetainedOutbound],
+    restart_reasons: &mut Vec<crate::outbound_registry::RestartReason>,
+    routing_object: &mut serde_json::Map<String, Value>,
+    rules: &mut [Value],
+    provider_rules: Vec<Value>,
+    rule_tags: &mut BTreeSet<String>,
+    dns_proxy: &mut Option<DnsProxyTarget>,
+    policy_outbounds: &mut Vec<Value>,
+    policy_marker: &mut Option<Value>,
+    policy_draft: &mut Option<crate::policy_manifest::PolicyManifestDraft>,
+    policy_reachable_groups: &mut usize,
+    policy_max_members_per_group: &mut usize,
+) -> Result<CompiledImportedAutoGroups, CompileError> {
+    use crate::model::RouteAction;
+    use crate::outbound_registry::{
+        EffectiveOutboundConfig, LogicalOwner, OutboundRegistryError, OwnershipDomain,
+        POLICY_PROVIDER_GROUP_RULE_PREFIX, PlacementRequest, placed_endpoints_for_outbound,
+    };
+    use crate::policy::PolicyGroupStrategy;
+    use crate::policy_manifest::{
+        EXACT_SELECTOR_PREFIX, MAX_MANIFEST_GROUPS, MAX_MANIFEST_MEMBERS_PER_GROUP,
+        MAX_MANIFEST_OWNERS, MAX_MANIFEST_RULES, PolicyGroupManifest, PolicyManifestDraft,
+        PolicyMemberManifest, PolicyOwnerManifest, PolicyRuleManifest, policy_marker_json,
+    };
+
+    let map_reg_err = |err: OutboundRegistryError| match err {
+        OutboundRegistryError::BudgetExceeded(b) => crate::compiler::budget_error_to_compile(b),
+        OutboundRegistryError::InvalidOutbound => CompileError::InvalidOutbound,
+        _ => CompileError::InvalidRoute,
+    };
+
+    // Ensure fail-closed PolicyBlock, elarniPolicy marker, and PolicyManifestDraft exist.
+    let policy_block_tag = if let Some(draft) = policy_draft.as_ref() {
+        draft.block_tag.clone()
+    } else {
+        let had_block = registry.entries().any(|entry| {
+            entry.domain == OwnershipDomain::Helper
+                && entry.owners.contains(&LogicalOwner::Helper {
+                    kind: crate::outbound_registry::HelperOwnerKind::PolicyBlock,
+                })
+        });
+        let block_tag = registry.allocate_policy_block().map_err(map_reg_err)?;
+        if !had_block
+            && !policy_outbounds
+                .iter()
+                .any(|ob| ob["tag"].as_str() == Some(block_tag.as_str()))
+        {
+            policy_outbounds.push(json!({
+                "tag": block_tag,
+                "protocol": "blackhole",
+                "settings": {"response": {"type": "none"}}
+            }));
+        }
+        *policy_marker = Some(policy_marker_json(0, &block_tag));
+        let v1_routes_use_proxy = match routes {
+            None => true,
+            Some(r) => {
+                matches!(r.fallback_action, None | Some(RouteAction::Proxy))
+                    || r.rules.iter().any(|rule| rule.action == RouteAction::Proxy)
+            }
+        };
+        let provider_uses_proxy = provider_default_target_uses_proxy(
+            provider_outbounds,
+            routing_object.get("balancers").and_then(Value::as_array),
+            &provider_rules,
+            first_tag,
+            imported_plan,
+        );
+        *policy_draft = Some(PolicyManifestDraft {
+            revision: 0,
+            block_tag: block_tag.clone(),
+            requires_default_proxy: v1_routes_use_proxy && provider_uses_proxy,
+            groups: Vec::new(),
+            rules: Vec::new(),
+            owners: Vec::new(),
+        });
+        block_tag
+    };
+
+    let draft = policy_draft
+        .as_mut()
+        .expect("policy_draft initialized above");
+    let base_group_slot = draft.groups.len() as u32;
+    if draft
+        .groups
+        .len()
+        .saturating_add(reachable_auto_groups.len())
+        > MAX_MANIFEST_GROUPS
+    {
+        return Err(CompileError::PolicyLimitExceeded {
+            dimension: "groups",
+            actual: draft.groups.len() + reachable_auto_groups.len(),
+            allowed: MAX_MANIFEST_GROUPS,
+        });
+    }
+
+    let provider_by_tag: BTreeMap<&str, &Value> = provider_outbounds
+        .iter()
+        .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
+        .collect();
+    let dns_index = DnsHostViewIndex::new(finalized_tunnel_hosts);
+    let mut member_requests: Vec<PlacementRequest> = Vec::new();
+    let mut member_bindings: Vec<(usize, Value, bool)> = Vec::new();
+    for (imported_idx, group) in reachable_auto_groups.iter().enumerate() {
+        if group.options.len() > MAX_MANIFEST_MEMBERS_PER_GROUP {
+            return Err(CompileError::PolicyLimitExceeded {
+                dimension: "groups.members",
+                actual: group.options.len(),
+                allowed: MAX_MANIFEST_MEMBERS_PER_GROUP,
+            });
+        }
+        let group_slot = base_group_slot + imported_idx as u32;
+        for (opt_idx, opt_tag) in group.options.iter().enumerate() {
+            let src = provider_by_tag
+                .get(opt_tag.as_str())
+                .ok_or(CompileError::InvalidOutbound)?;
+            let mut member_outbound = (*src).clone();
+            let obj = member_outbound
+                .as_object_mut()
+                .ok_or(CompileError::InvalidOutbound)?;
+            obj.remove("tag");
+            let is_http = obj.get("protocol").and_then(Value::as_str) == Some("http");
+            let synthetic = json!({
+                "outbounds": [&member_outbound],
+                "dns": {"hosts": finalized_tunnel_hosts},
+            });
+            let eps = profile_endpoints(&synthetic)?;
+            let dns_view = dns_index.view_for(&eps, 0);
+            let placed_eps = placed_endpoints_for_outbound(&eps, 0, None);
+            let effective = EffectiveOutboundConfig::new(
+                member_outbound.clone(),
+                effective_preferred_ip,
+                dns_view,
+                BTreeMap::new(),
+            )
+            .map_err(|_| CompileError::InvalidOutbound)?;
+            member_requests.push(PlacementRequest::new(
+                OwnershipDomain::ProviderPolicyGroup,
+                effective,
+                LogicalOwner::ProviderPolicyGroupMember {
+                    group_slot,
+                    member_slot: opt_idx as u32,
+                    provider_group_name: group.name.clone(),
+                },
+                placed_eps,
+            ));
+            member_bindings.push((imported_idx, member_outbound, is_http));
+        }
+    }
+
+    let assigned_tags = registry
+        .reconcile_retained_step(&member_requests, retained, restart_reasons)
+        .map_err(map_reg_err)?;
+
+    let mut materialized_tags: BTreeSet<String> = policy_outbounds
+        .iter()
+        .filter_map(|ob| ob["tag"].as_str().map(str::to_owned))
+        .collect();
+    let mut group_assigned: Vec<Vec<(String, bool)>> =
+        vec![Vec::new(); reachable_auto_groups.len()];
+    for ((imported_idx, mut member_outbound, is_http), tag) in
+        member_bindings.into_iter().zip(assigned_tags)
+    {
+        if materialized_tags.insert(tag.clone()) {
+            member_outbound["tag"] = json!(tag);
+            policy_outbounds.push(member_outbound);
+        }
+        group_assigned[imported_idx].push((tag, is_http));
+    }
+
+    let exact_block_selector = format!("{EXACT_SELECTOR_PREFIX}{policy_block_tag}");
+    let mut new_balancers: Vec<Value> = Vec::with_capacity(reachable_auto_groups.len());
+    let mut group_info_by_name: BTreeMap<String, (u32, String, bool)> = BTreeMap::new();
+    let mut http_balancers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    for (imported_idx, group) in reachable_auto_groups.iter().enumerate() {
+        let group_slot = base_group_slot + imported_idx as u32;
+        let balancer_tag = registry
+            .allocate_provider_policy_balancer_tag(imported_idx as u32)
+            .map_err(map_reg_err)?;
+        new_balancers.push(json!({
+            "tag": balancer_tag,
+            "selector": [exact_block_selector],
+        }));
+
+        let mut seen_in_group: BTreeSet<String> = BTreeSet::new();
+        let mut members_manifest: Vec<PolicyMemberManifest> = Vec::new();
+        let mut http_member_tags: Vec<String> = Vec::new();
+        let mut all_http = true;
+        for (tag, is_http) in &group_assigned[imported_idx] {
+            if !seen_in_group.insert(tag.clone()) {
+                continue;
+            }
+            let member_slot = members_manifest.len() as u32;
+            members_manifest.push(PolicyMemberManifest {
+                slot: member_slot,
+                tag: tag.clone(),
+                prepared: true,
+            });
+            draft.owners.push(PolicyOwnerManifest {
+                tag: tag.clone(),
+                group: group_slot,
+                member: member_slot,
+            });
+            if *is_http {
+                http_member_tags.push(tag.clone());
+            } else {
+                all_http = false;
+            }
+        }
+        if members_manifest.is_empty() {
+            return Err(CompileError::InvalidOutbound);
+        }
+        if draft.owners.len() > MAX_MANIFEST_OWNERS {
+            return Err(CompileError::InvalidPolicy("owners"));
+        }
+        let strategy = match group.kind {
+            ImportedGroupType::Fallback => PolicyGroupStrategy::Fallback,
+            ImportedGroupType::UrlTest => PolicyGroupStrategy::UrlTest,
+            ImportedGroupType::Select => return Err(CompileError::InvalidOutbound),
+        };
+        *policy_reachable_groups += 1;
+        *policy_max_members_per_group = (*policy_max_members_per_group).max(members_manifest.len());
+        if !http_member_tags.is_empty() {
+            http_balancers.insert(balancer_tag.clone(), http_member_tags);
+        }
+        group_info_by_name.insert(
+            group.name.clone(),
+            (group_slot, balancer_tag.clone(), all_http),
+        );
+        draft.groups.push(PolicyGroupManifest {
+            slot: group_slot,
+            balancer: balancer_tag,
+            strategy,
+            members: members_manifest,
+            selected: None,
+            interval_seconds: group.interval_seconds,
+            tolerance_ms: group.tolerance_ms,
+        });
+    }
+
+    if !new_balancers.is_empty() {
+        let balancers = routing_object
+            .entry("balancers")
+            .or_insert_with(|| json!([]));
+        if balancers.is_null() {
+            *balancers = json!([]);
+        }
+        balancers
+            .as_array_mut()
+            .ok_or(CompileError::InvalidRoute)?
+            .extend(new_balancers);
+    }
+
+    // Rewrite DNS pin/reentry sentinel balancer tags to the allocated provider policy balancers.
+    for rule in rules.iter_mut() {
+        if let Some(auto_name) = rule
+            .get("balancerTag")
+            .and_then(Value::as_str)
+            .and_then(|tag| tag.strip_prefix(IMPORTED_AUTO_DNS_PREFIX))
+            .map(str::to_owned)
+            && let Some((_, balancer_tag, _)) = group_info_by_name.get(&auto_name)
+        {
+            rule["balancerTag"] = json!(balancer_tag);
+        }
+        if let Some(rt) = rule
+            .get("ruleTag")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            rule_tags.insert(rt.to_owned());
+        }
+    }
+    if let Some(DnsProxyTarget::Balancer { tag, .. }) = dns_proxy
+        && let Some(auto_name) = tag
+            .strip_prefix(IMPORTED_AUTO_DNS_PREFIX)
+            .map(str::to_owned)
+        && let Some((_, balancer_tag, _)) = group_info_by_name.get(&auto_name)
+    {
+        *tag = balancer_tag.clone();
+    }
+
+    let mut rule_counter = 0usize;
+    let mut alloc_rule_tag = |group_slot: u32| -> String {
+        loop {
+            let candidate =
+                format!("{POLICY_PROVIDER_GROUP_RULE_PREFIX}{group_slot}-{rule_counter}");
+            rule_counter += 1;
+            if rule_tags.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    };
+
+    let mut rule_tags_by_group_slot: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut rewritten_provider_rules = Vec::with_capacity(provider_rules.len());
+    for mut rule in provider_rules {
+        let target_auto = rule
+            .get("outboundTag")
+            .and_then(Value::as_str)
+            .and_then(|tag| imported_plan.tag_to_auto_group.get(tag))
+            .cloned();
+        if let Some(auto_name) = target_auto
+            && let Some((group_slot, balancer_tag, all_http)) = group_info_by_name.get(&auto_name)
+        {
+            let (covers_tcp, covers_udp) = rule_tcp_udp_coverage(&rule);
+            if *all_http && covers_udp {
+                if covers_tcp {
+                    let mut udp_drop = rule.clone();
+                    if let Some(obj) = udp_drop.as_object_mut() {
+                        obj.remove("balancerTag");
+                        obj.remove("ruleTag");
+                        obj.insert("network".into(), json!("udp"));
+                        obj.insert("outboundTag".into(), json!(policy_block_tag));
+                    }
+                    rewritten_provider_rules.push(udp_drop);
+                    if let Some(obj) = rule.as_object_mut() {
+                        obj.remove("outboundTag");
+                        obj.insert("network".into(), json!("tcp"));
+                        obj.insert("balancerTag".into(), json!(balancer_tag));
+                        let rt = alloc_rule_tag(*group_slot);
+                        obj.insert("ruleTag".into(), json!(rt));
+                        rule_tags_by_group_slot
+                            .entry(*group_slot)
+                            .or_default()
+                            .push(rt);
+                    }
+                    rewritten_provider_rules.push(rule);
+                } else {
+                    if let Some(obj) = rule.as_object_mut() {
+                        obj.remove("balancerTag");
+                        obj.remove("ruleTag");
+                        obj.insert("outboundTag".into(), json!(policy_block_tag));
+                    }
+                    rewritten_provider_rules.push(rule);
+                }
+            } else {
+                if let Some(obj) = rule.as_object_mut() {
+                    obj.remove("outboundTag");
+                    obj.insert("balancerTag".into(), json!(balancer_tag));
+                    let rt = alloc_rule_tag(*group_slot);
+                    obj.insert("ruleTag".into(), json!(rt));
+                    rule_tags_by_group_slot
+                        .entry(*group_slot)
+                        .or_default()
+                        .push(rt);
+                }
+                rewritten_provider_rules.push(rule);
+            }
+        } else {
+            rewritten_provider_rules.push(rule);
+        }
+    }
+
+    let fallback_rules = if let Some(auto_name) = first_tag
+        .as_str()
+        .and_then(|tag| imported_plan.tag_to_auto_group.get(tag))
+        && let Some((group_slot, balancer_tag, all_http)) = group_info_by_name.get(auto_name)
+    {
+        let rt = alloc_rule_tag(*group_slot);
+        rule_tags_by_group_slot
+            .entry(*group_slot)
+            .or_default()
+            .push(rt.clone());
+        if *all_http {
+            vec![
+                json!({"type": "field", "network": "udp", "outboundTag": policy_block_tag}),
+                json!({"type": "field", "network": "tcp", "balancerTag": balancer_tag, "ruleTag": rt}),
+            ]
+        } else {
+            vec![json!({
+                "type": "field",
+                "network": "tcp,udp",
+                "balancerTag": balancer_tag,
+                "ruleTag": rt,
+            })]
+        }
+    } else {
+        vec![fallback_rule(first_tag.clone())]
+    };
+
+    for (group_slot, tags) in rule_tags_by_group_slot {
+        if tags.len() > MAX_MANIFEST_RULES || draft.rules.len() >= MAX_MANIFEST_RULES {
+            return Err(CompileError::InvalidPolicy("rules"));
+        }
+        let rule_slot = draft.rules.len() as u32;
+        draft.rules.push(PolicyRuleManifest {
+            slot: rule_slot,
+            tags,
+            group: group_slot,
+        });
+    }
+
+    // Silence unused warning while keeping signature explicit for future callers.
+    let _ = routes_v2_present;
+
+    Ok(CompiledImportedAutoGroups {
+        provider_rules: rewritten_provider_rules,
+        fallback_rules,
+        http_balancers,
+    })
+}
+
 // Clash select groups remain user choices. Resolve aliases against an immutable
 // copy so choosing a nested group cannot overwrite another group's source.
-// Execution of imported automatic groups stays disabled until PR 25 (F7).
+// Behind the trusted F7 capability gate (`policy_group_import_version == 1`),
+// return validated automatic (`fallback` / `url-test`) groups and leave their
+// placeholder outbounds as fail-closed blackhole targets for managed policy compilation.
 pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileError> {
-    let groups = validate_elarni_groups(profile, POLICY_GROUP_IMPORT_DISABLED)?;
+    apply_group_selections_with_version(profile, POLICY_GROUP_IMPORT_DISABLED).map(|_| ())
+}
+
+pub(crate) fn apply_group_selections_with_version(
+    profile: &mut Value,
+    policy_group_import_version: u32,
+) -> Result<ImportedGroupPlan, CompileError> {
+    let groups = validate_elarni_groups(profile, policy_group_import_version)?;
     let removed = profile
         .as_object_mut()
         .ok_or(CompileError::InvalidOutbound)?
         .remove("elarniGroups");
     if removed.is_none() || groups.is_empty() {
-        return Ok(());
+        return Ok(ImportedGroupPlan::default());
     }
     let outbounds = profile["outbounds"]
         .as_array_mut()
@@ -3266,9 +3966,23 @@ pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileE
         }
     }
     let mut choices = BTreeMap::new();
+    let mut auto_groups = Vec::new();
+    let mut auto_names = BTreeSet::new();
     for group in groups {
-        let selected = group.selected.ok_or(CompileError::InvalidOutbound)?;
-        choices.insert(group.name, selected);
+        match group.kind {
+            ImportedGroupType::Select => {
+                let selected = group.selected.ok_or(CompileError::InvalidOutbound)?;
+                choices.insert(group.name, selected);
+            }
+            ImportedGroupType::Fallback | ImportedGroupType::UrlTest => {
+                auto_names.insert(group.name.clone());
+                auto_groups.push(group);
+            }
+        }
+    }
+    let mut tag_to_auto_group = BTreeMap::new();
+    for name in &auto_names {
+        tag_to_auto_group.insert(name.clone(), name.clone());
     }
     for outbound in outbounds {
         let tag = outbound["tag"].as_str().unwrap().to_owned();
@@ -3277,11 +3991,19 @@ pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileE
             while let Some(next) = choices.get(target) {
                 target = next;
             }
-            *outbound = originals[target].clone();
-            outbound["tag"] = json!(tag);
+            if auto_names.contains(target) {
+                tag_to_auto_group.insert(tag.clone(), target.to_owned());
+                *outbound = json!({"tag": tag, "protocol": "blackhole", "settings": {}});
+            } else {
+                *outbound = originals[target].clone();
+                outbound["tag"] = json!(tag);
+            }
         }
     }
-    Ok(())
+    Ok(ImportedGroupPlan {
+        auto_groups,
+        tag_to_auto_group,
+    })
 }
 
 pub(crate) fn selector_matches(tag: &str, selector: &str) -> bool {
@@ -3756,6 +4478,7 @@ struct OutboundOwnershipMap {
     by_tag: BTreeMap<String, EndpointOwnerKind>,
     group_membership: BTreeMap<String, (Vec<u32>, Vec<PolicyGroupMemberRef>)>,
     managed_policy_balancers: BTreeSet<String>,
+    provider_policy_group_members: BTreeMap<String, Vec<String>>,
     failover_balancer_tag: Option<String>,
     policy_block_tag: Option<String>,
     recovery_order: Vec<String>,
@@ -3785,6 +4508,7 @@ impl OutboundOwnershipMap {
         let routing_sections = all_routing_sections(config);
 
         let mut managed_policy_balancers = BTreeSet::new();
+        let mut provider_policy_group_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut group_sets: BTreeMap<String, (BTreeSet<u32>, BTreeSet<PolicyGroupMemberRef>)> =
             BTreeMap::new();
         let mut insert_member = |tag: &str, group: u32, member: u32| {
@@ -3795,8 +4519,19 @@ impl OutboundOwnershipMap {
         if let Some(manifest) = policy_manifest {
             for group in &manifest.groups {
                 managed_policy_balancers.insert(group.balancer.clone());
+                let is_provider_group = is_elarni_role_tag(
+                    &group.balancer,
+                    crate::outbound_registry::POLICY_PROVIDER_BALANCER_SEGMENT,
+                );
+                let mut member_tags = Vec::with_capacity(group.members.len());
                 for member in &group.members {
                     insert_member(&member.tag, group.slot, member.slot);
+                    if is_provider_group {
+                        member_tags.push(member.tag.clone());
+                    }
+                }
+                if is_provider_group {
+                    provider_policy_group_members.insert(group.balancer.clone(), member_tags);
                 }
             }
             for owner in &manifest.owners {
@@ -3895,7 +4630,9 @@ impl OutboundOwnershipMap {
                     per_app_rules.insert(ot.to_owned());
                 } else if rt.starts_with(crate::outbound_registry::POLICY_FIXED_RULE_PREFIX) {
                     fixed_rules.insert(ot.to_owned());
-                } else if rt.starts_with(crate::outbound_registry::POLICY_GROUP_RULE_PREFIX) {
+                } else if rt.starts_with(crate::outbound_registry::POLICY_GROUP_RULE_PREFIX)
+                    || rt.starts_with(crate::outbound_registry::POLICY_PROVIDER_GROUP_RULE_PREFIX)
+                {
                     group_rules.insert(ot.to_owned());
                 }
             }
@@ -3966,6 +4703,9 @@ impl OutboundOwnershipMap {
                         && (is_elarni_role_tag(
                             tag,
                             crate::outbound_registry::POLICY_GROUP_ROLE_SEGMENT,
+                        ) || is_elarni_role_tag(
+                            tag,
+                            crate::outbound_registry::POLICY_PROVIDER_GROUP_ROLE_SEGMENT,
                         ) || (group_rules.contains(tag) && is_client))))
             {
                 EndpointOwnerKind::PolicyGroup
@@ -4007,6 +4747,7 @@ impl OutboundOwnershipMap {
             by_tag,
             group_membership,
             managed_policy_balancers,
+            provider_policy_group_members,
             failover_balancer_tag,
             policy_block_tag,
             recovery_order,
@@ -4718,38 +5459,7 @@ fn is_internal_inbound_tag(tag: &str) -> bool {
 }
 
 fn rule_covers_tcp_and_udp(rule: &Value) -> bool {
-    match rule.get("network") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => {
-            let (mut tcp, mut udp) = (false, false);
-            for part in s.split(',') {
-                match part.trim().to_ascii_lowercase().as_str() {
-                    "tcp" => tcp = true,
-                    "udp" => udp = true,
-                    _ => {}
-                }
-            }
-            tcp && udp
-        }
-        Some(Value::Array(arr)) => {
-            if arr.is_empty() {
-                return true;
-            }
-            let (mut tcp, mut udp) = (false, false);
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return false;
-                };
-                match s.trim().to_ascii_lowercase().as_str() {
-                    "tcp" => tcp = true,
-                    "udp" => udp = true,
-                    _ => {}
-                }
-            }
-            tcp && udp
-        }
-        _ => false,
-    }
+    matches!(rule_tcp_udp_coverage(rule), (true, true))
 }
 
 fn value_is_empty_condition(v: &Value) -> bool {
@@ -4759,18 +5469,7 @@ fn value_is_empty_condition(v: &Value) -> bool {
         || v.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
-fn rule_is_unconditional_catchall(rule: &Value) -> bool {
-    let Some(obj) = rule.as_object() else {
-        return false;
-    };
-    if nonempty_tag(obj.get("outboundTag")).is_none()
-        && nonempty_tag(obj.get("balancerTag")).is_none()
-    {
-        return false;
-    }
-    if !rule_covers_tcp_and_udp(rule) {
-        return false;
-    }
+fn rule_has_only_catchall_keys(obj: &serde_json::Map<String, Value>) -> bool {
     obj.iter().all(|(k, v)| {
         matches!(
             k.as_str(),
@@ -4784,6 +5483,16 @@ fn rule_is_unconditional_catchall(rule: &Value) -> bool {
                 | "domainMatcher"
         ) || value_is_empty_condition(v)
     })
+}
+
+fn rule_is_unconditional_catchall(rule: &Value) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    (nonempty_tag(obj.get("outboundTag")).is_some()
+        || nonempty_tag(obj.get("balancerTag")).is_some())
+        && rule_covers_tcp_and_udp(rule)
+        && rule_has_only_catchall_keys(obj)
 }
 
 fn rule_matches_inbound(rule: &Value, inbound: Option<&str>) -> bool {
@@ -4843,6 +5552,21 @@ fn collect_app_inbounds<'a>(config: &'a Value) -> Vec<Option<&'a str>> {
     result
 }
 
+fn rule_is_unconditional_tcp_provider_policy_catchall(rule: &Value) -> bool {
+    let Some(obj) = rule.as_object() else {
+        return false;
+    };
+    nonempty_tag(obj.get("outboundTag")).is_none()
+        && nonempty_tag(obj.get("balancerTag")).is_some_and(|bal_tag| {
+            is_elarni_role_tag(
+                bal_tag,
+                crate::outbound_registry::POLICY_PROVIDER_BALANCER_SEGMENT,
+            )
+        })
+        && rule_tcp_udp_coverage(rule).0
+        && rule_has_only_catchall_keys(obj)
+}
+
 /// Resolves the **first** effective catch-all target in Xray rule precedence order for a single
 /// inbound hop, following live `loopback` re-entries while ignoring scoped rules.
 fn resolve_effective_default_target_for_inbound<'a>(
@@ -4859,7 +5583,9 @@ fn resolve_effective_default_target_for_inbound<'a>(
     }
     loop {
         let matched = rules.iter().find(|rule| {
-            rule_is_unconditional_catchall(rule) && rule_matches_inbound(rule, current_inbound)
+            (rule_is_unconditional_catchall(rule)
+                || rule_is_unconditional_tcp_provider_policy_catchall(rule))
+                && rule_matches_inbound(rule, current_inbound)
         });
         let Some(rule) = matched else {
             return (EffectiveDefaultTarget::FirstOutbound, current_inbound);
@@ -5154,7 +5880,14 @@ fn target_reaches_live_default_client<'a>(
         }
         EffectiveDefaultTarget::Balancer(bal_tag) => {
             if ownership.managed_policy_balancers.contains(*bal_tag) {
-                return false;
+                return ownership
+                    .provider_policy_group_members
+                    .get(*bal_tag)
+                    .is_some_and(|members| {
+                        members.iter().any(|member_tag| {
+                            outbound_reaches_live_client(member_tag, by_tag, failed)
+                        })
+                    });
             }
             if let Some(bal) = find_balancer(config, bal_tag) {
                 if let Some(fallback) = nonempty_tag(bal.get("fallbackTag")) {
@@ -6530,7 +7263,12 @@ impl DnsProxyTarget {
 /// Determines the effective client proxy outbound or balancer to bind owned remote DNS
 /// and DoH bootstrap queries to, preserving Xray first-match order and bypassing provider
 /// `DIRECT` / `MATCH,DIRECT` rules.
-fn effective_dns_proxy(profile: &Value, outbounds: &[Value], led: bool) -> Option<DnsProxyTarget> {
+fn effective_dns_proxy_with_imported(
+    profile: &Value,
+    outbounds: &[Value],
+    led: bool,
+    imported: &ImportedGroupPlan,
+) -> Option<DnsProxyTarget> {
     let client_of = |outbound: &Value| -> Option<DnsProxyTarget> {
         let tag = outbound["tag"].as_str()?;
         let protocol = outbound["protocol"].as_str()?;
@@ -6542,6 +7280,21 @@ fn effective_dns_proxy(profile: &Value, outbounds: &[Value], led: bool) -> Optio
     if led {
         return outbounds.first().and_then(client_of);
     }
+    let imported_auto_target = |tag: &str| -> Option<DnsProxyTarget> {
+        let auto_name = imported.tag_to_auto_group.get(tag)?;
+        let group = imported.auto_groups.iter().find(|g| g.name == *auto_name)?;
+        let has_non_http = group.options.iter().any(|opt| {
+            outbounds
+                .iter()
+                .find(|ob| ob["tag"].as_str() == Some(opt.as_str()))
+                .and_then(|ob| ob["protocol"].as_str())
+                .is_some_and(|proto| is_client_protocol(proto) && proto != "http")
+        });
+        Some(DnsProxyTarget::Balancer {
+            tag: format!("{IMPORTED_AUTO_DNS_PREFIX}{auto_name}"),
+            supports_udp: has_non_http,
+        })
+    };
     let balancers = profile
         .pointer("/routing/balancers")
         .and_then(Value::as_array);
@@ -6607,11 +7360,12 @@ fn effective_dns_proxy(profile: &Value, outbounds: &[Value], led: bool) -> Optio
                 .and_then(Value::as_str)
                 .filter(|t| !t.is_empty())
             {
-                if let Some(found) = outbounds
-                    .iter()
-                    .find(|ob| ob["tag"] == tag)
-                    .and_then(client_of)
-                {
+                if let Some(found) = imported_auto_target(tag).or_else(|| {
+                    outbounds
+                        .iter()
+                        .find(|ob| ob["tag"] == tag)
+                        .and_then(client_of)
+                }) {
                     return Some(found);
                 }
                 break;
@@ -6630,7 +7384,9 @@ fn effective_dns_proxy(profile: &Value, outbounds: &[Value], led: bool) -> Optio
     }
     outbounds
         .first()
-        .and_then(client_of)
+        .and_then(|ob| ob["tag"].as_str())
+        .and_then(imported_auto_target)
+        .or_else(|| outbounds.first().and_then(client_of))
         .or_else(|| outbounds.iter().find_map(client_of))
 }
 

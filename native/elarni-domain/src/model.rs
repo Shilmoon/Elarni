@@ -233,6 +233,11 @@ pub struct RuntimeOptions {
     /// Versioned per-rule policy routing runtime closure (Plan §3.2). Absent for all v1 compiles.
     #[serde(default, deserialize_with = "some_non_null")]
     pub policy_routing: Option<PolicyRoutingRuntime>,
+    /// Trusted F7 capability version for imported automatic Clash/Mihomo `elarniGroups`
+    /// (`0` = select-only default; `1` = compile admitted `fallback`/`url-test` groups into
+    /// isolated policy slots). Never deserialized from untrusted v1 payloads.
+    #[serde(default, skip_deserializing)]
+    pub policy_group_import_version: u32,
 }
 
 impl Default for RuntimeOptions {
@@ -263,6 +268,7 @@ impl Default for RuntimeOptions {
             failover_budget: None,
             system_dns_unavailable: false,
             policy_routing: None,
+            policy_group_import_version: crate::profile::POLICY_GROUP_IMPORT_DISABLED,
         }
     }
 }
@@ -1523,6 +1529,7 @@ impl<'de> Deserialize<'de> for StrictRuntimeOptions {
             failover_budget: raw.failover_budget.map(|b| b.0),
             system_dns_unavailable: raw.system_dns_unavailable,
             policy_routing: raw.policy_routing,
+            policy_group_import_version: crate::profile::POLICY_GROUP_IMPORT_DISABLED,
         }))
     }
 }

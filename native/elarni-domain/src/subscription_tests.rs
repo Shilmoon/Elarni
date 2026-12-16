@@ -778,3 +778,220 @@ fn merge_types_redact_private_data_in_debug_output() {
         assert!(!dump.contains(sentinel), "Debug leaked {sentinel}: {dump}");
     }
 }
+
+#[test]
+fn refresh_preserves_overrides_validates_group_changes_and_blocks_silent_direct() {
+    let socks = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": host, "port": port}]}});
+    let base_outbounds = |include_one: bool, include_reject: bool| -> Vec<Value> {
+        let mut obs = Vec::new();
+        if include_one {
+            obs.push(socks("one", "one.test", 1081));
+        }
+        obs.push(socks("two", "two.test", 1082));
+        obs.push(json!({"tag": "AUTO", "protocol": "blackhole", "settings": {}}));
+        obs.push(json!({"tag": "FB", "protocol": "blackhole", "settings": {}}));
+        obs.push(json!({"tag": "SUB", "protocol": "blackhole", "settings": {}}));
+        obs.push(json!({"tag": "PROXY", "protocol": "blackhole", "settings": {}}));
+        obs.push(json!({"tag": "DIRECT", "protocol": "freedom", "settings": {}}));
+        if include_reject {
+            obs.push(json!({"tag": "REJECT", "protocol": "blackhole", "settings": {}}));
+        }
+        obs
+    };
+    let make_cfg = |outbounds: Vec<Value>, groups: Value| {
+        json!({
+            "outbounds": outbounds,
+            "elarniGroups": groups,
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        })
+    };
+    let prev_cfg = make_cfg(
+        base_outbounds(true, true),
+        json!([
+            {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 180, "toleranceMs": 50},
+            {"name": "FB", "type": "fallback", "options": ["two", "one"], "intervalSeconds": 90},
+            {"name": "SUB", "type": "select", "options": ["one", "FB"], "selected": "FB"},
+            {"name": "PROXY", "type": "select", "options": ["one", "SUB", "AUTO", "DIRECT", "REJECT"], "selected": "SUB"}
+        ]),
+    );
+
+    // 1. Preserve valid manual overrides (select->select, select->url-test/fallback) and NEVER write
+    //    `selected` onto automatic groups even if stale groupOverrides mention them.
+    let fresh_default = make_cfg(
+        base_outbounds(true, true),
+        json!([
+            {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 180, "toleranceMs": 50},
+            {"name": "FB", "type": "fallback", "options": ["two", "one"], "intervalSeconds": 90},
+            {"name": "SUB", "type": "select", "options": ["one", "FB"], "selected": "one"},
+            {"name": "PROXY", "type": "select", "options": ["one", "SUB", "AUTO", "DIRECT", "REJECT"], "selected": "one"}
+        ]),
+    );
+    let (st, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyGroupImportVersion": 1,
+            "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                          "groupOverrides": {"PROXY": "SUB", "SUB": "FB", "AUTO": "one", "FB": "two"}}],
+            "imported": [{"format": "xrayProfile", "config": fresh_default, "name": "Clash"}],
+            "now": 100.0
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{reply}");
+    let merged_cfg = &reply["nodes"][0]["config"];
+    let groups = merged_cfg["elarniGroups"].as_array().unwrap();
+    assert!(
+        groups[0].get("selected").is_none(),
+        "AUTO must not get selected: {merged_cfg}"
+    );
+    assert!(
+        groups[1].get("selected").is_none(),
+        "FB must not get selected: {merged_cfg}"
+    );
+    assert_eq!(groups[2]["selected"], "FB");
+    assert_eq!(groups[3]["selected"], "SUB");
+
+    // 2. Removing selected member ("one") when refreshed default becomes DIRECT must NOT silently
+    //    switch PROXY to DIRECT: picks a surviving non-Direct option ("AUTO") instead.
+    let removed_with_auto = make_cfg(
+        base_outbounds(false, true),
+        json!([
+            {"name": "AUTO", "type": "url-test", "options": ["two"], "intervalSeconds": 180},
+            {"name": "FB", "type": "fallback", "options": ["two"], "intervalSeconds": 90},
+            {"name": "SUB", "type": "select", "options": ["FB"], "selected": "FB"},
+            {"name": "PROXY", "type": "select", "options": ["DIRECT", "AUTO", "REJECT"], "selected": "DIRECT"}
+        ]),
+    );
+    let (st, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyGroupImportVersion": 1,
+            "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                          "groupOverrides": {"PROXY": "one"}}],
+            "imported": [{"format": "xrayProfile", "config": removed_with_auto, "name": "Clash"}],
+            "now": 100.0
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{reply}");
+    let merged_cfg = &reply["nodes"][0]["config"];
+    let proxy_sel = merged_cfg["elarniGroups"][3]["selected"].as_str().unwrap();
+    assert_eq!(
+        proxy_sel, "AUTO",
+        "must not silently fall back to DIRECT: {merged_cfg}"
+    );
+
+    // 3. Removing selected member when only DIRECT and REJECT remain -> fails closed to REJECT.
+    let removed_direct_reject = make_cfg(
+        base_outbounds(false, true),
+        json!([
+            {"name": "AUTO", "type": "url-test", "options": ["two"]},
+            {"name": "FB", "type": "fallback", "options": ["two"]},
+            {"name": "SUB", "type": "select", "options": ["FB"], "selected": "FB"},
+            {"name": "PROXY", "type": "select", "options": ["DIRECT", "REJECT"], "selected": "DIRECT"}
+        ]),
+    );
+    let (st, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyGroupImportVersion": 1,
+            "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                          "groupOverrides": {"PROXY": "one"}}],
+            "imported": [{"format": "xrayProfile", "config": removed_direct_reject, "name": "Clash"}],
+            "now": 100.0
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(
+        reply["nodes"][0]["config"]["elarniGroups"][3]["selected"],
+        "REJECT"
+    );
+
+    // 4. Removing selected member when ONLY DIRECT remains -> synthesizes fail-closed blackhole option.
+    let removed_direct_only = make_cfg(
+        base_outbounds(false, false),
+        json!([
+            {"name": "AUTO", "type": "url-test", "options": ["two"]},
+            {"name": "FB", "type": "fallback", "options": ["two"]},
+            {"name": "SUB", "type": "select", "options": ["FB"], "selected": "FB"},
+            {"name": "PROXY", "type": "select", "options": ["DIRECT"], "selected": "DIRECT"}
+        ]),
+    );
+    let (st, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyGroupImportVersion": 1,
+            "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                          "groupOverrides": {"PROXY": "one"}}],
+            "imported": [{"format": "xrayProfile", "config": removed_direct_only, "name": "Clash"}],
+            "now": 100.0
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{reply}");
+    let synthesized = &reply["nodes"][0]["config"];
+    let sel = synthesized["elarniGroups"][3]["selected"].as_str().unwrap();
+    assert_ne!(
+        sel, "DIRECT",
+        "must not silently land on DIRECT: {synthesized}"
+    );
+    let rt_v1 = crate::model::RuntimeOptions {
+        policy_group_import_version: 1,
+        ..Default::default()
+    };
+    assert!(
+        crate::profile::compile_profile(
+            synthesized.clone(),
+            None,
+            1080,
+            crate::model::PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None
+        )
+        .is_ok()
+    );
+
+    // 5. Explicit user DIRECT override is preserved when DIRECT remains offered.
+    let (st, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyGroupImportVersion": 1,
+            "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                          "groupOverrides": {"PROXY": "DIRECT"}}],
+            "imported": [{"format": "xrayProfile", "config": fresh_default, "name": "Clash"}],
+            "now": 100.0
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(
+        reply["nodes"][0]["config"]["elarniGroups"][3]["selected"],
+        "DIRECT"
+    );
+
+    // 6. Strategy change select -> url-test never writes `selected`; url-test -> select handles cleanly.
+    let swapped = make_cfg(
+        base_outbounds(true, true),
+        json!([
+            {"name": "AUTO", "type": "select", "options": ["one", "two"], "selected": "two"},
+            {"name": "FB", "type": "fallback", "options": ["two", "one"], "intervalSeconds": 90},
+            {"name": "SUB", "type": "select", "options": ["AUTO", "FB"], "selected": "AUTO"},
+            {"name": "PROXY", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 120, "toleranceMs": 30}
+        ]),
+    );
+    let (st, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyGroupImportVersion": 1,
+            "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                          "groupOverrides": {"PROXY": "one", "SUB": "FB"}}],
+            "imported": [{"format": "xrayProfile", "config": swapped, "name": "Clash"}],
+            "now": 100.0
+        }),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{reply}");
+    let swapped_cfg = &reply["nodes"][0]["config"];
+    assert_eq!(swapped_cfg["elarniGroups"][0]["selected"], "two");
+    assert_eq!(swapped_cfg["elarniGroups"][2]["selected"], "FB");
+    assert!(
+        swapped_cfg["elarniGroups"][3].get("selected").is_none(),
+        "automatic PROXY must not carry selected: {swapped_cfg}"
+    );
+}

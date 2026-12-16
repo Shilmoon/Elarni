@@ -3923,6 +3923,8 @@ pub(crate) fn compile_policy_layer(
             } else {
                 None
             },
+            interval_seconds: None,
+            tolerance_ms: None,
         });
     }
 

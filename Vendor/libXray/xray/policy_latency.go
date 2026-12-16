@@ -79,6 +79,15 @@ type latencyGroupMeta struct {
 	selectedAt      time.Time
 	nextSweepAt     time.Time
 	forceFreshSweep bool
+	sweepInterval   time.Duration
+	minAbsGain      time.Duration
+}
+
+func (c *policyLatencyController) groupSweepInterval(meta *latencyGroupMeta) time.Duration {
+	if meta != nil && meta.sweepInterval > 0 {
+		return meta.sweepInterval
+	}
+	return c.sweepInterval
 }
 
 type latencyProbeOutcome struct {
@@ -326,7 +335,18 @@ func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) er
 		for j, m := range g.Members {
 			lg.members[j] = &fallbackMemberState{slot: m.Slot, tag: m.Tag, clearedReal: nowReal}
 		}
-		meta := &latencyGroupMeta{}
+		sweepInterval := ctrl.sweepInterval
+		if g.IntervalSeconds != nil {
+			sweepInterval = time.Duration(*g.IntervalSeconds) * time.Second
+		}
+		minAbsGain := ctrl.minAbsGain
+		if g.ToleranceMs != nil {
+			minAbsGain = time.Duration(*g.ToleranceMs) * time.Millisecond
+		}
+		meta := &latencyGroupMeta{
+			sweepInterval: sweepInterval,
+			minAbsGain:    minAbsGain,
+		}
 		ctrl.meta[g.Slot] = meta
 		anyEligible, _ := ctrl.syncLatencyGroupMembersLocked(lg, meta, g.Members, curSnap, ctrl.manager, now, nowReal)
 		if lg.active < 0 && anyEligible {
@@ -404,7 +424,7 @@ func (c *policyLatencyController) syncLatencyGroupMembersLocked(
 					if anyNewlyPrepared {
 						meta.nextSweepAt = now
 					} else if meta.nextSweepAt.IsZero() {
-						meta.nextSweepAt = now.Add(c.sweepInterval)
+						meta.nextSweepAt = now.Add(c.groupSweepInterval(meta))
 					}
 					break
 				}
@@ -456,7 +476,7 @@ func (c *policyLatencyController) notifyNetworkChanged(alreadyNotified *ProbeSch
 			g.resetActiveTransient()
 			meta.forceFreshSweep = false
 			if g.active >= 0 {
-				g.unchecked, meta.nextSweepAt = true, now.Add(c.sweepInterval)
+				g.unchecked, meta.nextSweepAt = true, now.Add(c.groupSweepInterval(meta))
 			} else if anyEligible {
 				if g.exhausted || !g.checking {
 					observableChanged = true
@@ -579,7 +599,7 @@ func (c *policyLatencyController) activateMemberLocked(g *fallbackGroupState, sl
 	g.nextRetryAt = time.Time{}
 	g.resetActiveTransient()
 	meta := c.meta[g.slot]
-	meta.selectedAt, meta.nextSweepAt, meta.forceFreshSweep = now, now.Add(c.sweepInterval), false
+	meta.selectedAt, meta.nextSweepAt, meta.forceFreshSweep = now, now.Add(c.groupSweepInterval(meta)), false
 }
 
 func (c *policyLatencyController) applySweepOutcomesLocked(
@@ -906,7 +926,8 @@ func (c *policyLatencyController) runPeriodicSweep(g *fallbackGroupState, ep fal
 		return
 	}
 	meta := c.meta[g.slot]
-	meta.nextSweepAt = now.Add(c.sweepInterval)
+	meta.nextSweepAt = now.Add(c.groupSweepInterval(meta))
+	minAbsGain := meta.minAbsGain
 	forceFresh := meta.forceFreshSweep
 	meta.forceFreshSweep = false
 	activeM := g.members[activeIdx]
@@ -948,7 +969,7 @@ func (c *policyLatencyController) runPeriodicSweep(g *fallbackGroupState, ep fal
 
 		if holdElapsed {
 			for _, cand := range challengers {
-				if !latencyImprovesOverActive(activeLatency, max(cand.res.Latency, 0), c.minAbsGain, c.minRelPercent) {
+				if !latencyImprovesOverActive(activeLatency, max(cand.res.Latency, 0), minAbsGain, c.minRelPercent) {
 					break
 				}
 				if !c.epochValid(ep) {

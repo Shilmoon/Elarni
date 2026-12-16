@@ -1777,6 +1777,12 @@ func TestClashAliasAmplificationDepthAndRawJSONElarniGroups(t *testing.T) {
 	if err := ValidateClientFileAccess([]byte(validAutoRaw)); !errors.Is(err, ErrInvalidElarniGroups) {
 		t.Fatalf("ValidateClientFileAccess accepted automatic raw JSON elarniGroups: %v", err)
 	}
+	if err := ValidateClientFileAccessWithPolicy([]byte(validAutoRaw)); !errors.Is(err, ErrInvalidElarniGroups) {
+		t.Fatalf("ValidateClientFileAccessWithPolicy accepted uncompiled automatic elarniGroups: %v", err)
+	}
+	if err := ValidateClientFileAccessWithPolicy([]byte(validSelectRaw)); !errors.Is(err, ErrInvalidElarniGroups) {
+		t.Fatalf("ValidateClientFileAccessWithPolicy accepted uncompiled select elarniGroups: %v", err)
+	}
 	if _, err := ImportClientProfiles(validSelectRaw); err != nil {
 		t.Fatalf("raw JSON select with v=0 failed: %v", err)
 	}
@@ -1806,6 +1812,8 @@ func TestClashAliasAmplificationDepthAndRawJSONElarniGroups(t *testing.T) {
 		"chained auto dialer":       `{"outbounds":[` + socks("hop", "") + `,` + socks("one", `,"streamSettings":{"sockopt":{"dialerProxy":"hop"}}`) + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
 		"chained auto proxySet":     `{"outbounds":[` + socks("hop", "") + `,` + socks("one", `,"proxySettings":{"tag":"hop"}`) + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","options":["one"]}]}`,
 		"dialer targets auto":       `{"outbounds":[` + socks("one", "") + `,` + socks("two", `,"streamSettings":{"sockopt":{"dialerProxy":"A"}}`) + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"dialer select->auto":       `{"outbounds":[` + socks("one", "") + `,` + socks("two", `,"streamSettings":{"sockopt":{"dialerProxy":"P"}}`) + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"P","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]},{"name":"P","type":"select","options":["one","A"],"selected":"one"}]}`,
+		"balancer select->auto":     `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"P","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]},{"name":"P","type":"select","options":["one","A"],"selected":"one"}],"routing":{"balancers":[{"tag":"b","selector":["P"]}]}}`,
 		"balancer wildcard auto":    `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"balancers":[{"tag":"b","selector":[""]}]}}`,
 		"balancer fallback auto":    `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"balancers":[{"tag":"b","selector":["one"],"fallbackTag":"A"}]}}`,
 		"observatory wildcard auto": `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"observatory":{"subjectSelector":[""]}}`,

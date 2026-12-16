@@ -10109,6 +10109,8 @@ mod pr09_policy_manifest_tests {
                     },
                 ],
                 selected: Some(0),
+                interval_seconds: None,
+                tolerance_ms: None,
             }],
             rules: vec![PolicyRuleManifest {
                 slot: 0,

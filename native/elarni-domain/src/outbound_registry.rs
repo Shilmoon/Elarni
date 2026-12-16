@@ -36,6 +36,12 @@ pub(crate) const POLICY_FIXED_ROLE_SEGMENT: &str = "policy-fixed-";
 /// Disjoint role prefix segment for policy server-group client outbounds
 /// (`{prefix}policy-group-<16-hex>`).
 pub(crate) const POLICY_GROUP_ROLE_SEGMENT: &str = "policy-group-";
+/// Disjoint role prefix segment for imported provider policy-group member outbounds
+/// (`elarni-policy-provider-<16-hex>`), strictly isolated from local `PolicyGroup` members.
+pub(crate) const POLICY_PROVIDER_GROUP_ROLE_SEGMENT: &str = "policy-provider-";
+/// Disjoint balancer prefix segment for imported provider policy-group balancers
+/// (`elarni-policy-provider-group-<idx>`), strictly isolated from local `elarni-policy-group-*`.
+pub(crate) const POLICY_PROVIDER_BALANCER_SEGMENT: &str = "policy-provider-group-";
 /// Disjoint role prefix segment for policy helper outbounds (`{prefix}policy-helper-<16-hex>`).
 pub(crate) const POLICY_HELPER_ROLE_SEGMENT: &str = "policy-helper-";
 /// Reserved suffix for the fail-closed policy blackhole outbound (`{prefix}policy-block`).
@@ -46,6 +52,8 @@ pub(crate) const POLICY_RULE_PREFIX: &str = "elarni-policy-";
 pub(crate) const POLICY_FIXED_RULE_PREFIX: &str = "elarni-policy-fixed-rule-";
 /// Rule-tag prefix for policy server-group rules.
 pub(crate) const POLICY_GROUP_RULE_PREFIX: &str = "elarni-policy-group-rule-";
+/// Rule-tag prefix for imported provider policy-group rules (never rewritten by Recovery).
+pub(crate) const POLICY_PROVIDER_GROUP_RULE_PREFIX: &str = "elarni-policy-provider-rule-";
 
 /// Maximum accepted length in bytes for an outbound tag (matching `profile.rs`).
 pub(crate) const MAX_TAG_BYTES: usize = 256;
@@ -342,6 +350,10 @@ pub enum OwnershipDomain {
     /// Policy server-group member clients (`{prefix}policy-group-<hash>`). Deduplicates only
     /// within `PolicyGroup` when full effective configuration matches.
     PolicyGroup,
+    /// Imported provider automatic policy-group member clients (`elarni-policy-provider-<hash>`).
+    /// Strictly isolated from local `PolicyGroup` members even when group names or server settings
+    /// collide; deduplicates only within `ProviderPolicyGroup`.
+    ProviderPolicyGroup,
     /// Infrastructure helpers (`direct`, `block`, `dns`, `fragment`, `loopback`,
     /// `policy-block`, rule-set helper copies `{prefix}set-<hash>`).
     Helper,
@@ -366,6 +378,7 @@ impl OwnershipDomain {
             Self::PerApp => Some(PER_APP_ROLE_SEGMENT),
             Self::PolicyFixed => Some(POLICY_FIXED_ROLE_SEGMENT),
             Self::PolicyGroup => Some(POLICY_GROUP_ROLE_SEGMENT),
+            Self::ProviderPolicyGroup => Some(POLICY_PROVIDER_GROUP_ROLE_SEGMENT),
             Self::Helper => Some(POLICY_HELPER_ROLE_SEGMENT),
         }
     }
@@ -378,6 +391,7 @@ impl OwnershipDomain {
             Self::PerApp => "perApp",
             Self::PolicyFixed => "policyFixed",
             Self::PolicyGroup => "policyGroup",
+            Self::ProviderPolicyGroup => "providerPolicyGroup",
             Self::Helper => "helper",
         }
     }
@@ -431,6 +445,13 @@ pub enum LogicalOwner {
         member_slot: u32,
         server_slot: u32,
     },
+    /// Imported provider automatic group member; strictly separated from local `PolicyGroupMember`
+    /// owners. `provider_group_name` is redacted in `Debug`.
+    ProviderPolicyGroupMember {
+        group_slot: u32,
+        member_slot: u32,
+        provider_group_name: String,
+    },
     Helper {
         kind: HelperOwnerKind,
     },
@@ -445,6 +466,7 @@ impl LogicalOwner {
             Self::PerApp { .. } => OwnershipDomain::PerApp,
             Self::PolicyFixed { .. } => OwnershipDomain::PolicyFixed,
             Self::PolicyGroupMember { .. } => OwnershipDomain::PolicyGroup,
+            Self::ProviderPolicyGroupMember { .. } => OwnershipDomain::ProviderPolicyGroup,
             Self::Helper { .. } => OwnershipDomain::Helper,
         }
     }
@@ -478,6 +500,14 @@ impl fmt::Debug for LogicalOwner {
             } => write!(
                 f,
                 "LogicalOwner::PolicyGroupMember(group_slot={group_slot}, member_slot={member_slot}, server_slot={server_slot})"
+            ),
+            Self::ProviderPolicyGroupMember {
+                group_slot,
+                member_slot,
+                ..
+            } => write!(
+                f,
+                "LogicalOwner::ProviderPolicyGroupMember([REDACTED], group_slot={group_slot}, member_slot={member_slot})"
             ),
             Self::Helper { kind } => write!(f, "LogicalOwner::Helper({kind:?})"),
         }
@@ -535,7 +565,9 @@ pub(crate) fn classify_rule_object_ownership(
         if rule_tag.starts_with(POLICY_FIXED_RULE_PREFIX) {
             return RuleReferenceOwnership::PolicyFixed;
         }
-        if rule_tag.starts_with(POLICY_GROUP_RULE_PREFIX) {
+        if rule_tag.starts_with(POLICY_GROUP_RULE_PREFIX)
+            || rule_tag.starts_with(POLICY_PROVIDER_GROUP_RULE_PREFIX)
+        {
             return RuleReferenceOwnership::PolicyGroup;
         }
         if rule_tag.starts_with(POLICY_RULE_PREFIX) {
@@ -557,7 +589,9 @@ pub(crate) fn classify_rule_object_ownership(
             }
             OwnershipDomain::PerApp => RuleReferenceOwnership::PerApp,
             OwnershipDomain::PolicyFixed => RuleReferenceOwnership::PolicyFixed,
-            OwnershipDomain::PolicyGroup => RuleReferenceOwnership::PolicyGroup,
+            OwnershipDomain::PolicyGroup | OwnershipDomain::ProviderPolicyGroup => {
+                RuleReferenceOwnership::PolicyGroup
+            }
             OwnershipDomain::Recovery => RuleReferenceOwnership::ExplicitNonDefault,
             OwnershipDomain::Helper => RuleReferenceOwnership::Default,
         };
@@ -757,7 +791,9 @@ impl EffectiveOutboundConfig {
         let sanitized = sanitized_outbound_name_settings(&self.outbound);
         let include_env = matches!(
             domain,
-            OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+            OwnershipDomain::PolicyFixed
+                | OwnershipDomain::PolicyGroup
+                | OwnershipDomain::ProviderPolicyGroup
         ) && (self.preferred_ip != PreferredIp::Automatic
             || !self.dns_view.is_empty()
             || !self.bootstrap_hosts.is_empty());
@@ -1433,6 +1469,16 @@ impl OutboundRegistry {
                     },
                     preferred_ip,
                 )
+            } else if tag.starts_with("elarni-policy-provider-") {
+                (
+                    OwnershipDomain::ProviderPolicyGroup,
+                    LogicalOwner::ProviderPolicyGroupMember {
+                        group_slot: 0,
+                        member_slot: 0,
+                        provider_group_name: String::new(),
+                    },
+                    preferred_ip,
+                )
             } else if is_helper_protocol || tag.starts_with(base_prefix) {
                 (
                     OwnershipDomain::Helper,
@@ -1841,6 +1887,22 @@ impl OutboundRegistry {
         blocked.insert(crate::policy_manifest::PRIMARY_FAILOVER_BALANCER.to_owned());
         blocked.insert(format!("{}failover", self.base_prefix));
         let suffix = format!("{POLICY_GROUP_ROLE_SEGMENT}{group_slot}");
+        let tag = self.allocate_named_tag_for_policy(&suffix, &blocked)?;
+        self.namespace.add_occupied(tag.clone());
+        Ok(tag)
+    }
+
+    /// Allocates a collision-free managed balancer tag for an imported provider automatic group
+    /// (`elarni-policy-provider-group-<imported_idx>`), strictly disjoint from local
+    /// `elarni-policy-group-*` balancers, provider/Recovery balancers, wildcards, and outbounds.
+    pub fn allocate_provider_policy_balancer_tag(
+        &mut self,
+        imported_index: u32,
+    ) -> Result<String, OutboundRegistryError> {
+        let mut blocked = BTreeSet::new();
+        blocked.insert(crate::policy_manifest::PRIMARY_FAILOVER_BALANCER.to_owned());
+        blocked.insert(format!("{}failover", self.base_prefix));
+        let suffix = format!("{POLICY_PROVIDER_BALANCER_SEGMENT}{imported_index}");
         let tag = self.allocate_named_tag_for_policy(&suffix, &blocked)?;
         self.namespace.add_occupied(tag.clone());
         Ok(tag)
@@ -2374,7 +2436,8 @@ impl OutboundRegistry {
                     }
                     OwnershipDomain::PerApp
                     | OwnershipDomain::PolicyFixed
-                    | OwnershipDomain::PolicyGroup => {
+                    | OwnershipDomain::PolicyGroup
+                    | OwnershipDomain::ProviderPolicyGroup => {
                         if ret_list.len() >= 2 || new_list.len() >= 2 {
                             push_reason(RestartReason::AmbiguousSecretCollision);
                         }
@@ -2419,6 +2482,7 @@ impl OutboundRegistry {
                                 | OwnershipDomain::PerApp
                                 | OwnershipDomain::PolicyFixed
                                 | OwnershipDomain::PolicyGroup
+                                | OwnershipDomain::ProviderPolicyGroup
                         )
                     })
                 })
@@ -2484,7 +2548,7 @@ impl OutboundRegistry {
                         BudgetDimension::FinalOutbounds,
                     )?;
                 }
-                OwnershipDomain::PolicyGroup => {
+                OwnershipDomain::PolicyGroup | OwnershipDomain::ProviderPolicyGroup => {
                     summary.policy_group_outbounds = add(
                         summary.policy_group_outbounds,
                         1,
@@ -2596,7 +2660,9 @@ impl OutboundRegistry {
 
         let tag = if matches!(
             domain,
-            OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+            OwnershipDomain::PolicyFixed
+                | OwnershipDomain::PolicyGroup
+                | OwnershipDomain::ProviderPolicyGroup
         ) {
             self.allocate_hashed_tag_for_policy(role_segment, sanitized_hash, blocked_tags)?
         } else {

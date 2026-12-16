@@ -229,6 +229,8 @@ struct RawStrictCompileProfileRequest {
     preferred_ip: Option<PreferredIp>,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     policy_version: Option<u32>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_group_import_version: Option<u32>,
 }
 
 struct StrictCompileProfileRequest(RawStrictCompileProfileRequest);
@@ -1146,12 +1148,14 @@ fn payload_requests_policy_compilation(payload: &Value) -> bool {
         return false;
     };
     obj.contains_key("policyVersion")
+        || obj.contains_key("policyGroupImportVersion")
         || obj.contains_key("routesV2")
         || obj
             .get("runtime")
             .and_then(Value::as_object)
             .is_some_and(|rt| {
                 rt.contains_key("policyRouting")
+                    || rt.contains_key("policyGroupImportVersion")
                     || rt
                         .get("failoverCandidates")
                         .and_then(Value::as_array)
@@ -1272,6 +1276,17 @@ fn probe_policy_compile_request(request: &[u8]) -> Result<(), (ElarniStatus, Val
     };
     if ver != crate::policy::ROUTING_POLICY_VERSION {
         return Err(policy_unsupported_version_response("policyVersion", ver));
+    }
+    if let Some(pgi_val) = map.get("policyGroupImportVersion") {
+        let Some(pgi_ver) = pgi_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+            return Err(policy_invalid_response("invalid policyGroupImportVersion"));
+        };
+        if !matches!(
+            pgi_ver,
+            crate::profile::POLICY_GROUP_IMPORT_DISABLED | crate::profile::POLICY_GROUP_IMPORT_V1
+        ) {
+            return Err(policy_invalid_response("invalid policyGroupImportVersion"));
+        }
     }
     if let Some(pr_ver) = map
         .get("runtime")
@@ -1511,7 +1526,10 @@ fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfi
             "routes and routesV2 are mutually exclusive",
         ));
     }
-    let runtime = req.runtime.0;
+    let mut runtime = req.runtime.0;
+    runtime.policy_group_import_version = req
+        .policy_group_import_version
+        .unwrap_or(crate::profile::POLICY_GROUP_IMPORT_DISABLED);
     if runtime.policy_routing.is_some() && req.routes_v2.is_none() {
         return Err(policy_invalid_response(
             "routesV2 is required when policyRouting is present",

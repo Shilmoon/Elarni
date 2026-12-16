@@ -851,6 +851,9 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 				return err
 			}
 			if rawGroups, hasGroups := item["elarniGroups"]; hasGroups {
+				if opts.allowInternalPolicyMarker {
+					return fmt.Errorf("%w: raw elarniGroups must be compiled before startup", ErrInvalidElarniGroups)
+				}
 				if err := validateElarniGroups(rawGroups, item, opts.policyGroupImportVersion); err != nil {
 					return err
 				}
@@ -882,7 +885,7 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			case "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport":
 				return fmt.Errorf("%w: internal capability field is not allowed", ErrInvalidElarniGroups)
 			case "elarnigroups":
-				if opts.nested || key != "elarniGroups" {
+				if opts.allowInternalPolicyMarker || opts.nested || key != "elarniGroups" {
 					return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
 				}
 			case "elarnipolicy":
@@ -1527,13 +1530,34 @@ func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportV
 	}
 
 	if len(autoGroups) > 0 {
+		autoReaching := make(map[string]bool, len(autoGroups))
+		for name := range autoGroups {
+			autoReaching[name] = true
+		}
+		for {
+			before := len(autoReaching)
+			for name, opts := range groupOptions {
+				if autoReaching[name] {
+					continue
+				}
+				for _, opt := range opts {
+					if autoReaching[opt] {
+						autoReaching[name] = true
+						break
+					}
+				}
+			}
+			if len(autoReaching) == before {
+				break
+			}
+		}
 		for _, ob := range outboundByTag {
 			targets, malformed := outboundDialerTargets(ob)
 			if malformed {
 				return fmt.Errorf("%w: malformed dialerProxy", ErrInvalidElarniGroups)
 			}
 			for _, target := range targets {
-				if autoGroups[target] {
+				if autoReaching[target] {
 					return fmt.Errorf("%w: outbound dialerProxy cannot target automatic group", ErrInvalidElarniGroups)
 				}
 			}
@@ -1545,10 +1569,10 @@ func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportV
 					if !ok {
 						continue
 					}
-					if fb, ok := foldedString(bal, "fallbacktag"); ok && autoGroups[fb] {
+					if fb, ok := foldedString(bal, "fallbacktag"); ok && autoReaching[fb] {
 						return fmt.Errorf("%w: balancer fallbackTag cannot target automatic group", ErrInvalidElarniGroups)
 					}
-					if selectorMatchesAnyTag(foldedValue(bal, "selector"), autoGroups) {
+					if selectorMatchesAnyTag(foldedValue(bal, "selector"), autoReaching) {
 						return fmt.Errorf("%w: balancer selector cannot match automatic group", ErrInvalidElarniGroups)
 					}
 				}
@@ -1556,7 +1580,7 @@ func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportV
 		}
 		for _, sectionKey := range []string{"observatory", "burstobservatory"} {
 			if section, ok := foldedValue(root, sectionKey).(map[string]any); ok {
-				if selectorMatchesAnyTag(foldedValue(section, "subjectselector"), autoGroups) {
+				if selectorMatchesAnyTag(foldedValue(section, "subjectselector"), autoReaching) {
 					return fmt.Errorf("%w: observatory subjectSelector cannot match automatic group", ErrInvalidElarniGroups)
 				}
 			}

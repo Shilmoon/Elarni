@@ -10396,6 +10396,8 @@ mod policy_group_manifest_tests {
                         },
                     ],
                     selected: None,
+                    interval_seconds: None,
+                    tolerance_ms: None,
                 },
                 PolicyGroupManifest {
                     slot: 1,
@@ -10414,6 +10416,8 @@ mod policy_group_manifest_tests {
                         },
                     ],
                     selected: Some(1),
+                    interval_seconds: None,
+                    tolerance_ms: None,
                 },
             ],
             rules: vec![
@@ -13817,5 +13821,503 @@ mod endpoint_ownership_readiness_tests {
                 "parity case {name} unexpectedly passed subscriptionMerge FFI: {reply}"
             );
         }
+    }
+
+    #[test]
+    fn imported_auto_groups_compile_isolate_prepare_and_gate_fail_closed() {
+        use crate::model::{
+            DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, FailoverCandidate,
+            PacketBackend, PolicyGroupRuntime, PolicyRoutingRuntime, PolicyServerTarget,
+            ROUTE_MODEL_V2_VERSION, RouteModelV2, RuntimeOptions,
+        };
+        use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
+        use crate::policy_manifest::{EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifest};
+        use crate::profile::{
+            PrepareOptions, compile_profile, compile_profile_v2, evaluate_prepare_config,
+            prepare_config_with_manifest, validate_elarni_groups,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let ffi_raw = |raw: &str| -> (u32, Value) {
+            let bytes = raw.as_bytes();
+            let handle = crate::ffi::elarni_handle_new();
+            let mut out = crate::ffi::ElarniBuffer::default();
+            let status = unsafe {
+                crate::ffi::elarni_request(handle, bytes.as_ptr(), bytes.len(), &mut out)
+            };
+            let reply: Value = if !out.data.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(out.data, out.len) };
+                serde_json::from_slice(slice).unwrap()
+            } else {
+                Value::Null
+            };
+            unsafe {
+                crate::ffi::elarni_buffer_free(out);
+                crate::ffi::elarni_handle_free(handle);
+            }
+            (status, reply)
+        };
+
+        let socks = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": host, "port": port}]}});
+        let http = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "http", "settings": {"servers": [{"address": host, "port": port}]}});
+        let match_auto_profile = |selected_proxy: &str| {
+            json!({
+                "outbounds": [
+                    socks("one", "one.test", 1081),
+                    socks("two", "two.test", 1082),
+                    {"tag": "AUTO", "protocol": "blackhole", "settings": {}},
+                    {"tag": "FB", "protocol": "blackhole", "settings": {}},
+                    {"tag": "SUB", "protocol": "blackhole", "settings": {}},
+                    {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                    {"tag": "DIRECT", "protocol": "freedom", "settings": {}},
+                    {"tag": "REJECT", "protocol": "blackhole", "settings": {}}
+                ],
+                "elarniGroups": [
+                    {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 180, "toleranceMs": 50},
+                    {"name": "FB", "type": "fallback", "options": ["two", "one"], "intervalSeconds": 90},
+                    {"name": "SUB", "type": "select", "options": ["AUTO", "FB", "two"], "selected": "AUTO"},
+                    {"name": "PROXY", "type": "select", "options": ["SUB", "AUTO", "FB", "one", "DIRECT", "REJECT"], "selected": selected_proxy}
+                ],
+                "routing": {
+                    "rules": [
+                        {"type": "field", "domain": ["domain:media.test"], "outboundTag": "FB"},
+                        {"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}
+                    ]
+                }
+            })
+        };
+
+        // 1. Disabled capability (0, default) rejects automatic elarniGroups on compile_profile,
+        //    compile_profile_v2, and FFI compileProfile (including forged profile fields).
+        let profile = match_auto_profile("SUB");
+        let v2_empty = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["1.1.1.1".into()],
+            dns_policy: None,
+            static_hosts: BTreeMap::new(),
+            domain_strategy: None,
+            fallback_action: None,
+            fake_dns: false,
+        };
+        assert!(
+            compile_profile(
+                profile.clone(),
+                None,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            compile_profile_v2(
+                profile.clone(),
+                &v2_empty,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+                None
+            )
+            .is_err()
+        );
+        let (st_v0, _) = ffi_raw(
+            &serde_json::to_string(&json!({
+                "schemaVersion": 1, "operation": "compileProfile",
+                "payload": {"policyVersion": 1, "profile": profile, "socksPort": 1080}
+            }))
+            .unwrap(),
+        );
+        assert_ne!(st_v0, crate::ffi::ELARNI_STATUS_OK);
+        let (st_explicit_v0, _) = ffi_raw(&serde_json::to_string(&json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": 1, "policyGroupImportVersion": 0, "profile": profile, "socksPort": 1080}
+        })).unwrap());
+        assert_ne!(st_explicit_v0, crate::ffi::ELARNI_STATUS_OK);
+        let mut forged = profile.clone();
+        forged["policyGroupImportVersion"] = json!(1);
+        let rt_v1 = RuntimeOptions {
+            policy_group_import_version: 1,
+            ..Default::default()
+        };
+        assert!(
+            compile_profile(
+                forged,
+                None,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_v1,
+                None
+            )
+            .is_err()
+        );
+
+        // Indirect select -> auto targeted by dialerProxy/balancer/observatory must be rejected even if unselected.
+        let mut indirect_dialer = match_auto_profile("one");
+        indirect_dialer["outbounds"][0]["streamSettings"] =
+            json!({"sockopt": {"dialerProxy": "PROXY"}});
+        assert!(validate_elarni_groups(&indirect_dialer, 1).is_err());
+
+        // 2. Enabled (1): compiles select->select->url-test (AUTO) + fallback (FB) into isolated
+        //    runtime slots with fail-closed blockTag selectors, intervalSeconds & toleranceMs,
+        //    and YAML-shaped vs raw-JSON parity.
+        let compiled_a = compile_profile(
+            profile.clone(),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None,
+        )
+        .expect("v1 compile");
+        let raw_json_equivalent: Value =
+            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+        let compiled_b = compile_profile(
+            raw_json_equivalent,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None,
+        )
+        .expect("raw json compile");
+        assert_eq!(compiled_a.config, compiled_b.config);
+        assert_eq!(compiled_a.policy_manifest, compiled_b.policy_manifest);
+
+        let cfg: Value = serde_json::from_slice(&compiled_a.config).unwrap();
+        assert!(cfg.get("elarniGroups").is_none());
+        assert!(cfg.get(POLICY_MARKER_KEY).is_some());
+        let manifest = compiled_a
+            .policy_manifest
+            .as_ref()
+            .expect("manifest emitted");
+        assert!(manifest.requires_default_proxy);
+        assert_eq!(manifest.groups.len(), 2);
+        assert_eq!(manifest.groups[0].strategy, PolicyGroupStrategy::UrlTest);
+        assert_eq!(manifest.groups[0].interval_seconds, Some(180));
+        assert_eq!(manifest.groups[0].tolerance_ms, Some(50));
+        assert_eq!(manifest.groups[0].selected, None);
+        assert!(
+            manifest.groups[0]
+                .balancer
+                .starts_with("elarni-policy-provider-group-")
+        );
+        assert_eq!(manifest.groups[1].strategy, PolicyGroupStrategy::Fallback);
+        assert_eq!(manifest.groups[1].interval_seconds, Some(90));
+        assert_eq!(manifest.groups[1].tolerance_ms, None);
+        for g in &manifest.groups {
+            for m in &g.members {
+                assert!(
+                    m.tag.starts_with("elarni-policy-provider-"),
+                    "unexpected tag {}",
+                    m.tag
+                );
+            }
+            let bal = cfg["routing"]["balancers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["tag"] == g.balancer)
+                .unwrap();
+            assert_eq!(
+                bal["selector"],
+                json!([format!("{EXACT_SELECTOR_PREFIX}{}", manifest.block_tag)])
+            );
+        }
+
+        // Unselected automatic group allocates 0 runtime slots when PROXY chooses concrete/DIRECT/REJECT.
+        let mut only_select = match_auto_profile("DIRECT");
+        only_select["routing"]["rules"] =
+            json!([{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]);
+        let direct_compiled = compile_profile(
+            only_select,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None,
+        )
+        .expect("direct manual branch");
+        assert!(direct_compiled.policy_manifest.is_none());
+        let mut reject_branch = match_auto_profile("REJECT");
+        reject_branch["routing"]["rules"] =
+            json!([{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]);
+        let reject_compiled = compile_profile(
+            reject_branch,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None,
+        )
+        .expect("reject manual branch");
+        assert!(reject_compiled.policy_manifest.is_none());
+
+        // All-HTTP imported automatic group splits catch-all into UDP block + TCP balancer.
+        let http_auto = json!({
+            "outbounds": [
+                http("h1", "h1.test", 8081),
+                http("h2", "h2.test", 8082),
+                {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [{"name": "AUTO", "type": "url-test", "options": ["h1", "h2"], "intervalSeconds": 120, "toleranceMs": 0}],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "AUTO"}]}
+        });
+        let http_compiled = compile_profile(
+            http_auto,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None,
+        )
+        .expect("http auto compile");
+        let http_cfg: Value = serde_json::from_slice(&http_compiled.config).unwrap();
+        let http_manifest = http_compiled.policy_manifest.as_ref().unwrap();
+        assert_eq!(http_manifest.groups[0].tolerance_ms, Some(0));
+        let has_udp_block = http_cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["network"] == "udp" && r["outboundTag"] == http_manifest.block_tag);
+        assert!(
+            has_udp_block,
+            "all-HTTP imported auto group must fail-close UDP"
+        );
+
+        // 3. Name collision with local user policy group ("AUTO", "Media" sharing the exact same server):
+        //    strictly disjoint runtime slots, disjoint balancer/member tags, and distinct owners.
+        let mut rt_collide = rt_v1.clone();
+        rt_collide.policy_routing = Some(PolicyRoutingRuntime {
+            version: ROUTING_POLICY_VERSION,
+            budget_class: DeviceClass::Desktop,
+            revision: Some(7),
+            servers: vec![PolicyServerTarget {
+                slot: 0,
+                server: socks("local-one", "one.test", 1081),
+                preferred_ip: None,
+                dns_hosts: BTreeMap::new(),
+            }],
+            groups: vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Fallback,
+                members: vec![0],
+                selected: None,
+            }],
+        });
+        let v2_collide = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![EffectiveRuleV2 {
+                id: "AUTO".into(),
+                origin: EffectiveRouteOrigin::Custom { index: 0 },
+                domains: vec!["domain:local-auto.test".into()],
+                ips: vec![],
+                target: EffectiveTarget::Group { slot: 0 },
+            }],
+            dns_servers: vec!["1.1.1.1".into()],
+            dns_policy: None,
+            static_hosts: BTreeMap::new(),
+            domain_strategy: None,
+            fallback_action: None,
+            fake_dns: false,
+        };
+        let collided = compile_profile_v2(
+            profile.clone(),
+            &v2_collide,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_collide,
+            None,
+        )
+        .expect("colliding groups compile");
+        let c_manifest = collided.policy_manifest.as_ref().unwrap();
+        assert_eq!(c_manifest.groups.len(), 3); // slot 0 local, slots 1..2 provider AUTO & FB
+        assert_eq!(c_manifest.groups[0].slot, 0);
+        assert_eq!(c_manifest.groups[0].balancer, "elarni-policy-group-0");
+        assert_eq!(c_manifest.groups[1].slot, 1);
+        assert_eq!(
+            c_manifest.groups[1].balancer,
+            "elarni-policy-provider-group-0"
+        );
+        assert_eq!(c_manifest.groups[2].slot, 2);
+        assert_eq!(
+            c_manifest.groups[2].balancer,
+            "elarni-policy-provider-group-1"
+        );
+        let local_tag = &c_manifest.groups[0].members[0].tag;
+        let provider_tags: BTreeSet<&str> = c_manifest.groups[1]
+            .members
+            .iter()
+            .map(|m| m.tag.as_str())
+            .collect();
+        assert!(local_tag.starts_with("elarni-policy-group-"));
+        assert!(
+            !provider_tags.contains(local_tag.as_str()),
+            "local and provider policy groups must never share member tags"
+        );
+
+        // 4. F2 preparation readiness on MATCH,AUTO with colliding local group:
+        //    - partial member DNS failure succeeds using surviving member
+        //    - total provider AUTO failure fails closed even when local policy group stays live!
+        let c_cfg: Value = serde_json::from_slice(&collided.config).unwrap();
+        let prep_opts = PrepareOptions {
+            policy_manifest: Some(c_manifest),
+            failover: collided.failover.as_ref(),
+            raw_config_bytes: Some(&collided.config),
+            allow_recovery_fallback: false,
+        };
+        let partial = prepare_config_with_manifest(
+            c_cfg.clone(),
+            &BTreeMap::from([("two.test".into(), "127.0.0.1".into())]),
+            &BTreeSet::from(["one.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &prep_opts,
+        )
+        .expect("partial AUTO survival must stay ready");
+        assert!(partial.readiness.default_ready);
+        let p_manifest = partial.policy_manifest.as_ref().unwrap();
+        assert!(!p_manifest.groups[1].members[0].prepared);
+        assert!(p_manifest.groups[1].members[1].prepared);
+
+        // Local policy group uses a separate live host, while both AUTO members fail DNS -> MUST fail closed!
+        let mut rt_local_live = rt_collide.clone();
+        rt_local_live.policy_routing.as_mut().unwrap().servers[0].server =
+            socks("local-live", "live.test", 1099);
+        let local_live = compile_profile_v2(
+            profile.clone(),
+            &v2_collide,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_local_live,
+            None,
+        )
+        .expect("compile");
+        let ll_cfg: Value = serde_json::from_slice(&local_live.config).unwrap();
+        let ll_manifest = local_live.policy_manifest.as_ref().unwrap();
+        let ll_opts = PrepareOptions {
+            policy_manifest: Some(ll_manifest),
+            failover: local_live.failover.as_ref(),
+            raw_config_bytes: Some(&local_live.config),
+            allow_recovery_fallback: false,
+        };
+        let eval_dead = evaluate_prepare_config(
+            ll_cfg.clone(),
+            &BTreeMap::from([("live.test".into(), "127.0.0.1".into())]),
+            &BTreeSet::from(["one.test".into(), "two.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &ll_opts,
+        )
+        .expect("evaluate");
+        assert!(
+            !eval_dead.readiness.default_ready,
+            "healthy local policy group must never mask dead MATCH,AUTO"
+        );
+        assert!(
+            prepare_config_with_manifest(
+                ll_cfg,
+                &BTreeMap::from([("live.test".into(), "127.0.0.1".into())]),
+                &BTreeSet::from(["one.test".into(), "two.test".into()]),
+                true,
+                &BTreeSet::new(),
+                &ll_opts,
+            )
+            .is_err()
+        );
+
+        // 5. Recovery isolation: primary with MATCH,AUTO leaves candidates out as "selected";
+        //    plain primary leaves a backup candidate carrying MATCH,AUTO out as "choosesAmongServers".
+        let mut rt_rec = rt_v1.clone();
+        rt_rec.failover_candidates = vec![FailoverCandidate {
+            server: socks("bak", "bak.test", 1088),
+            routes: None,
+            routes_v2: None,
+            same_routes: true,
+            same_geofiles: true,
+            preferred_ip: None,
+        }];
+        let rec_primary = compile_profile(
+            profile.clone(),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_rec,
+            None,
+        )
+        .expect("rec primary");
+        assert!(rec_primary.failover.is_none());
+        assert_eq!(rec_primary.left_out.len(), 1);
+        assert_eq!(rec_primary.left_out[0].reason, "selected");
+
+        let mut rt_rec_cand = rt_v1.clone();
+        rt_rec_cand.failover_candidates = vec![FailoverCandidate {
+            server: profile.clone(),
+            routes: None,
+            routes_v2: None,
+            same_routes: true,
+            same_geofiles: true,
+            preferred_ip: None,
+        }];
+        let rec_cand = compile_profile(
+            json!({"outbounds": [socks("plain", "plain.test", 1089)]}),
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_rec_cand,
+            None,
+        )
+        .expect("plain primary with auto candidate");
+        assert_eq!(rec_cand.left_out.len(), 1);
+        assert_eq!(rec_cand.left_out[0].reason, "choosesAmongServers");
+
+        // 6. PolicyManifest strict validation of intervalSeconds and toleranceMs bounds.
+        let mut valid_m_val = serde_json::to_value(manifest).unwrap();
+        let valid_m_bytes = serde_json::to_vec(&valid_m_val).unwrap();
+        assert!(PolicyManifest::from_json_bytes(&valid_m_bytes).is_ok());
+        for mutate in [
+            |v: &mut Value| {
+                v["groups"][0]["intervalSeconds"] = json!(59);
+            },
+            |v: &mut Value| {
+                v["groups"][0]["intervalSeconds"] = json!(3601);
+            },
+            |v: &mut Value| {
+                v["groups"][0]["intervalSeconds"] = Value::Null;
+            },
+            |v: &mut Value| {
+                v["groups"][0]["toleranceMs"] = json!(60001);
+            },
+            |v: &mut Value| {
+                v["groups"][0]["toleranceMs"] = Value::Null;
+            },
+            |v: &mut Value| {
+                v["groups"][1]["toleranceMs"] = json!(10);
+            }, // fallback forbids toleranceMs
+        ] {
+            let mut bad = valid_m_val.clone();
+            mutate(&mut bad);
+            assert!(
+                PolicyManifest::from_json_bytes(&serde_json::to_vec(&bad).unwrap()).is_err(),
+                "expected invalid manifest rejected: {bad}"
+            );
+        }
+        valid_m_val["groups"][0]["toleranceMs"] = json!(0);
+        assert!(
+            PolicyManifest::from_json_bytes(&serde_json::to_vec(&valid_m_val).unwrap()).is_ok()
+        );
     }
 }

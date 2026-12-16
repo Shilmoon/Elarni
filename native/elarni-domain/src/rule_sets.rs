@@ -39,10 +39,10 @@ use crate::policy_manifest::{
 use crate::profile::{
     DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, POLICY_HOSTS_KEY,
     POLICY_STRATEGIES_KEY, ProfileEndpoint, ProfileFailover, ProfileFailoverMember, ServerIdentity,
-    Tunnel, apply_group_selections, chooses_among_servers, host_key, lead_to_balancer,
-    outbound_dependencies, outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules,
-    profile_endpoints, resolve_dns_host_addresses, server_profile, standing_outbound,
-    uses_fake_dns,
+    Tunnel, apply_group_selections_with_version, chooses_among_servers_with_imported, host_key,
+    lead_to_balancer, outbound_dependencies, outbound_dependency_paths, outbound_dns_view,
+    own_hosts, own_rules, profile_endpoints, resolve_dns_host_addresses, server_profile,
+    standing_outbound, uses_fake_dns,
 };
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
@@ -84,6 +84,7 @@ struct Own<'a> {
     preferred_ip: Option<PreferredIp>,
     policy_routing: Option<&'a PolicyRoutingRuntime>,
     policy_draft: Option<&'a PolicyManifestDraft>,
+    policy_group_import_version: u32,
 }
 
 /// The tunnel with the candidates taken so far.
@@ -117,6 +118,7 @@ pub(crate) fn stand_in<F>(
     policy_limits: Option<crate::policy_budget::PolicyBudgetLimits>,
     policy_routing: Option<&PolicyRoutingRuntime>,
     policy_draft: Option<&PolicyManifestDraft>,
+    policy_group_import_version: u32,
     retained: &[RetainedOutbound],
     initial_restart_reasons: Vec<RestartReason>,
     alone: F,
@@ -159,6 +161,7 @@ where
         preferred_ip: tunnel.preferred_ip,
         policy_routing,
         policy_draft,
+        policy_group_import_version,
     };
     let budget = budget.map_or(BUDGET, FailoverBudget::clamped_to_common_ceiling);
     let mut combined = Combined {
@@ -238,16 +241,20 @@ impl Combined {
         }
         let profile = server_profile(&candidate.server);
         let mut chosen = profile.clone();
-        if crate::compiler::reject_ambiguous_keys(&chosen).is_err()
-            || apply_group_selections(&mut chosen).is_err()
-        {
+        if crate::compiler::reject_ambiguous_keys(&chosen).is_err() {
             return Err("invalid");
         }
-        let chooses = chooses_among_servers(
+        let Ok(imported_plan) =
+            apply_group_selections_with_version(&mut chosen, own.policy_group_import_version)
+        else {
+            return Err("invalid");
+        };
+        let chooses = chooses_among_servers_with_imported(
             &chosen,
             chosen["outbounds"]
                 .as_array()
                 .map_or(&[][..], Vec::as_slice),
+            &imported_plan,
         );
         let candidate_own_rules = own_rules(&chosen, own.rules.reads_dns);
         let server = standing_outbound(&mut chosen).ok_or("noClient")?;
@@ -887,6 +894,8 @@ fn validate_candidate_policy_compatibility(
         if primary_group.slot != its_group.slot
             || primary_group.strategy != its_group.strategy
             || primary_group.selected != its_group.selected
+            || primary_group.interval_seconds != its_group.interval_seconds
+            || primary_group.tolerance_ms != its_group.tolerance_ms
             || primary_group.members.len() != its_group.members.len()
         {
             return Err("policy");
@@ -901,9 +910,14 @@ fn validate_candidate_policy_compatibility(
             let Some(i_entry) = its.registry.entry(&i_mem.tag) else {
                 return Err("policy");
             };
-            if p_entry.domain != OwnershipDomain::PolicyGroup
-                || i_entry.domain != OwnershipDomain::PolicyGroup
-                || p_entry.effective != i_entry.effective
+            if !matches!(
+                (p_entry.domain, i_entry.domain),
+                (OwnershipDomain::PolicyGroup, OwnershipDomain::PolicyGroup)
+                    | (
+                        OwnershipDomain::ProviderPolicyGroup,
+                        OwnershipDomain::ProviderPolicyGroup
+                    )
+            ) || p_entry.effective != i_entry.effective
             {
                 return Err("policy");
             }
@@ -1083,7 +1097,9 @@ impl Placed<'_> {
         };
         let its_effective = if matches!(
             source_domain,
-            OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+            OwnershipDomain::PolicyFixed
+                | OwnershipDomain::PolicyGroup
+                | OwnershipDomain::ProviderPolicyGroup
         ) && let Some(its_entry) = self.its_registry.entry(tag)
         {
             its_entry.effective.clone()
@@ -1153,7 +1169,9 @@ impl Placed<'_> {
                 && *held == outbound
                 && (matches!(
                     source_domain,
-                    OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+                    OwnershipDomain::PolicyFixed
+                        | OwnershipDomain::PolicyGroup
+                        | OwnershipDomain::ProviderPolicyGroup
                 ) || self.same_helper_endpoints(held_index, its_index))
             {
                 if source_domain == OwnershipDomain::PolicyFixed {
@@ -1234,6 +1252,31 @@ impl Placed<'_> {
                         member_slot: 0,
                         server_slot: 0,
                     },
+                    placed_eps,
+                );
+                self.registry
+                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
+                    .map_err(registry_error_to_reason)?
+                    .into_iter()
+                    .next()
+                    .ok_or("invalid")?
+            }
+            OwnershipDomain::ProviderPolicyGroup => {
+                let owner = self
+                    .its_registry
+                    .owners_of(tag)
+                    .iter()
+                    .find(|owner| owner.domain() == OwnershipDomain::ProviderPolicyGroup)
+                    .cloned()
+                    .unwrap_or_else(|| LogicalOwner::ProviderPolicyGroupMember {
+                        group_slot: 0,
+                        member_slot: 0,
+                        provider_group_name: tag.to_owned(),
+                    });
+                let req = PlacementRequest::new(
+                    OwnershipDomain::ProviderPolicyGroup,
+                    its_effective,
+                    owner,
                     placed_eps,
                 );
                 self.registry

@@ -172,6 +172,10 @@ pub struct PolicyGroupManifest {
     pub members: Vec<PolicyMemberManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_ms: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +187,10 @@ struct RawPolicyGroupManifest {
     members: Vec<PolicyMemberManifest>,
     #[serde(default, deserialize_with = "some_non_null")]
     selected: Option<u32>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    interval_seconds: Option<u32>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    tolerance_ms: Option<u32>,
 }
 
 impl<'de> Deserialize<'de> for PolicyGroupManifest {
@@ -194,6 +202,8 @@ impl<'de> Deserialize<'de> for PolicyGroupManifest {
             strategy: raw.strategy,
             members: raw.members,
             selected: raw.selected,
+            interval_seconds: raw.interval_seconds,
+            tolerance_ms: raw.tolerance_ms,
         })
     }
 }
@@ -202,11 +212,13 @@ impl fmt::Debug for PolicyGroupManifest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PolicyGroupManifest(slot={}, strategy={:?}, members={}, selected={:?})",
+            "PolicyGroupManifest(slot={}, strategy={:?}, members={}, selected={:?}, interval_seconds={:?}, tolerance_ms={:?})",
             self.slot,
             self.strategy,
             self.members.len(),
-            self.selected
+            self.selected,
+            self.interval_seconds,
+            self.tolerance_ms
         )
     }
 }
@@ -532,14 +544,34 @@ impl PolicyManifest {
             if group.strategy != PolicyGroupStrategy::Select && group.selected.is_some() {
                 return Err(PolicyManifestError::InvalidField("groups.selected"));
             }
-            if group.strategy == PolicyGroupStrategy::Select
-                && let Some(idx) = group.selected
-            {
-                let Some(selected_member) = group.members.get(idx as usize) else {
-                    return Err(PolicyManifestError::InvalidField("groups.selected"));
-                };
-                if !selected_member.prepared {
-                    return Err(PolicyManifestError::InvalidField("groups.selected"));
+            if group.strategy == PolicyGroupStrategy::Select {
+                if group.interval_seconds.is_some() {
+                    return Err(PolicyManifestError::InvalidField("groups.intervalSeconds"));
+                }
+                if group.tolerance_ms.is_some() {
+                    return Err(PolicyManifestError::InvalidField("groups.toleranceMs"));
+                }
+                if let Some(idx) = group.selected {
+                    let Some(selected_member) = group.members.get(idx as usize) else {
+                        return Err(PolicyManifestError::InvalidField("groups.selected"));
+                    };
+                    if !selected_member.prepared {
+                        return Err(PolicyManifestError::InvalidField("groups.selected"));
+                    }
+                }
+            } else {
+                if let Some(interval) = group.interval_seconds
+                    && !(crate::profile::MIN_CLASH_GROUP_INTERVAL_SECONDS
+                        ..=crate::profile::MAX_CLASH_GROUP_INTERVAL_SECONDS)
+                        .contains(&interval)
+                {
+                    return Err(PolicyManifestError::InvalidField("groups.intervalSeconds"));
+                }
+                if let Some(tolerance) = group.tolerance_ms
+                    && (group.strategy != PolicyGroupStrategy::UrlTest
+                        || tolerance > crate::profile::MAX_CLASH_GROUP_TOLERANCE_MS)
+                {
+                    return Err(PolicyManifestError::InvalidField("groups.toleranceMs"));
                 }
             }
         }

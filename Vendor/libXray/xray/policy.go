@@ -50,11 +50,14 @@ const (
 	exactSelectorPrefix     = "elarni-exact:"
 	primaryFailoverBalancer = "elarni-failover"
 
-	maxPolicyGroups           = 128
-	maxPolicyMembersPerGroup  = 64
-	maxPolicyRules            = 4096
-	maxPolicyOwners           = 4096
-	maxPolicyRequiredRuleSets = 64
+	maxPolicyGroups               = 128
+	maxPolicyMembersPerGroup      = 64
+	maxPolicyRules                = 4096
+	maxPolicyOwners               = 4096
+	maxPolicyRequiredRuleSets     = 64
+	minPolicyGroupIntervalSeconds = 60
+	maxPolicyGroupIntervalSeconds = 3600
+	maxPolicyGroupToleranceMs     = 60000
 
 	// MaxPolicyRequestIDBytes bounds requestId length for idempotent policy commands.
 	MaxPolicyRequestIDBytes     = 128
@@ -190,11 +193,13 @@ type PolicyManifest struct {
 
 // PolicyGroup declares one managed policy balancer and its ordered member slots.
 type PolicyGroup struct {
-	Slot     int            `json:"slot"`
-	Balancer string         `json:"balancer"`
-	Strategy PolicyStrategy `json:"strategy"`
-	Members  []PolicyMember `json:"members"`
-	Selected *int           `json:"selected,omitempty"`
+	Slot            int            `json:"slot"`
+	Balancer        string         `json:"balancer"`
+	Strategy        PolicyStrategy `json:"strategy"`
+	Members         []PolicyMember `json:"members"`
+	Selected        *int           `json:"selected,omitempty"`
+	IntervalSeconds *int           `json:"intervalSeconds,omitempty"`
+	ToleranceMs     *int           `json:"toleranceMs,omitempty"`
 }
 
 // PolicyMember declares one ordered member slot inside a PolicyGroup.
@@ -679,6 +684,14 @@ func (g PolicyGroup) clone() PolicyGroup {
 		v := *g.Selected
 		out.Selected = &v
 	}
+	if g.IntervalSeconds != nil {
+		v := *g.IntervalSeconds
+		out.IntervalSeconds = &v
+	}
+	if g.ToleranceMs != nil {
+		v := *g.ToleranceMs
+		out.ToleranceMs = &v
+	}
 	return out
 }
 
@@ -846,7 +859,7 @@ func decodePolicyGroups(val any) ([]PolicyGroup, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: groups[%d] must be an object", ErrPolicyInvalid, i)
 		}
-		if err := checkClosedKeys(obj, []string{"slot", "balancer", "strategy", "members"}, []string{"selected"}, "policy group"); err != nil {
+		if err := checkClosedKeys(obj, []string{"slot", "balancer", "strategy", "members"}, []string{"selected", "intervalSeconds", "toleranceMs"}, "policy group"); err != nil {
 			return nil, err
 		}
 		var (
@@ -881,6 +894,26 @@ func decodePolicyGroups(val any) ([]PolicyGroup, error) {
 				return nil, err
 			}
 			g.Selected = &n
+		}
+		if intervalRaw, ok := obj["intervalSeconds"]; ok {
+			if intervalRaw == nil {
+				return nil, fmt.Errorf("%w: groups.intervalSeconds must be omitted when unset, not null", ErrPolicyInvalid)
+			}
+			n, err := strictNonNegInt(intervalRaw, "groups.intervalSeconds")
+			if err != nil {
+				return nil, err
+			}
+			g.IntervalSeconds = &n
+		}
+		if tolRaw, ok := obj["toleranceMs"]; ok {
+			if tolRaw == nil {
+				return nil, fmt.Errorf("%w: groups.toleranceMs must be omitted when unset, not null", ErrPolicyInvalid)
+			}
+			n, err := strictNonNegInt(tolRaw, "groups.toleranceMs")
+			if err != nil {
+				return nil, err
+			}
+			g.ToleranceMs = &n
 		}
 		groups[i] = g
 	}
@@ -1025,6 +1058,20 @@ func validatePolicyManifestStructure(m *PolicyManifest) error {
 			seenMembers[mem.Tag] = struct{}{}
 			if mem.Tag == m.BlockTag {
 				return fmt.Errorf("%w: policy member %q collides with blockTag", ErrPolicyInvalid, mem.Tag)
+			}
+		}
+		if g.Strategy == PolicyStrategySelect && (g.IntervalSeconds != nil || g.ToleranceMs != nil) {
+			return fmt.Errorf("%w: select group %d must not carry automatic timing fields", ErrPolicyInvalid, g.Slot)
+		}
+		if g.IntervalSeconds != nil && (*g.IntervalSeconds < minPolicyGroupIntervalSeconds || *g.IntervalSeconds > maxPolicyGroupIntervalSeconds) {
+			return fmt.Errorf("%w: group %d intervalSeconds %d out of range [%d..%d]", ErrPolicyInvalid, g.Slot, *g.IntervalSeconds, minPolicyGroupIntervalSeconds, maxPolicyGroupIntervalSeconds)
+		}
+		if g.ToleranceMs != nil {
+			if g.Strategy != PolicyStrategyURLTest {
+				return fmt.Errorf("%w: group %d (%s) does not support toleranceMs", ErrPolicyInvalid, g.Slot, g.Strategy)
+			}
+			if *g.ToleranceMs < 0 || *g.ToleranceMs > maxPolicyGroupToleranceMs {
+				return fmt.Errorf("%w: group %d toleranceMs %d out of range [0..%d]", ErrPolicyInvalid, g.Slot, *g.ToleranceMs, maxPolicyGroupToleranceMs)
 			}
 		}
 		if g.Strategy != PolicyStrategySelect && g.Selected != nil {
@@ -1998,6 +2045,10 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 	}, nil
 }
 
+func intPtrEqual(a, b *int) bool {
+	return (a == nil && b == nil) || (a != nil && b != nil && *a == *b)
+}
+
 // policyManifestsEqual reports whether a and b describe the exact same PolicyManifest.
 func policyManifestsEqual(a, b *PolicyManifest) bool {
 	if a == nil || b == nil {
@@ -2019,7 +2070,9 @@ func policyManifestsEqual(a, b *PolicyManifest) bool {
 		if ag.Slot != bg.Slot || ag.Balancer != bg.Balancer || ag.Strategy != bg.Strategy || !slices.Equal(ag.Members, bg.Members) {
 			return false
 		}
-		if (ag.Selected == nil) != (bg.Selected == nil) || (ag.Selected != nil && *ag.Selected != *bg.Selected) {
+		if !intPtrEqual(ag.Selected, bg.Selected) ||
+			!intPtrEqual(ag.IntervalSeconds, bg.IntervalSeconds) ||
+			!intPtrEqual(ag.ToleranceMs, bg.ToleranceMs) {
 			return false
 		}
 	}
@@ -2094,7 +2147,12 @@ func checkPolicyManifestReloadCompatible(current, next *PolicyManifest) error {
 	}
 	for i, cg := range current.Groups {
 		ng := next.Groups[i]
-		if cg.Slot != ng.Slot || cg.Balancer != ng.Balancer || cg.Strategy != ng.Strategy || len(cg.Members) != len(ng.Members) {
+		if cg.Slot != ng.Slot ||
+			cg.Balancer != ng.Balancer ||
+			cg.Strategy != ng.Strategy ||
+			!intPtrEqual(cg.IntervalSeconds, ng.IntervalSeconds) ||
+			!intPtrEqual(cg.ToleranceMs, ng.ToleranceMs) ||
+			len(cg.Members) != len(ng.Members) {
 			return ErrRestartNeeded
 		}
 		for j, cm := range cg.Members {

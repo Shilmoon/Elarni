@@ -170,6 +170,7 @@ type fallbackGroupState struct {
 	nextTransferAt            time.Time
 	nextRetryAt               time.Time
 	nextRecoveryCheckAt       time.Time
+	recoveryInterval          time.Duration
 	wakeCh                    chan struct{}
 }
 
@@ -429,10 +430,14 @@ func startPolicyFallback(spec PolicyFallbackSpec, timings policyFallbackTimings)
 		if g.Strategy != PolicyStrategyFallback {
 			continue
 		}
+		recInterval := ctrl.timings.recoveryInterval
+		if g.IntervalSeconds != nil {
+			recInterval = time.Duration(*g.IntervalSeconds) * time.Second
+		}
 		fg := &fallbackGroupState{
 			slot: g.Slot, balancer: g.Balancer,
 			members: make([]*fallbackMemberState, len(g.Members)),
-			active:  -1, wakeCh: make(chan struct{}, 1),
+			active:  -1, recoveryInterval: recInterval, wakeCh: make(chan struct{}, 1),
 		}
 		for j, m := range g.Members {
 			fg.members[j] = &fallbackMemberState{slot: m.Slot, tag: m.Tag, clearedReal: nowReal}
@@ -504,7 +509,7 @@ func (c *policyFallbackController) syncGroupMembersLocked(
 						if higherBecamePrepared {
 							fg.nextRecoveryCheckAt = now
 						} else if fg.nextRecoveryCheckAt.IsZero() {
-							fg.nextRecoveryCheckAt = now.Add(c.timings.recoveryInterval)
+							fg.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(fg))
 						}
 					} else {
 						fg.nextRecoveryCheckAt = time.Time{}
@@ -515,6 +520,13 @@ func (c *policyFallbackController) syncGroupMembersLocked(
 		}
 	}
 	return anyEligible, anyNewlyPrepared
+}
+
+func (c *policyFallbackController) groupRecoveryInterval(g *fallbackGroupState) time.Duration {
+	if g != nil && g.recoveryInterval > 0 {
+		return g.recoveryInterval
+	}
+	return c.timings.recoveryInterval
 }
 
 func (c *policyFallbackController) now() time.Time { return c.clock.Now() }
@@ -586,7 +598,7 @@ func (c *policyFallbackController) notifyNetworkChanged(alreadyNotified *ProbeSc
 			if g.active >= 0 {
 				g.unchecked = true
 				if c.hasHigherEligibleLocked(g, g.active) {
-					g.nextRecoveryCheckAt = now.Add(c.timings.recoveryInterval)
+					g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
 				} else {
 					g.nextRecoveryCheckAt = time.Time{}
 				}
@@ -808,7 +820,7 @@ func (c *policyFallbackController) activateMemberLocked(g *fallbackGroupState, s
 	g.nextRetryAt = time.Time{}
 	g.resetActiveTransient()
 	if c.hasHigherEligibleLocked(g, slot) {
-		g.nextRecoveryCheckAt = now.Add(c.timings.recoveryInterval)
+		g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
 	} else {
 		g.nextRecoveryCheckAt = time.Time{}
 	}
@@ -1163,7 +1175,7 @@ func (c *policyFallbackController) stepActiveBase(
 	if reason, beganReal, alive := evaluatePolicyHealthEvidence(view, clearedReal, c.healthNow(), c.timings.stall); reason != "" {
 		gap := c.timings.gap
 		if alive {
-			gap = doubled(gap, passes, max(c.timings.recoveryInterval, c.timings.gap))
+			gap = doubled(gap, passes, max(c.groupRecoveryInterval(g), c.timings.gap))
 		}
 		if askedAt.IsZero() || now.Sub(askedAt) >= gap {
 			probeBeganReal := c.healthNow()
@@ -1280,7 +1292,7 @@ func (c *policyFallbackController) runHigherPriorityRecoveryCheck(g *fallbackGro
 		c.mu.Unlock()
 		return
 	}
-	g.nextRecoveryCheckAt = now.Add(c.timings.recoveryInterval)
+	g.nextRecoveryCheckAt = now.Add(c.groupRecoveryInterval(g))
 	cands := c.eligibleCandidatesLocked(g, -1, activeIdx, now, true)
 	c.mu.Unlock()
 

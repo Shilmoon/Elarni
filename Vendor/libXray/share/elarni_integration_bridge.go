@@ -38,7 +38,7 @@ func compileElarniProfileFFI(profile json.RawMessage, socksPort int) ([]byte, er
 	return compileElarniFFI("compileProfile", map[string]any{"profile": profile, "socksPort": socksPort})
 }
 
-func compileElarniFFI(operation string, payload map[string]any) ([]byte, error) {
+func callElarniFFIRaw(operation string, payload map[string]any) ([]byte, error) {
 	request, err := json.Marshal(map[string]any{"schemaVersion": 1, "operation": operation, "payload": payload})
 	if err != nil {
 		return nil, err
@@ -57,9 +57,20 @@ func compileElarniFFI(operation string, payload map[string]any) ([]byte, error) 
 	)
 	defer C.elarni_buffer_free(output)
 	if status != C.ELARNI_STATUS_OK || output.data == nil {
-		return nil, fmt.Errorf("elarni compile failed with status %d", status)
+		body := ""
+		if output.data != nil {
+			body = string(C.GoBytes(unsafe.Pointer(output.data), C.int(output.len)))
+		}
+		return nil, fmt.Errorf("elarni %s failed with status %d: %s", operation, status, body)
 	}
-	responseData := C.GoBytes(unsafe.Pointer(output.data), C.int(output.len))
+	return C.GoBytes(unsafe.Pointer(output.data), C.int(output.len)), nil
+}
+
+func compileElarniFFI(operation string, payload map[string]any) ([]byte, error) {
+	responseData, err := callElarniFFIRaw(operation, payload)
+	if err != nil {
+		return nil, err
+	}
 	var response struct {
 		Config string `json:"configUtf8"`
 	}
