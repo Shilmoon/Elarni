@@ -1224,7 +1224,7 @@ fn schedule_retry(req: ScheduleRetryRequest) -> ScheduleRetryResponse {
     let started = *state.episode_started.get_or_insert(req.now);
     let idx = state.attempts as usize;
     let within_budget = idx < RETRY_DELAYS_SECONDS.len();
-    let delay = if within_budget {
+    let short_delay = if within_budget {
         let base = RETRY_DELAYS_SECONDS[idx];
         if req.apply_jitter {
             (base * (1.0 + clamp_jitter(req.jitter) * RETRY_JITTER_RATIO))
@@ -1236,12 +1236,16 @@ fn schedule_retry(req: ScheduleRetryRequest) -> ScheduleRetryResponse {
         SELECTED_RETRY_DELAY_SECONDS
     };
     let window_exceeded = req.now - started >= EPISODE_WINDOW_SECONDS
-        || req.now + delay >= started + EPISODE_WINDOW_SECONDS;
+        || req.now + short_delay >= started + EPISODE_WINDOW_SECONDS;
+    let budget_exhausted = state.exhausted || !within_budget || window_exceeded;
     match req.exhaustion_mode {
         ExhaustionMode::ContinueSelected => {
-            if !within_budget || window_exceeded {
+            let delay = if budget_exhausted {
                 state.exhaust(false);
-            }
+                SELECTED_RETRY_DELAY_SECONDS
+            } else {
+                short_delay
+            };
             let due = req.now + delay;
             state.retry_at = Some(due);
             state.health_at = None;
@@ -1249,11 +1253,11 @@ fn schedule_retry(req: ScheduleRetryRequest) -> ScheduleRetryResponse {
             reply(state, true, Some(due))
         }
         ExhaustionMode::StopAtExhaustion => {
-            if !within_budget || window_exceeded {
+            if budget_exhausted {
                 state.exhaust(true);
                 return reply(state, false, None);
             }
-            let due = req.now + delay;
+            let due = req.now + short_delay;
             state.retry_at = Some(due);
             state.health_at = None;
             state.interrupted = true;
@@ -1290,8 +1294,7 @@ fn begin_retry(req: BeginRetryRequest) -> BeginRetryResponse {
             .episode_started
             .is_some_and(|started| req.now >= started + EPISODE_WINDOW_SECONDS);
     if budget_expired {
-        state.exhausted = true;
-        state.status = "exhausted".to_owned();
+        state.exhaust(true);
         if req.exhaustion_mode == ExhaustionMode::StopAtExhaustion {
             return reply(state, false);
         }
@@ -1412,12 +1415,13 @@ fn transition(req: TransitionRequest) -> TransitionResponse {
             state.bump_epoch();
             state.failures = 0;
             state.health_at = None;
-            if !state.exhausted
-                && state.attempts == 0
-                && (!state.interrupted || !req.preserve_pending_retry)
-            {
-                state.clear_episode();
-                state.health_at = Some(req.now);
+            if !state.exhausted {
+                if state.attempts == 0 && (!state.interrupted || !req.preserve_pending_retry) {
+                    state.clear_episode();
+                    state.health_at = Some(req.now);
+                } else if state.retry_at.is_none() {
+                    state.health_at = Some(req.now);
+                }
             }
             (true, state.intent && state.online && can_switch)
         }

@@ -1543,6 +1543,53 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
     clear_retry_net["clearRetry"] = json!(true);
     let mut apple_sleep = trans_req(&pending_retry, "sleep", None, 2.0, 0);
     apple_sleep["preservePendingRetry"] = json!(true);
+    let time_exhausted_attempt1 = lifecycle_state(
+        3,
+        true,
+        true,
+        false,
+        1,
+        0,
+        true,
+        0,
+        true,
+        Some(0.0),
+        None,
+        None,
+        "exhausted",
+    );
+    let pending_with_health = lifecycle_state(
+        4,
+        true,
+        true,
+        false,
+        0,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        Some(1.0),
+        Some(10.0),
+        "retrying",
+    );
+    let sleeping_with_pending = lifecycle_state(
+        5,
+        true,
+        true,
+        true,
+        1,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        Some(5.0),
+        None,
+        "retrying",
+    );
+    let mut wake_preserve = trans_req(&sleeping_with_pending, "wake", None, 30.0, 0);
+    wake_preserve["preservePendingRetry"] = json!(true);
 
     vec![
         // --- scheduleRetry ---
@@ -1570,8 +1617,19 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
             ),
         ),
         (
-            "scheduleRetry: continueSelected past 120 s window exhausts backup budget and still schedules",
+            "scheduleRetry: continueSelected past 120 s window exhausts backup budget and switches to +60 s",
             sched_req(&mid_episode, 117.0, 0.0, "continueSelected", false, false),
+        ),
+        (
+            "scheduleRetry: continueSelected exhausted by 120 s window before 6 attempts schedules +60 s",
+            sched_req(
+                &time_exhausted_attempt1,
+                126.0,
+                0.0,
+                "continueSelected",
+                false,
+                false,
+            ),
         ),
         (
             "scheduleRetry: stopAtExhaustion attempt 0 without jitter sets retrying at +1 s",
@@ -1636,6 +1694,10 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
         (
             "beginRetry: stopAtExhaustion exhausts at 120 s episode deadline without incrementing attempts",
             begin_req(&pending_retry, 120.0, "stopAtExhaustion", false),
+        ),
+        (
+            "beginRetry: stopAtExhaustion expiring at 120 s clears lingering healthAt as well as retryAt",
+            begin_req(&pending_with_health, 120.0, "stopAtExhaustion", false),
         ),
         (
             "beginRetry: continueSelected proceeds past 6 attempts with backupBudgetAvailable false",
@@ -1752,8 +1814,12 @@ fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
             apple_sleep,
         ),
         (
-            "transition: wake clears sleeping, bumps epoch, and allows one switch",
+            "transition: wake clears sleeping, bumps epoch, restores healthAt without renewing spent budget, and allows one switch",
             trans_req(&sleeping_state, "wake", None, 45.0, 0),
+        ),
+        (
+            "transition: wake with preservePendingRetry keeps pending retryAt across sleep without renewing budget",
+            wake_preserve,
         ),
         (
             "transition: coreSwitch invalidates epoch, clears waiting retry, and enforces single switch",
@@ -1869,6 +1935,83 @@ fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offl
     assert_eq!(
         (desktop["exhausted"].as_bool(), desktop["attempts"].as_u64()),
         (Some(true), Some(9))
+    );
+
+    // Desktop time-budget exhaustion before 6 attempts must switch to 60 s retries immediately.
+    let mut slow_desktop = lifecycle_state(
+        0, true, true, false, 0, 0, false, 0, false, None, None, None, "disabled",
+    );
+    let (st, s0) = call(
+        "recoveryLifecycle",
+        sched_req(&slow_desktop, 0.0, 0.0, "continueSelected", false, false),
+    );
+    assert_eq!((st, s0["retryAt"].as_f64()), (ELARNI_STATUS_OK, Some(1.0)));
+    slow_desktop = s0["state"].clone();
+    let (st, b0) = call(
+        "recoveryLifecycle",
+        begin_req(&slow_desktop, 125.0, "continueSelected", false),
+    );
+    assert_eq!(
+        (
+            st,
+            b0["proceed"].as_bool(),
+            b0["backupBudgetAvailable"].as_bool()
+        ),
+        (ELARNI_STATUS_OK, Some(true), Some(false))
+    );
+    slow_desktop = b0["state"].clone();
+    let (st, s1) = call(
+        "recoveryLifecycle",
+        sched_req(&slow_desktop, 126.0, 0.0, "continueSelected", false, false),
+    );
+    assert_eq!(
+        (st, s1["retryAt"].as_f64()),
+        (ELARNI_STATUS_OK, Some(186.0))
+    );
+
+    // Desktop sleep/wake with 1 consumed attempt and pending retry preserves retryAt.
+    let mut sleeper = lifecycle_state(
+        1,
+        true,
+        true,
+        false,
+        1,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        Some(5.0),
+        None,
+        "retrying",
+    );
+    let mut sleep_req = trans_req(&sleeper, "sleep", None, 4.0, 0);
+    sleep_req["preservePendingRetry"] = json!(true);
+    let (st, slept) = call("recoveryLifecycle", sleep_req);
+    assert_eq!(
+        (st, slept["state"]["retryAt"].as_f64()),
+        (ELARNI_STATUS_OK, Some(5.0))
+    );
+    sleeper = slept["state"].clone();
+    let mut wake_req = trans_req(&sleeper, "wake", None, 30.0, 0);
+    wake_req["preservePendingRetry"] = json!(true);
+    let (st, woke) = call("recoveryLifecycle", wake_req);
+    assert_eq!(
+        (st, woke["state"]["retryAt"].as_f64()),
+        (ELARNI_STATUS_OK, Some(5.0))
+    );
+    sleeper = woke["state"].clone();
+    let (st, resumed) = call(
+        "recoveryLifecycle",
+        begin_req(&sleeper, 31.0, "continueSelected", false),
+    );
+    assert_eq!(
+        (
+            st,
+            resumed["proceed"].as_bool(),
+            resumed["state"]["attempts"].as_u64()
+        ),
+        (ELARNI_STATUS_OK, Some(true), Some(2))
     );
 
     for (jitter, expected_first) in [(-1.0, 0.8), (0.0, 1.0), (1.0, 1.2)] {

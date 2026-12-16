@@ -14,7 +14,7 @@ class Automation(
     var intent = false
     var online = false
     var sleeping = false
-    var attempts = saved.optInt("attempts")
+    var attempts = saved.optInt("attempts").coerceAtLeast(0)
     var exhausted = saved.optBoolean("exhausted") || saved.optBoolean("interrupted") || attempts > 0
     private var interrupted = saved.optBoolean("interrupted") || attempts > 0
     var failures = 0
@@ -149,7 +149,18 @@ class Automation(
     }
     fun stop() {
         rearmAt = null; lastOptimization = -1000.0
-        transition("manualStop", 0.0)
+        try {
+            transition("manualStop", 0.0)
+        } catch (error: Exception) {
+            // Stop is mandatory even if the lifecycle bridge rejects or returns a malformed reply.
+            intent = false
+            epoch++
+            attempts = 0; failures = 0; exhaustions = 0
+            exhausted = false; interrupted = false
+            episodeStarted = null; retryAt = null; healthAt = null
+            status = "stopped"
+            throw error
+        }
     }
     fun path(signature: String, available: Boolean, time: Double) {
         if (signature == path && available == online) return
@@ -181,7 +192,7 @@ class Automation(
         transition(if (value) "sleep" else "wake", time)
     }
     fun coreSwitch(time: Double, switchCountInEvent: Int = 0): Boolean {
-        rearmAt = null; lastOptimization = -1000.0
+        lastSwitch = time; rearmAt = null; lastOptimization = -1000.0
         return transition("coreSwitch", time, switchCountInEvent = switchCountInEvent).getBoolean("allowSwitch")
     }
     fun acceptCompletion(completionEpoch: Long, time: Double, switchCountInEvent: Int = 0): Pair<Boolean, Boolean> {

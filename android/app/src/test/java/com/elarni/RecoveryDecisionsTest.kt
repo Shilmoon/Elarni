@@ -379,22 +379,24 @@ internal object RecoveryTestDomain {
         val started = optDouble(state, "episodeStarted") ?: now.also { state.put("episodeStarted", it) }
         val attempts = state.getInt("attempts")
         val withinBudget = attempts < RETRY_DELAYS.size
-        val delay = if (withinBudget) {
+        val shortDelay = if (withinBudget) {
             val base = RETRY_DELAYS[attempts]
             if (applyJitter) minOf(30.0, base * (1.0 + clampJitter(jitter) * 0.2)) else base
         } else 60.0
-        val windowExceeded = now - started >= 120.0 || now + delay >= started + 120.0
+        val windowExceeded = now - started >= 120.0 || now + shortDelay >= started + 120.0
+        val budgetExhausted = state.getBoolean("exhausted") || !withinBudget || windowExceeded
         if (mode == "continueSelected") {
-            if (!withinBudget || windowExceeded) state.put("exhausted", true).put("status", "exhausted")
+            val delay = if (budgetExhausted) 60.0 else shortDelay
+            if (budgetExhausted) state.put("exhausted", true).put("status", "exhausted")
             val due = now + delay
             state.put("retryAt", due).put("healthAt", JSONObject.NULL).put("interrupted", true)
             return obj("schemaVersion" to 1, "state" to state, "scheduled" to true, "retryAt" to due)
         }
-        if (!withinBudget || windowExceeded) {
+        if (budgetExhausted) {
             state.put("exhausted", true).put("retryAt", JSONObject.NULL).put("healthAt", JSONObject.NULL).put("status", "exhausted")
             return obj("schemaVersion" to 1, "state" to state, "scheduled" to false, "retryAt" to JSONObject.NULL)
         }
-        val due = now + delay
+        val due = now + shortDelay
         state.put("retryAt", due).put("healthAt", JSONObject.NULL).put("interrupted", true).put("status", "retrying")
         return obj("schemaVersion" to 1, "state" to state, "scheduled" to true, "retryAt" to due)
     }
@@ -421,6 +423,7 @@ internal object RecoveryTestDomain {
         val budgetExpired = attempts >= RETRY_DELAYS.size || (started != null && now >= started + 120.0)
         if (budgetExpired) {
             state.put("exhausted", true).put("status", "exhausted")
+                .put("retryAt", JSONObject.NULL).put("healthAt", JSONObject.NULL)
             if (mode == "stopAtExhaustion") return reply(false)
         }
         state.put("attempts", attempts + 1).put("interrupted", true)
@@ -514,11 +517,15 @@ internal object RecoveryTestDomain {
             "wake" -> {
                 state.put("sleeping", false).put("epoch", state.getLong("epoch") + 1L)
                     .put("failures", 0).put("healthAt", JSONObject.NULL)
-                if (!state.getBoolean("exhausted") && state.getInt("attempts") == 0 &&
-                    (!state.getBoolean("interrupted") || !preservePendingRetry)
-                ) {
-                    clearEpisode(state)
-                    state.put("healthAt", now)
+                if (!state.getBoolean("exhausted")) {
+                    if (state.getInt("attempts") == 0 &&
+                        (!state.getBoolean("interrupted") || !preservePendingRetry)
+                    ) {
+                        clearEpisode(state)
+                        state.put("healthAt", now)
+                    } else if (optDouble(state, "retryAt") == null) {
+                        state.put("healthAt", now)
+                    }
                 }
                 allowSwitch = state.getBoolean("intent") && state.getBoolean("online") && canSwitch
             }

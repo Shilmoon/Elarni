@@ -299,6 +299,7 @@ struct AutomationPolicy {
 
   init(savedEpisode: Episode? = nil) {
     if var savedEpisode {
+      if savedEpisode.attempts < 0 { savedEpisode.attempts = 0 }
       // An interrupted process cannot obtain a fresh budget by relaunching.
       if savedEpisode.interrupted || savedEpisode.attempts > 0 { savedEpisode.exhausted = true }
       episode = savedEpisode
@@ -475,7 +476,16 @@ struct AutomationPolicy {
   mutating func stop() {
     measurements.removeAll()
     unattendedRearmAt = nil
-    _ = callTransition("manualStop", now: 0)
+    if callTransition("manualStop", now: 0) == nil {
+      // Stop is mandatory even if the lifecycle bridge rejects or returns a malformed reply.
+      epoch &+= 1
+      episode = Episode()
+      episodeStarted = nil
+      retryAt = nil
+      healthAt = nil
+      failures = 0
+      exhaustions = 0
+    }
   }
 
   mutating func scheduleHealth(now: Double, jitter: Double) {
@@ -488,9 +498,9 @@ struct AutomationPolicy {
     _ = classifyHealth("none", now: now, healthInterval: 30, jitter: jitter, failureThreshold: 3)
   }
 
-  mutating func failedHealth(_ failure: AutomationFailure) -> Bool {
+  mutating func failedHealth(_ failure: AutomationFailure, stalled: Bool = false) -> Bool {
     classifyHealth(
-      failure == .endpointFailure ? "endpointFailure" : "otherFailure",
+      stalled ? "stall" : (failure == .endpointFailure ? "endpointFailure" : "otherFailure"),
       now: 0,
       healthInterval: 0,
       jitter: 0,
@@ -794,18 +804,17 @@ struct AutomationPolicy {
     return true
   }
 
-  mutating func switched(now: Double) {
-    lastSwitch = now
-    stallRestart = nil
-    // Nested candidate measurements depend on the active node too.
-    invalidate()
+  @discardableResult
+  mutating func switched(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
+    coreSwitch(now: now, intent: intent, switchCountInEvent: switchCountInEvent)
   }
 
   /// The core moved to another server by itself and the selection followed it. The retries that waited were
   /// the server's it left: none of them reconnects the one it runs on now, which is checked as a new
   /// connection is.
-  mutating func followed(now: Double) {
-    _ = coreSwitch(now: now)
+  @discardableResult
+  mutating func followed(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
+    coreSwitch(now: now, intent: intent, switchCountInEvent: switchCountInEvent)
   }
 }
 

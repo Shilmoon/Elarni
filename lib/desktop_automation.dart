@@ -77,9 +77,9 @@ final class DesktopAutomation {
 
   DesktopAutomation(CatalogMap saved, {DomainRequest? domain})
     : _domain = domain {
-    // A saved episode that cannot be read is no episode.
+    // A saved episode that cannot be read or carries an out-of-range count is no episode.
     attempts = switch (saved['attempts']) {
-      final int count => count,
+      final int count when count >= 0 => min(count, 0x7fffffff),
       _ => 0,
     };
     exhausted =
@@ -669,7 +669,22 @@ final class DesktopAutomation {
   void manualStop() {
     _unattendedRearmAt = null;
     _clearTransient();
-    _transition('manualStop', now: 0);
+    try {
+      _transition('manualStop', now: 0);
+    } catch (_) {
+      // Stop is mandatory even if the lifecycle bridge rejects or returns a malformed reply.
+      intent = false;
+      epoch++;
+      attempts = failures = exhaustions = 0;
+      exhausted = _interrupted = false;
+      episodeStarted = retryAt = healthAt = null;
+      status = 'stopped';
+      rethrow;
+    }
+  }
+
+  void expireEpisode(double now) {
+    _transition('expireEpisode', now: now);
   }
 
   bool coreSwitch(double now, {int switchCountInEvent = 0}) {
@@ -752,10 +767,10 @@ final class DesktopAutomation {
     _sleepTicks = 0;
     _clearTransient();
     if (value) {
-      _transition('sleep', now: now);
+      _transition('sleep', now: now, preservePendingRetry: true);
     } else {
       if (!exhausted && attempts == 0) _unattendedRearmAt = null;
-      _transition('wake', now: now);
+      _transition('wake', now: now, preservePendingRetry: true);
     }
   }
 

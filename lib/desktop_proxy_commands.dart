@@ -9,12 +9,20 @@ extension _ProxyCommands on DesktopProxy {
       if (prior != null) {
         await prior.catchError((Object _) => <String, Object?>{});
       }
-      _automation.manualStop();
+      try {
+        _automation.manualStop();
+      } on Object {
+        // manualStop already cleared intent, bumped epoch, and cancelled pending timers.
+      }
       await _disconnect(release: release);
       // Stop must clear persisted intent even as the first command. Loading
       // replaces the automation object, so stop the restored episode too.
       await _initialize();
-      _automation.manualStop();
+      try {
+        _automation.manualStop();
+      } on Object {
+        // manualStop already cleared intent, bumped epoch, and cancelled pending timers.
+      }
       _state = 'disconnected';
       if (!_storageLost) await _persistAutomation();
       return <String, Object?>{'state': _state};

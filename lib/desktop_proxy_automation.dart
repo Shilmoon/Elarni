@@ -325,7 +325,7 @@ extension _ProxyAutomation on DesktopProxy {
       }
       _automation.observe(node, true, _russianEntry(node));
       _automation.lastSwitch = _now;
-      _automation.invalidate();
+      _automation.coreSwitch(_now);
       _automation.healthy(_now);
       _verifiedHealth = (node: node, at: _now, epoch: _automation.epoch);
       _automation.status = 'selected';
@@ -406,24 +406,29 @@ extension _ProxyAutomation on DesktopProxy {
   }
 
   // The 120 s budget and exhaustion end failover, not retrying the selected server.
-  void _checkAutomation(int epoch, {bool failover = true}) {
+  void _checkAutomation(int epoch, {bool failover = true, int switchCountInEvent = 0}) {
     if (failover &&
         !_disposed &&
         _automation.intent &&
         epoch == _automation.epoch &&
         _automation.episodeStarted != null &&
         _now >= _automation.episodeStarted! + 120) {
-      _automation.exhausted = true;
-      _automation.retryAt = _automation.healthAt = null;
-      _automation.status = 'exhausted';
+      _automation.expireEpisode(_now);
       throw desktopError('exhausted');
     }
     if (_disposed ||
         !_automation.intent ||
         !_automation.online ||
         _automation.sleeping ||
-        epoch != _automation.epoch ||
         failover && _automation.exhausted) {
+      throw desktopError('cancelled');
+    }
+    final verdict = _automation.acceptCompletion(
+      epoch,
+      _now,
+      switchCountInEvent: switchCountInEvent,
+    );
+    if (!verdict.accepted || (switchCountInEvent > 0 && !verdict.allowSwitch)) {
       throw desktopError('cancelled');
     }
   }
@@ -576,6 +581,7 @@ extension _ProxyAutomation on DesktopProxy {
       return candidates[index++];
     }
 
+    var switchesInEvent = 0;
     var node = nextCandidate();
     _automation.status = 'replacing';
     // Validate traffic through the managed replacement itself. Never send a
@@ -584,7 +590,7 @@ extension _ProxyAutomation on DesktopProxy {
     // next, not by a rollback save and a restart of the server that failed.
     await _mutate(
       (candidate) async {
-        _checkAutomation(epoch);
+        _checkAutomation(epoch, switchCountInEvent: switchesInEvent);
         candidate.data['selectedNodeId'] = node;
         return {};
       },
@@ -642,10 +648,11 @@ extension _ProxyAutomation on DesktopProxy {
         return node = nextCandidate();
       },
     );
-    _checkAutomation(epoch);
+    _checkAutomation(epoch, switchCountInEvent: switchesInEvent);
     _candidateFailures.remove(node);
     _automation.lastSwitch = _now;
-    _automation.invalidate();
+    _automation.coreSwitch(_now, switchCountInEvent: switchesInEvent);
+    switchesInEvent++;
     _automation.healthy(_now);
     _verifiedHealth = (node: node, at: _now, epoch: _automation.epoch);
     _automation.status = 'selected';
@@ -992,6 +999,7 @@ extension _ProxyAutomation on DesktopProxy {
           _now,
           retrying: retry || selecting,
           recheck: _automationRetrySeconds,
+          stall: stalled,
         ))
           return;
       } finally {
@@ -1147,10 +1155,15 @@ extension _ProxyAutomation on DesktopProxy {
         _stallRestart = server;
       }
       if ((!healthy || switching) && chosen != null) {
+        var switchesInEvent = 0;
         _automation.status = 'replacing';
         await _mutate(
           (candidate) async {
-            _checkAutomation(epoch, failover: switching);
+            _checkAutomation(
+              epoch,
+              failover: switching,
+              switchCountInEvent: switchesInEvent,
+            );
             candidate.data['selectedNodeId'] = chosen;
             return {};
           },
@@ -1158,12 +1171,21 @@ extension _ProxyAutomation on DesktopProxy {
           automationEpoch: epoch,
           verifyRuntime: (candidate) async {
             await _automaticHealth(candidate);
-            _checkAutomation(epoch, failover: switching);
+            _checkAutomation(
+              epoch,
+              failover: switching,
+              switchCountInEvent: switchesInEvent,
+            );
           },
         );
-        _checkAutomation(epoch, failover: switching);
+        _checkAutomation(
+          epoch,
+          failover: switching,
+          switchCountInEvent: switchesInEvent,
+        );
         _automation.lastSwitch = _now;
-        _automation.invalidate();
+        _automation.coreSwitch(_now, switchCountInEvent: switchesInEvent);
+        switchesInEvent++;
         _automation.healthy(_now);
         _verifiedHealth = (node: chosen, at: _now, epoch: _automation.epoch);
         _automation.status = 'selected';
@@ -1178,14 +1200,16 @@ extension _ProxyAutomation on DesktopProxy {
           _automation.sleeping ||
           {'cancelled', 'busy'}.contains(error.code))
         return;
-      _automation.status = error.code;
       if ([
         'invalidTarget',
         'indeterminate',
         'invalid_automation',
       ].contains(error.code)) {
+        _automation.classifyHealth('otherFailure', _now, healthInterval: 30);
         _automation.healthAt = _now + 30;
+        _automation.status = error.code;
       } else {
+        _automation.status = error.code;
         _automation.scheduleRetry(_now);
       }
       if (_operation == null && !_storageLost) {

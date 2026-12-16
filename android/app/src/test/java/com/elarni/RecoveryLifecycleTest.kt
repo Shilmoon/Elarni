@@ -151,4 +151,82 @@ class RecoveryLifecycleTest {
         automation.sleepChanged(false, 360.0)
         assertFalse(automation.sleeping)
     }
+
+    @Test fun negativeSavedAttemptsSanitizedAndStopStillClearsStateWhenBridgeRejects() {
+        val sanitized = Automation(obj("attempts" to -1), RecoveryTestDomain::invoke)
+        assertEquals(0, sanitized.attempts)
+        sanitized.connect(0.0)
+        sanitized.stop()
+        assertFalse(sanitized.intent)
+
+        // When the lifecycle bridge rejects, stop() still clears intent, bumps epoch, and clears timers before throwing.
+        var failStop = false
+        val guarded = Automation(JSONObject()) { op, payload ->
+            if (failStop) obj("schemaVersion" to 99, "state" to JSONObject())
+            else RecoveryTestDomain(op, payload)
+        }
+        guarded.connect(0.0)
+        guarded.path("wifi", available = true, time = 0.0)
+        guarded.schedule(5.0)
+        val priorEpoch = guarded.epoch
+        assertTrue(guarded.intent)
+        assertNotNull(guarded.retryAt)
+        failStop = true
+        val err = runCatching { guarded.stop() }.exceptionOrNull()
+        assertEquals("invalid_automation", (err as? AppFailure)?.code)
+        assertFalse(guarded.intent)
+        assertTrue(guarded.epoch > priorEpoch)
+        assertNull(guarded.retryAt)
+        assertNull(guarded.healthAt)
+        assertEquals("stopped", guarded.status)
+    }
+
+    @Test fun mobileExpiryClearsLingeringHealthAtAndProductionEventsRecordLifecycleOps() {
+        val recorded = mutableListOf<String>()
+        val recordingDomain: (String, JSONObject) -> JSONObject = { op, payload ->
+            if (op == "recoveryLifecycle") {
+                val subOp = payload.getString("op")
+                val detail = when (subOp) {
+                    "classifyHealth" -> "$subOp:${payload.getString("failureKind")}"
+                    "transition" -> "$subOp:${payload.getString("event")}"
+                    else -> subOp
+                }
+                recorded.add(detail)
+            }
+            RecoveryTestDomain(op, payload)
+        }
+        val automation = Automation(JSONObject(), recordingDomain)
+        automation.connect(0.0)
+        automation.path("wifi", available = true, time = 0.0)
+        // Consume 1 attempt, schedule retry, move path (sets immediate healthAt while keeping retry), then hit 120 s deadline.
+        automation.schedule(0.0)
+        assertTrue(automation.begin(1.0))
+        automation.schedule(2.0)
+        automation.path("wifi-b", available = true, time = 10.0)
+        assertNotNull(automation.healthAt)
+        assertNotNull(automation.retryAt)
+        assertFalse(automation.begin(120.0))
+        assertTrue(automation.exhausted)
+        assertNull(automation.retryAt)
+        assertNull(automation.healthAt)
+
+        // Production-path sequence: rearm -> stall failures -> sleep -> wake -> coreSwitch -> completion guard.
+        automation.rearm(200.0)
+        val tickEpoch = automation.epoch
+        assertFalse(automation.failedHealth(210.0, failureKind = "stall"))
+        assertFalse(automation.failedHealth(220.0, failureKind = "stall"))
+        assertTrue(automation.failedHealth(230.0, failureKind = "stall"))
+        assertEquals(true to true, automation.acceptCompletion(tickEpoch, 231.0, switchCountInEvent = 0))
+        assertTrue(automation.coreSwitch(231.0, switchCountInEvent = 0))
+        assertEquals(231.0, automation.lastSwitch, 0.0)
+        automation.sleepChanged(true, 240.0)
+        automation.sleepChanged(false, 250.0)
+        assertTrue(recorded.containsAll(listOf(
+            "classifyHealth:stall",
+            "transition:staleCompletion",
+            "transition:coreSwitch",
+            "transition:sleep",
+            "transition:wake",
+        )))
+    }
 }

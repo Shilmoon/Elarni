@@ -1,5 +1,6 @@
 import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/recovery_domain.dart';
@@ -113,14 +114,19 @@ void main() {
     expect(policy.coreSwitch(52, switchCountInEvent: 1), isFalse);
     expect(policy.acceptCompletion(beforeCore, 53), (accepted: false, allowSwitch: false));
 
-    // Sleep -> wake -> offline -> online recovery.
+    // Sleep -> wake preserves pending desktop retries across sleep without renewing spent attempts,
+    // and offline -> online resets an exhausted episode.
     policy.scheduleRetry(60);
+    final pendingBeforeSleep = policy.retryAt;
+    expect(pendingBeforeSleep, isNotNull);
     policy.sleepChanged(true, 60);
     expect(policy.sleeping, isTrue);
-    expect(policy.retryAt, isNull);
+    expect(policy.retryAt, pendingBeforeSleep);
     expect(policy.beginRetry(70), isFalse);
     policy.sleepChanged(false, 75);
     expect(policy.sleeping, isFalse);
+    expect(policy.retryAt, pendingBeforeSleep);
+    expect(policy.beginRetry(75), isTrue);
 
     policy.exhausted = true;
     policy.pathChanged('', false, 100);
@@ -130,5 +136,104 @@ void main() {
     expect(policy.exhausted, isFalse);
     expect(policy.attempts, 0);
     expect(policy.healthAt, 200);
+  });
+
+  test('DesktopAutomation preserves pending retry with consumed attempt across sleep/wake and uses 60 s delay after 120 s exhaustion', () {
+    // Connected-host sleep/wake with 1 consumed attempt and pending retry must not stall recovery.
+    final sleeper = DesktopAutomation({}, domain: recoveryTestDomain)..intent = true;
+    sleeper.pathChanged('eth0', true, 0);
+    sleeper.scheduleRetry(0);
+    expect(sleeper.beginRetry(1), isTrue);
+    expect(sleeper.attempts, 1);
+    sleeper.scheduleRetry(3);
+    expect(sleeper.retryAt, 5.0);
+    sleeper.sleepChanged(true, 4);
+    expect(sleeper.retryAt, 5.0);
+    expect(sleeper.beginRetry(10), isFalse);
+    sleeper.sleepChanged(false, 30);
+    expect(sleeper.retryAt, 5.0);
+    expect(sleeper.attempts, 1);
+    expect(sleeper.beginRetry(31), isTrue);
+    expect(sleeper.attempts, 2);
+
+    // Time-budget exhaustion before 6 attempts immediately switches to 60 s retries.
+    final slow = DesktopAutomation({}, domain: recoveryTestDomain)..intent = true;
+    slow.pathChanged('eth0', true, 0);
+    slow.scheduleRetry(0);
+    expect(slow.beginRetry(125), isTrue);
+    expect(slow.exhausted, isTrue);
+    slow.scheduleRetry(126);
+    expect(slow.retryAt, 186.0);
+
+    // Negative saved attempts are sanitized on restore.
+    final sanitized = DesktopAutomation({'attempts': -1}, domain: recoveryTestDomain);
+    expect(sanitized.attempts, 0);
+    sanitized.manualStop();
+    expect(sanitized.intent, isFalse);
+  });
+
+  test('DesktopProxy disconnect still executes teardown and clears intent when recoveryLifecycle rejects', () async {
+    CatalogMap committed = DesktopCatalog.empty()
+      ..['connectionIntent'] = true
+      ..['automationEpisode'] = {'attempts': -1, 'exhausted': true, 'interrupted': true};
+    var savedIntent = true;
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      replyTimeout: const Duration(seconds: 2),
+      helperExitGrace: const Duration(milliseconds: 100),
+      catalogIO: (method, payload) async => switch (method) {
+        'loadCatalog' => {
+          'revision': '1',
+          'catalog': {'version': 1, 'committed': copyCatalog(committed)},
+        },
+        'saveCatalog' => () {
+          final doc = catalogMap(payload['catalog']);
+          committed = copyCatalog(catalogMap(doc['committed']));
+          savedIntent = committed['connectionIntent'] == true;
+          return {'revision': '2'};
+        }(),
+        'staleVPNGuard' => {'stale': false},
+        _ => {'revision': '1'},
+      },
+      platformIO: (_, _) async => {},
+      domainSync: (op, p) {
+        if (op == 'recoveryLifecycle') {
+          return {'schemaVersion': 99, 'state': <String, Object?>{}};
+        }
+        return {};
+      },
+      domainIO: (_, _) async => {},
+    );
+    addTearDown(proxy.dispose);
+
+    // Disconnect must succeed and persist connectionIntent = false even when lifecycle bridge rejects.
+    final reply = await proxy.request('disconnect');
+    expect(reply['state'], 'disconnected');
+    expect(savedIntent, isFalse);
+  });
+
+  test('DesktopProxy health failure classification resets consecutive failures on indeterminate errors via Rust otherFailure', () async {
+    final recordedKinds = <String>[];
+    final previousOverride = recoveryDomainOverride;
+    recoveryDomainOverride = (op, payload) {
+      if (op == 'recoveryLifecycle' && payload['op'] == 'classifyHealth') {
+        recordedKinds.add(payload['failureKind']! as String);
+      }
+      return recoveryTestDomain(op, payload);
+    };
+    addTearDown(() => recoveryDomainOverride = previousOverride);
+
+    final policy = DesktopAutomation({}, domain: recoveryDomainOverride)..intent = true;
+    policy.pathChanged('eth0', true, 0);
+    expect(policy.checkFailed(10, retrying: false), isFalse);
+    expect(policy.checkFailed(20, retrying: false), isFalse);
+    expect(policy.failures, 2);
+    // Simulate DesktopProxy indeterminate/invalidTarget handler resetting through Rust otherFailure.
+    expect(policy.classifyHealth('otherFailure', 25, healthInterval: 30), isFalse);
+    expect(policy.failures, 0);
+    expect(policy.checkFailed(55, retrying: false), isFalse);
+    expect(policy.failures, 1);
+    expect(recordedKinds, ['endpointFailure', 'endpointFailure', 'otherFailure', 'endpointFailure']);
   });
 }

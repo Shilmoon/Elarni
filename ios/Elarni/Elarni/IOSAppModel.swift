@@ -331,7 +331,9 @@ final class IOSAppModel {
       preferences = try read(IOSPreferences.self, name: "ios-preferences.json") ?? IOSPreferences()
       // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
       if preferences.probeMode == "activeProxy" { preferences.probeMode = "proxy" }
-      recovery = AutomationPolicy(savedEpisode: try read(AutomationPolicy.Episode.self, name: "ios-recovery.json"))
+      let savedEpisode = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
+        .flatMap { $0.schemaVersion == 1 && (0...6).contains($0.attempts) ? $0 : nil }
+      recovery = AutomationPolicy(savedEpisode: savedEpisode)
       let savedSettings = try loadValidatedSettings()
       settings = savedSettings ?? IOSTunnelSettings()
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
@@ -2682,7 +2684,7 @@ final class IOSAppModel {
         coreHold = nil
         reload()
         // The retries that waited were the old server's (AutomationPolicy.followed).
-        recovery.followed(now: ProcessInfo.processInfo.systemUptime)
+        _ = recovery.followed(now: ProcessInfo.processInfo.systemUptime, intent: commands.intent == .connected)
         try? saveEpisode()
         recoveryStatus = String(localized: "Recovered")
       }
@@ -2737,6 +2739,9 @@ final class IOSAppModel {
     }
     defer { deadlineTask.cancel() }
     await perform(automatic: true, reportError: false) {
+      let tickEpoch = self.recovery.epoch
+      var switchesInEvent = 0
+      let stalled = self.vpn.connected && !failed && self.vpn.provider["transferStalled"] as? Bool == true
       if retry {
         guard self.recovery.beginRetry(now: now) else { return }
         try self.saveEpisode()
@@ -2750,7 +2755,6 @@ final class IOSAppModel {
         // Reconnecting a running server that never passed its check changes nothing; the retry checks it again.
         // One reconnect per stall episode (AutomationPolicy.restartForStall): after it the server keeps
         // running, still stalled, while the retries go on.
-        let stalled = self.vpn.connected && !failed && self.vpn.provider["transferStalled"] as? Bool == true
         if retry, !(self.healthFailureUnverified.contains(node.id) && self.vpn.connected && !failed),
            !stalled || self.recovery.restartForStall(server: self.stallServer(node)) {
           try await self.changingTunnel { [self] in
@@ -2810,7 +2814,7 @@ final class IOSAppModel {
           self.recoveryStatus = String(localized: "Recovery requires the Strict kill switch and no bypass routes.")
           self.recovery.scheduleHealth(now: now, jitter: 0); return
         }
-        let confirmedFailure = self.recovery.failedHealth(failure)
+        let confirmedFailure = self.recovery.failedHealth(failure, stalled: stalled && failure == .endpointFailure)
         // The extension's core leaves a failed server by itself while it has one to move to (the check read
         // its state just now): this check only reports, and restarts nothing. Not a third in a row
         // (AutomationPolicy.leftToCore), which is recovery's as without such a core.
@@ -2822,11 +2826,19 @@ final class IOSAppModel {
           if config.policy != .fixed && confirmedFailure {
             for id in self.recovery.recoveryCandidates(policy: config.policy, order: self.recoveryOrder(current: node.id), current: node.id, now: now) {
               guard let candidate = self.nodes.first(where: { $0.id == id }) else { continue }
+              let verdict = self.recovery.acceptCompletion(
+                epoch: tickEpoch,
+                now: self.probeNow(),
+                intent: self.commands.intent == .connected,
+                switchCountInEvent: switchesInEvent
+              )
+              guard verdict.accepted && verdict.allowSwitch else { break }
               do {
                 try await self.spaceProbe(candidate, deadline: deadline, budget: 10)
                 try self.requireRecoveryPolicy(candidate)
                 try await self.replaceAutomatically(candidate)
-                self.recovery.switched(now: self.probeNow())
+                _ = self.recovery.switched(now: self.probeNow(), intent: self.commands.intent == .connected, switchCountInEvent: switchesInEvent)
+                switchesInEvent += 1
                 self.recovery.healthy(now: self.probeNow(), jitter: 0)
                 self.recoveryStatus = String(localized: "Recovered"); try self.saveEpisode(); return
               } catch is CancellationError { throw CancellationError() }

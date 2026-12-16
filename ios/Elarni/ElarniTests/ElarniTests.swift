@@ -5834,6 +5834,29 @@ final class ElarniTests: XCTestCase {
     policy.rearm(now: 5)
     XCTAssertTrue(policy.coreSwitch(now: 6, switchCountInEvent: 0))
     XCTAssertFalse(policy.coreSwitch(now: 6, switchCountInEvent: 1))
+    XCTAssertTrue(policy.switched(now: 7, switchCountInEvent: 0))
+    XCTAssertFalse(policy.switched(now: 7, switchCountInEvent: 1))
+    XCTAssertTrue(policy.followed(now: 8, switchCountInEvent: 0))
+    XCTAssertFalse(policy.followed(now: 8, switchCountInEvent: 1))
+
+    // Negative restored attempts are sanitized and Stop still clears episode & bumps epoch when lifecycle bridge rejects.
+    var sanitized = AutomationPolicy(savedEpisode: AutomationPolicy.Episode(schemaVersion: 1, attempts: -1, exhausted: false, interrupted: false))
+    XCTAssertEqual(sanitized.episode.attempts, 0)
+    _ = sanitized.pathChanged("wifi", available: true, now: 0)
+    _ = sanitized.scheduleRetry(now: 0, jitter: 0)
+    sanitized.domainHooks = DomainBridge.Hooks(
+      abiVersion: { DomainBridge.expectedABIVersion },
+      handleNew: { OpaquePointer(bitPattern: 0x1000) },
+      handleFree: { _ in },
+      request: { _, _, _, _ in 1 },
+      bufferFree: { _ in }
+    )
+    let beforeFailStop = sanitized.epoch
+    sanitized.stop()
+    XCTAssertGreaterThan(sanitized.epoch, beforeFailStop)
+    XCTAssertNil(sanitized.retryAt)
+    XCTAssertNil(sanitized.healthAt)
+    XCTAssertEqual(sanitized.episode.attempts, 0)
   }
 
   func testAfterManualChoiceSharedAcrossDisabledFixedAndReorderedBackups() throws {

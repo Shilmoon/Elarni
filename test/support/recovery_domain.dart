@@ -589,14 +589,16 @@ CatalogMap _scheduleRetry(CatalogMap req) {
   state['episodeStarted'] = started;
   final attempts = state['attempts']! as int;
   final withinBudget = attempts < _retryDelays.length;
-  final delay = withinBudget
+  final shortDelay = withinBudget
       ? (applyJitter
             ? (_retryDelays[attempts] * (1.0 + _clampJitter(jitter) * 0.2)).clamp(0.0, 30.0).toDouble()
             : _retryDelays[attempts])
       : 60.0;
-  final windowExceeded = now - started >= 120.0 || now + delay >= started + 120.0;
+  final windowExceeded = now - started >= 120.0 || now + shortDelay >= started + 120.0;
+  final budgetExhausted = state['exhausted'] == true || !withinBudget || windowExceeded;
   if (mode == 'continueSelected') {
-    if (!withinBudget || windowExceeded) {
+    final delay = budgetExhausted ? 60.0 : shortDelay;
+    if (budgetExhausted) {
       state['exhausted'] = true;
       state['status'] = 'exhausted';
     }
@@ -606,14 +608,14 @@ CatalogMap _scheduleRetry(CatalogMap req) {
     state['interrupted'] = true;
     return {'schemaVersion': 1, 'state': state, 'scheduled': true, 'retryAt': due};
   }
-  if (!withinBudget || windowExceeded) {
+  if (budgetExhausted) {
     state['exhausted'] = true;
     state['retryAt'] = null;
     state['healthAt'] = null;
     state['status'] = 'exhausted';
     return {'schemaVersion': 1, 'state': state, 'scheduled': false, 'retryAt': null};
   }
-  final due = now + delay;
+  final due = now + shortDelay;
   state['retryAt'] = due;
   state['healthAt'] = null;
   state['interrupted'] = true;
@@ -648,6 +650,8 @@ CatalogMap _beginRetry(CatalogMap req) {
   if (budgetExpired) {
     state['exhausted'] = true;
     state['status'] = 'exhausted';
+    state['retryAt'] = null;
+    state['healthAt'] = null;
     if (mode == 'stopAtExhaustion') return reply(false);
   }
   state['attempts'] = attempts + 1;
@@ -753,11 +757,14 @@ CatalogMap _transition(CatalogMap req) {
       state['epoch'] = (state['epoch']! as int) + 1;
       state['failures'] = 0;
       state['healthAt'] = null;
-      if (state['exhausted'] != true &&
-          state['attempts'] == 0 &&
-          (state['interrupted'] != true || !preservePendingRetry)) {
-        _clearEpisode(state);
-        state['healthAt'] = now;
+      if (state['exhausted'] != true) {
+        if (state['attempts'] == 0 &&
+            (state['interrupted'] != true || !preservePendingRetry)) {
+          _clearEpisode(state);
+          state['healthAt'] = now;
+        } else if (state['retryAt'] == null) {
+          state['healthAt'] = now;
+        }
       }
       allowSwitch = state['intent'] == true && state['online'] == true && canSwitch;
     case 'coreSwitch':

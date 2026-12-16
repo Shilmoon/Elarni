@@ -1752,7 +1752,29 @@ struct CoreChecks {
       let second = policy.acceptCompletion(epoch: liveEpoch, now: 11, switchCountInEvent: 1)
       try expect(first.accepted && first.allowSwitch && second.accepted && !second.allowSwitch, "at-most-one-switch violated on completion")
       try expect(policy.coreSwitch(now: 12, switchCountInEvent: 0) && !policy.coreSwitch(now: 12, switchCountInEvent: 1), "at-most-one-switch violated on coreSwitch")
+      try expect(policy.switched(now: 13, switchCountInEvent: 0) && !policy.switched(now: 13, switchCountInEvent: 1), "switched did not propagate allowSwitch")
+      try expect(policy.followed(now: 14, switchCountInEvent: 0) && !policy.followed(now: 14, switchCountInEvent: 1), "followed did not propagate allowSwitch")
       try expect(!policy.classifyHealth("stall", now: 15, healthInterval: 0) && !policy.classifyHealth("stall", now: 20, healthInterval: 0) && policy.classifyHealth("stall", now: 25, healthInterval: 0), "3 consecutive stalls did not trigger recovery")
+
+      // Negative restored attempts are sanitized and Stop still clears episode & bumps epoch when the bridge rejects.
+      var badEp = AutomationPolicy.Episode(schemaVersion: 1, attempts: -1, exhausted: false, interrupted: false)
+      var sanitized = AutomationPolicy(savedEpisode: badEp)
+      try expect(sanitized.episode.attempts == 0, "negative saved attempts were not sanitized")
+      _ = sanitized.pathChanged("wifi", available: true, now: 0)
+      _ = sanitized.scheduleRetry(now: 0, jitter: 0)
+      let failHooks = DomainBridge.Hooks(
+        abiVersion: { DomainBridge.expectedABIVersion },
+        handleNew: { OpaquePointer(bitPattern: 0x1000) },
+        handleFree: { _ in },
+        request: { _, _, _, _ in 1 },
+        bufferFree: { _ in }
+      )
+      sanitized.domainHooks = failHooks
+      let epochBeforeFailStop = sanitized.epoch
+      sanitized.stop()
+      try expect(sanitized.epoch > epochBeforeFailStop && sanitized.retryAt == nil && sanitized.healthAt == nil && sanitized.episode.attempts == 0, "stop failed to invalidate state when lifecycle bridge rejected")
+      badEp.attempts = 0
+      _ = badEp
     }
     try check("shared AutomationConfiguration.afterManualChoice handles disabled, fixed, and reordered backups") {
       let target = AutomationConfiguration.Target(id: "t1", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
