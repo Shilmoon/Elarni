@@ -4299,8 +4299,23 @@ struct SubscriptionChecks {
       let nextDueQuoted = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after quoted F7 refusal")
       try expect(nextDueQuoted >= f7Clock.addingTimeInterval(1800), "second F7 refusal did not escalate backoff")
 
-      // Verify-2 #8b: Malformed manual `select` group with an unknown field is NOT F7 and records refresh_failed.
+      // Verify-2 #8c: JSON-form Clash automatic group (`unsupported_profile` without clash category) is ALSO F7 (zero writes + backoff).
       f7Clock = nextDueQuoted.addingTimeInterval(1)
+      let subBytesBeforeJSON = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      let revBeforeJSON = f7Store.coordinatedRevision
+      nextFeedBody = #"{"proxies":[{"name":"p1","type":"ss","server":"198.51.100.40","port":443,"cipher":"aes-128-gcm","password":"test"}],"proxy-groups":[{"name":"AutoJson","type":"url-test","proxies":["p1"]}]}"#
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "JSON-form automatic Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      try expect(try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json")) == subBytesBeforeJSON &&
+                 f7Store.coordinatedRevision == revBeforeJSON,
+        "JSON-form automatic Clash F7 refusal mutated store or revision")
+      let nextDueJSON = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after JSON F7 refusal")
+      try expect(nextDueJSON >= f7Clock.addingTimeInterval(14400), "third F7 refusal did not reach 4h backoff")
+
+      // Verify-2 #8b: Malformed manual `select` group with an unknown field is NOT F7 and records refresh_failed.
+      f7Clock = nextDueJSON.addingTimeInterval(1)
       nextFeedBody = """
       proxies:
         - name: p1
@@ -4323,10 +4338,25 @@ struct SubscriptionChecks {
       try expect(afterBadSelect["status"] as? String == "refresh_failed",
         "malformed manual select with unknown field did not record refresh_failed (got \(afterBadSelect["status"] ?? "nil"))")
 
-      // Unrelated malformed Clash proxy feed still records refresh_failed normally.
-      let afterMalformed = afterBadSelect
+      // Reset to healthy status, then verify unrelated malformed Clash proxy feed independently records refresh_failed.
+      nextFeedBody = vlessA
+      _ = try await f7Store.refresh(id: f7Sub, interactive: true)
+      let afterHealthy = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
+      try expect(afterHealthy["status"] as? String == "ready", "expected ready status before malformed proxy check")
+      nextFeedBody = """
+      proxies:
+        - name: broken
+          type: vless
+          server: 198.51.100.40
+          port: not-a-port
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "malformed Clash proxy feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      let afterMalformed = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
       try expect(afterMalformed["status"] as? String == "refresh_failed",
-        "unrelated malformed Clash feed did not record refresh_failed (got \(afterMalformed["status"] ?? "nil"))")
+        "unrelated malformed Clash proxy feed did not record refresh_failed (got \(afterMalformed["status"] ?? "nil"))")
 
       // Verify-2 #4a: Failed catalog write during routing revision sync restores BOTH in-memory revisions and disk.
       let failRevDir = dir.appendingPathComponent("r2-fail-rev-\(UUID().uuidString)")
@@ -4365,7 +4395,8 @@ struct SubscriptionChecks {
       try expect(txRevStore.coordinatedRevision == txBaseRev + 1 && txRevStore.routing.currentRevision == txBaseRev + 1,
         "finishRoutingPublication double-bumped revision: coord=\(txRevStore.coordinatedRevision), routing=\(txRevStore.routing.currentRevision), expected=\(txBaseRev + 1)")
 
-      // Verify-2 #6: updateRoutingPolicy measures effectiveRouteModelBytes and enforces iOS 2 MiB cap.
+      // Verify-2 #6: updateRoutingPolicy & beginBackupRestore measure Rust-normalized RouteModelV2 bytes
+      // (including IDN->Punycode expansion that grows a <2 MiB raw model past iOS's 2 MiB limit).
       let bigModelDir = dir.appendingPathComponent("r2-big-model-\(UUID().uuidString)")
       let bigModelSecrets = MemorySecrets()
       let bigModelStore = try openStore(at: bigModelDir, secrets: bigModelSecrets, policyGroupsEnabled: true)
@@ -4374,21 +4405,37 @@ struct SubscriptionChecks {
       _ = try await bigModelStore.refresh(id: bigSub)
       let bigNodes = nodeIDs(in: bigModelStore, subID: bigSub)
       let bigProfile = try bigModelStore.routing.create(profileV1JSON)
-      // ~200 bytes per valid domain × 12,000 = ~2.4 MiB (> iOS 2 MiB effectiveRouteModelBytes cap, well under 12 MiB FFI cap).
-      let label50 = String(repeating: "a", count: 50)
-      let padDomains = (0..<12_000).map { String(format: "domain:d%05d.%@.%@.%@.example.invalid", $0, label50, label50, label50) }
-      let bigPolicy = RoutingPolicyDocument(rules: [
+      // 12,000 IDN domains with 20 `ö` labels: ~1.10 MiB raw UTF-8, expanding to ~2.30 MiB after Punycode normalization (> iOS 2 MiB cap).
+      let idnLabels = Array(repeating: "ö", count: 20).joined(separator: ".")
+      let idnDomains = (0..<12_000).map { String(format: "domain:d%05d.%@.example.invalid", $0, idnLabels) }
+      let rawApproxBytes = idnDomains.reduce(0) { $0 + $1.utf8.count + 3 }
+      try expect(rawApproxBytes < 2_097_152, "IDN fixture raw size should be below 2 MiB before Punycode expansion (got \(rawApproxBytes))")
+      let idnPolicy = RoutingPolicyDocument(rules: [
         .builtin(action: "block"),
-        .custom(id: "r-big", domains: padDomains, ips: [], target: .server(PolicyServerRef(subscriptionId: bigSub, nodeId: bigNodes[0]))),
+        .custom(id: "r-idn", domains: idnDomains, ips: [], target: .server(PolicyServerRef(subscriptionId: bigSub, nodeId: bigNodes[0]))),
         .builtin(action: "proxy"),
         .builtin(action: "direct"),
       ])
       do {
-        _ = try bigModelStore.updateRoutingPolicy(profileID: bigProfile, policy: bigPolicy, expectedRevision: bigModelStore.coordinatedRevision)
-        throw Failure(message: "over-2MiB effectiveRouteModel policy was admitted on iOS")
+        _ = try bigModelStore.updateRoutingPolicy(profileID: bigProfile, policy: idnPolicy, expectedRevision: bigModelStore.coordinatedRevision)
+        throw Failure(message: "IDN-expanded >2MiB effectiveRouteModel policy was admitted on iOS")
       } catch RoutingStoreError.policy(let err) {
         try expect(err.code == "policy_budget_exceeded" && err.dimension == "effectiveRouteModelBytes" && err.allowed == 2_097_152,
-          "expected effectiveRouteModelBytes budget error, got \(err)")
+          "expected effectiveRouteModelBytes budget error on IDN expansion, got \(err)")
+      }
+      // Desktop class admits it, exports v2 backup, and iOS restore rejects it via effectiveRouteModelBytes!
+      bigModelStore.budgetDeviceClass = "desktop"
+      _ = try bigModelStore.routing.assign(subscriptionID: bigSub, profileID: bigProfile)
+      _ = try bigModelStore.updateRoutingPolicy(profileID: bigProfile, policy: idnPolicy, expectedRevision: bigModelStore.coordinatedRevision)
+      let idnBackup = try bigModelStore.backupCatalogV2().document
+      let iosRestoreIDN = try openStore(at: dir.appendingPathComponent("r2-idn-ios-restore-\(UUID().uuidString)"), secrets: MemorySecrets(), policyGroupsEnabled: true)
+      iosRestoreIDN.budgetDeviceClass = "ios"
+      do {
+        _ = try await iosRestoreIDN.beginBackupRestore(idnBackup, expectedVersion: 2)
+        throw Failure(message: "iOS backup restore admitted IDN-expanded >2MiB effectiveRouteModel")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded" && err.dimension == "effectiveRouteModelBytes" && err.allowed == 2_097_152,
+          "expected effectiveRouteModelBytes budget error on iOS restore, got \(err)")
       }
     }
 

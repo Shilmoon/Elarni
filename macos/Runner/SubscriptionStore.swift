@@ -2563,15 +2563,39 @@ final class SubscriptionStore {
           !runtimeReconciliationRequired, externalActiveSecretRefs.isEmpty else { throw SubscriptionError.invalidState }
     // Evaluate device-class policy budget for every assigned & enabled restored policy BEFORE writing secrets or stores (Plan §2.2, §3.4).
     var parsedNodeBytes: [PolicyServerRef: UInt64] = [:]
+    var backupServersPayload: [[String: Any]] = []
     var budgetIter = parsed.makeIterator()
     for source in sources {
       guard let subID = source["id"] as? String else { throw SubscriptionError.invalidFeed }
-      for raw in (source["nodes"] as? [[String: Any]] ?? []) + (source["hiddenNodes"] as? [[String: Any]] ?? []) {
-        guard let nodeID = raw["id"] as? String, let nextResult = budgetIter.next() else { throw SubscriptionError.invalidFeed }
-        let node = try nextResult.get()
-        parsedNodeBytes[PolicyServerRef(subscriptionId: subID, nodeId: nodeID)] = UInt64(node.outbound.count)
+      let sourceLabel = (source["name"] as? String) ?? (source["providerName"] as? String) ?? subID
+      let shownRaw = source["nodes"] as? [[String: Any]] ?? []
+      let hiddenRaw = source["hiddenNodes"] as? [[String: Any]] ?? []
+      for (isHidden, list) in [(false, shownRaw), (true, hiddenRaw)] {
+        for raw in list {
+          guard let nodeID = raw["id"] as? String, let nextResult = budgetIter.next() else { throw SubscriptionError.invalidFeed }
+          let node = try nextResult.get()
+          parsedNodeBytes[PolicyServerRef(subscriptionId: subID, nodeId: nodeID)] = UInt64(node.outbound.count)
+          let chained = node.format == "telegram" ? false :
+            ((try? JSONSerialization.jsonObject(with: node.outbound) as? [String: Any]).map(Self.outboundDialsThrough) ?? false)
+          let eligibility: String
+          if node.format == "telegram" { eligibility = "telegram" }
+          else if chained { eligibility = "chained" }
+          else { eligibility = "eligible" }
+          backupServersPayload.append([
+            "server": ["subscriptionId": subID, "nodeId": nodeID],
+            "label": (raw["name"] as? String) ?? node.name,
+            "sourceLabel": sourceLabel,
+            "hidden": isHidden,
+            "eligibility": eligibility,
+            "carriesUdp": node.protocolName.uppercased() != "HTTP",
+          ])
+        }
       }
     }
+    let backupExplainCatalog: [String: Any] = [
+      "servers": backupServersPayload,
+      "groups": try RoutingDomainDecoder.encodeJSONArray(policyGroups),
+    ]
     let assignedRouteIDs = Set(assignments.values)
     for entry in routes {
       guard let routeID = entry["id"] as? String,
@@ -2579,19 +2603,31 @@ final class SubscriptionStore {
             assignedRouteIDs.contains(routeID),
             let rawPolicy = entry["policy"] else { continue }
       let policy = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
-      var routeModelBytes: UInt64? = nil
-      if let rawProfile = entry["profile"] as? [String: Any],
-         let rawData = try? JSONSerialization.data(withJSONObject: rawProfile),
-         let decoded = try? RoutingDomainDecoder.decode(String(decoding: rawData, as: UTF8.self), keepSystemDns: true),
-         let normalizedProfile = decoded.profile,
-         let model = decoded.routeModel {
-        routeModelBytes = try RoutingStore.effectiveRouteModelBytes(
-          profile: normalizedProfile,
-          legacyModel: model,
-          policy: policy,
-          managedLists: [:]
-        )
+      guard let rawProfile = entry["profile"] as? [String: Any] else {
+        throw SubscriptionError.invalidFeed
       }
+      let rawData = try JSONSerialization.data(withJSONObject: rawProfile, options: [.sortedKeys])
+      let rawJSON = String(decoding: rawData, as: UTF8.self)
+      let decoded = try RoutingDomainDecoder.decode(rawJSON, keepSystemDns: true)
+      guard let normalizedProfile = decoded.profile, let model = decoded.routeModel else {
+        throw SubscriptionError.invalidFeed
+      }
+      let normalizedData = try JSONSerialization.data(withJSONObject: normalizedProfile, options: [.sortedKeys])
+      let normalizedJSON = String(decoding: normalizedData, as: UTF8.self)
+      let overview = try RoutingDomainDecoder.validateAndResolvePolicy(
+        profileJSON: normalizedJSON,
+        policy: policy,
+        catalog: backupExplainCatalog,
+        managedLists: [:],
+        validationMode: "trustedRepair"
+      )
+      let routeModelBytes = try RoutingStore.effectiveRouteModelBytes(
+        profile: normalizedProfile,
+        legacyModel: model,
+        policy: policy,
+        managedLists: [:],
+        overview: overview
+      )
       try enforcePolicyBudget(
         policy: policy,
         groups: policyGroups,
@@ -3163,10 +3199,12 @@ final class SubscriptionStore {
       if detail == "unencrypted_server" { throw SubscriptionError.unencryptedServer }
       let rawHasF7 = rawInputText.map {
         RoutingDomainDecoder.containsForgedPolicyGroupImportVersion($0) ||
-        RoutingDomainDecoder.containsAutomaticElarniGroupsJSON($0) ||
-        RoutingDomainDecoder.containsDisabledClashGroupsYAML($0)
+        (trustedPolicyGroupImportVersion == 0 && (
+          RoutingDomainDecoder.containsAutomaticElarniGroupsJSON($0) ||
+          RoutingDomainDecoder.containsDisabledClashGroupsYAML($0)
+        ))
       } ?? false
-      if Self.isF7CapabilityRefusalDetail(detail) || ((category == "clash" || detail.contains("Clash")) && rawHasF7) {
+      if Self.isF7CapabilityRefusalDetail(detail) || rawHasF7 {
         throw Self.capabilityRefusal()
       }
       let message: String
@@ -3929,7 +3967,7 @@ final class SubscriptionStore {
     policy: RoutingPolicyDocument,
     groups: [PolicyGroup],
     managedLists: [String: [String: Any]] = [:],
-    routeModelBytes: UInt64? = nil,
+    routeModelBytes: UInt64,
     serverConfigBytes: [PolicyServerRef: UInt64] = [:]
   ) throws {
     let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
@@ -3981,7 +4019,7 @@ final class SubscriptionStore {
       }
       serverItems.append(item)
     }
-    var payload: [String: Any] = [
+    let payload: [String: Any] = [
       "policyVersion": 1,
       "deviceClass": budgetDeviceClass,
       "policyActive": true,
@@ -3993,10 +4031,8 @@ final class SubscriptionStore {
         ] as [String: Any]
       },
       "policyServers": serverItems,
+      "effectiveRouteModel": ["payload": ["kind": "measuredBytes", "bytes": routeModelBytes]],
     ]
-    if let routeModelBytes {
-      payload["effectiveRouteModel"] = ["payload": ["kind": "measuredBytes", "bytes": routeModelBytes]]
-    }
     let reply = try RoutingDomainDecoder.policyBudget(payload)
     guard let admitted = reply["admitted"] as? Bool else {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported"))
@@ -4023,7 +4059,8 @@ final class SubscriptionStore {
     let routeModelBytes = try routing.effectiveRouteModelBytes(
       profileID: profileID,
       policy: policy,
-      managedLists: managedLists
+      managedLists: managedLists,
+      overview: validated
     )
     let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
     var refs = Set(policy.referencedServers)

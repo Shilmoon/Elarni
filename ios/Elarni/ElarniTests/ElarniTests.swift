@@ -7267,8 +7267,22 @@ final class ElarniTests: XCTestCase {
     let nextDue = try XCTUnwrap(store.nextRefreshDate())
     XCTAssertGreaterThanOrEqual(nextDue.timeIntervalSince(clock), 300)
 
-    // 2. Malformed manual `select` with unknown field (`unsupported Clash group field`) is NOT F7 and records refresh_failed.
+    // 1b. JSON-form Clash automatic group (`unsupported_profile` without clash category) is ALSO F7 on iOS (zero writes + backoff).
     clock = nextDue.addingTimeInterval(1)
+    let bytesBeforeJSON = try Data(contentsOf: subURL)
+    let revBeforeJSON = store.coordinatedRevision
+    feedBody = #"{"proxies":[{"name":"p1","type":"ss","server":"198.51.100.40","port":443,"cipher":"aes-128-gcm","password":"test"}],"proxy-groups":[{"name":"AutoJson","type":"url-test","proxies":["p1"]}]}"#
+    do {
+      _ = try await store.refresh(id: subID, interactive: false)
+      XCTFail("JSON-form automatic Clash feed succeeded on iOS")
+    } catch SubscriptionError.incompatibleProfile {}
+    XCTAssertEqual(try Data(contentsOf: subURL), bytesBeforeJSON)
+    XCTAssertEqual(store.coordinatedRevision, revBeforeJSON)
+    let nextDueJSON = try XCTUnwrap(store.nextRefreshDate())
+    XCTAssertGreaterThanOrEqual(nextDueJSON.timeIntervalSince(clock), 1800)
+
+    // 2. Malformed manual `select` with unknown field (`unsupported Clash group field`) is NOT F7 and records refresh_failed.
+    clock = nextDueJSON.addingTimeInterval(1)
     feedBody = """
     proxies:
       - name: p1
