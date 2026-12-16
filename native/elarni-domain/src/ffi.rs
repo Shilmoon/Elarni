@@ -1790,28 +1790,185 @@ fn take_direct_sources_v2_options(
     })
 }
 
-fn collect_failover_manual_direct_tags(
+fn collect_failover_server_manual_direct_tags(
     failover_servers: &[bool],
-    failover_candidates: &[bool],
     failover: Option<&crate::profile::ProfileFailover>,
 ) -> std::collections::BTreeSet<String> {
     let mut tags = std::collections::BTreeSet::new();
     for member in failover.into_iter().flat_map(|f| &f.members) {
-        let server_direct = member
+        if member
             .server
             .and_then(|idx| failover_servers.get(idx))
             .copied()
-            .unwrap_or(false);
-        let candidate_direct = member
-            .candidate
-            .and_then(|idx| failover_candidates.get(idx))
-            .copied()
-            .unwrap_or(false);
-        if server_direct || candidate_direct {
+            .unwrap_or(false)
+        {
             tags.insert(member.tag.clone());
         }
     }
     tags
+}
+
+struct CandidateManualEvalContext<'a> {
+    primary_routes: Option<&'a RouteModel>,
+    primary_routes_v2: Option<&'a RouteModelV2>,
+    socks_port: u16,
+    packet_backend: PacketBackend,
+    tun_mtu: u16,
+    runtime: &'a RuntimeOptions,
+    preferred_ip: Option<PreferredIp>,
+}
+
+/// Evaluates admitted Recovery failover candidates that declare provider `elarniGroups` by
+/// compiling and analyzing each live candidate's own standalone tunnel (matching `profile.rs`
+/// `stand_in` compilation), preserving exact routing reachability, shadowing, loopback traversal,
+/// and `Source` provenance without collapsing unreachable rules onto the failover member tag.
+fn merge_admitted_candidate_manual_sources(
+    found: &mut crate::direct_sources::Sources,
+    config: &Value,
+    failover: Option<&crate::profile::ProfileFailover>,
+    eval: &CandidateManualEvalContext<'_>,
+    lists: &crate::routing_explain::ProfileLists,
+    primary_context: &crate::direct_sources::DirectSourcesContext<'_>,
+) {
+    let Some(failover) = failover else {
+        return;
+    };
+    if eval.runtime.failover_candidates.is_empty() {
+        return;
+    }
+    let mut own_runtime = eval.runtime.clone();
+    own_runtime.failover_servers.clear();
+    own_runtime.failover_candidates.clear();
+    own_runtime.failover_budget = None;
+    let mut v1_own_runtime = own_runtime.clone();
+    v1_own_runtime.policy_routing = None;
+
+    for member in &failover.members {
+        let Some(idx) = member.candidate else {
+            continue;
+        };
+        let Some(candidate) = eval.runtime.failover_candidates.get(idx) else {
+            continue;
+        };
+        if !crate::direct_sources::profile_has_manual_groups(&candidate.server) {
+            continue;
+        }
+        if !crate::direct_sources::recovery_candidate_is_live(
+            config,
+            &member.tag,
+            member.set.as_deref(),
+            primary_context,
+        ) {
+            continue;
+        }
+        let manual_alternatives =
+            crate::direct_sources::extract_profile_manual_alternatives(&candidate.server);
+        let eff_ip = if candidate.same_routes && candidate.preferred_ip.is_none() {
+            eval.preferred_ip
+        } else {
+            candidate.preferred_ip
+        };
+        let compiled = if candidate.same_routes {
+            if let Some(routes_v2) = eval.primary_routes_v2 {
+                crate::profile::compile_profile_v2(
+                    candidate.server.clone(),
+                    routes_v2,
+                    eval.socks_port,
+                    eval.packet_backend,
+                    eval.tun_mtu,
+                    &own_runtime,
+                    eff_ip,
+                )
+            } else {
+                crate::profile::compile_profile(
+                    candidate.server.clone(),
+                    eval.primary_routes,
+                    eval.socks_port,
+                    eval.packet_backend,
+                    eval.tun_mtu,
+                    &own_runtime,
+                    eff_ip,
+                )
+            }
+        } else if let Some(ref cand_routes_v2) = candidate.routes_v2 {
+            crate::profile::compile_profile_v2(
+                candidate.server.clone(),
+                cand_routes_v2,
+                eval.socks_port,
+                eval.packet_backend,
+                eval.tun_mtu,
+                &own_runtime,
+                eff_ip,
+            )
+        } else {
+            crate::profile::compile_profile(
+                candidate.server.clone(),
+                candidate.routes.as_ref(),
+                eval.socks_port,
+                eval.packet_backend,
+                eval.tun_mtu,
+                &v1_own_runtime,
+                eff_ip,
+            )
+        };
+        let Ok(cand_result) = compiled else {
+            continue;
+        };
+        let Ok(cand_config) = serde_json::from_slice::<Value>(&cand_result.config) else {
+            continue;
+        };
+        let cand_manifest = cand_result.policy_manifest.as_ref();
+        let cand_live_state = primary_context.live_state.map(|live| {
+            let groups = match cand_manifest {
+                Some(cm) => live
+                    .groups
+                    .iter()
+                    .filter(|g| {
+                        cm.group_by_slot(g.slot).is_some_and(|cg| {
+                            g.active_member
+                                .is_none_or(|m| (m as usize) < cg.members.len())
+                        })
+                    })
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            crate::direct_sources::DirectSourcesLiveState {
+                groups,
+                active_rule_set: None,
+                recovery_state_unknown: live.recovery_state_unknown,
+            }
+        });
+        let cand_unprepared: std::collections::BTreeSet<(u32, u32)> = match cand_manifest {
+            Some(cm) => primary_context
+                .unprepared_members
+                .iter()
+                .copied()
+                .filter(|&(g, m)| {
+                    cm.group_by_slot(g)
+                        .is_some_and(|cg| (m as usize) < cg.members.len())
+                })
+                .collect(),
+            None => std::collections::BTreeSet::new(),
+        };
+        let cand_ctx = crate::direct_sources::DirectSourcesContext {
+            policy_manifest: cand_manifest,
+            failover: None,
+            live_state: cand_live_state.as_ref(),
+            system_dns_unavailable: primary_context.system_dns_unavailable,
+            failed_outbounds: primary_context.failed_outbounds.clone(),
+            unprepared_members: cand_unprepared,
+            manual_alternatives,
+        };
+        let cand_sources = crate::direct_sources::collect_direct_sources_with_context(
+            &cand_config,
+            &cand_result.prefix,
+            true,
+            lists,
+            &cand_ctx,
+        );
+        found.merge_capped(&cand_sources, crate::direct_sources::Certainty::Possible);
+    }
 }
 
 fn validate_direct_sources_failed_outbounds(
@@ -1839,6 +1996,7 @@ fn finish_direct_sources_v2(
     opts: DirectSourcesV2Options,
     system_dns_unavailable: bool,
     manual_alternatives: crate::direct_sources::ManualAlternatives,
+    candidate_eval: Option<&CandidateManualEvalContext<'_>>,
 ) -> (ElarniStatus, Value) {
     let unprepared_members = match crate::direct_sources::validate_unprepared_members(
         &opts.unprepared_members,
@@ -1862,14 +2020,20 @@ fn finish_direct_sources_v2(
         unprepared_members,
         manual_alternatives,
     };
+    let mut found = crate::direct_sources::collect_direct_sources_with_context(
+        config, prefix, is_profile, &lists, &context,
+    );
+    if let Some(eval) = candidate_eval {
+        merge_admitted_candidate_manual_sources(
+            &mut found, config, failover, eval, &lists, &context,
+        );
+    }
     (
         ELARNI_STATUS_OK,
         json!({
             "schemaVersion": 1,
             "policyVersion": policy_version,
-            "sources": crate::direct_sources::direct_sources_with_context(
-                config, prefix, is_profile, &lists, &context
-            ),
+            "sources": found.json(),
         }),
     )
 }
@@ -1903,48 +2067,113 @@ fn direct_sources_v1(mut payload: Value) -> (ElarniStatus, Value) {
         },
     };
     let profile = payload.get("profile").is_some();
+    if profile {
+        let Ok(req) = serde_json::from_value::<CompileProfileRequest>(payload) else {
+            return (
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"error": "invalid profile compile payload"}),
+            );
+        };
+        let system_dns_unavailable = req.runtime.system_dns_unavailable;
+        let mut manual_alternatives =
+            crate::direct_sources::extract_profile_manual_alternatives(&req.profile);
+        let failover_server_direct: Vec<bool> = req
+            .runtime
+            .failover_servers
+            .iter()
+            .map(|s| {
+                crate::direct_sources::profile_first_outbound_has_manual_direct_alternative(&s.0)
+            })
+            .collect();
+        let has_candidates = !req.runtime.failover_candidates.is_empty();
+        let result = match crate::profile::compile_profile(
+            req.profile,
+            req.routes.as_ref(),
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &req.runtime,
+            req.preferred_ip,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                return (
+                    compile_error_status(&error),
+                    json!({"error": error.to_string()}),
+                );
+            }
+        };
+        let response = profile_response(&result, has_candidates, None);
+        if crate::policy_budget::serialized_json_len_within(
+            &response,
+            MAX_RESPONSE_BYTES as u64,
+            crate::policy_budget::BudgetDimension::FfiResponseBytes,
+        )
+        .is_err()
+        {
+            return (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
+        }
+        let Ok(config) = serde_json::from_slice::<Value>(&result.config) else {
+            return (
+                ELARNI_STATUS_PANIC,
+                json!({"error": "unreadable compiled config"}),
+            );
+        };
+        manual_alternatives.direct_alt_tags = collect_failover_server_manual_direct_tags(
+            &failover_server_direct,
+            result.failover.as_ref(),
+        );
+        let context = crate::direct_sources::DirectSourcesContext {
+            failover: result.failover.as_ref(),
+            system_dns_unavailable,
+            manual_alternatives,
+            ..crate::direct_sources::DirectSourcesContext::default()
+        };
+        let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
+        let mut found = crate::direct_sources::collect_direct_sources_with_context(
+            &config,
+            &result.prefix,
+            true,
+            &lists,
+            &context,
+        );
+        if has_candidates {
+            let eval = CandidateManualEvalContext {
+                primary_routes: req.routes.as_ref(),
+                primary_routes_v2: None,
+                socks_port: req.socks_port,
+                packet_backend: req.packet_backend,
+                tun_mtu: req.tun_mtu,
+                runtime: &req.runtime,
+                preferred_ip: req.preferred_ip,
+            };
+            merge_admitted_candidate_manual_sources(
+                &mut found,
+                &config,
+                result.failover.as_ref(),
+                &eval,
+                &lists,
+                &context,
+            );
+        }
+        return (
+            ELARNI_STATUS_OK,
+            json!({
+                "schemaVersion": 1,
+                "sources": found.json(),
+            }),
+        );
+    }
+
     let system_dns_unavailable = payload
         .pointer("/runtime/systemDnsUnavailable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut manual_alternatives = if profile {
-        crate::direct_sources::extract_profile_manual_alternatives(&payload["profile"])
-    } else {
-        crate::direct_sources::ManualAlternatives::default()
-    };
-    let failover_server_direct: Vec<bool> = payload
-        .pointer("/runtime/failoverServers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(crate::direct_sources::profile_first_has_manual_direct_alternative)
-        .collect();
-    let failover_candidate_direct: Vec<bool> = payload
-        .pointer("/runtime/failoverCandidates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|cand| {
-            cand.get("server")
-                .is_some_and(crate::direct_sources::profile_first_has_manual_direct_alternative)
-        })
-        .collect();
-    let compiled = if profile {
-        compiled_profile(payload).map(|(result, candidates)| {
-            let response = profile_response(&result, candidates, None);
-            (response, result.config, result.prefix, result.failover)
-        })
-    } else {
-        compiled_outbound(payload).map(|(config, endpoint_host)| {
-            let response = outbound_response(&config, &endpoint_host, None, None, None, &[]);
-            let prefix = crate::direct_sources::OUTBOUND_PREFIX.to_owned();
-            (response, config, prefix, None)
-        })
-    };
-    let (response, config, prefix, failover) = match compiled {
+    let (config, endpoint_host) = match compiled_outbound(payload) {
         Ok(compiled) => compiled,
         Err(refused) => return refused,
     };
+    let response = outbound_response(&config, &endpoint_host, None, None, None, &[]);
     // The compile operation's response is refused when it is too large (elarni_request).
     if crate::policy_budget::serialized_json_len_within(
         &response,
@@ -1961,15 +2190,8 @@ fn direct_sources_v1(mut payload: Value) -> (ElarniStatus, Value) {
             json!({"error": "unreadable compiled config"}),
         );
     };
-    manual_alternatives.direct_alt_tags = collect_failover_manual_direct_tags(
-        &failover_server_direct,
-        &failover_candidate_direct,
-        failover.as_ref(),
-    );
     let context = crate::direct_sources::DirectSourcesContext {
-        failover: failover.as_ref(),
         system_dns_unavailable,
-        manual_alternatives,
         ..crate::direct_sources::DirectSourcesContext::default()
     };
     let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
@@ -1977,9 +2199,14 @@ fn direct_sources_v1(mut payload: Value) -> (ElarniStatus, Value) {
         ELARNI_STATUS_OK,
         json!({
             "schemaVersion": 1,
-            "sources": crate::direct_sources::direct_sources_with_context(
-                &config, &prefix, profile, &lists, &context
-            ),
+            "sources": crate::direct_sources::collect_direct_sources_with_context(
+                &config,
+                crate::direct_sources::OUTBOUND_PREFIX,
+                false,
+                &lists,
+                &context,
+            )
+            .json(),
         }),
     )
 }
@@ -2000,16 +2227,7 @@ fn direct_sources_v2(raw_request: &[u8]) -> (ElarniStatus, Value) {
         Ok(opts) => opts,
         Err(refused) => return refused,
     };
-    let (
-        policy_version,
-        response,
-        config_bytes,
-        prefix,
-        manifest,
-        failover,
-        sys_dns_unavail,
-        manual_alternatives,
-    ) = if has_profile {
+    if has_profile {
         let Ok(StrictCompileProfileRequest(req)) =
             serde_json::from_value::<StrictCompileProfileRequest>(Value::Object(map))
         else {
@@ -2034,18 +2252,17 @@ fn direct_sources_v2(raw_request: &[u8]) -> (ElarniStatus, Value) {
         let srv_direct: Vec<bool> = runtime
             .failover_servers
             .iter()
-            .map(|s| crate::direct_sources::profile_first_has_manual_direct_alternative(&s.0))
-            .collect();
-        let cand_direct: Vec<bool> = runtime
-            .failover_candidates
-            .iter()
-            .map(|c| crate::direct_sources::profile_first_has_manual_direct_alternative(&c.server))
+            .map(|s| {
+                crate::direct_sources::profile_first_outbound_has_manual_direct_alternative(&s.0)
+            })
             .collect();
         let has_candidates = !runtime.failover_candidates.is_empty();
-        let compiled = if let Some(routes_v2) = req.routes_v2 {
+        let routes = req.routes.map(|r| r.0);
+        let routes_v2 = req.routes_v2;
+        let compiled = if let Some(ref routes_v2) = routes_v2 {
             crate::profile::compile_profile_v2(
                 req.profile.0,
-                &routes_v2,
+                routes_v2,
                 req.socks_port,
                 req.packet_backend,
                 req.tun_mtu,
@@ -2053,7 +2270,6 @@ fn direct_sources_v2(raw_request: &[u8]) -> (ElarniStatus, Value) {
                 req.preferred_ip,
             )
         } else {
-            let routes = req.routes.map(|r| r.0);
             crate::profile::compile_profile(
                 req.profile.0,
                 routes.as_ref(),
@@ -2068,98 +2284,111 @@ fn direct_sources_v2(raw_request: &[u8]) -> (ElarniStatus, Value) {
             Ok(result) => result,
             Err(error) => return policy_compile_error_response(&error),
         };
-        manual.direct_alt_tags = collect_failover_manual_direct_tags(
-            &srv_direct,
-            &cand_direct,
-            result.failover.as_ref(),
-        );
+        manual.direct_alt_tags =
+            collect_failover_server_manual_direct_tags(&srv_direct, result.failover.as_ref());
         let response = profile_response(&result, has_candidates, Some(policy_version));
-        (
+        if crate::policy_budget::serialized_json_len_within(
+            &response,
+            MAX_RESPONSE_BYTES as u64,
+            crate::policy_budget::BudgetDimension::FfiResponseBytes,
+        )
+        .is_err()
+        {
+            return (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
+        }
+        let Ok(config) = serde_json::from_slice::<Value>(&result.config) else {
+            return (
+                ELARNI_STATUS_PANIC,
+                json!({"error": "unreadable compiled config"}),
+            );
+        };
+        let eval = CandidateManualEvalContext {
+            primary_routes: routes.as_ref(),
+            primary_routes_v2: routes_v2.as_ref(),
+            socks_port: req.socks_port,
+            packet_backend: req.packet_backend,
+            tun_mtu: req.tun_mtu,
+            runtime: &runtime,
+            preferred_ip: req.preferred_ip,
+        };
+        return finish_direct_sources_v2(
             policy_version,
-            response,
-            result.config,
-            result.prefix,
-            result.policy_manifest,
-            result.failover,
+            &config,
+            &result.prefix,
+            true,
+            result.policy_manifest.as_ref(),
+            result.failover.as_ref(),
+            opts,
             sys_dns_unavail,
             manual,
-        )
-    } else {
-        let Ok(StrictCompileOutboundRequest(req)) =
-            serde_json::from_value::<StrictCompileOutboundRequest>(Value::Object(map))
-        else {
-            return policy_invalid_response("invalid outbound direct sources payload");
-        };
-        let policy_version = req
-            .policy_version
-            .unwrap_or(crate::policy::ROUTING_POLICY_VERSION);
-        if !req.outbound.0.is_object() {
-            return policy_invalid_response("outbound must be a JSON object");
-        }
-        if req.routes.is_some() && req.routes_v2.is_some() {
-            return policy_invalid_response("routes and routesV2 are mutually exclusive");
-        }
-        if req.routes.is_none() && req.routes_v2.is_none() {
-            return policy_invalid_response("routes or routesV2 is required");
-        }
-        let mut runtime = req.runtime.0;
-        if runtime.policy_routing.is_some() && req.routes_v2.is_none() {
-            return policy_invalid_response("routesV2 is required when policyRouting is present");
-        }
-        let sys_dns_unavail = runtime.system_dns_unavailable || opts.strict_or_sys_dns_unavailable;
-        runtime.system_dns_unavailable = sys_dns_unavail;
-        let compiled = if let Some(routes_v2) = req.routes_v2 {
-            compile_xray_outbound_config_v2_with_manifest(
-                req.outbound.0,
-                &routes_v2,
-                req.socks_port,
-                req.packet_backend,
-                req.tun_mtu,
-                &runtime,
-            )
-            .map(|(c, host)| {
-                (
-                    c.config,
-                    host,
-                    Some(c.policy_manifest),
-                    Some(c.budget),
-                    c.dns_warnings,
-                )
-            })
-        } else {
-            compile_xray_outbound_config_with_options(
-                req.outbound.0,
-                &req.routes.expect("checked above").0,
-                req.socks_port,
-                req.packet_backend,
-                req.tun_mtu,
-                &runtime,
-            )
-            .map(|(config, host)| (config, host, None, None, Vec::new()))
-        };
-        let (config_bytes, host, manifest, budget, dns_warnings) = match compiled {
-            Ok(compiled) => compiled,
-            Err(error) => return policy_compile_error_response(&error),
-        };
-        let response = outbound_response(
-            &config_bytes,
-            &host,
-            Some(policy_version),
-            manifest.as_ref(),
-            budget,
-            &dns_warnings,
+            has_candidates.then_some(&eval),
         );
-        (
-            policy_version,
-            response,
-            config_bytes,
-            crate::direct_sources::OUTBOUND_PREFIX.to_owned(),
-            manifest,
-            None,
-            sys_dns_unavail,
-            crate::direct_sources::ManualAlternatives::default(),
-        )
+    }
+
+    let Ok(StrictCompileOutboundRequest(req)) =
+        serde_json::from_value::<StrictCompileOutboundRequest>(Value::Object(map))
+    else {
+        return policy_invalid_response("invalid outbound direct sources payload");
     };
+    let policy_version = req
+        .policy_version
+        .unwrap_or(crate::policy::ROUTING_POLICY_VERSION);
+    if !req.outbound.0.is_object() {
+        return policy_invalid_response("outbound must be a JSON object");
+    }
+    if req.routes.is_some() && req.routes_v2.is_some() {
+        return policy_invalid_response("routes and routesV2 are mutually exclusive");
+    }
+    if req.routes.is_none() && req.routes_v2.is_none() {
+        return policy_invalid_response("routes or routesV2 is required");
+    }
+    let mut runtime = req.runtime.0;
+    if runtime.policy_routing.is_some() && req.routes_v2.is_none() {
+        return policy_invalid_response("routesV2 is required when policyRouting is present");
+    }
+    let sys_dns_unavail = runtime.system_dns_unavailable || opts.strict_or_sys_dns_unavailable;
+    runtime.system_dns_unavailable = sys_dns_unavail;
+    let compiled = if let Some(routes_v2) = req.routes_v2 {
+        compile_xray_outbound_config_v2_with_manifest(
+            req.outbound.0,
+            &routes_v2,
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &runtime,
+        )
+        .map(|(c, host)| {
+            (
+                c.config,
+                host,
+                Some(c.policy_manifest),
+                Some(c.budget),
+                c.dns_warnings,
+            )
+        })
+    } else {
+        compile_xray_outbound_config_with_options(
+            req.outbound.0,
+            &req.routes.expect("checked above").0,
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &runtime,
+        )
+        .map(|(config, host)| (config, host, None, None, Vec::new()))
+    };
+    let (config_bytes, host, manifest, budget, dns_warnings) = match compiled {
+        Ok(compiled) => compiled,
+        Err(error) => return policy_compile_error_response(&error),
+    };
+    let response = outbound_response(
+        &config_bytes,
+        &host,
+        Some(policy_version),
+        manifest.as_ref(),
+        budget,
+        &dns_warnings,
+    );
     if crate::policy_budget::serialized_json_len_within(
         &response,
         MAX_RESPONSE_BYTES as u64,
@@ -2178,13 +2407,14 @@ fn direct_sources_v2(raw_request: &[u8]) -> (ElarniStatus, Value) {
     finish_direct_sources_v2(
         policy_version,
         &config,
-        &prefix,
-        has_profile,
+        crate::direct_sources::OUTBOUND_PREFIX,
+        false,
         manifest.as_ref(),
-        failover.as_ref(),
+        None,
         opts,
         sys_dns_unavail,
-        manual_alternatives,
+        crate::direct_sources::ManualAlternatives::default(),
+        None,
     )
 }
 
@@ -2209,6 +2439,9 @@ fn direct_sources_v2_prepared(raw_request: &[u8]) -> (ElarniStatus, Value) {
         }
         _ => return policy_invalid_response("config or configUtf8 object is required"),
     };
+    if let Err(msg) = crate::direct_sources::validate_prepared_config(&config) {
+        return policy_invalid_response(msg);
+    }
     let manifest = match req.policy_manifest {
         Some(raw_manifest) => match decode_and_validate_policy_manifest(
             raw_manifest,
@@ -2234,7 +2467,12 @@ fn direct_sources_v2_prepared(raw_request: &[u8]) -> (ElarniStatus, Value) {
         Err(refused) => return refused,
     };
     let manual_alternatives = match req.manual_groups {
-        Some(specs) => match crate::direct_sources::extract_manual_group_specs(&specs, &config) {
+        Some(specs) => match crate::direct_sources::extract_manual_group_specs(
+            &specs,
+            &config,
+            &prefix,
+            manifest.as_ref(),
+        ) {
             Ok(alts) => alts,
             Err(msg) => return policy_invalid_response(msg),
         },
@@ -2259,5 +2497,6 @@ fn direct_sources_v2_prepared(raw_request: &[u8]) -> (ElarniStatus, Value) {
         opts,
         sys_dns_unavail,
         manual_alternatives,
+        None,
     )
 }

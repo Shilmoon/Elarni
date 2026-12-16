@@ -2088,3 +2088,655 @@ fn conservative_unknown_evidence_and_v2_ffi_validation() {
         (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null)
     );
 }
+
+#[test]
+fn inactive_manual_loopback_through_dialer_preserves_direct_evidence() {
+    // Finding 1 (P1): freedom helper dialing manual select group CHOICE whose inactive option is
+    // a loopback re-entering a rule that sends Direct -> profileOwn:possible (certain when active).
+    let make_dialed_loopback = |selected: &str, reentry_target: &str| {
+        json!({
+            "outbounds": [
+                node("p1", "p1.example.com"),
+                {"tag": "CHOICE", "protocol": "blackhole", "settings": {}},
+                loopback("hop", "hop-in"),
+                freedom("DIRECT"),
+                {
+                    "tag": "helper",
+                    "protocol": "freedom",
+                    "streamSettings": {"sockopt": {"dialerProxy": "CHOICE"}}
+                }
+            ],
+            "elarniGroups": [
+                {"name": "CHOICE", "type": "select", "options": ["p1", "hop"], "selected": selected}
+            ],
+            "routing": {
+                "rules": [
+                    {"domain": ["domain:site.example"], "outboundTag": "helper"},
+                    {"inboundTag": ["hop-in"], "network": "tcp,udp", "outboundTag": reentry_target}
+                ]
+            }
+        })
+    };
+
+    // Active loopback -> certain (v1 & v2).
+    check(
+        &profile(make_dialed_loopback("hop", "DIRECT"), None),
+        "profileOwn:certain",
+    );
+    check_v2(
+        &v2_profile_payload(
+            make_dialed_loopback("hop", "DIRECT"),
+            v2_routes(json!([]), "proxy", &[]),
+            json!({}),
+        ),
+        "profileOwn:certain",
+    );
+
+    // Selected proxy with inactive loopback -> Direct must report profileOwn:possible (v1 & v2).
+    check(
+        &profile(make_dialed_loopback("p1", "DIRECT"), None),
+        "profileOwn:possible",
+    );
+    check_v2(
+        &v2_profile_payload(
+            make_dialed_loopback("p1", "DIRECT"),
+            v2_routes(json!([]), "proxy", &[]),
+            json!({}),
+        ),
+        "profileOwn:possible",
+    );
+
+    // Prepared-config mode with manualGroups also recovers profileOwn:possible.
+    let compiled_inactive = compiled(&profile(make_dialed_loopback("p1", "DIRECT"), None));
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "config": compiled_inactive,
+            "isProfile": true,
+            "manualGroups": [
+                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
+            ]
+        }),
+        "profileOwn:possible",
+    );
+
+    // Inactive loopback re-entering a proxy (no Direct) -> empty (no false positive).
+    check(&profile(make_dialed_loopback("p1", "p1"), None), "");
+    check_v2(
+        &v2_profile_payload(
+            make_dialed_loopback("p1", "p1"),
+            v2_routes(json!([]), "proxy", &[]),
+            json!({}),
+        ),
+        "",
+    );
+
+    // Sibling: unmigrated proxySettings.tag in prepared config -> profileOwn:possible.
+    let proxy_settings_cfg = json!({
+        "inbounds": [{"tag": "in"}],
+        "outbounds": [
+            node("p1", "p1.example.com"),
+            node("CHOICE", "p1.example.com"),
+            loopback("hop", "hop-in"),
+            freedom("DIRECT"),
+            {
+                "tag": "helper",
+                "protocol": "freedom",
+                "proxySettings": {"tag": "CHOICE"}
+            }
+        ],
+        "routing": {
+            "rules": [
+                {"domain": ["domain:site.example"], "outboundTag": "helper"},
+                {"inboundTag": ["hop-in"], "network": "tcp,udp", "outboundTag": "DIRECT"}
+            ]
+        }
+    });
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "config": proxy_settings_cfg,
+            "isProfile": true,
+            "manualGroups": [
+                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
+            ]
+        }),
+        "profileOwn:possible",
+    );
+
+    // Sibling: multi-hop dialer + nested manual group (f2 -> OUTER -> inactive f1 -> CHOICE -> inactive hop -> DIRECT).
+    let chained_nested = json!({
+        "outbounds": [
+            node("p1", "p1.example.com"),
+            {"tag": "CHOICE", "protocol": "blackhole", "settings": {}},
+            {"tag": "OUTER", "protocol": "blackhole", "settings": {}},
+            loopback("hop", "hop-in"),
+            freedom("DIRECT"),
+            {
+                "tag": "f1",
+                "protocol": "freedom",
+                "streamSettings": {"sockopt": {"dialerProxy": "CHOICE"}}
+            },
+            {
+                "tag": "f2",
+                "protocol": "freedom",
+                "streamSettings": {"sockopt": {"dialerProxy": "OUTER"}}
+            }
+        ],
+        "elarniGroups": [
+            {"name": "CHOICE", "type": "select", "options": ["p1", "hop"], "selected": "p1"},
+            {"name": "OUTER", "type": "select", "options": ["p1", "f1"], "selected": "p1"}
+        ],
+        "routing": {
+            "rules": [
+                {"domain": ["domain:site.example"], "outboundTag": "f2"},
+                {"inboundTag": ["hop-in"], "network": "tcp,udp", "outboundTag": "DIRECT"}
+            ]
+        }
+    });
+    check(&profile(chained_nested, None), "profileOwn:possible");
+
+    // Sibling: DNS outbound dialing through helper -> CHOICE -> inactive hop -> hop-in -> DIRECT.
+    let dns_dialed_cfg = |reentry_target: &str| {
+        json!({
+            "inbounds": [{"tag": "in"}],
+            "outbounds": [
+                node("p1", "p1.example.com"),
+                node("CHOICE", "p1.example.com"),
+                loopback("hop", "hop-in"),
+                freedom("DIRECT"),
+                {
+                    "tag": "helper",
+                    "protocol": "freedom",
+                    "streamSettings": {"sockopt": {"dialerProxy": "CHOICE"}}
+                },
+                {
+                    "tag": "dns-out",
+                    "protocol": "dns",
+                    "settings": {"address": "8.8.8.8", "port": 53, "network": "udp"},
+                    "streamSettings": {"sockopt": {"dialerProxy": "helper"}}
+                }
+            ],
+            "routing": {
+                "rules": [
+                    {"inboundTag": ["hop-in"], "ip": ["8.8.8.8"], "outboundTag": reentry_target},
+                    {"network": "tcp,udp", "outboundTag": "p1"}
+                ]
+            }
+        })
+    };
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "config": dns_dialed_cfg("DIRECT"),
+            "isProfile": true,
+            "manualGroups": [
+                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
+            ]
+        }),
+        "dns:possible",
+    );
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "config": dns_dialed_cfg("p1"),
+            "isProfile": true,
+            "manualGroups": [
+                {"name": "CHOICE", "options": ["p1", "hop"], "selected": "p1"}
+            ]
+        }),
+        "",
+    );
+
+    // Sibling: cyclic inactive loopback through dialer terminates cleanly without false Direct.
+    let cyclic = make_dialed_loopback("p1", "helper");
+    check(&profile(cyclic, None), "");
+}
+
+#[test]
+fn prepared_config_rejects_malformed_structure_and_duplicate_folded_keys() {
+    // Finding 2 (P1): malformed prepared configs without policyManifest must be rejected for both
+    // `config` and `configUtf8`, never returning OK with empty sources.
+    let invalid_configs: Vec<Value> = vec![
+        // Reported structurally invalid config:
+        json!({"outbounds": false, "inbounds": 1}),
+        // Reported duplicate case-folded keys:
+        json!({
+            "inbounds": [{"tag": "in"}],
+            "outbounds": [{"tag": "elarni-direct", "protocol": "blackhole", "Protocol": "freedom"}]
+        }),
+        // Missing / empty outbounds and missing outbound/inbound tags:
+        json!({}),
+        json!({"inbounds": [{"tag": "in"}], "outbounds": []}),
+        json!({"inbounds": [{"tag": "in"}], "outbounds": [{"protocol": "freedom"}]}),
+        json!({"inbounds": [{}], "outbounds": [{"tag": "d", "protocol": "freedom"}]}),
+        // Non-canonical structural keys:
+        json!({"Outbounds": [{"tag": "d", "protocol": "freedom"}], "inbounds": [{"tag": "in"}]}),
+        json!({"outbounds": [{"tag": "d", "Protocol": "freedom"}], "inbounds": [{"tag": "in"}]}),
+        json!({
+            "outbounds": [{"tag": "d", "protocol": "freedom"}],
+            "inbounds": [{"tag": "in"}],
+            "Routing": {"rules": []}
+        }),
+        json!({
+            "outbounds": [{"tag": "d", "protocol": "freedom"}],
+            "inbounds": [{"tag": "in"}],
+            "routing": {"Rules": []}
+        }),
+        json!({
+            "outbounds": [{
+                "tag": "d",
+                "protocol": "freedom",
+                "streamSettings": {"sockopt": {"DialerProxy": "x"}}
+            }],
+            "inbounds": [{"tag": "in"}]
+        }),
+        // Duplicate outbound / balancer tags:
+        json!({
+            "outbounds": [
+                {"tag": "dup", "protocol": "blackhole"},
+                {"tag": "dup", "protocol": "freedom"}
+            ]
+        }),
+        json!({
+            "outbounds": [{"tag": "p", "protocol": "blackhole"}],
+            "routing": {
+                "balancers": [
+                    {"tag": "b", "selector": ["p"]},
+                    {"tag": "b", "selector": ["p"]}
+                ]
+            }
+        }),
+        // Malformed routing / balancer / dns / elarniRuleSets types:
+        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "routing": false}),
+        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "routing": {"rules": 1}}),
+        json!({
+            "outbounds": [{"tag": "p", "protocol": "blackhole"}],
+            "routing": {"balancers": [{"tag": "b", "selector": 123}]}
+        }),
+        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "dns": []}),
+        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "dns": {"servers": [123]}}),
+        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "dns": {"systemLookup": true}}),
+        json!({"outbounds": [{"tag": "p", "protocol": "blackhole"}], "elarniRuleSets": 1}),
+        json!({
+            "outbounds": [{"tag": "p", "protocol": "blackhole"}],
+            "elarniRuleSets": {"sets": [{"name": "s1", "routing": false}]}
+        }),
+        // Unicode case-fold collision (`ſ` folds to `s`):
+        json!({
+            "inbounds": [{"tag": "in"}],
+            "outbounds": [{"tag": "d", "protocol": "blackhole", "settings": {}, "\u{017f}ettings": {}}]
+        }),
+    ];
+
+    for bad in &invalid_configs {
+        for req in [
+            json!({"policyVersion": ROUTING_POLICY_VERSION, "config": bad}),
+            json!({"policyVersion": ROUTING_POLICY_VERSION, "configUtf8": bad.to_string()}),
+        ] {
+            let (status, resp) = call("directSources", &req);
+            assert_eq!(
+                status, ELARNI_STATUS_INVALID_ARGUMENT,
+                "expected INVALID_ARGUMENT for {req}, got {resp}"
+            );
+            assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
+        }
+    }
+}
+
+#[test]
+fn recovery_backup_manual_alternatives_preserve_reachability_and_provenance() {
+    // Finding 3 (P2): an admitted Recovery backup has (1) unconditional tcp,udp -> proxy followed
+    // by (2) unreachable domain rule -> manual group CHOICE (selected REJECT, inactive DIRECT).
+    // Selecting DIRECT directly returns empty, so selecting REJECT with inactive DIRECT must also
+    // return empty (no false dns:possible or profileOwn:possible).
+    let primary_prof = json!({"outbounds": [node("primary", "a.example.com")]});
+    let make_backup = |selected: &str, shadow_all: bool| {
+        let mut rules = Vec::new();
+        if shadow_all {
+            rules.push(json!({"network": "tcp,udp", "outboundTag": "b-node"}));
+        }
+        rules.push(json!({"domain": ["domain:unreachable.example"], "outboundTag": "CHOICE"}));
+        json!({
+            "outbounds": [
+                node("b-node", "b.example.com"),
+                {"tag": "CHOICE", "protocol": "blackhole", "settings": {}},
+                freedom("DIRECT"),
+                {"tag": "REJECT", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "CHOICE", "type": "select", "options": ["REJECT", "DIRECT"], "selected": selected}
+            ],
+            "routing": {"rules": rules}
+        })
+    };
+
+    // Confirm the backup candidate is actually admitted in compileProfile.
+    let mut v1_unreachable = profile(primary_prof.clone(), Some(routes(json!([]), "proxy")));
+    v1_unreachable["runtime"] = json!({
+        "failoverCandidates": [{"server": make_backup("REJECT", true), "sameRoutes": true}]
+    });
+    let (status, comp) = call("compileProfile", &v1_unreachable);
+    assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
+    assert!(
+        comp["failover"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["candidate"] == json!(0)),
+        "backup candidate must be admitted: {comp}"
+    );
+
+    // Unreachable rule with selected DIRECT vs selected REJECT + inactive DIRECT: both empty (v1 & v2).
+    let mut v1_unreachable_direct = profile(primary_prof.clone(), Some(routes(json!([]), "proxy")));
+    v1_unreachable_direct["runtime"] = json!({
+        "failoverCandidates": [{"server": make_backup("DIRECT", true), "sameRoutes": true}]
+    });
+    check(&v1_unreachable_direct, "");
+    check(&v1_unreachable, "");
+
+    let v2_unreachable = v2_profile_payload(
+        primary_prof.clone(),
+        v2_routes(json!([]), "proxy", &[]),
+        json!({
+            "failoverCandidates": [{"server": make_backup("REJECT", true), "sameRoutes": true}]
+        }),
+    );
+    check_v2(&v2_unreachable, "");
+
+    // When the domain rule IS reachable (not shadowed), only profileOwn:possible is reported
+    // (NO false dns:possible since DNS queries do not match domain:unreachable.example).
+    let mut v1_reachable = profile(primary_prof.clone(), Some(routes(json!([]), "proxy")));
+    v1_reachable["runtime"] = json!({
+        "failoverCandidates": [{"server": make_backup("REJECT", false), "sameRoutes": true}]
+    });
+    check(&v1_reachable, "profileOwn:possible");
+
+    let v2_reachable = v2_profile_payload(
+        primary_prof.clone(),
+        v2_routes(json!([]), "proxy", &[]),
+        json!({
+            "failoverCandidates": [{"server": make_backup("REJECT", false), "sameRoutes": true}]
+        }),
+    );
+    check_v2(&v2_reachable, "profileOwn:possible");
+
+    // Sibling: dead Recovery backup listed in failedOutbounds produces no warning in v2.
+    let (status, comp_reach) = call("compileProfile", &v2_reachable);
+    assert_eq!(status, ELARNI_STATUS_OK, "{comp_reach}");
+    let backup_tag = comp_reach["failover"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["candidate"] == json!(0))
+        .unwrap()["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut v2_dead_backup = v2_reachable.clone();
+    v2_dead_backup["failedOutbounds"] = json!([backup_tag]);
+    check_v2(&v2_dead_backup, "");
+
+    // Sibling: Recovery backup with inactive manual loopback through a dialer preserves both
+    // reachability and Finding 1 dialer propagation (CHOICE selects REJECT so candidate is
+    // admitted rather than refused as choosesAmongServers).
+    let backup_dialed_loopback = |selected: &str, shadow_all: bool| {
+        let mut rules = Vec::new();
+        if shadow_all {
+            rules.push(json!({"network": "tcp,udp", "outboundTag": "b-node"}));
+        }
+        rules.push(json!({"domain": ["domain:hop.example"], "outboundTag": "helper"}));
+        rules
+            .push(json!({"inboundTag": ["hop-in"], "network": "tcp,udp", "outboundTag": "DIRECT"}));
+        json!({
+            "outbounds": [
+                node("b-node", "b.example.com"),
+                {"tag": "CHOICE", "protocol": "blackhole", "settings": {}},
+                {"tag": "REJECT", "protocol": "blackhole", "settings": {}},
+                loopback("hop", "hop-in"),
+                freedom("DIRECT"),
+                {
+                    "tag": "helper",
+                    "protocol": "freedom",
+                    "streamSettings": {"sockopt": {"dialerProxy": "CHOICE"}}
+                }
+            ],
+            "elarniGroups": [
+                {"name": "CHOICE", "type": "select", "options": ["REJECT", "b-node", "hop"], "selected": selected}
+            ],
+            "routing": {"rules": rules}
+        })
+    };
+    let mut v1_bak_hop_reach = profile(primary_prof.clone(), Some(routes(json!([]), "proxy")));
+    v1_bak_hop_reach["runtime"] = json!({
+        "failoverCandidates": [{"server": backup_dialed_loopback("REJECT", false), "sameRoutes": true}]
+    });
+    let (status, comp_hop) = call("compileProfile", &v1_bak_hop_reach);
+    assert_eq!(status, ELARNI_STATUS_OK, "{comp_hop}");
+    assert!(
+        comp_hop["failover"]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["candidate"] == json!(0)),
+        "dialed-loopback backup candidate must be admitted: {comp_hop}"
+    );
+    check(&v1_bak_hop_reach, "profileOwn:possible");
+    let mut v1_bak_hop_shadowed = profile(primary_prof.clone(), Some(routes(json!([]), "proxy")));
+    v1_bak_hop_shadowed["runtime"] = json!({
+        "failoverCandidates": [{"server": backup_dialed_loopback("REJECT", true), "sameRoutes": true}]
+    });
+    check(&v1_bak_hop_shadowed, "");
+    // Unadmitted candidate (selected: b-node -> choosesAmongServers) must not emit warnings.
+    let mut v1_bak_unadmitted = profile(primary_prof.clone(), Some(routes(json!([]), "proxy")));
+    v1_bak_unadmitted["runtime"] = json!({
+        "failoverCandidates": [{"server": backup_dialed_loopback("b-node", false), "sameRoutes": true}]
+    });
+    check(&v1_bak_unadmitted, "");
+
+    // Sibling: failoverServers only installs outbounds[0], never routing.rules; a manual group
+    // only on an unused outbound (not outbounds[0]) must not produce warnings, while one on
+    // outbounds[0] still reports dns:possible profileOwn:possible.
+    let server_unused_group = json!({
+        "outbounds": [
+            node("b-node", "b.example.com"),
+            {"tag": "CHOICE", "protocol": "blackhole", "settings": {}},
+            freedom("DIRECT"),
+            {"tag": "REJECT", "protocol": "blackhole", "settings": {}}
+        ],
+        "elarniGroups": [
+            {"name": "CHOICE", "type": "select", "options": ["REJECT", "DIRECT"], "selected": "REJECT"}
+        ]
+    });
+    let mut v1_srv_clean = profile(primary_prof.clone(), Some(routes(json!([]), "proxy")));
+    v1_srv_clean["runtime"] = json!({"failoverServers": [server_unused_group]});
+    check(&v1_srv_clean, "");
+
+    let server_first_group = json!({
+        "outbounds": [
+            {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+            node("b-node", "b.example.com"),
+            freedom("DIRECT")
+        ],
+        "elarniGroups": [
+            {"name": "PROXY", "type": "select", "options": ["b-node", "DIRECT"], "selected": "b-node"}
+        ]
+    });
+    let mut v1_srv_first = profile(primary_prof, Some(routes(json!([]), "proxy")));
+    v1_srv_first["runtime"] = json!({"failoverServers": [server_first_group]});
+    check(&v1_srv_first, "dns:possible profileOwn:possible");
+}
+
+#[test]
+fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_terminal() {
+    // Finding 4 (P2): on a real compileOutbound config + matching manifest whose sole policy
+    // member is unprepared (baseline empty), manualGroups referencing elarni-policy-block or
+    // reserved helper tags must be rejected, and block_tag must remain strictly terminal even
+    // when ManualAlternatives is passed directly.
+    let pr = v2_policy_runtime(
+        json!([v2_server_slot(0, "m0.example.com")]),
+        json!([{"slot": 0, "strategy": "select", "members": [0], "selected": 0}]),
+    );
+    let compile_req = v2_outbound_payload(
+        v2_routes(
+            json!([v2_rule(
+                "r-grp",
+                0,
+                json!({"kind": "group", "slot": 0}),
+                &["domain:blocked.example"],
+                &[]
+            )]),
+            "proxy",
+            &[],
+        ),
+        json!({"policyRouting": pr}),
+    );
+    let (status, comp) = call("compileOutbound", &compile_req);
+    assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
+    let (status, prep) = call(
+        "prepareConfig",
+        &json!({
+            "configUtf8": comp["configUtf8"],
+            "policyManifest": comp["policyManifest"],
+            "resolved": {"edge.example.com": "198.51.100.1"},
+            "unavailable": ["m0.example.com"],
+            "pin": true
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{prep}");
+    assert_eq!(prep["closedGroups"], json!([0]));
+
+    // Baseline: unprepared sole policy member -> empty.
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "configUtf8": prep["configUtf8"],
+            "policyManifest": prep["policyManifest"],
+        }),
+        "",
+    );
+
+    // Reported attack and siblings: reserved policy / helper tags in manualGroups are rejected.
+    for bad_manual_groups in [
+        json!([{"name": "elarni-policy-block", "options": ["elarni-direct", "elarni-block"], "selected": "elarni-block"}]),
+        json!([{"name": "elarni-block", "options": ["elarni-direct", "elarni-block"], "selected": "elarni-block"}]),
+        json!([{"name": "elarni-proxy", "options": ["elarni-proxy", "elarni-direct"], "selected": "elarni-proxy"}]),
+    ] {
+        for prefix_override in [None, Some("custom-")] {
+            let mut req = json!({
+                "policyVersion": ROUTING_POLICY_VERSION,
+                "configUtf8": prep["configUtf8"],
+                "policyManifest": prep["policyManifest"],
+                "manualGroups": bad_manual_groups,
+            });
+            if let Some(prefix) = prefix_override {
+                req["prefix"] = json!(prefix);
+            }
+            let (status, resp) = call("directSources", &req);
+            assert_eq!(
+                status, ELARNI_STATUS_INVALID_ARGUMENT,
+                "expected INVALID_ARGUMENT for {req}, got {resp}"
+            );
+            assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
+        }
+    }
+
+    // Sibling: case-folded `ELARNI-POLICY-*`, custom `elarniPolicy.blockTag`, and reserved helper
+    // tag smuggled into `options` of a non-reserved provider group name are all rejected.
+    let custom_block_cfg = json!({
+        "inbounds": [{"tag": "in"}],
+        "outbounds": [
+            node("p1", "p1.example.com"),
+            {"tag": "CHOICE", "protocol": "blackhole", "settings": {}},
+            {"tag": "ELARNI-POLICY-BLOCK", "protocol": "blackhole", "settings": {}},
+            {"tag": "custom-block", "protocol": "blackhole", "settings": {}},
+            freedom("DIRECT"),
+            freedom("elarni-direct")
+        ],
+        "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "custom-block"}
+    });
+    for bad_manual_groups in [
+        json!([{"name": "ELARNI-POLICY-BLOCK", "options": ["DIRECT", "ELARNI-POLICY-BLOCK"], "selected": "ELARNI-POLICY-BLOCK"}]),
+        json!([{"name": "custom-block", "options": ["DIRECT", "custom-block"], "selected": "custom-block"}]),
+        json!([{"name": "CHOICE", "options": ["p1", "elarni-direct"], "selected": "p1"}]),
+        json!([{"name": "CHOICE", "options": ["p1", "ELARNI-POLICY-BLOCK"], "selected": "p1"}]),
+    ] {
+        let (status, resp) = call(
+            "directSources",
+            &json!({
+                "policyVersion": ROUTING_POLICY_VERSION,
+                "config": custom_block_cfg,
+                "isProfile": true,
+                "manualGroups": bad_manual_groups,
+            }),
+        );
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected INVALID_ARGUMENT for {bad_manual_groups}, got {resp}"
+        );
+        assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
+    }
+
+    // Defense-in-depth unit test: even if ManualAlternatives is constructed directly in Rust
+    // targeting `elarni-policy-block`, forced blackhole stays strictly terminal -> empty [].
+    let prep_cfg: Value = serde_json::from_str(prep["configUtf8"].as_str().unwrap()).unwrap();
+    let prep_manifest: PolicyManifest =
+        serde_json::from_value(prep["policyManifest"].clone()).unwrap();
+    let files = crate::routing_explain::GeoFiles::default();
+    let lists = crate::routing_explain::ProfileLists::open(&crate::geodata::GEODATA, &files);
+    let mut forged_manual = crate::direct_sources::ManualAlternatives::default();
+    forged_manual.group_alt_tags.insert(
+        prep_manifest.block_tag.clone(),
+        vec!["elarni-direct".into()],
+    );
+    forged_manual
+        .direct_alt_tags
+        .insert(prep_manifest.block_tag.clone());
+    let ctx = DirectSourcesContext {
+        policy_manifest: Some(&prep_manifest),
+        manual_alternatives: forged_manual.clone(),
+        ..DirectSourcesContext::default()
+    };
+    assert_eq!(
+        direct_sources_with_context(&prep_cfg, "elarni-", false, &lists, &ctx),
+        json!([])
+    );
+
+    // Same defense-in-depth when a rule targets `outboundTag: block_tag` directly or a freedom
+    // dials `block_tag`.
+    let direct_block_cfg = json!({
+        "inbounds": [{"tag": "in"}],
+        "outbounds": [
+            node("elarni-proxy", "edge.example.com"),
+            {"tag": "elarni-policy-block", "protocol": "blackhole", "settings": {}},
+            freedom("elarni-direct"),
+            {
+                "tag": "dialer-to-block",
+                "protocol": "freedom",
+                "streamSettings": {"sockopt": {"dialerProxy": "elarni-policy-block"}}
+            }
+        ],
+        "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+        "routing": {
+            "rules": [
+                {"domain": ["domain:a.example"], "outboundTag": "elarni-policy-block"},
+                {"domain": ["domain:b.example"], "outboundTag": "dialer-to-block"},
+                {"network": "tcp,udp", "fallback": true, "outboundTag": "elarni-proxy"}
+            ]
+        }
+    });
+    let ctx_no_manifest = DirectSourcesContext {
+        manual_alternatives: forged_manual,
+        ..DirectSourcesContext::default()
+    };
+    assert_eq!(
+        direct_sources_with_context(
+            &direct_block_cfg,
+            "elarni-",
+            false,
+            &lists,
+            &ctx_no_manifest
+        ),
+        json!([])
+    );
+}
