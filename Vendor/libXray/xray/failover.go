@@ -640,6 +640,9 @@ func (f *failover) probe(parent context.Context, member *failoverMember, priorit
 				if err == nil || heard.Load() {
 					return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
 				}
+				if mapped, nonFailure := ClassifyProbeSchedulerError(err); nonFailure {
+					return ProbeRunResult{Outcome: mapped, Err: err}
+				}
 				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
 			})
 			return res.Outcome

@@ -314,7 +314,8 @@ func TestProbeSchedulerFakeClockThousandQueuedRequestsZeroLeaks(t *testing.T) {
 		}
 		waitCondition(t, 2*time.Second, "batch completion and idle after step", func() bool {
 			st := sched.Stats()
-			return (completed.Load() > prev && st.InFlight == 0) || (completed.Load() == total && st.InFlight == 0)
+			c := completed.Load()
+			return int(c)+st.Queued == total && st.InFlight == 0 && (c > prev || c == total)
 		})
 	}
 	wg.Wait()
@@ -2275,4 +2276,781 @@ func TestProbeSchedulerCoalescedSubscriberTimeoutNeverReceivesFailureEvidenceAnd
 		sched.Stop()
 		assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
 	})
+}
+
+// Regression for Round 2 P0 Finding #1: StopXray MUST NOT deadlock when an in-flight coalescible
+// (BypassCoalesce: false) policy probe running inside scheduler.wg is blocked on HTTP I/O and
+// needs coreServerMu upon cancellation/completion.
+func TestStopXrayDoesNotDeadlockWithInFlightCoalesciblePolicyProbe(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitB := newPolicyHTTPExit(t, "exit-b")
+	freedomTrap := newFailoverServer(t, "freedom")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseProxy := make(chan struct{})
+	var connOnce sync.Once
+	connected := make(chan struct{})
+	var proxyWG sync.WaitGroup
+	proxyWG.Add(1)
+	go func() {
+		defer proxyWG.Done()
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			proxyWG.Add(1)
+			go func(conn net.Conn) {
+				defer proxyWG.Done()
+				defer conn.Close()
+				buf := make([]byte, 1024)
+				_, _ = conn.Read(buf)
+				connOnce.Do(func() { close(connected) })
+				<-releaseProxy
+			}(c)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		select {
+		case <-releaseProxy:
+		default:
+			close(releaseProxy)
+		}
+		proxyWG.Wait()
+	})
+
+	socksPort := freePort(t)
+	proxyPort := ln.Addr().(*net.TCPAddr).Port
+	cfg, manifest := makePolicyFixture(socksPort, proxyPort, exitB.port, freedomTrap.address)
+	startPolicyFixture(t, cfg, manifest)
+
+	probeDone := make(chan ProbeResult, 1)
+	go func() {
+		res, perr := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+			GroupSlot:      0,
+			MemberSlot:     0,
+			TargetURL:      "http://probe.test/hang",
+			ProbeType:      ProbeTypeOrdinary,
+			Priority:       ProbePriorityNormal,
+			NetworkTimeout: 5 * time.Second,
+			BypassCache:    true,
+			BypassCoalesce: false, // runs inside scheduler.wg goroutine!
+		})
+		if perr != nil {
+			t.Errorf("unexpected immediate error from ProbePolicyMember: %v", perr)
+		}
+		probeDone <- res
+	}()
+
+	select {
+	case <-connected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for coalescible policy probe to reach proxy")
+	}
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- StopXray()
+	}()
+
+	select {
+	case serr := <-stopDone:
+		if serr != nil {
+			t.Fatalf("StopXray returned error: %v", serr)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseProxy)
+		t.Fatal("StopXray deadlocked while coalescible policy probe was in flight")
+	}
+
+	select {
+	case res := <-probeDone:
+		if res.Outcome.IsFailureEvidence() {
+			t.Fatalf("in-flight policy probe across StopXray returned failure evidence: %+v", res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ProbePolicyMember did not return promptly after StopXray")
+	}
+}
+
+// Regression for Round 2 P1 Finding #2: PingRunningCore and TransferRunningCore MUST resolve the
+// actual routed outbound via the active router so non-default routed outbounds charge their own
+// hostname/SNI keys for 500 ms spacing and concurrency caps rather than charging the default outbound.
+func TestRunningCoreProbesChargeRoutedNonDefaultOutboundKeys(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	bigBody := bytesRepeat('r', 110_000)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/big", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(bigBody)))
+		_, _ = w.Write(bigBody)
+	})
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendSrv := &http.Server{Handler: mux}
+	go backendSrv.Serve(backendLn)
+	t.Cleanup(func() { _ = backendSrv.Close() })
+	backendAddr := backendLn.Addr().String()
+
+	startConnectProxy := func(hits *atomic.Int32) int {
+		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				hits.Add(1)
+				go func(conn net.Conn) {
+					defer conn.Close()
+					buf := make([]byte, 4096)
+					if _, rerr := conn.Read(buf); rerr != nil {
+						return
+					}
+					up, derr := net.Dial("tcp", backendAddr)
+					if derr != nil {
+						return
+					}
+					defer up.Close()
+					_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						b := make([]byte, 4096)
+						for {
+							n, rerr := conn.Read(b)
+							if n > 0 {
+								if _, werr := up.Write(b[:n]); werr != nil {
+									return
+								}
+							}
+							if rerr != nil {
+								return
+							}
+						}
+					}()
+					b2 := make([]byte, 32*1024)
+					for {
+						n, rerr := up.Read(b2)
+						if n > 0 {
+							if _, werr := conn.Write(b2[:n]); werr != nil {
+								break
+							}
+						}
+						if rerr != nil {
+							break
+						}
+					}
+					_ = conn.Close()
+					<-done
+				}(c)
+			}
+		}()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+
+	var defaultHits, routedHits atomic.Int32
+	defaultPort := startConnectProxy(&defaultHits)
+	routedPort := startConnectProxy(&routedHits)
+
+	cfgRaw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"dns": map[string]any{
+			"hosts": map[string]any{
+				"default-proxy.local": "127.0.0.1",
+				"routed-proxy.local":  "127.0.0.1",
+			},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"rules": []any{
+				map[string]any{
+					"type":        "field",
+					"domain":      []string{"full:routed.target.test"},
+					"outboundTag": "ob-routed",
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "ob-default",
+				"protocol": "http",
+				"settings": map[string]any{"address": "default-proxy.local", "port": defaultPort},
+				"streamSettings": map[string]any{
+					"network":     "tcp",
+					"security":    "none",
+					"tlsSettings": map[string]any{"serverName": "default-sni.example"},
+					"sockopt":     map[string]any{"domainStrategy": "UseIP"},
+				},
+			},
+			map[string]any{
+				"tag":      "ob-routed",
+				"protocol": "http",
+				"settings": map[string]any{"address": "routed-proxy.local", "port": routedPort},
+				"streamSettings": map[string]any{
+					"network":     "tcp",
+					"security":    "none",
+					"tlsSettings": map[string]any{"serverName": "routed-sni.example"},
+					"sockopt":     map[string]any{"domainStrategy": "UseIP"},
+				},
+			},
+		},
+	})
+	if err := RunXrayFromJSON(string(cfgRaw)); err != nil {
+		t.Fatal(err)
+	}
+
+	sched := ActiveProbeScheduler()
+	sessID := ActiveCoreSessionID()
+	netGen := sched.NetworkGeneration()
+
+	// 1. PingRunningCore routes to ob-routed -> must charge ob-routed's hostname & SNI (NOT ob-default).
+	if _, _, err := PingRunningCore(context.Background(), 2, "http://routed.target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
+		t.Fatalf("PingRunningCore failed: %v", err)
+	}
+	if routedHits.Load() == 0 || defaultHits.Load() != 0 {
+		t.Fatalf("unexpected proxy routing: routedHits=%d defaultHits=%d", routedHits.Load(), defaultHits.Load())
+	}
+
+	// Short-wait scheduler probes on routed-sni.example and routed-proxy.local MUST hit queue timeout (500ms spacing enforced!).
+	for _, key := range []string{"routed-sni.example", "routed-proxy.local"} {
+		resRouted := sched.Run(context.Background(), ProbeRequest{
+			Keys:           []string{key},
+			MaxQueueWait:   10 * time.Millisecond,
+			BypassCache:    true,
+			BypassCoalesce: true,
+		}, func(context.Context, ProbeAdmission) ProbeRunResult {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+		if resRouted.Outcome != ProbeOutcomeQueueTimeout {
+			t.Fatalf("short-wait probe on %s = %+v, want ProbeOutcomeQueueTimeout", key, resRouted)
+		}
+	}
+
+	// Short-wait scheduler probe on default-sni.example MUST NOT be falsely blocked!
+	resDefault := sched.Run(context.Background(), ProbeRequest{
+		Keys:           []string{"default-sni.example"},
+		MaxQueueWait:   10 * time.Millisecond,
+		BypassCache:    true,
+		BypassCoalesce: true,
+	}, func(context.Context, ProbeAdmission) ProbeRunResult {
+		return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+	})
+	if resDefault.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("short-wait probe on default-sni.example was falsely blocked: %+v", resDefault)
+	}
+
+	// 2. TransferRunningCore immediately after PingRunningCore must wait >= 500ms on ob-routed's keys.
+	t0 := time.Now()
+	trRes, err := TransferRunningCore(context.Background(), "http://routed.target.test/big", nodep.TransferLimits{
+		Total: 2 * time.Second, Idle: 500 * time.Millisecond, Pass: 96_000,
+	})
+	elapsed := time.Since(t0)
+	if err != nil || trRes.Verdict != nodep.TransferOK || trRes.Bytes < 96_000 {
+		t.Fatalf("TransferRunningCore = (%+v, %v), want ok", trRes, err)
+	}
+	if elapsed < 400*time.Millisecond {
+		t.Fatalf("TransferRunningCore bypassed 500ms spacing on ob-routed: elapsed=%v", elapsed)
+	}
+
+	// 3. Fill MaxPerKeyConcurrency (2) on ob-routed via ReserveProbeStart -> PingRunningCore MUST queue!
+	ttl := int64(5000)
+	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-routed"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p1: %v", err)
+	}
+	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-routed"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p2: %v", err)
+	}
+
+	pingDone := make(chan error, 1)
+	go func() {
+		_, _, perr := PingRunningCore(context.Background(), 2, "http://routed.target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
+		pingDone <- perr
+	}()
+	waitCondition(t, 2*time.Second, "PingRunningCore queued behind ob-routed concurrency cap", func() bool {
+		return sched.Stats().Queued == 1
+	})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p1.PermitID})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p2.PermitID})
+	if perr := <-pingDone; perr != nil {
+		t.Fatalf("PingRunningCore after releasing ob-routed permits failed: %v", perr)
+	}
+}
+
+// Regression for Round 2 P1 Finding #3 (scheduler side): multiple physical dials within one
+// admission MUST enforce full >= 500 ms spacing across ALL original hostname/SNI and IP keys.
+func TestProbeSchedulerSubsequentPhysicalDialsInOneAdmissionRespect500msSpacing(t *testing.T) {
+	beforeGoroutines := baselineGoroutines()
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-multi-dial",
+		MaxGlobalConcurrency: 4,
+		MaxPerKeyConcurrency: 2,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+
+	dialTimes := make(chan time.Duration, 3)
+	done1 := make(chan ProbeResult, 1)
+	go func() {
+		done1 <- sched.Run(context.Background(), ProbeRequest{
+			Keys:           []string{"origin.example", "shared-sni.example"},
+			TrackDialStart: true,
+			BypassCoalesce: true,
+		}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+			// Dial 1 (IP1) starts immediately at t=0.
+			if err := adm.MarkDialStart(ctx, "198.51.100.1:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			dialTimes <- clock.Now().Sub(baseTime)
+			// Dial 2 (IP2, different IP, same admission) MUST wait full 500ms due to origin/SNI spacing!
+			if err := adm.MarkDialStart(ctx, "198.51.100.2:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			dialTimes <- clock.Now().Sub(baseTime)
+			// Dial 3 (IP1 again, same admission) MUST wait another full 500ms!
+			if err := adm.MarkDialStart(ctx, "198.51.100.1:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			dialTimes <- clock.Now().Sub(baseTime)
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+
+	if got := <-dialTimes; got != 0 {
+		t.Fatalf("dial 1 started at %v, want 0", got)
+	}
+	waitCondition(t, 2*time.Second, "dial 2 queued in dynamicWaiters", func() bool {
+		sched.mu.Lock()
+		n := len(sched.dynamicWaiters)
+		sched.mu.Unlock()
+		return n == 1
+	})
+	clock.Advance(499 * time.Millisecond)
+	select {
+	case at := <-dialTimes:
+		t.Fatalf("dial 2 started prematurely at %v", at)
+	default:
+	}
+	clock.Advance(1 * time.Millisecond)
+	if got := <-dialTimes; got != 500*time.Millisecond {
+		t.Fatalf("dial 2 started at %v, want 500ms", got)
+	}
+	waitCondition(t, 2*time.Second, "dial 3 queued in dynamicWaiters", func() bool {
+		sched.mu.Lock()
+		n := len(sched.dynamicWaiters)
+		sched.mu.Unlock()
+		return n == 1
+	})
+	clock.Advance(499 * time.Millisecond)
+	select {
+	case at := <-dialTimes:
+		t.Fatalf("dial 3 started prematurely at %v", at)
+	default:
+	}
+	clock.Advance(1 * time.Millisecond)
+	if got := <-dialTimes; got != 1000*time.Millisecond {
+		t.Fatalf("dial 3 started at %v, want 1000ms", got)
+	}
+	if r1 := <-done1; r1.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("probe 1 = %+v, want Success", r1)
+	}
+
+	// Next probe on shared-sni.example MUST wait 500ms after Dial 3 (at t=1500ms).
+	p2Dialed := make(chan time.Duration, 1)
+	done2 := make(chan ProbeResult, 1)
+	go func() {
+		done2 <- sched.Run(context.Background(), ProbeRequest{
+			Keys:           []string{"shared-sni.example"},
+			TrackDialStart: true,
+			BypassCoalesce: true,
+		}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+			if err := adm.MarkDialStart(ctx, "198.51.100.3:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			p2Dialed <- clock.Now().Sub(baseTime)
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	waitCondition(t, 2*time.Second, "probe 2 queued after dial 3", func() bool { return sched.Stats().Queued == 1 })
+	clock.Advance(500 * time.Millisecond)
+	if got := <-p2Dialed; got != 1500*time.Millisecond {
+		t.Fatalf("probe 2 dialed at %v, want 1500ms", got)
+	}
+	if r2 := <-done2; r2.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("probe 2 = %+v, want Success", r2)
+	}
+	sched.Stop()
+	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+}
+
+// Regression for Round 2 P1 Finding #4: simultaneous dynamic IP swap A(learned=X)->Y and
+// B(learned=Y)->X MUST NOT deadlock, and any scheduling wait abort inside MarkDialStart
+// MUST classify as non-failure (never server failure evidence).
+func TestProbeSchedulerDynamicIPSwapDoesNotDeadlockAndAbortIsNonFailure(t *testing.T) {
+	t.Run("simultaneous_learned_ip_swap_completes_without_deadlock", func(t *testing.T) {
+		beforeGoroutines := baselineGoroutines()
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clock := newFakeProbeClock(baseTime)
+		sched := NewProbeScheduler(ProbeSchedulerOptions{
+			SessionID:            "sess-ip-swap",
+			MaxGlobalConcurrency: 4,
+			MaxPerKeyConcurrency: 1,
+			MinKeySpacing:        DefaultProbeKeySpacing,
+			Clock:                clock,
+		})
+		sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "tag-a", Keys: []string{"host-a.example"}})
+		sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "tag-b", Keys: []string{"host-b.example"}})
+
+		// Warm up: tag-a learns X (198.51.100.1), tag-b learns Y (198.51.100.2).
+		warm := func(tag, host, ip string) {
+			res := sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{host}, OutboundTag: tag, TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				if err := adm.MarkDialStart(ctx, ip+":443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+			if res.Outcome != ProbeOutcomeSuccess {
+				t.Fatalf("warm %s failed: %+v", tag, res)
+			}
+		}
+		warm("tag-a", "host-a.example", "198.51.100.1")
+		warm("tag-b", "host-b.example", "198.51.100.2")
+		clock.Advance(DefaultProbeKeySpacing)
+
+		// Now BOTH enter fn simultaneously (holding speculative X and Y with pendingDialByKey),
+		// then swap IPs: A -> Y and B -> X!
+		enteredA := make(chan struct{})
+		enteredB := make(chan struct{})
+		goSwap := make(chan struct{})
+		doneA := make(chan ProbeResult, 1)
+		doneB := make(chan ProbeResult, 1)
+
+		go func() {
+			doneA <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"host-a.example"}, OutboundTag: "tag-a", NetworkTimeout: 3 * time.Second,
+				TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				close(enteredA)
+				<-goSwap
+				if err := adm.MarkDialStart(ctx, "198.51.100.2:443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		go func() {
+			doneB <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"host-b.example"}, OutboundTag: "tag-b", NetworkTimeout: 3 * time.Second,
+				TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				close(enteredB)
+				<-goSwap
+				if err := adm.MarkDialStart(ctx, "198.51.100.1:443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+
+		<-enteredA
+		<-enteredB
+		close(goSwap)
+
+		select {
+		case rA := <-doneA:
+			if rA.Outcome != ProbeOutcomeSuccess {
+				t.Fatalf("swapped probe A = %+v, want Success without deadlock", rA)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("swapped probe A deadlocked waiting on learned IP Y")
+		}
+		select {
+		case rB := <-doneB:
+			if rB.Outcome != ProbeOutcomeSuccess {
+				t.Fatalf("swapped probe B = %+v, want Success without deadlock", rB)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("swapped probe B deadlocked waiting on learned IP X")
+		}
+		sched.Stop()
+		assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+	})
+
+	t.Run("dial_observer_wait_abort_classified_as_non_failure", func(t *testing.T) {
+		beforeGoroutines := baselineGoroutines()
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clock := newFakeProbeClock(baseTime)
+		sched := NewProbeScheduler(ProbeSchedulerOptions{
+			SessionID:            "sess-obs-abort",
+			MaxGlobalConcurrency: 4,
+			MaxPerKeyConcurrency: 1,
+			MinKeySpacing:        DefaultProbeKeySpacing,
+			Clock:                clock,
+		})
+
+		holdStarted := make(chan struct{})
+		releaseHold := make(chan struct{})
+		holdDone := make(chan ProbeResult, 1)
+		go func() {
+			holdDone <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"holder.example"}, TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				if err := adm.MarkDialStart(ctx, "198.51.100.9:443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				close(holdStarted)
+				<-releaseHold
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		<-holdStarted
+
+		p2Done := make(chan ProbeResult, 1)
+		go func() {
+			p2Done <- sched.Run(context.Background(), ProbeRequest{
+				Keys:           []string{"waiter.example"},
+				NetworkTimeout: 300 * time.Millisecond,
+				TrackDialStart: true,
+				BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				if err := adm.MarkDialStart(ctx, "198.51.100.9:443"); err != nil {
+					// Simulate a transport returning a generic error wrapping/dropping observer abort.
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: errors.New("generic dial failure")}
+				}
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		waitCondition(t, 2*time.Second, "probe 2 waiting in dynamicWaiters", func() bool {
+			sched.mu.Lock()
+			n := len(sched.dynamicWaiters)
+			sched.mu.Unlock()
+			return n == 1
+		})
+
+		clock.Advance(300 * time.Millisecond)
+		r2 := <-p2Done
+		if r2.Outcome != ProbeOutcomeQueueTimeout || r2.Outcome.IsFailureEvidence() || !errors.Is(r2.Err, ErrProbeQueueTimeout) {
+			t.Fatalf("observer wait timeout probe = %+v (failure=%v), want non-failure ProbeOutcomeQueueTimeout", r2, r2.Outcome.IsFailureEvidence())
+		}
+		close(releaseHold)
+		<-holdDone
+		sched.Stop()
+		assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+	})
+}
+
+// Regression for Round 2 P1 Finding #5: a queued ReserveProbeStart whose target is removed by
+// ReloadRoutingWithPolicy while waiting MUST fail cleanly and immediately release its permit slot.
+func TestReserveProbeStartRejectsAndReleasesQueuedPermitAfterReloadRemovesTarget(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-a")
+	exitB := newPolicyHTTPExit(t, "exit-b")
+	freedomTrap := newFailoverServer(t, "freedom")
+	socksPort := freePort(t)
+
+	buildFixture := func(rev uint64, aPrepared bool) (map[string]any, map[string]any) {
+		cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
+		cfg["elarniPolicy"].(map[string]any)["revision"] = rev
+		manifest["revision"] = rev
+		if !aPrepared {
+			rawObs := cfg["outbounds"].([]any)
+			filteredObs := make([]any, 0, len(rawObs))
+			for _, rawOb := range rawObs {
+				if rawOb.(map[string]any)["tag"] == "elarni-policy-client-a" {
+					continue
+				}
+				filteredObs = append(filteredObs, rawOb)
+			}
+			cfg["outbounds"] = filteredObs
+			for _, rawG := range manifest["groups"].([]any) {
+				g := rawG.(map[string]any)
+				if sel, ok := g["selected"]; ok && sel == 0 {
+					g["selected"] = 1
+				}
+				for _, rawM := range g["members"].([]any) {
+					m := rawM.(map[string]any)
+					if m["tag"] == "elarni-policy-client-a" {
+						m["prepared"] = false
+					}
+				}
+			}
+			rawOwners := manifest["owners"].([]any)
+			filteredOwners := make([]any, 0, len(rawOwners))
+			for _, rawO := range rawOwners {
+				if rawO.(map[string]any)["tag"] == "elarni-policy-client-a" {
+					continue
+				}
+				filteredOwners = append(filteredOwners, rawO)
+			}
+			manifest["owners"] = filteredOwners
+		}
+		return cfg, manifest
+	}
+
+	cfg1, manifest1 := buildFixture(50, true)
+	_, snap1 := startPolicyFixture(t, cfg1, manifest1)
+	sessID := snap1.Session
+	sched := ActiveProbeScheduler()
+	netGen := sched.NetworkGeneration()
+	g0, m0 := 0, 0
+	ttl := int64(5000)
+
+	// Fill MaxPerKeyConcurrency (2) on member 0.
+	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p1: %v", err)
+	}
+	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p2: %v", err)
+	}
+
+	// Queue 3rd reservation on (group=0, member=0).
+	type reserveRes struct {
+		resp ProbeReserveResponse
+		err  error
+	}
+	p3Ch := make(chan reserveRes, 1)
+	go func() {
+		r, e := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+			Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+		})
+		p3Ch <- reserveRes{r, e}
+	}()
+	waitCondition(t, 2*time.Second, "3rd ReserveProbeStart queued before reload", func() bool {
+		return sched.Stats().Queued == 1
+	})
+
+	// Reload removing member 0 while the 3rd permit is queued!
+	cfg2, manifest2 := buildFixture(51, false)
+	cfg2Raw, _ := json.Marshal(cfg2)
+	manifest2["configDigest"] = policySHA256(string(cfg2Raw))
+	manifest2Raw, _ := json.Marshal(manifest2)
+	if _, err := ReloadRoutingWithPolicy(string(cfg2Raw), manifest2Raw, sessID, 50); err != nil {
+		t.Fatalf("ReloadRoutingWithPolicy failed: %v", err)
+	}
+
+	// Release p1 and p2 -> p3 gets admitted, re-validates, MUST reject and immediately release its slot!
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p1.PermitID})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p2.PermitID})
+
+	got := <-p3Ch
+	if got.err == nil || (!errors.Is(got.err, ErrPolicyMemberUnavailable) && !errors.Is(got.err, ErrPolicySessionChanged)) {
+		t.Fatalf("queued ReserveProbeStart after reload removed target = (%+v, %v), want ErrPolicyMemberUnavailable/ErrPolicySessionChanged", got.resp, got.err)
+	}
+	if st := sched.Stats(); st.ActivePermits != 0 || st.InFlight != 0 {
+		t.Fatalf("leaked permit/slot after post-queue revalidation rejection: %+v", st)
+	}
+}
+
+// Regression for Round 2 P1 Finding #6: a coalesced follower blocked inside OnAdmitted whose
+// context cancels while the leader completes with failure MUST strictly receive
+// ProbeOutcomeCancelled (IsFailureEvidence() == false) once OnAdmitted returns.
+func TestProbeSchedulerCancelledCoalescedFollowerInOnAdmittedNeverReceivesFailureEvidence(t *testing.T) {
+	beforeGoroutines := baselineGoroutines()
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-cancel-onadmitted",
+		MaxGlobalConcurrency: 4,
+		MaxPerKeyConcurrency: 2,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+
+	for iter := range 30 {
+		compat := ProbeCompatibility{
+			EffectiveServerIdentity: fmt.Sprintf("id-onadm-%d", iter),
+			DNSView:                 "dns",
+			Transport:               "vless|tcp|tls",
+			ProbeTarget:             "http://probe.test/",
+			ProbeType:               ProbeTypeOrdinary,
+		}
+		leaderStarted := make(chan struct{})
+		releaseLeader := make(chan struct{})
+		leaderDone := make(chan ProbeResult, 1)
+
+		go func() {
+			leaderDone <- sched.Run(context.Background(), ProbeRequest{
+				Keys:   []string{"onadm.example"},
+				Compat: compat,
+			}, func(context.Context, ProbeAdmission) ProbeRunResult {
+				close(leaderStarted)
+				<-releaseLeader
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: errors.New("leader failed")}
+			})
+		}()
+		<-leaderStarted
+
+		inOnAdmitted := make(chan struct{})
+		releaseOnAdmitted := make(chan struct{})
+		followerCtx, followerCancel := context.WithCancel(context.Background())
+		followerDone := make(chan ProbeResult, 1)
+
+		go func() {
+			followerDone <- sched.Run(followerCtx, ProbeRequest{
+				Keys:   []string{"onadm.example"},
+				Compat: compat,
+				OnAdmitted: func(ProbeAdmission) {
+					close(inOnAdmitted)
+					<-releaseOnAdmitted
+				},
+			}, func(context.Context, ProbeAdmission) ProbeRunResult {
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		<-inOnAdmitted
+
+		// Cancel follower context, let leader finish with failure (closing sub.notifyCh),
+		// THEN let OnAdmitted return so both sub.notifyCh and followerCtx.Done() are ready!
+		followerCancel()
+		close(releaseLeader)
+		if lRes := <-leaderDone; lRes.Outcome != ProbeOutcomeFailed {
+			t.Fatalf("iter %d leader = %+v, want Failed", iter, lRes)
+		}
+		close(releaseOnAdmitted)
+
+		fRes := <-followerDone
+		if fRes.Outcome != ProbeOutcomeCancelled || fRes.Outcome.IsFailureEvidence() || !errors.Is(fRes.Err, ErrProbeCancelled) {
+			t.Fatalf("iter %d cancelled follower after OnAdmitted received %+v (failure=%v), want ProbeOutcomeCancelled", iter, fRes, fRes.Outcome.IsFailureEvidence())
+		}
+		sched.mu.Lock()
+		activeSubs := sched.activeSubscribers
+		sched.mu.Unlock()
+		if activeSubs != 0 || sched.Stats().InFlight != 0 {
+			t.Fatalf("iter %d leaked subscriber/slot: activeSubscribers=%d stats=%+v", iter, activeSubs, sched.Stats())
+		}
+		clock.Advance(DefaultProbeKeySpacing)
+	}
+	sched.Stop()
+	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
 }

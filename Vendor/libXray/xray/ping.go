@@ -15,7 +15,9 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // PingRunningCore checks a target through the running core's routing and shared ProbeScheduler,
@@ -134,24 +136,23 @@ func runningCoreProbeContext(rawURL string) (*core.Instance, *ProbeScheduler, st
 	server := coreServer
 	sched := coreProbeScheduler
 	cfg := runningConfig
-	f := coreFailover
 	if server == nil || !server.IsHealthy() || sched == nil {
 		coreServerMu.Unlock()
 		return nil, nil, "", nil, errors.New("not_connected")
-	}
-	outboundTag := ""
-	if routes, ok := server.GetFeature(routing.RouterType()).(*router.Router); ok && routes != nil {
-		if _, _, _, memberTag := routes.Selected(); memberTag != "" {
-			outboundTag = memberTag
-		}
-	}
-	if outboundTag == "" && f != nil && len(f.spec.Members) > 0 {
-		outboundTag = f.spec.Members[0]
 	}
 	coreServerMu.Unlock()
 
 	if cfg != "" {
 		sched.UpdateConfigDescriptors(cfg)
+	}
+
+	outboundTag := resolveRunningCoreRoutedOutbound(server, rawURL)
+	if outboundTag == "" {
+		if manager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && manager != nil {
+			if def := manager.GetDefaultHandler(); def != nil && def.Tag() != "" {
+				outboundTag = def.Tag()
+			}
+		}
 	}
 	if outboundTag == "" {
 		outboundTag = sched.PrimaryOutboundTag()
@@ -170,7 +171,7 @@ func runningCoreProbeContext(rawURL string) (*core.Instance, *ProbeScheduler, st
 			}
 		}
 	}
-	// When the active outbound is direct/freedom (no remote server host/SNI/IP keys of its own),
+	// When the routed outbound is direct/freedom (no remote server host/SNI/IP keys of its own),
 	// include the target URL's normalized hostname so direct probes still share spacing and caps.
 	if !hasRemoteServerKeys {
 		if parsed, err := url.Parse(rawURL); err == nil {
@@ -180,6 +181,49 @@ func runningCoreProbeContext(rawURL string) (*core.Instance, *ProbeScheduler, st
 		}
 	}
 	return server, sched, outboundTag, keys, nil
+}
+
+// resolveRunningCoreRoutedOutbound asks the active router which outbound handler core.Dial will
+// route rawURL to (resolving fixed rules, policy balancers, and Recovery balancers without firing
+// rule webhooks), so running-core probes charge the actual target outbound's hostname/SNI/IP keys.
+func resolveRunningCoreRoutedOutbound(server *core.Instance, rawURL string) string {
+	if server == nil {
+		return ""
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return ""
+	}
+	portStr := parsed.Port()
+	if portStr == "" {
+		if strings.EqualFold(parsed.Scheme, "https") {
+			portStr = "443"
+		} else {
+			portStr = "80"
+		}
+	}
+	dest, err := xnet.ParseDestination("tcp:" + net.JoinHostPort(host, portStr))
+	if err != nil || !dest.IsValid() {
+		return ""
+	}
+	routes, ok := server.GetFeature(routing.RouterType()).(*router.Router)
+	if !ok || routes == nil {
+		return ""
+	}
+	routeCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{
+		Target:         dest,
+		OriginalTarget: dest,
+	}})
+	routeCtx = session.ContextWithContent(routeCtx, new(session.Content))
+	route, err := routes.MatchRoute(routing_session.AsRoutingContext(routeCtx))
+	if err != nil || route == nil {
+		return ""
+	}
+	return route.GetOutboundTag()
 }
 
 // runningCoreScheduledClient dials through the running core with probe isolation and physical

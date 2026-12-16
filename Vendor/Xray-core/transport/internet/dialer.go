@@ -424,6 +424,10 @@ func dialSource(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 	return src, strategy
 }
 
+func isScheduledProbe(ctx context.Context) bool {
+	return session.IsProbe(ctx) || session.ProbeDialObserverFromContext(ctx) != nil
+}
+
 // DialSystem calls system dialer to create a network connection.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	src, finalStrategy := dialSource(ctx, dest, sockopt)
@@ -445,6 +449,16 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 			if sockopt.DomainStrategy.ForceIP() {
 				return nil, err
 			}
+		} else if isScheduledProbe(ctx) {
+			chosen := ips[dice.Roll(len(ips))]
+			if sockopt.HappyEyeballs != nil {
+				ordered := sortIPs(ips, sockopt.HappyEyeballs.PrioritizeIpv6, sockopt.HappyEyeballs.Interleave)
+				if len(ordered) > 0 {
+					chosen = ordered[0]
+				}
+			}
+			dest.Address = net.IPAddress(chosen)
+			errors.LogInfo(ctx, "replace destination with "+dest.String())
 		} else if sockopt.HappyEyeballs == nil || sockopt.HappyEyeballs.TryDelayMs == 0 || sockopt.HappyEyeballs.MaxConcurrentTry == 0 || len(ips) < 2 || len(sockopt.DialerProxy) > 0 || dest.Network != net.Network_TCP {
 			dest.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 			errors.LogInfo(ctx, "replace destination with "+dest.String())

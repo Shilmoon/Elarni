@@ -228,6 +228,9 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		KeepAlive:       keepAlive,
 		KeepAliveConfig: keepAliveConfig,
 	}
+	if isScheduledProbe(ctx) {
+		dialer.FallbackDelay = -1
+	}
 
 	probeDialObserver := session.ProbeDialObserverFromContext(ctx)
 	if sockopt != nil || len(Controllers) > 0 || RequiredSocketController != nil || probeDialObserver != nil {

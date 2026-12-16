@@ -276,6 +276,9 @@ func DialUDPCandidates[T any](ctx context.Context, dest net.Destination, candida
 	if len(candidates) == 0 {
 		return zero, errors.New("no address for ", dest.Address)
 	}
+	if isScheduledProbe(ctx) && len(candidates) > 1 {
+		candidates = candidates[:1]
+	}
 	generation := udpGeneration()
 	raceCtx, cancel := context.WithTimeout(ctx, budget) // capped at ctx's own deadline
 	defer cancel()

@@ -22,6 +22,10 @@ import (
 )
 
 var (
+	// coreLifecycleMu serializes core startup and teardown so StopXray() can drop coreServerMu
+	// before calling selector.stop(), scheduler.Stop(), and server.Close() without racing a
+	// concurrent RunXrayFromJSON or deadlocking callbacks that acquire coreServerMu.
+	coreLifecycleMu    sync.Mutex
 	coreServerMu       sync.Mutex
 	coreServer         *core.Instance
 	coreSessionID      string
@@ -194,9 +198,13 @@ func RunXrayFromJSONWithPolicy(configJSON string, manifestRaw json.RawMessage) e
 }
 
 func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest bool) error {
+	coreLifecycleMu.Lock()
+	defer coreLifecycleMu.Unlock()
+
 	coreServerMu.Lock()
-	defer coreServerMu.Unlock()
-	if coreServer != nil {
+	alreadyRunning := coreServer != nil
+	coreServerMu.Unlock()
+	if alreadyRunning {
 		return ErrAlreadyRunning
 	}
 
@@ -219,13 +227,17 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 	pathUnsub := internet.OnSocketPathChange(func() {
 		scheduler.SyncNetworkGeneration(internet.PathGeneration())
 	})
+	rules, rest := perAppGate(configJSON)
+
+	coreServerMu.Lock()
 	coreServer, coreRuleSets, corePolicy = server, sets, policy
 	coreSessionID, coreProbeScheduler, coreProbePathUnsub = sessionID, scheduler, pathUnsub
 	// A tun that is gone ends the core for the apps: they are told rather than left to ask.
 	server.OnInboundFailure(coreChanged)
 	runningConfig = configJSON
-	tunnelRules, tunnelRest = perAppGate(configJSON)
+	tunnelRules, tunnelRest = rules, rest
 	keptOpened = nil
+	coreServerMu.Unlock()
 
 	debug.FreeOSMemory()
 	return nil
@@ -264,30 +276,39 @@ func GetXrayState() bool {
 
 // Stop Xray instance.
 func StopXray() error {
+	coreLifecycleMu.Lock()
+	defer coreLifecycleMu.Unlock()
+
 	coreServerMu.Lock()
-	defer coreServerMu.Unlock()
-	if coreServer != nil {
-		// The selector's loop takes no lock of this file, so it is waited for here.
-		selector := coreFailover
-		coreFailover = nil
-		scheduler := coreProbeScheduler
-		pathUnsub := coreProbePathUnsub
-		coreProbeScheduler, coreProbePathUnsub, coreSessionID = nil, nil, ""
-		if pathUnsub != nil {
-			pathUnsub()
-		}
-		selector.stop()
-		scheduler.Stop()
-		err := coreServer.Close()
-		// What the core held is given back now: a change of server that is a restart builds the next
-		// core in this process, and on the iPhone the two together were the peak of the change. The
-		// system dialer held the core until the next one started.
-		coreServer.ForgetSystemDialer()
-		coreServer, coreRuleSets, corePolicy, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, nil, "", nil
-		debug.FreeOSMemory()
-		if err != nil {
-			return err
-		}
+	if coreServer == nil {
+		coreServerMu.Unlock()
+		return nil
+	}
+	server := coreServer
+	selector := coreFailover
+	scheduler := coreProbeScheduler
+	pathUnsub := coreProbePathUnsub
+	coreFailover = nil
+	coreProbeScheduler, coreProbePathUnsub, coreSessionID = nil, nil, ""
+	coreServer, coreRuleSets, corePolicy, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, nil, "", nil
+	coreServerMu.Unlock()
+
+	// Stop background workers and close the core AFTER releasing coreServerMu so in-flight
+	// scheduler-owned probe callbacks (e.g., coalescible policy probes re-validating under
+	// coreServerMu) observe coreServer == nil and exit promptly without AB-BA deadlock.
+	if pathUnsub != nil {
+		pathUnsub()
+	}
+	selector.stop()
+	scheduler.Stop()
+	err := server.Close()
+	// What the core held is given back now: a change of server that is a restart builds the next
+	// core in this process, and on the iPhone the two together were the peak of the change. The
+	// system dialer held the core until the next one started.
+	server.ForgetSystemDialer()
+	debug.FreeOSMemory()
+	if err != nil {
+		return err
 	}
 	return nil
 }

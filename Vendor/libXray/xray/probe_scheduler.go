@@ -15,11 +15,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 )
 
@@ -474,20 +476,23 @@ func (q *probeWaitQueue) remove(w *probeWaiter) {
 }
 
 type activeProbeSlot struct {
-	netGen      uint64
-	outboundTag string
-	baseKeys    []string
-	allKeys     []string
-	extraKeys   []string
-	keySet      map[string]struct{}
-	pendingDial bool
-	released    bool
+	netGen         uint64
+	outboundTag    string
+	baseKeys       []string
+	allKeys        []string
+	speculativeSet map[string]struct{}
+	keySet         map[string]struct{}
+	pendingDial    bool
+	dialCount      int
+	released       bool
+	waitAbortErr   error
 }
 
 type dynamicKeyWaiter struct {
-	key   string
-	slot  *activeProbeSlot
-	resCh chan error
+	newKey      string
+	spacingKeys []string
+	slot        *activeProbeSlot
+	resCh       chan error
 }
 
 type probeAdmissionResult struct {
@@ -505,6 +510,7 @@ type probeAdmissionResult struct {
 type probeWaiter struct {
 	priority       ProbePriority
 	keys           []string
+	speculativeIPs []string
 	outboundTag    string
 	trackDialStart bool
 	netGen         uint64
@@ -912,6 +918,17 @@ func (s *ProbeScheduler) Run(parent context.Context, req ProbeRequest, fn func(c
 		req.BypassCache = true
 	}
 
+	var staticKeySet map[string]struct{}
+	if req.OutboundTag != "" {
+		staticKeys := s.staticDescriptorKeys(req.OutboundTag)
+		if len(staticKeys) > 0 {
+			staticKeySet = make(map[string]struct{}, len(staticKeys))
+			for _, k := range staticKeys {
+				staticKeySet[k] = struct{}{}
+			}
+		}
+	}
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -924,8 +941,9 @@ func (s *ProbeScheduler) Run(parent context.Context, req ProbeRequest, fn func(c
 		s.mu.Unlock()
 		return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: ErrProbeNetworkChanged}
 	}
+	var speculativeIPs []string
 	if req.OutboundTag != "" {
-		keys = s.enrichKeysWithDynamicIPsLocked(req.OutboundTag, keys)
+		keys, speculativeIPs = s.enrichKeysWithDynamicIPsLocked(req.OutboundTag, keys, staticKeySet)
 	}
 	compat := req.Compat
 	if compat.NetworkGeneration == 0 {
@@ -991,7 +1009,7 @@ func (s *ProbeScheduler) Run(parent context.Context, req ProbeRequest, fn func(c
 				s.processLocked(now)
 			}
 			s.mu.Unlock()
-			if wasAdmitted && sub.onAdmitted != nil {
+			if wasAdmitted && sub.onAdmitted != nil && parent.Err() == nil {
 				sub.onAdmitted(adm)
 			}
 			return s.waitForFlight(parent, existing, sub)
@@ -1028,6 +1046,7 @@ func (s *ProbeScheduler) Run(parent context.Context, req ProbeRequest, fn func(c
 		w := &probeWaiter{
 			priority:       priority,
 			keys:           keys,
+			speculativeIPs: speculativeIPs,
 			outboundTag:    req.OutboundTag,
 			trackDialStart: req.TrackDialStart,
 			netGen:         s.netGen,
@@ -1052,6 +1071,7 @@ func (s *ProbeScheduler) Run(parent context.Context, req ProbeRequest, fn func(c
 	w := &probeWaiter{
 		priority:       priority,
 		keys:           keys,
+		speculativeIPs: speculativeIPs,
 		outboundTag:    req.OutboundTag,
 		trackDialStart: req.TrackDialStart,
 		netGen:         s.netGen,
@@ -1188,11 +1208,17 @@ func (s *ProbeScheduler) recomputeFlightDeadlineLocked(f *inFlightProbe) {
 }
 
 func (s *ProbeScheduler) waitForFlight(parent context.Context, f *inFlightProbe, sub *flightSubscriber) ProbeResult {
+	if err := parent.Err(); err != nil {
+		return s.cancelFlightSubscriber(f, sub, err)
+	}
 	select {
 	case <-sub.notifyCh:
 		s.mu.Lock()
 		res := sub.result
 		s.mu.Unlock()
+		if err := parent.Err(); err != nil && res.Outcome.IsFailureEvidence() {
+			return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: fmt.Errorf("%w: %w", ErrProbeCancelled, err)}
+		}
 		return res
 	case <-parent.Done():
 		return s.cancelFlightSubscriber(f, sub, parent.Err())
@@ -1274,7 +1300,13 @@ func (s *ProbeScheduler) executeFlight(f *inFlightProbe, onAdmitted []func(Probe
 	cancelTimeout()
 
 	completedAt := s.clock.Now()
-	res := buildProbeResult(f.cancelCtx, probeCtx, adm, completedAt, runRes)
+	var waitAbortErr error
+	if f.slot != nil {
+		s.mu.Lock()
+		waitAbortErr = f.slot.waitAbortErr
+		s.mu.Unlock()
+	}
+	res := buildProbeResult(f.cancelCtx, probeCtx, adm, completedAt, runRes, waitAbortErr)
 
 	s.mu.Lock()
 	s.releaseSlotsLocked(f.slot)
@@ -1320,10 +1352,16 @@ func (s *ProbeScheduler) executeInline(
 	cancelTimeout()
 
 	completedAt := s.clock.Now()
-	return buildProbeResult(baseCtx, probeCtx, adm, completedAt, runRes)
+	var waitAbortErr error
+	if adm.slot != nil {
+		s.mu.Lock()
+		waitAbortErr = adm.slot.waitAbortErr
+		s.mu.Unlock()
+	}
+	return buildProbeResult(baseCtx, probeCtx, adm, completedAt, runRes, waitAbortErr)
 }
 
-func buildProbeResult(baseCtx, probeCtx context.Context, adm ProbeAdmission, completedAt time.Time, runRes ProbeRunResult) ProbeResult {
+func buildProbeResult(baseCtx, probeCtx context.Context, adm ProbeAdmission, completedAt time.Time, runRes ProbeRunResult, waitAbortErr error) ProbeResult {
 	latency := completedAt.Sub(adm.AdmittedAt)
 	if latency < 0 {
 		latency = 0
@@ -1344,7 +1382,17 @@ func buildProbeResult(baseCtx, probeCtx context.Context, adm ProbeAdmission, com
 			outcome = ProbeOutcomeCancelled
 			err = fmt.Errorf("%w: %w", ErrProbeCancelled, cause)
 		}
-	} else if outcome == "" {
+	} else if waitAbortErr != nil && outcome != ProbeOutcomeSuccess {
+		if mapped, nonFailure := ClassifyProbeSchedulerError(waitAbortErr); nonFailure {
+			outcome = mapped
+			err = waitAbortErr
+		}
+	} else if outcome != ProbeOutcomeSuccess && err != nil && !errors.Is(context.Cause(probeCtx), errProbeNetworkTimeout) {
+		if mapped, nonFailure := ClassifyProbeSchedulerError(err); nonFailure {
+			outcome = mapped
+		}
+	}
+	if outcome == "" {
 		if err == nil {
 			outcome = ProbeOutcomeSuccess
 		} else if errors.Is(context.Cause(probeCtx), errProbeNetworkTimeout) {
@@ -1486,7 +1534,7 @@ func (s *ProbeScheduler) reserveExternalResolved(
 		return ProbeReserveResponse{}, ErrProbeRateLimited
 	}
 	if resolvedTag != "" {
-		keys = s.enrichKeysWithDynamicIPsLocked(resolvedTag, keys)
+		keys, _ = s.enrichKeysWithDynamicIPsLocked(resolvedTag, keys, nil)
 	}
 
 	w := &probeWaiter{
@@ -1559,20 +1607,35 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		abortErr := classifyDialWaitContextError(ctx)
+		s.mu.Lock()
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = abortErr
+		}
+		s.mu.Unlock()
+		return abortErr
 	}
 	ipKey := extractResolvedIPKey(resolvedAddr)
 
 	s.mu.Lock()
 	if s.closed {
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = ErrProbeSchedulerClosed
+		}
 		s.mu.Unlock()
 		return ErrProbeSchedulerClosed
 	}
 	if slot.released {
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = ErrProbeCancelled
+		}
 		s.mu.Unlock()
 		return ErrProbeCancelled
 	}
 	if slot.netGen != s.netGen {
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = ErrProbeNetworkChanged
+		}
 		s.mu.Unlock()
 		return ErrProbeNetworkChanged
 	}
@@ -1580,43 +1643,65 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 	now := s.clock.Now()
 	s.processLocked(now)
 	if s.closed {
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = ErrProbeSchedulerClosed
+		}
 		s.mu.Unlock()
 		return ErrProbeSchedulerClosed
 	}
 	if slot.released {
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = ErrProbeCancelled
+		}
 		s.mu.Unlock()
 		return ErrProbeCancelled
 	}
 	if slot.netGen != s.netGen {
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = ErrProbeNetworkChanged
+		}
 		s.mu.Unlock()
 		return ErrProbeNetworkChanged
 	}
 
-	needDynamicKey := false
+	// Break circular hold-and-wait before checking dynamic IP readiness: drop pendingDialByKey
+	// and release any stale previously-learned speculative IP keys that do not match ipKey,
+	// then immediately dispatch any dynamic waiter unblocked by those releases.
+	s.releasePendingAndStaleSpeculativeLocked(slot, ipKey)
+	s.dispatchDynamicWaitersLocked(now)
+
+	newKey := ""
 	if ipKey != "" {
 		if _, held := slot.keySet[ipKey]; !held {
-			needDynamicKey = true
+			newKey = ipKey
 		}
 	}
 
-	if !needDynamicKey {
-		s.completeSlotDialStartLocked(slot, "", now)
-		s.processLocked(now)
-		s.mu.Unlock()
-		return nil
+	var spacingKeys []string
+	if slot.dialCount > 0 {
+		// Every subsequent physical dial within one admission MUST respect full >= MinKeySpacing
+		// across ALL original hostname/SNI/IP keys as well as any newly discovered IP.
+		spacingKeys = make([]string, 0, len(slot.allKeys)+1)
+		spacingKeys = append(spacingKeys, slot.allKeys...)
+		if newKey != "" {
+			spacingKeys = append(spacingKeys, newKey)
+		}
+	} else if newKey != "" {
+		spacingKeys = []string{newKey}
 	}
 
-	if s.canAcquireDynamicKeyLocked(ipKey, now) {
-		s.completeSlotDialStartLocked(slot, ipKey, now)
+	if s.canStartDialLocked(newKey, spacingKeys, now) {
+		s.completeSlotDialStartLocked(slot, newKey, now)
 		s.processLocked(now)
 		s.mu.Unlock()
 		return nil
 	}
 
 	dw := &dynamicKeyWaiter{
-		key:   ipKey,
-		slot:  slot,
-		resCh: make(chan error, 1),
+		newKey:      newKey,
+		spacingKeys: spacingKeys,
+		slot:        slot,
+		resCh:       make(chan error, 1),
 	}
 	s.dynamicWaiters = append(s.dynamicWaiters, dw)
 	s.rearmTimerLocked(now)
@@ -1624,28 +1709,96 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 
 	select {
 	case err := <-dw.resCh:
+		if err != nil {
+			s.mu.Lock()
+			if slot.waitAbortErr == nil {
+				slot.waitAbortErr = err
+			}
+			s.mu.Unlock()
+		}
 		return err
 	case <-ctx.Done():
+		abortErr := classifyDialWaitContextError(ctx)
 		s.mu.Lock()
 		s.removeDynamicWaiterLocked(dw)
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = abortErr
+		}
 		if !s.closed {
 			s.rearmTimerLocked(s.clock.Now())
 		}
 		s.mu.Unlock()
-		return ctx.Err()
+		return abortErr
 	}
 }
 
-func (s *ProbeScheduler) canAcquireDynamicKeyLocked(ipKey string, now time.Time) bool {
-	if s.inFlightByKey[ipKey] >= s.opts.MaxPerKeyConcurrency {
+func classifyDialWaitContextError(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if errors.Is(cause, errProbeNetworkTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return ErrProbeQueueTimeout
+	}
+	if _, nonFailure := ClassifyProbeSchedulerError(cause); nonFailure && cause != nil {
+		return cause
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrProbeCancelled, err)
+	}
+	return ErrProbeCancelled
+}
+
+func (s *ProbeScheduler) releasePendingAndStaleSpeculativeLocked(slot *activeProbeSlot, actualIPKey string) {
+	if slot.pendingDial {
+		slot.pendingDial = false
+		for _, k := range slot.baseKeys {
+			if n := s.pendingDialByKey[k]; n <= 1 {
+				delete(s.pendingDialByKey, k)
+			} else {
+				s.pendingDialByKey[k] = n - 1
+			}
+		}
+	}
+	if len(slot.speculativeSet) == 0 {
+		return
+	}
+	kept := slot.allKeys[:0]
+	for _, k := range slot.allKeys {
+		if _, isSpec := slot.speculativeSet[k]; isSpec && k != actualIPKey {
+			delete(slot.keySet, k)
+			delete(slot.speculativeSet, k)
+			if n := s.inFlightByKey[k]; n <= 1 {
+				delete(s.inFlightByKey, k)
+			} else {
+				s.inFlightByKey[k] = n - 1
+			}
+			if slot.outboundTag != "" && actualIPKey != "" {
+				if tagIPs := s.dynamicIPsByTag[slot.outboundTag]; tagIPs != nil {
+					delete(tagIPs, k)
+				}
+			}
+			continue
+		}
+		kept = append(kept, k)
+	}
+	slot.allKeys = kept
+	if actualIPKey != "" {
+		delete(slot.speculativeSet, actualIPKey)
+	}
+}
+
+func (s *ProbeScheduler) canStartDialLocked(newKey string, spacingKeys []string, now time.Time) bool {
+	if newKey != "" && s.inFlightByKey[newKey] >= s.opts.MaxPerKeyConcurrency {
 		return false
 	}
 	if s.opts.MinKeySpacing > 0 {
-		if s.pendingDialByKey[ipKey] > 0 {
-			return false
+		for _, k := range spacingKeys {
+			if s.pendingDialByKey[k] > 0 {
+				return false
+			}
 		}
-		if ready := s.spacingReadyAtLocked([]string{ipKey}); !ready.IsZero() && ready.After(now) {
-			return false
+		if len(spacingKeys) > 0 {
+			if ready := s.spacingReadyAtLocked(spacingKeys); !ready.IsZero() && ready.After(now) {
+				return false
+			}
 		}
 	}
 	return true
@@ -1656,7 +1809,6 @@ func (s *ProbeScheduler) completeSlotDialStartLocked(slot *activeProbeSlot, newI
 		if _, exists := slot.keySet[newIPKey]; !exists {
 			slot.keySet[newIPKey] = struct{}{}
 			slot.allKeys = append(slot.allKeys, newIPKey)
-			slot.extraKeys = append(slot.extraKeys, newIPKey)
 			s.inFlightByKey[newIPKey]++
 		}
 		s.recordDynamicIPLocked(slot.outboundTag, newIPKey)
@@ -1671,6 +1823,7 @@ func (s *ProbeScheduler) completeSlotDialStartLocked(slot *activeProbeSlot, newI
 			}
 		}
 	}
+	slot.dialCount++
 	if s.opts.MinKeySpacing > 0 {
 		for _, k := range slot.allKeys {
 			s.lastStart[k] = now
@@ -1692,8 +1845,8 @@ func (s *ProbeScheduler) dispatchDynamicWaitersLocked(now time.Time) {
 			trySendErr(dw.resCh, ErrProbeNetworkChanged)
 			continue
 		}
-		if s.canAcquireDynamicKeyLocked(dw.key, now) {
-			s.completeSlotDialStartLocked(dw.slot, dw.key, now)
+		if s.canStartDialLocked(dw.newKey, dw.spacingKeys, now) {
+			s.completeSlotDialStartLocked(dw.slot, dw.newKey, now)
 			trySendErr(dw.resCh, nil)
 			continue
 		}
@@ -1734,10 +1887,10 @@ func (s *ProbeScheduler) recordDynamicIPLocked(outboundTag, ipKey string) {
 	set[ipKey] = struct{}{}
 }
 
-func (s *ProbeScheduler) enrichKeysWithDynamicIPsLocked(outboundTag string, keys []string) []string {
+func (s *ProbeScheduler) enrichKeysWithDynamicIPsLocked(outboundTag string, keys []string, staticKeySet map[string]struct{}) ([]string, []string) {
 	ips := s.dynamicIPsByTag[outboundTag]
 	if len(ips) == 0 {
-		return keys
+		return keys, nil
 	}
 	seen := make(map[string]struct{}, len(keys)+len(ips))
 	out := make([]string, 0, len(keys)+len(ips))
@@ -1747,14 +1900,18 @@ func (s *ProbeScheduler) enrichKeysWithDynamicIPsLocked(outboundTag string, keys
 			out = append(out, k)
 		}
 	}
+	var speculative []string
 	for ip := range ips {
+		if _, isStatic := staticKeySet[ip]; !isStatic {
+			speculative = append(speculative, ip)
+		}
 		if _, dup := seen[ip]; !dup && len(out) < maxInternalProbeKeys {
 			seen[ip] = struct{}{}
 			out = append(out, ip)
 		}
 	}
 	slices.Sort(out)
-	return out
+	return out, speculative
 }
 
 func extractResolvedIPKey(address string) string {
@@ -1919,14 +2076,22 @@ func (s *ProbeScheduler) canAdmitNowLocked(w *probeWaiter, now time.Time) bool {
 	return readyAt.IsZero() || !readyAt.After(now)
 }
 
-func (s *ProbeScheduler) acquireSlotsLocked(keys []string, outboundTag string, netGen uint64, trackDialStart bool, now time.Time) *activeProbeSlot {
+func (s *ProbeScheduler) acquireSlotsLocked(keys, speculativeIPs []string, outboundTag string, netGen uint64, trackDialStart bool, now time.Time) *activeProbeSlot {
+	var specSet map[string]struct{}
+	if len(speculativeIPs) > 0 {
+		specSet = make(map[string]struct{}, len(speculativeIPs))
+		for _, k := range speculativeIPs {
+			specSet[k] = struct{}{}
+		}
+	}
 	slot := &activeProbeSlot{
-		netGen:      netGen,
-		outboundTag: outboundTag,
-		baseKeys:    slices.Clone(keys),
-		allKeys:     slices.Clone(keys),
-		keySet:      make(map[string]struct{}, len(keys)+2),
-		pendingDial: trackDialStart && s.opts.MinKeySpacing > 0,
+		netGen:         netGen,
+		outboundTag:    outboundTag,
+		baseKeys:       slices.Clone(keys),
+		allKeys:        slices.Clone(keys),
+		speculativeSet: specSet,
+		keySet:         make(map[string]struct{}, len(keys)+2),
+		pendingDial:    trackDialStart && s.opts.MinKeySpacing > 0,
 	}
 	s.globalInFlight++
 	for _, k := range keys {
@@ -1936,7 +2101,9 @@ func (s *ProbeScheduler) acquireSlotsLocked(keys []string, outboundTag string, n
 			s.pendingDialByKey[k]++
 		}
 		if s.opts.MinKeySpacing > 0 {
-			s.lastStart[k] = now
+			if _, isSpec := specSet[k]; !isSpec || !slot.pendingDial {
+				s.lastStart[k] = now
+			}
 		}
 	}
 	return slot
@@ -2015,7 +2182,7 @@ func (s *ProbeScheduler) dispatchLocked(now time.Time) {
 }
 
 func (s *ProbeScheduler) admitWaiterLocked(w *probeWaiter, now time.Time) {
-	slot := s.acquireSlotsLocked(w.keys, w.outboundTag, w.netGen, w.trackDialStart, now)
+	slot := s.acquireSlotsLocked(w.keys, w.speculativeIPs, w.outboundTag, w.netGen, w.trackDialStart, now)
 	queueWait := now.Sub(w.enqueuedAt)
 	if queueWait < 0 {
 		queueWait = 0
@@ -2079,8 +2246,8 @@ func (s *ProbeScheduler) rearmTimerLocked(now time.Time) {
 		consider(p.expiresAt)
 	}
 	for _, dw := range s.dynamicWaiters {
-		if s.inFlightByKey[dw.key] < s.opts.MaxPerKeyConcurrency && (s.opts.MinKeySpacing <= 0 || s.pendingDialByKey[dw.key] == 0) {
-			if ready := s.spacingReadyAtLocked([]string{dw.key}); ready.After(now) {
+		if (dw.newKey == "" || s.inFlightByKey[dw.newKey] < s.opts.MaxPerKeyConcurrency) && (s.opts.MinKeySpacing <= 0 || !s.hasPendingDialLocked(dw.spacingKeys)) {
+			if ready := s.spacingReadyAtLocked(dw.spacingKeys); ready.After(now) {
 				consider(ready)
 			}
 		}
@@ -2143,6 +2310,23 @@ func trySendErr(ch chan error, err error) {
 	}
 }
 
+type clockTimeoutContext struct {
+	context.Context
+	deadline time.Time
+	timedOut *atomic.Bool
+}
+
+func (c clockTimeoutContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func (c clockTimeoutContext) Err() error {
+	if c.timedOut.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.Context.Err()
+}
+
 func withClockTimeout(parent context.Context, clock ProbeClock, d time.Duration, cause error) (context.Context, context.CancelFunc) {
 	if d <= 0 {
 		return context.WithCancel(parent)
@@ -2150,7 +2334,9 @@ func withClockTimeout(parent context.Context, clock ProbeClock, d time.Duration,
 	if _, isReal := clock.(realProbeClock); isReal {
 		return context.WithTimeoutCause(parent, d, cause)
 	}
+	deadline := clock.Now().Add(d)
 	ctx, cancel := context.WithCancelCause(parent)
+	timedOut := &atomic.Bool{}
 	timer := clock.NewTimer(d)
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
@@ -2159,13 +2345,15 @@ func withClockTimeout(parent context.Context, clock ProbeClock, d time.Duration,
 		defer timer.Stop()
 		select {
 		case <-timer.C():
+			timedOut.Store(true)
 			cancel(cause)
 		case <-ctx.Done():
 		case <-stopCh:
 		}
 	}()
 	var once sync.Once
-	return ctx, func() {
+	wrapped := clockTimeoutContext{Context: ctx, deadline: deadline, timedOut: timedOut}
+	return wrapped, func() {
 		once.Do(func() {
 			cancel(context.Canceled)
 			close(stopCh)
@@ -2514,6 +2702,8 @@ func validateProbeReleaseRequest(req ProbeReleaseRequest) error {
 // ReserveProbeStart acquires an expiring start permit on the running core's shared ProbeScheduler,
 // strictly validating that req.Target names an installed outbound or prepared policy member and
 // merging the core's authoritative host/SNI/IP pacing keys so callers cannot bypass shared limits.
+// After queue admission, it re-validates that the target handler and descriptor are still installed;
+// if removed or changed across a concurrent reload/stop, it immediately releases the permit.
 func ReserveProbeStart(ctx context.Context, req ProbeReserveRequest) (ProbeReserveResponse, error) {
 	extraKeys, priority, ttl, maxQueueWait, err := validateProbeReserveRequest(req)
 	if err != nil {
@@ -2539,7 +2729,11 @@ func ReserveProbeStart(ctx context.Context, req ProbeReserveRequest) (ProbeReser
 		coreServerMu.Unlock()
 		return ProbeReserveResponse{}, fmt.Errorf("%w: outbound manager unavailable", ErrPolicySessionChanged)
 	}
-	var resolvedTag string
+	var (
+		resolvedTag     string
+		expectedHandler outbound.Handler
+		expectedGroup   string
+	)
 	if req.Target.Group != nil {
 		if pol == nil {
 			coreServerMu.Unlock()
@@ -2557,29 +2751,110 @@ func ReserveProbeStart(ctx context.Context, req ProbeReserveRequest) (ProbeReser
 			return ProbeReserveResponse{}, fmt.Errorf("%w: target member out of bounds", ErrPolicyInvalid)
 		}
 		member := group.Members[mSlot]
-		if !member.Prepared || !isUsablePolicyMemberHandler(manager.GetHandler(member.Tag)) {
+		h := manager.GetHandler(member.Tag)
+		if !member.Prepared || !isUsablePolicyMemberHandler(h) {
 			coreServerMu.Unlock()
 			return ProbeReserveResponse{}, fmt.Errorf("%w: target policy member is unavailable", ErrPolicyMemberUnavailable)
 		}
 		resolvedTag = member.Tag
+		expectedHandler = h
+		expectedGroup = group.Balancer
 	} else {
 		tag := req.Target.OutboundTag
-		if manager.GetHandler(tag) == nil {
+		h := manager.GetHandler(tag)
+		if h == nil {
 			coreServerMu.Unlock()
 			return ProbeReserveResponse{}, fmt.Errorf("%w: target outbound is not installed", ErrPolicyInvalid)
 		}
 		resolvedTag = tag
+		expectedHandler = h
 	}
 	coreServerMu.Unlock()
 
 	if cfg != "" {
 		sched.UpdateConfigDescriptors(cfg)
 	}
+	staticBefore := sched.staticDescriptorKeys(resolvedTag)
 	desc, ok := sched.OutboundDescriptor(resolvedTag)
 	if !ok && req.Target.Group == nil {
 		return ProbeReserveResponse{}, fmt.Errorf("%w: target outbound is not installed", ErrPolicyInvalid)
 	}
-	return sched.reserveExternalResolved(ctx, req, resolvedTag, desc.Keys, extraKeys, priority, ttl, maxQueueWait)
+
+	resp, err := sched.reserveExternalResolved(ctx, req, resolvedTag, desc.Keys, extraKeys, priority, ttl, maxQueueWait)
+	if err != nil {
+		return ProbeReserveResponse{}, err
+	}
+
+	// Re-validate after queue wait that the session, target handler incarnation, and authoritative
+	// descriptor keys still match what was queued; otherwise release the granted permit immediately.
+	if staleErr := revalidateExternalPermitTarget(server, sched, sessionID, req.Target, resolvedTag, expectedGroup, expectedHandler, staticBefore); staleErr != nil {
+		_, _ = sched.ReleaseExternal(ProbeReleaseRequest{Session: sessionID, PermitID: resp.PermitID})
+		return ProbeReserveResponse{}, staleErr
+	}
+	return resp, nil
+}
+
+func revalidateExternalPermitTarget(
+	server *core.Instance,
+	sched *ProbeScheduler,
+	sessionID string,
+	target *ProbeReserveTarget,
+	resolvedTag string,
+	expectedGroup string,
+	expectedHandler outbound.Handler,
+	expectedStaticKeys []string,
+) error {
+	coreServerMu.Lock()
+	if coreServer != server || server == nil || !server.IsHealthy() || coreProbeScheduler != sched || coreSessionID != sessionID {
+		coreServerMu.Unlock()
+		return fmt.Errorf("%w: active core session changed while reservation was queued", ErrPolicySessionChanged)
+	}
+	manager, managed := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !managed || manager == nil {
+		coreServerMu.Unlock()
+		return fmt.Errorf("%w: outbound manager unavailable", ErrPolicySessionChanged)
+	}
+	if target.Group != nil {
+		pol := corePolicy
+		if pol == nil || pol.sessionID != sessionID {
+			coreServerMu.Unlock()
+			return fmt.Errorf("%w: policy session changed while reservation was queued", ErrPolicySessionChanged)
+		}
+		gSlot := *target.Group
+		mSlot := *target.Member
+		if gSlot < 0 || gSlot >= len(pol.manifest.Groups) {
+			coreServerMu.Unlock()
+			return fmt.Errorf("%w: policy group removed while reservation was queued", ErrPolicySessionChanged)
+		}
+		curGroup := pol.manifest.Groups[gSlot]
+		if curGroup.Balancer != expectedGroup || mSlot < 0 || mSlot >= len(curGroup.Members) {
+			coreServerMu.Unlock()
+			return fmt.Errorf("%w: policy membership changed while reservation was queued", ErrPolicySessionChanged)
+		}
+		curMember := curGroup.Members[mSlot]
+		curHandler := manager.GetHandler(resolvedTag)
+		if curMember.Tag != resolvedTag || !curMember.Prepared || !isUsablePolicyMemberHandler(curHandler) || curHandler != expectedHandler {
+			coreServerMu.Unlock()
+			return fmt.Errorf("%w: target policy member unavailable after reload", ErrPolicyMemberUnavailable)
+		}
+	} else {
+		curHandler := manager.GetHandler(resolvedTag)
+		if curHandler == nil || curHandler != expectedHandler {
+			coreServerMu.Unlock()
+			return fmt.Errorf("%w: target outbound changed or removed while reservation was queued", ErrPolicySessionChanged)
+		}
+	}
+	cfg := runningConfig
+	coreServerMu.Unlock()
+
+	if cfg != "" {
+		sched.UpdateConfigDescriptors(cfg)
+	}
+	staticAfter := sched.staticDescriptorKeys(resolvedTag)
+	if !slices.Equal(expectedStaticKeys, staticAfter) {
+		return fmt.Errorf("%w: target descriptor changed while reservation was queued", ErrPolicySessionChanged)
+	}
+	return nil
 }
 
 // ReleaseProbeStart idempotently releases an active external start permit on the running core's scheduler.
@@ -2653,6 +2928,19 @@ func (s *ProbeScheduler) PrimaryOutboundTag() string {
 	return tag
 }
 
+func (s *ProbeScheduler) staticDescriptorKeys(tag string) []string {
+	if s == nil || tag == "" {
+		return nil
+	}
+	s.descMu.RLock()
+	desc, ok := s.descriptors[tag]
+	s.descMu.RUnlock()
+	if !ok {
+		return nil
+	}
+	return slices.Clone(desc.Keys)
+}
+
 // OutboundDescriptor returns the in-memory probe descriptor for outbound tag, enriched with any
 // dynamically resolved IP addresses observed for that outbound in the current network generation.
 func (s *ProbeScheduler) OutboundDescriptor(tag string) (OutboundProbeDescriptor, bool) {
@@ -2667,7 +2955,7 @@ func (s *ProbeScheduler) OutboundDescriptor(tag string) (OutboundProbeDescriptor
 	}
 	keys := slices.Clone(desc.Keys)
 	s.mu.Lock()
-	keys = s.enrichKeysWithDynamicIPsLocked(tag, keys)
+	keys, _ = s.enrichKeysWithDynamicIPsLocked(tag, keys, nil)
 	s.mu.Unlock()
 	desc.Keys = keys
 	return desc, true

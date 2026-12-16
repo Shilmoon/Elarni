@@ -2464,6 +2464,8 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 				}
 				if err == nil || heard.Load() {
 					runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+				} else if mapped, nonFailure := ClassifyProbeSchedulerError(err); nonFailure {
+					runRes = ProbeRunResult{Outcome: mapped, Err: err}
 				} else {
 					runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
 				}
