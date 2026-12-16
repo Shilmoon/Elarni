@@ -556,11 +556,33 @@ struct NativeControlChecks {
     try await Task.sleep(for: .milliseconds(50)); cancelTCP.cancel()
     do { _ = try await cancelTCP.value; throw Failure(message: "cancelled TCP did not throw CancellationError") }
     catch is CancellationError {}
-    let cancelICMP = Task { try await Task.sleep(for: .milliseconds(10)); return try await DarwinNetworkProbe.icmp(host: "127.0.0.1", timeout: 2, preference: "ipv4") }
+    var icmpPair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &icmpPair) == 0 else { throw Failure(message: "socketpair failed") }
+    defer { Darwin.close(icmpPair[0]); Darwin.close(icmpPair[1]) }
+    let bogus = ipv4Reply(id: 0x9999)
+    _ = bogus.withUnsafeBytes { Darwin.send(icmpPair[1], $0.baseAddress, $0.count, 0) }
+    let timeoutStart = ProcessInfo.processInfo.systemUptime
+    do {
+      _ = try await DarwinNetworkProbe.waitICMP(socket: icmpPair[0], family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce, timeout: 0.12)
+      throw Failure(message: "pending ICMP did not time out")
+    } catch DarwinNetworkProbe.Failure.timedOut {
+      guard ProcessInfo.processInfo.systemUptime - timeoutStart < 1.5 else { throw Failure(message: "ICMP timeout took too long") }
+    }
+    let (waitingStream, waitingContinuation) = AsyncStream<Void>.makeStream()
+    let cancelStart = ProcessInfo.processInfo.systemUptime
+    let cancelICMP = Task {
+      try await DarwinNetworkProbe.waitICMP(socket: icmpPair[0], family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce, timeout: 10.0) {
+        waitingContinuation.yield()
+        waitingContinuation.finish()
+      }
+    }
+    for await _ in waitingStream { break }
     cancelICMP.cancel()
     do { _ = try await cancelICMP.value; throw Failure(message: "cancelled ICMP did not throw CancellationError") }
-    catch is CancellationError {}
-    print("PASS DarwinNetworkProbe freePort, checksum, echo matching, TCP timeout/refusal/cancellation, and ICMP cancellation")
+    catch is CancellationError {
+      guard ProcessInfo.processInfo.systemUptime - cancelStart < 1.5 else { throw Failure(message: "ICMP cancellation was not prompt") }
+    }
+    print("PASS DarwinNetworkProbe freePort, checksum, echo matching, TCP/ICMP timeout/refusal/cancellation")
   }
 
   static func probeScheduleContractCheck(defaults: UserDefaults) async throws {
@@ -575,6 +597,7 @@ struct NativeControlChecks {
     let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
     guard root["schemaVersion"] as? Int == 1 else { throw Failure(message: "unexpected probe_schedule.json schemaVersion") }
     var spacingChecked = 0, lanesChecked = 0, budgetChecked = 0, deadlineChecked = 0
+    var deadlineEntries: [[String: Any]] = []
     for testCase in root["scheduleCases"] as? [[String: Any]] ?? [] {
       let name = testCase["name"] as? String ?? "unnamed"
       switch testCase["kind"] as? String {
@@ -619,10 +642,12 @@ struct NativeControlChecks {
       case "deadline":
         for entry in testCase["cases"] as? [[String: Any]] ?? [] {
           deadlineChecked += 1
+          deadlineEntries.append(entry)
           let now = (entry["nowSec"] as? NSNumber)?.doubleValue ?? 0, dl = (entry["deadlineSec"] as? NSNumber)?.doubleValue
           let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0, s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+          // Shared AutomationPolicy helper (used directly by iOS) applies strict admission (`<`).
           guard AutomationPolicy.probeFits(now: now, deadline: dl, timeout: t, samples: s) == (entry["fitsStrict"] as? Bool ?? false) else {
-            throw Failure(message: "probeFits mismatch for \(entry)")
+            throw Failure(message: "probeFits strict mismatch for \(entry)")
           }
         }
       default: break
@@ -652,6 +677,29 @@ struct NativeControlChecks {
     let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
     controller.automationSleep = { _ in }
     defer { withExtendedLifetime(controller) {} }
+    // Replay macOS inclusive deadline admission (`<=`) through production `spaceProbe` with a fake clock.
+    var macDeadlineChecked = 0
+    for (idx, entry) in deadlineEntries.enumerated() {
+      macDeadlineChecked += 1
+      let clock = (entry["nowSec"] as? NSNumber)?.doubleValue ?? 0
+      let dl = (entry["deadlineSec"] as? NSNumber)?.doubleValue
+      let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0
+      let s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+      let wantFits = entry["fitsInclusive"] as? Bool ?? false
+      let budget = AutomationPolicy.probeSeconds(timeout: t, samples: s)
+      controller.automationNow = { clock }
+      var admitted = false
+      do {
+        try await controller.spaceProbe(firstID, keys: ["deadline-contract-\(idx)"], deadline: dl, budget: budget)
+        admitted = true
+      } catch AutomationFailure.deadline {
+        admitted = false
+      }
+      guard admitted == wantFits else {
+        throw Failure(message: "macOS spaceProbe inclusive deadline mismatch for \(entry): admitted=\(admitted), want \(wantFits)")
+      }
+    }
+    guard macDeadlineChecked == deadlineChecked else { throw Failure(message: "incomplete macOS spaceProbe deadline replay") }
     let requestCases = (root["requestLimitCases"] as? [[String: Any]] ?? []).filter { $0["caller"] as? String == "macos" }
     guard !requestCases.isEmpty else { throw Failure(message: "no macos requestLimitCases") }
     for testCase in requestCases {

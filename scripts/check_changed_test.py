@@ -115,7 +115,8 @@ class CheckChangedSelection(unittest.TestCase):
         self.write(path)
         self.assertEqual(
             self.selection()[0],
-            sorted(['flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'rust', 'swift'],
+            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
         )
 
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):

@@ -73,7 +73,12 @@ enum DarwinNetworkProbe {
             timeoutWork.cancel()
             let elapsed = Int(max(0, (ProcessInfo.processInfo.systemUptime - start) * 1000))
             result.finish(.success(max(minimumMilliseconds, elapsed)))
-          case .waiting(let error), .failed(let error):
+          case .waiting(let error):
+            // Refused loopback/target ports stay in .waiting(ECONNREFUSED) on Darwin; other waiting states can recover until timeout.
+            if case .posix(.ECONNREFUSED) = error {
+              timeoutWork.cancel(); result.finish(.failure(Failure.unavailable))
+            }
+          case .failed(let error):
             timeoutWork.cancel()
             if case .posix(.ETIMEDOUT) = error { result.finish(.failure(Failure.timedOut)) }
             else { result.finish(.failure(Failure.unavailable)) }
@@ -99,7 +104,34 @@ enum DarwinNetworkProbe {
   static func icmp(addresses: [addrinfo], timeout: Int, minimumMilliseconds: Int = 0) async throws -> Int {
     let candidates = addresses.compactMap(ProbeAddress.init)
     return try await runICMPAsync { job in
-      try runICMP(candidates: candidates, timeout: timeout, minimumMilliseconds: minimumMilliseconds, job: job)
+      let deadline = ProcessInfo.processInfo.systemUptime + Double(max(1, timeout))
+      return try runICMP(candidates: candidates, deadline: deadline, minimumMilliseconds: minimumMilliseconds, job: job)
+    }
+  }
+
+  /// Internal seam exercising the live non-blocking `poll`/`recv`/cancellation/deadline loop on a caller-supplied socket.
+  static func waitICMP(
+    socket fd: Int32,
+    family: Int32,
+    identifier: UInt16,
+    sequence: UInt16,
+    payload: [UInt8],
+    timeout: TimeInterval,
+    minimumMilliseconds: Int = 0,
+    onWaiting: (@Sendable () -> Void)? = nil
+  ) async throws -> Int {
+    try await runICMPAsync { job in
+      let flags = fcntl(fd, F_GETFL, 0)
+      guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { throw Failure.socketFailed }
+      let started = ProcessInfo.processInfo.systemUptime
+      let deadline = started + max(0.01, timeout)
+      if let elapsed = try receiveEchoReply(
+        fd: fd, family: family, identifier: identifier, sequence: sequence, payload: payload,
+        started: started, deadline: deadline, minimumMilliseconds: minimumMilliseconds, job: job, onWaiting: onWaiting
+      ) {
+        return elapsed
+      }
+      throw Failure.timedOut
     }
   }
 
@@ -116,6 +148,7 @@ enum DarwinNetworkProbe {
 
   private static func runICMP(host: String, timeout: Int, preference: String, minimumMilliseconds: Int, job: ProbeReply) throws -> Int {
     if job.cancelled { throw CancellationError() }
+    let deadline = ProcessInfo.processInfo.systemUptime + Double(max(1, timeout))
     var hints = addrinfo()
     hints.ai_family = preference == "ipv4" ? AF_INET : preference == "ipv6" ? AF_INET6 : AF_UNSPEC
     hints.ai_socktype = SOCK_DGRAM
@@ -130,11 +163,10 @@ enum DarwinNetworkProbe {
     freeaddrinfo(first)
     if job.cancelled { throw CancellationError() }
     guard !candidates.isEmpty else { throw Failure.unavailable }
-    return try runICMP(candidates: candidates, timeout: timeout, minimumMilliseconds: minimumMilliseconds, job: job)
+    return try runICMP(candidates: candidates, deadline: deadline, minimumMilliseconds: minimumMilliseconds, job: job)
   }
 
-  private static func runICMP(candidates: [ProbeAddress], timeout: Int, minimumMilliseconds: Int, job: ProbeReply) throws -> Int {
-    let deadline = ProcessInfo.processInfo.systemUptime + Double(max(1, timeout))
+  private static func runICMP(candidates: [ProbeAddress], deadline: Double, minimumMilliseconds: Int, job: ProbeReply) throws -> Int {
     for (index, candidate) in candidates.enumerated() {
       if job.cancelled { throw CancellationError() }
       let remaining = deadline - ProcessInfo.processInfo.systemUptime
@@ -167,9 +199,29 @@ enum DarwinNetworkProbe {
     if job.cancelled { throw CancellationError() }
     let started = ProcessInfo.processInfo.systemUptime
     guard Darwin.send(fd, packet, packet.count, 0) == packet.count else { return nil }
+    return try receiveEchoReply(
+      fd: fd, family: address.family, identifier: identifier, sequence: sequence, payload: payload,
+      started: started, deadline: deadline, minimumMilliseconds: minimumMilliseconds, job: job
+    )
+  }
+
+  private static func receiveEchoReply(
+    fd: Int32,
+    family: Int32,
+    identifier: UInt16,
+    sequence: UInt16,
+    payload: [UInt8],
+    started: Double,
+    deadline: Double,
+    minimumMilliseconds: Int,
+    job: ProbeReply,
+    onWaiting: (@Sendable () -> Void)? = nil
+  ) throws -> Int? {
+    var notified = false
     var buffer = [UInt8](repeating: 0, count: 4096)
     while ProcessInfo.processInfo.systemUptime < deadline {
       if job.cancelled { throw CancellationError() }
+      if !notified { notified = true; onWaiting?() }
       let slice = Int32(max(1, min(50, Int((deadline - ProcessInfo.processInfo.systemUptime) * 1000))))
       var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
       let result = poll(&descriptor, 1, slice)
@@ -178,7 +230,7 @@ enum DarwinNetworkProbe {
       let count = Darwin.recv(fd, &buffer, buffer.count, 0)
       if count < 0 { if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { continue }; return nil }
       if count == 0 { return nil }
-      if matches(Array(buffer.prefix(count)), family: address.family, identifier: identifier, sequence: sequence, payload: payload) {
+      if matches(Array(buffer.prefix(count)), family: family, identifier: identifier, sequence: sequence, payload: payload) {
         return max(minimumMilliseconds, Int(max(0, (ProcessInfo.processInfo.systemUptime - started) * 1000)))
       }
     }

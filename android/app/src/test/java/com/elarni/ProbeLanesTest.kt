@@ -147,6 +147,16 @@ class ProbeLanesTest {
         assertTrue(spacingCount > 0 && lanesCount > 0 && attemptCount > 0)
     }
 
+    private fun probeDefaults(): JSONObject = obj(
+        "probeMode" to "proxy",
+        "probeTimeout" to 5,
+        "probeMethod" to "GET",
+        "probeVariant" to "default",
+        "probeURL" to ProbeSettings.DEFAULT_URL,
+        "probeExpectedStatus" to 204,
+        "probeExpectedBody" to "",
+    )
+
     @Test fun replaysSharedAndroidRequestLimitCases() {
         val cases = loadFixture().getJSONArray("requestLimitCases")
         var checked = 0
@@ -155,11 +165,12 @@ class ProbeLanesTest {
             if (testCase.getString("caller") != "android") continue
             checked++; val name = testCase.getString("name"); val raw = testCase.getJSONObject("request"); val payload = JSONObject()
             raw.keys().forEach { key -> payload.put(if (key == "probeExpectedBodyRepeat") "probeExpectedBody" else key, if (key == "probeExpectedBodyRepeat") "a".repeat(raw.getInt(key)) else raw.get(key)) }
+            val candidate = probeDefaults().merge(payload)
             if (testCase.getBoolean("accepted")) {
-                val normalized = ProbeSettings.normalize(payload)
-                if (testCase.has("normalizedMode")) assertEquals(name, testCase.getString("normalizedMode"), normalized.getString("probeMode"))
+                ProbeSettings.validate(candidate)
+                if (testCase.has("normalizedMode")) assertEquals(name, testCase.getString("normalizedMode"), candidate.getString("probeMode"))
             } else {
-                val error = runCatching { ProbeSettings.normalize(payload) }.exceptionOrNull()
+                val error = runCatching { ProbeSettings.validate(candidate) }.exceptionOrNull()
                 assertEquals(name, testCase.getString("error"), (error as? AppFailure)?.code)
             }
         }

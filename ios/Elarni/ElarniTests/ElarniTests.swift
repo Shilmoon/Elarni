@@ -183,6 +183,36 @@ final class ElarniTests: XCTestCase {
     let v4 = try await DarwinNetworkProbe.icmp(host: "127.0.0.1", timeout: 3, preference: "ipv4", minimumMilliseconds: 0)
     let v6 = try await DarwinNetworkProbe.icmp(host: "::1", timeout: 3, preference: "ipv6", minimumMilliseconds: 0)
     XCTAssertGreaterThanOrEqual(v4, 0); XCTAssertGreaterThanOrEqual(v6, 0)
+
+    var pair: [Int32] = [-1, -1]
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair), 0)
+    defer { Darwin.close(pair[0]); Darwin.close(pair[1]) }
+    let bogus: [UInt8] = [129, 0, 0, 0, 0x99, 0x99, 0, 7, 1, 2, 3]
+    _ = bogus.withUnsafeBytes { Darwin.send(pair[1], $0.baseAddress, $0.count, 0) }
+    let timeoutStart = ProcessInfo.processInfo.systemUptime
+    do {
+      _ = try await DarwinNetworkProbe.waitICMP(socket: pair[0], family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3], timeout: 0.12)
+      XCTFail("pending ICMP did not time out")
+    } catch DarwinNetworkProbe.Failure.timedOut {
+      XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - timeoutStart, 1.5)
+    }
+
+    let (waitingStream, waitingContinuation) = AsyncStream<Void>.makeStream()
+    let cancelStart = ProcessInfo.processInfo.systemUptime
+    let cancelTask = Task {
+      try await DarwinNetworkProbe.waitICMP(socket: pair[0], family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3], timeout: 10.0) {
+        waitingContinuation.yield()
+        waitingContinuation.finish()
+      }
+    }
+    for await _ in waitingStream { break }
+    cancelTask.cancel()
+    do {
+      _ = try await cancelTask.value
+      XCTFail("cancelled ICMP did not throw CancellationError")
+    } catch is CancellationError {
+      XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - cancelStart, 1.5)
+    }
   }
 
   func testDarwinNetworkProbeTCPFreePortTimeoutAndCancellation() async throws {

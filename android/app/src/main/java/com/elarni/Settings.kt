@@ -276,19 +276,12 @@ object ProbeSettings {
     val methods = listOf("GET", "HEAD")
     val variants = listOf("default", "double", "keepalive")
     const val DEFAULT_URL = "https://www.gstatic.com/generate_204"
-    fun defaults(): JSONObject = obj(
-        "probeMode" to "proxy",
-        "probeTimeout" to 5,
-        "probeMethod" to "GET",
-        "probeVariant" to "default",
-        "probeURL" to DEFAULT_URL,
-        "probeExpectedStatus" to 204,
-        "probeExpectedBody" to "",
-    )
-    fun normalize(raw: JSONObject): JSONObject = defaults().merge(raw).also(::validate)
-    fun validate(value: JSONObject) {
+    fun normalizeMode(value: JSONObject) {
         // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
         if (value.opt("probeMode") == "activeProxy") value.put("probeMode", "proxy")
+    }
+    fun validate(value: JSONObject) {
+        normalizeMode(value)
         val mode = value.opt("probeMode")
         val timeout = value.opt("probeTimeout")
         val method = value.opt("probeMethod")
@@ -406,8 +399,7 @@ object Settings {
     fun normalize(raw: JSONObject, credentials: JSONObject?): JSONObject {
         val value = defaults().merge(raw)
         if (value.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
-        // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
-        if (value.opt("probeMode") == "activeProxy") value.put("probeMode", "proxy")
+        ProbeSettings.normalizeMode(value)
         fields.forEach { field ->
             val item = value.get(field.key)
             if (field.initial is Boolean && item !is Boolean || field.initial is Int && item !is Int ||
