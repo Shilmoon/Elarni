@@ -750,7 +750,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     }
 
     /** Builds the `compileProfile` request of [node] without its profile: emits `routesV2` + `runtime.policyRouting` + `policyVersion: 1` when policy-active. */
-    private fun buildCompileRequest(
+    internal fun buildCompileRequest(
         node: JSONObject,
         route: JSONObject?,
         setting: JSONObject,
@@ -800,8 +800,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                 request.put("routesV2", obj("version" to PolicyRouting.ROUTE_MODEL_V2_VERSION, "rules" to JSONArray()))
             }
             if (backups.isNotEmpty()) {
-                val candidates = Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups, policyMode = true) { backupRoute ->
-                    val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner, recordFixedRuleOwners = false)
+                val candidates = Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups, policyMode = true) { candidateIndex, backupRoute ->
+                    val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner, backupCandidateIndex = candidateIndex)
                     if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
                     resolved.routeModelV2
                 }

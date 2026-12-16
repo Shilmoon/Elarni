@@ -172,18 +172,58 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 
         internal fun policyFixedOwnerNodeId(endpoint: JSONObject, compiled: Catalog.CompiledTunnel): String? {
             val slots = compiled.slotMap ?: return null
-            if (slots.fixedRuleServersByIndex.isEmpty()) return null
+            if (slots.fixedRuleServersByIndex.isEmpty() && slots.backupFixedRuleServers.isEmpty()) return null
             val tag = endpoint.string("outboundTag").ifEmpty { Automation.endpointOutbound(compiled.config, endpoint).orEmpty() }
             if (tag.isEmpty()) return null
-            val rules = compiled.config.optJSONObject("routing")?.optJSONArray("rules") ?: return null
             val prefix = "elarni-policy-fixed-rule-"
-            for (i in 0 until rules.length()) {
-                val rule = rules.optJSONObject(i) ?: continue
-                if (rule.string("outboundTag") != tag) continue
-                val ruleTag = rule.string("ruleTag")
-                if (!ruleTag.startsWith(prefix)) continue
-                val idx = ruleTag.removePrefix(prefix).substringBefore('-').toIntOrNull() ?: continue
-                slots.fixedRuleServersByIndex[idx]?.second?.let { return it }
+            fun findOwnerInRules(rules: JSONArray?, byIndex: Map<Int, Pair<String, String>>): String? {
+                if (rules == null || byIndex.isEmpty()) return null
+                for (i in 0 until rules.length()) {
+                    val rule = rules.optJSONObject(i) ?: continue
+                    if (rule.string("outboundTag") != tag) continue
+                    val ruleTag = rule.string("ruleTag")
+                    if (!ruleTag.startsWith(prefix)) continue
+                    val idx = ruleTag.removePrefix(prefix).substringBefore('-').toIntOrNull() ?: continue
+                    byIndex[idx]?.second?.let { return it }
+                }
+                return null
+            }
+            findOwnerInRules(
+                compiled.config.optJSONObject("routing")?.optJSONArray("rules"),
+                slots.fixedRuleServersByIndex,
+            )?.let { return it }
+            if (slots.backupFixedRuleServers.isNotEmpty()) {
+                val setNameToCandidate = LinkedHashMap<String, Int>()
+                val memberTagToCandidate = LinkedHashMap<String, Int>()
+                compiled.failover?.objects("members").orEmpty().forEach { member ->
+                    if (!member.has("candidate") || member.isNull("candidate")) return@forEach
+                    val candIdx = member.optInt("candidate", -1)
+                    if (candIdx < 0) return@forEach
+                    val setName = member.string("set")
+                    if (setName.isNotEmpty()) setNameToCandidate.putIfAbsent(setName, candIdx)
+                    val mTag = member.string("tag")
+                    if (mTag.isNotEmpty()) memberTagToCandidate.putIfAbsent(mTag, candIdx)
+                }
+                val ruleSets = compiled.config.optJSONObject("elarniRuleSets")?.optJSONArray("sets")
+                if (ruleSets != null) {
+                    for (i in 0 until ruleSets.length()) {
+                        val setObj = ruleSets.optJSONObject(i) ?: continue
+                        val setName = setObj.string("name")
+                        var candIdx = if (setName.isNotEmpty()) setNameToCandidate[setName] else null
+                        if (candIdx == null) {
+                            val members = setObj.optJSONArray("members")
+                            if (members != null) {
+                                for (j in 0 until members.length()) {
+                                    val mTag = members.optString(j, "")
+                                    memberTagToCandidate[mTag]?.let { candIdx = it; return@let }
+                                    if (candIdx != null) break
+                                }
+                            }
+                        }
+                        val backupMap = candIdx?.let { slots.backupFixedRuleServers[it] } ?: continue
+                        findOwnerInRules(setObj.optJSONObject("routing")?.optJSONArray("rules"), backupMap)?.let { return it }
+                    }
+                }
             }
             return null
         }
@@ -240,6 +280,14 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 return settingsForNode(it, obeyExplicitStrategyWhenUnset = true)
             }
             return settingsForNode(primaryId, obeyExplicitStrategyWhenUnset = false)
+        }
+
+        internal fun replacementValidityCheck(
+            valid: () -> Unit,
+            networkCurrent: () -> Boolean,
+        ): () -> Unit = {
+            valid()
+            if (!networkCurrent()) throw AppFailure(PathDecision.MOVED)
         }
     }
 
@@ -321,8 +369,16 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         @Volatile var latestSnapshot: JSONObject? = null
             private set
 
+        private data class ReplayRequestKey(
+            val expectedSession: String?,
+            val expectedRevision: Long?,
+            val expectedGroupGeneration: Long?,
+            val groupId: String,
+            val memberId: String,
+        )
+
         private data class ReplayEntry(
-            val payloadKey: String,
+            val payloadKey: ReplayRequestKey,
             val ack: JSONObject,
             val compensated: Boolean = false,
             val failureCode: String? = null,
@@ -492,6 +548,21 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             if (expectedSession != null && expectedSession != activeSessionId) {
                 throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
             }
+            // Key replay identity strictly on stable logical caller inputs BEFORE resolving current
+            // revision slot indices or defaulting omitted expectedRevision/expectedGroupGeneration,
+            // so replays survive later selections and same-session member reorderings safely.
+            val payloadKey = ReplayRequestKey(
+                expectedSession = expectedSession,
+                expectedRevision = expectedRevision,
+                expectedGroupGeneration = expectedGroupGeneration,
+                groupId = groupId,
+                memberId = memberId,
+            )
+            replayCache[requestId]?.let { entry ->
+                if (entry.payloadKey != payloadKey) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                if (entry.compensated) throw AppFailure(entry.failureCode ?: "storage_unavailable")
+                return@synchronized PolicySelectionResult(entry.ack.copy(), replayed = true)
+            }
             val slots = revisionSlotMaps[activeRevision] ?: throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
             val groupSlot = slots.groupSlot(groupId)
             if (groupSlot < 0) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
@@ -500,14 +571,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val reqRev = expectedRevision ?: activeRevision
             val currentGen = currentGroupGenerationLocked(groupSlot)
             val reqGen = expectedGroupGeneration ?: currentGen
-            val payloadKey = "$reqRev:$reqGen:$groupSlot:$memberSlot"
-
-            // Exact replay returns recorded ack BEFORE stale-generation check; mismatched reuse fails closed.
-            replayCache[requestId]?.let { entry ->
-                if (entry.payloadKey != payloadKey) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-                if (entry.compensated) throw AppFailure(entry.failureCode ?: "storage_unavailable")
-                return@synchronized PolicySelectionResult(entry.ack.copy(), replayed = true)
-            }
             if (reqRev != activeRevision) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
             if (expectedGroupGeneration != null && currentGen >= 0L && expectedGroupGeneration != currentGen) {
                 throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
@@ -1341,7 +1404,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                     answers = answers,
                     decided = { if (!networkCurrent()) throw AppFailure(PathDecision.MOVED) },
                     networkGeneration = attempt.networkGeneration,
-                    valid = valid,
+                    valid = replacementValidityCheck(valid, networkCurrent),
                 )
             },
             now = now,
@@ -1410,7 +1473,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         // A per-app rule compiles to the UIDs of installed apps, which change without the catalog.
         val keep = epoch != null && catalog.settings.getString("perAppMode") == "off"
         if (keep) synchronized(probeTargets) {
-            if (probeEpoch != epoch) { probeTargets.clear(); probeEpoch = epoch!! }
+            if (probeEpoch != epoch) { probeTargets.clear(); probeEpoch = epoch }
             probeTargets[id]
         }?.let { return it }
         val config = catalog.compile(id, app)

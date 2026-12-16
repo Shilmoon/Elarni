@@ -1162,6 +1162,7 @@ object PolicyRouting {
         val groupMemberIds: List<List<String>>,
         val groupMemberServers: List<List<Pair<String, String>>>,
         val fixedRuleServersByIndex: Map<Int, Pair<String, String>> = emptyMap(),
+        val backupFixedRuleServers: Map<Int, Map<Int, Pair<String, String>>> = emptyMap(),
     ) {
         fun groupSlot(groupId: String): Int = groupIds.indexOf(groupId)
         fun memberSlot(groupSlot: Int, memberId: String): Int =
@@ -1181,11 +1182,16 @@ object PolicyRouting {
         val groupSlots = mutableListOf<String>()
         private val groupIndex = LinkedHashMap<String, Int>()
         private val fixedRuleServersByIndex = LinkedHashMap<Int, Pair<String, String>>()
+        private val backupFixedRuleServers = LinkedHashMap<Int, LinkedHashMap<Int, Pair<String, String>>>()
 
         fun internServer(ref: Pair<String, String>): Int = serverIndex.getOrPut(ref) { serverSlots.size.also { serverSlots.add(ref) } }
 
         fun recordFixedRuleServer(ruleIndex: Int, ref: Pair<String, String>) {
             fixedRuleServersByIndex[ruleIndex] = ref
+        }
+
+        fun recordBackupFixedRuleServer(candidateIndex: Int, ruleIndex: Int, ref: Pair<String, String>) {
+            backupFixedRuleServers.getOrPut(candidateIndex) { LinkedHashMap() }[ruleIndex] = ref
         }
 
         fun internGroup(gid: String): Int = groupIndex.getOrPut(gid) {
@@ -1251,6 +1257,7 @@ object PolicyRouting {
                 groupMemberIds,
                 groupMemberServers,
                 LinkedHashMap(fixedRuleServersByIndex),
+                backupFixedRuleServers.mapValues { (_, v) -> LinkedHashMap(v) },
             )
             return Triple(policyRouting, slotMap, depEntries)
         }
@@ -1271,7 +1278,7 @@ object PolicyRouting {
         route: JSONObject,
         interner: PolicySlotInterner? = null,
         revisionOverride: Long? = null,
-        recordFixedRuleOwners: Boolean = true,
+        backupCandidateIndex: Int? = null,
     ): ResolvedPolicyRoute {
         val profile = route.optJSONObject("profile") ?: JSONObject()
         val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(profile)
@@ -1312,9 +1319,11 @@ object PolicyRouting {
                 }
                 "custom" -> {
                     val rawTarget = rule.getJSONObject("target")
-                    if (recordFixedRuleOwners && rawTarget.string("kind") == "server") {
+                    if (rawTarget.string("kind") == "server") {
                         rawTarget.optJSONObject("server")?.let { s ->
-                            slots.recordFixedRuleServer(idx, s.getString("subscriptionId") to s.getString("nodeId"))
+                            val ref = s.getString("subscriptionId") to s.getString("nodeId")
+                            if (backupCandidateIndex == null) slots.recordFixedRuleServer(idx, ref)
+                            else slots.recordBackupFixedRuleServer(backupCandidateIndex, idx, ref)
                         }
                     }
                     effectiveRules.put(obj(
@@ -1331,9 +1340,11 @@ object PolicyRouting {
                         missingManaged.add(sid)
                     } else (lists.optJSONArray(sid) ?: JSONArray()).takeIf { it.length() > 0 }?.let { d ->
                         val rawTarget = rule.getJSONObject("target")
-                        if (recordFixedRuleOwners && rawTarget.string("kind") == "server") {
+                        if (rawTarget.string("kind") == "server") {
                             rawTarget.optJSONObject("server")?.let { s ->
-                                slots.recordFixedRuleServer(idx, s.getString("subscriptionId") to s.getString("nodeId"))
+                                val ref = s.getString("subscriptionId") to s.getString("nodeId")
+                                if (backupCandidateIndex == null) slots.recordFixedRuleServer(idx, ref)
+                                else slots.recordBackupFixedRuleServer(backupCandidateIndex, idx, ref)
                             }
                         }
                         val t = slots.resolveTarget(rawTarget)

@@ -1234,7 +1234,7 @@ class AutomationTest {
             selected = "a",
             backups = listOf("b", "c"),
             policyMode = true,
-            resolvePolicyRoute = { r -> obj("version" to 2, "rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "AsIs", "tagMarker" to r.getString("id")) },
+            resolvePolicyRoute = { _, r -> obj("version" to 2, "rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "AsIs", "tagMarker" to r.getString("id")) },
         )
         assertEquals(2, candidates.size)
         // Backup b shares primary's route r1 -> sameRoutes: true, neither routes nor routesV2.

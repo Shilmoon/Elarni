@@ -1592,4 +1592,260 @@ class EngineTest {
         assertEquals("automatic", runtimeServers[0].getString("preferredIp"))
         assertEquals("ipv6", runtimeServers[1].getString("preferredIp"))
     }
+
+    @Test
+    fun r2Finding3_replayIdentityUsesLogicalRequestFieldsAcrossOmittedGenerationAndMemberReorder() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge, Any())
+        val (cfg1, manifestV1) = sampleCompiledManifest(1L)
+        controller.startCore(
+            configUtf8 = cfg1,
+            policyManifest = manifestV1,
+            slotMap = sampleSlotMap(1L),
+            failoverSpec = null,
+            probeTargets = emptyList(),
+            transferTargets = emptyList(),
+            failedTargets = emptyList(),
+            networkGeneration = 1L,
+            now = 0.0,
+            online = true,
+            doze = false,
+        )
+
+        // Case A: Omitted expectedGroupGeneration -> select m-b (req-omit), select m-a (req-next), replay req-omit.
+        val first = controller.selectPolicyMemberWithReplay("g-select", "m-b", "req-omit", expectedGroupGeneration = null)
+        assertFalse(first.replayed)
+        assertEquals("m-b", first.snapshot.objects("groups").first().string("activeMemberId"))
+
+        val second = controller.selectPolicyMemberWithReplay("g-select", "m-a", "req-next", expectedGroupGeneration = null)
+        assertFalse(second.replayed)
+        assertEquals("m-a", second.snapshot.objects("groups").first().string("activeMemberId"))
+
+        val replayedOmit = controller.selectPolicyMemberWithReplay("g-select", "m-b", "req-omit", expectedGroupGeneration = null)
+        assertTrue("replaying req-omit with omitted expectedGroupGeneration must return recorded ack", replayedOmit.replayed)
+        assertEquals("m-b", replayedOmit.snapshot.objects("groups").first().string("activeMemberId"))
+
+        // Case B: Fully specified request -> same-session reload reorders members [m-b, m-a] ->
+        // original replay succeeds, while reusing same requestId for m-a (now in m-b's old slot) fails with policy_invalid.
+        val currentGen = second.snapshot.objects("groups").first().getLong("generation")
+        val exact = controller.selectPolicyMemberWithReplay(
+            groupId = "g-select",
+            memberId = "m-b",
+            requestId = "req-exact",
+            expectedSession = controller.activeSessionId,
+            expectedRevision = 1L,
+            expectedGroupGeneration = currentGen,
+        )
+        assertFalse(exact.replayed)
+
+        val reorderedSlots = PolicyRouting.PolicySlotMap(
+            revision = 2L,
+            serverSlots = listOf("sub-1" to "n2", "sub-1" to "n1"),
+            groupIds = listOf("g-select", "g-fallback"),
+            groupMemberIds = listOf(listOf("m-b", "m-a"), listOf("m-f0", "m-f1")),
+            groupMemberServers = listOf(
+                listOf("sub-1" to "n2", "sub-1" to "n1"),
+                listOf("sub-1" to "n1", "sub-1" to "n2"),
+            ),
+        )
+        val (cfg2, manifestV2) = sampleCompiledManifest(2L)
+        controller.reloadRouting(
+            configUtf8 = cfg2,
+            policyManifest = manifestV2,
+            slotMap = reorderedSlots,
+            failedTargets = emptyList(),
+            activeMemberKeys = emptySet(),
+            now = 5.0,
+            online = true,
+        )
+
+        val replayedExact = controller.selectPolicyMemberWithReplay(
+            groupId = "g-select",
+            memberId = "m-b",
+            requestId = "req-exact",
+            expectedSession = controller.activeSessionId,
+            expectedRevision = 1L,
+            expectedGroupGeneration = currentGen,
+        )
+        assertTrue("replaying exact logical request after member reorder must return recorded ack", replayedExact.replayed)
+        assertEquals("m-b", replayedExact.snapshot.objects("groups").first().string("activeMemberId"))
+
+        val conflict = try {
+            controller.selectPolicyMemberWithReplay(
+                groupId = "g-select",
+                memberId = "m-a",
+                requestId = "req-exact",
+                expectedSession = controller.activeSessionId,
+                expectedRevision = 1L,
+                expectedGroupGeneration = currentGen,
+            )
+            null
+        } catch (err: AppFailure) {
+            err.code
+        }
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, conflict)
+    }
+
+    @Test
+    fun r2Finding5_replacementStartValidCallbackRejectsMidStartNetworkMove() {
+        var epochCurrent = true
+        var networkGeneration = 7L
+        val expectedGeneration = 7L
+        val valid = Engine.replacementValidityCheck(
+            valid = { if (!epochCurrent) throw AppFailure("cancelled") },
+            networkCurrent = { networkGeneration == expectedGeneration },
+        )
+        // Before path move: valid passes.
+        valid()
+        // Path moves while tunnel establishment is in progress (epoch still unchanged): valid throws MOVED before startCore().
+        networkGeneration = 8L
+        val movedCode = try {
+            valid()
+            null
+        } catch (err: AppFailure) {
+            err.code
+        }
+        assertEquals(PathDecision.MOVED, movedCode)
+        // Epoch cancellation also still throws cancelled.
+        networkGeneration = 7L
+        epochCurrent = false
+        val cancelledCode = try {
+            valid()
+            null
+        } catch (err: AppFailure) {
+            err.code
+        }
+        assertEquals("cancelled", cancelledCode)
+    }
+
+    @Test
+    fun r2Finding9_backupOnlyFixedTargetPreservesExplicitAutomaticPreference() {
+        val vlessConfig = { tag: String, host: String ->
+            obj(
+                "outbounds" to JSONArray(listOf(
+                    obj(
+                        "tag" to tag,
+                        "protocol" to "vless",
+                        "settings" to obj("vnext" to JSONArray(listOf(obj(
+                            "address" to host,
+                            "port" to 443,
+                            "users" to JSONArray(listOf(obj("id" to "11111111-1111-4000-8000-000000000001", "encryption" to "none"))),
+                        )))),
+                        "streamSettings" to obj("network" to "tcp", "security" to "tls", "tlsSettings" to obj("serverName" to host)),
+                    ),
+                )),
+            )
+        }
+        val primaryNode = obj("id" to "n-primary", "format" to "xrayProfile", "config" to vlessConfig("proxy", "primary.example.invalid"))
+        val backupNode = obj("id" to "n-backup", "format" to "xrayProfile", "config" to vlessConfig("backup", "backup.example.invalid"))
+        val fixedAutoNode = obj(
+            "id" to "n-fixed-auto",
+            "format" to "xrayProfile",
+            "ipPreference" to "automatic",
+            "config" to vlessConfig("fixed", "fixed-v6.example.invalid"),
+        )
+        val backupRoute = obj(
+            "id" to "route-backup",
+            "enabled" to true,
+            "profile" to obj("Name" to "BackupPolicy", "GlobalProxy" to "true", "RouteOrder" to "block-proxy-direct"),
+            "routeModel" to obj("rules" to JSONArray()),
+            "lists" to obj(),
+            "policy" to obj(
+                "version" to 1,
+                "rules" to JSONArray(listOf(
+                    obj("kind" to "builtin", "action" to "block"),
+                    obj(
+                        "kind" to "custom",
+                        "id" to "r-backup-fixed",
+                        "domains" to JSONArray(listOf("domain:fixed-backup.example.invalid")),
+                        "ips" to JSONArray(),
+                        "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n-fixed-auto")),
+                    ),
+                    obj("kind" to "builtin", "action" to "proxy"),
+                    obj("kind" to "builtin", "action" to "direct"),
+                )),
+            ),
+        )
+        val appSettingsV4 = obj(
+            "socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
+            "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200",
+            "fragmentInterval" to "10-20", "muxEnabled" to false, "tlsFingerprint" to "chrome",
+            "preferredIP" to "ipv4", "profilePreferredIP" to "inherit", "idleTimeoutSeconds" to 300,
+            "sniffingEnabled" to true, "useDNSFromJSON" to false, "profileDNSMode" to "default",
+            "perAppMode" to "off", "perAppProcesses" to JSONArray(), "inboundAuthEnabled" to false, "xrayTunEnabled" to true,
+        )
+        // Put backupNode in a separate source so primary has no route while backup candidate 0 has backupRoute.
+        val catalogSplit = Catalog(obj(
+            "version" to 2,
+            "installationID" to "a".repeat(64),
+            "revision" to 1L,
+            "selectedNodeId" to "n-primary",
+            "settings" to appSettingsV4,
+            "subscriptions" to JSONArray(listOf(
+                obj("id" to "sub-primary", "nodes" to JSONArray(listOf(primaryNode))),
+                obj("id" to "sub-1", "nodes" to JSONArray(listOf(backupNode, fixedAutoNode))),
+            )),
+            "profiles" to JSONArray(listOf(backupRoute)),
+            "assignments" to obj("sub-1" to "route-backup"),
+        ))
+        val (_, policyActive, builtSlots) = catalogSplit.buildCompileRequest(
+            node = primaryNode,
+            route = null,
+            setting = appSettingsV4,
+            context = null,
+            vpn = true,
+            inboundAuth = null,
+            backups = listOf("n-backup"),
+            requireManagedLists = false,
+            allowPolicy = true,
+        )
+        assertTrue(policyActive)
+        val slotMap = requireNotNull(builtSlots)
+        assertEquals("sub-1" to "n-fixed-auto", slotMap.backupFixedRuleServers[0]?.get(1))
+
+        val compiledConfig = obj(
+            "outbounds" to JSONArray(listOf(
+                obj("tag" to "proxy", "protocol" to "vless"),
+                obj("tag" to "elarni-failover-b0", "protocol" to "vless"),
+                obj("tag" to "elarni-policy-fixed-abcdef0123456789", "protocol" to "vless"),
+            )),
+            "routing" to obj("rules" to JSONArray()),
+            "elarniRuleSets" to obj(
+                "sets" to JSONArray(listOf(
+                    obj(
+                        "name" to "elarni-failover-rules-1",
+                        "members" to JSONArray(listOf("elarni-failover-b0")),
+                        "routing" to obj(
+                            "rules" to JSONArray(listOf(
+                                obj(
+                                    "ruleTag" to "elarni-policy-fixed-rule-1-domain",
+                                    "outboundTag" to "elarni-policy-fixed-abcdef0123456789",
+                                ),
+                            )),
+                        ),
+                    ),
+                )),
+            ),
+        )
+        val failover = obj(
+            "members" to JSONArray(listOf(
+                obj("tag" to "proxy"),
+                obj("tag" to "elarni-failover-b0", "candidate" to 0, "set" to "elarni-failover-rules-1"),
+            )),
+        )
+        val compiled = Catalog.CompiledTunnel(compiledConfig, compiledConfig.toString(), failover, obj("version" to 1), slotMap)
+        val backupFixedEp = obj(
+            "addressPath" to "/outbounds/2/settings/vnext/0/address",
+            "outboundTag" to "elarni-policy-fixed-abcdef0123456789",
+            "ownerKind" to "policyFixed",
+            "domainStrategy" to "AsIs",
+        )
+        val reached = Engine.reachedSettingsForEndpoint(backupFixedEp, catalogSplit, compiled, mapOf("elarni-failover-b0" to "n-backup"), "n-primary", appSettingsV4)
+        val v6 = InetAddress.getByName("2001:db8::99")
+        assertEquals(
+            "backup-only policyFixed server with explicit ipPreference=automatic and AsIs strategy must select IPv6 under IPv4 app preference",
+            listOf(v6),
+            Engine.select(listOf(v6), Engine.preference(reached), backupFixedEp.string("domainStrategy")),
+        )
+    }
 }

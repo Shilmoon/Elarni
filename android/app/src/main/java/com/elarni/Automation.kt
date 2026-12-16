@@ -410,17 +410,17 @@ class Automation(saved: JSONObject) {
             selected: String,
             backups: List<String>,
             policyMode: Boolean = false,
-            resolvePolicyRoute: ((JSONObject) -> JSONObject)? = null,
+            resolvePolicyRoute: ((Int, JSONObject) -> JSONObject)? = null,
         ): List<JSONObject> {
             val ownRouteId = coreRunnable(sources, routes, assignments)[selected]?.second?.string("id")
-            return coreMembers(sources, routes, assignments, settings, selected, backups).map { (node, route, preference, same) ->
+            return coreMembers(sources, routes, assignments, settings, selected, backups).mapIndexed { candidateIndex, (node, route, preference, same) ->
                 obj("server" to node.opt("config"), "sameGeofiles" to same).apply {
                     if (policyMode) {
                         val routeId = route?.string("id")
                         when {
                             routeId == ownRouteId -> put("sameRoutes", true)
                             route != null && PolicyRouting.isPolicyActive(route) -> {
-                                val resolved = resolvePolicyRoute?.invoke(route)
+                                val resolved = resolvePolicyRoute?.invoke(candidateIndex, route)
                                     ?: throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
                                 put("routesV2", resolved)
                             }
