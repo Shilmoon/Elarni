@@ -763,3 +763,149 @@ func TestTheOwnRouteOfAnAskerIsThatOfTheProgramBehindItsSocket(t *testing.T) {
 		t.Fatal("routing that cannot tell whether it has process rules is asked for askers")
 	}
 }
+
+type preferredOutbound struct {
+	outbound.Handler
+	tag  string
+	pref internet.DomainStrategy
+}
+
+func (o preferredOutbound) Tag() string                                  { return o.tag }
+func (o preferredOutbound) PreferredIPStrategy() internet.DomainStrategy { return o.pref }
+
+type preferredOutboundManager struct {
+	outbound.Manager
+	byTag map[string]outbound.Handler
+}
+
+func (m preferredOutboundManager) GetHandler(tag string) outbound.Handler { return m.byTag[tag] }
+func (m preferredOutboundManager) GetDefaultHandler() outbound.Handler    { return nil }
+
+// PR 21 (F6): divergent AAAA across exits (Exit A IPv6-alive vs Exit B IPv6-dead) and per-member
+// preferredIp (ForceIPv4 suppresses AAAA without probing; ForceIPv6 keeps AAAA; AsIs uses checkIPv6).
+func TestPolicyDivergentAAAAAndPerMemberPreferredIP(t *testing.T) {
+	pubV6 := net.ParseIP("2a00:1450:4001::7")
+	// Divergent AAAA per exit under isolated F5 DNSContextKeys.
+	dialByMember := func(ctx context.Context, _ string, dest net.Destination) (net.Conn, error) {
+		key, _ := routing.DNSContextFromContext(ctx)
+		if key.Member == "exit-v6-alive" {
+			return tlsServerConn(t), nil
+		}
+		if dest.Address.Family().IsIPv6() {
+			return nil, errors.New("network is unreachable")
+		}
+		return tlsServerConn(t), nil
+	}
+	check := newIPv6Check(dialByMember, func(string, net.Destination, string) string { return "default" }, nil,
+		[]ipv6Service{{tcp443("2606:4700:4700::1111"), tcp443("1.1.1.1")}})
+	check.routePinned = func(ctx context.Context, _ string, _ net.Destination, _ string) string {
+		key, _ := routing.DNSContextFromContext(ctx)
+		return key.Member
+	}
+	check.timeout = time.Second
+	t.Cleanup(check.close)
+
+	keyAlive := routing.DNSContextKey{
+		Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "g-alive"},
+		Member:          "exit-v6-alive",
+		OwnerGeneration: 1,
+	}
+	keyDead := routing.DNSContextKey{
+		Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "g-dead"},
+		Member:          "exit-v6-dead",
+		OwnerGeneration: 1,
+	}
+
+	// Trigger both probes and wait until each context route finishes checking.
+	_ = check.deadOutboundContext("elarni-tun", keyAlive)
+	_ = check.deadOutboundContext("elarni-tun", keyDead)
+	waitSettled := func(key routing.DNSContextKey) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		ck := ipv6ContextKey{inbound: "elarni-tun", ctx: key}
+		for time.Now().Before(deadline) {
+			check.mu.Lock()
+			r := check.contextRoutes[ck]
+			done := r != nil && !r.running && !r.checked.IsZero()
+			check.mu.Unlock()
+			if done {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for IPv6 probe on %s", key.Member)
+	}
+	waitSettled(keyAlive)
+	waitSettled(keyDead)
+
+	if dead := check.deadOutboundContext("elarni-tun", keyAlive); dead != "" {
+		t.Fatalf("exit-v6-alive marked dead: %q", dead)
+	}
+	if dead := check.deadOutboundContext("elarni-tun", keyDead); dead != "exit-v6-dead" {
+		t.Fatalf("exit-v6-dead deadOutboundContext = %q, want exit-v6-dead", dead)
+	}
+	aliveCtx := routing.ContextWithDNSContext(context.Background(), keyAlive)
+	deadCtx := routing.ContextWithDNSContext(context.Background(), keyDead)
+	if got := check.reachableContext(aliveCtx, "elarni-tun", "a.test", []net.IP{pubV6}, dnsAsker{}, keyAlive); len(got) != 1 {
+		t.Fatalf("exit-v6-alive stripped AAAA: %v", got)
+	}
+	if got := check.reachableContext(deadCtx, "elarni-tun", "b.test", []net.IP{pubV6}, dnsAsker{}, keyDead); len(got) != 0 {
+		t.Fatalf("exit-v6-dead kept public AAAA: %v", got)
+	}
+
+	// Per-member preferredIp on Handler.answerIPQuery.
+	handlers := preferredOutboundManager{byTag: map[string]outbound.Handler{
+		"member-v4":    preferredOutbound{tag: "member-v4", pref: internet.DomainStrategy_FORCE_IP4},
+		"member-v6":    preferredOutbound{tag: "member-v6", pref: internet.DomainStrategy_FORCE_IP6},
+		"exit-v6-dead": preferredOutbound{tag: "exit-v6-dead", pref: internet.DomainStrategy_AS_IS},
+	}}
+	h := &Handler{
+		client:   staticClient{ips: []net.IP{pubV6}},
+		handlers: handlers,
+		ipv6:     check,
+		timeout:  time.Minute,
+	}
+	askAAAA := func(member string, key routing.DNSContextKey) dnsmessage.Message {
+		t.Helper()
+		key.Member = member
+		now := routing.ContextWithDNSContext(context.Background(), key)
+		msgs := make(capturedMessages, 1)
+		timer := signal.CancelAfterInactivity(context.Background(), func() {}, time.Minute)
+		h.answerIPQuery(now, now, 11, dnsmessage.TypeAAAA, "dual.test.", "elarni-tun", dnsAsker{}, msgs, timer, 512)
+		timer.SetTimeout(0)
+		b := <-msgs
+		defer b.Release()
+		var msg dnsmessage.Message
+		common.Must(msg.Unpack(b.Bytes()))
+		return msg
+	}
+
+	// ForceIPv4 member returns empty NOERROR for AAAA.
+	msgV4 := askAAAA("member-v4", routing.DNSContextKey{Owner: routing.FlowOwnerKey{Role: routing.FlowOwnerFixed}, OwnerGeneration: 1})
+	if msgV4.RCode != dnsmessage.RCodeSuccess || len(msgV4.Answers) != 0 {
+		t.Fatalf("ForceIPv4 member AAAA = rcode %v answers %d, want empty NOERROR", msgV4.RCode, len(msgV4.Answers))
+	}
+	// ForceIPv6 member keeps AAAA even with checkIPv6 enabled.
+	msgV6 := askAAAA("member-v6", routing.DNSContextKey{Owner: routing.FlowOwnerKey{Role: routing.FlowOwnerFixed}, OwnerGeneration: 1})
+	if msgV6.RCode != dnsmessage.RCodeSuccess || len(msgV6.Answers) != 1 {
+		t.Fatalf("ForceIPv6 member AAAA = rcode %v answers %d, want 1 AAAA", msgV6.RCode, len(msgV6.Answers))
+	}
+	// Automatic (AsIs) member on IPv6-dead exit strips public AAAA via checkIPv6.
+	msgAutoDead := askAAAA("exit-v6-dead", keyDead)
+	if msgAutoDead.RCode != dnsmessage.RCodeSuccess || len(msgAutoDead.Answers) != 0 {
+		t.Fatalf("Automatic IPv6-dead member AAAA = rcode %v answers %d, want stripped empty NOERROR", msgAutoDead.RCode, len(msgAutoDead.Answers))
+	}
+}
+
+func tlsServerConn(t *testing.T) net.Conn {
+	t.Helper()
+	client, server := gonet.Pipe()
+	go func() {
+		defer server.Close()
+		buf := make([]byte, 16384)
+		if _, err := server.Read(buf); err == nil {
+			_, _ = server.Write([]byte{22, 3, 3, 0, 1, 0})
+		}
+	}()
+	return client
+}

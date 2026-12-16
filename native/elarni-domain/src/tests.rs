@@ -5068,3 +5068,91 @@ fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_an
     assert_eq!(b7_ok["readiness"]["primaryUsable"], true);
     assert_eq!(b7_ok["readiness"]["defaultReady"], true);
 }
+
+#[test]
+fn pr21_tcp_dns_validation_and_http_v2_ffi_conflict() {
+    use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
+    use crate::model::{
+        ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
+    };
+    use crate::policy::ROUTING_POLICY_VERSION;
+
+    let http_outbound = json!({
+        "protocol": "http",
+        "settings": {"servers": [{"address": "proxy.example.com", "port": 8080}]}
+    });
+    let mk_routes = |servers: Vec<&str>| RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules: vec![],
+        dns_servers: servers.into_iter().map(str::to_owned).collect(),
+        static_hosts: BTreeMap::new(),
+        fallback_action: Some(RouteAction::Proxy),
+        domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+        fake_dns: false,
+        dns_policy: None,
+    };
+
+    // Malformed / local tcp:// DNS resolvers are rejected cleanly.
+    for bad in [
+        "tcp+local://1.1.1.1:53",
+        "tcp://dns.example:53",
+        "tcp://1.1.1.1:0",
+        "tcp://1.1.1.1/dns-query",
+    ] {
+        assert_eq!(
+            compile_xray_outbound_config_v2_with_manifest(
+                http_outbound.clone(),
+                &mk_routes(vec![bad]),
+                10890,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+            ),
+            Err(CompileError::InvalidDns),
+            "bad tcp resolver {bad}"
+        );
+    }
+
+    // Validated tcp:// IPv4 and IPv6 resolvers succeed with HTTP primary and pin TCP.
+    for good in ["tcp://1.1.1.1:53", "tcp://[2606:4700:4700::1111]:53"] {
+        let (compiled, _) = compile_xray_outbound_config_v2_with_manifest(
+            http_outbound.clone(),
+            &mk_routes(vec![good]),
+            10890,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+        )
+        .unwrap();
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let dns_ob = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "elarni-dns")
+            .unwrap();
+        assert_eq!(dns_ob["settings"]["network"], "tcp");
+    }
+
+    // FFI compileOutbound returns policy_dns_conflict for HTTP primary + plain UDP DNS.
+    let handle = FfiHandle::new();
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "compileOutbound",
+            "payload": {
+                "policyVersion": ROUTING_POLICY_VERSION,
+                "outbound": http_outbound,
+                "routesV2": mk_routes(vec!["1.1.1.1"]),
+                "socksPort": 10890,
+                "packetBackend": "nativeTun2Proxy",
+                "tunMtu": 1500,
+                "runtime": {}
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR);
+    assert_eq!(rep.unwrap()["code"], "policy_dns_conflict");
+}

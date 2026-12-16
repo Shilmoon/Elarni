@@ -43,7 +43,7 @@ func TestPolicyCapabilitiesAndReadPolicyGroupsLiveAvailability(t *testing.T) {
 	t.Cleanup(func() { _ = StopXray() })
 
 	caps := CurrentPolicyCapabilities()
-	if caps != (PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 0, ClashGroupImport: 0}) {
+	if caps != (PolicyCapabilities{Manifest: 1, Selection: 1, Reload: 1, DNS: 1, ClashGroupImport: 0}) {
 		t.Fatalf("unexpected capabilities: %+v", caps)
 	}
 
@@ -509,9 +509,9 @@ func TestPolicyFallbackLeavesSelectAndURLTestUntouched(t *testing.T) {
 	if exitB.hits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
 		t.Fatalf("unrelated exits received unexpected hits: exitB=%d freedom=%d", exitB.hits.Load(), freedomTrap.accepted.Load())
 	}
-	// Capabilities remain closed for unimplemented features (DNS & ClashGroupImport stay 0).
-	if caps := CurrentPolicyCapabilities(); caps.DNS != 0 || caps.ClashGroupImport != 0 {
-		t.Fatalf("unexpectedly enabled unimplemented capabilities: %+v", caps)
+	// Capabilities reflect PR 21 DNS enablement while ClashGroupImport stays 0.
+	if caps := CurrentPolicyCapabilities(); caps.DNS != 1 || caps.ClashGroupImport != 0 {
+		t.Fatalf("unexpected policy capabilities: %+v", caps)
 	}
 }
 
@@ -562,7 +562,7 @@ func TestPolicyLatencyLeavesSelectAndFallbackUntouched(t *testing.T) {
 	if exitA.hits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
 		t.Fatalf("unrelated exits received unexpected hits: exitA=%d freedom=%d", exitA.hits.Load(), freedomTrap.accepted.Load())
 	}
-	if caps := CurrentPolicyCapabilities(); caps.DNS != 0 || caps.ClashGroupImport != 0 {
-		t.Fatalf("unexpectedly enabled unimplemented capabilities: %+v", caps)
+	if caps := CurrentPolicyCapabilities(); caps.DNS != 1 || caps.ClashGroupImport != 0 {
+		t.Fatalf("unexpected policy capabilities: %+v", caps)
 	}
 }

@@ -409,6 +409,7 @@ type upstream struct {
 
 	mu          sync.Mutex
 	pending     map[uint16]time.Time
+	limits      map[uint16]int
 	retired     bool
 	closed      bool
 	retireTimer *retireTimerHandle
@@ -419,11 +420,16 @@ func (u *upstream) prunePendingLocked(now time.Time) {
 	for id, expires := range u.pending {
 		if !now.Before(expires) {
 			delete(u.pending, id)
+			delete(u.limits, id)
 		}
 	}
 }
 
 func (u *upstream) noteQuery(id uint16) {
+	u.noteQueryLimit(id, 0)
+}
+
+func (u *upstream) noteQueryLimit(id uint16, limit int) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.closed {
@@ -437,17 +443,36 @@ func (u *upstream) noteQuery(id uint16) {
 	if len(u.pending) >= 256 {
 		for oldID := range u.pending {
 			delete(u.pending, oldID)
+			delete(u.limits, oldID)
 			if len(u.pending) < 256 {
 				break
 			}
 		}
 	}
 	u.pending[id] = now.Add(scopedQueryTimeout)
+	if limit > 0 {
+		if u.limits == nil {
+			u.limits = make(map[uint16]int)
+		}
+		u.limits[id] = limit
+	}
+}
+
+func (u *upstream) takeLimit(id uint16) int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	limit, ok := u.limits[id]
+	if ok {
+		delete(u.limits, id)
+		return limit
+	}
+	return 512
 }
 
 func (u *upstream) doneQuery(id uint16) {
 	u.mu.Lock()
 	delete(u.pending, id)
+	delete(u.limits, id)
 	u.prunePendingLocked(scopedNow())
 	shouldClose := u.retired && !u.closed && len(u.pending) == 0
 	u.mu.Unlock()
@@ -488,6 +513,7 @@ func (u *upstream) close() {
 	onClose := u.onClose
 	u.onClose = nil
 	u.pending = nil
+	u.limits = nil
 	cancel := u.cancel
 	u.mu.Unlock()
 
@@ -505,8 +531,9 @@ func (u *upstream) close() {
 // keyed by compact F5 routing.DNSContextKey + destination so switching one policy group retires
 // only that group's upstream with a bounded drain deadline and never evicts unrelated owners.
 type upstreams struct {
-	target net.Destination
-	dialer internet.Dialer
+	target     net.Destination
+	srcNetwork net.Network
+	dialer     internet.Dialer
 	// replies gives the reply read from an upstream to the app; ended is told the error that ended
 	// the reading of a sole non-policy upstream.
 	replies func(*buf.Buffer) error
@@ -717,6 +744,7 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 	if _, open := <-up.conn.connReady; !open {
 		return
 	}
+	truncateForUDP := u.srcNetwork != net.Network_TCP && key.dest.Network == net.Network_TCP
 	for {
 		b, err := reader.ReadMessage()
 		if err == nil {
@@ -724,6 +752,23 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 			hasID := b.Len() >= 2
 			if hasID {
 				respID = binary.BigEndian.Uint16(b.Bytes()[:2])
+			}
+			if truncateForUDP {
+				limit := 512
+				if hasID {
+					limit = up.takeLimit(respID)
+				}
+				if int(b.Len()) > limit {
+					truncated, ok := truncateUDPResponse(b.Bytes())
+					b.Release()
+					if !ok {
+						if hasID {
+							up.doneQuery(respID)
+						}
+						continue
+					}
+					b = truncated
+				}
 			}
 			err = u.replies(b)
 			if err == nil && hasID {

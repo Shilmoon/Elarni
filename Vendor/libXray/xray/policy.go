@@ -101,7 +101,7 @@ func CurrentPolicyCapabilities() PolicyCapabilities {
 		Manifest:         PolicyManifestVersion,
 		Selection:        1,
 		Reload:           1,
-		DNS:              0,
+		DNS:              1,
 		ClashGroupImport: 0,
 	}
 }

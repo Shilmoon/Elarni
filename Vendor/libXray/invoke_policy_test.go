@@ -122,7 +122,7 @@ func TestInvokePolicyCapabilitiesReadSelectAndReload(t *testing.T) {
 		if err := json.Unmarshal(data, &obj); err != nil {
 			t.Fatalf("policyCapabilities (%s) bad data %s: %v", name, data, err)
 		}
-		want := map[string]int{"manifest": 1, "selection": 1, "reload": 1, "dns": 0, "clashGroupImport": 0}
+		want := map[string]int{"manifest": 1, "selection": 1, "reload": 1, "dns": 1, "clashGroupImport": 0}
 		if len(obj) != len(want) {
 			t.Fatalf("policyCapabilities (%s) keys = %v, want %v", name, obj, want)
 		}

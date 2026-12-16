@@ -10516,4 +10516,431 @@ mod pr09_policy_manifest_tests {
             Err(PolicyManifestError::InvalidJson)
         );
     }
+
+    #[test]
+    fn pr21_f6_http_targets_groups_and_fallbacks_enforce_tcp_or_doh_dns() {
+        use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
+        use crate::ffi::{
+            ELARNI_STATUS_COMPILE_ERROR, ELARNI_STATUS_OK, elarni_buffer_free, elarni_handle_free,
+            elarni_handle_new, elarni_request,
+        };
+        use crate::model::{
+            DeviceClass, DnsLookup, DnsPolicy, DnsResolver, EffectiveRouteOrigin, EffectiveRuleV2,
+            EffectiveTarget, FailoverCandidate, PacketBackend, PolicyGroupRuntime,
+            PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, ROUTE_MODEL_V2_VERSION,
+            RouteAction, RouteDomainStrategy, RouteModelV2, RuntimeOptions,
+        };
+        use crate::policy::{
+            PolicyError, PolicyErrorCode, PolicyGroupStrategy, ROUTING_POLICY_VERSION,
+            validate_policy_routing,
+        };
+        use crate::profile::compile_profile_v2;
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+
+        let vless = |tag: &str, host: &str, uuid: &str| {
+            json!({
+                "tag": tag,
+                "protocol": "vless",
+                "settings": {"vnext": [{"address": host, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
+            })
+        };
+        let http = |tag: &str, host: &str| {
+            json!({
+                "tag": tag,
+                "protocol": "http",
+                "settings": {"servers": [{"address": host, "port": 8080}]}
+            })
+        };
+        let ffi_call = |operation: &str, payload: Value| -> (crate::ffi::ElarniStatus, Value) {
+            let handle = elarni_handle_new();
+            let req =
+                json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
+            let mut out = crate::ffi::ElarniBuffer::default();
+            let status = unsafe { elarni_request(handle, req.as_ptr(), req.len(), &mut out) };
+            let body = if out.data.is_null() {
+                Value::Null
+            } else {
+                let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) };
+                serde_json::from_slice(bytes).unwrap()
+            };
+            unsafe {
+                elarni_buffer_free(out);
+                elarni_handle_free(handle);
+            }
+            (status, body)
+        };
+
+        let primary = vless(
+            "proxy",
+            "primary.example",
+            "00000000-0000-4000-8000-000000000001",
+        );
+        let fixed_vless = vless("v1", "v1.example", "00000000-0000-4000-8000-000000000002");
+        let http_srv = http("h1", "http.example");
+
+        let make_rt = |strategy: Option<PolicyGroupStrategy>| -> PolicyRoutingRuntime {
+            let servers = vec![
+                PolicyServerTarget {
+                    slot: 0,
+                    server: fixed_vless.clone(),
+                    preferred_ip: None,
+                    dns_hosts: BTreeMap::new(),
+                },
+                PolicyServerTarget {
+                    slot: 1,
+                    server: http_srv.clone(),
+                    preferred_ip: None,
+                    dns_hosts: BTreeMap::new(),
+                },
+            ];
+            let groups = match strategy {
+                Some(PolicyGroupStrategy::Select) => vec![PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![0, 1], // VLESS selected, HTTP still selectable!
+                    selected: Some(0),
+                }],
+                Some(st) => vec![PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: st,
+                    members: vec![0, 1],
+                    selected: None,
+                }],
+                None => vec![],
+            };
+            PolicyRoutingRuntime {
+                version: ROUTING_POLICY_VERSION,
+                revision: Some(3),
+                budget_class: DeviceClass::Desktop,
+                servers,
+                groups,
+            }
+        };
+
+        // 1. Fixed HTTP target and every reachable policy group strategy (select, fallback, url-test)
+        //    with plain UDP-only DNS or DoH+UDP fallback must be rejected at save, compile, and FFI.
+        for (label, strategy, target) in [
+            ("fixed-http", None, EffectiveTarget::Server { slot: 1 }),
+            (
+                "select-mixed",
+                Some(PolicyGroupStrategy::Select),
+                EffectiveTarget::Group { slot: 0 },
+            ),
+            (
+                "fallback-mixed",
+                Some(PolicyGroupStrategy::Fallback),
+                EffectiveTarget::Group { slot: 0 },
+            ),
+            (
+                "url-test-mixed",
+                Some(PolicyGroupStrategy::UrlTest),
+                EffectiveTarget::Group { slot: 0 },
+            ),
+        ] {
+            let pr = make_rt(strategy);
+            let rt = RuntimeOptions {
+                policy_routing: Some(pr.clone()),
+                ..Default::default()
+            };
+
+            for bad_servers in [
+                vec!["1.1.1.1".to_owned()],
+                vec!["https://1.1.1.1/dns-query".to_owned(), "8.8.8.8".to_owned()],
+            ] {
+                let routes = RouteModelV2 {
+                    version: ROUTE_MODEL_V2_VERSION,
+                    rules: vec![EffectiveRuleV2 {
+                        id: "r0".into(),
+                        target,
+                        domains: vec!["domain:work.example".into()],
+                        ips: vec![],
+                        origin: EffectiveRouteOrigin::Custom { index: 0 },
+                    }],
+                    dns_servers: bad_servers.clone(),
+                    static_hosts: BTreeMap::new(),
+                    fallback_action: Some(RouteAction::Proxy),
+                    domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+                    fake_dns: false,
+                    dns_policy: None,
+                };
+                assert_eq!(
+                    validate_policy_routing(&routes, Some(&pr)),
+                    Err(PolicyError::Code(PolicyErrorCode::PolicyDnsConflict)),
+                    "{label} with {bad_servers:?} must fail validate_policy_routing"
+                );
+                assert!(matches!(
+                    compile_profile_v2(
+                        json!({"outbounds": [primary.clone()]}),
+                        &routes,
+                        10890,
+                        PacketBackend::XrayTun,
+                        1500,
+                        &rt,
+                        None,
+                    ),
+                    Err(CompileError::PolicyDnsConflict(_))
+                ));
+                let (st, resp) = ffi_call(
+                    "compileProfile",
+                    json!({
+                        "policyVersion": ROUTING_POLICY_VERSION,
+                        "profile": {"outbounds": [primary.clone()]},
+                        "routesV2": routes,
+                        "socksPort": 10890,
+                        "packetBackend": "xrayTun",
+                        "tunMtu": 1500,
+                        "runtime": {"policyRouting": pr},
+                    }),
+                );
+                assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{label}: {resp}");
+                assert_eq!(resp["code"], "policy_dns_conflict", "{label}: {resp}");
+            }
+
+            // Same HTTP target/group SUCCEEDS with configured DoH or TCP DNS.
+            for good_servers in [
+                vec!["https://1.1.1.1/dns-query".to_owned()],
+                vec!["tcp://9.9.9.9:53".to_owned()],
+            ] {
+                let routes = RouteModelV2 {
+                    version: ROUTE_MODEL_V2_VERSION,
+                    rules: vec![EffectiveRuleV2 {
+                        id: "r0".into(),
+                        target,
+                        domains: vec!["domain:work.example".into()],
+                        ips: vec![],
+                        origin: EffectiveRouteOrigin::Custom { index: 0 },
+                    }],
+                    dns_servers: good_servers.clone(),
+                    static_hosts: BTreeMap::new(),
+                    fallback_action: Some(RouteAction::Proxy),
+                    domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+                    fake_dns: false,
+                    dns_policy: None,
+                };
+                assert!(validate_policy_routing(&routes, Some(&pr)).is_ok());
+                let (st, resp) = ffi_call(
+                    "compileProfile",
+                    json!({
+                        "policyVersion": ROUTING_POLICY_VERSION,
+                        "profile": {"outbounds": [primary.clone()]},
+                        "routesV2": routes,
+                        "socksPort": 10890,
+                        "packetBackend": "xrayTun",
+                        "tunMtu": 1500,
+                        "runtime": {"policyRouting": pr},
+                    }),
+                );
+                assert_eq!(
+                    st, ELARNI_STATUS_OK,
+                    "{label} with {good_servers:?}: {resp}"
+                );
+            }
+        }
+
+        // 2. Scoped DoH covering the HTTP rule's exact domains succeeds even with UDP general DNS,
+        //    but an uncovered HTTP domain is refused.
+        let pr_fixed = make_rt(None);
+        let scoped_doh = DnsPolicy {
+            remote: DnsResolver {
+                address: "1.1.1.1".into(),
+                bootstrap_ips: vec![],
+            },
+            domestic: DnsResolver {
+                address: "1.1.1.1".into(),
+                bootstrap_ips: vec![],
+            },
+            domestic_domains: None,
+            lookups: vec![
+                DnsLookup {
+                    address: "1.1.1.1".into(),
+                    bootstrap_ips: vec![],
+                    domains: None,
+                    lists: vec![],
+                },
+                DnsLookup {
+                    address: "https://9.9.9.9/dns-query".into(),
+                    bootstrap_ips: vec![],
+                    domains: Some(vec!["domain:work.example".into()]),
+                    lists: vec![],
+                },
+            ],
+            system_domains: vec![],
+        };
+        let covered_routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![EffectiveRuleV2 {
+                id: "r-work".into(),
+                target: EffectiveTarget::Server { slot: 1 },
+                domains: vec!["full:api.work.example".into()],
+                ips: vec![],
+                origin: EffectiveRouteOrigin::Custom { index: 0 },
+            }],
+            dns_servers: vec!["1.1.1.1".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Proxy),
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: Some(scoped_doh),
+        };
+        assert!(validate_policy_routing(&covered_routes, Some(&pr_fixed)).is_ok());
+        let mut uncovered = covered_routes.clone();
+        uncovered.rules[0]
+            .domains
+            .push("domain:other.example".into());
+        assert_eq!(
+            validate_policy_routing(&uncovered, Some(&pr_fixed)),
+            Err(PolicyError::Code(PolicyErrorCode::PolicyDnsConflict))
+        );
+
+        // 3. HTTP primary + DoH emits fail-closed UDP port-53 block rule; HTTP Recovery candidate
+        //    under UDP-only DNS is excluded with reason "policy".
+        let http_primary_routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["https://1.1.1.1/dns-query".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Direct),
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: None,
+        };
+        let (compiled_http_prim, _) = compile_xray_outbound_config_v2_with_manifest(
+            http_srv.clone(),
+            &http_primary_routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &RuntimeOptions::default(),
+        )
+        .unwrap();
+        let http_cfg: Value = serde_json::from_slice(&compiled_http_prim.config).unwrap();
+        assert!(
+            http_cfg["routing"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    r["inboundTag"] == json!(["elarni-dns-client"])
+                        && r["network"] == "udp"
+                        && r["port"] == 53
+                        && r["outboundTag"] == "elarni-block"
+                })
+        );
+
+        let udp_routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["1.1.1.1".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Proxy),
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: None,
+        };
+        let rec_rt = RuntimeOptions {
+            failover_candidates: vec![FailoverCandidate {
+                server: json!({"outbounds": [http_srv.clone()]}),
+                routes: None,
+                routes_v2: None,
+                same_routes: true,
+                preferred_ip: None,
+                same_geofiles: true,
+            }],
+            ..Default::default()
+        };
+        let rec_compiled = compile_profile_v2(
+            json!({"outbounds": [primary.clone()]}),
+            &udp_routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &rec_rt,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rec_compiled.left_out.len(), 1);
+        assert_eq!(rec_compiled.left_out[0].reason, "policy");
+
+        // 4. Per-member preferredIp: tunnel IPv4 + member IPv6/Automatic upgrades queryStrategy to
+        //    UseIP, enables checkIPv6, and keeps ForceIPv4 on primary and inheriting members.
+        let mixed_pref_rt = RuntimeOptions {
+            preferred_ip: PreferredIp::Ipv4,
+            policy_routing: Some(PolicyRoutingRuntime {
+                version: ROUTING_POLICY_VERSION,
+                revision: Some(4),
+                budget_class: DeviceClass::Desktop,
+                servers: vec![
+                    PolicyServerTarget {
+                        slot: 0,
+                        server: fixed_vless.clone(),
+                        preferred_ip: Some(PreferredIp::Ipv6),
+                        dns_hosts: BTreeMap::new(),
+                    },
+                    PolicyServerTarget {
+                        slot: 1,
+                        server: vless("v2", "v2.example", "00000000-0000-4000-8000-000000000003"),
+                        preferred_ip: Some(PreferredIp::Automatic),
+                        dns_hosts: BTreeMap::new(),
+                    },
+                ],
+                groups: vec![],
+            }),
+            ..RuntimeOptions::default()
+        };
+        let pref_routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![
+                EffectiveRuleV2 {
+                    id: "r-v6".into(),
+                    target: EffectiveTarget::Server { slot: 0 },
+                    domains: vec!["domain:v6.example".into()],
+                    ips: vec![],
+                    origin: EffectiveRouteOrigin::Custom { index: 0 },
+                },
+                EffectiveRuleV2 {
+                    id: "r-auto".into(),
+                    target: EffectiveTarget::Server { slot: 1 },
+                    domains: vec!["domain:auto.example".into()],
+                    ips: vec![],
+                    origin: EffectiveRouteOrigin::Custom { index: 1 },
+                },
+            ],
+            dns_servers: vec!["https://1.1.1.1/dns-query".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Proxy),
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: None,
+        };
+        let (pref_compiled, _) = compile_xray_outbound_config_v2_with_manifest(
+            primary,
+            &pref_routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &mixed_pref_rt,
+        )
+        .unwrap();
+        let pref_cfg: Value = serde_json::from_slice(&pref_compiled.config).unwrap();
+        assert_eq!(pref_cfg["dns"]["queryStrategy"], "UseIP");
+        assert_eq!(
+            pref_cfg["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"],
+            "ForceIPv4"
+        );
+        let dns_ob = pref_cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "elarni-dns")
+            .unwrap();
+        assert_eq!(dns_ob["settings"]["checkIPv6"], true);
+        assert!(pref_cfg["outbounds"].as_array().unwrap().iter().any(|o| {
+            o["tag"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("elarni-policy-fixed-"))
+                && o["streamSettings"]["sockopt"]["domainStrategy"] == "ForceIPv6"
+        }));
+    }
 }

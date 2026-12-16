@@ -400,6 +400,9 @@ func mergeLookupContext(base, caller context.Context) (context.Context, context.
 		return base, func() {}
 	}
 	ctx := probe.DNSContext(base, caller)
+	if routing.SkipSystemDNSFromContext(caller) {
+		ctx = routing.ContextWithSkipSystemDNS(ctx, true)
+	}
 	var cancel context.CancelFunc
 	if deadline, ok := caller.Deadline(); ok {
 		ctx, cancel = context.WithDeadline(ctx, deadline)

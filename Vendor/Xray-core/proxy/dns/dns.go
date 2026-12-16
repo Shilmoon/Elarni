@@ -304,9 +304,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	// routing.DNSContextKey (rule_sets.go).
 	ended := make(chan error, 1)
 	sent := &upstreams{
-		target: ob.Target,
-		dialer: d,
-		limit:  h.upstreamLimit(false, hasPolicies),
+		target:     ob.Target,
+		srcNetwork: srcNetwork,
+		dialer:     d,
+		limit:      h.upstreamLimit(false, hasPolicies),
 		ended: func(err error) {
 			select {
 			case ended <- err:
@@ -373,15 +374,23 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	// same flow.
 	sendLoop := func(key scopedKey, u *scopedUpstream) {
 		defer scoped.drop(key, u)
+		dk, _ := key.pinned.(routing.DNSContextKey)
+		failClosed := dk.PinEgress() || hasPolicies
 		for q := range u.send {
 			if err := u.writer.WriteMessage(q.msg); err != nil {
 				// The writer released q.msg. The link goes on, and the next query for server dials again.
 				u.doneQuery(q.id)
 				errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", q.domain, " to ", key.server)
+				if failClosed {
+					_ = h.rejectNonIPQuery(q.id, q.qType, q.domain, writer, dnsmessage.RCodeServerFailure)
+				}
 				scoped.drop(key, u)
 				for rest := range u.send {
 					u.doneQuery(rest.id)
 					rest.msg.Release()
+					if failClosed {
+						_ = h.rejectNonIPQuery(rest.id, rest.qType, rest.domain, writer, dnsmessage.RCodeServerFailure)
+					}
 				}
 				return
 			}
@@ -511,7 +520,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			if srcNetwork != net.Network_TCP && server.Network == net.Network_TCP {
 				limit = udpAnswerLimit(ednsSize)
 			}
-			q := scopedQuery{msg: b, domain: domain, id: id, limit: limit}
+			q := scopedQuery{msg: b, domain: domain, qType: qType, id: id, limit: limit}
 			if !upstream.enqueue(q) {
 				if server, upstream, matched, err = scopedFor(now, set, domain, dnsKey); matched && err == nil && upstream != nil {
 					if !upstream.enqueue(q) {
@@ -534,7 +543,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 			return err
 		}
-		up.noteQuery(id)
+		limit := 0
+		if srcNetwork != net.Network_TCP && up.key.dest.Network == net.Network_TCP {
+			limit = udpAnswerLimit(ednsSize)
+		}
+		up.noteQueryLimit(id, limit)
 		if err := up.writer.WriteMessage(b); err != nil {
 			up.doneQuery(id)
 			if dnsKey.PinEgress() || hasPolicies {
@@ -641,9 +654,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					go h.answerIPQuery(flow, now, id, qType, domain, inboundTag, asker, writer, timer, limit)
 				}
 			case RuleAction_Direct:
-				if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) && singleSystemQuestion(b.Bytes()) {
-					go systemOrForward(lookup, now, set, b, qType, domain, id, ednsSize)
-					continue
+				dnsKey, _ := h.dnsContextFor(now, inboundTag, domain)
+				if !isProtectedDNSKey(dnsKey) {
+					if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) && singleSystemQuestion(b.Bytes()) {
+						go systemOrForward(lookup, now, set, b, qType, domain, id, ednsSize)
+						continue
+					}
 				}
 				if err := forward(now, set, b, qType, domain, id, ednsSize); err != nil {
 					return err
@@ -749,6 +765,7 @@ func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsm
 			}
 			return client.LookupIP(domain, opt)
 		}
+		memberPref := h.memberIPStrategy(dnsKey.Member)
 		switch qType {
 		case dnsmessage.TypeA:
 			ips, ttl, err = runLookup(dns.IPOption{
@@ -757,13 +774,19 @@ func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsm
 				FakeEnable: true,
 			})
 		case dnsmessage.TypeAAAA:
+			if (memberPref == internet.DomainStrategy_FORCE_IP4 || memberPref == internet.DomainStrategy_USE_IP4) && !fromHosts(client, domain) {
+				ips, ttl, err = nil, 0, dns.ErrEmptyResponse
+				return
+			}
 			ips, ttl, err = runLookup(dns.IPOption{
 				IPv4Enable: false,
 				IPv6Enable: true,
 				FakeEnable: true,
 			})
 			// The static hosts are what the user or the provider set on purpose: they stay as written.
-			if set.checkIPv6 && !fromHosts(client, domain) {
+			// Members with explicit IPv6 preference keep AAAA answers without checkIPv6 stripping.
+			if set.checkIPv6 && !fromHosts(client, domain) &&
+				memberPref != internet.DomainStrategy_FORCE_IP6 && memberPref != internet.DomainStrategy_USE_IP6 {
 				ips = h.checkIPv6(now, inboundTag, domain, ips, asker, dnsKey)
 			}
 		}
@@ -950,8 +973,28 @@ const scopedSendQueueSize = 64
 type scopedQuery struct {
 	msg    *buf.Buffer
 	domain string
+	qType  dnsmessage.Type
 	id     uint16
 	limit  int
+}
+
+func isProtectedDNSKey(key routing.DNSContextKey) bool {
+	return key.PinEgress() ||
+		key.Owner.Role == routing.FlowOwnerPolicyGroup ||
+		key.Owner.Role == routing.FlowOwnerFixed
+}
+
+func (h *Handler) memberIPStrategy(member string) internet.DomainStrategy {
+	if member == "" || h.handlers == nil {
+		return internet.DomainStrategy_AS_IS
+	}
+	handler := h.handlers.GetHandler(member)
+	if provider, ok := handler.(interface {
+		PreferredIPStrategy() internet.DomainStrategy
+	}); ok {
+		return provider.PreferredIPStrategy()
+	}
+	return internet.DomainStrategy_AS_IS
 }
 
 // scopedQueryTimeout expires unanswered scoped DNS query IDs so a dropped UDP answer never

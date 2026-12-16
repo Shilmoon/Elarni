@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"context"
 	stdnet "net"
 	"sync/atomic"
 	"testing"
@@ -467,5 +468,57 @@ func TestUDPLiteralPeerNotedWhenFakeNameTableFull(t *testing.T) {
 	// First name's own port still maps back to the fake address.
 	if got := c.appPeer(net.UDPDestination(host, fakeFirst.Port)); got != fakeFirst {
 		t.Errorf("appPeer(first port) = %v, want %v", got, fakeFirst)
+	}
+}
+
+// PR 21 (F6): FakeDNS keeps one shared IPv4 + IPv6 mapping pool across policy selections and
+// resolves secondary real addresses inside the flow's effective F5 ownership context.
+func TestFakeDNSV4AndV6SharedPoolAcrossPolicySelections(t *testing.T) {
+	multi, err := fakedns.NewFakeDNSHolderMulti(&fakedns.FakeDnsPoolMulti{
+		Pools: []*fakedns.FakeDnsPool{
+			{IpPool: "198.18.0.0/15", LruSize: 256},
+			{IpPool: "fc00::/18", LruSize: 256},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := multi.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer multi.Close()
+	v4A := multi.GetFakeIPForDomain3("app.policy.test", true, false)
+	v6A := multi.GetFakeIPForDomain3("app.policy.test", false, true)
+	if len(v4A) != 1 || !v4A[0].Family().IsIPv4() || len(v6A) != 1 || !v6A[0].Family().IsIPv6() {
+		t.Fatalf("unexpected FakeDNS v4/v6 allocations: v4=%v v6=%v", v4A, v6A)
+	}
+	// Switching policy selection keeps the exact same FakeDNS pool mappings for both families.
+	v4B := multi.GetFakeIPForDomain3("app.policy.test", true, false)
+	v6B := multi.GetFakeIPForDomain3("app.policy.test", false, true)
+	if v4B[0] != v4A[0] || v6B[0] != v6A[0] {
+		t.Fatalf("shared FakeDNS pool diverged: v4 %v->%v, v6 %v->%v", v4A[0], v4B[0], v6A[0], v6B[0])
+	}
+	if multi.GetDomainFromFakeDNS(v4A[0]) != "app.policy.test" || multi.GetDomainFromFakeDNS(v6A[0]) != "app.policy.test" {
+		t.Fatalf("reverse FakeDNS lookup failed for v4=%v v6=%v", v4A[0], v6A[0])
+	}
+
+	// flowLookupContext propagates the flow's settled F5 policy group ownership and selected member
+	// so real-address lookups for secondary FakeDNS v4/v6 peers stay in the effective F5 context.
+	flow := &udpConn{route: routing_session.NewFlowRoute()}
+	flow.route.SettleWithOwnership("elarni-policy-client-exit-b", routing.FlowOwnership{
+		Role:            routing.FlowOwnerPolicyGroup,
+		PolicyGroup:     "elarni-policy-group-0",
+		SelectedTag:     "elarni-policy-client-exit-b",
+		GroupGeneration: 3,
+		HasPolicies:     true,
+	})
+	enriched := flowLookupContext(context.Background(), flow)
+	owner, ok := routing.FlowOwnerFromContext(enriched)
+	if !ok || owner.Role != routing.FlowOwnerPolicyGroup || owner.PolicyGroup != "elarni-policy-group-0" {
+		t.Fatalf("enriched FlowOwner = (%+v, %v), want policy_group elarni-policy-group-0", owner, ok)
+	}
+	outbounds := session.OutboundsFromContext(enriched)
+	if len(outbounds) == 0 || outbounds[len(outbounds)-1].Tag != "elarni-policy-client-exit-b" {
+		t.Fatalf("enriched outbound tag = %+v, want elarni-policy-client-exit-b", outbounds)
 	}
 }

@@ -473,7 +473,7 @@ fn fixed_server_policy_router_fixture_verifies_ordering_arms_and_tag_placement()
                 },
             },
         ],
-        dns_servers: vec!["192.0.2.53".into()],
+        dns_servers: vec!["https://192.0.2.53/dns-query".into()],
         static_hosts: BTreeMap::new(),
         fallback_action: None,
         domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),

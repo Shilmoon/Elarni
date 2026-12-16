@@ -17,6 +17,7 @@ import (
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
@@ -412,8 +413,9 @@ func (s *DNS) lookupIPWith(ctx context.Context, clients []*Client, domain string
 	}
 
 	// Elarni: System DNS for a name listed for it, before any name server; without a usable answer
-	// the lookup goes on as if the step were absent (system.go).
-	if s.system != nil && s.system.covers(domain) {
+	// the lookup goes on as if the step were absent (system.go). Protected F5 contexts and policy
+	// preliminary lookups never consult local system DNS (F6).
+	if s.system != nil && !skipSystemDNS(ctx) && s.system.covers(domain) {
 		ips, ttl, ok := s.system.lookupIP(ctx, domain, option)
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
@@ -439,6 +441,19 @@ func (s *DNS) lookupIPWith(ctx context.Context, clients []*Client, domain string
 	} else {
 		return s.serialQueryWith(ctx, clients, domain, option)
 	}
+}
+
+func skipSystemDNS(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if routing.SkipSystemDNSFromContext(ctx) || routing.DNSEgressPinnedFromContext(ctx) {
+		return true
+	}
+	if key, ok := routing.DNSContextFromContext(ctx); ok && key.PinEgress() {
+		return true
+	}
+	return session.GetForcedOutboundTagFromContext(ctx) != ""
 }
 
 // LookupHosts implements dns.HostsLookup.

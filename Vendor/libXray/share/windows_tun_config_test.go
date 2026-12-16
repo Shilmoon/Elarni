@@ -1005,3 +1005,152 @@ func TestWindowsTunnelOwnsTheRuleSetsItCarries(t *testing.T) {
 		}
 	}
 }
+
+func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
+	validPolicyFixture := func() map[string]any {
+		return map[string]any{
+			"elarniPolicy": map[string]any{
+				"version":  1,
+				"revision": 7,
+				"blockTag": "elarni-policy-block",
+			},
+			"inbounds": []any{
+				map[string]any{"tag": "elarni-tun", "protocol": "tun", "port": 0, "settings": map[string]any{"name": "elarni-tun", "mtu": 1500}},
+				map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890, "settings": map[string]any{"auth": "noauth", "udp": true}},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "elarni-proxy", "protocol": "vless", "settings": map[string]any{}},
+				map[string]any{"tag": "elarni-policy-client-a", "protocol": "vless", "settings": map[string]any{}},
+				map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+				map[string]any{
+					"tag":      "elarni-dns",
+					"protocol": "dns",
+					"settings": map[string]any{"address": "1.1.1.1", "port": 53, "network": "tcp", "checkIPv6": true},
+				},
+			},
+			"dns": map[string]any{
+				"tag":            "elarni-dns-client",
+				"servers":        []any{"tcp://1.1.1.1:53"},
+				"useSystemHosts": false,
+			},
+			"routing": map[string]any{
+				"domainStrategy": "IPIfNonMatch",
+				"balancers": []any{
+					map[string]any{
+						"tag":      "elarni-policy-group-0",
+						"selector": []any{"elarni-exact:elarni-policy-block"},
+					},
+				},
+				"rules": []any{
+					map[string]any{
+						"type":        "field",
+						"domain":      []any{"domain:work.example"},
+						"balancerTag": "elarni-policy-group-0",
+						"ruleTag":     "elarni-policy-group-rule-0-domain",
+					},
+				},
+			},
+			"elarniRuleSets": map[string]any{
+				"sets": []any{
+					map[string]any{
+						"name": "elarni-rules-1",
+						"dns": map[string]any{
+							"tag":            "elarni-dns-client",
+							"servers":        []any{"https://9.9.9.9/dns-query"},
+							"useSystemHosts": false,
+						},
+						"routing": map[string]any{
+							"balancers": []any{
+								map[string]any{
+									"tag":      "elarni-policy-group-0",
+									"selector": []any{"elarni-exact:elarni-policy-block"},
+								},
+							},
+							"rules": []any{},
+						},
+					},
+				},
+			},
+		}
+	}
+	encode := func(v map[string]any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Valid policy-compiled config succeeds and preserves elarniPolicy, managed balancers,
+	// TCP DNS forwarding, checkIPv6, and elarniRuleSets DNS settings.
+	outRaw, err := WindowsTunnelConfig(encode(validPolicyFixture()), "elarni-policy-tun")
+	if err != nil {
+		t.Fatalf("WindowsTunnelConfig rejected valid policy config: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(outRaw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := out["elarniPolicy"].(map[string]any); !ok {
+		t.Fatalf("elarniPolicy marker lost: %v", out["elarniPolicy"])
+	}
+	obs := out["outbounds"].([]any)
+	winDNS := obs[len(obs)-1].(map[string]any)
+	if winDNS["tag"] != "elarni-windows-dns" {
+		t.Fatalf("last outbound = %v, want elarni-windows-dns", winDNS["tag"])
+	}
+	winDNSSettings := winDNS["settings"].(map[string]any)
+	if winDNSSettings["network"] != "tcp" || winDNSSettings["checkIPv6"] != true || winDNSSettings["address"] != "1.1.1.1" {
+		t.Fatalf("unexpected elarni-windows-dns settings: %v", winDNSSettings)
+	}
+
+	// Forged / malformed policy markers, invalid balancers, spoofed tags, and useSystemHosts != false must be rejected.
+	badCases := map[string]func(cfg map[string]any){
+		"boolean elarniPolicy": func(cfg map[string]any) { cfg["elarniPolicy"] = true },
+		"wrong version":        func(cfg map[string]any) { cfg["elarniPolicy"].(map[string]any)["version"] = 2 },
+		"unknown marker field": func(cfg map[string]any) { cfg["elarniPolicy"].(map[string]any)["extra"] = true },
+		"non-reserved blockTag": func(cfg map[string]any) {
+			cfg["elarniPolicy"].(map[string]any)["blockTag"] = "block"
+		},
+		"blockTag not blackhole": func(cfg map[string]any) {
+			cfg["outbounds"].([]any)[2].(map[string]any)["protocol"] = "freedom"
+		},
+		"missing blockTag outbound": func(cfg map[string]any) {
+			obs := cfg["outbounds"].([]any)
+			cfg["outbounds"] = append(obs[:2], obs[3:]...)
+		},
+		"managed balancer non-block selector": func(cfg map[string]any) {
+			cfg["routing"].(map[string]any)["balancers"].([]any)[0].(map[string]any)["selector"] = []any{"elarni-exact:elarni-policy-client-a"}
+		},
+		"managed balancer fallbackTag": func(cfg map[string]any) {
+			cfg["routing"].(map[string]any)["balancers"].([]any)[0].(map[string]any)["fallbackTag"] = "elarni-proxy"
+		},
+		"rule set managed balancer bad selector": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			set["routing"].(map[string]any)["balancers"].([]any)[0].(map[string]any)["selector"] = []any{"elarni-proxy"}
+		},
+		"reserved policy tags without elarniPolicy": func(cfg map[string]any) {
+			delete(cfg, "elarniPolicy")
+		},
+		"useSystemHosts true": func(cfg map[string]any) {
+			cfg["dns"].(map[string]any)["useSystemHosts"] = true
+		},
+		"useSystemHosts null": func(cfg map[string]any) {
+			cfg["dns"].(map[string]any)["useSystemHosts"] = nil
+		},
+		"rule targets elarni-windows-dns": func(cfg map[string]any) {
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "outboundTag": "elarni-windows-dns"})
+		},
+		"forbidden policyManifest": func(cfg map[string]any) {
+			cfg["policyManifest"] = map[string]any{"version": 1}
+		},
+	}
+	for name, mutate := range badCases {
+		cfg := validPolicyFixture()
+		mutate(cfg)
+		if _, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun"); err == nil || err.Error() != "invalid_vpn_config" {
+			t.Errorf("%s: got err=%v, want invalid_vpn_config", name, err)
+		}
+	}
+}

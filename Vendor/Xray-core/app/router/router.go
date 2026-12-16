@@ -413,13 +413,22 @@ func (r *Router) pickRouteInternal(ctx routing.Context, st *routerState, chosen 
 
 	// Elarni: a connection that already has its real IP (TUN) is routed by it without a lookup. The
 	// dispatcher replaces a FakeDNS target with its domain, so such a target still resolves here.
+	// Under policy routing (F6), necessary preliminary lookups (IPOnDemand / IPIfNonMatch) run
+	// through the pinned protected primary remote resolver without local system DNS fallback.
+	withDNS := func(base routing.Context) routing.Context {
+		if chosen != nil && chosen.hasPolicies {
+			lookupCtx := routing.ContextWithSkipSystemDNS(routing.ContextWithPinned(context.Background(), chosen), true)
+			return routing_dns.ContextWithDNSClientAndContext(base, client, lookupCtx)
+		}
+		return routing_dns.ContextWithDNSClient(base, client)
+	}
 	if domainStrategy == Config_IpOnDemand && !skipDNSResolve && len(ctx.GetTargetIPs()) == 0 {
-		ctx = routing_dns.ContextWithDNSClient(ctx, client)
+		ctx = withDNS(ctx)
 	}
 
 	secondPass := domainStrategy == Config_IpIfNonMatch && len(ctx.GetTargetDomain()) != 0 && !skipDNSResolve
 	first := ctx
-	second := func() routing.Context { return routing_dns.ContextWithDNSClient(ctx, client) }
+	second := func() routing.Context { return withDNS(ctx) }
 
 	// Elarni: a connection from the TUN has the address the app dialed and, after sniffing, a name
 	// that is used for routing only. IPIfNonMatch means "by name first, by address if no name

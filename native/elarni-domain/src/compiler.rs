@@ -75,6 +75,8 @@ pub enum CompileError {
         actual: usize,
         allowed: usize,
     },
+    #[error("policy DNS transport or overlap conflict: {0}")]
+    PolicyDnsConflict(&'static str),
     #[error("invalid policy field: {0}")]
     InvalidPolicy(&'static str),
 }
@@ -98,6 +100,7 @@ impl CompileError {
             Self::PolicyBudgetExceeded { .. } | Self::PolicyLimitExceeded { .. } => {
                 PolicyErrorCode::PolicyBudgetExceeded
             }
+            Self::PolicyDnsConflict(_) => PolicyErrorCode::PolicyDnsConflict,
             Self::PolicyTargetMalformed => PolicyErrorCode::PolicyInvalid,
             _ => PolicyErrorCode::PolicyInvalid,
         }
@@ -156,6 +159,9 @@ pub(crate) fn policy_error_to_compile(err: crate::policy::PolicyError) -> Compil
                 actual: None,
                 allowed: crate::policy_budget::COMMON_MAX_ROUTE_MODEL_BYTES as u64,
             }
+        }
+        PolicyError::Code(PolicyErrorCode::PolicyDnsConflict) => {
+            CompileError::PolicyDnsConflict("policy DNS conflict")
         }
         PolicyError::Code(_) => CompileError::InvalidPolicy("policy"),
     }
@@ -284,13 +290,24 @@ fn build_hy2_proxy_outbound(
     }))
 }
 
-/// Compiled v2 policy configuration paired with its validated [`PolicyManifest`] and
-/// [`PolicyBudgetReport`] (Plan §§3.2, 3.5, 4.3 PR 09).
+/// Structured warning emitted when a `SystemDomains` entry is suppressed because a definitely
+/// protected policy rule takes precedence over local system DNS (Plan §2.5 F6, PR 21).
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyDnsWarning {
+    pub code: String,
+    pub domain: String,
+    pub rule_id: String,
+}
+
+/// Compiled v2 policy configuration paired with its validated [`PolicyManifest`],
+/// [`PolicyBudgetReport`], and any structured DNS warnings (Plan §§2.5, 3.2, 3.5, PRs 09, 21).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompiledPolicyConfig {
     pub config: Vec<u8>,
     pub policy_manifest: crate::policy_manifest::PolicyManifest,
     pub budget: crate::policy_manifest::PolicyBudgetReport,
+    pub dns_warnings: Vec<PolicyDnsWarning>,
 }
 
 pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileError> {
@@ -314,7 +331,7 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
         request.tun_mtu,
         &request.runtime,
     )
-    .map(|(config, _, _)| config)
+    .map(|(config, _, _, _)| config)
 }
 
 /// Compiles a Hysteria2 endpoint with a v2 effective route model and optional
@@ -364,7 +381,7 @@ pub fn compile_xray_config_v2_with_manifest(
     }
     let proxy_outbound = build_hy2_proxy_outbound(endpoint, authentication, obfuscation_password)?;
     let scaffold = routes_v2.dns_scaffold();
-    let (config, policy_manifest, budget) = compile_server_config(
+    let (config, policy_manifest, budget, dns_warnings) = compile_server_config(
         proxy_outbound,
         &scaffold,
         Some(routes_v2),
@@ -377,6 +394,7 @@ pub fn compile_xray_config_v2_with_manifest(
         config,
         policy_manifest: policy_manifest.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
         budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
+        dns_warnings,
     })
 }
 
@@ -396,6 +414,7 @@ fn compile_server_config(
         Vec<u8>,
         Option<crate::policy_manifest::PolicyManifest>,
         Option<crate::policy_manifest::PolicyBudgetReport>,
+        Vec<PolicyDnsWarning>,
     ),
     CompileError,
 > {
@@ -433,7 +452,7 @@ pub fn compile_xray_outbound_config_with_options(
     }
     let endpoint_host = normalize_client_outbound(&mut outbound)?;
     outbound["tag"] = json!("elarni-proxy");
-    let (config, _, _) = compile_server_config(
+    let (config, _, _, _) = compile_server_config(
         outbound,
         routes,
         None,
@@ -482,7 +501,7 @@ pub fn compile_xray_outbound_config_v2_with_manifest(
     let endpoint_host = normalize_client_outbound(&mut outbound)?;
     outbound["tag"] = json!("elarni-proxy");
     let scaffold = routes_v2.dns_scaffold();
-    let (config, policy_manifest, budget) = compile_server_config(
+    let (config, policy_manifest, budget, dns_warnings) = compile_server_config(
         outbound,
         &scaffold,
         Some(routes_v2),
@@ -497,6 +516,7 @@ pub fn compile_xray_outbound_config_v2_with_manifest(
             policy_manifest: policy_manifest
                 .ok_or(CompileError::InvalidPolicy("policyManifest"))?,
             budget: budget.ok_or(CompileError::InvalidPolicy("policyManifest"))?,
+            dns_warnings,
         },
         endpoint_host,
     ))
@@ -1197,7 +1217,7 @@ pub(crate) fn compile_owned_config(
         tun_mtu,
         runtime,
     )
-    .map(|(config, _, _)| config)
+    .map(|(config, _, _, _)| config)
 }
 
 #[allow(clippy::type_complexity)]
@@ -1214,11 +1234,12 @@ fn compile_owned_config_internal(
         Vec<u8>,
         Option<crate::policy_manifest::PolicyManifest>,
         Option<crate::policy_manifest::PolicyBudgetReport>,
+        Vec<PolicyDnsWarning>,
     ),
     CompileError,
 > {
     if let Some(v2) = routes_v2 {
-        crate::policy::validate_policy_routing(v2, runtime.policy_routing.as_ref())
+        crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
             .map_err(policy_error_to_compile)?;
         if let Some(pr) = &runtime.policy_routing {
             check_policy_input_budget(&proxy_outbound, v2, runtime, pr.budget_class)?;
@@ -1265,8 +1286,14 @@ fn compile_owned_config_internal(
         .iter()
         .map(|server| {
             if server.parse::<IpAddr>().is_ok()
-                || url::Url::parse(server)
-                    .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+                || valid_tcp_dns_server(server).is_some()
+                || url::Url::parse(server).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none()
+                })
             {
                 Ok(json!(server))
             } else {
@@ -1310,6 +1337,7 @@ fn compile_owned_config_internal(
     // server whatever the rules say, and Fake DNS asks it for the names that keep their address.
     let mut primary = 0;
     let mut system_domains = Vec::new();
+    let mut dns_warnings = Vec::new();
     if let Some(policy) = &routes.dns_policy {
         dns_servers.clear();
         let lookups = policy.ordered();
@@ -1328,7 +1356,14 @@ fn compile_owned_config_internal(
             return Err(CompileError::InvalidDns);
         }
         if !runtime.system_dns_unavailable {
-            system_domains.clone_from(&policy.system_domains);
+            if let Some(v2) = routes_v2 {
+                let (filtered, warnings) =
+                    resolve_system_domains_v2(v2, &policy.system_domains, false)?;
+                system_domains = filtered;
+                dns_warnings = warnings;
+            } else {
+                system_domains.clone_from(&policy.system_domains);
+            }
         }
         for (index, lookup) in lookups.iter().enumerate() {
             let resolver = &crate::model::DnsResolver {
@@ -1336,7 +1371,9 @@ fn compile_owned_config_internal(
                 bootstrap_ips: lookup.bootstrap_ips.clone(),
             };
             let url = url::Url::parse(&resolver.address).ok();
+            let tcp_dns = valid_tcp_dns_server(&resolver.address);
             if resolver.address.parse::<IpAddr>().is_err()
+                && tcp_dns.is_none()
                 && !url.as_ref().is_some_and(|url| {
                     url.scheme() == "https"
                         && url.host_str().is_some()
@@ -1345,6 +1382,9 @@ fn compile_owned_config_internal(
                         && url.fragment().is_none()
                 })
             {
+                return Err(CompileError::InvalidDns);
+            }
+            if tcp_dns.is_some() && !resolver.bootstrap_ips.is_empty() {
                 return Err(CompileError::InvalidDns);
             }
             // Without a bootstrap IP the proxy resolves a DoH server's name; any
@@ -1413,7 +1453,26 @@ fn compile_owned_config_internal(
                 server["timeoutMs"] = json!(2000);
                 // Like DoH above, the remote resolver's own UDP queries take the proxy whatever
                 // the fallback; an HTTP proxy carries no UDP.
-                if resolver.address.parse::<IpAddr>().is_ok()
+                if let Some((tcp_ip, tcp_port)) = tcp_dns {
+                    routing_rules.insert(
+                        0,
+                        json!({
+                            "type": "field", "network": "tcp", "port": tcp_port,
+                            "inboundTag": ["elarni-dns-client"],
+                            "ip": [tcp_ip.to_string()], "outboundTag": "elarni-proxy"
+                        }),
+                    );
+                    if routes_v2.is_some() && proxy_outbound["protocol"] == "http" {
+                        routing_rules.insert(
+                            0,
+                            json!({
+                                "type": "field", "network": "udp", "port": tcp_port,
+                                "inboundTag": ["elarni-dns-client"],
+                                "ip": [tcp_ip.to_string()], "outboundTag": "elarni-block"
+                            }),
+                        );
+                    }
+                } else if resolver.address.parse::<IpAddr>().is_ok()
                     && proxy_outbound["protocol"] != "http"
                 {
                     routing_rules.insert(
@@ -1459,6 +1518,16 @@ fn compile_owned_config_internal(
                             }),
                         );
                     }
+                    if routes_v2.is_some() && proxy_outbound["protocol"] == "http" {
+                        routing_rules.insert(
+                            0,
+                            json!({
+                                "type": "field", "network": "udp", "port": 53,
+                                "inboundTag": ["elarni-dns-client"],
+                                "ip": [host], "outboundTag": "elarni-block"
+                            }),
+                        );
+                    }
                 }
             }
             if let Some(domains) = &lookup.domains {
@@ -1496,6 +1565,16 @@ fn compile_owned_config_internal(
                     "ip": ["1.1.1.1"], "outboundTag": "elarni-proxy"
                 }),
             );
+            if routes_v2.is_some() && proxy_outbound["protocol"] == "http" {
+                routing_rules.insert(
+                    0,
+                    json!({
+                        "type": "field", "network": "udp", "port": 53,
+                        "inboundTag": ["elarni-dns-client"],
+                        "ip": ["1.1.1.1"], "outboundTag": "elarni-block"
+                    }),
+                );
+            }
         }
     }
 
@@ -1680,6 +1759,22 @@ fn compile_owned_config_internal(
         let primary_is_client = config["outbounds"][0]["protocol"]
             .as_str()
             .is_some_and(is_client_protocol);
+        let primary_is_http = config["outbounds"][0]["protocol"].as_str() == Some("http");
+        if routes.dns_policy.is_none() {
+            let dns_snapshot = config["dns"].clone();
+            if let Some(rules_arr) = config["routing"]["rules"].as_array_mut() {
+                ensure_primary_dns_pin_rules(
+                    &dns_snapshot,
+                    rules_arr,
+                    "elarni-dns-client",
+                    primary_is_http,
+                    |rule| {
+                        rule["outboundTag"] = json!("elarni-proxy");
+                    },
+                    "elarni-block",
+                );
+            }
+        }
         let mut registry =
             crate::outbound_registry::OutboundRegistry::from_compiled_config_with_options(
                 &config,
@@ -1734,6 +1829,25 @@ fn compile_owned_config_internal(
         if let Some(rules) = config["routing"]["rules"].as_array_mut() {
             rules.extend(layer.routes.xray_rules());
         }
+        apply_policy_preferred_ip_dns(
+            &mut config,
+            v2,
+            runtime.policy_routing.as_ref(),
+            runtime.preferred_ip,
+            "elarni-dns",
+        )?;
+        let default_http_tags: Vec<&str> =
+            if layer.manifest_draft.requires_default_proxy && primary_is_http {
+                vec!["elarni-proxy"]
+            } else {
+                Vec::new()
+            };
+        validate_policy_dns_compatibility(
+            &config["dns"],
+            v2,
+            runtime.policy_routing.as_ref(),
+            &default_http_tags,
+        )?;
         // Populate final physical endpoint paths for placed policy outbounds before budget check.
         let eps = crate::profile::profile_endpoints(&config)?;
         for (offset, tag) in placed_tags.iter().enumerate() {
@@ -1777,7 +1891,7 @@ fn compile_owned_config_internal(
             .manifest_draft
             .finalize(&bytes, &config, policy_servers)
             .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
-        Ok((bytes, Some(manifest), Some(budget)))
+        Ok((bytes, Some(manifest), Some(budget), dns_warnings))
     } else {
         apply_per_app_routing(&mut config, runtime, "elarni-")?;
         if config["outbounds"]
@@ -1788,7 +1902,7 @@ fn compile_owned_config_internal(
         }
         block_tun_own_subnets(&mut config, "elarni-block", packet_backend);
         let bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidRoute)?;
-        Ok((bytes, None, None))
+        Ok((bytes, None, None, Vec::new()))
     }
 }
 
@@ -3543,10 +3657,12 @@ pub(crate) fn compile_policy_layer(
         PolicyOwnerManifest, PolicyRuleManifest, policy_marker_json,
     };
 
-    crate::policy::validate_policy_routing(routes_v2, policy_routing)
+    crate::policy::validate_policy_routing_structure(routes_v2, policy_routing)
         .map_err(policy_error_to_compile)?;
 
     let (reachable_server_slots, _) = reachable_policy_slots(routes_v2, policy_routing);
+    let mixed_ip_prefs =
+        has_mixed_policy_preferred_ip(routes_v2, policy_routing, runtime.preferred_ip);
     let mut extracted_by_slot: BTreeMap<u32, ExtractedPolicyServer> = BTreeMap::new();
     let mut groups_by_slot: BTreeMap<u32, &crate::model::PolicyGroupRuntime> = BTreeMap::new();
     if let Some(pr) = policy_routing {
@@ -3554,7 +3670,13 @@ pub(crate) fn compile_policy_layer(
             if !reachable_server_slots.contains(&server_target.slot) {
                 continue;
             }
-            let extracted = extract_policy_server_target(server_target, tunnel_dns_hosts, runtime)?;
+            let effective_pref = server_target
+                .preferred_ip
+                .or_else(|| mixed_ip_prefs.then_some(runtime.preferred_ip));
+            let mut target_with_pref = server_target.clone();
+            target_with_pref.preferred_ip = effective_pref;
+            let extracted =
+                extract_policy_server_target(&target_with_pref, tunnel_dns_hosts, runtime)?;
             extracted_by_slot.insert(server_target.slot, extracted);
         }
         for group in &pr.groups {
@@ -4126,4 +4248,838 @@ pub(crate) fn enforce_policy_compile_budget(
         .check_final_config_budget(config, &limits)
         .map_err(budget_error_to_compile)?;
     Ok(())
+}
+
+/// Parses a validated `tcp://<ip>[:port]` plain-IP TCP DNS resolver (Plan §2.5 F6).
+/// Rejects `tcp+local://`, hostnames, userinfo, paths, queries, fragments, and port 0.
+pub(crate) fn valid_tcp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
+    let rest = address.strip_prefix("tcp://")?;
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    if let Some(after_open) = rest.strip_prefix('[') {
+        let (host, tail) = after_open.split_once(']')?;
+        let ip = host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if tail.is_empty() {
+            53
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            port
+        };
+        return Some((IpAddr::V6(ip), port));
+    }
+    if let Ok(ip) = rest.parse::<std::net::Ipv4Addr>() {
+        return Some((IpAddr::V4(ip), 53));
+    }
+    let (host, port_str) = rest.rsplit_once(':')?;
+    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
+    let port = port_str.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((IpAddr::V4(ip), port))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DomainPattern {
+    Full(String),
+    Suffix(String),
+    Keyword(String),
+    Dotless(String),
+    Opaque,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OverlapKind {
+    Disjoint,
+    Definite,
+    Ambiguous,
+}
+
+fn ends_label(host: &str, suffix: &str) -> bool {
+    host.strip_suffix(suffix)
+        .is_some_and(|head| head.ends_with('.'))
+}
+
+fn parse_domain_pattern(raw: &str) -> DomainPattern {
+    if raw.is_empty() || raw.starts_with('!') {
+        return DomainPattern::Opaque;
+    }
+    if let Some(exact) = raw.strip_prefix("full:") {
+        return crate::dns_names::canonical_query_name(exact)
+            .map_or(DomainPattern::Opaque, DomainPattern::Full);
+    }
+    if let Some(suffix) = raw.strip_prefix("domain:") {
+        let suffix = suffix.strip_prefix('.').unwrap_or(suffix);
+        return crate::dns_names::canonical_query_name(suffix)
+            .map_or(DomainPattern::Opaque, DomainPattern::Suffix);
+    }
+    if let Some(keyword) = raw.strip_prefix("keyword:") {
+        if keyword.is_empty() {
+            return DomainPattern::Opaque;
+        }
+        return DomainPattern::Keyword(keyword.to_ascii_lowercase());
+    }
+    if let Some(dotless) = raw.strip_prefix("dotless:") {
+        return DomainPattern::Dotless(dotless.to_ascii_lowercase());
+    }
+    if ["regexp:", "geosite:", "ext:", "ext-domain:", "ext-site:"]
+        .iter()
+        .any(|prefix| raw.starts_with(prefix))
+    {
+        return DomainPattern::Opaque;
+    }
+    DomainPattern::Keyword(raw.to_ascii_lowercase())
+}
+
+fn matcher_covers_dns_name(pattern: &DomainPattern, name: &crate::dns_names::DnsName) -> bool {
+    use crate::dns_names::DnsName;
+    match (pattern, name) {
+        (DomainPattern::Full(x), DnsName::Exact(d)) => x == d,
+        (DomainPattern::Suffix(s), DnsName::Exact(d)) => d == s || ends_label(d, s),
+        (DomainPattern::Keyword(k), DnsName::Exact(d)) => d.contains(k.as_str()),
+        (DomainPattern::Dotless(k), DnsName::Exact(d)) => {
+            !d.contains('.') && d.contains(k.as_str())
+        }
+        (DomainPattern::Suffix(s), DnsName::Wildcard(w)) => w == s || ends_label(w, s),
+        (DomainPattern::Keyword(k), DnsName::Wildcard(w)) => w.contains(k.as_str()),
+        _ => false,
+    }
+}
+
+fn matcher_overlaps_dns_name(
+    pattern: &DomainPattern,
+    name: &crate::dns_names::DnsName,
+) -> OverlapKind {
+    use crate::dns_names::DnsName;
+    match (pattern, name) {
+        (DomainPattern::Opaque, _) => OverlapKind::Ambiguous,
+        (DomainPattern::Full(x), DnsName::Exact(d)) => {
+            if x == d {
+                OverlapKind::Definite
+            } else {
+                OverlapKind::Disjoint
+            }
+        }
+        (DomainPattern::Suffix(s), DnsName::Exact(d)) => {
+            if d == s || ends_label(d, s) {
+                OverlapKind::Definite
+            } else {
+                OverlapKind::Disjoint
+            }
+        }
+        (DomainPattern::Keyword(k), DnsName::Exact(d)) => {
+            if d.contains(k.as_str()) {
+                OverlapKind::Definite
+            } else {
+                OverlapKind::Disjoint
+            }
+        }
+        (DomainPattern::Dotless(k), DnsName::Exact(d)) => {
+            if !d.contains('.') && d.contains(k.as_str()) {
+                OverlapKind::Definite
+            } else {
+                OverlapKind::Disjoint
+            }
+        }
+        (DomainPattern::Full(x), DnsName::Wildcard(w)) => {
+            if ends_label(x, w) {
+                OverlapKind::Definite
+            } else {
+                OverlapKind::Disjoint
+            }
+        }
+        (DomainPattern::Suffix(s), DnsName::Wildcard(w)) => {
+            if w == s || ends_label(w, s) || ends_label(s, w) {
+                OverlapKind::Definite
+            } else {
+                OverlapKind::Disjoint
+            }
+        }
+        (DomainPattern::Keyword(_), DnsName::Wildcard(_)) => OverlapKind::Definite,
+        (DomainPattern::Dotless(_), DnsName::Wildcard(_)) => OverlapKind::Disjoint,
+    }
+}
+
+fn matcher_covered_by(child: &DomainPattern, parent: &DomainPattern) -> bool {
+    match (child, parent) {
+        (DomainPattern::Full(c), DomainPattern::Full(p)) => c == p,
+        (DomainPattern::Full(c), DomainPattern::Suffix(p)) => c == p || ends_label(c, p),
+        (DomainPattern::Full(c), DomainPattern::Keyword(p)) => c.contains(p.as_str()),
+        (DomainPattern::Full(c), DomainPattern::Dotless(p)) => {
+            !c.contains('.') && c.contains(p.as_str())
+        }
+        (DomainPattern::Suffix(c), DomainPattern::Suffix(p)) => c == p || ends_label(c, p),
+        (DomainPattern::Suffix(c), DomainPattern::Keyword(p)) => c.contains(p.as_str()),
+        (DomainPattern::Keyword(c), DomainPattern::Keyword(p)) => c.contains(p.as_str()),
+        (DomainPattern::Dotless(c), DomainPattern::Dotless(p)) => c.contains(p.as_str()),
+        _ => false,
+    }
+}
+
+fn matchers_may_overlap(a: &DomainPattern, b: &DomainPattern) -> bool {
+    match (a, b) {
+        (DomainPattern::Opaque, _) | (_, DomainPattern::Opaque) => true,
+        (DomainPattern::Full(_), other) => matcher_covered_by(a, other),
+        (other, DomainPattern::Full(_)) => matcher_covered_by(b, other),
+        (DomainPattern::Suffix(x), DomainPattern::Suffix(y)) => {
+            x == y || ends_label(x, y) || ends_label(y, x)
+        }
+        (DomainPattern::Suffix(_), DomainPattern::Keyword(_))
+        | (DomainPattern::Keyword(_), DomainPattern::Suffix(_)) => true,
+        (DomainPattern::Suffix(x), DomainPattern::Dotless(k))
+        | (DomainPattern::Dotless(k), DomainPattern::Suffix(x)) => {
+            !x.contains('.') && x.contains(k.as_str())
+        }
+        (DomainPattern::Keyword(_), DomainPattern::Keyword(_))
+        | (DomainPattern::Keyword(_), DomainPattern::Dotless(_))
+        | (DomainPattern::Dotless(_), DomainPattern::Keyword(_))
+        | (DomainPattern::Dotless(_), DomainPattern::Dotless(_)) => true,
+    }
+}
+
+/// Evaluates `SystemDomains` against ordered `RouteModelV2` rules (Plan §2.5 F6, PR 21):
+/// - Disables system DNS cleanly when `system_dns_unavailable` (Strict mode).
+/// - Suppresses local resolution for definitely protected entries and records a structured warning.
+/// - Refuses ambiguous unsafe overlaps (opaque `geosite:` / `ext:` / `regexp:` protected rules)
+///   with `CompileError::PolicyDnsConflict`.
+pub(crate) fn resolve_system_domains_v2(
+    routes: &RouteModelV2,
+    system_domains: &[String],
+    system_dns_unavailable: bool,
+) -> Result<(Vec<String>, Vec<PolicyDnsWarning>), CompileError> {
+    if system_dns_unavailable || system_domains.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut kept = Vec::with_capacity(system_domains.len());
+    let mut warnings = Vec::new();
+    for raw_entry in system_domains {
+        let entry = crate::dns_names::parse_dns_name(raw_entry).ok_or(CompileError::InvalidDns)?;
+        let mut direct_patterns: Vec<DomainPattern> = Vec::new();
+        let mut suppressed = false;
+        'rules: for rule in &routes.rules {
+            if rule.domains.is_empty() {
+                continue;
+            }
+            if rule.target == EffectiveTarget::Direct {
+                for raw_matcher in &rule.domains {
+                    let pattern = parse_domain_pattern(raw_matcher);
+                    if matcher_covers_dns_name(&pattern, &entry) {
+                        break 'rules;
+                    }
+                    if !matches!(pattern, DomainPattern::Opaque) {
+                        direct_patterns.push(pattern);
+                    }
+                }
+            } else {
+                for raw_matcher in &rule.domains {
+                    let pattern = parse_domain_pattern(raw_matcher);
+                    if !matches!(pattern, DomainPattern::Opaque)
+                        && direct_patterns
+                            .iter()
+                            .any(|direct| matcher_covered_by(&pattern, direct))
+                    {
+                        continue;
+                    }
+                    match matcher_overlaps_dns_name(&pattern, &entry) {
+                        OverlapKind::Disjoint => {}
+                        OverlapKind::Definite => {
+                            suppressed = true;
+                            warnings.push(PolicyDnsWarning {
+                                code: "system_domain_suppressed".to_owned(),
+                                domain: raw_entry.clone(),
+                                rule_id: rule.id.clone(),
+                            });
+                            break 'rules;
+                        }
+                        OverlapKind::Ambiguous => {
+                            return Err(CompileError::PolicyDnsConflict(
+                                "systemDomains overlaps an opaque protected rule",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !suppressed {
+            kept.push(raw_entry.clone());
+        }
+    }
+    Ok((kept, warnings))
+}
+
+/// Ensures the primary non-`skipFallback`, non-`fakedns` resolver in `dns["servers"]` has
+/// explicit `inboundTag: [dns_tag]` pin rule(s) so `fallback_action: Direct` or provider
+/// `MATCH,DIRECT` cannot divert protected remote lookups (Plan §2.5, PR 21).
+pub(crate) fn ensure_primary_dns_pin_rules<F>(
+    dns: &Value,
+    rules: &mut Vec<Value>,
+    dns_tag: &str,
+    primary_is_http: bool,
+    apply_target: F,
+    block_tag: &str,
+) where
+    F: Fn(&mut Value),
+{
+    let already_pinned = rules.iter().any(|rule| {
+        rule.get("inboundTag")
+            .and_then(Value::as_array)
+            .is_some_and(|tags| tags.iter().any(|tag| tag.as_str() == Some(dns_tag)))
+    });
+    if already_pinned {
+        return;
+    }
+    let Some(servers) = dns.get("servers").and_then(Value::as_array) else {
+        return;
+    };
+    let primary_address = servers.iter().find_map(|server| {
+        if server.get("skipFallback").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let addr = server
+            .as_str()
+            .or_else(|| server.get("address").and_then(Value::as_str))?;
+        if addr.eq_ignore_ascii_case("fakedns") || addr.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let port = server
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p != 0);
+        Some((addr, port))
+    });
+    let Some((addr, explicit_port)) = primary_address else {
+        return;
+    };
+    let mut pins = Vec::new();
+    let make_rule = |network: &str, port: u16, ip: Option<&str>, domain: Option<&str>| {
+        let mut rule = json!({
+            "type": "field",
+            "network": network,
+            "port": port,
+            "inboundTag": [dns_tag],
+        });
+        if let Some(ip) = ip {
+            rule["ip"] = json!([ip]);
+        }
+        if let Some(domain) = domain {
+            rule["domain"] = json!([format!("full:{domain}")]);
+        }
+        rule
+    };
+    if let Some((ip, tcp_port)) = valid_tcp_dns_server(addr) {
+        let ip_s = ip.to_string();
+        let mut rule = make_rule("tcp", tcp_port, Some(&ip_s), None);
+        apply_target(&mut rule);
+        pins.push(rule);
+        if primary_is_http {
+            let mut block = make_rule("udp", tcp_port, Some(&ip_s), None);
+            block["outboundTag"] = json!(block_tag);
+            pins.push(block);
+        }
+    } else if addr.parse::<IpAddr>().is_ok() {
+        let port = explicit_port.unwrap_or(53);
+        if !primary_is_http {
+            let mut rule = make_rule("tcp,udp", port, Some(addr), None);
+            apply_target(&mut rule);
+            pins.push(rule);
+        }
+    } else if let Ok(url) = url::Url::parse(addr) {
+        let scheme = url.scheme();
+        if matches!(scheme, "https" | "h2c")
+            && let Some(raw_host) = url.host_str()
+        {
+            let host = raw_host.trim_matches(['[', ']']);
+            let port =
+                url.port_or_known_default()
+                    .unwrap_or(if scheme == "https" { 443 } else { 80 });
+            if host.parse::<IpAddr>().is_ok() {
+                let mut doh_rule = make_rule("tcp", port, Some(host), None);
+                apply_target(&mut doh_rule);
+                pins.push(doh_rule);
+                let fwd_net = if primary_is_http { "tcp" } else { "tcp,udp" };
+                if port != 53 || !primary_is_http {
+                    let mut fwd_rule = make_rule(fwd_net, 53, Some(host), None);
+                    apply_target(&mut fwd_rule);
+                    pins.push(fwd_rule);
+                }
+                if primary_is_http {
+                    let mut block = make_rule("udp", 53, Some(host), None);
+                    block["outboundTag"] = json!(block_tag);
+                    pins.push(block);
+                }
+            } else {
+                let mut doh_rule = make_rule("tcp", port, None, Some(host));
+                apply_target(&mut doh_rule);
+                pins.push(doh_rule);
+                if let Some(host_ips) =
+                    dns.get("hosts")
+                        .and_then(|h| h.get(host))
+                        .and_then(|v| match v {
+                            Value::String(ip) if ip.parse::<IpAddr>().is_ok() => {
+                                Some(vec![ip.as_str()])
+                            }
+                            Value::Array(items) => {
+                                let ips: Vec<&str> = items
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .filter(|ip| ip.parse::<IpAddr>().is_ok())
+                                    .collect();
+                                (!ips.is_empty()).then_some(ips)
+                            }
+                            _ => None,
+                        })
+                {
+                    let mut ip_rule = json!({
+                        "type": "field",
+                        "network": "tcp",
+                        "port": port,
+                        "inboundTag": [dns_tag],
+                        "ip": host_ips,
+                    });
+                    apply_target(&mut ip_rule);
+                    pins.push(ip_rule);
+                }
+            }
+        } else if matches!(scheme, "udp" | "quic")
+            && !primary_is_http
+            && let Some(raw_host) = url.host_str()
+        {
+            let host = raw_host.trim_matches(['[', ']']);
+            let port = url
+                .port()
+                .unwrap_or(if scheme == "quic" { 853 } else { 53 });
+            if host.parse::<IpAddr>().is_ok() {
+                let mut rule = make_rule("tcp,udp", port, Some(host), None);
+                apply_target(&mut rule);
+                pins.push(rule);
+            }
+        }
+    }
+    if pins.is_empty() {
+        return;
+    }
+    let insert_at = rules
+        .iter()
+        .position(|rule| {
+            !rule["outboundTag"]
+                .as_str()
+                .is_some_and(|tag| tag.ends_with("dns"))
+        })
+        .unwrap_or(rules.len());
+    rules.splice(insert_at..insert_at, pins);
+}
+
+pub(crate) fn has_mixed_policy_preferred_ip(
+    routes_v2: &RouteModelV2,
+    policy_routing: Option<&PolicyRoutingRuntime>,
+    tunnel_preferred_ip: PreferredIp,
+) -> bool {
+    let Some(pr) = policy_routing else {
+        return false;
+    };
+    let (reachable_servers, _) = reachable_policy_slots(routes_v2, Some(pr));
+    pr.servers
+        .iter()
+        .filter(|target| reachable_servers.contains(&target.slot))
+        .any(|target| {
+            target
+                .preferred_ip
+                .is_some_and(|p| p != tunnel_preferred_ip)
+        })
+}
+
+fn outbound_has_explicit_ip_strategy(outbound: &Value) -> bool {
+    if outbound
+        .pointer("/streamSettings/sockopt/domainStrategy")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    if outbound
+        .pointer("/settings/domainStrategy")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+/// Adjusts tunnel-level DNS `queryStrategy`, `checkIPv6`, and primary outbound `domainStrategy`
+/// when a reachable policy target overrides `preferred_ip` (Plan §2.5, PR 21).
+pub(crate) fn apply_policy_preferred_ip_dns(
+    config: &mut Value,
+    routes_v2: &RouteModelV2,
+    policy_routing: Option<&PolicyRoutingRuntime>,
+    tunnel_preferred_ip: PreferredIp,
+    dns_outbound_tag: &str,
+) -> Result<(), CompileError> {
+    let Some(pr) = policy_routing else {
+        return Ok(());
+    };
+    let (reachable_servers, _) = reachable_policy_slots(routes_v2, Some(pr));
+    let mut any_ipv6 = false;
+    let mut any_automatic = false;
+    for target in pr
+        .servers
+        .iter()
+        .filter(|target| reachable_servers.contains(&target.slot))
+    {
+        match target.preferred_ip {
+            Some(PreferredIp::Ipv6) => any_ipv6 = true,
+            Some(PreferredIp::Automatic) => any_automatic = true,
+            _ => {}
+        }
+    }
+    let needs_dual_stack = tunnel_preferred_ip == PreferredIp::Ipv4 && (any_ipv6 || any_automatic);
+    let needs_check_ipv6 = tunnel_preferred_ip != PreferredIp::Automatic && any_automatic;
+    if !needs_dual_stack && !needs_check_ipv6 {
+        return Ok(());
+    }
+    if needs_dual_stack && config["dns"]["queryStrategy"].as_str() == Some("UseIPv4") {
+        config["dns"]["queryStrategy"] = json!("UseIP");
+    }
+    if needs_check_ipv6
+        && let Some(outbounds) = config["outbounds"].as_array_mut()
+        && let Some(dns_ob) = outbounds
+            .iter_mut()
+            .find(|ob| ob["tag"].as_str() == Some(dns_outbound_tag))
+        && let Some(settings) = dns_ob.get_mut("settings").and_then(Value::as_object_mut)
+    {
+        settings.insert("checkIPv6".to_owned(), json!(true));
+    }
+    if matches!(tunnel_preferred_ip, PreferredIp::Ipv4 | PreferredIp::Ipv6) {
+        let mut primary_strategy_override: Option<(String, &'static str)> = None;
+        if let Some(primary) = config["outbounds"].get_mut(0)
+            && primary["protocol"].as_str().is_some_and(is_client_protocol)
+            && !outbound_has_explicit_ip_strategy(primary)
+            && let Some(strategy) = apply_target_preferred_ip(primary, Some(tunnel_preferred_ip))?
+            && let Some(tag) = primary["tag"].as_str()
+        {
+            primary_strategy_override = Some((tag.to_owned(), strategy));
+        }
+        if let Some((tag, strategy)) = primary_strategy_override {
+            let map = config
+                .as_object_mut()
+                .ok_or(CompileError::InvalidOutbound)?
+                .entry(crate::profile::POLICY_STRATEGIES_KEY)
+                .or_insert_with(|| json!({}));
+            if let Some(obj) = map.as_object_mut() {
+                obj.entry(tag).or_insert_with(|| json!(strategy));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DnsServerTransport {
+    FakeDns,
+    TcpCapable,
+    UdpOnly,
+    Local,
+}
+
+struct ClassifiedDnsServer {
+    transport: DnsServerTransport,
+    skip_fallback: bool,
+    final_query: bool,
+    domains: Vec<DomainPattern>,
+}
+
+fn classify_dns_server_address(address: &str) -> DnsServerTransport {
+    let lower = address.trim().to_ascii_lowercase();
+    if lower == "fakedns" {
+        return DnsServerTransport::FakeDns;
+    }
+    if lower == "localhost" {
+        return DnsServerTransport::Local;
+    }
+    if lower.parse::<IpAddr>().is_ok() {
+        return DnsServerTransport::UdpOnly;
+    }
+    if let Some((scheme, _)) = lower.split_once("://") {
+        if scheme.ends_with("+local") {
+            return DnsServerTransport::Local;
+        }
+        return match scheme {
+            "https" | "h2c" | "tcp" => DnsServerTransport::TcpCapable,
+            "udp" | "quic" => DnsServerTransport::UdpOnly,
+            _ => DnsServerTransport::Local,
+        };
+    }
+    DnsServerTransport::Local
+}
+
+fn policy_target_is_http(server: &Value) -> bool {
+    if let Some(outbounds) = server.get("outbounds").and_then(Value::as_array) {
+        return outbounds
+            .iter()
+            .find(|ob| ob["protocol"].as_str().is_some_and(is_client_protocol))
+            .is_some_and(|ob| ob["protocol"].as_str() == Some("http"));
+    }
+    server.get("protocol").and_then(Value::as_str) == Some("http")
+}
+
+/// Validates F6 DNS transport compatibility for EVERY selectable target and member (primary proxy,
+/// provider balancer, admitted Recovery members, fixed policy servers, and every member of every
+/// reachable `select` / `fallback` / `url-test` policy group), including resolver fallback paths
+/// (Plan §2.5 F6, PR 21).
+pub(crate) fn validate_policy_dns_compatibility(
+    dns: &Value,
+    routes_v2: &RouteModelV2,
+    policy_routing: Option<&PolicyRoutingRuntime>,
+    default_http_tags: &[&str],
+) -> Result<(), CompileError> {
+    let mut general_http = !default_http_tags.is_empty();
+    let mut scoped_http_patterns: Vec<DomainPattern> = Vec::new();
+    let mut direct_before_any_http: Vec<DomainPattern> = Vec::new();
+    let mut seen_http_rule = false;
+
+    if let Some(pr) = policy_routing {
+        let http_slots: BTreeSet<u32> = pr
+            .servers
+            .iter()
+            .filter(|target| policy_target_is_http(&target.server))
+            .map(|target| target.slot)
+            .collect();
+        let http_groups: BTreeSet<u32> = pr
+            .groups
+            .iter()
+            .filter(|group| group.members.iter().any(|slot| http_slots.contains(slot)))
+            .map(|group| group.slot)
+            .collect();
+        for rule in &routes_v2.rules {
+            let rule_uses_http = match rule.target {
+                EffectiveTarget::Server { slot } => http_slots.contains(&slot),
+                EffectiveTarget::Group { slot } => http_groups.contains(&slot),
+                EffectiveTarget::Proxy => !default_http_tags.is_empty(),
+                EffectiveTarget::Direct
+                | EffectiveTarget::Block
+                | EffectiveTarget::Unavailable { .. } => false,
+            };
+            if rule_uses_http {
+                seen_http_rule = true;
+                if !rule.ips.is_empty() {
+                    general_http = true;
+                }
+                for domain in &rule.domains {
+                    let pattern = parse_domain_pattern(domain);
+                    if matches!(pattern, DomainPattern::Opaque) {
+                        general_http = true;
+                    } else {
+                        scoped_http_patterns.push(pattern);
+                    }
+                }
+            } else if rule.target == EffectiveTarget::Direct && !seen_http_rule {
+                for domain in &rule.domains {
+                    let pattern = parse_domain_pattern(domain);
+                    if !matches!(pattern, DomainPattern::Opaque) {
+                        direct_before_any_http.push(pattern);
+                    }
+                }
+            }
+        }
+    } else if !default_http_tags.is_empty() {
+        for rule in &routes_v2.rules {
+            if rule.target == EffectiveTarget::Proxy {
+                seen_http_rule = true;
+            } else if rule.target == EffectiveTarget::Direct && !seen_http_rule {
+                for domain in &rule.domains {
+                    let pattern = parse_domain_pattern(domain);
+                    if !matches!(pattern, DomainPattern::Opaque) {
+                        direct_before_any_http.push(pattern);
+                    }
+                }
+            }
+        }
+    }
+
+    if !general_http && scoped_http_patterns.is_empty() {
+        return Ok(());
+    }
+
+    let disable_fallback = dns
+        .get("disableFallback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let disable_fallback_if_match = dns
+        .get("disableFallbackIfMatch")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let servers_arr =
+        dns.get("servers")
+            .and_then(Value::as_array)
+            .ok_or(CompileError::PolicyDnsConflict(
+                "TCP-only policy target has no compatible TCP/DoH DNS resolver",
+            ))?;
+
+    let mut classified = Vec::with_capacity(servers_arr.len());
+    for server in servers_arr {
+        let Some(addr) = server
+            .as_str()
+            .or_else(|| server.get("address").and_then(Value::as_str))
+        else {
+            continue;
+        };
+        let transport = classify_dns_server_address(addr);
+        if transport == DnsServerTransport::FakeDns {
+            continue;
+        }
+        let skip_fallback = server
+            .get("skipFallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let final_query = server
+            .get("finalQuery")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let domains = server
+            .get("domains")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(parse_domain_pattern)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        classified.push(ClassifiedDnsServer {
+            transport,
+            skip_fallback,
+            final_query,
+            domains,
+        });
+    }
+
+    let general_resolvers: Vec<&ClassifiedDnsServer> = classified
+        .iter()
+        .filter(|server| !server.skip_fallback)
+        .collect();
+    let general_resolvers_ok = !disable_fallback
+        && !general_resolvers.is_empty()
+        && general_resolvers
+            .iter()
+            .all(|server| server.transport == DnsServerTransport::TcpCapable);
+
+    if general_http {
+        if !general_resolvers_ok {
+            return Err(CompileError::PolicyDnsConflict(
+                "TCP-only target requires configured TCP or DoH DNS resolvers across primary and fallback paths",
+            ));
+        }
+        // Any scoped non-TCP resolver that is not provably restricted to Direct-only domains
+        // ahead of HTTP rules can be selected for a protected name under this TCP-only target.
+        for server in classified
+            .iter()
+            .filter(|s| !s.domains.is_empty() && s.transport != DnsServerTransport::TcpCapable)
+        {
+            let restricted_to_direct = server.domains.iter().all(|dom| {
+                !matches!(dom, DomainPattern::Opaque)
+                    && direct_before_any_http
+                        .iter()
+                        .any(|direct| matcher_covered_by(dom, direct))
+            });
+            if !restricted_to_direct {
+                return Err(CompileError::PolicyDnsConflict(
+                    "scoped non-TCP DNS resolver conflicts with TCP-only target",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    for http_pattern in &scoped_http_patterns {
+        for server in classified
+            .iter()
+            .filter(|s| !s.domains.is_empty() && s.transport != DnsServerTransport::TcpCapable)
+        {
+            if server
+                .domains
+                .iter()
+                .any(|res_pat| matchers_may_overlap(http_pattern, res_pat))
+            {
+                return Err(CompileError::PolicyDnsConflict(
+                    "scoped non-TCP DNS resolver overlaps TCP-only policy rule",
+                ));
+            }
+        }
+        let covered_by_tcp_scoped = classified.iter().any(|server| {
+            server.transport == DnsServerTransport::TcpCapable
+                && !server.domains.is_empty()
+                && (disable_fallback_if_match || disable_fallback || server.final_query)
+                && server
+                    .domains
+                    .iter()
+                    .any(|res_pat| matcher_covered_by(http_pattern, res_pat))
+        });
+        if !covered_by_tcp_scoped && !general_resolvers_ok {
+            return Err(CompileError::PolicyDnsConflict(
+                "TCP-only policy target requires configured TCP or DoH DNS resolver path",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates F6 DNS transport compatibility and `SystemDomains` safety directly on a
+/// [`RouteModelV2`] and optional [`PolicyRoutingRuntime`] (used by save/validate entrypoints).
+pub(crate) fn validate_policy_model_dns(
+    routes_v2: &RouteModelV2,
+    policy_routing: Option<&PolicyRoutingRuntime>,
+) -> Result<(), crate::policy::PolicyError> {
+    use crate::policy::{PolicyError, PolicyErrorCode};
+    if let Some(policy) = &routes_v2.dns_policy
+        && let Err(err) = resolve_system_domains_v2(routes_v2, &policy.system_domains, false)
+    {
+        return Err(match err {
+            CompileError::PolicyDnsConflict(_) => {
+                PolicyError::Code(PolicyErrorCode::PolicyDnsConflict)
+            }
+            _ => PolicyError::InvalidField("dnsPolicy"),
+        });
+    }
+    let dns_json = if let Some(policy) = &routes_v2.dns_policy {
+        let lookups = policy.ordered();
+        let mut servers = Vec::with_capacity(lookups.len());
+        let mut has_scoped = false;
+        for lookup in lookups {
+            let mut obj = json!({"address": lookup.address});
+            if let Some(domains) = &lookup.domains {
+                has_scoped = true;
+                obj["domains"] = json!(domains);
+                obj["skipFallback"] = json!(true);
+            }
+            servers.push(obj);
+        }
+        json!({
+            "servers": servers,
+            "disableFallbackIfMatch": has_scoped,
+        })
+    } else {
+        json!({
+            "servers": routes_v2.dns_servers,
+            "disableFallbackIfMatch": false,
+        })
+    };
+    validate_policy_dns_compatibility(&dns_json, routes_v2, policy_routing, &[]).map_err(|err| {
+        match err {
+            CompileError::PolicyDnsConflict(_) => {
+                PolicyError::Code(PolicyErrorCode::PolicyDnsConflict)
+            }
+            _ => PolicyError::InvalidField("dnsPolicy"),
+        }
+    })
 }

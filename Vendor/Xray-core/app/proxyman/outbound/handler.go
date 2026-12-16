@@ -209,6 +209,33 @@ func (h *Handler) Tag() string {
 	return h.tag
 }
 
+// PreferredIPStrategy returns this outbound's configured per-member IP preference strategy
+// (Elarni F6), inspecting sockopt.domainStrategy, targetStrategy, and protocol domain_strategy
+// (e.g. WireGuard).
+func (h *Handler) PreferredIPStrategy() internet.DomainStrategy {
+	if h.streamSettings != nil && h.streamSettings.SocketSettings != nil &&
+		h.streamSettings.SocketSettings.DomainStrategy != internet.DomainStrategy_AS_IS {
+		return h.streamSettings.SocketSettings.DomainStrategy
+	}
+	if h.senderSettings != nil && h.senderSettings.TargetStrategy != internet.DomainStrategy_AS_IS {
+		return h.senderSettings.TargetStrategy
+	}
+	if h.proxyConfig != nil {
+		ref := h.proxyConfig.ProtoReflect()
+		if fd := ref.Descriptor().Fields().ByName("domain_strategy"); fd != nil && fd.Enum() != nil {
+			if ev := fd.Enum().Values().ByNumber(ref.Get(fd).Enum()); ev != nil {
+				switch string(ev.Name()) {
+				case "FORCE_IP4", "USE_IP4":
+					return internet.DomainStrategy_FORCE_IP4
+				case "FORCE_IP6", "USE_IP6":
+					return internet.DomainStrategy_FORCE_IP6
+				}
+			}
+		}
+	}
+	return internet.DomainStrategy_AS_IS
+}
+
 // Dispatch implements proxy.Outbound.Dispatch.
 func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	// Elarni: a connection given to the server is use of it, whatever its proxy dials with. TUIC,

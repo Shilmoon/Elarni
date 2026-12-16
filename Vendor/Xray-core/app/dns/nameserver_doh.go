@@ -147,6 +147,14 @@ func NewDoHNameServer(url *url.URL, dispatcher routing.Dispatcher, h2c bool, dis
 						dnsCtx = session.ContextWithMitmAlpn11(dnsCtx, false) // for insurance
 						dnsCtx = session.ContextWithMitmServerName(dnsCtx, url.Hostname())
 					}
+					// Elarni F6: when resolver egress is pinned directly to a fixed server or
+					// policy group member (bypassing elarni-dns-bootstrap-*), honor static
+					// bootstrap_ips from dns.hosts while preserving TLS ServerName/SNI below.
+					if dest.Address.Family().IsDomain() && session.GetForcedOutboundTagFromContext(dnsCtx) != "" {
+						if ips := internet.LookupHostsContext(ctx, dest.Address.Domain()); len(ips) > 0 {
+							dest.Address = net.IPAddress(ips[0])
+						}
+					}
 					link, err := dispatcher.Dispatch(dnsCtx, dest)
 					select {
 					case <-ctx.Done():

@@ -8,8 +8,27 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
+
+// flowLookupContext enriches base (pinned snapshot) with the flow's logical ownership and selected
+// outbound tag so secondary FakeDNS/domain lookups run inside the flow's effective F5 DNS context.
+func flowLookupContext(base context.Context, flow *udpConn) context.Context {
+	if flow == nil || flow.route == nil {
+		return base
+	}
+	ownership, ok := flow.route.Ownership()
+	if !ok {
+		return base
+	}
+	ctx := routing.ContextWithFlowOwner(base, ownership.OwnerKey())
+	if ownership.SelectedTag != "" {
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Tag: ownership.SelectedTag}})
+	}
+	return ctx
+}
 
 // Elarni: the tunnel may route different UDP peers of one app socket to different outbounds or
 // policy groups, and policy groups or Recovery may switch while the socket is open
@@ -477,9 +496,10 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 					names.Unlock()
 				}
 				if real == nil {
+					lookupCtx := flowLookupContext(ctx, matched)
 					if isFake {
 						if !resolvedFakeDone {
-							resolvedFake, resolvedFakeErr = u.real(ctx, dst.Address)
+							resolvedFake, resolvedFakeErr = u.real(lookupCtx, dst.Address)
 							resolvedFakeDone = true
 						}
 						real, err = resolvedFake, resolvedFakeErr
@@ -490,7 +510,7 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 							err = nil
 						}
 					} else if u.realDomain != nil {
-						real, err = u.realDomain(ctx, dst.Address, flowFamily)
+						real, err = u.realDomain(lookupCtx, dst.Address, flowFamily)
 						if err != nil || real == nil {
 							splitCandidate = true
 							err = nil

@@ -702,7 +702,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             explained(crate::routing_explain::routing_describe(&payload))
         }
         "compileHy2Uri" => match compiled_hy2_uri(request, envelope.payload) {
-            Ok((config, endpoint_host, policy_version, manifest, budget)) => (
+            Ok((config, endpoint_host, policy_version, manifest, budget, dns_warnings)) => (
                 ELARNI_STATUS_OK,
                 outbound_response(
                     &config,
@@ -710,6 +710,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     policy_version,
                     manifest.as_ref(),
                     budget,
+                    &dns_warnings,
                 ),
             ),
             Err(refused) => refused,
@@ -722,7 +723,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "compileOutbound" => match compiled_outbound_request(request, envelope.payload) {
-            Ok((config, endpoint_host, policy_version, manifest, budget)) => (
+            Ok((config, endpoint_host, policy_version, manifest, budget, dns_warnings)) => (
                 ELARNI_STATUS_OK,
                 outbound_response(
                     &config,
@@ -730,6 +731,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     policy_version,
                     manifest.as_ref(),
                     budget,
+                    &dns_warnings,
                 ),
             ),
             Err(refused) => refused,
@@ -1099,6 +1101,9 @@ fn profile_response(
     if let Some(budget) = result.budget {
         response["budget"] = json!(budget);
     }
+    if policy_version.is_some() && !result.dns_warnings.is_empty() {
+        response["dnsWarnings"] = json!(result.dns_warnings);
+    }
     response
 }
 
@@ -1110,6 +1115,7 @@ fn outbound_response(
     policy_version: Option<u32>,
     policy_manifest: Option<&crate::policy_manifest::PolicyManifest>,
     budget: Option<crate::policy_manifest::PolicyBudgetReport>,
+    dns_warnings: &[crate::compiler::PolicyDnsWarning],
 ) -> Value {
     let mut response = json!({
         "schemaVersion": 1,
@@ -1124,6 +1130,9 @@ fn outbound_response(
     }
     if let Some(budget) = budget {
         response["budget"] = json!(budget);
+    }
+    if policy_version.is_some() && !dns_warnings.is_empty() {
+        response["dnsWarnings"] = json!(dns_warnings);
     }
     response
 }
@@ -1232,6 +1241,7 @@ type CompiledOutboundResult = Result<
         Option<u32>,
         Option<crate::policy_manifest::PolicyManifest>,
         Option<crate::policy_manifest::PolicyBudgetReport>,
+        Vec<crate::compiler::PolicyDnsWarning>,
     ),
     (ElarniStatus, Value),
 >;
@@ -1357,7 +1367,7 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
                 json!({"error": error.to_string()}),
             )
         })?;
-        return Ok((config, endpoint_host, None, None, None));
+        return Ok((config, endpoint_host, None, None, None, Vec::new()));
     }
 
     probe_policy_compile_request(raw_request)?;
@@ -1425,7 +1435,14 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
             req.tun_mtu,
             &runtime,
         )
-        .map(|c| (c.config, Some(c.policy_manifest), Some(c.budget)))
+        .map(|c| {
+            (
+                c.config,
+                Some(c.policy_manifest),
+                Some(c.budget),
+                c.dns_warnings,
+            )
+        })
     } else {
         compile_xray_config(&CompileRequest {
             endpoint: parsed.endpoint,
@@ -1437,16 +1454,17 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
             tun_mtu: req.tun_mtu,
             runtime,
         })
-        .map(|config| (config, None, None))
+        .map(|config| (config, None, None, Vec::new()))
     };
     compiled
-        .map(|(config, manifest, budget)| {
+        .map(|(config, manifest, budget, dns_warnings)| {
             (
                 config,
                 endpoint_host,
                 Some(policy_version),
                 manifest,
                 budget,
+                dns_warnings,
             )
         })
         .map_err(|error| policy_compile_error_response(&error))
@@ -1510,7 +1528,8 @@ fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfi
 
 fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutboundResult {
     if !payload_requests_policy_compilation(&payload) {
-        return compiled_outbound(payload).map(|(config, host)| (config, host, None, None, None));
+        return compiled_outbound(payload)
+            .map(|(config, host)| (config, host, None, None, None, Vec::new()));
     }
     probe_policy_compile_request(raw_request)?;
     let Ok(typed) =
@@ -1548,7 +1567,15 @@ fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutb
             req.tun_mtu,
             &runtime,
         )
-        .map(|(c, host)| (c.config, host, Some(c.policy_manifest), Some(c.budget)))
+        .map(|(c, host)| {
+            (
+                c.config,
+                host,
+                Some(c.policy_manifest),
+                Some(c.budget),
+                c.dns_warnings,
+            )
+        })
     } else {
         compile_xray_outbound_config_with_options(
             req.outbound.0,
@@ -1558,11 +1585,18 @@ fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutb
             req.tun_mtu,
             &runtime,
         )
-        .map(|(config, host)| (config, host, None, None))
+        .map(|(config, host)| (config, host, None, None, Vec::new()))
     };
     compiled
-        .map(|(config, host, manifest, budget)| {
-            (config, host, Some(policy_version), manifest, budget)
+        .map(|(config, host, manifest, budget, dns_warnings)| {
+            (
+                config,
+                host,
+                Some(policy_version),
+                manifest,
+                budget,
+                dns_warnings,
+            )
         })
         .map_err(|error| policy_compile_error_response(&error))
 }
@@ -1648,7 +1682,7 @@ fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
         })
     } else {
         compiled_outbound(payload).map(|(config, endpoint_host)| {
-            let response = outbound_response(&config, &endpoint_host, None, None, None);
+            let response = outbound_response(&config, &endpoint_host, None, None, None, &[]);
             let prefix = crate::direct_sources::OUTBOUND_PREFIX.to_owned();
             (response, config, prefix)
         })

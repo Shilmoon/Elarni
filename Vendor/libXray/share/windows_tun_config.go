@@ -68,11 +68,25 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	}
 	decoded, err := decodeStrictJSON(raw)
 	config, ok := decoded.(map[string]any)
-	if err != nil || !ok || validateClientPolicy(config, "", clientPolicyOptions{
+	if err != nil || !ok {
+		return nil, invalid
+	}
+	var (
+		hasPolicy      bool
+		policyBlockTag string
+	)
+	if marker, present := config["elarniPolicy"]; present {
+		policyBlockTag, hasPolicy = validateWindowsPolicyMarker(marker)
+		if !hasPolicy {
+			return nil, invalid
+		}
+	}
+	if validateClientPolicy(config, "", clientPolicyOptions{
 		allowKernelTunRewrite:     true,
 		rejectSendThrough:         true,
 		rejectReverse:             true,
 		strictObservatoryWildcard: true,
+		allowInternalPolicyMarker: hasPolicy,
 	}) != nil {
 		return nil, invalid
 	}
@@ -80,7 +94,9 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		"policy": true, "stats": true, "observatory": true, "burstObservatory": true, "fakeDns": true, "fakedns": true,
 		// The rule sets of the backup servers (xray/rule_sets.go): checked with the rest below,
 		// and given what the tunnel's own sections are given.
-		"elarniRuleSets": true}
+		"elarniRuleSets": true,
+		// Structured policy marker emitted by Rust policy compilation (validated above).
+		"elarniPolicy": true}
 	for key := range config {
 		if !allowed[key] {
 			return nil, invalid
@@ -122,6 +138,7 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 	checkIPv6 := false
 	// The settings of the DNS outbounds, by their tags: a rule set may give them others.
 	dnsOutbounds := map[string]any{}
+	policyBlockFound := false
 	for _, item := range outbounds {
 		outbound, ok := item.(map[string]any)
 		if !ok {
@@ -130,6 +147,9 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		protocol, _ := outbound["protocol"].(string)
 		if !protocols[protocol] || outbound["tag"] == "elarni-windows-dns" || outbound["tag"] == "elarni-windows-dns-forward" {
 			return nil, invalid
+		}
+		if hasPolicy && outbound["tag"] == policyBlockTag && protocol == "blackhole" {
+			policyBlockFound = true
 		}
 		if protocol == "dns" {
 			settings, _ := outbound["settings"].(map[string]any)
@@ -153,6 +173,9 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			}
 			settings["noKernelTun"] = true
 		}
+	}
+	if hasPolicy && !policyBlockFound {
+		return nil, invalid
 	}
 	inbounds, ok := config["inbounds"].([]any)
 	if !ok || len(inbounds) < 2 || len(inbounds) > 3 {
@@ -262,6 +285,9 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		routing = map[string]any{}
 		config["routing"] = routing
 	}
+	if !validateWindowsPolicyRouting(routing, hasPolicy, policyBlockTag) {
+		return nil, invalid
+	}
 	tunDNSRule := func() map[string]any {
 		return map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "elarni-windows-dns"}
 	}
@@ -279,6 +305,9 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 			set, _ := item.(map[string]any)
 			setRouting, ok := set["routing"].(map[string]any)
 			if !ok {
+				return nil, invalid
+			}
+			if !validateWindowsPolicyRouting(setRouting, hasPolicy, policyBlockTag) {
 				return nil, invalid
 			}
 			setRules, ok := setRouting["rules"].([]any)
@@ -368,4 +397,107 @@ func dnsForwardTarget(servers any) (string, int, string) {
 		}
 	}
 	return "1.1.1.1", 53, ""
+}
+
+// validateWindowsPolicyMarker enforces the exact structured top-level `elarniPolicy` schema
+// emitted by Rust policy compilation (`{"version": 1, "revision": <uint>, "blockTag": "elarni-policy-..."}`).
+// Forged booleans (e.g. `"elarniPolicy": true`), unknown fields, or malformed values are rejected.
+func validateWindowsPolicyMarker(marker any) (string, bool) {
+	obj, ok := marker.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	var (
+		hasVersion bool
+		blockTag   string
+	)
+	for key, val := range obj {
+		switch key {
+		case "version":
+			num, ok := val.(float64)
+			if !ok || num != 1 {
+				return "", false
+			}
+			hasVersion = true
+		case "revision":
+			num, ok := val.(float64)
+			if !ok || num < 0 || num > 9007199254740991 || num != float64(uint64(num)) {
+				return "", false
+			}
+		case "blockTag":
+			tag, ok := val.(string)
+			if !ok || len(tag) == 0 || len(tag) > 256 || !isASCII(tag) || !isReservedPolicyTag(tag) ||
+				tag == "elarni-windows-dns" || tag == "elarni-windows-dns-forward" {
+				return "", false
+			}
+			for i := 0; i < len(tag); i++ {
+				if tag[i] < 0x20 || tag[i] == 0x7f {
+					return "", false
+				}
+			}
+			blockTag = tag
+		default:
+			return "", false
+		}
+	}
+	if !hasVersion || blockTag == "" {
+		return "", false
+	}
+	return blockTag, true
+}
+
+// validateWindowsPolicyRouting verifies that managed policy balancers stay fail-closed on
+// `["elarni-exact:<blockTag>"]` and that caller rules never target elevated DNS tags directly.
+func validateWindowsPolicyRouting(routing map[string]any, hasPolicy bool, policyBlockTag string) bool {
+	if rawRules, exists := routing["rules"]; exists && rawRules != nil {
+		rules, ok := rawRules.([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range rules {
+			rule, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			if tag, _ := rule["outboundTag"].(string); tag == "elarni-windows-dns" || tag == "elarni-windows-dns-forward" {
+				return false
+			}
+		}
+	}
+	if !hasPolicy {
+		return true
+	}
+	rawBalancers, exists := routing["balancers"]
+	if !exists || rawBalancers == nil {
+		return true
+	}
+	balancers, ok := rawBalancers.([]any)
+	if !ok {
+		return false
+	}
+	wantSelector := exactSelectorPrefix + policyBlockTag
+	for _, item := range balancers {
+		bal, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		tag, _ := bal["tag"].(string)
+		if !isReservedPolicyTag(tag) {
+			continue
+		}
+		if fb, exists := bal["fallbackTag"]; exists && fb != nil && fb != "" {
+			return false
+		}
+		if st, exists := bal["strategy"]; exists && st != nil {
+			return false
+		}
+		sel, ok := bal["selector"].([]any)
+		if !ok || len(sel) != 1 {
+			return false
+		}
+		if first, _ := sel[0].(string); first != wantSelector {
+			return false
+		}
+	}
+	return true
 }

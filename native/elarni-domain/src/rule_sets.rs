@@ -281,6 +281,7 @@ impl Combined {
             | CompileError::PolicyReferenceMissing
             | CompileError::PolicyGroupUnsupported
             | CompileError::PolicyGroupCycle
+            | CompileError::PolicyDnsConflict(_)
             | CompileError::InvalidPolicy(_) => "policy",
             _ => "invalid",
         })?;

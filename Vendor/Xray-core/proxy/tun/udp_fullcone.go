@@ -555,7 +555,7 @@ func (c *udpConn) settle(names *fakeNames, dst net.Destination, isFake bool) {
 		}
 		names.Unlock()
 		if real == nil {
-			real, err = c.handler.real(ctx, dst.Address)
+			real, err = c.handler.real(flowLookupContext(ctx, c), dst.Address)
 		}
 	}
 	names.Lock()

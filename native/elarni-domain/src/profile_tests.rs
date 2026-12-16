@@ -9170,7 +9170,7 @@ mod policy_fixed_server_tests {
                 "servers": [{"address": "http-proxy.fixed.test", "port": 8080}]
             }
         });
-        let routes = v2_routes(
+        let mut routes = v2_routes(
             vec![
                 custom_rule(
                     0,
@@ -9194,6 +9194,20 @@ mod policy_fixed_server_tests {
             DeviceClass::Desktop,
             vec![server_target(0, http_target, None, BTreeMap::new())],
         );
+        // F6 (PR 21): plain UDP-only DNS with a TCP-only HTTP target is refused with PolicyDnsConflict.
+        assert!(matches!(
+            compile_profile_v2(
+                primary.clone(),
+                &routes,
+                1080,
+                PacketBackend::XrayTun,
+                1500,
+                &rt,
+                None,
+            ),
+            Err(CompileError::PolicyDnsConflict(_))
+        ));
+        routes.dns_servers = vec!["https://1.1.1.1/dns-query".into()];
         let compiled = compile_profile_v2(
             primary,
             &routes,
@@ -9344,9 +9358,16 @@ mod policy_fixed_server_tests {
                 .position(|r| {
                     r["network"] == "tcp,udp"
                         && r["outboundTag"] == provider_match_target
+                        && r.get("inboundTag").is_none()
                         && r.get("fallback").is_none()
                 })
                 .expect("provider MATCH rule preserved");
+            // PR 21: primary remote DNS stays pinned to proxy even when provider MATCH is direct.
+            assert!(rules.iter().any(|r| {
+                r["inboundTag"] == json!(["elarni-dns-client"])
+                    && r["outboundTag"] == "proxy"
+                    && r["ip"] == json!(["1.1.1.1"])
+            }));
 
             // Local policy rules + loopback barrier strictly precede all provider rules & MATCH.
             assert!(idx_fixed_dom < idx_fixed_ip);
@@ -9382,7 +9403,7 @@ mod policy_fixed_server_tests {
             "protocol": "http",
             "settings": {"servers": [{"address": "http.rec.test", "port": 8080}]}
         });
-        let routes = v2_routes(
+        let mut routes = v2_routes(
             vec![
                 custom_rule(
                     0,
@@ -9402,6 +9423,7 @@ mod policy_fixed_server_tests {
             Some(RouteAction::Proxy),
             Some(RouteDomainStrategy::IpIfNonMatch),
         );
+        routes.dns_servers = vec!["https://1.1.1.1/dns-query".into()];
         let direct_fallback_v1: RouteModel = serde_json::from_value(json!({
             "rules": [],
             "dnsServers": ["1.1.1.1"],
@@ -10966,7 +10988,7 @@ mod policy_group_manifest_tests {
 
         // HTTP proxy group: all-HTTP drops UDP explicitly to policy-block; mixed group uses balancer.
         let h0 = http_proxy("h0", "http0.group.test", 8080);
-        let v2_http = routes(
+        let mut v2_http = routes(
             vec![
                 rule(
                     0,
@@ -11002,6 +11024,19 @@ mod policy_group_manifest_tests {
                 },
             ],
         );
+        assert!(matches!(
+            compile_profile_v2(
+                primary.clone(),
+                &v2_http,
+                1080,
+                PacketBackend::XrayTun,
+                1500,
+                &http_rt,
+                None,
+            ),
+            Err(CompileError::PolicyDnsConflict(_))
+        ));
+        v2_http.dns_servers = vec!["https://1.1.1.1/dns-query".into()];
         let compiled = compile_profile_v2(
             primary.clone(),
             &v2_http,

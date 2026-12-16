@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -766,5 +769,251 @@ func BenchmarkLocallyAnsweredQueryFlow(b *testing.B) {
 		ctx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)}})
 		link := &transport.Link{Reader: &oneQueryReader{query: query}, Writer: buf.Discard}
 		h.Process(ctx, link, nil) // ends with the flow's canceled context, as every flow does
+	}
+}
+
+type pr21SystemObserverClient struct {
+	localHits   atomic.Int32
+	contextHits atomic.Int32
+	scopedDest  net.Destination
+}
+
+func (*pr21SystemObserverClient) Type() interface{} { return dns.ClientType() }
+func (*pr21SystemObserverClient) Start() error      { return nil }
+func (*pr21SystemObserverClient) Close() error      { return nil }
+
+func (c *pr21SystemObserverClient) LookupIP(domain string, opt dns.IPOption) ([]net.IP, uint32, error) {
+	c.localHits.Add(1)
+	return c.answer(opt), 60, nil
+}
+
+func (c *pr21SystemObserverClient) LookupIPContext(_ context.Context, _ string, opt dns.IPOption) ([]net.IP, uint32, error) {
+	c.contextHits.Add(1)
+	return c.answer(opt), 60, nil
+}
+
+func (*pr21SystemObserverClient) answer(opt dns.IPOption) []net.IP {
+	if opt.IPv6Enable && !opt.IPv4Enable {
+		return []net.IP{net.ParseIP("2001:db8::53")}
+	}
+	return []net.IP{net.ParseIP("198.51.100.53")}
+}
+
+func (*pr21SystemObserverClient) UsesSystemDNS(domain string) bool {
+	return strings.HasSuffix(strings.TrimSuffix(strings.ToLower(domain), "."), "corp.test")
+}
+
+func (c *pr21SystemObserverClient) SystemExchange(_ context.Context, _ string, _ []byte) ([]byte, bool) {
+	c.localHits.Add(1)
+	return nil, false
+}
+
+func (c *pr21SystemObserverClient) ServerFor(domain string) (net.Destination, bool) {
+	if c.scopedDest.IsValid() && strings.HasPrefix(strings.ToLower(domain), "scoped.") {
+		return c.scopedDest, true
+	}
+	return net.Destination{}, false
+}
+
+type pr21Dialer struct {
+	udpAddr    *net.UDPAddr
+	tcpAddr    *net.TCPAddr
+	rejectUDP  bool
+	forcedTags chan string
+}
+
+func (d *pr21Dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
+	if d.forcedTags != nil {
+		select {
+		case d.forcedTags <- session.GetForcedOutboundTagFromContext(ctx):
+		default:
+		}
+	}
+	if dest.Network == net.Network_UDP {
+		if d.rejectUDP {
+			return nil, errors.New("UDP is not supported by HTTP outbound")
+		}
+		return net.DialUDP("udp", nil, d.udpAddr)
+	}
+	return net.DialTCP("tcp", nil, d.tcpAddr)
+}
+
+func (*pr21Dialer) DestIpAddress() net.IP                                 { return nil }
+func (*pr21Dialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+// PR 21 (F6): tests A, AAAA, HTTPS, SVCB, and TXT over BOTH UDP and TCP DNS ingress with a
+// local/system DNS observer confirming ZERO protected names leak locally, plus controlled SERVFAIL
+// on incompatible UDP forward (TCP-only exit) on both default and scoped upstreams.
+func TestProtectedDNSOverUDPAndTCPIngressZeroLocalLeakAndControlledError(t *testing.T) {
+	packTXTReply := func(raw []byte) []byte {
+		var req dnsmessage.Message
+		common.Must(req.Unpack(raw))
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: req.ID, Response: true, RecursionAvailable: true})
+		common.Must(b.StartQuestions())
+		common.Must(b.Question(req.Questions[0]))
+		common.Must(b.StartAnswers())
+		common.Must(b.TXTResource(
+			dnsmessage.ResourceHeader{Name: req.Questions[0].Name, Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET, TTL: 60},
+			dnsmessage.TXTResource{TXT: []string{"protected-ok"}},
+		))
+		out, err := b.Finish()
+		common.Must(err)
+		return out
+	}
+
+	udpSrv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	common.Must(err)
+	defer udpSrv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, from, err := udpSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpSrv.WriteToUDP(packTXTReply(buf[:n]), from)
+		}
+	}()
+
+	tcpSrv, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1")})
+	common.Must(err)
+	defer tcpSrv.Close()
+	go func() {
+		for {
+			conn, err := tcpSrv.AcceptTCP()
+			if err != nil {
+				return
+			}
+			go func(c *net.TCPConn) {
+				defer c.Close()
+				for {
+					var lenBuf [2]byte
+					if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+						return
+					}
+					msg := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
+					if _, err := io.ReadFull(c, msg); err != nil {
+						return
+					}
+					rep := packTXTReply(msg)
+					var outLen [2]byte
+					binary.BigEndian.PutUint16(outLen[:], uint16(len(rep)))
+					_, _ = c.Write(append(outLen[:], rep...))
+				}
+			}(conn)
+		}
+	}()
+
+	protectedKey := routing.DNSContextKey{
+		Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "elarni-policy-group-0"},
+		Member:          "elarni-policy-client-exit-a",
+		OwnerGeneration: 1,
+	}
+
+	runQuery := func(t *testing.T, h *Handler, d *pr21Dialer, network net.Network, q []byte) dnsmessage.Message {
+		t.Helper()
+		reader, writer := pipe.New(pipe.WithoutSizeLimit())
+		replies := make(capturedWrites, 4)
+		target := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
+		wire := q
+		if network == net.Network_TCP {
+			target = net.TCPDestination(net.ParseAddress("192.0.2.53"), 53)
+			var hdr [2]byte
+			binary.BigEndian.PutUint16(hdr[:], uint16(len(q)))
+			wire = append(hdr[:], q...)
+		}
+		ctx := routing.ContextWithDNSContext(context.Background(), protectedKey)
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: target}})
+		done := make(chan error, 1)
+		go func() { done <- h.Process(ctx, &transport.Link{Reader: reader, Writer: replies}, d) }()
+		common.Must(writer.WriteMultiBuffer(buf.MergeBytes(nil, wire)))
+		var payload []byte
+		select {
+		case mb := <-replies:
+			payload = []byte(mb.String())
+			buf.ReleaseMulti(mb)
+		case err := <-done:
+			t.Fatalf("handler ended before reply: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for DNS reply")
+		}
+		writer.Close()
+		<-done
+		if network == net.Network_TCP {
+			if len(payload) < 2 {
+				t.Fatalf("short TCP DNS reply: %d bytes", len(payload))
+			}
+			payload = payload[2:]
+		}
+		var msg dnsmessage.Message
+		common.Must(msg.Unpack(payload))
+		return msg
+	}
+
+	rules := []*DNSRule{
+		{action: RuleAction_Hijack, qTypes: []uint16{uint16(dnsmessage.TypeA), uint16(dnsmessage.TypeAAAA)}},
+		{action: RuleAction_Return, qTypes: []uint16{64, 65}, rCode: dnsmessage.RCodeSuccess}, // SVCB=64, HTTPS=65
+		{action: RuleAction_Direct},
+	}
+
+	for _, network := range []net.Network{net.Network_UDP, net.Network_TCP} {
+		obs := &pr21SystemObserverClient{}
+		h := &Handler{client: obs, timeout: time.Minute, rules: rules}
+		dialer := &pr21Dialer{
+			udpAddr:    udpSrv.LocalAddr().(*net.UDPAddr),
+			tcpAddr:    tcpSrv.Addr().(*net.TCPAddr),
+			forcedTags: make(chan string, 8),
+		}
+
+		// A and AAAA hijack via isolated F5 context; zero local/system hits.
+		msgA := runQuery(t, h, dialer, network, namedQuery(1, "secret.corp.test.", dnsmessage.TypeA))
+		if msgA.RCode != dnsmessage.RCodeSuccess || len(msgA.Answers) != 1 {
+			t.Fatalf("%v A: rcode=%v answers=%d", network, msgA.RCode, len(msgA.Answers))
+		}
+		msgAAAA := runQuery(t, h, dialer, network, namedQuery(2, "secret.corp.test.", dnsmessage.TypeAAAA))
+		if msgAAAA.RCode != dnsmessage.RCodeSuccess || len(msgAAAA.Answers) != 1 {
+			t.Fatalf("%v AAAA: rcode=%v answers=%d", network, msgAAAA.RCode, len(msgAAAA.Answers))
+		}
+
+		// HTTPS (65) and SVCB (64) return empty NOERROR with zero upstream dial or local hit.
+		for _, qt := range []dnsmessage.Type{dnsmessage.Type(65), dnsmessage.Type(64)} {
+			msg := runQuery(t, h, dialer, network, namedQuery(3, "secret.corp.test.", qt))
+			if msg.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 0 {
+				t.Fatalf("%v qType=%d: rcode=%v answers=%d", network, qt, msg.RCode, len(msg.Answers))
+			}
+		}
+
+		// TXT forwards over pinned F5 egress (forcedOutboundTag == exit-a), NEVER local System DNS.
+		msgTXT := runQuery(t, h, dialer, network, namedQuery(4, "secret.corp.test.", dnsmessage.TypeTXT))
+		if msgTXT.RCode != dnsmessage.RCodeSuccess || len(msgTXT.Answers) != 1 {
+			t.Fatalf("%v TXT: rcode=%v answers=%d", network, msgTXT.RCode, len(msgTXT.Answers))
+		}
+		if forced := <-dialer.forcedTags; forced != protectedKey.Member {
+			t.Fatalf("%v TXT forcedOutboundTag = %q, want %q", network, forced, protectedKey.Member)
+		}
+		if obs.localHits.Load() != 0 {
+			t.Fatalf("%v: protected name leaked to local/system DNS (%d hits)", network, obs.localHits.Load())
+		}
+	}
+
+	// TCP-only exit rejecting UDP returns controlled SERVFAIL for both default and scoped forwards.
+	for _, tc := range []struct {
+		name   string
+		domain string
+		scoped net.Destination
+	}{
+		{"default-upstream", "secret.corp.test.", net.Destination{}},
+		{"scoped-upstream", "scoped.corp.test.", net.UDPDestination(net.ParseAddress("192.0.2.77"), 53)},
+	} {
+		obs := &pr21SystemObserverClient{scopedDest: tc.scoped}
+		h := &Handler{client: obs, timeout: time.Minute, rules: rules}
+		dialer := &pr21Dialer{rejectUDP: true}
+		msg := runQuery(t, h, dialer, net.Network_UDP, namedQuery(5, tc.domain, dnsmessage.TypeTXT))
+		if msg.RCode != dnsmessage.RCodeServerFailure {
+			t.Fatalf("%s on TCP-only UDP reject: rcode=%v, want SERVFAIL", tc.name, msg.RCode)
+		}
+		if obs.localHits.Load() != 0 {
+			t.Fatalf("%s leaked to local/system DNS", tc.name)
+		}
 	}
 }

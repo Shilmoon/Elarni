@@ -2377,9 +2377,21 @@ pub(crate) fn validate_policy_server_dns_hosts(
 }
 
 /// Validates a v2 effective route model and optional [`crate::model::PolicyRoutingRuntime`]
-/// closure (fixed server targets and reachable policy server groups) before target extraction,
-/// placement, and manifest generation (Plan §§2.2, 3.2, 4.3 PRs 08–09).
+/// closure (fixed server targets, reachable policy server groups, F6 DNS transport compatibility,
+/// and `SystemDomains` overlap safety) before save/validation or compilation (Plan §§2.2, 2.5,
+/// 3.2, PRs 08–09, 21).
 pub fn validate_policy_routing(
+    routes: &RouteModelV2,
+    runtime: Option<&crate::model::PolicyRoutingRuntime>,
+) -> Result<(), PolicyError> {
+    validate_policy_routing_structure(routes, runtime)?;
+    crate::compiler::validate_policy_model_dns(routes, runtime)
+}
+
+/// Validates structural invariants of a v2 effective route model and optional
+/// [`crate::model::PolicyRoutingRuntime`] closure prior to effective DNS resolution
+/// (where `customDns` or inherited provider DNS may override `routes`'s own resolvers).
+pub(crate) fn validate_policy_routing_structure(
     routes: &RouteModelV2,
     runtime: Option<&crate::model::PolicyRoutingRuntime>,
 ) -> Result<(), PolicyError> {

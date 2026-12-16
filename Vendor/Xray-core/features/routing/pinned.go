@@ -304,6 +304,7 @@ type (
 	flowOwnerKey       struct{}
 	dnsContextKey      struct{}
 	dnsEgressPinnedKey struct{}
+	skipSystemDNSKey   struct{}
 )
 
 // ContextWithDNSContext attaches the compact F5 DNS context key to ctx.
@@ -333,6 +334,21 @@ func DNSEgressPinnedFromContext(ctx context.Context) bool {
 	}
 	pinned, _ := ctx.Value(dnsEgressPinnedKey{}).(bool)
 	return pinned
+}
+
+// ContextWithSkipSystemDNS marks ctx so local system DNS (dns.systemLookup) is never consulted
+// for protected lookups or policy preliminary lookups (Elarni F6).
+func ContextWithSkipSystemDNS(ctx context.Context, skip bool) context.Context {
+	return context.WithValue(ctx, skipSystemDNSKey{}, skip)
+}
+
+// SkipSystemDNSFromContext reports whether ctx forbids local system DNS fallback.
+func SkipSystemDNSFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(skipSystemDNSKey{}).(bool)
+	return skip
 }
 
 // ContextWithFlowOwner attaches the logical flow owner key to ctx for outbound health tracking.

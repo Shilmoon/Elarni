@@ -183,6 +183,8 @@ pub struct CompiledProfile {
     pub policy_manifest: Option<crate::policy_manifest::PolicyManifest>,
     /// Finalized resource budget summary paired with `policy_manifest`.
     pub budget: Option<crate::policy_manifest::PolicyBudgetReport>,
+    /// Structured DNS warnings (e.g. suppressed `SystemDomains` overlapping a protected rule).
+    pub dns_warnings: Vec<crate::compiler::PolicyDnsWarning>,
     /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
     pub(crate) prefix: String,
     /// Exact compiled ownership snapshot for F4 retained-name reconciliation.
@@ -451,6 +453,8 @@ pub(crate) struct Tunnel {
     pub(crate) charged_inputs: crate::compiler::ChargedPolicyInputs,
     /// Un-digested policy manifest draft carried from v2 compilation until final JSON bytes exist.
     pub(crate) policy_draft: Option<crate::policy_manifest::PolicyManifestDraft>,
+    /// Structured DNS warnings carried from v2 compilation.
+    pub(crate) dns_warnings: Vec<crate::compiler::PolicyDnsWarning>,
 }
 
 impl Tunnel {
@@ -1054,7 +1058,7 @@ fn compile_profile_internal(
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<CompiledProfileReconciled, CompileError> {
     if let Some(v2) = routes_v2 {
-        crate::policy::validate_policy_routing(v2, runtime.policy_routing.as_ref())
+        crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
         if let Some(pr) = &runtime.policy_routing {
             crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
@@ -1065,6 +1069,7 @@ fn compile_profile_internal(
     let prefix;
     let policy_draft;
     let policy_servers;
+    let dns_warnings;
     let (config, failover, left_out, next_retained, reconciliation) = if runtime
         .failover_candidates
         .is_empty()
@@ -1092,6 +1097,7 @@ fn compile_profile_internal(
             .policy_fixed_outbounds
             .saturating_add(summary.policy_group_outbounds);
         policy_draft = tunnel.policy_draft;
+        dns_warnings = tunnel.dns_warnings;
         prefix = tunnel.prefix;
         (
             tunnel.config,
@@ -1131,6 +1137,7 @@ fn compile_profile_internal(
             retained,
         )?;
         policy_draft = tunnel.policy_draft.take();
+        dns_warnings = std::mem::take(&mut tunnel.dns_warnings);
         let has_policy_groups = policy_draft
             .as_ref()
             .is_some_and(|draft| !draft.groups.is_empty());
@@ -1234,6 +1241,7 @@ fn compile_profile_internal(
             left_out,
             policy_manifest,
             budget,
+            dns_warnings,
             prefix,
             retained: next_retained.clone(),
         },
@@ -1305,7 +1313,7 @@ fn compile_tunnel_internal(
 ) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
     let mut charged_inputs = crate::compiler::ChargedPolicyInputs::default();
     let policy_limits = if let Some(v2) = routes_v2 {
-        crate::policy::validate_policy_routing(v2, runtime.policy_routing.as_ref())
+        crate::policy::validate_policy_routing_structure(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
         if let Some(pr) = &runtime.policy_routing {
             charged_inputs =
@@ -1737,6 +1745,7 @@ fn compile_tunnel_internal(
     let dns_proxy_protocol = dns_proxy
         .as_ref()
         .map_or("http", DnsProxyTarget::protocol_hint);
+    let dns_proxy_is_http = dns_proxy_protocol == "http";
     let bytes = compile_owned_config(
         json!({"tag": "elarni-proxy", "protocol": dns_proxy_protocol, "settings": {}}),
         if inherit_dns {
@@ -1972,6 +1981,28 @@ fn compile_tunnel_internal(
             let mut rule = rule.clone();
             rename_owned_refs(&mut rule, &prefix);
             target.apply_to_rule(&mut rule);
+            if routes_v2.is_some()
+                && dns_proxy_is_http
+                && rule["network"] == "tcp"
+                && rule["port"] == 53
+                && rule.get("ip").is_some()
+            {
+                let mut udp_block = rule.clone();
+                if let Some(obj) = udp_block.as_object_mut() {
+                    obj.remove("balancerTag");
+                    obj.insert("network".into(), json!("udp"));
+                    obj.insert("outboundTag".into(), json!(format!("{prefix}block")));
+                }
+                rules.push(udp_block);
+            }
+            rules.push(rule);
+        } else if !inherit_dns
+            && routes_v2.is_some()
+            && rule["outboundTag"] == "elarni-block"
+            && rule["inboundTag"] == json!(["elarni-dns-client"])
+        {
+            let mut rule = rule.clone();
+            rename_owned_refs(&mut rule, &prefix);
             rules.push(rule);
         }
     }
@@ -2069,7 +2100,57 @@ fn compile_tunnel_internal(
     let mut policy_draft = None;
     let mut policy_reachable_groups = 0usize;
     let mut policy_max_members_per_group = 0usize;
+    let mut dns_warnings = Vec::new();
     if let Some(v2) = routes_v2 {
+        if let Some(raw_sys) = owned
+            .pointer("/dns/systemLookup/domains")
+            .and_then(Value::as_array)
+        {
+            let sys_names: Vec<String> = raw_sys
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let (kept, warnings) = crate::compiler::resolve_system_domains_v2(
+                v2,
+                &sys_names,
+                runtime.system_dns_unavailable,
+            )?;
+            dns_warnings = warnings;
+            if let Some(dns_obj) = owned["dns"].as_object_mut() {
+                if kept.is_empty() {
+                    dns_obj.remove("systemLookup");
+                } else {
+                    dns_obj.insert("systemLookup".to_owned(), json!({"domains": kept}));
+                }
+            }
+        }
+        if let Some(ref target) = dns_proxy {
+            let effective_dns_tag = owned["dns"]["tag"]
+                .as_str()
+                .unwrap_or("elarni-dns-client")
+                .to_owned();
+            let provider_pins_dns = inherit_dns
+                && provider_rules.iter().any(|rule| {
+                    rule.get("inboundTag")
+                        .and_then(Value::as_array)
+                        .is_some_and(|tags| {
+                            tags.iter()
+                                .any(|t| t.as_str() == Some(effective_dns_tag.as_str()))
+                        })
+                });
+            if !provider_pins_dns {
+                let block_tag_for_dns = format!("{prefix}block");
+                crate::compiler::ensure_primary_dns_pin_rules(
+                    &owned["dns"],
+                    &mut rules,
+                    &effective_dns_tag,
+                    dns_proxy_is_http,
+                    |rule| target.apply_to_rule(rule),
+                    &block_tag_for_dns,
+                );
+            }
+        }
         for helper in &helper_outbounds {
             if let Some(tag) = helper["tag"].as_str() {
                 registry.namespace_mut().add_occupied(tag.to_owned());
@@ -2185,6 +2266,83 @@ fn compile_tunnel_internal(
     }
     if let Some(marker) = policy_marker {
         owned[crate::policy_manifest::POLICY_MARKER_KEY] = marker;
+    }
+    if let Some(v2) = routes_v2 {
+        let dns_outbound_tag = format!("{prefix}dns");
+        crate::compiler::apply_policy_preferred_ip_dns(
+            &mut owned,
+            v2,
+            runtime.policy_routing.as_ref(),
+            owned_runtime.preferred_ip,
+            &dns_outbound_tag,
+        )?;
+        let default_http_tags: Vec<String> = if policy_draft
+            .as_ref()
+            .is_some_and(|draft| draft.requires_default_proxy)
+        {
+            let mut tags_http = Vec::new();
+            if let Some(obs) = owned["outbounds"].as_array() {
+                if let Some(first) = obs.first()
+                    && first["protocol"].as_str() == Some("http")
+                    && let Some(tag) = first["tag"].as_str()
+                {
+                    tags_http.push(tag.to_owned());
+                }
+                if let Some(ref fo) = failover {
+                    for member in &fo.members {
+                        if obs.iter().any(|ob| {
+                            ob["tag"].as_str() == Some(member.tag.as_str())
+                                && ob["protocol"].as_str() == Some("http")
+                        }) && !tags_http.iter().any(|t| t == &member.tag)
+                        {
+                            tags_http.push(member.tag.clone());
+                        }
+                    }
+                }
+                if provider_outbound_count > 1 {
+                    let mut referenced = BTreeSet::new();
+                    if let Some(balancers) = owned["routing"]["balancers"].as_array() {
+                        for bal in balancers {
+                            if let Some(sels) = bal["selector"].as_array() {
+                                for s in sels.iter().filter_map(Value::as_str) {
+                                    if let Some(exact) = s
+                                        .strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
+                                    {
+                                        referenced.insert(exact.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(r_arr) = owned["routing"]["rules"].as_array() {
+                        for rule in r_arr {
+                            if let Some(t) = rule["outboundTag"].as_str() {
+                                referenced.insert(t.to_owned());
+                            }
+                        }
+                    }
+                    for ob in &obs[..provider_outbound_count] {
+                        if ob["protocol"].as_str() == Some("http")
+                            && let Some(tag) = ob["tag"].as_str()
+                            && referenced.contains(tag)
+                            && !tags_http.iter().any(|t| t == tag)
+                        {
+                            tags_http.push(tag.to_owned());
+                        }
+                    }
+                }
+            }
+            tags_http
+        } else {
+            Vec::new()
+        };
+        let default_http_refs: Vec<&str> = default_http_tags.iter().map(String::as_str).collect();
+        crate::compiler::validate_policy_dns_compatibility(
+            &owned["dns"],
+            v2,
+            runtime.policy_routing.as_ref(),
+            &default_http_refs,
+        )?;
     }
     for section in [
         "observatory",
@@ -2355,6 +2513,7 @@ fn compile_tunnel_internal(
             registry,
             charged_inputs,
             policy_draft,
+            dns_warnings,
         },
         restart_reasons,
     ))
