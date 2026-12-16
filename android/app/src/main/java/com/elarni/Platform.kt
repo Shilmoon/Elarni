@@ -468,7 +468,7 @@ class ElarniVpnService : VpnService() {
             names.forEach { runCatching { builder.addDisallowedApplication(it) } }
         }
         val discovery = Build.VERSION.SDK_INT >= 29 && readLockdown()
-        Cidr.routes(settings, keepDiscovery = discovery).forEach { builder.addRoute(it.inet(), it.bits) }
+        RoutePlan.installedRoutes(settings, keepDiscovery = discovery).forEach { builder.addRoute(it.address, it.bits) }
         return BuiltTunnel(builder.establish() ?: throw AppFailure("vpn_consent_required"), alone, discovery)
     }
     fun awaitTunnelReady(valid: () -> Unit) {

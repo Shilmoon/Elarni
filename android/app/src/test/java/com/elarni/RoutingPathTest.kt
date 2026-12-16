@@ -169,7 +169,7 @@ class RoutingPathTest {
         assertEquals(setOf("profile", "files", "serverCarriesUdp"), overviewRequest.keys().asSequence().toSet())
         assertFalse(overviewRequest.getBoolean("serverCarriesUdp"))
         fun explainRoutes(settings: JSONObject, lockdown: Boolean = false) =
-            RoutingExplain.routes(settings, lockdown = lockdown, resolve = java.net.InetAddress::getByName)
+            RoutingExplain.routes(settings, lockdown = lockdown, domain = RoutePlanFixture::domain)
         // Outside System VPN the network routes do not apply.
         assertNull(explainRoutes(obj("xrayTunEnabled" to false, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")))))
         val routes = explainRoutes(obj("xrayTunEnabled" to true, "includedRoutes" to org.json.JSONArray(listOf("10.0.0.0/8")),
@@ -215,16 +215,14 @@ class RoutingPathTest {
     }
 
     @Test fun routesMirrorsCidrRoutesWhenExclusionsOverlapRequiredDnsOrFakeDns() {
-        fun excludedCovers(routes: JSONObject, ip: String): Boolean {
-            val addr = java.net.InetAddress.getByName(ip)
-            return routes.strings("excluded").any { addr in Cidr.parse(it, java.net.InetAddress::getByName) }
-        }
+        fun excludedCovers(routes: JSONObject, ip: String): Boolean =
+            routes.strings("excluded").any { RoutePlanFixture.prefixStringCovers(it, ip) }
         val overlapping = RoutingExplain.routes(obj(
             "xrayTunEnabled" to true,
             "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(listOf("198.18.0.0/15", "198.51.100.0/24", "fc00::/7")),
             "includeAllNetworks" to false,
-        ), resolve = java.net.InetAddress::getByName)!!
+        ), domain = RoutePlanFixture::domain)!!
         // Required IPv4 & IPv6 tunnel DNS and FakeDNS addresses stay inside the tunnel (not in excluded).
         assertFalse("IPv4 FakeDNS must not be excluded", excludedCovers(overlapping, "198.18.0.81"))
         assertFalse("IPv4 tunnel DNS must not be excluded", excludedCovers(overlapping, "198.51.100.254"))
@@ -240,7 +238,7 @@ class RoutingPathTest {
             "includedRoutes" to org.json.JSONArray(listOf("0.0.0.0/0", "::/0")),
             "excludedRoutes" to org.json.JSONArray(listOf("::/0", "198.18.0.0/15")),
             "includeAllNetworks" to false,
-        ), resolve = java.net.InetAddress::getByName)!!
+        ), domain = RoutePlanFixture::domain)!!
         assertFalse("IPv6 FakeDNS not added when ::/0 is excluded", ipv6Excluded.strings("included").contains("fc00::/18"))
         assertTrue("::/0 remains excluded", excludedCovers(ipv6Excluded, "fc00::5"))
         assertFalse("IPv4 FakeDNS stays inside the tunnel", excludedCovers(ipv6Excluded, "198.18.0.81"))

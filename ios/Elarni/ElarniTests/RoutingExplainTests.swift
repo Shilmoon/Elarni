@@ -272,7 +272,7 @@ final class RoutingExplainTests: XCTestCase {
 
   func testKillSwitchWithIPv4OnlyIncludedRoutesMatchesTunnelSettingsFactoryIPv6Protection() {
     var ipv4Only = IOSTunnelSettings()
-    ipv4Only.includeAllNetworks = true
+    ipv4Only.includeAllNetworks = false
     ipv4Only.includedRoutes = ["10.0.0.0/8"]
     ipv4Only.excludedRoutes = ["198.18.0.0/15", "fc00::/7"]
     XCTAssertFalse(TunnelSettingsFactory.routesIPv6(includedRoutes: ipv4Only.includedRoutes))
@@ -282,7 +282,19 @@ final class RoutingExplainTests: XCTestCase {
     XCTAssertFalse(ipv4Excluded.contains("198.18.0.0/15"), "IPv4 FakeDNS/DNS must stay protected")
     XCTAssertTrue(ipv4Excluded.contains("fc00::/7"), "IPv6 exclusions must not claim IPv6 protection when includedRoutes is IPv4-only")
 
-    var dualStack = ipv4Only
+    // With includeAllNetworks=true, Rust routePlan preview expands baseIncluded to dual-stack
+    // (0.0.0.0/0 and ::/0) so IPv4 and IPv6 FakeDNS are both protected in the preview.
+    var strictIPv4Only = ipv4Only
+    strictIPv4Only.includeAllNetworks = true
+    let strictPayload = RoutingNetworkRoutes(strictIPv4Only).payload
+    XCTAssertEqual(strictPayload["included"] as? [String], ["0.0.0.0/0", "::/0"])
+    XCTAssertEqual(strictPayload["includeAll"] as? Bool, true)
+    let strictExcluded = (strictPayload["excluded"] as? [String]) ?? []
+    XCTAssertFalse(strictExcluded.contains("198.18.0.0/15"), "IPv4 FakeDNS/DNS must stay protected")
+    XCTAssertFalse(strictExcluded.contains("fc00::/7"), "IPv6 FakeDNS must be protected when includeAllNetworks captures dual-stack")
+    XCTAssertTrue(strictExcluded.contains("fd00::/8"), "Non-overlapping ULA remainder must stay excluded")
+
+    var dualStack = strictIPv4Only
     dualStack.includedRoutes = ["10.0.0.0/8", "::/0"]
     XCTAssertTrue(TunnelSettingsFactory.routesIPv6(includedRoutes: dualStack.includedRoutes))
     XCTAssertEqual(TunnelSettingsFactory.dnsServers(includedRoutes: dualStack.includedRoutes), ["198.18.0.1", "2001:2::1"])

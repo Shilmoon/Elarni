@@ -7,9 +7,9 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' show sha256;
 import 'awake_timeout.dart';
 import 'bounded_process.dart';
-import 'cidr.dart';
 import 'platform_services.dart';
 import 'domain_ffi.dart';
+import 'routing_explain.dart' show RoutePlanData, decodeRoutePlan, routePlanPayload;
 import 'tunnel_channel.dart';
 import 'wifi_network.dart';
 import 'desktop_catalog.dart';
@@ -1412,7 +1412,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
     error is ElarniDomainFailure && error.parseError
         ? 'not_a_list_rule'
         : 'native_unavailable',
-  'routingLists' || 'routingDescribe' => 'native_unavailable',
+  'routingLists' || 'routingDescribe' || 'routePlan' => 'native_unavailable',
   _ => 'invalid_routing',
 };
 

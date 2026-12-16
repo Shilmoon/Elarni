@@ -193,6 +193,15 @@ class CheckChangedSelection(unittest.TestCase):
             )
             (self.root / path).unlink()
 
+    def test_route_plans_fixture_runs_all_contract_suites(self):
+        path = 'native/elarni-domain/tests/fixtures/route_plans.json'
+        self.write(path)
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
+        )
+        (self.root / path).unlink()
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
                      'test/linux_desktop_host_test.cc',

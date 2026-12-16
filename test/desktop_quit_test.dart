@@ -18,6 +18,8 @@ import 'package:elarni/main.dart'
         showWindowForQuit;
 import 'package:elarni/system_proxy.dart';
 
+import 'support/routing_explain_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
@@ -494,6 +496,7 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
+        domainSync: RoutePlanFixture.shared.domain,
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {'configUtf8': jsonEncode(compiledConfig)};

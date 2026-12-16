@@ -15,6 +15,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'elarni_app_test.dart' show reveal, selectCategory;
 import 'support/fake_tunnel_control.dart';
+import 'support/routing_explain_fixture.dart';
 import 'support/subscription_domain.dart';
 
 // An OS setting that is either the user's own or a port Elarni pointed it at.
@@ -295,7 +296,9 @@ void main() {
           _ => {'revision': '$revision'},
         },
         platformIO: (_, _) async => {},
-        domainSync: (op, p) => subscriptionDomain(op, p) ?? {},
+        domainSync: (op, p) => op == 'routePlan'
+            ? RoutePlanFixture.shared.domain(op, p)
+            : (subscriptionDomain(op, p) ?? {}),
         domainIO: (op, p) async => subscriptionDomain(op, p) ?? switch (op) {
           'compileTunnel' || 'compileProfile' => {'configUtf8': compiled},
           'profileEndpoints' => {'endpoints': <Object?>[]},

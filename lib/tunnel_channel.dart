@@ -920,6 +920,32 @@ final class NativeTunnelControl implements TunnelControl {
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
 
   @override
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) async => decodeRoutePlan(
+    await _mapResult(
+      'routePlan',
+      routePlanPayload(
+        platform: platform,
+        includedRoutes: includedRoutes,
+        excludedRoutes: excludedRoutes,
+        includeAllNetworks: includeAllNetworks,
+        blockWithoutVpn: blockWithoutVpn,
+        hideVpnIcon: hideVpnIcon,
+        keepDiscovery: keepDiscovery,
+        enforceRoutes: enforceRoutes,
+      ),
+    ),
+  );
+
+  @override
   Future<List<DirectSource>?> directSources() async {
     if (!_macOS) return null;
     try {

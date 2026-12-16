@@ -9,6 +9,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/routing_explain_fixture.dart';
 import 'support/subscription_domain.dart';
 
 // An OS setting that is either the user's own or a port Elarni pointed it at.
@@ -1354,6 +1355,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        domainSync: RoutePlanFixture.shared.domain,
       );
       addTearDown(proxy.dispose);
 
@@ -1586,6 +1588,7 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
+        domainSync: RoutePlanFixture.shared.domain,
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel') {
             return {

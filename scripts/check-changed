@@ -91,6 +91,7 @@ def select(paths):
             if path in (
                 'native/elarni-domain/tests/fixtures/probe_schedule.json',
                 'native/elarni-domain/tests/fixtures/update_and_url_checks.json',
+                'native/elarni-domain/tests/fixtures/route_plans.json',
             ):
                 hits |= {'go', 'flutter', 'android'}
             if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':

@@ -6,7 +6,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.net.InetAddress
 
 class CidrRoutesTest {
     private fun settings(
@@ -23,12 +22,14 @@ class CidrRoutesTest {
         excluded: List<String> = emptyList(),
         includeAll: Boolean = false,
         keepDiscovery: Boolean = false,
-    ): List<Cidr> = Cidr.routes(settings(included, excluded, includeAll), keepDiscovery = keepDiscovery, resolve = InetAddress::getByName)
+    ): List<RoutePrefix> = RoutePlan.installedRoutes(
+        settings(included, excluded, includeAll),
+        keepDiscovery = keepDiscovery,
+        domain = RoutePlanFixture::domain,
+        resolve = RoutePlanFixture::jvmNumericAddress,
+    )
 
-    private fun List<Cidr>.covers(ip: String): Boolean {
-        val address = InetAddress.getByName(ip)
-        return any { address in it }
-    }
+    private fun List<RoutePrefix>.covers(ip: String): Boolean = RoutePlanFixture.covers(this, ip)
 
     @Test fun excludedRangesCannotCarveOutTunnelDnsOrFakeDns() {
         val list = routes(excluded = listOf("10.0.0.0/8", "198.18.0.0/15", "198.51.100.0/24", "fc00::/7"))
@@ -91,15 +92,17 @@ class CidrRoutesTest {
         }
     }
 
-    @Test fun addingRequiredDnsRangesNeverFailsValidRemainingRouteLists() {
-        // 33 scattered IPv6 /128 exclusions plus overlapping FakeDNS/DNS exclusions stay below left()'s bound
-        // while requiring all four DNS/FakeDNS ranges to be restored without failing a post-merge cap.
-        val excluded = (1..32).map { index -> "2001:db8:${index.toString(16)}::1/128" } + listOf("198.18.0.0/15", "fc00::/7")
-        val list = routes(included = listOf("0.0.0.0/0", "::/0"), excluded = excluded)
-        assertTrue(list.covers("198.51.100.254"))
-        assertTrue(list.covers("198.18.0.81"))
-        assertTrue(list.covers("fdfe:dcba:9876::2"))
-        assertTrue(list.covers("fc00::5"))
-        assertFalse(list.covers("2001:db8:1::1"))
+    @Test fun canonicalizeDeduplicatesAndMasksHostBitsViaRoutePlan() {
+        val (included, excluded) = RoutePlan.canonicalize(
+            settings(included = listOf("10.1.2.3/8", "10.9.9.9/8"), excluded = listOf("10.1.2.3/16")),
+            domain = RoutePlanFixture::domain,
+        )
+        assertEquals(listOf("10.0.0.0/8"), included)
+        assertEquals(listOf("10.1.0.0/16"), excluded)
+
+        val badCidr = runCatching {
+            RoutePlan.canonicalize(settings(included = listOf("10.0.0.0/33")), domain = RoutePlanFixture::domain)
+        }.exceptionOrNull()
+        assertEquals("invalid_settings", (badCidr as? AppFailure)?.code)
     }
 }

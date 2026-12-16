@@ -162,8 +162,9 @@ extension _ProxyCommands on DesktopProxy {
       'routingLists',
       'routingEntries',
       'routingDescribe',
+      'routePlan',
     }.contains(method)) {
-      // Routing explanations are pure functions of profile text and file paths.
+      // Routing explanations and route planning are pure functions of their inputs.
       return _domainOffCall(method, arguments ?? const <String, Object?>{});
     }
     final readOnly = {
@@ -1170,10 +1171,11 @@ extension _ProxyCommands on DesktopProxy {
             throw desktopError('invalid_settings');
           }
           final settings = TunnelSettings.fromMap(args);
+          final plan = _planSettingsRoutes(settings);
           candidate.data['settings'] = settings
               .copyWith(
-                includedRoutes: _canonicalRoutes(settings.includedRoutes),
-                excludedRoutes: _canonicalRoutes(settings.excludedRoutes),
+                includedRoutes: plan.canonicalIncluded,
+                excludedRoutes: plan.canonicalExcluded,
               )
               .toMap();
         case 'updateInboundCredentials':

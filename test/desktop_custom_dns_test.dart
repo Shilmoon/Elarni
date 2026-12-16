@@ -4,6 +4,8 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/routing_explain_fixture.dart';
+
 void main() {
   // Windows and Linux save Custom DNS only as the domain's customDns checks
   // it, as the tunnel reads it: a refused draft changes nothing saved.
@@ -27,6 +29,7 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
+        if (op == 'routePlan') return RoutePlanFixture.shared.domain(op, p);
         if (op != 'customDns') return {};
         checked.add(p['customDns']);
         if (catalogMap(p['customDns'])['RemoteDNSIP'] == 'dns.example') {

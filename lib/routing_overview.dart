@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
@@ -360,13 +361,79 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final listed = settings.xrayTunEnabled && app != null && _appTarget(app) != 'routing';
     if (text.isEmpty || word || listed) return _checkRequest.clear(notify: notify);
     final client = widget.explain, profile = _active?.json, files = _activeFiles;
-    final routes = effectiveRoutes(settings, desktopCore: desktopCore, linux: widget.linux);
-    final key = (client, client.cacheEpoch, profile, files, text, routes);
-    final cached = client.peekCheck(profile: profile, files: files, target: text, routes: routes);
-    if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
+    if (desktopCore && !settings.xrayTunEnabled) {
+      final key = (client, client.cacheEpoch, profile, files, text, null);
+      final cached = client.peekCheck(profile: profile, files: files, target: text);
+      if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
+      return _checkRequest.ask(
+        key,
+        () => client.routingCheck(profile: profile, files: files, target: text),
+        notify: notify,
+      );
+    }
+    final platform = desktopCore ? (widget.linux ? 'linux' : 'windows') : 'macos';
+    final included = settings.includedRoutes;
+    final excluded = settings.excludedRoutes;
+    final includeAll = settings.includeAllNetworks;
+    final blockWithoutVpn = settings.blockWithoutVPN;
+    final hideVpnIcon = settings.hideVPNIcon;
+    final routeKey = jsonEncode(
+      routePlanPayload(
+        platform: platform,
+        includedRoutes: included,
+        excludedRoutes: excluded,
+        includeAllNetworks: includeAll,
+        blockWithoutVpn: blockWithoutVpn,
+        hideVpnIcon: hideVpnIcon,
+      ),
+    );
+    final key = (client, client.cacheEpoch, profile, files, text, routeKey);
+    final cachedPlan = client.peekRoutePlan(
+      platform: platform,
+      includedRoutes: included,
+      excludedRoutes: excluded,
+      includeAllNetworks: includeAll,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+    );
+    if (cachedPlan != null) {
+      final routes = cachedPlan.ok ? cachedPlan.preview : null;
+      final cached = client.peekCheck(
+        profile: profile,
+        files: files,
+        target: text,
+        routes: routes,
+      );
+      if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
+      return _checkRequest.ask(
+        key,
+        () => client.routingCheck(
+          profile: profile,
+          files: files,
+          target: text,
+          routes: routes,
+        ),
+        notify: notify,
+      );
+    }
     _checkRequest.ask(
       key,
-      () => client.routingCheck(profile: profile, files: files, target: text, routes: routes),
+      () async {
+        final plan = await client.routePlan(
+          platform: platform,
+          includedRoutes: included,
+          excludedRoutes: excluded,
+          includeAllNetworks: includeAll,
+          blockWithoutVpn: blockWithoutVpn,
+          hideVpnIcon: hideVpnIcon,
+        );
+        return client.routingCheck(
+          profile: profile,
+          files: files,
+          target: text,
+          routes: plan.ok ? plan.preview : null,
+        );
+      },
       notify: notify,
     );
   }

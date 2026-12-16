@@ -1404,6 +1404,17 @@ struct CoreChecks {
       try expect(!TunnelSettingsFactory.routesIPv6(includedRoutes: splitIncluded, excludedRoutes: splitExcluded), "excluded IPv6 route still claimed IPv6")
       try expect(TunnelSettingsFactory.dnsServers(includedRoutes: splitIncluded, excludedRoutes: splitExcluded) == ["198.18.0.1"], "excluded IPv6 route advertised IPv6 DNS")
       try expect(TunnelSettingsFactory.routed(splitIncluded, excluded: splitExcluded) == ["10.0.0.0/8", "2001:db8::/32", "198.18.0.0/15"], "excluded IPv6 route added IPv6 FakeDNS/DNS")
+      // Explicit more-specific routes alongside dual-stack defaults stay installed across both address families.
+      let explicitBoth = ["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"]
+      try expect(TunnelSettingsFactory.routed(explicitBoth) == explicitBoth, "routed dropped explicit routes alongside dual-stack defaults")
+      let explicitInstalled = try TunnelSettingsFactory.make(
+        plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: ["includedRoutes": explicitBoth, "excludedRoutes": []]),
+        excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"]
+      )
+      let explicitV4 = (explicitInstalled.ipv4Settings?.includedRoutes ?? []).map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }
+      let explicitV6 = (explicitInstalled.ipv6Settings?.includedRoutes ?? []).map { "\($0.destinationAddress)/\($0.destinationNetworkPrefixLength.intValue)" }
+      try expect(explicitV4 == ["0.0.0.0/0.0.0.0", "10.0.0.0/255.0.0.0"], "IPv4 explicit routes lost: \(explicitV4)")
+      try expect(explicitV6 == ["::/0", "2001:db8::/32"], "IPv6 explicit routes lost: \(explicitV6)")
       let split = try TunnelSettingsFactory.make(
         plan: plan(["dnsServers": ["198.18.0.1", "2001:2::1"]], settings: ["includedRoutes": splitIncluded, "excludedRoutes": splitExcluded]),
         excludedEndpointAddresses: ["203.0.113.1"]
