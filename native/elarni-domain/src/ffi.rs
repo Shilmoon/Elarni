@@ -71,6 +71,18 @@ struct RequestEnvelope {
     payload: Value,
 }
 
+/// Typed envelope deserialized directly from raw JSON bytes so closed policy operations reject
+/// duplicate keys anywhere in the payload (which `serde_json::Value` would otherwise collapse).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TypedRequestEnvelope<P> {
+    #[allow(dead_code)]
+    schema_version: u32,
+    #[allow(dead_code)]
+    operation: String,
+    payload: P,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RoutingRequest {
@@ -317,9 +329,16 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
         }
         "subscriptionMerge" => {
-            let Ok(payload) =
-                serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload)
-            else {
+            let parsed = if envelope.payload.get("policyVersion").is_some() {
+                serde_json::from_slice::<TypedRequestEnvelope<crate::subscription::MergeRequest>>(
+                    request,
+                )
+                .map(|typed| typed.payload)
+                .ok()
+            } else {
+                serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload).ok()
+            };
+            let Some(payload) = parsed else {
                 return (
                     ELARNI_STATUS_INVALID_ARGUMENT,
                     json!({"error": "invalid subscription merge payload"}),
@@ -331,6 +350,16 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(error @ crate::subscription::SubscriptionError::EveryServerRefused) => (
                     ELARNI_STATUS_COMPILE_ERROR,
                     json!({"error": error.to_string()}),
+                ),
+                Err(
+                    error @ crate::subscription::SubscriptionError::UnsupportedPolicyVersion(_),
+                ) => (
+                    ELARNI_STATUS_UNSUPPORTED_VERSION,
+                    json!({
+                        "error": error.to_string(),
+                        "policyVersionMin": crate::policy::ROUTING_POLICY_VERSION,
+                        "policyVersionMax": crate::policy::ROUTING_POLICY_VERSION,
+                    }),
                 ),
                 Err(error) => (
                     ELARNI_STATUS_INVALID_ARGUMENT,
@@ -674,9 +703,61 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
+        "routingPolicyImpact" => {
+            let Ok(typed) = serde_json::from_slice::<
+                TypedRequestEnvelope<crate::policy_references::PolicyImpactRequest>,
+            >(request) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({
+                        "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+                        "error": "invalid routing policy impact payload",
+                    }),
+                );
+            };
+            match crate::policy_references::routing_policy_impact(&typed.payload) {
+                Ok(report) => (ELARNI_STATUS_OK, json!(report)),
+                Err(error) => policy_error_response(error),
+            }
+        }
+        "reconcileRoutingPolicy" => {
+            let Ok(typed) = serde_json::from_slice::<
+                TypedRequestEnvelope<crate::policy_references::ReconcileRequest>,
+            >(request) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({
+                        "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+                        "error": "invalid routing policy reconciliation payload",
+                    }),
+                );
+            };
+            match crate::policy_references::reconcile_routing_policy(&typed.payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(error) => policy_error_response(error),
+            }
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
+        ),
+    }
+}
+
+fn policy_error_response(error: crate::policy::PolicyError) -> (ElarniStatus, Value) {
+    match error {
+        crate::policy::PolicyError::UnsupportedVersion { .. } => (
+            ELARNI_STATUS_UNSUPPORTED_VERSION,
+            json!({
+                "code": error.code_str(),
+                "error": error.to_string(),
+                "policyVersionMin": crate::policy::ROUTING_POLICY_VERSION,
+                "policyVersionMax": crate::policy::ROUTING_POLICY_VERSION,
+            }),
+        ),
+        other => (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"code": other.code_str(), "error": other.to_string()}),
         ),
     }
 }

@@ -648,6 +648,13 @@ impl PolicyRule {
             Self::Custom { target, .. } | Self::Managed { target, .. } => Some(target),
         }
     }
+
+    pub fn target_mut(&mut self) -> Option<&mut PolicyTarget> {
+        match self {
+            Self::Builtin { .. } => None,
+            Self::Custom { target, .. } | Self::Managed { target, .. } => Some(target),
+        }
+    }
 }
 
 /// Profile-local versioned routing policy stored beside the portable Happ profile (Plan §3.1).
@@ -1952,14 +1959,7 @@ fn validate_target(
     }
 }
 
-fn validate_server_in_catalog(
-    server: &ServerRef,
-    nodes: &BTreeMap<ServerRef, CatalogNode>,
-) -> Result<(), PolicyError> {
-    server.validate()?;
-    let node = nodes
-        .get(server)
-        .ok_or(PolicyError::ReferenceMissing("server"))?;
+pub(crate) fn validate_catalog_node_eligibility(node: &CatalogNode) -> Result<(), PolicyError> {
     if node.hidden {
         return Err(PolicyError::ReferenceMissing("hiddenNode"));
     }
@@ -1975,6 +1975,17 @@ fn validate_server_in_catalog(
             Err(PolicyError::Code(PolicyErrorCode::PolicyIdentityChanged))
         }
     }
+}
+
+fn validate_server_in_catalog(
+    server: &ServerRef,
+    nodes: &BTreeMap<ServerRef, CatalogNode>,
+) -> Result<(), PolicyError> {
+    server.validate()?;
+    let node = nodes
+        .get(server)
+        .ok_or(PolicyError::ReferenceMissing("server"))?;
+    validate_catalog_node_eligibility(node)
 }
 
 fn validate_group_name(name: &str) -> Result<(), PolicyError> {

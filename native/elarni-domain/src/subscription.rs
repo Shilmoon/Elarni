@@ -3,15 +3,20 @@
 //! draw and new IDs come from the caller, so the same input always gives the same answer.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
-use crate::catalog::{identity, keep_short_ids, node_identity, stable_node_identity};
+use crate::catalog::{
+    identity, keep_short_ids, node_identity, node_identity_digest, stable_node_identity,
+    stable_node_identity_digest,
+};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SubscriptionError {
     #[error("invalid subscription payload: {0}")]
     Invalid(&'static str),
+    #[error("unsupported policyVersion: {0}")]
+    UnsupportedPolicyVersion(u32),
     /// The feed listed servers and the app refused every one: a failed refresh, not an empty feed.
     #[error("every_server_refused")]
     EveryServerRefused,
@@ -272,6 +277,39 @@ pub struct Automation {
     pub eligible_elsewhere: Vec<String>,
 }
 
+/// Match quality reported per accepted node when `policyVersion: 1` is requested (Plan §2.4).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MergeMatchQuality {
+    Exact,
+    StableIdentity,
+    UniqueTransportAndName,
+    UniqueName,
+    New,
+}
+
+impl<'de> Deserialize<'de> for MergeMatchQuality {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "exact" => Ok(Self::Exact),
+            "stableIdentity" => Ok(Self::StableIdentity),
+            "uniqueTransportAndName" => Ok(Self::UniqueTransportAndName),
+            "uniqueName" => Ok(Self::UniqueName),
+            "new" => Ok(Self::New),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &[
+                    "exact",
+                    "stableIdentity",
+                    "uniqueTransportAndName",
+                    "uniqueName",
+                    "new",
+                ],
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeRequest {
@@ -287,6 +325,10 @@ pub struct MergeRequest {
     #[serde(default)]
     pub explicit_import: bool,
     pub now: f64,
+    /// Opt-in policy version (`1`) to include match quality, ambiguity, and identity digests
+    /// while preserving v1 response shape when absent (Plan §2.4, §3.5).
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    pub policy_version: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -300,6 +342,18 @@ pub struct MergedNode {
     /// values kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<Value>,
+    /// Present when `policyVersion: 1` is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_quality: Option<MergeMatchQuality>,
+    /// True when multiple old or multiple new nodes share the same exact or stable identity key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ambiguous: Option<bool>,
+    /// Secret-free SHA-256 hex digest of post-merge canonical `node_identity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_digest: Option<String>,
+    /// Secret-free SHA-256 hex digest of post-merge canonical `stable_node_identity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stable_identity_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash)]
@@ -319,7 +373,10 @@ pub struct Selection {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct MergeReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
     pub nodes: Vec<MergedNode>,
     pub selection: Selection,
     pub skipped: Skipped,
@@ -460,6 +517,11 @@ fn refused_kind(node: &ImportedNode) -> String {
 /// the same name, protocol, transport and security; one fetched and one stored server of the same
 /// name. Every stage keeps formats apart.
 pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError> {
+    let policy_version = match request.policy_version {
+        None => None,
+        Some(v) if v == crate::policy::ROUTING_POLICY_VERSION => Some(v),
+        Some(v) => return Err(SubscriptionError::UnsupportedPolicyVersion(v)),
+    };
     if !request.now.is_finite() {
         return Err(SubscriptionError::Invalid("now"));
     }
@@ -521,26 +583,32 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         .map(|node| normalized_format(&node.format))
         .collect();
     let mut matches: Vec<Option<usize>> = vec![None; accepted.len()];
+    let mut match_qualities: Vec<MergeMatchQuality> = vec![MergeMatchQuality::New; accepted.len()];
     let mut claimed = vec![false; previous.len()];
 
+    // Precompute exact canonical identities once so Stage 1 and optional ambiguity checks share them.
+    let old_exact_canons: Vec<String> = previous
+        .iter()
+        .map(|node| canonical(&node_identity(node.config.clone())))
+        .collect();
+    let new_exact_canons: Vec<String> = accepted
+        .iter()
+        .map(|node| canonical(&node_identity(node.config.clone())))
+        .collect();
+
     // Equal configs. Within one config the selected server pairs first, then stored order.
-    let mut exact: HashMap<(&str, String), VecDeque<usize>> = HashMap::new();
+    let mut exact: HashMap<(&str, &str), VecDeque<usize>> = HashMap::new();
     let mut order: Vec<usize> = (0..previous.len()).collect();
     order.sort_by_key(|&index| Some(previous[index].id.as_str()) != selected);
     for index in order {
-        let key = (
-            old_formats[index],
-            canonical(&node_identity(previous[index].config.clone())),
-        );
+        let key = (old_formats[index], old_exact_canons[index].as_str());
         exact.entry(key).or_default().push_back(index);
     }
-    for (position, node) in accepted.iter().enumerate() {
-        let key = (
-            formats[position],
-            canonical(&node_identity(node.config.clone())),
-        );
+    for position in 0..accepted.len() {
+        let key = (formats[position], new_exact_canons[position].as_str());
         if let Some(index) = exact.get_mut(&key).and_then(VecDeque::pop_front) {
             matches[position] = Some(index);
+            match_qualities[position] = MergeMatchQuality::Exact;
             claimed[index] = true;
         }
     }
@@ -580,12 +648,14 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
             .collect();
         for (position, index) in pair_by_stable_identity(&fresh, &stale) {
             matches[position] = Some(index);
+            match_qualities[position] = MergeMatchQuality::StableIdentity;
             claimed[index] = true;
         }
     }
 
     // One fetched and one stored server of a key, among those still unpaired.
-    let mut pair_unique = |key_of_new: &dyn Fn(usize) -> LogicalKey,
+    let mut pair_unique = |quality: MergeMatchQuality,
+                           key_of_new: &dyn Fn(usize) -> LogicalKey,
                            key_of_old: &dyn Fn(usize) -> LogicalKey| {
         let mut fresh_counts: HashMap<LogicalKey, usize> = HashMap::new();
         for position in (0..accepted.len()).filter(|&position| matches[position].is_none()) {
@@ -604,11 +674,13 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 && let Some([index]) = stale.get(&key).map(Vec::as_slice)
             {
                 *matched = Some(*index);
+                match_qualities[position] = quality;
                 claimed[*index] = true;
             }
         }
     };
     pair_unique(
+        MergeMatchQuality::UniqueTransportAndName,
         &|position| {
             logical_key(
                 formats[position],
@@ -625,6 +697,7 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         },
     );
     pair_unique(
+        MergeMatchQuality::UniqueName,
         &|position| {
             (
                 formats[position].to_owned(),
@@ -645,6 +718,18 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         },
     );
 
+    let ambiguity_flags = policy_version.map(|_| {
+        compute_ambiguity_flags(
+            previous,
+            &accepted,
+            &old_formats,
+            &formats,
+            &old_exact_canons,
+            &new_exact_canons,
+            &matches,
+        )
+    });
+
     let mut nodes = Vec::with_capacity(accepted.len());
     for (position, node) in accepted.iter().enumerate() {
         let old = matches[position].map(|index| &previous[index]);
@@ -664,21 +749,101 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 unchanged = before == identity(config.clone());
             }
         }
+        let (match_quality, ambiguous, identity_digest, stable_identity_digest) =
+            if let Some(flags) = ambiguity_flags.as_ref() {
+                (
+                    Some(match_qualities[position]),
+                    Some(flags[position]),
+                    Some(node_identity_digest(&config)),
+                    Some(stable_node_identity_digest(&config)),
+                )
+            } else {
+                (None, None, None, None)
+            };
         nodes.push(MergedNode {
             position,
             previous_id: old.map(|old| old.id.clone()),
             unchanged,
             hidden: old.is_some_and(|old| old.hidden),
             config: (config != node.config).then_some(config),
+            match_quality,
+            ambiguous,
+            identity_digest,
+            stable_identity_digest,
         });
     }
 
     let selection = select_after_merge(&request, &formats, &nodes);
     Ok(MergeReply {
+        policy_version,
         nodes,
         selection,
         skipped,
     })
+}
+
+fn compute_ambiguity_flags(
+    previous: &[PreviousNode],
+    accepted: &[&ImportedNode],
+    old_formats: &[&str],
+    formats: &[&str],
+    old_exact: &[String],
+    new_exact: &[String],
+    matches: &[Option<usize>],
+) -> Vec<bool> {
+    let old_stable: Vec<String> = previous
+        .iter()
+        .map(|node| canonical(&stable_node_identity(node.config.clone())))
+        .collect();
+    let new_stable: Vec<String> = accepted
+        .iter()
+        .map(|node| canonical(&stable_node_identity(node.config.clone())))
+        .collect();
+
+    fn count_keys<'a>(fmts: &[&'a str], keys: &'a [String]) -> HashMap<(&'a str, &'a str), usize> {
+        let mut counts = HashMap::with_capacity(keys.len());
+        for (&fmt, key) in fmts.iter().zip(keys.iter()) {
+            *counts.entry((fmt, key.as_str())).or_default() += 1;
+        }
+        counts
+    }
+    let old_exact_counts = count_keys(old_formats, old_exact);
+    let new_exact_counts = count_keys(formats, new_exact);
+    let old_stable_counts = count_keys(old_formats, &old_stable);
+    let new_stable_counts = count_keys(formats, &new_stable);
+
+    let duplicated = |fmt: &str, exact_k: &str, stable_k: &str| {
+        old_exact_counts.get(&(fmt, exact_k)).copied().unwrap_or(0) > 1
+            || new_exact_counts.get(&(fmt, exact_k)).copied().unwrap_or(0) > 1
+            || old_stable_counts
+                .get(&(fmt, stable_k))
+                .copied()
+                .unwrap_or(0)
+                > 1
+            || new_stable_counts
+                .get(&(fmt, stable_k))
+                .copied()
+                .unwrap_or(0)
+                > 1
+    };
+
+    (0..accepted.len())
+        .map(|position| {
+            let new_dup = duplicated(
+                formats[position],
+                new_exact[position].as_str(),
+                new_stable[position].as_str(),
+            );
+            let old_dup = matches[position].is_some_and(|index| {
+                duplicated(
+                    old_formats[index],
+                    old_exact[index].as_str(),
+                    old_stable[index].as_str(),
+                )
+            });
+            new_dup || old_dup
+        })
+        .collect()
 }
 
 /// An unpaired fetched server for [`pair_by_stable_identity`].

@@ -2166,3 +2166,1564 @@ fn atomic_edits_normalize_consistently_reject_bad_idn_and_accept_escaped_dotless
         ["domain:dup.example"]
     );
 }
+
+// ---------------------------------------------------------------------------
+// PR 04: Cross-source impact, reconciliation, revision-bound confirmation, FFI
+// ---------------------------------------------------------------------------
+
+mod policy_references_tests {
+    use super::*;
+    use crate::catalog::{node_identity_digest, stable_node_identity_digest};
+    use crate::ffi::{
+        ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
+        ElarniBuffer, ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new,
+        elarni_request,
+    };
+    use crate::policy_references::*;
+    use crate::subscription::{MergeMatchQuality, MergeReply, MergeRequest, merge};
+
+    fn ffi_raw(raw_json: &str) -> (ElarniStatus, Value) {
+        let handle = elarni_handle_new();
+        let mut out = ElarniBuffer::default();
+        unsafe {
+            let status = elarni_request(handle, raw_json.as_ptr(), raw_json.len(), &mut out);
+            let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
+            elarni_buffer_free(out);
+            elarni_handle_free(handle);
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+    }
+
+    fn ffi_call(op: &str, payload: Value) -> (ElarniStatus, Value) {
+        ffi_raw(&json!({"schemaVersion": 1, "operation": op, "payload": payload}).to_string())
+    }
+
+    fn vless(addr: &str, uuid: &str, short_id: &str, sni: &str) -> Value {
+        json!({"outbounds": [{"tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "security": "reality",
+                "realitySettings": {"serverName": sni, "publicKey": "pub-1", "shortId": short_id, "fingerprint": "chrome"}}}]})
+    }
+
+    fn ws(addr: &str, uuid: &str) -> Value {
+        json!({"outbounds": [{"tag": "proxy", "protocol": "vless",
+            "settings": {"vnext": [{"address": addr, "port": 443, "users": [{"id": uuid, "encryption": "none"}]}]},
+            "streamSettings": {"network": "ws", "security": "tls",
+                "tlsSettings": {"serverName": addr}, "wsSettings": {"path": "/ws"}}}]})
+    }
+
+    fn node(
+        sub: &str,
+        id: &str,
+        cfg: &Value,
+        label: Option<&str>,
+        hidden: bool,
+        eligibility: NodeEligibility,
+        merge_evidence: Option<NodeMergeEvidence>,
+    ) -> ReconcileCatalogNode {
+        ReconcileCatalogNode {
+            server: srv(sub, id),
+            hidden,
+            eligibility,
+            identity_digest: node_identity_digest(cfg),
+            stable_identity_digest: stable_node_identity_digest(cfg),
+            label: label.map(str::to_owned),
+            merge_evidence,
+        }
+    }
+
+    fn ev(sub: &str, id: &str, cfg: &Value, label: Option<&str>) -> BindingEvidence {
+        BindingEvidence {
+            server: srv(sub, id),
+            identity_digest: node_identity_digest(cfg),
+            stable_identity_digest: stable_node_identity_digest(cfg),
+            label: label.map(str::to_owned),
+        }
+    }
+
+    fn r_bind(
+        loc: BindingLocator,
+        sub: &str,
+        id: &str,
+        cfg: &Value,
+        lbl: Option<&str>,
+    ) -> TrackedBinding {
+        TrackedBinding {
+            locator: loc,
+            evidence: ev(sub, id, cfg, lbl),
+            pending: None,
+            was_selected: false,
+            member_index: None,
+        }
+    }
+
+    fn m_bind(
+        loc: BindingLocator,
+        sub: &str,
+        id: &str,
+        cfg: &Value,
+        lbl: Option<&str>,
+        was_selected: bool,
+        idx: usize,
+    ) -> TrackedBinding {
+        TrackedBinding {
+            locator: loc,
+            evidence: ev(sub, id, cfg, lbl),
+            pending: None,
+            was_selected,
+            member_index: Some(idx),
+        }
+    }
+
+    fn sel_grp(id: &str, name: &str, members: Vec<PolicyGroupMember>, sel: &str) -> PolicyGroup {
+        PolicyGroup {
+            id: id.into(),
+            name: name.into(),
+            strategy: PolicyGroupStrategy::Select,
+            members,
+            selected_member_id: Some(sel.into()),
+            blocked_reason: None,
+        }
+    }
+
+    fn rec_req(
+        revision: u64,
+        catalog_nodes: Vec<ReconcileCatalogNode>,
+        profiles: Vec<ReconcileProfileEntry>,
+        policy_groups: Vec<PolicyGroup>,
+        bindings: Vec<TrackedBinding>,
+    ) -> ReconcileRequest {
+        ReconcileRequest {
+            policy_version: 1,
+            revision,
+            catalog_nodes,
+            profiles,
+            policy_groups,
+            bindings,
+            restore_remaps: vec![],
+            confirmations: vec![],
+        }
+    }
+
+    fn confirm(
+        locator: BindingLocator,
+        expected_revision: u64,
+        candidate_server: ServerRef,
+        cfg: &Value,
+        decision: ConfirmationDecision,
+    ) -> IdentityConfirmation {
+        IdentityConfirmation {
+            locator,
+            expected_revision,
+            candidate_server,
+            candidate_identity_digest: node_identity_digest(cfg),
+            decision,
+        }
+    }
+
+    fn find_b<'a>(reply: &'a ReconcileReply, loc: &BindingLocator) -> &'a TrackedBinding {
+        reply.bindings.iter().find(|b| &b.locator == loc).unwrap()
+    }
+
+    fn cust_loc(p: &str, r: &str) -> BindingLocator {
+        BindingLocator::CustomRule {
+            profile_id: p.into(),
+            rule_id: r.into(),
+        }
+    }
+
+    fn mng_loc(p: &str, s: &str) -> BindingLocator {
+        BindingLocator::ManagedRule {
+            profile_id: p.into(),
+            source_id: s.into(),
+        }
+    }
+
+    fn mem_loc(g: &str, m: &str) -> BindingLocator {
+        BindingLocator::GroupMember {
+            group_id: g.into(),
+            member_id: m.into(),
+        }
+    }
+
+    fn srv_t(sub: &str, id: &str) -> PolicyTarget {
+        PolicyTarget::Server {
+            server: srv(sub, id),
+        }
+    }
+
+    fn grp_t(id: &str) -> PolicyTarget {
+        PolicyTarget::Group {
+            group_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn impact_cross_source_delete_hide_remove_subscription_and_in_use_group() {
+        let catalog = CatalogGraphSnapshot {
+            revision: 42,
+            policy_groups: vec![
+                sel_grp(
+                    "g-sel",
+                    "Office",
+                    vec![mem("m1", "s1", "n1"), mem("m2", "s2", "n2")],
+                    "m1",
+                ),
+                fb(
+                    "g-fb",
+                    "Media",
+                    vec![mem("m3", "s1", "n1"), mem("m4", "s1", "n3")],
+                ),
+                fb("g-unused", "Unused", vec![mem("m5", "s2", "n2")]),
+            ],
+            profiles: vec![
+                CatalogProfileSnapshot {
+                    id: "p-main".into(),
+                    enabled: true,
+                    is_provider_original: false,
+                    subscription_id: Some("s1".into()),
+                    policy: Some(policy_with([
+                        custom(
+                            "r-srv",
+                            &["domain:office.example.invalid"],
+                            &[],
+                            srv_t("s1", "n1"),
+                        ),
+                        managed_rule("list-media", grp_t("g-sel")),
+                    ])),
+                },
+                CatalogProfileSnapshot {
+                    id: "p-main".into(),
+                    enabled: true,
+                    is_provider_original: true,
+                    subscription_id: Some("s1".into()),
+                    policy: Some(policy_with([custom(
+                        "r-orig",
+                        &["domain:orig.example.invalid"],
+                        &[],
+                        grp_t("g-fb"),
+                    )])),
+                },
+                CatalogProfileSnapshot {
+                    id: "p-off".into(),
+                    enabled: false,
+                    is_provider_original: false,
+                    subscription_id: None,
+                    policy: Some(policy_with([
+                        custom(
+                            "r-off",
+                            &["domain:off.example.invalid"],
+                            &[],
+                            srv_t("s1", "n1"),
+                        ),
+                        custom("r-fb", &["domain:fb.example.invalid"], &[], grp_t("g-fb")),
+                    ])),
+                },
+            ],
+            per_app_targets: vec![
+                PerAppTargetRef {
+                    app_id: "com.example.browser".into(),
+                    server: srv("s1", "n1"),
+                },
+                PerAppTargetRef {
+                    app_id: "com.example.other".into(),
+                    server: srv("s2", "n2"),
+                },
+            ],
+            source_assignments: vec![
+                SourceAssignmentRef {
+                    subscription_id: "s1".into(),
+                    profile_id: "p-main".into(),
+                },
+                SourceAssignmentRef {
+                    subscription_id: "s2".into(),
+                    profile_id: "p-off".into(),
+                },
+            ],
+        };
+
+        for mutation in [
+            CatalogMutation::DeleteServer {
+                server: srv("s1", "n1"),
+            },
+            CatalogMutation::HideServer {
+                server: srv("s1", "n1"),
+            },
+        ] {
+            let r = routing_policy_impact(&PolicyImpactRequest {
+                policy_version: 1,
+                catalog: catalog.clone(),
+                mutation,
+            })
+            .unwrap();
+            assert_eq!(
+                (
+                    r.policy_version,
+                    r.revision,
+                    r.has_impact,
+                    r.requires_resolution,
+                    r.blocking_error
+                ),
+                (1, 42, true, true, None)
+            );
+            assert_eq!(r.affected_profiles.len(), 3);
+            assert!(
+                r.affected_profiles
+                    .iter()
+                    .any(|p| p.profile_id == "p-main" && !p.is_provider_original && p.enabled)
+            );
+            assert!(
+                r.affected_profiles
+                    .iter()
+                    .any(|p| p.profile_id == "p-main" && p.is_provider_original)
+            );
+            assert!(
+                r.affected_profiles
+                    .iter()
+                    .any(|p| p.profile_id == "p-off" && !p.enabled)
+            );
+
+            let sel = r
+                .affected_groups
+                .iter()
+                .find(|g| g.group_id == "g-sel")
+                .unwrap();
+            assert_eq!(
+                (
+                    sel.selected_member_affected,
+                    sel.would_empty_group,
+                    sel.would_block_group,
+                    sel.consequence
+                ),
+                (
+                    true,
+                    false,
+                    true,
+                    GroupImpactConsequence::SelectedMemberLostBlocked
+                )
+            );
+            let fb_g = r
+                .affected_groups
+                .iter()
+                .find(|g| g.group_id == "g-fb")
+                .unwrap();
+            assert_eq!(
+                (
+                    fb_g.remaining_member_count,
+                    fb_g.would_empty_group,
+                    fb_g.would_block_group,
+                    fb_g.consequence
+                ),
+                (
+                    1,
+                    false,
+                    false,
+                    GroupImpactConsequence::ContinuesWithRemainingMembers
+                )
+            );
+            assert_eq!(r.affected_per_app.len(), 1);
+            assert_eq!(
+                r.affected_per_app[0].consequence,
+                PerAppImpactConsequence::FollowRoutingRules
+            );
+            assert_eq!(r.affected_assignments.len(), 2);
+            assert!(
+                r.affected_assignments
+                    .iter()
+                    .all(|a| a.reason == AssignmentImpactReason::AssignedProfileAffected)
+            );
+        }
+
+        let sub = routing_policy_impact(&PolicyImpactRequest {
+            policy_version: 1,
+            catalog: catalog.clone(),
+            mutation: CatalogMutation::RemoveSubscription {
+                subscription_id: "s1".into(),
+            },
+        })
+        .unwrap();
+        let fb_g = sub
+            .affected_groups
+            .iter()
+            .find(|g| g.group_id == "g-fb")
+            .unwrap();
+        assert_eq!(
+            (
+                fb_g.would_empty_group,
+                fb_g.would_block_group,
+                fb_g.consequence
+            ),
+            (true, true, GroupImpactConsequence::BecomesEmptyBlocked)
+        );
+        assert!(
+            sub.affected_profiles
+                .iter()
+                .any(|p| p.profile_id == "p-main" && p.owned_by_removed_subscription)
+        );
+        assert!(
+            sub.affected_assignments
+                .iter()
+                .any(|a| a.subscription_id == "s1"
+                    && a.reason == AssignmentImpactReason::SubscriptionRemoved)
+        );
+        assert!(
+            sub.affected_assignments
+                .iter()
+                .any(|a| a.subscription_id == "s2"
+                    && a.reason == AssignmentImpactReason::AssignedProfileAffected)
+        );
+
+        let in_use = routing_policy_impact(&PolicyImpactRequest {
+            policy_version: 1,
+            catalog: catalog.clone(),
+            mutation: CatalogMutation::DeleteGroup {
+                group_id: "g-fb".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                in_use.blocking_error,
+                in_use.requires_resolution,
+                in_use.affected_profiles.len()
+            ),
+            (Some(PolicyErrorCode::PolicyGroupInUse), true, 2)
+        );
+        assert!(
+            in_use
+                .affected_profiles
+                .iter()
+                .flat_map(|p| &p.affected_rules)
+                .all(|r| {
+                    r.reference_kind == RuleReferenceImpactKind::DirectGroup
+                        && r.consequence == RuleImpactConsequence::RequiresReplacementOrBlock
+                })
+        );
+
+        let unused = routing_policy_impact(&PolicyImpactRequest {
+            policy_version: 1,
+            catalog: catalog.clone(),
+            mutation: CatalogMutation::DeleteGroup {
+                group_id: "g-unused".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            (
+                unused.has_impact,
+                unused.requires_resolution,
+                unused.blocking_error
+            ),
+            (false, false, None)
+        );
+
+        err_code(
+            routing_policy_impact(&PolicyImpactRequest {
+                policy_version: 1,
+                catalog,
+                mutation: CatalogMutation::DeleteGroup {
+                    group_id: "g-missing".into(),
+                },
+            }),
+            PolicyErrorCode::PolicyReferenceMissing,
+        );
+    }
+
+    #[test]
+    fn reconcile_rename_exact_rebind_and_supported_reality_rotation() {
+        let (a, b, c, c_rot, x) = (
+            vless("a.example", "u-1", "aa", "s1.example"),
+            vless("b.example", "u-2", "bb", "s2.example"),
+            vless("c.example", "u-3", "cc", "s3.example"),
+            vless("c.example", "u-3", "dd", "s4.example"),
+            vless("x.example", "u-4", "ee", "s5.example"),
+        );
+        let prof = ReconcileProfileEntry {
+            id: "p1".into(),
+            policy: policy_with([
+                custom("r-ren", &["domain:r1.example"], &[], srv_t("s1", "n1")),
+                custom("r-reb", &["domain:r2.example"], &[], srv_t("s1", "n2")),
+                managed_rule("m-rot", srv_t("s1", "n3")),
+                custom("r-cross", &["domain:r4.example"], &[], srv_t("s1", "n4")),
+            ]),
+        };
+        let reply = reconcile_routing_policy(&rec_req(
+            7,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &a,
+                    Some("New Label"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n2-fresh",
+                    &b,
+                    Some("B"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n3",
+                    &c_rot,
+                    Some("C"),
+                    false,
+                    NodeEligibility::Eligible,
+                    Some(NodeMergeEvidence {
+                        previous_node_id: Some("n3".into()),
+                        match_quality: MergeMatchQuality::StableIdentity,
+                        ambiguous: false,
+                        unchanged: false,
+                    }),
+                ),
+                node(
+                    "s2",
+                    "n4-other",
+                    &x,
+                    Some("Cross"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            vec![prof],
+            vec![],
+            vec![
+                r_bind(cust_loc("p1", "r-ren"), "s1", "n1", &a, Some("Old Label")),
+                r_bind(cust_loc("p1", "r-reb"), "s1", "n2", &b, Some("B")),
+                r_bind(mng_loc("p1", "m-rot"), "s1", "n3", &c, Some("C")),
+                r_bind(cust_loc("p1", "r-cross"), "s1", "n4", &x, Some("Cross")),
+            ],
+        ))
+        .unwrap();
+
+        assert_eq!(
+            (
+                reply.policy_version,
+                reply.cache_invalidated,
+                reply.pending_identity_changes
+            ),
+            (1, true, 0)
+        );
+        let rules = &reply.profiles[0].policy.rules;
+        assert_eq!(rules[3].target(), Some(&srv_t("s1", "n1")));
+        assert_eq!(rules[4].target(), Some(&srv_t("s1", "n2-fresh")));
+        assert_eq!(rules[5].target(), Some(&srv_t("s1", "n3")));
+        assert_eq!(
+            rules[6].target(),
+            Some(&PolicyTarget::Unavailable {
+                reason: UnavailableReason::Missing
+            })
+        );
+
+        let out = |loc: BindingLocator| reply.outcomes.iter().find(|o| o.locator == loc).unwrap();
+        let o_ren = out(cust_loc("p1", "r-ren"));
+        assert_eq!(
+            (o_ren.action, o_ren.label_updated, o_ren.cache_invalidated),
+            (ReconcileAction::Preserved, true, false)
+        );
+        let o_reb = out(cust_loc("p1", "r-reb"));
+        assert_eq!(
+            (o_reb.action, o_reb.cache_invalidated),
+            (ReconcileAction::ReboundExact, false)
+        );
+        let o_rot = out(mng_loc("p1", "m-rot"));
+        assert_eq!(
+            (o_rot.action, o_rot.cache_invalidated),
+            (ReconcileAction::PreservedStableRotation, true)
+        );
+        assert_eq!(
+            find_b(&reply, &mng_loc("p1", "m-rot"))
+                .evidence
+                .identity_digest,
+            node_identity_digest(&c_rot)
+        );
+    }
+
+    #[test]
+    fn reconcile_weak_match_ambiguity_two_refreshes_and_confirmations() {
+        let (orig1, orig2, swap_name, swap_cred, dup, keep) = (
+            vless("a1.example", "u-1", "aa", "s1.example"),
+            vless("a2.example", "u-2", "bb", "s2.example"),
+            ws("evil.example", "u-evil"),
+            vless("a2.example", "u-cred-2", "bb", "s2.example"),
+            vless("dup.example", "u-dup", "11", "d.example"),
+            vless("keep.example", "u-keep", "22", "k.example"),
+        );
+        let run_merge = |prev: Value, imp: Value| -> MergeReply {
+            let req: MergeRequest = serde_json::from_value(
+                json!({"policyVersion": 1, "previous": prev, "imported": imp, "now": 1000.0}),
+            )
+            .unwrap();
+            merge(req).unwrap()
+        };
+        let to_nodes =
+            |rep: &MergeReply, specs: &[(&str, &Value, &str)]| -> Vec<ReconcileCatalogNode> {
+                rep.nodes
+                    .iter()
+                    .zip(specs)
+                    .map(|(mn, (id, cfg, lbl))| {
+                        node(
+                            "s1",
+                            id,
+                            cfg,
+                            Some(lbl),
+                            mn.hidden,
+                            NodeEligibility::Eligible,
+                            Some(NodeMergeEvidence {
+                                previous_node_id: mn.previous_id.clone(),
+                                match_quality: mn.match_quality.unwrap(),
+                                ambiguous: mn.ambiguous.unwrap(),
+                                unchanged: mn.unchanged,
+                            }),
+                        )
+                    })
+                    .collect()
+            };
+
+        let feed_after = json!([
+            {"format": "xrayProfile", "config": swap_name, "name": "Office"},
+            {"format": "xrayProfile", "config": swap_cred, "name": "Managed"},
+            {"format": "xrayProfile", "config": dup, "name": "Dup A"},
+            {"format": "xrayProfile", "config": dup, "name": "Dup B"},
+            {"format": "xrayProfile", "config": keep, "name": "Spare"}
+        ]);
+        let m1 = run_merge(
+            json!([
+                {"id": "n1", "format": "xrayProfile", "config": orig1, "name": "Office"},
+                {"id": "n2", "format": "xrayProfile", "config": orig2, "name": "Managed"},
+                {"id": "n3", "format": "xrayProfile", "config": dup, "name": "Dup A"},
+                {"id": "n4", "format": "xrayProfile", "config": dup, "name": "Dup B"},
+                {"id": "n5", "format": "xrayProfile", "config": keep, "name": "Spare"}
+            ]),
+            feed_after.clone(),
+        );
+        assert_eq!(
+            m1.nodes[0].match_quality,
+            Some(MergeMatchQuality::UniqueName)
+        );
+        assert_eq!(
+            m1.nodes[1].match_quality,
+            Some(MergeMatchQuality::UniqueTransportAndName)
+        );
+        assert_eq!(
+            (m1.nodes[2].match_quality, m1.nodes[2].ambiguous),
+            (Some(MergeMatchQuality::Exact), Some(true))
+        );
+
+        let specs = [
+            ("n1", &swap_name, "Office"),
+            ("n2", &swap_cred, "Managed"),
+            ("n3", &dup, "Dup A"),
+            ("n4", &dup, "Dup B"),
+            ("n5", &keep, "Spare"),
+        ];
+        let (l_fix, l_mng, l_dup, l_sel) = (
+            cust_loc("p1", "r-fix"),
+            mng_loc("p1", "m-list"),
+            cust_loc("p1", "r-dup"),
+            mem_loc("g-sel", "m-sel"),
+        );
+
+        let r10 = reconcile_routing_policy(&rec_req(
+            10,
+            to_nodes(&m1, &specs),
+            vec![ReconcileProfileEntry {
+                id: "p1".into(),
+                policy: policy_with([
+                    custom("r-fix", &["domain:o.example"], &[], srv_t("s1", "n1")),
+                    managed_rule("m-list", srv_t("s1", "n2")),
+                    custom("r-dup", &["domain:d.example"], &[], srv_t("s1", "n3")),
+                ]),
+            }],
+            vec![sel_grp(
+                "g-sel",
+                "Office",
+                vec![mem("m-sel", "s1", "n1"), mem("m-sp", "s1", "n5")],
+                "m-sel",
+            )],
+            vec![
+                r_bind(l_fix.clone(), "s1", "n1", &orig1, Some("Office")),
+                r_bind(l_mng.clone(), "s1", "n2", &orig2, Some("Managed")),
+                r_bind(l_dup.clone(), "s1", "n3", &dup, Some("Dup A")),
+                m_bind(l_sel.clone(), "s1", "n1", &orig1, Some("Office"), true, 0),
+                m_bind(
+                    mem_loc("g-sel", "m-sp"),
+                    "s1",
+                    "n5",
+                    &keep,
+                    Some("Spare"),
+                    false,
+                    1,
+                ),
+            ],
+        ))
+        .unwrap();
+
+        assert_eq!(r10.pending_identity_changes, 4);
+        assert_eq!(r10.policy_groups[0].members.len(), 1);
+        assert_eq!(
+            (
+                r10.policy_groups[0].selected_member_id.as_deref(),
+                r10.policy_groups[0].blocked_reason
+            ),
+            (None, Some(UnavailableReason::IdentityChanged))
+        );
+        assert_eq!(
+            find_b(&r10, &l_fix).evidence.identity_digest,
+            node_identity_digest(&orig1)
+        );
+        assert_eq!(
+            find_b(&r10, &l_fix).pending.as_ref().unwrap().reason,
+            IdentityChangeReason::WeakMatchNameOnly
+        );
+        assert_eq!(
+            find_b(&r10, &l_mng).pending.as_ref().unwrap().reason,
+            IdentityChangeReason::WeakMatchTransportAndName
+        );
+        assert_eq!(
+            find_b(&r10, &l_dup).pending.as_ref().unwrap().reason,
+            IdentityChangeReason::AmbiguousMatch
+        );
+
+        // CRITICAL ANTI-BYPASS: Second consecutive refresh BEFORE approval where merge sees Exact + unchanged!
+        let m2 = run_merge(
+            json!([
+                {"id": "n1", "format": "xrayProfile", "config": swap_name, "name": "Office"},
+                {"id": "n2", "format": "xrayProfile", "config": swap_cred, "name": "Managed"},
+                {"id": "n3", "format": "xrayProfile", "config": dup, "name": "Dup A"},
+                {"id": "n4", "format": "xrayProfile", "config": dup, "name": "Dup B"},
+                {"id": "n5", "format": "xrayProfile", "config": keep, "name": "Spare"}
+            ]),
+            feed_after,
+        );
+        assert_eq!(
+            (
+                m2.nodes[0].match_quality,
+                m2.nodes[0].ambiguous,
+                m2.nodes[0].unchanged
+            ),
+            (Some(MergeMatchQuality::Exact), Some(false), true)
+        );
+
+        let rev11_nodes = to_nodes(&m2, &specs);
+        let r11 = reconcile_routing_policy(&rec_req(
+            11,
+            rev11_nodes.clone(),
+            r10.profiles,
+            r10.policy_groups,
+            r10.bindings,
+        ))
+        .unwrap();
+        assert_eq!(r11.pending_identity_changes, 4);
+        assert_eq!(
+            r11.profiles[0].policy.rules[3].target(),
+            Some(&PolicyTarget::Unavailable {
+                reason: UnavailableReason::IdentityChanged
+            })
+        );
+        assert_eq!(
+            (
+                r11.policy_groups[0].selected_member_id.as_deref(),
+                r11.policy_groups[0].blocked_reason
+            ),
+            (None, Some(UnavailableReason::IdentityChanged))
+        );
+        assert_eq!(
+            find_b(&r11, &l_fix).evidence.identity_digest,
+            node_identity_digest(&orig1)
+        );
+        assert_eq!(
+            find_b(&r11, &l_fix)
+                .pending
+                .as_ref()
+                .unwrap()
+                .detected_revision,
+            10
+        );
+
+        // Stale revision -> PolicyRevisionConflict; mismatched digest -> PolicyIdentityChanged.
+        let try_conf = |nodes: Vec<ReconcileCatalogNode>, confs: Vec<IdentityConfirmation>| {
+            let mut req = rec_req(
+                11,
+                nodes,
+                r11.profiles.clone(),
+                r11.policy_groups.clone(),
+                r11.bindings.clone(),
+            );
+            req.confirmations = confs;
+            reconcile_routing_policy(&req)
+        };
+        err_code(
+            try_conf(
+                rev11_nodes.clone(),
+                vec![confirm(
+                    l_fix.clone(),
+                    10,
+                    srv("s1", "n1"),
+                    &swap_name,
+                    ConfirmationDecision::AcceptCandidate,
+                )],
+            ),
+            PolicyErrorCode::PolicyRevisionConflict,
+        );
+        err_code(
+            try_conf(
+                rev11_nodes.clone(),
+                vec![confirm(
+                    l_fix.clone(),
+                    11,
+                    srv("s1", "n1"),
+                    &orig1,
+                    ConfirmationDecision::AcceptCandidate,
+                )],
+            ),
+            PolicyErrorCode::PolicyIdentityChanged,
+        );
+
+        // Ineligible ReplaceWith & duplicate group member rejected with exact error codes.
+        let mut extra = rev11_nodes.clone();
+        extra.push(node(
+            "s1",
+            "n-hid",
+            &keep,
+            None,
+            true,
+            NodeEligibility::Eligible,
+            None,
+        ));
+        extra.push(node(
+            "s1",
+            "n-chn",
+            &keep,
+            None,
+            false,
+            NodeEligibility::Chained,
+            None,
+        ));
+        extra.push(node(
+            "s1",
+            "n-amb",
+            &keep,
+            None,
+            false,
+            NodeEligibility::Ambiguous,
+            None,
+        ));
+        for (bad, code) in [
+            ("n-miss", PolicyErrorCode::PolicyReferenceMissing),
+            ("n-hid", PolicyErrorCode::PolicyReferenceMissing),
+            ("n-chn", PolicyErrorCode::PolicyTargetChained),
+            ("n-amb", PolicyErrorCode::PolicyTargetAmbiguous),
+        ] {
+            err_code(
+                try_conf(
+                    extra.clone(),
+                    vec![confirm(
+                        l_fix.clone(),
+                        11,
+                        srv("s1", "n1"),
+                        &swap_name,
+                        ConfirmationDecision::ReplaceWith {
+                            server: srv("s1", bad),
+                        },
+                    )],
+                ),
+                code,
+            );
+        }
+        err_field(
+            try_conf(
+                rev11_nodes.clone(),
+                vec![confirm(
+                    l_sel.clone(),
+                    11,
+                    srv("s1", "n1"),
+                    &swap_name,
+                    ConfirmationDecision::ReplaceWith {
+                        server: srv("s1", "n5"),
+                    },
+                )],
+            ),
+            "members",
+        );
+
+        // Block on lost manual select member removes its pending binding and keeps group blocked (Missing).
+        let blk_sel = try_conf(
+            rev11_nodes.clone(),
+            vec![confirm(
+                l_sel.clone(),
+                11,
+                srv("s1", "n1"),
+                &swap_name,
+                ConfirmationDecision::Block,
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                blk_sel.policy_groups[0].selected_member_id.as_deref(),
+                blk_sel.policy_groups[0].blocked_reason
+            ),
+            (None, Some(UnavailableReason::Missing))
+        );
+        assert!(blk_sel.bindings.iter().all(|b| b.locator != l_sel));
+
+        // Direct ID change outside merge (IdentityMismatch) & AcceptCandidate rejected on NodeEligibility::Ambiguous.
+        let d_nodes = vec![
+            node(
+                "s1",
+                "n1",
+                &swap_name,
+                Some("Office"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            ),
+            node(
+                "s1",
+                "n2",
+                &orig2,
+                Some("Ambig"),
+                false,
+                NodeEligibility::Ambiguous,
+                None,
+            ),
+        ];
+        let d_rep = reconcile_routing_policy(&rec_req(
+            30,
+            d_nodes.clone(),
+            vec![ReconcileProfileEntry {
+                id: "p1".into(),
+                policy: policy_with([
+                    custom("r-dir", &["domain:d.example"], &[], srv_t("s1", "n1")),
+                    custom("r-amb", &["domain:a.example"], &[], srv_t("s1", "n2")),
+                ]),
+            }],
+            vec![],
+            vec![
+                r_bind(cust_loc("p1", "r-dir"), "s1", "n1", &orig1, Some("Office")),
+                r_bind(cust_loc("p1", "r-amb"), "s1", "n2", &orig2, Some("Ambig")),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(
+            find_b(&d_rep, &cust_loc("p1", "r-dir"))
+                .pending
+                .as_ref()
+                .unwrap()
+                .reason,
+            IdentityChangeReason::IdentityMismatch
+        );
+        let mut amb_req = rec_req(30, d_nodes, d_rep.profiles, vec![], d_rep.bindings);
+        amb_req.confirmations = vec![confirm(
+            cust_loc("p1", "r-amb"),
+            30,
+            srv("s1", "n2"),
+            &orig2,
+            ConfirmationDecision::AcceptCandidate,
+        )];
+        err_code(
+            reconcile_routing_policy(&amb_req),
+            PolicyErrorCode::PolicyTargetAmbiguous,
+        );
+
+        // Valid AcceptCandidate, ReplaceWith, and Block confirmations clear all pending items.
+        let ok = try_conf(
+            rev11_nodes,
+            vec![
+                confirm(
+                    l_fix.clone(),
+                    11,
+                    srv("s1", "n1"),
+                    &swap_name,
+                    ConfirmationDecision::AcceptCandidate,
+                ),
+                confirm(
+                    l_mng,
+                    11,
+                    srv("s1", "n2"),
+                    &swap_cred,
+                    ConfirmationDecision::ReplaceWith {
+                        server: srv("s1", "n5"),
+                    },
+                ),
+                confirm(
+                    l_dup.clone(),
+                    11,
+                    srv("s1", "n3"),
+                    &dup,
+                    ConfirmationDecision::Block,
+                ),
+                confirm(
+                    l_sel,
+                    11,
+                    srv("s1", "n1"),
+                    &swap_name,
+                    ConfirmationDecision::AcceptCandidate,
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            (ok.pending_identity_changes, ok.cache_invalidated),
+            (0, true)
+        );
+        assert_eq!(
+            ok.profiles[0].policy.rules[3].target(),
+            Some(&srv_t("s1", "n1"))
+        );
+        assert_eq!(
+            ok.profiles[0].policy.rules[4].target(),
+            Some(&srv_t("s1", "n5"))
+        );
+        assert_eq!(
+            ok.profiles[0].policy.rules[5].target(),
+            Some(&PolicyTarget::Block)
+        );
+        assert_eq!(
+            (
+                ok.policy_groups[0].selected_member_id.as_deref(),
+                ok.policy_groups[0].blocked_reason,
+                ok.policy_groups[0].members.len()
+            ),
+            (Some("m-sel"), None, 2)
+        );
+        assert_eq!(
+            find_b(&ok, &l_fix).evidence.identity_digest,
+            node_identity_digest(&swap_name)
+        );
+        assert!(ok.bindings.iter().all(|b| b.locator != l_dup));
+    }
+
+    #[test]
+    fn reconcile_hide_unhide_chained_and_automatic_group_degradation() {
+        let (c1, c2, c1_bad) = (
+            vless("h1.example", "u-h1", "aa", "h1.example"),
+            vless("h2.example", "u-h2", "bb", "h2.example"),
+            ws("tampered.example", "u-bad"),
+        );
+        let prof = ReconcileProfileEntry {
+            id: "p1".into(),
+            policy: policy_with([custom("r1", &["domain:h.example"], &[], srv_t("s1", "n1"))]),
+        };
+        let groups = vec![
+            sel_grp(
+                "g-sel",
+                "Manual",
+                vec![mem("ms1", "s1", "n1"), mem("ms2", "s1", "n2")],
+                "ms1",
+            ),
+            fb(
+                "g-auto",
+                "Auto",
+                vec![mem("ma1", "s1", "n1"), mem("ma2", "s1", "n2")],
+            ),
+        ];
+        let bindings = vec![
+            r_bind(cust_loc("p1", "r1"), "s1", "n1", &c1, Some("H1")),
+            m_bind(
+                mem_loc("g-sel", "ms1"),
+                "s1",
+                "n1",
+                &c1,
+                Some("H1"),
+                true,
+                0,
+            ),
+            m_bind(
+                mem_loc("g-sel", "ms2"),
+                "s1",
+                "n2",
+                &c2,
+                Some("H2"),
+                false,
+                1,
+            ),
+            m_bind(
+                mem_loc("g-auto", "ma1"),
+                "s1",
+                "n1",
+                &c1,
+                Some("H1"),
+                false,
+                0,
+            ),
+            m_bind(
+                mem_loc("g-auto", "ma2"),
+                "s1",
+                "n2",
+                &c2,
+                Some("H2"),
+                false,
+                1,
+            ),
+        ];
+
+        // 1. Hide n1: fixed rule & manual select block; auto group continues with n2.
+        let hid = reconcile_routing_policy(&rec_req(
+            20,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &c1,
+                    Some("H1"),
+                    true,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n2",
+                    &c2,
+                    Some("H2"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            vec![prof],
+            groups,
+            bindings,
+        ))
+        .unwrap();
+        assert_eq!(
+            hid.profiles[0].policy.rules[3].target(),
+            Some(&PolicyTarget::Unavailable {
+                reason: UnavailableReason::Missing
+            })
+        );
+        assert_eq!(
+            (
+                hid.policy_groups[0].selected_member_id.as_deref(),
+                hid.policy_groups[0].blocked_reason
+            ),
+            (None, Some(UnavailableReason::Missing))
+        );
+        assert_eq!(
+            (
+                hid.policy_groups[1].members.len(),
+                hid.policy_groups[1].blocked_reason
+            ),
+            (1, None)
+        );
+
+        // 2. Unhide n1 with tampered identity: blocked as IdentityChanged (no silent weak restore!).
+        let bad = reconcile_routing_policy(&rec_req(
+            21,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &c1_bad,
+                    Some("H1"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n2",
+                    &c2,
+                    Some("H2"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            hid.profiles.clone(),
+            hid.policy_groups.clone(),
+            hid.bindings.clone(),
+        ))
+        .unwrap();
+        assert_eq!(
+            bad.profiles[0].policy.rules[3].target(),
+            Some(&PolicyTarget::Unavailable {
+                reason: UnavailableReason::IdentityChanged
+            })
+        );
+        assert_eq!(
+            (
+                bad.policy_groups[0].blocked_reason,
+                bad.pending_identity_changes
+            ),
+            (Some(UnavailableReason::IdentityChanged), 3)
+        );
+
+        // 3. Unhide n1 with original BindingEvidence: cleanly restores rule, manual select, & auto group.
+        let restored = reconcile_routing_policy(&rec_req(
+            22,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &c1,
+                    Some("H1"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n2",
+                    &c2,
+                    Some("H2"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            hid.profiles,
+            hid.policy_groups,
+            hid.bindings,
+        ))
+        .unwrap();
+        assert_eq!(
+            restored.profiles[0].policy.rules[3].target(),
+            Some(&srv_t("s1", "n1"))
+        );
+        assert_eq!(
+            (
+                restored.policy_groups[0].selected_member_id.as_deref(),
+                restored.policy_groups[0].blocked_reason
+            ),
+            (Some("ms1"), None)
+        );
+        assert_eq!(
+            (
+                restored.policy_groups[1].members.len(),
+                restored.policy_groups[1].members[0].id.as_str()
+            ),
+            (2, "ma1")
+        );
+
+        // 4. Both nodes newly chained -> UnsupportedChain; auto group empties to repair state.
+        let ch = reconcile_routing_policy(&rec_req(
+            23,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &c1,
+                    Some("H1"),
+                    false,
+                    NodeEligibility::Chained,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n2",
+                    &c2,
+                    Some("H2"),
+                    false,
+                    NodeEligibility::Chained,
+                    None,
+                ),
+            ],
+            restored.profiles,
+            restored.policy_groups,
+            restored.bindings,
+        ))
+        .unwrap();
+        assert_eq!(
+            ch.profiles[0].policy.rules[3].target(),
+            Some(&PolicyTarget::Unavailable {
+                reason: UnavailableReason::UnsupportedChain
+            })
+        );
+        assert!(ch.policy_groups[1].members.is_empty());
+        assert_eq!(
+            ch.policy_groups[1].blocked_reason,
+            Some(UnavailableReason::UnsupportedChain)
+        );
+    }
+
+    #[test]
+    fn reconcile_restore_with_new_ids_never_matches_by_name() {
+        let (c1, c_local) = (
+            vless("r1.example", "u-r1", "aa", "r1.example"),
+            vless("local.example", "u-loc", "bb", "local.example"),
+        );
+        let mut req = rec_req(
+            1,
+            vec![
+                node(
+                    "new-s",
+                    "new-n1",
+                    &c1,
+                    Some("Office"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "new-s",
+                    "new-n2",
+                    &c_local,
+                    Some("LostServer"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            vec![ReconcileProfileEntry {
+                id: "p1".into(),
+                policy: policy_with([
+                    custom(
+                        "r-map",
+                        &["domain:a.example"],
+                        &[],
+                        srv_t("old-s", "old-n1"),
+                    ),
+                    custom(
+                        "r-lost",
+                        &["domain:b.example"],
+                        &[],
+                        srv_t("old-s", "old-n2"),
+                    ),
+                ]),
+            }],
+            vec![sel_grp(
+                "g1",
+                "Restored",
+                vec![mem("m1", "old-s", "old-n1"), mem("m2", "old-s", "old-n2")],
+                "m2",
+            )],
+            vec![],
+        );
+        req.restore_remaps = vec![ServerIdRemap {
+            from: srv("old-s", "old-n1"),
+            to: srv("new-s", "new-n1"),
+        }];
+        let rep = reconcile_routing_policy(&req).unwrap();
+        assert_eq!(
+            rep.profiles[0].policy.rules[3].target(),
+            Some(&srv_t("new-s", "new-n1"))
+        );
+        assert_eq!(
+            rep.profiles[0].policy.rules[4].target(),
+            Some(&PolicyTarget::Unavailable {
+                reason: UnavailableReason::Missing
+            })
+        );
+        assert_eq!(
+            (
+                rep.policy_groups[0].members.len(),
+                &rep.policy_groups[0].members[0].server
+            ),
+            (1, &srv("new-s", "new-n1"))
+        );
+        assert_eq!(
+            (
+                rep.policy_groups[0].selected_member_id.as_deref(),
+                rep.policy_groups[0].blocked_reason
+            ),
+            (None, Some(UnavailableReason::Missing))
+        );
+    }
+
+    #[test]
+    fn ffi_impact_and_reconcile_closed_json_rejections_and_redacted_debug() {
+        let cfg = vless("edge.example", "secret-uuid-999", "aa", "sni.example");
+        let (digest, stable) = (
+            node_identity_digest(&cfg),
+            stable_node_identity_digest(&cfg),
+        );
+
+        let (st, imp) = ffi_call(
+            "routingPolicyImpact",
+            json!({
+                "policyVersion": 1,
+                "catalog": {
+                    "revision": 5,
+                    "policyGroups": [{"id": "g1", "name": "Media", "strategy": "fallback", "members": [{"id": "m1", "server": {"subscriptionId": "s1", "nodeId": "n1"}}]}],
+                    "profiles": [{"id": "p1", "enabled": false, "policy": {"version": 1, "rules": [
+                        {"kind": "builtin", "action": "block"}, {"kind": "builtin", "action": "proxy"}, {"kind": "builtin", "action": "direct"},
+                        {"kind": "custom", "id": "r1", "domains": ["domain:a.example"], "ips": [], "target": {"kind": "group", "groupId": "g1"}}
+                    ]}}]
+                },
+                "mutation": {"kind": "deleteGroup", "groupId": "g1"}
+            }),
+        );
+        assert_eq!(
+            (
+                st,
+                imp["policyVersion"].as_u64(),
+                imp["blockingError"].as_str()
+            ),
+            (ELARNI_STATUS_OK, Some(1), Some("policy_group_in_use"))
+        );
+
+        let (st, rec) = ffi_call(
+            "reconcileRoutingPolicy",
+            json!({
+                "policyVersion": 1, "revision": 5,
+                "catalogNodes": [{"server": {"subscriptionId": "s1", "nodeId": "n1"}, "identityDigest": digest, "stableIdentityDigest": stable, "label": "Renamed"}],
+                "profiles": [{"id": "p1", "policy": {"version": 1, "rules": [
+                    {"kind": "builtin", "action": "block"}, {"kind": "builtin", "action": "proxy"}, {"kind": "builtin", "action": "direct"},
+                    {"kind": "custom", "id": "r1", "domains": ["domain:a.example"], "ips": [], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n1"}}}
+                ]}}]
+            }),
+        );
+        assert_eq!(
+            (
+                st,
+                rec["policyVersion"].as_u64(),
+                rec["pendingIdentityChanges"].as_u64()
+            ),
+            (ELARNI_STATUS_OK, Some(1), Some(0))
+        );
+
+        // Stale revision confirmation via FFI returns stable code policy_revision_conflict.
+        let (st, conflict) = ffi_call(
+            "reconcileRoutingPolicy",
+            json!({
+                "policyVersion": 1, "revision": 6,
+                "catalogNodes": [{"server": {"subscriptionId": "s1", "nodeId": "n1"}, "identityDigest": digest, "stableIdentityDigest": stable}],
+                "profiles": [{"id": "p1", "policy": {"version": 1, "rules": [
+                    {"kind": "builtin", "action": "block"}, {"kind": "builtin", "action": "proxy"}, {"kind": "builtin", "action": "direct"},
+                    {"kind": "custom", "id": "r1", "domains": ["domain:a.example"], "ips": [], "target": {"kind": "unavailable", "reason": "identityChanged"}}
+                ]}}],
+                "confirmations": [{"locator": {"kind": "customRule", "profileId": "p1", "ruleId": "r1"}, "expectedRevision": 5,
+                    "candidateServer": {"subscriptionId": "s1", "nodeId": "n1"}, "candidateIdentityDigest": digest, "decision": {"kind": "acceptCandidate"}}]
+            }),
+        );
+        assert_eq!(
+            (st, conflict["code"].as_str()),
+            (
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                Some("policy_revision_conflict")
+            )
+        );
+
+        // Unsupported policyVersion returns ELARNI_STATUS_UNSUPPORTED_VERSION.
+        let (st, err) = ffi_call(
+            "routingPolicyImpact",
+            json!({"policyVersion": 2, "catalog": {"revision": 1}, "mutation": {"kind": "removeSubscription", "subscriptionId": "s1"}}),
+        );
+        assert_eq!(
+            (st, err["policyVersionMin"].as_u64()),
+            (ELARNI_STATUS_UNSUPPORTED_VERSION, Some(1))
+        );
+        assert_eq!(
+            ffi_call(
+                "reconcileRoutingPolicy",
+                json!({"policyVersion": 2, "revision": 1})
+            )
+            .0,
+            ELARNI_STATUS_UNSUPPORTED_VERSION
+        );
+
+        // Closed JSON rejections via elarni_request: duplicate keys, unknown fields, explicit null,
+        // positional arrays, and non-string enums.
+        let z = "0".repeat(64);
+        for bad_raw in [
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1,"extra":true},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1","groupId":null}}}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":[1,{"revision":1},{"kind":"removeSubscription","subscriptionId":"s1"}]}"#.to_owned(),
+            r#"{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{"policyVersion":1,"revision":1,"revision":2}}"#.to_owned(),
+            format!(r#"{{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{{"policyVersion":1,"revision":1,"catalogNodes":[{{"server":{{"subscriptionId":"s1","nodeId":"n1"}},"identityDigest":"{z}","stableIdentityDigest":"{z}","label":null}}]}}}}"#),
+            format!(r#"{{"schemaVersion":1,"operation":"reconcileRoutingPolicy","payload":{{"policyVersion":1,"revision":1,"catalogNodes":[{{"server":{{"subscriptionId":"s1","nodeId":"n1"}},"identityDigest":"{z}","stableIdentityDigest":"{z}","mergeEvidence":{{"matchQuality":{{"exact":null}}}}}}]}}}}"#),
+        ] {
+            let (st, reply) = ffi_raw(&bad_raw);
+            assert_eq!((st, reply["code"].as_str()), (ELARNI_STATUS_INVALID_ARGUMENT, Some("policy_invalid")), "{bad_raw}");
+        }
+
+        // Redacted Debug never leaks IDs, app names, labels, or secrets.
+        let imp_req = PolicyImpactRequest {
+            policy_version: 1,
+            catalog: CatalogGraphSnapshot {
+                revision: 1,
+                policy_groups: vec![fb(
+                    "SENTINEL_GRP",
+                    "SENTINEL_GNAME",
+                    vec![mem("SENTINEL_MEM", "SENTINEL_SUB", "SENTINEL_NODE")],
+                )],
+                profiles: vec![CatalogProfileSnapshot {
+                    id: "SENTINEL_PROF".into(),
+                    enabled: true,
+                    is_provider_original: false,
+                    subscription_id: Some("SENTINEL_SUB".into()),
+                    policy: Some(policy_with([custom(
+                        "SENTINEL_RULE",
+                        &["domain:secret.example"],
+                        &[],
+                        srv_t("SENTINEL_SUB", "SENTINEL_NODE"),
+                    )])),
+                }],
+                per_app_targets: vec![PerAppTargetRef {
+                    app_id: "SENTINEL_APP".into(),
+                    server: srv("SENTINEL_SUB", "SENTINEL_NODE"),
+                }],
+                source_assignments: vec![SourceAssignmentRef {
+                    subscription_id: "SENTINEL_SUB".into(),
+                    profile_id: "SENTINEL_PROF".into(),
+                }],
+            },
+            mutation: CatalogMutation::DeleteServer {
+                server: srv("SENTINEL_SUB", "SENTINEL_NODE"),
+            },
+        };
+        let imp_rep = routing_policy_impact(&imp_req).unwrap();
+        let rec_r = rec_req(
+            1,
+            vec![node(
+                "SENTINEL_SUB",
+                "SENTINEL_NODE",
+                &cfg,
+                Some("SENTINEL_LABEL"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            )],
+            vec![ReconcileProfileEntry {
+                id: "SENTINEL_PROF".into(),
+                policy: policy_with([custom(
+                    "SENTINEL_RULE",
+                    &["domain:secret.example"],
+                    &[],
+                    srv_t("SENTINEL_SUB", "SENTINEL_NODE"),
+                )]),
+            }],
+            vec![],
+            vec![r_bind(
+                cust_loc("SENTINEL_PROF", "SENTINEL_RULE"),
+                "SENTINEL_SUB",
+                "SENTINEL_NODE",
+                &cfg,
+                Some("SENTINEL_LABEL"),
+            )],
+        );
+        let rec_rep = reconcile_routing_policy(&rec_r).unwrap();
+        let dump = format!(
+            "{imp_req:?} {imp_rep:?} {:?} {:?} {:?} {:?} {rec_r:?} {rec_rep:?} {:?}",
+            imp_rep.affected_profiles,
+            imp_rep.affected_groups,
+            imp_rep.affected_per_app,
+            imp_rep.affected_assignments,
+            rec_rep.bindings
+        );
+        for s in [
+            "SENTINEL_GRP",
+            "SENTINEL_GNAME",
+            "SENTINEL_MEM",
+            "SENTINEL_SUB",
+            "SENTINEL_NODE",
+            "SENTINEL_PROF",
+            "SENTINEL_RULE",
+            "SENTINEL_APP",
+            "SENTINEL_LABEL",
+            "secret-uuid-999",
+        ] {
+            assert!(!dump.contains(s), "Debug leaked {s}: {dump}");
+        }
+    }
+}

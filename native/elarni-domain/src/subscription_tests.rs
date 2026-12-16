@@ -441,3 +441,195 @@ fn times_read_back_exactly() {
         &missed[..missed.len().min(3)]
     );
 }
+
+#[test]
+fn v1_merge_omits_policy_metadata_and_policy_v1_reports_qualities_and_ambiguity() {
+    use crate::catalog::{
+        is_valid_identity_digest, node_identity_digest, stable_node_identity_digest,
+    };
+    use crate::ffi::ELARNI_STATUS_UNSUPPORTED_VERSION;
+
+    let fixture: Value = serde_json::from_str(MERGE).unwrap();
+    let cfg = |name: &str| fixture["configs"][name].clone();
+
+    // v1 call (no policyVersion) omits all new policy metadata keys.
+    let (status, v1_reply) = call(
+        "subscriptionMerge",
+        json!({
+            "previous": [{"id": "a", "format": "xrayProfile", "config": cfg("us1"), "name": "US"}],
+            "imported": [{"format": "xrayProfile", "config": cfg("us1_remark"), "name": "US"}],
+            "now": fixture["now"],
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{v1_reply}");
+    assert!(v1_reply.get("policyVersion").is_none());
+    let v1_node = &v1_reply["nodes"][0];
+    for key in [
+        "matchQuality",
+        "ambiguous",
+        "identityDigest",
+        "stableIdentityDigest",
+    ] {
+        assert!(
+            v1_node.get(key).is_none(),
+            "unexpected v1 key {key}: {v1_node}"
+        );
+    }
+
+    // policyVersion: 1 reports all 5 match qualities and secret-free SHA-256 digests.
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyVersion": 1,
+            "previous": [
+                {"id": "exact", "format": "xrayProfile", "config": cfg("us1"), "name": "US"},
+                {"id": "stable", "format": "xrayProfile", "config": cfg("us2"), "name": "S2", "lastSuccessAt": 1767100000},
+                {"id": "transport", "format": "xrayProfile", "config": cfg("de1"), "name": "DE"},
+                {"id": "nameOnly", "format": "xrayProfile", "config": cfg("tuic_t1"), "name": "NameOnly"}
+            ],
+            "imported": [
+                {"format": "xrayProfile", "config": cfg("us1_remark"), "name": "US Renamed"},
+                {
+                    "format": "xrayProfile",
+                    "config": {
+                        "outbounds": [{
+                            "protocol": "vless", "tag": "proxy",
+                            "settings": {"vnext": [{"address": "a2.example", "port": 443, "users": [{"id": "22222222-2222-4222-8222-222222222222", "encryption": "none"}]}]},
+                            "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "rot.example", "shortId": "ff", "publicKey": "pk2", "fingerprint": "chrome"}}
+                        }]
+                    },
+                    "name": "S2 Rotated"
+                },
+                {"format": "xrayProfile", "config": cfg("de2"), "name": "DE"},
+                {"format": "xrayProfile", "config": cfg("us2_moved_to_ws"), "name": "NameOnly"},
+                {"format": "xrayProfile", "config": cfg("tuic_raw_t2"), "name": "BrandNew"}
+            ],
+            "now": fixture["now"],
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["policyVersion"], 1);
+    let nodes = reply["nodes"].as_array().unwrap();
+    let expected = [
+        (Some("exact"), "exact", false, true),
+        (Some("stable"), "stableIdentity", false, false),
+        (Some("transport"), "uniqueTransportAndName", false, false),
+        (Some("nameOnly"), "uniqueName", false, false),
+        (None, "new", false, false),
+    ];
+    for (idx, (prev_id, quality, ambig, unchanged)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            nodes[idx]["previousId"],
+            json!(prev_id),
+            "idx {idx}: {nodes:?}"
+        );
+        assert_eq!(nodes[idx]["matchQuality"], quality, "idx {idx}");
+        assert_eq!(nodes[idx]["ambiguous"], ambig, "idx {idx}");
+        assert_eq!(nodes[idx]["unchanged"], unchanged, "idx {idx}");
+        assert!(is_valid_identity_digest(
+            nodes[idx]["identityDigest"].as_str().unwrap()
+        ));
+        assert!(is_valid_identity_digest(
+            nodes[idx]["stableIdentityDigest"].as_str().unwrap()
+        ));
+    }
+    assert_eq!(
+        nodes[0]["identityDigest"],
+        node_identity_digest(&cfg("us1"))
+    );
+    assert_eq!(
+        nodes[1]["stableIdentityDigest"],
+        stable_node_identity_digest(&cfg("us2"))
+    );
+    assert_ne!(
+        nodes[1]["identityDigest"],
+        node_identity_digest(&cfg("us2"))
+    );
+
+    // REALITY rotation within 24h keeps the stored shortId/serverName, so post-merge identityDigest
+    // stays equal to the original while matchQuality is stableIdentity and unchanged is true.
+    let (status, kept_rot) = call(
+        "subscriptionMerge",
+        json!({
+            "policyVersion": 1,
+            "previous": [{"id": "a", "format": "xrayProfile", "config": cfg("us1"), "name": "US", "lastSuccessAt": 1767220000}],
+            "imported": [{"format": "xrayProfile", "config": cfg("us1_rotated"), "name": "US Renamed"}],
+            "now": fixture["now"],
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{kept_rot}");
+    assert_eq!(kept_rot["nodes"][0]["matchQuality"], "stableIdentity");
+    assert_eq!(kept_rot["nodes"][0]["ambiguous"], false);
+    assert_eq!(kept_rot["nodes"][0]["unchanged"], true);
+    assert_eq!(
+        kept_rot["nodes"][0]["identityDigest"],
+        node_identity_digest(&cfg("us1"))
+    );
+    assert_eq!(
+        kept_rot["nodes"][0]["stableIdentityDigest"],
+        stable_node_identity_digest(&cfg("us1"))
+    );
+
+    // Duplicate exact and duplicate stable feed entries preserve pairing AND flag ambiguous: true.
+    let (status, dup_exact) = call(
+        "subscriptionMerge",
+        json!({
+            "policyVersion": 1,
+            "previous": [
+                {"id": "a", "format": "xrayProfile", "config": cfg("us1"), "name": "US"},
+                {"id": "b", "format": "xrayProfile", "config": cfg("us1"), "name": "US"}
+            ],
+            "imported": [
+                {"format": "xrayProfile", "config": cfg("us1"), "name": "US"},
+                {"format": "xrayProfile", "config": cfg("us1"), "name": "US"}
+            ],
+            "selected": "b",
+            "now": fixture["now"],
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{dup_exact}");
+    assert_eq!(dup_exact["nodes"][0]["previousId"], "b");
+    assert_eq!(dup_exact["nodes"][0]["matchQuality"], "exact");
+    assert_eq!(dup_exact["nodes"][0]["ambiguous"], true);
+    assert_eq!(dup_exact["nodes"][1]["previousId"], "a");
+    assert_eq!(dup_exact["nodes"][1]["matchQuality"], "exact");
+    assert_eq!(dup_exact["nodes"][1]["ambiguous"], true);
+
+    let (status, dup_stable) = call(
+        "subscriptionMerge",
+        json!({
+            "policyVersion": 1,
+            "previous": [
+                {"id": "a", "format": "xrayProfile", "config": cfg("us1"), "name": "A", "feedIndex": 0},
+                {"id": "b", "format": "xrayProfile", "config": cfg("us1_rotated"), "name": "B", "feedIndex": 1}
+            ],
+            "imported": [
+                {"format": "xrayProfile", "config": cfg("us1_rot3"), "name": "B"},
+                {"format": "xrayProfile", "config": cfg("us1_rot4"), "name": "A"}
+            ],
+            "now": fixture["now"],
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{dup_stable}");
+    assert_eq!(dup_stable["nodes"][0]["previousId"], "b");
+    assert_eq!(dup_stable["nodes"][0]["matchQuality"], "stableIdentity");
+    assert_eq!(dup_stable["nodes"][0]["ambiguous"], true);
+    assert_eq!(dup_stable["nodes"][1]["previousId"], "a");
+    assert_eq!(dup_stable["nodes"][1]["matchQuality"], "stableIdentity");
+    assert_eq!(dup_stable["nodes"][1]["ambiguous"], true);
+
+    // Unsupported policyVersion and explicit null are rejected.
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({"policyVersion": 2, "imported": [], "now": 1.0}),
+    );
+    assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION, "{reply}");
+    assert_eq!(reply["policyVersionMin"], 1);
+    assert_eq!(reply["policyVersionMax"], 1);
+
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({"policyVersion": null, "imported": [], "now": 1.0}),
+    );
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
+}
