@@ -405,7 +405,12 @@ struct IOSTunnelSettings: Codable, Equatable {
       + (hideVPNIcon == true ? TunnelSettingsFactory.hideVPNIconRoutes : [])
   }
 
-  func validate(requireEffectiveRoutes: Bool = true) throws {
+  mutating func normalizeLegacyPersistedRoutes() {
+    includedRoutes = TunnelSettingsFactory.normalizeLegacyPersistedRoutes(includedRoutes)
+    excludedRoutes = TunnelSettingsFactory.normalizeLegacyPersistedRoutes(excludedRoutes)
+  }
+
+  func validate(requireEffectiveRoutes: Bool = true, allowLegacyRoutes: Bool = false) throws {
     guard version == 1, (1...65535).contains(socksPort), (1...65535).contains(httpPort),
           !httpInboundEnabled || socksPort != httpPort, !allowLAN || inboundAuthEnabled,
           !inboundAuthEnabled || inboundCredentialRef != nil,
@@ -428,8 +433,18 @@ struct IOSTunnelSettings: Codable, Equatable {
       hideVPNIcon: hideVPNIcon == true,
       keepDiscovery: includeAllNetworks,
       enforceRoutes: enforceRoutes
-    ),
-    routePlan.ok || (!requireEffectiveRoutes && routePlan.error == "noEffectiveRoutes") else {
+    ) else {
+      throw IOSAppError.invalidSettings
+    }
+    let legacyUnsupported = allowLegacyRoutes && routePlan.error == "invalidCidr" &&
+      TunnelSettingsFactory.allowLegacyUnsupportedRoutes(
+        platform: "ios",
+        included: includedRoutes,
+        excluded: excludedRoutes,
+        hideVPNIcon: hideVPNIcon == true,
+        keepDiscovery: includeAllNetworks
+      )
+    guard routePlan.ok || (!requireEffectiveRoutes && routePlan.error == "noEffectiveRoutes") || legacyUnsupported else {
       throw IOSAppError.invalidSettings
     }
     try runtime().validate()

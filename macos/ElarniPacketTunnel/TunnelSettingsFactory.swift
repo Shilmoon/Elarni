@@ -17,7 +17,6 @@ struct RoutePlanResult: Decodable, Sendable, Equatable {
   let routesIpv6: Bool
   let requiredRoutes: [String]
   let preview: RoutePlanPreview?
-  let installed: [String]
 }
 
 enum TunnelSettingsFactory {
@@ -95,6 +94,110 @@ enum TunnelSettingsFactory {
     }
   }
 
+  /// Normalizes safely equivalent leading-zero decimal prefix lengths (e.g. `10.0.0.0/08` ->
+  /// `10.0.0.0/8`) at the persisted-settings load boundary while leaving all other syntax untouched.
+  static func normalizeLegacyPersistedRoutes(_ routes: [String]) -> [String] {
+    var out: [String] = []
+    var seen = Set<String>()
+    for raw in routes {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      let normalized: String
+      if let slash = trimmed.firstIndex(of: "/"),
+         trimmed.lastIndex(of: "/") == slash {
+        let host = trimmed[..<slash]
+        let prefix = trimmed[trimmed.index(after: slash)...]
+        if prefix.count > 1, prefix.hasPrefix("0"),
+           prefix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+          let stripped = prefix.drop(while: { $0 == "0" })
+          normalized = "\(host)/\(stripped.isEmpty ? "0" : String(stripped))"
+        } else {
+          normalized = trimmed
+        }
+      } else {
+        normalized = trimmed
+      }
+      if seen.insert(normalized).inserted {
+        out.append(normalized)
+      }
+    }
+    return out
+  }
+
+  /// Identifies legacy IPv4-mapped IPv6 CIDR syntax (e.g. `::ffff:192.0.2.1/128`) accepted by the
+  /// former `inet_pton` parser so persisted settings can load intact for correction while strict
+  /// save and connect still reject it via Rust `routePlan`.
+  static func isLegacyMappedIPv6CIDR(_ entry: String) -> Bool {
+    let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.utf8.count <= 64,
+          trimmed.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7f }),
+          let slash = trimmed.firstIndex(of: "/"),
+          trimmed.lastIndex(of: "/") == slash else {
+      return false
+    }
+    let addr = trimmed[..<slash]
+    let prefix = trimmed[trimmed.index(after: slash)...]
+    guard !prefix.isEmpty, prefix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+          let bits = Int(prefix), (0...128).contains(bits),
+          addr.contains(":"), addr.contains("."),
+          let lastColon = addr.lastIndex(of: ":") else {
+      return false
+    }
+    let ipv6Head = addr[..<lastColon]
+    let ipv4Tail = addr[addr.index(after: lastColon)...]
+    guard ipv6Head.allSatisfy({ $0 == ":" || $0.isHexDigit }) else { return false }
+    let octets = ipv4Tail.split(separator: ".", omittingEmptySubsequences: false)
+    guard octets.count == 4 else { return false }
+    return octets.allSatisfy { part in
+      !part.isEmpty && part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) &&
+        (part.count == 1 || !part.hasPrefix("0")) &&
+        (Int(part).map { (0...255).contains($0) } ?? false)
+    }
+  }
+
+  /// True when every unsupported route in persisted settings is a recognized legacy IPv4-mapped
+  /// IPv6 CIDR and all remaining routes validate cleanly under Rust `routePlan`.
+  static func allowLegacyUnsupportedRoutes(
+    platform: String = platformName,
+    included: [String],
+    excluded: [String],
+    hideVPNIcon: Bool,
+    keepDiscovery: Bool
+  ) -> Bool {
+    var sawLegacy = false
+    func sanitize(_ list: [String]) -> [String] {
+      var out: [String] = []
+      var seen = Set<String>()
+      var index = 0
+      for item in list {
+        let replacement: String
+        if isLegacyMappedIPv6CIDR(item) {
+          sawLegacy = true
+          index += 1
+          replacement = "2001:db8::\(index)/128"
+        } else {
+          replacement = item
+        }
+        if seen.insert(replacement).inserted { out.append(replacement) }
+      }
+      return out
+    }
+    let safeIncluded = sanitize(included)
+    let safeExcluded = sanitize(excluded)
+    guard sawLegacy, !safeIncluded.isEmpty,
+          let plan = routePlan(
+            platform: platform,
+            includedRoutes: safeIncluded,
+            excludedRoutes: safeExcluded,
+            includeAllNetworks: false,
+            hideVPNIcon: hideVPNIcon,
+            keepDiscovery: keepDiscovery,
+            enforceRoutes: false
+          ) else {
+      return false
+    }
+    return plan.ok || plan.error == "noEffectiveRoutes"
+  }
+
   /// Extracts built-in discovery and hide-VPN-icon route groups when callers pre-append them to a
   /// user exclusion list, keeping up to 64 user exclusions within Rust's `MAX_ROUTE_ENTRIES` cap.
   private static func splitBuiltins(from excluded: [String]) -> (user: [String], keepDiscovery: Bool, hideVPNIcon: Bool) {
@@ -140,7 +243,7 @@ enum TunnelSettingsFactory {
     ), planned.ok, let preview = planned.preview else {
       return included
     }
-    return preview.included
+    return preview.includeAll ? planned.canonicalIncluded : preview.included
   }
 
   /// Subtracts required tunnel DNS and FakeDNS prefixes from user `excludedRoutes` so exclusions
@@ -186,8 +289,9 @@ enum TunnelSettingsFactory {
 
     let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "192.0.2.1")
     settings.mtu = NSNumber(value: plan.mtu)
-    let ipv4Included = preview.included.compactMap(ipv4Route)
-    let ipv6Included = preview.included.compactMap(ipv6Route)
+    let installedIncluded = preview.includeAll ? planned.canonicalIncluded : preview.included
+    let ipv4Included = installedIncluded.compactMap(ipv4Route)
+    let ipv6Included = installedIncluded.compactMap(ipv6Route)
     let allExclusions = excludedEndpointAddresses + preview.excluded
 
     let ipv4 = NEIPv4Settings(addresses: ["192.0.2.2"], subnetMasks: ["255.255.255.252"])

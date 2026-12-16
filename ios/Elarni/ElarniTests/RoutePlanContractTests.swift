@@ -212,10 +212,11 @@ final class RoutePlanContractTests: XCTestCase {
           keepDiscovery: effectiveKeepDiscovery
         )
         XCTAssertEqual(network.ipv6Settings != nil, wantRoutesIPv6, "\(name): ipv6Settings presence mismatch")
-        let expectedV4Count = wantPreviewIncluded.filter { $0.contains(".") }.count
+        let installedIncluded = wantIncludeAll ? settings.includedRoutes : wantPreviewIncluded
+        let expectedV4Count = installedIncluded.filter { $0.contains(".") }.count
         XCTAssertEqual(network.ipv4Settings?.includedRoutes?.count, expectedV4Count, "\(name): ipv4 included count mismatch")
         if wantRoutesIPv6 {
-          let expectedV6Count = wantPreviewIncluded.filter { $0.contains(":") }.count
+          let expectedV6Count = installedIncluded.filter { $0.contains(":") }.count
           XCTAssertEqual(network.ipv6Settings?.includedRoutes?.count, expectedV6Count, "\(name): ipv6 included count mismatch")
         }
       }
@@ -223,5 +224,28 @@ final class RoutePlanContractTests: XCTestCase {
 
     XCTAssertGreaterThanOrEqual(checkedIOS, 10)
     XCTAssertGreaterThanOrEqual(checkedMacOS, 8)
+  }
+
+  func testPacketTunnelPreservesExplicitRoutesAlongsideDualStackDefaults() throws {
+    var settings = IOSTunnelSettings()
+    settings.includedRoutes = ["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"]
+    settings.excludedRoutes = []
+    settings.includeAllNetworks = false
+    let plan = TunnelPlan(
+      schemaVersion: 1, secretRef: "fixture", socksPort: 10890, mtu: 1500,
+      dnsServers: ["198.18.0.1", "2001:2::1"], controlledRoutes: [], staticHosts: [:],
+      outboundFormat: .xrayOutbound, fallbackAction: .proxy,
+      routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: try settings.runtime()
+    )
+    let network = try TunnelSettingsFactory.make(
+      plan: plan,
+      excludedEndpointAddresses: ["192.0.2.10", "2001:db8::10"],
+      keepDiscovery: false
+    )
+    let v4 = (network.ipv4Settings?.includedRoutes ?? []).map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" }
+    let v6 = (network.ipv6Settings?.includedRoutes ?? []).map { "\($0.destinationAddress)/\($0.destinationNetworkPrefixLength.intValue)" }
+    XCTAssertEqual(v4, ["0.0.0.0/0.0.0.0", "10.0.0.0/255.0.0.0"])
+    XCTAssertEqual(v6, ["::/0", "2001:db8::/32"])
   }
 }

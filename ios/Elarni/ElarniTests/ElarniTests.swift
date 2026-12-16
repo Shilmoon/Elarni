@@ -687,6 +687,54 @@ final class ElarniTests: XCTestCase {
     _ = try await model.makePlan(nodeID: node.id)
   }
 
+  func testLegacyLeadingZeroAndMappedIPv6RoutesLoadWithoutCorruptingIOSSettings() async throws {
+    let file = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      .appendingPathComponent("Elarni/ios-settings.json")
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let saved = try? Data(contentsOf: file)
+    defer { if let saved { try? saved.write(to: file) } else { try? FileManager.default.removeItem(at: file) } }
+
+    // 1. Legacy leading-zero prefix normalizes safely on load while strict save still rejects /08.
+    var zero = IOSTunnelSettings()
+    zero.includeAllNetworks = true
+    zero.protectOnFailure = true
+    zero.muxEnabled = true
+    zero.includedRoutes = ["10.0.0.0/08"]
+    try JSONEncoder().encode(zero).write(to: file)
+    let zeroModel = IOSAppModel(); await zeroModel.start()
+    XCTAssertTrue(zeroModel.loaded)
+    XCTAssertNil(zeroModel.storageFailure)
+    XCTAssertTrue(zeroModel.settings.includeAllNetworks && zeroModel.settings.protectOnFailure == true && zeroModel.settings.muxEnabled)
+    XCTAssertEqual(zeroModel.settings.includedRoutes, ["10.0.0.0/8"])
+    var strictZero = zeroModel.settings
+    strictZero.includedRoutes = ["10.0.0.0/08"]
+    XCTAssertThrowsError(try strictZero.validate())
+
+    // 2. Legacy IPv4-mapped IPv6 route loads intact for correction, preserves protection, and refuses start/save until fixed.
+    var mapped = IOSTunnelSettings()
+    mapped.includeAllNetworks = true
+    mapped.protectOnFailure = true
+    mapped.muxEnabled = true
+    mapped.includedRoutes = ["::ffff:192.0.2.1/128", "10.0.0.0/08"]
+    try JSONEncoder().encode(mapped).write(to: file)
+    let mappedModel = IOSAppModel(); await mappedModel.start()
+    XCTAssertTrue(mappedModel.loaded)
+    XCTAssertNil(mappedModel.storageFailure)
+    XCTAssertTrue(mappedModel.settings.includeAllNetworks && mappedModel.settings.protectOnFailure == true && mappedModel.settings.muxEnabled)
+    XCTAssertEqual(mappedModel.settings.includedRoutes, ["::ffff:192.0.2.1/128", "10.0.0.0/8"])
+    let group = try await importLocal(mappedModel, "socks://127.0.0.1:1080#LegacyMapped")
+    let node = try XCTUnwrap(group.nodes.first)
+    do { _ = try await mappedModel.makePlan(nodeID: node.id); XCTFail("makePlan accepted legacy mapped IPv6 route") }
+    catch IOSAppError.invalidSettings {}
+    var stillMapped = mappedModel.settings; stillMapped.muxEnabled = false
+    do { try await mappedModel.saveSettings(stillMapped); XCTFail("saveSettings accepted legacy mapped IPv6 route") }
+    catch IOSAppError.invalidSettings {}
+    var fixed = mappedModel.settings; fixed.includedRoutes = ["10.0.0.0/8"]
+    try await mappedModel.saveSettings(fixed)
+    XCTAssertTrue(mappedModel.settings.includeAllNetworks && mappedModel.settings.protectOnFailure == true && mappedModel.settings.muxEnabled)
+    _ = try await mappedModel.makePlan(nodeID: node.id)
+  }
+
   func testChangedIPPreferenceRequiresProviderRestart() throws {
     func plan(_ settings: TunnelRuntimeSettings, secret: String) throws -> Data {
       try JSONEncoder().encode(TunnelPlan(schemaVersion: 1, secretRef: secret, socksPort: 10890, mtu: 1500,

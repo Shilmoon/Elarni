@@ -397,6 +397,24 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
                 "extraProtectedDns": ["1.1.1.1/32"]
             }),
         ),
+        (
+            "macos: dual-stack defaults with explicit more-specific routes keep all configured includes",
+            json!({
+                "platform": "macos",
+                "includedRoutes": ["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"],
+                "excludedRoutes": [],
+                "includeAllNetworks": false
+            }),
+        ),
+        (
+            "ios: dual-stack defaults with explicit more-specific routes keep all configured includes",
+            json!({
+                "platform": "ios",
+                "includedRoutes": ["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"],
+                "excludedRoutes": [],
+                "includeAllNetworks": false
+            }),
+        ),
     ]
 }
 
@@ -672,6 +690,34 @@ fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
         }),
     );
     assert_eq!(mac_res, ios_res);
+
+    // Explicit more-specific routes alongside dual-stack defaults stay in canonicalIncluded
+    // while preview.includeAll stays true and preview.included stays canonical dual-stack defaults
+    // (preserving Dart desktop preview parity while PacketTunnel installs canonicalIncluded).
+    for platform in ["macos", "ios"] {
+        let (status, reply) = call_ffi(
+            "routePlan",
+            json!({
+                "platform": platform,
+                "includedRoutes": ["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"],
+                "excludedRoutes": [],
+                "includeAllNetworks": false
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{platform}");
+        assert_eq!(reply["ok"], true, "{platform}");
+        assert_eq!(
+            reply["canonicalIncluded"],
+            json!(["0.0.0.0/0", "::/0", "10.0.0.0/8", "2001:db8::/32"]),
+            "{platform}"
+        );
+        assert_eq!(reply["preview"]["includeAll"], true, "{platform}");
+        assert_eq!(
+            reply["preview"]["included"],
+            json!(["0.0.0.0/0", "::/0"]),
+            "{platform}"
+        );
+    }
 }
 
 #[test]

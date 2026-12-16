@@ -213,6 +213,56 @@ struct NativeControlChecks {
       _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
       print("PASS macOS legacy covered routes load intact, refuse connect, and allow route recovery")
     }
+    // Upgrade regression: legacy IPv4-mapped IPv6 and leading-zero prefix routes never fall back to defaults.
+    do {
+      let suite = "elarni-legacy-syntax-\(UUID().uuidString)"
+      let legacyDefaults = UserDefaults(suiteName: suite)!
+      let legacyDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+      defer { legacyDefaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: legacyDir) }
+      var legacyMapped = AppTunnelSettings.defaults
+      legacyMapped.includeAllNetworks = true
+      legacyMapped.protectOnFailure = true
+      legacyMapped.inboundAuthEnabled = true
+      legacyMapped.inboundCredentialRef = "inbound.legacy"
+      legacyMapped.muxEnabled = true
+      legacyMapped.includedRoutes = ["::ffff:192.0.2.1/128", "10.0.0.0/08"]
+      legacyDefaults.set(try JSONEncoder().encode(legacyMapped), forKey: "ElarniTunnelSettingsV1")
+      let (legacyStore, legacySelected, _) = try await twoSubscriptions(legacyDir)
+      let legacyManager = SwitchManager(plan: Data("{}".utf8)); legacyManager.fixtureSession.startable = true
+      let legacyMessenger = ControlMessenger()
+      let legacyController = TunnelMethodChannel(messenger: legacyMessenger, defaults: legacyDefaults,
+        observesSystem: false, makeSubscriptions: { legacyStore }, loadPreferences: { [legacyManager] })
+      defer { withExtendedLifetime(legacyController) {} }
+      let loaded = legacyController.settingsStore.current
+      guard loaded.includeAllNetworks, loaded.protectOnFailure, loaded.inboundAuthEnabled, loaded.muxEnabled,
+            loaded.includedRoutes == ["::ffff:192.0.2.1/128", "10.0.0.0/8"] else {
+        throw Failure(message: "legacy mapped IPv6 / leading-zero routes discarded protection or failed to load: \(loaded)")
+      }
+      do { _ = try await legacyMessenger.call("connect"); throw Failure(message: "connect accepted legacy mapped IPv6 route") }
+      catch let failure as Failure where failure.message == "connect: invalid_settings" {}
+      do { _ = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["10.0.0.0/08"]]); throw Failure(message: "save accepted leading-zero prefix") }
+      catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
+      let fixed = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["10.0.0.0/8"]])
+      guard fixed["includeAllNetworks"] as? Bool == true, fixed["protectOnFailure"] as? Bool == true,
+            fixed["inboundAuthEnabled"] as? Bool == true, fixed["includedRoutes"] as? [String] == ["10.0.0.0/8"] else {
+        throw Failure(message: "fixing legacy mapped route lost protection settings")
+      }
+      _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
+
+      // Leading-zero prefix alone normalizes cleanly on persisted load without resetting protection.
+      var legacyZero = AppTunnelSettings.defaults
+      legacyZero.includeAllNetworks = true
+      legacyZero.protectOnFailure = true
+      legacyZero.includedRoutes = ["10.0.0.0/08"]
+      legacyDefaults.set(try JSONEncoder().encode(legacyZero), forKey: "ElarniTunnelSettingsV1")
+      let zeroStore = TunnelSettingsStore(defaults: legacyDefaults)
+      guard zeroStore.current.includeAllNetworks, zeroStore.current.protectOnFailure,
+            zeroStore.current.includedRoutes == ["10.0.0.0/8"] else {
+        throw Failure(message: "leading-zero persisted route did not normalize cleanly: \(zeroStore.current)")
+      }
+      try zeroStore.current.validate()
+      print("PASS macOS legacy mapped IPv6 and leading-zero persisted routes preserve protection settings")
+    }
     try routePlanContractChecks()
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])

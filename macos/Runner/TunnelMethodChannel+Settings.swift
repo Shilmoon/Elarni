@@ -321,8 +321,12 @@ struct AppTunnelSettings: Codable, Equatable {
     }
     let merged = (base ?? Self.defaults).planMap.merging(arguments) { _, supplied in supplied }
     guard let data = try? JSONSerialization.data(withJSONObject: merged),
-          let value = try? JSONDecoder().decode(Self.self, from: data) else {
+          var value = try? JSONDecoder().decode(Self.self, from: data) else {
       throw RunnerTunnelError.invalidSettings
+    }
+    if base == nil {
+      value.includedRoutes = Self.normalizeLegacyPersistedRoutes(value.includedRoutes)
+      value.excludedRoutes = Self.normalizeLegacyPersistedRoutes(value.excludedRoutes)
     }
     guard let routePlan = Self.routePlan(
       includedRoutes: value.includedRoutes,
@@ -331,17 +335,28 @@ struct AppTunnelSettings: Codable, Equatable {
       hideVPNIcon: value.hideVPNIcon,
       keepDiscovery: value.includeAllNetworks,
       enforceRoutes: false
-    ),
-    routePlan.ok || (base == nil && routePlan.error == "noEffectiveRoutes") else {
+    ) else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    let legacyUnsupported = base == nil && routePlan.error == "invalidCidr" &&
+      Self.allowLegacyUnsupportedRoutes(
+        included: value.includedRoutes,
+        excluded: value.excludedRoutes,
+        hideVPNIcon: value.hideVPNIcon,
+        keepDiscovery: value.includeAllNetworks
+      )
+    guard routePlan.ok || (base == nil && routePlan.error == "noEffectiveRoutes") || legacyUnsupported else {
       throw RunnerTunnelError.invalidSettings
     }
     self = value
     // Migrate the former 40–50 MiB-only setting: it forces continuous GC on desktop workloads, and
     // the extension runs plans saved with it unlimited. A new choice in that range is refused below.
     if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
-    includedRoutes = routePlan.canonicalIncluded
-    excludedRoutes = routePlan.canonicalExcluded
-    try validate(requireEffectiveRoutes: base != nil)
+    if !legacyUnsupported {
+      includedRoutes = routePlan.canonicalIncluded
+      excludedRoutes = routePlan.canonicalExcluded
+    }
+    try validate(requireEffectiveRoutes: base != nil, allowLegacyRoutes: legacyUnsupported)
   }
 
   var routesIPv6: Bool {
@@ -379,7 +394,7 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  func validate(requireEffectiveRoutes: Bool = true) throws {
+  func validate(requireEffectiveRoutes: Bool = true, allowLegacyRoutes: Bool = false) throws {
     func range(_ value: String, _ min: Int, _ max: Int) -> Bool {
       let parts = value.split(separator: "-", omittingEmptySubsequences: false)
       guard value.utf8.count <= 11, (1...2).contains(parts.count),
@@ -431,8 +446,17 @@ struct AppTunnelSettings: Codable, Equatable {
       hideVPNIcon: hideVPNIcon,
       keepDiscovery: includeAllNetworks,
       enforceRoutes: false
-    ),
-    routePlan.ok || (!requireEffectiveRoutes && routePlan.error == "noEffectiveRoutes") else {
+    ) else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    let legacyUnsupported = allowLegacyRoutes && routePlan.error == "invalidCidr" &&
+      Self.allowLegacyUnsupportedRoutes(
+        included: includedRoutes,
+        excluded: excludedRoutes,
+        hideVPNIcon: hideVPNIcon,
+        keepDiscovery: includeAllNetworks
+      )
+    guard routePlan.ok || (!requireEffectiveRoutes && routePlan.error == "noEffectiveRoutes") || legacyUnsupported else {
       throw RunnerTunnelError.invalidSettings
     }
     if let ref = inboundCredentialRef {
@@ -635,13 +659,16 @@ struct AppTunnelSettings: Codable, Equatable {
     ]),
     let schemaVersion = reply["schemaVersion"] as? NSNumber,
     CFGetTypeID(schemaVersion) != CFBooleanGetTypeID(),
-    schemaVersion.intValue == 1,
-    let ok = reply["ok"] as? Bool,
+    !CFNumberIsFloatType(schemaVersion),
+    { var v: Int64 = 0; return CFNumberGetValue(schemaVersion, .sInt64Type, &v) && v == 1 }(),
+    let okRaw = reply["ok"] as? NSNumber, CFGetTypeID(okRaw) == CFBooleanGetTypeID(),
     let canonicalIncluded = reply["canonicalIncluded"] as? [String],
     let canonicalExcluded = reply["canonicalExcluded"] as? [String],
-    let routesIPv6 = reply["routesIpv6"] as? Bool else {
+    let routesIPv6Raw = reply["routesIpv6"] as? NSNumber, CFGetTypeID(routesIPv6Raw) == CFBooleanGetTypeID() else {
       return nil
     }
+    let ok = okRaw.boolValue
+    let routesIPv6 = routesIPv6Raw.boolValue
     return RoutePlanReply(
       ok: ok,
       error: reply["error"] as? String,
@@ -649,6 +676,106 @@ struct AppTunnelSettings: Codable, Equatable {
       canonicalExcluded: canonicalExcluded,
       routesIPv6: routesIPv6
     )
+  }
+
+  /// Normalizes safely equivalent leading-zero decimal prefix lengths (e.g. `10.0.0.0/08` ->
+  /// `10.0.0.0/8`) at persisted-settings load while leaving all other syntax untouched.
+  private static func normalizeLegacyPersistedRoutes(_ routes: [String]) -> [String] {
+    var out: [String] = []
+    var seen = Set<String>()
+    for raw in routes {
+      let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      let normalized: String
+      if let slash = trimmed.firstIndex(of: "/"),
+         trimmed.lastIndex(of: "/") == slash {
+        let host = trimmed[..<slash]
+        let prefix = trimmed[trimmed.index(after: slash)...]
+        if prefix.count > 1, prefix.hasPrefix("0"),
+           prefix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+          let stripped = prefix.drop(while: { $0 == "0" })
+          normalized = "\(host)/\(stripped.isEmpty ? "0" : String(stripped))"
+        } else {
+          normalized = trimmed
+        }
+      } else {
+        normalized = trimmed
+      }
+      if seen.insert(normalized).inserted {
+        out.append(normalized)
+      }
+    }
+    return out
+  }
+
+  /// Identifies legacy IPv4-mapped IPv6 CIDR syntax (e.g. `::ffff:192.0.2.1/128`) accepted by the
+  /// former `inet_pton` parser so persisted settings load intact without falling back to `.defaults`,
+  /// while strict save and connect still refuse it via Rust `routePlan`.
+  private static func isLegacyMappedIPv6CIDR(_ entry: String) -> Bool {
+    let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.utf8.count <= 64,
+          trimmed.unicodeScalars.allSatisfy({ $0.value > 0x20 && $0.value < 0x7f }),
+          let slash = trimmed.firstIndex(of: "/"),
+          trimmed.lastIndex(of: "/") == slash else {
+      return false
+    }
+    let addr = trimmed[..<slash]
+    let prefix = trimmed[trimmed.index(after: slash)...]
+    guard !prefix.isEmpty, prefix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+          let bits = Int(prefix), (0...128).contains(bits),
+          addr.contains(":"), addr.contains("."),
+          let lastColon = addr.lastIndex(of: ":") else {
+      return false
+    }
+    let ipv6Head = addr[..<lastColon]
+    let ipv4Tail = addr[addr.index(after: lastColon)...]
+    guard ipv6Head.allSatisfy({ $0 == ":" || $0.isHexDigit }) else { return false }
+    let octets = ipv4Tail.split(separator: ".", omittingEmptySubsequences: false)
+    guard octets.count == 4 else { return false }
+    return octets.allSatisfy { part in
+      !part.isEmpty && part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) &&
+        (part.count == 1 || !part.hasPrefix("0")) &&
+        (Int(part).map { (0...255).contains($0) } ?? false)
+    }
+  }
+
+  private static func allowLegacyUnsupportedRoutes(
+    included: [String],
+    excluded: [String],
+    hideVPNIcon: Bool,
+    keepDiscovery: Bool
+  ) -> Bool {
+    var sawLegacy = false
+    func sanitize(_ list: [String]) -> [String] {
+      var out: [String] = []
+      var seen = Set<String>()
+      var index = 0
+      for item in list {
+        let replacement: String
+        if isLegacyMappedIPv6CIDR(item) {
+          sawLegacy = true
+          index += 1
+          replacement = "2001:db8::\(index)/128"
+        } else {
+          replacement = item
+        }
+        if seen.insert(replacement).inserted { out.append(replacement) }
+      }
+      return out
+    }
+    let safeIncluded = sanitize(included)
+    let safeExcluded = sanitize(excluded)
+    guard sawLegacy, !safeIncluded.isEmpty,
+          let plan = Self.routePlan(
+            includedRoutes: safeIncluded,
+            excludedRoutes: safeExcluded,
+            includeAllNetworks: false,
+            hideVPNIcon: hideVPNIcon,
+            keepDiscovery: keepDiscovery,
+            enforceRoutes: false
+          ) else {
+      return false
+    }
+    return plan.ok || plan.error == "noEffectiveRoutes"
   }
 }
 final class TunnelSettingsStore {
