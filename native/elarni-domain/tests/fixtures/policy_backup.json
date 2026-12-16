@@ -1,0 +1,292 @@
+{
+  "exportInput": {
+    "version": 2,
+    "subscriptions": [
+      {
+        "id": "sub-eligible",
+        "name": "Eligible Remote",
+        "url": "https://eligible.invalid/feed",
+        "confirmed": true,
+        "sharingStatus": "eligible",
+        "fetchOptions": {"refreshHours": "12", "userAgent": "ElarniFixture/1.0"},
+        "nodes": [
+          {"id": "node-eu-1", "name": "EU-1", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}, "ipPreference": "ipv6", "providerName": "Provider-EU-1", "favorite": true},
+          {"id": "node-eu-2", "name": "EU-2", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}},
+          {"id": "node-tg", "name": "Telegram-Relay", "format": "telegram", "config": {"url": "tg://proxy?server=proxy.invalid&port=443&secret=000102030405060708090a0b0c0d0e0f"}}
+        ],
+        "hiddenNodes": [
+          {"id": "node-hidden-ok", "name": "Hidden-EU", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+        ]
+      },
+      {
+        "id": "sub-local",
+        "name": "Local Manual",
+        "nodes": [
+          {"id": "node-local-1", "name": "Restricted-Primary", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+        ]
+      },
+      {
+        "id": "sub-hide-url",
+        "name": "SecretHideSubLabel",
+        "url": "https://secret-hide.invalid/tok-hide-999",
+        "hideURL": true,
+        "nodes": [
+          {"id": "node-hide-1", "name": "Restricted-Primary", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "secret-hide-tag"}]}}
+        ],
+        "hiddenNodes": [
+          {"id": "node-hide-hidden", "name": "SecretHideHiddenLabel", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "secret-hidden-tag"}]}}
+        ]
+      },
+      {
+        "id": "sub-node-hide",
+        "name": "NodeHideSubLabel",
+        "url": "https://node-hide.invalid/tok-nh-888",
+        "confirmed": true,
+        "nodes": [
+          {"id": "node-nh-1", "name": "NodeHideServerLabel", "format": "xrayProfile", "hideURL": true, "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+        ]
+      },
+      {
+        "id": "sub-refresh-req",
+        "name": "RefreshReqSubLabel",
+        "url": "https://refresh-req.invalid/tok-rr-777",
+        "sharingStatus": "sharing_refresh_required",
+        "nodes": [
+          {"id": "node-rr-1", "name": "RefreshReqServerLabel", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+        ]
+      },
+      {
+        "id": "sub-unconfirmed",
+        "name": "UnconfirmedSubLabel",
+        "url": "https://unconfirmed.invalid/tok-unc-666",
+        "nodes": [
+          {"id": "node-unc-1", "name": "UnconfirmedServerLabel", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+        ]
+      }
+    ],
+    "routes": [
+      {
+        "id": "route-retained",
+        "profile": {
+          "RouteOrder": "block-direct-proxy",
+          "ManagedSources": [
+            {"id": "managed-media", "url": "https://lists.invalid/media.txt", "destination": "proxy", "matchMode": "subdomains"},
+            {"id": "managed-dns", "url": "https://lists.invalid/dns.txt", "destination": "dns", "matchMode": "exact"}
+          ]
+        },
+        "providerProfile": {"RouteOrder": "block-direct-proxy"},
+        "providerSubscriptionId": "sub-eligible",
+        "enabled": true,
+        "edited": true,
+        "policy": {
+          "version": 1,
+          "rules": [
+            {"kind": "builtin", "action": "block"},
+            {"kind": "custom", "id": "rule-fixed-excl", "domains": ["domain:excluded.invalid"], "ips": [], "target": {"kind": "server", "server": {"subscriptionId": "sub-hide-url", "nodeId": "node-hide-1"}}},
+            {"kind": "custom", "id": "rule-fixed-ok", "domains": ["domain:ok.invalid"], "ips": ["198.51.100.0/24"], "target": {"kind": "server", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-1"}}},
+            {"kind": "custom", "id": "rule-grp-blocked", "domains": ["domain:manual.invalid"], "ips": [], "target": {"kind": "group", "groupId": "grp-manual-blocked"}},
+            {"kind": "custom", "id": "rule-grp-auto", "domains": ["domain:auto.invalid"], "ips": [], "target": {"kind": "group", "groupId": "grp-auto-partial"}},
+            {"kind": "custom", "id": "rule-grp-empty", "domains": ["domain:empty.invalid"], "ips": [], "target": {"kind": "group", "groupId": "grp-auto-empty-ref"}},
+            {"kind": "builtin", "action": "direct"},
+            {"kind": "managed", "sourceId": "managed-media", "target": {"kind": "server", "server": {"subscriptionId": "sub-unconfirmed", "nodeId": "node-unc-1"}}},
+            {"kind": "builtin", "action": "proxy"}
+          ]
+        }
+      },
+      {
+        "id": "route-legacy-retained",
+        "profile": {"RouteOrder": "block-proxy-direct"},
+        "enabled": false,
+        "edited": false
+      },
+      {
+        "id": "route-excluded-prov",
+        "profile": {"RouteOrder": "block-proxy-direct", "Name": "SecretProviderRouteNote"},
+        "providerProfile": {"RouteOrder": "block-proxy-direct", "Name": "SecretProviderOriginalNote"},
+        "providerSubscriptionId": "sub-hide-url",
+        "enabled": true,
+        "edited": false,
+        "policy": {
+          "version": 1,
+          "rules": [
+            {"kind": "builtin", "action": "block"},
+            {"kind": "custom", "id": "rule-only-excl-route", "domains": ["domain:secret-only.invalid"], "ips": [], "target": {"kind": "group", "groupId": "grp-unused-empty"}},
+            {"kind": "builtin", "action": "proxy"},
+            {"kind": "builtin", "action": "direct"}
+          ]
+        }
+      },
+      {
+        "id": "route-excluded-deriv",
+        "profile": {"RouteOrder": "block-proxy-direct", "Name": "SecretDerivativeRouteNote"},
+        "derivedFromSubscriptionIds": ["sub-refresh-req"],
+        "enabled": true,
+        "edited": true
+      }
+    ],
+    "assignments": {
+      "sub-eligible": "route-retained",
+      "sub-local": "route-legacy-retained",
+      "sub-hide-url": "route-excluded-prov",
+      "sub-unconfirmed": "route-retained"
+    },
+    "selectedNodeId": "node-hide-1",
+    "policyGroups": [
+      {
+        "id": "grp-manual-blocked",
+        "name": "  Manual Blocked  ",
+        "strategy": "select",
+        "members": [
+          {"id": "mem-mb-1", "server": {"subscriptionId": "sub-hide-url", "nodeId": "node-hide-1"}},
+          {"id": "mem-mb-2", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-1"}}
+        ],
+        "selectedMemberId": "mem-mb-1"
+      },
+      {
+        "id": "grp-manual-ok",
+        "name": "Manual Kept",
+        "strategy": "select",
+        "members": [
+          {"id": "mem-mk-1", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-1"}},
+          {"id": "mem-mk-2", "server": {"subscriptionId": "sub-hide-url", "nodeId": "node-hide-1"}}
+        ],
+        "selectedMemberId": "mem-mk-1"
+      },
+      {
+        "id": "grp-auto-partial",
+        "name": "Auto Partial",
+        "strategy": "url-test",
+        "members": [
+          {"id": "mem-ap-1", "server": {"subscriptionId": "sub-hide-url", "nodeId": "node-hide-1"}},
+          {"id": "mem-ap-2", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-2"}}
+        ]
+      },
+      {
+        "id": "grp-auto-empty-ref",
+        "name": "Auto Empty Ref",
+        "strategy": "fallback",
+        "members": [
+          {"id": "mem-ae-1", "server": {"subscriptionId": "sub-hide-url", "nodeId": "node-hide-1"}},
+          {"id": "mem-ae-2", "server": {"subscriptionId": "sub-refresh-req", "nodeId": "node-rr-1"}}
+        ]
+      },
+      {
+        "id": "grp-unused-empty",
+        "name": "UnusedSecretGroupLabel",
+        "strategy": "url-test",
+        "members": [
+          {"id": "mem-ue-1", "server": {"subscriptionId": "sub-hide-url", "nodeId": "node-hide-1"}},
+          {"id": "mem-ue-2", "server": {"subscriptionId": "sub-unconfirmed", "nodeId": "node-unc-1"}}
+        ]
+      }
+    ]
+  },
+  "expectedNormalized": {
+    "version": 2,
+    "subscriptions": [
+      {"id": "sub-eligible", "name": "Eligible Remote", "url": "https://eligible.invalid/feed", "nodes": [
+        {"id": "node-eu-1", "name": "EU-1", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}, "ipPreference": "ipv6", "providerName": "Provider-EU-1", "favorite": true},
+        {"id": "node-eu-2", "name": "EU-2", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}},
+        {"id": "node-tg", "name": "Telegram-Relay", "format": "telegram", "config": {"url": "tg://proxy?port=443&secret=000102030405060708090a0b0c0d0e0f&server=proxy.invalid"}}
+      ], "fetchOptions": {"refreshHours": "12", "userAgent": "ElarniFixture/1.0"}, "hiddenNodes": [
+        {"id": "node-hidden-ok", "name": "Hidden-EU", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+      ]},
+      {"id": "sub-local", "name": "Local Manual", "nodes": [
+        {"id": "node-local-1", "name": "Restricted-Primary", "format": "xrayProfile", "config": {"outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+      ]}
+    ],
+    "routes": [
+      {"id": "route-retained", "profile": {"ManagedSources": [
+        {"destination": "proxy", "id": "managed-media", "matchMode": "subdomains", "url": "https://lists.invalid/media.txt"},
+        {"destination": "dns", "id": "managed-dns", "matchMode": "exact", "url": "https://lists.invalid/dns.txt"}
+      ], "RouteOrder": "block-direct-proxy"}, "providerProfile": {"RouteOrder": "block-direct-proxy"}, "providerSubscriptionId": "sub-eligible", "enabled": true, "edited": true, "policy": {"version": 1, "rules": [
+        {"kind": "builtin", "action": "block"},
+        {"kind": "custom", "id": "rule-fixed-excl", "domains": ["domain:excluded.invalid"], "ips": [], "target": {"kind": "unavailable", "reason": "excluded"}},
+        {"kind": "custom", "id": "rule-fixed-ok", "domains": ["domain:ok.invalid"], "ips": ["198.51.100.0/24"], "target": {"kind": "server", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-1"}}},
+        {"kind": "custom", "id": "rule-grp-blocked", "domains": ["domain:manual.invalid"], "ips": [], "target": {"kind": "group", "groupId": "grp-manual-blocked"}},
+        {"kind": "custom", "id": "rule-grp-auto", "domains": ["domain:auto.invalid"], "ips": [], "target": {"kind": "group", "groupId": "grp-auto-partial"}},
+        {"kind": "custom", "id": "rule-grp-empty", "domains": ["domain:empty.invalid"], "ips": [], "target": {"kind": "group", "groupId": "grp-auto-empty-ref"}},
+        {"kind": "builtin", "action": "direct"},
+        {"kind": "managed", "sourceId": "managed-media", "target": {"kind": "unavailable", "reason": "excluded"}},
+        {"kind": "builtin", "action": "proxy"}
+      ]}},
+      {"id": "route-legacy-retained", "profile": {"RouteOrder": "block-proxy-direct"}, "enabled": false, "edited": false}
+    ],
+    "assignments": {"sub-eligible": "route-retained", "sub-local": "route-legacy-retained"},
+    "policyGroups": [
+      {"id": "grp-manual-blocked", "name": "Manual Blocked", "strategy": "select", "members": [{"id": "mem-mb-2", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-1"}}], "blockedReason": "excluded"},
+      {"id": "grp-manual-ok", "name": "Manual Kept", "strategy": "select", "members": [{"id": "mem-mk-1", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-1"}}], "selectedMemberId": "mem-mk-1"},
+      {"id": "grp-auto-partial", "name": "Auto Partial", "strategy": "url-test", "members": [{"id": "mem-ap-2", "server": {"subscriptionId": "sub-eligible", "nodeId": "node-eu-2"}}]},
+      {"id": "grp-auto-empty-ref", "name": "Auto Empty Ref", "strategy": "fallback", "members": [], "blockedReason": "excluded"}
+    ]
+  },
+  "forbiddenSentinels": [
+    "sub-hide-url", "SecretHideSubLabel", "secret-hide.invalid", "tok-hide-999",
+    "node-hide-1", "secret-hide-tag", "node-hide-hidden", "SecretHideHiddenLabel", "secret-hidden-tag",
+    "sub-node-hide", "NodeHideSubLabel", "node-hide.invalid", "tok-nh-888", "node-nh-1", "NodeHideServerLabel",
+    "sub-refresh-req", "RefreshReqSubLabel", "refresh-req.invalid", "tok-rr-777", "node-rr-1", "RefreshReqServerLabel",
+    "sub-unconfirmed", "UnconfirmedSubLabel", "unconfirmed.invalid", "tok-unc-666", "node-unc-1", "UnconfirmedServerLabel",
+    "route-excluded-prov", "SecretProviderRouteNote", "SecretProviderOriginalNote", "rule-only-excl-route", "secret-only.invalid",
+    "route-excluded-deriv", "SecretDerivativeRouteNote",
+    "grp-unused-empty", "UnusedSecretGroupLabel",
+    "mem-mb-1", "mem-mk-2", "mem-ap-1", "mem-ae-1", "mem-ae-2", "mem-ue-1", "mem-ue-2",
+    "hideURL", "sharingStatus", "confirmed", "derivedFromSubscriptionIds"
+  ],
+  "expectedExcluded": {
+    "totalExcludedSources": 4, "sharingDisabledSources": 2, "sharingRefreshRequiredSources": 1, "unconfirmedSources": 1,
+    "excludedNodes": 4, "excludedHiddenNodes": 1, "excludedRoutes": 2, "excludedAssignments": 2,
+    "unavailableTargets": 2, "removedGroupMembers": 7, "blockedManualGroups": 1,
+    "retainedEmptyGroups": 1, "droppedEmptyGroups": 1, "clearedSelection": true
+  },
+  "rejectCases": [
+    {"name": "unknown top-level field", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[],\"extra\":1}"},
+    {"name": "forged top-level capability", "json": "{\"version\":2,\"policyGroupImportVersion\":1,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "wrong version v1", "json": "{\"version\":1,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "float version", "json": "{\"version\":2.0,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "duplicate exact key", "json": "{\"version\":2,\"version\":2,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "case-folded duplicate key", "json": "{\"version\":2,\"Version\":2,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unicode-folded duplicate key", "json": "{\"version\":2,\"subscriptions\":[],\"\\u017fubscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "explicit null selectedNodeId", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[],\"selectedNodeId\":null}"},
+    {"name": "unknown field inside subscription", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[],\"hideURL\":false}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unknown field inside policy group", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[{\"id\":\"g-1\",\"name\":\"G\",\"strategy\":\"url-test\",\"members\":[{\"id\":\"m-1\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-1\"}}],\"unknown\":true}]}"},
+    {"name": "unknown field inside policy target", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\"},\"enabled\":true,\"edited\":false,\"policy\":{\"version\":1,\"rules\":[{\"kind\":\"builtin\",\"action\":\"block\"},{\"kind\":\"custom\",\"id\":\"c-1\",\"domains\":[\"domain:a.invalid\"],\"ips\":[],\"target\":{\"kind\":\"proxy\",\"extra\":1}},{\"kind\":\"builtin\",\"action\":\"direct\"},{\"kind\":\"builtin\",\"action\":\"proxy\"}]}}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "empty route profile", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "empty route providerProfile", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[]}],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\"},\"providerSubscriptionId\":\"sub-1\",\"providerProfile\":{},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unknown field with sentinel in retained profile", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\",\"Note\":\"LEAKED_PROFILE_SENTINEL\"},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unknown field with sentinel in retained providerProfile", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[]}],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\"},\"providerSubscriptionId\":\"sub-1\",\"providerProfile\":{\"RouteOrder\":\"block-proxy-direct\",\"Note\":\"LEAKED_PROVIDER_SENTINEL\"},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unknown top-level field in xray node config", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}],\"extraSecret\":\"LEAKED_NODE_TOP\"}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unknown field inside xray outbound", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"leaked\":\"LEAKED_OUTBOUND\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unknown field inside xray outbound settings", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"settings\":{\"leaked\":\"LEAKED_SETTINGS\"}}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unknown field inside xray streamSettings", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"streamSettings\":{\"leaked\":\"LEAKED_STREAM\"}}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "object sentinel in routing.rules[].domain", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}],\"routing\":{\"rules\":[{\"type\":\"field\",\"domain\":{\"leak\":\"tok-hide-999\"},\"outboundTag\":\"proxy\"}]}}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "array object sentinel in routing.rules[].domain", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}],\"routing\":{\"rules\":[{\"type\":\"field\",\"domain\":[{\"leak\":\"tok-hide-999\"}],\"outboundTag\":\"proxy\"}]}}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "object sentinel in inbounds[].settings.udp", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"inbounds\":[{\"protocol\":\"socks\",\"port\":1080,\"settings\":{\"udp\":{\"leak\":\"tok-hide-999\"}}}],\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "string sentinel in inbounds[].settings.udp", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"inbounds\":[{\"protocol\":\"socks\",\"port\":1080,\"settings\":{\"udp\":\"tok-hide-999\"}}],\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "object sentinel in xhttpSettings.h2Params", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\",\"streamSettings\":{\"network\":\"xhttp\",\"xhttpSettings\":{\"h2Params\":{\"leak\":\"tok-hide-999\"}}}}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "IPv6 zone-ID Happ DomesticDNSDomains", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\",\"DomesticDNSDomains\":[\"fe80::1%en0\"]},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "IPv6 zone-ID Happ DnsLookups resolver Domains", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\",\"DnsLookups\":{\"Version\":1,\"Resolvers\":[{\"Type\":\"DoU\",\"IP\":\"1.1.1.1\"},{\"Type\":\"DoU\",\"IP\":\"9.9.9.9\",\"Domains\":[\"fe80::1%en0\"]}]}},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "all-null Happ profile Name and LastUpdated", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"Name\":null,\"LastUpdated\":null},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "null outbound element in xray config", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[null]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "unrecognized outbound protocol in xray config", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"protocol\":\"unrecognized\"}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "empty telegram proxy query", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-tg\",\"name\":\"TG\",\"format\":\"telegram\",\"config\":{\"url\":\"tg://proxy?\"}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "mismatched subscription shareLink", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"url\":\"https://eligible.invalid/feed\",\"shareLink\":\"https://other.invalid/feed\",\"nodes\":[]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "invalid fetchOptions httpHost", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"url\":\"https://eligible.invalid/feed\",\"fetchOptions\":{\"httpHost\":\"bad/host\"},\"nodes\":[]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "IPv6 zone-ID policy matcher", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-direct-proxy\"},\"enabled\":true,\"edited\":false,\"policy\":{\"version\":1,\"rules\":[{\"kind\":\"builtin\",\"action\":\"block\"},{\"kind\":\"custom\",\"id\":\"c-1\",\"domains\":[],\"ips\":[\"fe80::1%en0\"],\"target\":{\"kind\":\"proxy\"}},{\"kind\":\"builtin\",\"action\":\"direct\"},{\"kind\":\"builtin\",\"action\":\"proxy\"}]}}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "IPv6 zone-ID Happ DirectIp", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\",\"DirectIp\":[\"fe80::1%en0\"]},\"enabled\":true,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "hidden node selectedNodeId", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[],\"hiddenNodes\":[{\"id\":\"n-hid\",\"name\":\"H\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[],\"selectedNodeId\":\"n-hid\"}"},
+    {"name": "hidden node fixed policy target", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[],\"hiddenNodes\":[{\"id\":\"n-hid\",\"name\":\"H\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-direct-proxy\"},\"enabled\":true,\"edited\":false,\"policy\":{\"version\":1,\"rules\":[{\"kind\":\"builtin\",\"action\":\"block\"},{\"kind\":\"custom\",\"id\":\"c-1\",\"domains\":[\"domain:a.invalid\"],\"ips\":[],\"target\":{\"kind\":\"server\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-hid\"}}},{\"kind\":\"builtin\",\"action\":\"direct\"},{\"kind\":\"builtin\",\"action\":\"proxy\"}]}}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "hidden node policy group member", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[],\"hiddenNodes\":[{\"id\":\"n-hid\",\"name\":\"H\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[{\"id\":\"g-1\",\"name\":\"G\",\"strategy\":\"url-test\",\"members\":[{\"id\":\"m-1\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-hid\"}}]}]}"},
+    {"name": "telegram node policy target", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-tg\",\"name\":\"TG\",\"format\":\"telegram\",\"config\":{\"url\":\"tg://proxy?server=proxy.invalid&port=443&secret=000102030405060708090a0b0c0d0e0f\"}}]}],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-direct-proxy\"},\"enabled\":true,\"edited\":false,\"policy\":{\"version\":1,\"rules\":[{\"kind\":\"builtin\",\"action\":\"block\"},{\"kind\":\"custom\",\"id\":\"c-1\",\"domains\":[\"domain:a.invalid\"],\"ips\":[],\"target\":{\"kind\":\"server\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-tg\"}}},{\"kind\":\"builtin\",\"action\":\"direct\"},{\"kind\":\"builtin\",\"action\":\"proxy\"}]}}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "duplicate subscription ID", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"A\",\"nodes\":[]},{\"id\":\"sub-1\",\"name\":\"B\",\"nodes\":[]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "duplicate node ID across visible and hidden", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"A\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}],\"hiddenNodes\":[{\"id\":\"n-1\",\"name\":\"H\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "duplicate route ID", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\"},\"enabled\":true,\"edited\":false},{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\"},\"enabled\":false,\"edited\":false}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "duplicate policy group ID", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[{\"id\":\"g-1\",\"name\":\"G1\",\"strategy\":\"url-test\",\"members\":[{\"id\":\"m-1\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-1\"}}]},{\"id\":\"g-1\",\"name\":\"G2\",\"strategy\":\"fallback\",\"members\":[{\"id\":\"m-2\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-1\"}}]}]}"},
+    {"name": "duplicate group member ID", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N1\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}},{\"id\":\"n-2\",\"name\":\"N2\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[{\"id\":\"g-1\",\"name\":\"G\",\"strategy\":\"url-test\",\"members\":[{\"id\":\"m-1\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-1\"}},{\"id\":\"m-1\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-2\"}}]}]}"},
+    {"name": "duplicate custom rule ID", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-direct-proxy\"},\"enabled\":true,\"edited\":false,\"policy\":{\"version\":1,\"rules\":[{\"kind\":\"builtin\",\"action\":\"block\"},{\"kind\":\"custom\",\"id\":\"c-1\",\"domains\":[\"domain:a.invalid\"],\"ips\":[],\"target\":{\"kind\":\"proxy\"}},{\"kind\":\"custom\",\"id\":\"c-1\",\"domains\":[\"domain:b.invalid\"],\"ips\":[],\"target\":{\"kind\":\"direct\"}},{\"kind\":\"builtin\",\"action\":\"direct\"},{\"kind\":\"builtin\",\"action\":\"proxy\"}]}}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "missing source reference in policy target", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-direct-proxy\"},\"enabled\":true,\"edited\":false,\"policy\":{\"version\":1,\"rules\":[{\"kind\":\"builtin\",\"action\":\"block\"},{\"kind\":\"custom\",\"id\":\"c-1\",\"domains\":[\"domain:a.invalid\"],\"ips\":[],\"target\":{\"kind\":\"server\",\"server\":{\"subscriptionId\":\"missing-sub\",\"nodeId\":\"missing-node\"}}},{\"kind\":\"builtin\",\"action\":\"direct\"},{\"kind\":\"builtin\",\"action\":\"proxy\"}]}}],\"assignments\":{},\"policyGroups\":[]}"},
+    {"name": "missing source reference in assignment", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-proxy-direct\"},\"enabled\":true,\"edited\":false}],\"assignments\":{\"missing-sub\":\"r-1\"},\"policyGroups\":[]}"},
+    {"name": "unused empty policy group", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[],\"assignments\":{},\"policyGroups\":[{\"id\":\"g-empty\",\"name\":\"Empty\",\"strategy\":\"url-test\",\"members\":[],\"blockedReason\":\"excluded\"}]}"},
+    {"name": "manual group with both selectedMemberId and blockedReason", "json": "{\"version\":2,\"subscriptions\":[{\"id\":\"sub-1\",\"name\":\"S\",\"nodes\":[{\"id\":\"n-1\",\"name\":\"N\",\"format\":\"xrayProfile\",\"config\":{\"outbounds\":[{\"protocol\":\"freedom\",\"tag\":\"proxy\"}]}}]}],\"routes\":[],\"assignments\":{},\"policyGroups\":[{\"id\":\"g-1\",\"name\":\"G\",\"strategy\":\"select\",\"members\":[{\"id\":\"m-1\",\"server\":{\"subscriptionId\":\"sub-1\",\"nodeId\":\"n-1\"}}],\"selectedMemberId\":\"m-1\",\"blockedReason\":\"excluded\"}]}"},
+    {"name": "DNS managed source in routing policy", "json": "{\"version\":2,\"subscriptions\":[],\"routes\":[{\"id\":\"r-1\",\"profile\":{\"RouteOrder\":\"block-direct-proxy\",\"ManagedSources\":[{\"id\":\"dns-only\",\"url\":\"https://lists.invalid/dns.txt\",\"destination\":\"dns\",\"matchMode\":\"exact\"}]},\"enabled\":true,\"edited\":false,\"policy\":{\"version\":1,\"rules\":[{\"kind\":\"builtin\",\"action\":\"block\"},{\"kind\":\"managed\",\"sourceId\":\"dns-only\",\"target\":{\"kind\":\"proxy\"}},{\"kind\":\"builtin\",\"action\":\"direct\"},{\"kind\":\"builtin\",\"action\":\"proxy\"}]}}],\"assignments\":{},\"policyGroups\":[]}"}
+  ]
+}

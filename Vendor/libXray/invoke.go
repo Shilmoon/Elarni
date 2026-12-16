@@ -343,6 +343,9 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		return invokeReserveProbeStart(request.Payload)
 	case LibXrayMethodReleaseProbeStart:
 		return invokeReleaseProbeStart(request.Payload)
+	case LibXrayMethodSanitizeCatalogBackupV2, LibXrayMethodSealCatalogBackupV2,
+		LibXrayMethodOpenCatalogBackupV2, LibXrayMethodValidateCatalogBackupV2:
+		return invokeCatalogBackupV2(request.Method, request.Payload)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}
@@ -506,6 +509,27 @@ func encodeInvokeResponse(data any, err error) string {
 	if err != nil {
 		return `{"success":false,"data":null,"error":"failed to encode response"}`
 	}
+	if len(raw) > maxInvokeJSONBytes {
+		return encodeInvokeFailure(invokeJSONSizeLimitMessage("response"))
+	}
+	return string(raw)
+}
+
+func encodeInvokeResponseNoEscape(data any, err error) string {
+	response := invokeResponse{Data: data}
+	if err != nil {
+		response.Success = false
+		response.Err = err.Error()
+	} else {
+		response.Success = true
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(&response); err != nil {
+		return `{"success":false,"data":null,"error":"failed to encode response"}`
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
 	if len(raw) > maxInvokeJSONBytes {
 		return encodeInvokeFailure(invokeJSONSizeLimitMessage("response"))
 	}
@@ -894,7 +918,11 @@ func isStrictPolicyMethod(method LibXrayMethod) bool {
 		LibXrayMethodSelectPolicyMember,
 		LibXrayMethodReloadRoutingWithPolicy,
 		LibXrayMethodReserveProbeStart,
-		LibXrayMethodReleaseProbeStart:
+		LibXrayMethodReleaseProbeStart,
+		LibXrayMethodSanitizeCatalogBackupV2,
+		LibXrayMethodSealCatalogBackupV2,
+		LibXrayMethodOpenCatalogBackupV2,
+		LibXrayMethodValidateCatalogBackupV2:
 		return true
 	default:
 		return false
@@ -918,6 +946,14 @@ func decodeInvokeMethodSpan(valSlice []byte) (LibXrayMethod, bool) {
 		return LibXrayMethodReserveProbeStart, true
 	case bytes.Equal(valSlice, []byte(`"releaseProbeStart"`)):
 		return LibXrayMethodReleaseProbeStart, true
+	case bytes.Equal(valSlice, []byte(`"sanitizeCatalogBackupV2"`)):
+		return LibXrayMethodSanitizeCatalogBackupV2, true
+	case bytes.Equal(valSlice, []byte(`"sealCatalogBackupV2"`)):
+		return LibXrayMethodSealCatalogBackupV2, true
+	case bytes.Equal(valSlice, []byte(`"openCatalogBackupV2"`)):
+		return LibXrayMethodOpenCatalogBackupV2, true
+	case bytes.Equal(valSlice, []byte(`"validateCatalogBackupV2"`)):
+		return LibXrayMethodValidateCatalogBackupV2, true
 	case bytes.Equal(valSlice, []byte(`"runXrayFromJson"`)):
 		return LibXrayMethodRunXrayFromJson, true
 	case bytes.Equal(valSlice, []byte(`"importClientProfiles"`)):
@@ -1783,6 +1819,159 @@ func invokeReleaseProbeStart(payload json.RawMessage) string {
 		return encodeInvokeResponse(nil, err)
 	}
 	return encodeInvokeResponse(&res, nil)
+}
+
+func sanitizeBackupInvokeErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, share.ErrInvalidBackupPassword):
+		return share.ErrInvalidBackupPassword
+	case errors.Is(err, share.ErrUnsupportedPolicyGroupImport):
+		return share.ErrUnsupportedPolicyGroupImport
+	case errors.Is(err, share.ErrInvalidElarniGroups):
+		return share.ErrInvalidElarniGroups
+	case err.Error() == "backup_failed":
+		return errors.New("backup_failed")
+	default:
+		return share.ErrInvalidBackup
+	}
+}
+
+func invokeCatalogBackupV2(method LibXrayMethod, payload json.RawMessage) string {
+	trimmed := bytes.TrimSpace(payload)
+	var (
+		catalogSpan                  json.RawMessage
+		text, password               string
+		hasCatalog, hasText, hasPass bool
+		remapIDs                     bool
+		opts                         share.BackupOptions
+	)
+	scanString := func(pos, limit int, dst *string) (int, error) {
+		if trimmed[pos] != '"' {
+			return pos, share.ErrInvalidBackup
+		}
+		s, e, exceeded, err := scanJSONValueSpan(trimmed, pos, limit)
+		if err != nil || exceeded || json.Unmarshal(trimmed[s:e], dst) != nil {
+			return pos, share.ErrInvalidBackup
+		}
+		return e, nil
+	}
+	scanBool := func(pos int, dst *bool) (int, error) {
+		s, e, _, err := scanJSONValueSpan(trimmed, pos, 8)
+		if err != nil || (string(trimmed[s:e]) != "true" && string(trimmed[s:e]) != "false") {
+			return pos, share.ErrInvalidBackup
+		}
+		*dst = trimmed[s] == 't'
+		return e, nil
+	}
+	err := scanStrictJSONObject(trimmed, string(method), share.ErrInvalidBackup, share.ErrInvalidBackup,
+		func(key string, pos int) (int, error) {
+			switch key {
+			case "catalog":
+				if method == LibXrayMethodOpenCatalogBackupV2 || trimmed[pos] != '{' {
+					return pos, share.ErrInvalidBackup
+				}
+				s, e, exceeded, err := scanJSONValueSpan(trimmed, pos, 8*1024*1024)
+				if err != nil || exceeded {
+					return pos, share.ErrInvalidBackup
+				}
+				catalogSpan, hasCatalog = trimmed[s:e], true
+				return e, nil
+			case "text":
+				if method != LibXrayMethodOpenCatalogBackupV2 {
+					return pos, share.ErrInvalidBackup
+				}
+				hasText = true
+				return scanString(pos, 13*1024*1024, &text)
+			case "password":
+				if method != LibXrayMethodSealCatalogBackupV2 && method != LibXrayMethodOpenCatalogBackupV2 {
+					return pos, share.ErrInvalidBackup
+				}
+				hasPass = true
+				return scanString(pos, 8192, &password)
+			case "remapIds":
+				if method != LibXrayMethodOpenCatalogBackupV2 && method != LibXrayMethodValidateCatalogBackupV2 {
+					return pos, share.ErrInvalidBackup
+				}
+				return scanBool(pos, &remapIDs)
+			case "policyGroupImportVersion":
+				s, e, exceeded, err := scanJSONValueSpan(trimmed, pos, 32)
+				if err != nil || exceeded {
+					return pos, share.ErrInvalidBackup
+				}
+				ver, ok := parseStrictIntToken(string(trimmed[s:e]))
+				if !ok {
+					return pos, share.ErrInvalidBackup
+				}
+				if ver != share.PolicyGroupImportDisabled && ver != share.PolicyGroupImportV1 {
+					return pos, fmt.Errorf("%w: %d", share.ErrUnsupportedPolicyGroupImport, ver)
+				}
+				opts.PolicyGroupImportVersion = int(ver)
+				return e, nil
+			default:
+				return pos, share.ErrInvalidBackup
+			}
+		})
+	if err != nil {
+		return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
+	}
+	replyV2 := func(cat *share.CatalogBackupV2) string {
+		if !remapIDs {
+			return encodeInvokeResponseNoEscape(map[string]any{"version": 2, "catalog": cat}, nil)
+		}
+		restored, err := share.RemapCatalogBackupV2(cat, opts, nil)
+		if err != nil {
+			return encodeInvokeResponseNoEscape(nil, sanitizeBackupInvokeErr(err))
+		}
+		return encodeInvokeResponseNoEscape(map[string]any{"version": 2, "catalog": restored.Catalog, "remap": restored.Remap, "repair": restored.Repair}, nil)
+	}
+	switch method {
+	case LibXrayMethodSanitizeCatalogBackupV2:
+		if !hasCatalog {
+			return encodeInvokeResponseNoEscape(nil, share.ErrInvalidBackup)
+		}
+		res, err := share.SanitizeCatalogBackupV2(catalogSpan, opts)
+		if err != nil {
+			return encodeInvokeResponseNoEscape(nil, sanitizeBackupInvokeErr(err))
+		}
+		return encodeInvokeResponseNoEscape(map[string]any{"version": 2, "catalog": res.Catalog, "excluded": res.Excluded}, nil)
+	case LibXrayMethodSealCatalogBackupV2:
+		if !hasCatalog || !hasPass {
+			return encodeInvokeResponseNoEscape(nil, share.ErrInvalidBackup)
+		}
+		res, err := share.ExportCatalogBackupV2(catalogSpan, password, opts)
+		if err != nil {
+			return encodeInvokeResponseNoEscape(nil, sanitizeBackupInvokeErr(err))
+		}
+		return encodeInvokeResponseNoEscape(res, nil)
+	case LibXrayMethodOpenCatalogBackupV2:
+		if !hasText || !hasPass {
+			return encodeInvokeResponse(nil, share.ErrInvalidBackup)
+		}
+		opened, err := share.OpenCatalogBackupAny(text, password, opts)
+		if err != nil {
+			return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
+		}
+		if opened.Version == 1 {
+			if remapIDs {
+				return encodeInvokeResponse(nil, share.ErrInvalidBackup)
+			}
+			return encodeInvokeResponse(map[string]any{"version": 1, "catalog": opened.V1}, nil)
+		}
+		return replyV2(opened.V2)
+	case LibXrayMethodValidateCatalogBackupV2:
+		if !hasCatalog {
+			return encodeInvokeResponse(nil, share.ErrInvalidBackup)
+		}
+		validated, err := share.ValidateCatalogBackupV2(catalogSpan, opts)
+		if err != nil {
+			return encodeInvokeResponse(nil, sanitizeBackupInvokeErr(err))
+		}
+		return replyV2(validated)
+	default:
+		return encodeInvokeResponse(nil, share.ErrInvalidBackup)
+	}
 }
 
 // decodeReloadRoutingWithPolicyPayload strictly decodes reloadRoutingWithPolicy's closed payload

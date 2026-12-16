@@ -366,6 +366,27 @@ pub unsafe extern "C" fn elarni_request(
 }
 
 fn execute(request: &[u8]) -> (ElarniStatus, Value) {
+    if let Some((os, oe)) = find_json_field_span(request, "operation")
+        && let Ok(op) = serde_json::from_slice::<String>(&request[os..oe])
+        && matches!(
+            op.as_str(),
+            "sanitizeCatalogBackupV2" | "validateCatalogBackupV2"
+        )
+        && let Some((vs, ve)) = find_json_field_span(request, "schemaVersion")
+        && let Ok(ver) = serde_json::from_slice::<u32>(&request[vs..ve])
+    {
+        if !(ELARNI_SCHEMA_MIN..=ELARNI_SCHEMA_MAX).contains(&ver) {
+            return (
+                ELARNI_STATUS_UNSUPPORTED_VERSION,
+                json!({
+                    "error": "unsupported schema version",
+                    "schemaMin": ELARNI_SCHEMA_MIN,
+                    "schemaMax": ELARNI_SCHEMA_MAX
+                }),
+            );
+        }
+        return handle_backup_v2_operation(request, &op);
+    }
     let envelope: RequestEnvelope = match serde_json::from_slice(request) {
         Ok(envelope) => envelope,
         Err(_) => {
@@ -839,10 +860,288 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(error) => policy_error_response(error),
             }
         }
+        "sanitizeCatalogBackupV2" | "validateCatalogBackupV2" => {
+            handle_backup_v2_operation(request, &envelope.operation)
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
         ),
+    }
+}
+
+fn skip_ws(raw: &[u8], mut p: usize) -> usize {
+    while p < raw.len() && matches!(raw[p], b' ' | b'\t' | b'\r' | b'\n') {
+        p += 1;
+    }
+    p
+}
+
+fn scan_str(raw: &[u8], mut p: usize) -> Option<usize> {
+    if raw.get(p) != Some(&b'"') {
+        return None;
+    }
+    p += 1;
+    while let Some(&b) = raw.get(p) {
+        match b {
+            b'"' => return Some(p + 1),
+            b'\\' => p += 2,
+            0..=0x1f => return None,
+            _ => p += 1,
+        }
+    }
+    None
+}
+
+fn scan_val(raw: &[u8], start: usize) -> Option<usize> {
+    let mut p = skip_ws(raw, start);
+    let mut stack: Vec<u8> = Vec::new();
+    loop {
+        match *raw.get(p)? {
+            b'"' => {
+                p = scan_str(raw, p)?;
+            }
+            b'{' => {
+                p = skip_ws(raw, p + 1);
+                if raw.get(p) == Some(&b'}') {
+                    p += 1;
+                } else {
+                    stack.push(b'}');
+                    p = skip_ws(raw, scan_str(raw, p)?);
+                    if raw.get(p) != Some(&b':') {
+                        return None;
+                    }
+                    p = skip_ws(raw, p + 1);
+                    continue;
+                }
+            }
+            b'[' => {
+                p = skip_ws(raw, p + 1);
+                if raw.get(p) == Some(&b']') {
+                    p += 1;
+                } else {
+                    stack.push(b']');
+                    continue;
+                }
+            }
+            b'}' | b']' | b',' | b':' => return None,
+            _ => {
+                let mut q = p;
+                while q < raw.len()
+                    && !matches!(
+                        raw[q],
+                        b' ' | b'\t'
+                            | b'\r'
+                            | b'\n'
+                            | b','
+                            | b'}'
+                            | b']'
+                            | b':'
+                            | b'"'
+                            | b'{'
+                            | b'['
+                    )
+                {
+                    q += 1;
+                }
+                if q == p {
+                    return None;
+                }
+                p = q;
+            }
+        }
+        loop {
+            let Some(&close) = stack.last() else {
+                return Some(p);
+            };
+            p = skip_ws(raw, p);
+            match *raw.get(p)? {
+                b',' => {
+                    p = skip_ws(raw, p + 1);
+                    if close == b'}' {
+                        p = skip_ws(raw, scan_str(raw, p)?);
+                        if raw.get(p) != Some(&b':') {
+                            return None;
+                        }
+                        p = skip_ws(raw, p + 1);
+                    }
+                    break;
+                }
+                b if b == close => {
+                    stack.pop();
+                    p += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn find_json_field_span(raw: &[u8], target: &str) -> Option<(usize, usize)> {
+    let mut p = skip_ws(raw, 0);
+    if raw.get(p) != Some(&b'{') {
+        return None;
+    }
+    p = skip_ws(raw, p + 1);
+    if raw.get(p) == Some(&b'}') {
+        return None;
+    }
+    loop {
+        let ke = scan_str(raw, p)?;
+        let key: String = serde_json::from_slice(&raw[p..ke]).ok()?;
+        p = skip_ws(raw, ke);
+        if raw.get(p) != Some(&b':') {
+            return None;
+        }
+        let vs = skip_ws(raw, p + 1);
+        let ve = scan_val(raw, vs)?;
+        if key == target {
+            return Some((vs, ve));
+        }
+        p = skip_ws(raw, ve);
+        match *raw.get(p)? {
+            b',' => p = skip_ws(raw, p + 1),
+            b'}' => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn max_json_field_len(raw: &[u8], target: &str) -> Option<usize> {
+    let mut p = skip_ws(raw, 0);
+    if raw.get(p) != Some(&b'{') {
+        return None;
+    }
+    p = skip_ws(raw, p + 1);
+    if raw.get(p) == Some(&b'}') {
+        return None;
+    }
+    let mut max_len: Option<usize> = None;
+    loop {
+        let ke = scan_str(raw, p)?;
+        let key: String = serde_json::from_slice(&raw[p..ke]).ok()?;
+        p = skip_ws(raw, ke);
+        if raw.get(p) != Some(&b':') {
+            return None;
+        }
+        let vs = skip_ws(raw, p + 1);
+        let ve = scan_val(raw, vs)?;
+        if key == target {
+            let len = ve - vs;
+            max_len = Some(max_len.map_or(len, |cur| cur.max(len)));
+        }
+        p = skip_ws(raw, ve);
+        match *raw.get(p)? {
+            b',' => p = skip_ws(raw, p + 1),
+            b'}' => return max_len,
+            _ => return None,
+        }
+    }
+}
+
+fn raw_payload_catalog_len(raw_request: &[u8]) -> Option<usize> {
+    let (ps, pe) = find_json_field_span(raw_request, "payload")?;
+    max_json_field_len(&raw_request[ps..pe], "catalog")
+}
+
+fn handle_backup_v2_operation(raw_request: &[u8], operation: &str) -> (ElarniStatus, Value) {
+    let max_bytes = crate::policy_references::MAX_BACKUP_BYTES;
+    if raw_request.len() > max_bytes.saturating_add(4096) {
+        return policy_error_response(crate::policy::PolicyError::LimitExceeded {
+            field: "backupBytes",
+            actual: raw_request.len(),
+            max: max_bytes,
+        });
+    }
+    if let Some(raw_cat_len) = raw_payload_catalog_len(raw_request)
+        && raw_cat_len > max_bytes
+    {
+        return policy_error_response(crate::policy::PolicyError::LimitExceeded {
+            field: "backupBytes",
+            actual: raw_cat_len,
+            max: max_bytes,
+        });
+    }
+    let Ok(raw_unique) = serde_json::from_slice::<crate::policy::UniqueJsonValue>(raw_request)
+    else {
+        return policy_invalid_response("invalid backup v2 payload");
+    };
+    if crate::policy_manifest::has_duplicate_folded_keys(&raw_unique.0) {
+        return policy_invalid_response("invalid backup v2 payload");
+    }
+    if let Some(cat) = raw_unique.0.get("payload").and_then(|p| p.get("catalog"))
+        && serde_json::to_vec(cat).is_ok_and(|b| b.len() > max_bytes)
+    {
+        return policy_error_response(crate::policy::PolicyError::LimitExceeded {
+            field: "backupBytes",
+            actual: max_bytes + 1,
+            max: max_bytes,
+        });
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct RawPayload<C> {
+        catalog: C,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        policy_group_import_version: Option<u32>,
+    }
+    struct Payload<C>(RawPayload<C>);
+    impl<'de, C: Deserialize<'de>> Deserialize<'de> for Payload<C> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::policy::deserialize_object(d).map(Self)
+        }
+    }
+    if operation == "sanitizeCatalogBackupV2" {
+        let Ok(typed) = serde_json::from_slice::<
+            TypedRequestEnvelope<Payload<crate::policy_references::BackupExportCatalogV2>>,
+        >(raw_request) else {
+            return policy_invalid_response("invalid backup v2 payload");
+        };
+        return match crate::policy_references::sanitize_backup_catalog_v2(
+            &typed.payload.0.catalog,
+            typed.payload.0.policy_group_import_version.unwrap_or(0),
+        ) {
+            Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+            Err(error) => policy_error_response(error),
+        };
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct RawValidatePayload {
+        catalog: crate::policy_references::BackupCatalogV2,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        policy_group_import_version: Option<u32>,
+        #[serde(default)]
+        remap_ids: bool,
+    }
+    struct ValidatePayload(RawValidatePayload);
+    impl<'de> Deserialize<'de> for ValidatePayload {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::policy::deserialize_object(d).map(Self)
+        }
+    }
+    let Ok(typed) = serde_json::from_slice::<TypedRequestEnvelope<ValidatePayload>>(raw_request)
+    else {
+        return policy_invalid_response("invalid backup v2 payload");
+    };
+    let cap = typed.payload.0.policy_group_import_version.unwrap_or(0);
+    if typed.payload.0.remap_ids {
+        match crate::policy_references::remap_backup_catalog_v2_fresh(&typed.payload.0.catalog, cap)
+        {
+            Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+            Err(error) => policy_error_response(error),
+        }
+    } else {
+        match crate::policy_references::validate_backup_catalog_v2(&typed.payload.0.catalog, cap) {
+            Ok(catalog) => (
+                ELARNI_STATUS_OK,
+                json!({
+                    "version": crate::policy_references::CATALOG_BACKUP_V2_VERSION,
+                    "catalog": catalog,
+                }),
+            ),
+            Err(error) => policy_error_response(error),
+        }
     }
 }
 

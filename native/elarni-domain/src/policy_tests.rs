@@ -12012,3 +12012,522 @@ mod pr09_policy_manifest_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod backup_v2_tests {
+    use std::collections::BTreeSet;
+
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    use crate::ffi::{
+        ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
+        ElarniBuffer, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+    };
+    use crate::policy::{
+        PolicyError, PolicyGroupStrategy, PolicyRule, PolicyTarget, UnavailableReason,
+    };
+    use crate::policy_references::{
+        BackupCatalogV2, BackupExclusionCounts, BackupRepairSummary, parse_and_sanitize_backup_v2,
+        parse_backup_catalog_v2, remap_backup_catalog_v2_fresh,
+    };
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Fixture {
+        export_input: Value,
+        expected_normalized: Value,
+        forbidden_sentinels: Vec<String>,
+        expected_excluded: BackupExclusionCounts,
+        reject_cases: Vec<RejectCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct RejectCase {
+        name: String,
+        json: String,
+    }
+
+    fn load_fixture() -> Fixture {
+        serde_json::from_str(include_str!("../tests/fixtures/policy_backup.json"))
+            .expect("valid policy_backup.json")
+    }
+
+    fn ffi_call_raw(raw: &[u8]) -> (u32, Value) {
+        let handle = elarni_handle_new();
+        let mut out = ElarniBuffer::default();
+        let status = unsafe { elarni_request(handle, raw.as_ptr(), raw.len(), &mut out) };
+        let body = if out.data.is_null() {
+            Value::Null
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts(out.data, out.len) };
+            let v = serde_json::from_slice(bytes).unwrap_or(Value::Null);
+            unsafe { elarni_buffer_free(out) };
+            v
+        };
+        unsafe { elarni_handle_free(handle) };
+        (status, body)
+    }
+
+    fn collect_ids(c: &BackupCatalogV2) -> BTreeSet<String> {
+        let mut ids = BTreeSet::new();
+        for s in &c.subscriptions {
+            ids.insert(s.id.clone());
+            for n in s.nodes.iter().chain(&s.hidden_nodes) {
+                ids.insert(n.id.clone());
+            }
+        }
+        for r in &c.routes {
+            ids.insert(r.id.clone());
+            for rule in r.policy.iter().flat_map(|p| &p.rules) {
+                if let PolicyRule::Custom { id, .. } = rule {
+                    ids.insert(id.clone());
+                }
+            }
+        }
+        for g in &c.policy_groups {
+            ids.insert(g.id.clone());
+            for m in &g.members {
+                ids.insert(m.id.clone());
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn golden_fixture_sanitize_sentinels_reject_cases_and_remap() {
+        let f = load_fixture();
+        let raw_export = serde_json::to_vec(&f.export_input).unwrap();
+        let sanitized = parse_and_sanitize_backup_v2(&raw_export, 0).expect("sanitize fixture");
+        assert_eq!(sanitized.excluded, f.expected_excluded);
+
+        // Serialized normalized catalog contains ZERO forbidden sentinels and normalized group name.
+        let serialized = serde_json::to_string(&sanitized.catalog).unwrap();
+        for sentinel in &f.forbidden_sentinels {
+            assert!(
+                !serialized.contains(sentinel),
+                "serialized catalog leaked sentinel {sentinel}"
+            );
+        }
+        assert!(
+            serialized.contains("\"Manual Blocked\"") && !serialized.contains("  Manual Blocked  ")
+        );
+        assert!(!serialized.contains("totalExcludedSources"));
+        // Cross-language byte-for-byte parity: Rust normalized catalog matches the exact raw
+        // expectedNormalized compact bytes in policy_backup.json (3,281 bytes, identical to Go).
+        assert_eq!(
+            serde_json::to_value(&sanitized.catalog).unwrap(),
+            f.expected_normalized
+        );
+        let raw_fixture_text = include_str!("../tests/fixtures/policy_backup.json");
+        let start = raw_fixture_text.find("\"expectedNormalized\":").unwrap()
+            + "\"expectedNormalized\":".len();
+        let after = &raw_fixture_text[start..];
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut started = false;
+        let mut raw_expected_compact = String::new();
+        for ch in after.chars() {
+            if !started {
+                if ch.is_ascii_whitespace() {
+                    continue;
+                }
+                started = true;
+            }
+            if in_str {
+                raw_expected_compact.push(ch);
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+            } else if !ch.is_ascii_whitespace() {
+                raw_expected_compact.push(ch);
+                match ch {
+                    '"' => in_str = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            serialized, raw_expected_compact,
+            "Rust normalized bytes drifted from expectedNormalized exact bytes"
+        );
+        assert_eq!(
+            serialized.len(),
+            3281,
+            "Rust normalized byte count drifted from Go parity: {serialized}"
+        );
+        assert!(
+            !serialized.contains(r"\u0026")
+                && serialized.contains("tg://proxy?port=443&secret=000102030405060708090a0b0c0d0e0f&server=proxy.invalid")
+        );
+
+        // Redacted Debug leaks zero sentinels or URLs.
+        let dbg = format!("{sanitized:?} {:?}", sanitized.catalog.subscriptions);
+        for s in [
+            "sub-eligible",
+            "eligible.invalid",
+            "node-eu-1",
+            "SecretHideSubLabel",
+        ] {
+            assert!(!dbg.contains(s), "Debug leaked {s}: {dbg}");
+        }
+
+        // Verify restricted member across 5 groups: blocked manual, kept manual, partial auto, retained empty, dropped empty.
+        let cat = &sanitized.catalog;
+        assert_eq!(
+            (
+                cat.subscriptions.len(),
+                cat.routes.len(),
+                cat.policy_groups.len(),
+                cat.assignments.len()
+            ),
+            (2, 2, 4, 2)
+        );
+        assert_eq!(cat.selected_node_id, None);
+        assert_eq!(cat.subscriptions[0].hidden_nodes.len(), 1);
+        let grp = |id: &str| cat.policy_groups.iter().find(|g| g.id == id).unwrap();
+        assert_eq!(grp("grp-manual-blocked").selected_member_id, None);
+        assert_eq!(
+            grp("grp-manual-blocked").blocked_reason,
+            Some(UnavailableReason::Excluded)
+        );
+        assert_eq!(grp("grp-manual-blocked").members.len(), 1);
+        assert_eq!(
+            grp("grp-manual-ok").selected_member_id.as_deref(),
+            Some("mem-mk-1")
+        );
+        assert_eq!(grp("grp-manual-ok").blocked_reason, None);
+        assert_eq!(grp("grp-auto-partial").members.len(), 1);
+        assert_eq!(grp("grp-auto-empty-ref").members.len(), 0);
+        assert_eq!(
+            grp("grp-auto-empty-ref").blocked_reason,
+            Some(UnavailableReason::Excluded)
+        );
+
+        // Pass-1/Pass-2 restore remapping: disjoint fresh IDs, rewritten refs, blocked manual choice, no name-based recovery.
+        let mut with_sel = cat.clone();
+        with_sel.selected_node_id = Some("node-eu-1".into());
+        let restored = remap_backup_catalog_v2_fresh(&with_sel, 0).expect("remap backup");
+        assert_eq!(
+            restored.repair,
+            BackupRepairSummary {
+                unavailable_targets: 2,
+                blocked_manual_groups: 1,
+                empty_groups: 1
+            }
+        );
+        let (orig_ids, new_ids) = (collect_ids(&with_sel), collect_ids(&restored.catalog));
+        assert_eq!(orig_ids.len(), new_ids.len());
+        assert!(
+            orig_ids.is_disjoint(&new_ids),
+            "remapped IDs collided with original IDs"
+        );
+        assert_eq!(
+            restored.catalog.selected_node_id.as_deref(),
+            Some(restored.remap.nodes["node-eu-1"].as_str())
+        );
+        assert_eq!(
+            restored
+                .catalog
+                .assignments
+                .get(&restored.remap.subscriptions["sub-eligible"]),
+            Some(&restored.remap.routes["route-retained"])
+        );
+        assert_eq!(
+            restored.catalog.routes[0]
+                .provider_subscription_id
+                .as_deref(),
+            Some(restored.remap.subscriptions["sub-eligible"].as_str())
+        );
+        let remapped_blocked = restored
+            .catalog
+            .policy_groups
+            .iter()
+            .find(|g| g.id == restored.remap.policy_groups["grp-manual-blocked"])
+            .unwrap();
+        assert_eq!(remapped_blocked.strategy, PolicyGroupStrategy::Select);
+        assert_eq!(remapped_blocked.selected_member_id, None);
+        assert_eq!(
+            remapped_blocked.blocked_reason,
+            Some(UnavailableReason::Excluded)
+        );
+        let unavail = restored.catalog.routes[0]
+            .policy
+            .as_ref()
+            .unwrap()
+            .rules
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.target(),
+                    Some(PolicyTarget::Unavailable {
+                        reason: UnavailableReason::Excluded
+                    })
+                )
+            })
+            .count();
+        assert_eq!(
+            unavail, 2,
+            "unavailable targets must not recover via same-name local node"
+        );
+
+        // All reject cases in golden fixture must fail closed.
+        for tc in &f.reject_cases {
+            assert!(
+                parse_backup_catalog_v2(tc.json.as_bytes(), 0).is_err(),
+                "parse_backup_catalog_v2 unexpectedly accepted {}",
+                tc.name
+            );
+            if !matches!(
+                tc.name.as_str(),
+                "unknown field inside subscription"
+                    | "mismatched subscription shareLink"
+                    | "invalid fetchOptions httpHost"
+                    | "unused empty policy group"
+            ) {
+                assert!(
+                    parse_and_sanitize_backup_v2(tc.json.as_bytes(), 0).is_err(),
+                    "parse_and_sanitize_backup_v2 unexpectedly accepted {}",
+                    tc.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn capability_gating_oversized_and_ffi_contracts() {
+        let socks = json!({"tag": "one", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1080}]}});
+        let auto_cfg = json!({
+            "outbounds": [socks, {"tag": "AUTO", "protocol": "blackhole", "settings": {}}],
+            "elarniGroups": [{"name": "AUTO", "type": "url-test", "options": ["one"], "intervalSeconds": 300, "toleranceMs": 50}]
+        });
+        let forged_cfg = json!({
+            "policyGroupImportVersion": 1,
+            "outbounds": [socks, {"tag": "AUTO", "protocol": "blackhole", "settings": {}}],
+            "elarniGroups": [{"name": "AUTO", "type": "url-test", "options": ["one"], "intervalSeconds": 300, "toleranceMs": 50}]
+        });
+        let wrap = |cfg: &Value, hidden: bool| {
+            let node = json!({"id": "n1", "name": "N", "format": "xrayProfile", "config": cfg});
+            if hidden {
+                json!({"version": 2, "subscriptions": [{"id": "s1", "name": "S", "nodes": [], "hiddenNodes": [node]}], "routes": [], "assignments": {}, "policyGroups": []})
+            } else {
+                json!({"version": 2, "subscriptions": [{"id": "s1", "name": "S", "nodes": [node]}], "routes": [], "assignments": {}, "policyGroups": []})
+            }
+        };
+        let vis_auto = serde_json::to_vec(&wrap(&auto_cfg, false)).unwrap();
+        let hid_auto = serde_json::to_vec(&wrap(&auto_cfg, true)).unwrap();
+        let forged = serde_json::to_vec(&wrap(&forged_cfg, false)).unwrap();
+
+        assert!(parse_backup_catalog_v2(&vis_auto, 0).is_err());
+        assert!(parse_backup_catalog_v2(&hid_auto, 0).is_err());
+        assert!(parse_backup_catalog_v2(&vis_auto, 1).is_ok());
+        assert!(parse_backup_catalog_v2(&hid_auto, 1).is_ok());
+        assert!(parse_backup_catalog_v2(&forged, 0).is_err());
+        assert!(parse_backup_catalog_v2(&forged, 1).is_err());
+        assert!(matches!(
+            parse_backup_catalog_v2(&vis_auto, 2),
+            Err(PolicyError::UnsupportedVersion {
+                field: "policyGroupImportVersion",
+                version: 2
+            })
+        ));
+
+        // Oversized (>8 MiB) rejected directly and via FFI.
+        let mut huge = Vec::with_capacity(8 * 1024 * 1024 + 256);
+        huge.extend_from_slice(br#"{"version":2,"subscriptions":[{"id":"s1","name":""#);
+        huge.resize(8 * 1024 * 1024 + 64, b'a');
+        huge.extend_from_slice(
+            br#"","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#,
+        );
+        assert!(matches!(
+            parse_backup_catalog_v2(&huge, 0),
+            Err(PolicyError::LimitExceeded { .. })
+        ));
+
+        // Unknown derivedFromSubscriptionIds rejected during sanitization.
+        let bad_deriv = br#"{"version":2,"subscriptions":[],"routes":[{"id":"r1","profile":{"RouteOrder":"block-proxy-direct"},"enabled":true,"edited":false,"derivedFromSubscriptionIds":["missing"]}],"assignments":{},"policyGroups":[]}"#;
+        assert!(parse_and_sanitize_backup_v2(bad_deriv, 0).is_err());
+
+        // Finding #4 parity: valid shareLink matching url + valid fetchOptions accepted; mismatched/bad rejected.
+        let good_sub = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"https://eligible.invalid/feed","shareLink":"https://eligible.invalid/feed","fallbackHosts":["mirror.invalid"],"fetchOptions":{"httpHost":"front.invalid","connectAddress":"198.51.100.1","fragmentLength":"10-20","fragmentInterval":"5-10","userAgent":"Elarni/1.0","refreshHours":"24"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
+        assert!(parse_backup_catalog_v2(good_sub, 0).is_ok());
+        let bad_http_frag = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","url":"http://plain.invalid/feed","fetchOptions":{"httpHost":"front.invalid"},"nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
+        assert!(parse_backup_catalog_v2(bad_http_frag, 0).is_err());
+
+        // Finding #5: exact 8 MiB raw whitespace-padded catalog boundary in Rust FFI (8,388,608 OK; 8,388,609 rejected).
+        let make_padded_ffi = |catalog_len: usize| -> Vec<u8> {
+            let prefix = br#"{"version":2,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]"#;
+            let pad = catalog_len - prefix.len() - 1;
+            let mut req = Vec::with_capacity(catalog_len + 128);
+            req.extend_from_slice(
+                br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","payload":{"catalog":"#,
+            );
+            req.extend_from_slice(prefix);
+            req.resize(req.len() + pad, b' ');
+            req.extend_from_slice(b"}}");
+            req.push(b'}');
+            req
+        };
+        let exact_8m = make_padded_ffi(8 * 1024 * 1024);
+        assert_eq!(ffi_call_raw(&exact_8m).0, ELARNI_STATUS_OK);
+        let over_8m = make_padded_ffi(8 * 1024 * 1024 + 1);
+        let (over_st, over_body) = ffi_call_raw(&over_8m);
+        assert_eq!(over_st, ELARNI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(over_body["dimension"], "backupBytes");
+
+        // R2 Finding #5: oversized catalog containing `1e400` must hit `backupBytes` BEFORE
+        // serde_json deserializes the request envelope into Value (both validate and sanitize).
+        for op in ["validateCatalogBackupV2", "sanitizeCatalogBackupV2"] {
+            let prefix = br#"{"version":2,"big":1e400,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]"#;
+            let cat_len = 8 * 1024 * 1024 + 1;
+            let pad = cat_len - prefix.len() - 1;
+            let mut req = Vec::with_capacity(cat_len + 128);
+            req.extend_from_slice(
+                format!(r#"{{"schemaVersion":1,"operation":"{op}","payload":{{"catalog":"#)
+                    .as_bytes(),
+            );
+            req.extend_from_slice(prefix);
+            req.resize(req.len() + pad, b' ');
+            req.extend_from_slice(b"}}}");
+            let (st_big, body_big) = ffi_call_raw(&req);
+            assert_eq!(st_big, ELARNI_STATUS_INVALID_ARGUMENT, "{op}: {body_big}");
+            assert_eq!(
+                body_big["code"], "policy_budget_exceeded",
+                "{op}: {body_big}"
+            );
+            assert_eq!(body_big["dimension"], "backupBytes", "{op}: {body_big}");
+        }
+
+        // Verify-1 P2: deeply nested (>128) oversized catalog containing `1e400` must STILL hit
+        // `policy_budget_exceeded` (`backupBytes`) for both operations AND both envelope orders
+        // (operation-first and payload-first).
+        let deep_open = "[".repeat(130);
+        let deep_close = "]".repeat(130);
+        let deep_prefix = format!(
+            r#"{{"version":2,"big":1e400,"deep":{deep_open}1{deep_close},"subscriptions":[],"routes":[],"assignments":{{}},"policyGroups":[]"#
+        );
+        let cat_len = 8 * 1024 * 1024 + 1;
+        let deep_pad = cat_len - deep_prefix.len() - 1;
+        let mut deep_catalog = Vec::with_capacity(cat_len);
+        deep_catalog.extend_from_slice(deep_prefix.as_bytes());
+        deep_catalog.resize(deep_catalog.len() + deep_pad, b' ');
+        deep_catalog.push(b'}');
+        assert_eq!(deep_catalog.len(), cat_len);
+        for op in ["validateCatalogBackupV2", "sanitizeCatalogBackupV2"] {
+            for payload_first in [false, true] {
+                let mut req = Vec::with_capacity(cat_len + 128);
+                if payload_first {
+                    req.extend_from_slice(br#"{"payload":{"catalog":"#);
+                    req.extend_from_slice(&deep_catalog);
+                    req.extend_from_slice(
+                        format!(r#"}},"operation":"{op}","schemaVersion":1}}"#).as_bytes(),
+                    );
+                } else {
+                    req.extend_from_slice(
+                        format!(r#"{{"schemaVersion":1,"operation":"{op}","payload":{{"catalog":"#)
+                            .as_bytes(),
+                    );
+                    req.extend_from_slice(&deep_catalog);
+                    req.extend_from_slice(b"}}");
+                }
+                let (st_deep, body_deep) = ffi_call_raw(&req);
+                assert_eq!(
+                    st_deep, ELARNI_STATUS_INVALID_ARGUMENT,
+                    "{op} payload_first={payload_first}: {body_deep}"
+                );
+                assert_eq!(
+                    body_deep["code"], "policy_budget_exceeded",
+                    "{op} payload_first={payload_first}: {body_deep}"
+                );
+                assert_eq!(
+                    body_deep["dimension"], "backupBytes",
+                    "{op} payload_first={payload_first}: {body_deep}"
+                );
+            }
+        }
+
+        // R2 regressions under #1: profile emitted by Elarni's own `decode_routing` (with null
+        // Name and LastUpdated) and Xray node configs with `log.logLevel` / `log.loglevel` pass.
+        let crate::routing::RoutingImport::Add {
+            profile: decoded_profile,
+            ..
+        } = crate::routing::decode_routing(r#"{"RouteOrder":"block-proxy-direct"}"#)
+            .expect("decode_routing minimal")
+        else {
+            panic!("expected RoutingImport::Add");
+        };
+        let decoded_val = serde_json::to_value(&decoded_profile).unwrap();
+        assert!(decoded_val["Name"].is_null() && decoded_val["LastUpdated"].is_null());
+        let with_decoded_and_log = serde_json::to_vec(&json!({
+            "version": 2,
+            "subscriptions": [{
+                "id": "s1",
+                "name": "S",
+                "nodes": [
+                    {"id": "n1", "name": "N1", "format": "xrayProfile", "config": {"log": {"logLevel": "warning"}, "outbounds": [{"protocol": "freedom", "tag": "proxy"}]}},
+                    {"id": "n2", "name": "N2", "format": "xrayProfile", "config": {"log": {"loglevel": "none"}, "outbounds": [{"protocol": "freedom", "tag": "proxy"}]}}
+                ]
+            }],
+            "routes": [{
+                "id": "r1",
+                "profile": decoded_val,
+                "enabled": true,
+                "edited": false
+            }],
+            "assignments": {},
+            "policyGroups": []
+        }))
+        .unwrap();
+        let validated_nl = parse_backup_catalog_v2(&with_decoded_and_log, 0)
+            .expect("decode_routing null Name/LastUpdated + log.logLevel should pass");
+        assert!(validated_nl.routes[0].profile.get("Name").is_none());
+        assert!(validated_nl.routes[0].profile.get("LastUpdated").is_none());
+        assert!(parse_and_sanitize_backup_v2(&with_decoded_and_log, 0).is_ok());
+        let bad_log = br#"{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[{"id":"n1","name":"N","format":"xrayProfile","config":{"log":{"logLevel":{"leak":"tok-hide-999"}},"outbounds":[{"protocol":"freedom","tag":"proxy"}]}}]}],"routes":[],"assignments":{},"policyGroups":[]}"#;
+        assert!(parse_backup_catalog_v2(bad_log, 0).is_err());
+
+        // Rust FFI sanitizeCatalogBackupV2 + validateCatalogBackupV2 (remapIds, folded outer/inner keys, bad cap, >8 MiB).
+        let f = load_fixture();
+        let san_req = serde_json::to_vec(&json!({"schemaVersion": 1, "operation": "sanitizeCatalogBackupV2", "payload": {"catalog": f.export_input}})).unwrap();
+        let (st, san_body) = ffi_call_raw(&san_req);
+        assert_eq!(st, ELARNI_STATUS_OK);
+        assert_eq!(san_body["excluded"]["totalExcludedSources"], 4);
+
+        let val_req = serde_json::to_vec(&json!({"schemaVersion": 1, "operation": "validateCatalogBackupV2", "payload": {"catalog": san_body["catalog"], "remapIds": true}})).unwrap();
+        let (st, val_body) = ffi_call_raw(&val_req);
+        assert_eq!(st, ELARNI_STATUS_OK);
+        assert_eq!(val_body["repair"]["blockedManualGroups"], 1);
+        assert_ne!(
+            val_body["remap"]["subscriptions"]["sub-eligible"],
+            "sub-eligible"
+        );
+
+        let bad_cap = serde_json::to_vec(&json!({"schemaVersion": 1, "operation": "validateCatalogBackupV2", "payload": {"catalog": san_body["catalog"], "policyGroupImportVersion": 2}})).unwrap();
+        assert_eq!(ffi_call_raw(&bad_cap).0, ELARNI_STATUS_UNSUPPORTED_VERSION);
+
+        let dup_outer = br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","Operation":"validateCatalogBackupV2","payload":{"catalog":{"version":2}}}"#;
+        assert_eq!(ffi_call_raw(dup_outer).0, ELARNI_STATUS_INVALID_ARGUMENT);
+        let dup_inner = br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","payload":{"catalog":{"version":2},"remapId\u017f":true}}"#;
+        assert_eq!(ffi_call_raw(dup_inner).0, ELARNI_STATUS_INVALID_ARGUMENT);
+
+        let mut huge_ffi = Vec::with_capacity(8 * 1024 * 1024 + 512);
+        huge_ffi.extend_from_slice(
+            br#"{"schemaVersion":1,"operation":"validateCatalogBackupV2","payload":{"catalog":"#,
+        );
+        huge_ffi.extend_from_slice(&huge);
+        huge_ffi.extend_from_slice(b"}}");
+        assert_eq!(ffi_call_raw(&huge_ffi).0, ELARNI_STATUS_INVALID_ARGUMENT);
+    }
+}
