@@ -878,6 +878,11 @@ impl TrackedBinding {
         {
             return Err(PolicyError::InvalidField("bindings"));
         }
+        if let Some(index) = self.member_index
+            && index >= MAX_TRACKED_BINDINGS
+        {
+            return Err(PolicyError::InvalidField("memberIndex"));
+        }
         Ok(())
     }
 }
@@ -1210,7 +1215,14 @@ enum EvalResult {
         action: ReconcileAction,
         evidence: Option<BindingEvidence>,
         pending: Option<PendingIdentityChange>,
+        candidate_missing: bool,
     },
+}
+
+struct ReconcileOutputs {
+    bindings: BTreeMap<BindingLocator, TrackedBinding>,
+    outcomes: BTreeMap<BindingLocator, BindingReconcileOutcome>,
+    unresolved_pending: BTreeSet<BindingLocator>,
 }
 
 impl EvalResult {
@@ -1239,6 +1251,7 @@ impl EvalResult {
             action,
             evidence,
             pending: None,
+            candidate_missing: false,
         }
     }
 }
@@ -1255,7 +1268,11 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
         .iter()
         .map(|b| (b.locator.clone(), b.clone()))
         .collect();
-    let (mut next_bindings, mut outcomes) = (BTreeMap::new(), BTreeMap::new());
+    let mut out = ReconcileOutputs {
+        bindings: BTreeMap::new(),
+        outcomes: BTreeMap::new(),
+        unresolved_pending: BTreeSet::new(),
+    };
 
     for profile in &mut profiles {
         for rule in &mut profile.policy.rules {
@@ -1320,7 +1337,7 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
                     *target = PolicyTarget::Server {
                         server: server.clone(),
                     };
-                    next_bindings.insert(
+                    out.bindings.insert(
                         locator.clone(),
                         TrackedBinding {
                             locator: locator.clone(),
@@ -1330,7 +1347,7 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
                             member_index: None,
                         },
                     );
-                    outcomes.insert(
+                    out.outcomes.insert(
                         locator.clone(),
                         BindingReconcileOutcome::bound(
                             locator,
@@ -1346,11 +1363,15 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
                     action,
                     evidence,
                     pending,
+                    candidate_missing,
                 } => {
                     *target = PolicyTarget::Unavailable { reason };
                     let confirm = pending.is_some();
+                    if candidate_missing {
+                        out.unresolved_pending.insert(locator.clone());
+                    }
                     if let Some(evidence) = evidence {
-                        next_bindings.insert(
+                        out.bindings.insert(
                             locator.clone(),
                             TrackedBinding {
                                 locator: locator.clone(),
@@ -1361,7 +1382,7 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
                             },
                         );
                     }
-                    outcomes.insert(
+                    out.outcomes.insert(
                         locator.clone(),
                         BindingReconcileOutcome::unavailable(locator, action, reason, confirm),
                     );
@@ -1374,8 +1395,7 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
         reconcile_group(
             group,
             &mut input_bindings,
-            &mut next_bindings,
-            &mut outcomes,
+            &mut out,
             &index,
             request.revision,
         )?;
@@ -1391,8 +1411,7 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
             &index,
             &mut profiles,
             &mut groups,
-            &mut next_bindings,
-            &mut outcomes,
+            &mut out,
         )?;
     }
 
@@ -1401,9 +1420,9 @@ pub fn reconcile_routing_policy(request: &ReconcileRequest) -> Result<ReconcileR
         profile.policy.validate(ValidationMode::TrustedRepair)?;
     }
 
-    let bindings: Vec<_> = next_bindings.into_values().collect();
+    let bindings: Vec<_> = out.bindings.into_values().collect();
     let pending_identity_changes = bindings.iter().filter(|b| b.pending.is_some()).count();
-    let outcome_list: Vec<_> = outcomes.into_values().collect();
+    let outcome_list: Vec<_> = out.outcomes.into_values().collect();
     let cache_invalidated = outcome_list.iter().any(|o| o.cache_invalidated);
     Ok(ReconcileReply {
         policy_version: ROUTING_POLICY_VERSION,
@@ -1668,15 +1687,16 @@ fn evaluate_pending_binding(
             .or_else(|| matches.first().copied())
     };
 
-    let cand_node = if let Some(&to) = index.remaps.get(&prior_pending.candidate_server) {
+    let cand_srv = &prior_pending.candidate_server;
+    let same_sub = cand_srv.subscription_id == original_server.subscription_id;
+    let cand_node = if let Some(&to) = index.remaps.get(cand_srv) {
         index.by_server.get(to).copied()
     } else if index
         .remapped_from_subs
-        .contains(prior_pending.candidate_server.subscription_id.as_str())
+        .contains(cand_srv.subscription_id.as_str())
     {
         None
     } else {
-        let cand_srv = &prior_pending.candidate_server;
         index
             .by_server
             .get(cand_srv)
@@ -1687,16 +1707,6 @@ fn evaluate_pending_binding(
                     .get(&(cand_srv.subscription_id.as_str(), cand_srv.node_id.as_str()))
                     .copied()
             })
-            .or_else(|| index.by_server.get(original_server).copied())
-            .or_else(|| {
-                index
-                    .by_prev_id
-                    .get(&(
-                        original_server.subscription_id.as_str(),
-                        original_server.node_id.as_str(),
-                    ))
-                    .copied()
-            })
             .or_else(|| {
                 pick_source_match(
                     cand_srv.subscription_id.as_str(),
@@ -1705,11 +1715,33 @@ fn evaluate_pending_binding(
                 )
             })
             .or_else(|| {
-                pick_source_match(
-                    original_server.subscription_id.as_str(),
-                    existing_b.evidence.stable_identity_digest.as_str(),
-                    existing_b.evidence.identity_digest.as_str(),
-                )
+                same_sub
+                    .then(|| index.by_server.get(original_server).copied())
+                    .flatten()
+            })
+            .or_else(|| {
+                same_sub
+                    .then(|| {
+                        index
+                            .by_prev_id
+                            .get(&(
+                                original_server.subscription_id.as_str(),
+                                original_server.node_id.as_str(),
+                            ))
+                            .copied()
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                same_sub
+                    .then(|| {
+                        pick_source_match(
+                            original_server.subscription_id.as_str(),
+                            existing_b.evidence.stable_identity_digest.as_str(),
+                            existing_b.evidence.identity_digest.as_str(),
+                        )
+                    })
+                    .flatten()
             })
     };
 
@@ -1719,6 +1751,7 @@ fn evaluate_pending_binding(
             action: ReconcileAction::MarkedMissing,
             evidence: Some(existing_b.evidence.clone()),
             pending: Some(prior_pending.clone()),
+            candidate_missing: true,
         };
     };
 
@@ -1766,6 +1799,7 @@ fn evaluate_pending_binding(
         action,
         evidence: Some(existing_b.evidence.clone()),
         pending: Some(updated_pending),
+        candidate_missing: false,
     }
 }
 
@@ -1787,10 +1821,11 @@ fn is_source_ambiguous(
     node.merge_evidence.as_ref().is_some_and(|m| m.ambiguous)
         || dup(&node.identity_digest, &node.stable_identity_digest)
         || existing.is_some_and(|b| {
-            dup(
-                &b.evidence.identity_digest,
-                &b.evidence.stable_identity_digest,
-            )
+            b.evidence.server.subscription_id == sub
+                && dup(
+                    &b.evidence.identity_digest,
+                    &b.evidence.stable_identity_digest,
+                )
         })
 }
 
@@ -1955,6 +1990,7 @@ fn identity_changed_result(
         action: ReconcileAction::MarkedIdentityChanged,
         evidence: Some(evidence),
         pending: Some(pending),
+        candidate_missing: false,
     }
 }
 
@@ -1992,8 +2028,7 @@ struct GroupReconcileAcc<'a> {
     selected_lost_reason: Option<UnavailableReason>,
     any_unavailable_reason: Option<UnavailableReason>,
     selected_member_id: Option<String>,
-    next_bindings: &'a mut BTreeMap<BindingLocator, TrackedBinding>,
-    outcomes: &'a mut BTreeMap<BindingLocator, BindingReconcileOutcome>,
+    out: &'a mut ReconcileOutputs,
     index: &'a CatalogIndex<'a>,
     revision: u64,
 }
@@ -2029,7 +2064,7 @@ impl GroupReconcileAcc<'_> {
                 {
                     self.selected_member_id = Some(member_id.to_owned());
                 }
-                self.next_bindings.insert(
+                self.out.bindings.insert(
                     locator.clone(),
                     TrackedBinding {
                         locator: locator.clone(),
@@ -2039,7 +2074,7 @@ impl GroupReconcileAcc<'_> {
                         member_index: Some(member_index),
                     },
                 );
-                self.outcomes.insert(
+                self.out.outcomes.insert(
                     locator.clone(),
                     BindingReconcileOutcome::bound(
                         locator,
@@ -2072,7 +2107,11 @@ impl GroupReconcileAcc<'_> {
                 action,
                 evidence,
                 pending,
+                candidate_missing,
             } => {
+                if candidate_missing {
+                    self.out.unresolved_pending.insert(locator.clone());
+                }
                 self.record_unavailable(
                     locator,
                     member_id,
@@ -2108,7 +2147,7 @@ impl GroupReconcileAcc<'_> {
         self.any_unavailable_reason = higher_priority_reason(self.any_unavailable_reason, reason);
         let confirm = pending.is_some();
         if let Some(evidence) = evidence {
-            self.next_bindings.insert(
+            self.out.bindings.insert(
                 locator.clone(),
                 TrackedBinding {
                     locator: locator.clone(),
@@ -2119,7 +2158,7 @@ impl GroupReconcileAcc<'_> {
                 },
             );
         }
-        self.outcomes.insert(
+        self.out.outcomes.insert(
             locator.clone(),
             BindingReconcileOutcome::unavailable(locator, action, reason, confirm),
         );
@@ -2192,8 +2231,7 @@ fn retire_other_selected_markers(
 fn reconcile_group(
     group: &mut PolicyGroup,
     input_bindings: &mut BTreeMap<BindingLocator, TrackedBinding>,
-    next_bindings: &mut BTreeMap<BindingLocator, TrackedBinding>,
-    outcomes: &mut BTreeMap<BindingLocator, BindingReconcileOutcome>,
+    out: &mut ReconcileOutputs,
     index: &CatalogIndex<'_>,
     revision: u64,
 ) -> Result<(), PolicyError> {
@@ -2245,38 +2283,43 @@ fn reconcile_group(
         .filter_map(|(_, _, b)| b.as_ref().and_then(|tb| tb.member_index))
         .chain(absent_entries.iter().filter_map(|(_, b)| b.member_index))
         .max()
-        .map_or(0, |m| m + 1);
+        .map(|m| {
+            m.checked_add(1)
+                .ok_or(PolicyError::InvalidField("memberIndex"))
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let mut alloc_slot = || -> Result<usize, PolicyError> {
+        let slot = next_slot;
+        next_slot = next_slot
+            .checked_add(1)
+            .ok_or(PolicyError::InvalidField("memberIndex"))?;
+        Ok(slot)
+    };
 
     let active_slots: Vec<usize> = if absent_entries.is_empty() {
         (0..active_entries.len()).collect()
     } else {
-        let mut slots: Vec<usize> = active_entries
-            .iter()
-            .map(|(_, _, b)| {
-                b.as_ref()
-                    .and_then(|tb| tb.member_index)
-                    .unwrap_or_else(|| {
-                        let s = next_slot;
-                        next_slot += 1;
-                        s
-                    })
-            })
-            .collect();
+        let mut slots = Vec::with_capacity(active_entries.len());
+        for (_, _, b) in &active_entries {
+            let slot = match b.as_ref().and_then(|tb| tb.member_index) {
+                Some(idx) => idx,
+                None => alloc_slot()?,
+            };
+            slots.push(slot);
+        }
         slots.sort_unstable();
         slots
     };
 
-    let mut absent_with_slots: Vec<(usize, BindingLocator, TrackedBinding)> = absent_entries
-        .into_iter()
-        .map(|(loc, b)| {
-            let slot = b.member_index.unwrap_or_else(|| {
-                let s = next_slot;
-                next_slot += 1;
-                s
-            });
-            (slot, loc, b)
-        })
-        .collect();
+    let mut absent_with_slots = Vec::with_capacity(absent_entries.len());
+    for (loc, b) in absent_entries {
+        let slot = match b.member_index {
+            Some(idx) => idx,
+            None => alloc_slot()?,
+        };
+        absent_with_slots.push((slot, loc, b));
+    }
     absent_with_slots.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut acc = GroupReconcileAcc {
@@ -2287,8 +2330,7 @@ fn reconcile_group(
         selected_lost_reason: None,
         any_unavailable_reason: None,
         selected_member_id: group.selected_member_id.clone(),
-        next_bindings,
-        outcomes,
+        out,
         index,
         revision,
     };
@@ -2320,7 +2362,7 @@ fn reconcile_group(
 
     acc.kept_members
         .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    normalize_group_member_indices(&group.id, acc.next_bindings);
+    normalize_group_member_indices(&group.id, &mut acc.out.bindings);
 
     group.members = acc.kept_members.into_iter().map(|(_, m)| m).collect();
     group.selected_member_id = acc.selected_member_id;
@@ -2334,7 +2376,7 @@ fn reconcile_group(
                 group.selected_member_id = None;
             }
             if let Some(ref sel) = group.selected_member_id {
-                retire_other_selected_markers(&group.id, Some(sel.as_str()), acc.next_bindings);
+                retire_other_selected_markers(&group.id, Some(sel.as_str()), &mut acc.out.bindings);
             }
             group.blocked_reason = group.selected_member_id.is_none().then(|| {
                 acc.selected_lost_reason
@@ -2377,8 +2419,7 @@ fn apply_confirmation(
     index: &CatalogIndex<'_>,
     profiles: &mut [ReconcileProfileEntry],
     groups: &mut [PolicyGroup],
-    bindings: &mut BTreeMap<BindingLocator, TrackedBinding>,
-    outcomes: &mut BTreeMap<BindingLocator, BindingReconcileOutcome>,
+    out: &mut ReconcileOutputs,
 ) -> Result<(), PolicyError> {
     if confirmation.expected_revision != current_revision {
         return Err(PolicyError::Code(PolicyErrorCode::PolicyRevisionConflict));
@@ -2392,7 +2433,8 @@ fn apply_confirmation(
         }
     }
 
-    let pending = bindings
+    let pending = out
+        .bindings
         .get(&confirmation.locator)
         .and_then(|b| b.pending.as_ref())
         .ok_or(PolicyError::Code(PolicyErrorCode::PolicyIdentityChanged))?;
@@ -2411,7 +2453,8 @@ fn apply_confirmation(
             (server, ReconcileAction::ConfirmedReplaced)
         }
         ConfirmationDecision::Block => {
-            bindings.remove(&confirmation.locator);
+            out.bindings.remove(&confirmation.locator);
+            out.unresolved_pending.remove(&confirmation.locator);
             match &confirmation.locator {
                 BindingLocator::CustomRule { .. } | BindingLocator::ManagedRule { .. } => {
                     *find_rule_target_mut(profiles, &confirmation.locator)? = PolicyTarget::Block;
@@ -2437,10 +2480,10 @@ fn apply_confirmation(
                         }
                         PolicyGroupStrategy::Select => {}
                     }
-                    normalize_group_member_indices(group_id, bindings);
+                    normalize_group_member_indices(group_id, &mut out.bindings);
                 }
             }
-            outcomes.insert(
+            out.outcomes.insert(
                 confirmation.locator.clone(),
                 BindingReconcileOutcome {
                     locator: confirmation.locator.clone(),
@@ -2456,6 +2499,12 @@ fn apply_confirmation(
         }
     };
 
+    if action == ReconcileAction::ConfirmedAccepted
+        && out.unresolved_pending.contains(&confirmation.locator)
+    {
+        return Err(PolicyError::ReferenceMissing("server"));
+    }
+
     let node = index
         .by_server
         .get(target_server)
@@ -2468,10 +2517,12 @@ fn apply_confirmation(
         return Err(PolicyError::Code(PolicyErrorCode::PolicyIdentityChanged));
     }
 
-    let was_selected = bindings
+    let was_selected = out
+        .bindings
         .get(&confirmation.locator)
         .is_some_and(|b| b.was_selected);
-    let member_index = bindings
+    let member_index = out
+        .bindings
         .get(&confirmation.locator)
         .and_then(|b| b.member_index);
     let mut final_was_selected = false;
@@ -2488,8 +2539,10 @@ fn apply_confirmation(
             group_id,
             member_id,
         } => {
-            let preserved_slot = member_index.unwrap_or_else(|| {
-                bindings
+            let preserved_slot = match member_index {
+                Some(slot) => slot,
+                None => out
+                    .bindings
                     .iter()
                     .filter_map(|(loc, b)| match loc {
                         BindingLocator::GroupMember { group_id: gid, .. } if gid == group_id => {
@@ -2498,8 +2551,13 @@ fn apply_confirmation(
                         _ => None,
                     })
                     .max()
-                    .map_or(0, |m| m + 1)
-            });
+                    .map(|m| {
+                        m.checked_add(1)
+                            .ok_or(PolicyError::InvalidField("memberIndex"))
+                    })
+                    .transpose()?
+                    .unwrap_or(0),
+            };
             let group = find_group_mut(groups, group_id)?;
             if group
                 .members
@@ -2536,7 +2594,8 @@ fn apply_confirmation(
         }
     }
 
-    bindings.insert(
+    out.unresolved_pending.remove(&confirmation.locator);
+    out.bindings.insert(
         confirmation.locator.clone(),
         TrackedBinding {
             locator: confirmation.locator.clone(),
@@ -2548,13 +2607,13 @@ fn apply_confirmation(
     );
     if let Some((group_id, active_selected)) = group_to_finalize {
         if let Some(ref sel) = active_selected {
-            retire_other_selected_markers(&group_id, Some(sel.as_str()), bindings);
+            retire_other_selected_markers(&group_id, Some(sel.as_str()), &mut out.bindings);
         }
-        normalize_group_member_indices(&group_id, bindings);
+        normalize_group_member_indices(&group_id, &mut out.bindings);
         let group = find_group_mut(groups, &group_id)?;
-        sort_group_members_by_binding_order(group, bindings);
+        sort_group_members_by_binding_order(group, &out.bindings);
     }
-    outcomes.insert(
+    out.outcomes.insert(
         confirmation.locator.clone(),
         BindingReconcileOutcome::bound(
             confirmation.locator.clone(),
