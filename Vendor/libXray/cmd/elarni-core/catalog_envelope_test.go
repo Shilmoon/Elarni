@@ -122,11 +122,14 @@ func TestSaveCatalogLockedConflict(t *testing.T) {
 	for _, tc := range [][2]string{{revA, revB}, {revA, ""}, {"", revA}} {
 		sealed, replaced := false, false
 		payload := json.RawMessage(`{"revision":"` + tc[1] + `","catalog":{"k":1}}`)
-		_, err := saveCatalogLocked(root, catalogEnvelope{Version: 1, Revision: tc[0]}, payload,
+		res, err := saveCatalogLocked(root, catalogEnvelope{Version: 1, Revision: tc[0]}, payload,
 			func([]byte) ([]byte, error) { sealed = true; return nil, nil },
 			func(string) error { replaced = true; return nil })
-		if err == nil || err.Error() != "storage_conflict" || sealed || replaced {
-			t.Fatalf("conflict (%q vs %q): err=%v sealed=%v replaced=%v", tc[0], tc[1], err, sealed, replaced)
+		if err == nil || err.Error() != "storage_conflict" || res != nil || sealed || replaced {
+			t.Fatalf("conflict (%q vs %q): res=%#v err=%v sealed=%v replaced=%v", tc[0], tc[1], res, err, sealed, replaced)
+		}
+		if encoded := nativeResponse(res, err); strings.Contains(encoded, `"data"`) {
+			t.Fatalf("conflict response included data field: %s", encoded)
 		}
 		assertNoCatalogTempFiles(t, root)
 	}
@@ -206,7 +209,11 @@ func TestSaveCatalogLockedSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("saveCatalogLocked failed: %v", err)
 	}
-	rev, ok := result["revision"].(string)
+	resultMap, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type: %#v", result)
+	}
+	rev, ok := resultMap["revision"].(string)
 	if !ok || len(rev) != 64 || rev == initialRev {
 		t.Fatalf("unexpected revision: %#v", result)
 	}

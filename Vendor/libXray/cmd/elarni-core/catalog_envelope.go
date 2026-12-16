@@ -91,7 +91,7 @@ func writeCatalogDurable(root string, encrypted []byte, replace func(tempPath st
 // exit, and durably replaces the catalog. Callers must hold catalog.lock around
 // readCatalog and saveCatalogLocked.
 func saveCatalogLocked(root string, current catalogEnvelope, payload json.RawMessage,
-	seal func(plain []byte) ([]byte, error), replace func(tempPath string) error) (map[string]any, error) {
+	seal func(plain []byte) ([]byte, error), replace func(tempPath string) error) (any, error) {
 	next, plain, err := prepareCatalogSave(current, payload)
 	if err != nil {
 		return nil, err
