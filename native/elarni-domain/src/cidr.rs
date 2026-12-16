@@ -238,7 +238,7 @@ fn subtract_cidrs_capped_preserving_duplicates(
         }
         remaining = next;
     }
-    Some(dedup_prefixes(remaining))
+    Some(remaining)
 }
 
 /// Whether at least one address in `included` survives subtracting `excluded`.
