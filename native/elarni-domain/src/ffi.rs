@@ -740,7 +740,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             ),
             Err(refused) => refused,
         },
-        "directSources" => direct_sources(envelope.payload),
+        "directSources" => direct_sources(request),
         "routingPolicyImpact" => {
             let Ok(typed) = serde_json::from_slice::<
                 TypedRequestEnvelope<crate::policy_references::PolicyImpactRequest>,
@@ -1476,20 +1476,22 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
 
 fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfileResult {
     if !payload_requests_policy_compilation(&payload) {
-        if payload
-            .get("profile")
-            .is_some_and(crate::profile::config_mentions_elarni_groups_or_capabilities)
-            && serde_json::from_slice::<TypedRequestEnvelope<crate::policy::UniqueJsonValue>>(
-                raw_request,
-            )
-            .is_err()
-        {
+        let Ok(unique) = serde_json::from_slice::<
+            TypedRequestEnvelope<crate::policy::UniqueJsonValue>,
+        >(raw_request) else {
+            return Err((
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"error": "invalid profile compile payload"}),
+            ));
+        };
+        if !unique.payload.0.is_object() {
             return Err((
                 ELARNI_STATUS_INVALID_ARGUMENT,
                 json!({"error": "invalid profile compile payload"}),
             ));
         }
-        return compiled_profile(payload).map(|(result, candidates)| (result, candidates, None));
+        return compiled_profile(unique.payload.0)
+            .map(|(result, candidates)| (result, candidates, None));
     }
     probe_policy_compile_request(raw_request)?;
     let Ok(typed) =
@@ -1675,7 +1677,22 @@ fn compiled_outbound(payload: Value) -> Result<(Vec<u8>, String), (ElarniStatus,
 /// `directSources`: the payload of `compileProfile` (with "profile") or of `compileOutbound`, and
 /// optional `files` (`GeoFiles`). Answers `{schemaVersion, sources: [{id, certainty}]}`
 /// (direct_sources.rs), or what that compile operation answers when it refuses the payload.
-fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
+fn direct_sources(raw_request: &[u8]) -> (ElarniStatus, Value) {
+    let Ok(unique) =
+        serde_json::from_slice::<TypedRequestEnvelope<crate::policy::UniqueJsonValue>>(raw_request)
+    else {
+        return (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid direct sources payload"}),
+        );
+    };
+    let mut payload = unique.payload.0;
+    if !payload.is_object() {
+        return (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid outbound compile payload"}),
+        );
+    }
     let files = match payload
         .as_object_mut()
         .and_then(|fields| fields.remove("files"))

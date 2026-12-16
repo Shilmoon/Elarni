@@ -5884,10 +5884,7 @@ pub(crate) fn download_settings<'a>(stream: &'a Value, path: &str) -> Option<(&'
 }
 
 fn fold_key(key: &str) -> String {
-    key.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == '\u{17F}' { 's' } else { c })
-        .collect()
+    crate::policy_manifest::fold_key(key)
 }
 
 fn external_geodata(text: &str) -> bool {

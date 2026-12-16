@@ -702,7 +702,7 @@ func validateImportClientPolicyWithOptions(raw []byte, opts ClientImportOptions)
 	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
 		if rawJSONMentionsElarniGroupsOrCapabilities(raw) {
-			return fmt.Errorf("%w: %v", ErrInvalidElarniGroups, err)
+			return fmt.Errorf("%w: duplicate or malformed JSON", ErrInvalidElarniGroups)
 		}
 		return err
 	}

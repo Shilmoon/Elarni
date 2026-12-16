@@ -776,11 +776,7 @@ fn reject_ambiguous_keys_in(value: &Value, in_arbitrary_map: bool) -> Result<(),
         Value::Object(object) => {
             let mut seen = std::collections::BTreeSet::new();
             for (key, child) in object {
-                let folded: String = key
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .map(|c| if c == '\u{17F}' { 's' } else { c })
-                    .collect();
+                let folded = crate::policy_manifest::fold_key(key);
                 let miscased = !in_arbitrary_map
                     && CHECKED_KEYS
                         .iter()
@@ -793,7 +789,7 @@ fn reject_ambiguous_keys_in(value: &Value, in_arbitrary_map: bool) -> Result<(),
                     return Err(CompileError::InvalidOutbound);
                 }
                 let child_is_arbitrary =
-                    !in_arbitrary_map && matches!(folded.as_str(), "headers" | "hosts");
+                    in_arbitrary_map || matches!(folded.as_str(), "headers" | "hosts");
                 reject_ambiguous_keys_in(child, child_is_arbitrary)?;
             }
         }

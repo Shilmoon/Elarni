@@ -1831,11 +1831,12 @@ func TestRawJSONElarniGroupsRound1PartialBypassAndReservedTagParity(t *testing.T
 	// Finding 2A: malformed or disallowed automatic-group profile inside a JSON array must fail
 	// the entire import (never return partial success with 1 profile + 1 skipped member).
 	badArrayMembers := map[string]string{
-		"duplicate type key auto then select": `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","type":"select","options":["one"],"selected":"one"}]}`,
-		"auto group with routing script":      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"script":"return 1"}}`,
-		"dup type plus routing script":        `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","type":"select","options":["one"],"selected":"one"}],"routing":{"script":"return 1"}}`,
-		"bare outbound with forged cap":       `{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]},"policyGroupImportVersion":1}`,
-		"auto group with miscased Tag":        `{"outbounds":[` + socks("one", "") + `,{"Tag":"extra","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"duplicate type key auto then select":         `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","type":"select","options":["one"],"selected":"one"}]}`,
+		"duplicate type after numeric overflow 1e400": `{"metadata":1e400,"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","type":"select","options":["one"],"selected":"one"}]}`,
+		"auto group with routing script":              `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"script":"return 1"}}`,
+		"dup type plus routing script":                `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","type":"select","options":["one"],"selected":"one"}],"routing":{"script":"return 1"}}`,
+		"bare outbound with forged cap":               `{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]},"policyGroupImportVersion":1}`,
+		"auto group with miscased Tag":                `{"outbounds":[` + socks("one", "") + `,{"Tag":"extra","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
 	}
 	for name, badMember := range badArrayMembers {
 		arrayInput := "[" + validProfile + "," + badMember + "]"
@@ -1854,18 +1855,21 @@ func TestRawJSONElarniGroupsRound1PartialBypassAndReservedTagParity(t *testing.T
 	// EVERY outbound (including unreferenced additional outbounds and empty elarniGroups) and
 	// canonical key casing parity with Rust.
 	parityRejected := map[string]string{
-		"extra outbound elarni-exact:x":       `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarni-exact:x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"extra outbound ELARNI-EXACT:x":       `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"ELARNI-EXACT:x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"extra outbound elarni-policy-x":      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarni-policy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"extra outbound ELARNI-POLICY-x":      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"ELARNI-POLICY-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"extra outbound unicode dotted-I tag": `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarn\u0130-pol\u0130cy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"empty elarniGroups elarni-exact:x":   `{"outbounds":[` + socks("one", "") + `,{"tag":"elarni-exact:x","protocol":"blackhole","settings":{}}],"elarniGroups":[]}`,
-		"empty elarniGroups elarni-policy-x":  `{"outbounds":[` + socks("one", "") + `,{"tag":"elarni-policy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[]}`,
-		"miscased outbound Tag":               `{"outbounds":[` + socks("one", "") + `,{"Tag":"extra","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"miscased outbound Protocol":          `{"outbounds":[` + socks("one", "") + `,{"tag":"A","Protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"miscased Outbounds":                  `{"Outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"duplicate folded outbound tag/Tag":   `{"outbounds":[` + socks("one", "") + `,{"tag":"extra","Tag":"extra2","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
-		"duplicate folded group type/Type":    `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","Type":"select","options":["one"]}]}`,
+		"extra outbound elarni-exact:x":                 `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarni-exact:x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound ELARNI-EXACT:x":                 `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"ELARNI-EXACT:x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound elarni-policy-x":                `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarni-policy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound ELARNI-POLICY-x":                `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"ELARNI-POLICY-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound unicode dotted-I tag":           `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarn\u0130-pol\u0130cy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"empty elarniGroups elarni-exact:x":             `{"outbounds":[` + socks("one", "") + `,{"tag":"elarni-exact:x","protocol":"blackhole","settings":{}}],"elarniGroups":[]}`,
+		"empty elarniGroups elarni-policy-x":            `{"outbounds":[` + socks("one", "") + `,{"tag":"elarni-policy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[]}`,
+		"miscased outbound Tag":                         `{"outbounds":[` + socks("one", "") + `,{"Tag":"extra","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"miscased outbound Protocol":                    `{"outbounds":[` + socks("one", "") + `,{"tag":"A","Protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"miscased Outbounds":                            `{"Outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"duplicate folded outbound tag/Tag":             `{"outbounds":[` + socks("one", "") + `,{"tag":"extra","Tag":"extra2","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"duplicate folded group type/Type":              `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","Type":"select","options":["one"]}]}`,
+		"extra outbound unicode dotted-I interval key":  `{"outbounds":[` + socks("one", "") + `,{"tag":"extra","protocol":"blackhole","settings":{},"İnterval":1},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound unicode dotted-I ip key":        `{"outbounds":[` + socks("one", "") + `,{"tag":"extra","protocol":"blackhole","settings":{},"İp":1},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound unicode sigma/final-sigma keys": `{"outbounds":[` + socks("one", "") + `,{"tag":"extra","protocol":"blackhole","settings":{},"σ":1,"ς":2},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
 	}
 	for name, raw := range parityRejected {
 		if _, err := ImportClientProfilesWithOptions(raw, v1); err == nil {
@@ -1886,13 +1890,22 @@ func TestRawJSONElarniGroupsRound1PartialBypassAndReservedTagParity(t *testing.T
 			raw:      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"secret-raw-field-xyz":1}]}`,
 			sentinel: "secret-raw-field-xyz",
 		},
+		"duplicate unknown raw field": {
+			raw:      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"secret-raw-field-xyz":1,"secret-raw-field-xyz":2}]}`,
+			sentinel: "secret-raw-field-xyz",
+		},
 	} {
-		_, err := ImportClientProfilesWithOptions(tc.raw, v1)
-		if err == nil {
-			t.Fatalf("%s unexpectedly succeeded", name)
-		}
-		if strings.Contains(err.Error(), tc.sentinel) {
-			t.Errorf("%s echoed untrusted value %q in error: %v", name, tc.sentinel, err)
+		for _, opts := range []ClientImportOptions{v0, v1} {
+			_, err := ImportClientProfilesWithOptions(tc.raw, opts)
+			if err == nil {
+				t.Fatalf("%s (v=%d) unexpectedly succeeded", name, opts.PolicyGroupImportVersion)
+			}
+			if !errors.Is(err, ErrInvalidElarniGroups) {
+				t.Errorf("%s (v=%d) error = %v, want ErrInvalidElarniGroups", name, opts.PolicyGroupImportVersion, err)
+			}
+			if strings.Contains(err.Error(), tc.sentinel) {
+				t.Errorf("%s (v=%d) echoed untrusted value %q in error: %v", name, opts.PolicyGroupImportVersion, tc.sentinel, err)
+			}
 		}
 	}
 }

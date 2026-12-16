@@ -13706,6 +13706,30 @@ mod endpoint_ownership_readiness_tests {
                     r#"{{"schemaVersion":1,"operation":"compileProfile","payload":{{"profile":{dup_type_cfg},"socksPort":1080,"tunMtu":1500}}}}"#
                 ),
             ),
+            (
+                "ordinary compileProfile positional array with dup elarniGroups type",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"compileProfile","payload":[{dup_type_cfg},null,1080,"nativeTun2Proxy",1500,{{}},null]}}"#
+                ),
+            ),
+            (
+                "ordinary compileProfile dup profile field auto then ordinary",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"compileProfile","payload":{{"profile":{valid_auto_str},"profile":{{"outbounds":[{{"tag":"one","protocol":"vless","settings":{{"vnext":[{{"address":"one.example.com","port":443,"users":[{{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}}]}}]}}}}]}},"socksPort":1080,"tunMtu":1500}}}}"#
+                ),
+            ),
+            (
+                "ordinary directSources dup elarniGroups type",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"directSources","payload":{{"profile":{dup_type_cfg},"socksPort":1080,"tunMtu":1500}}}}"#
+                ),
+            ),
+            (
+                "ordinary directSources positional array with dup elarniGroups type",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"directSources","payload":[{dup_type_cfg},null,1080,"nativeTun2Proxy",1500,{{}},null]}}"#
+                ),
+            ),
         ];
         for (name, raw) in dup_requests {
             let (st, reply) = ffi_raw(&raw);
@@ -13764,11 +13788,33 @@ mod endpoint_ownership_readiness_tests {
                 "duplicate folded outbound tag/Tag",
                 json!({"outbounds": [node("one", "a.test"), {"tag": "extra", "Tag": "extra2", "protocol": "blackhole"}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
             ),
+            (
+                "extra outbound unicode dotted-I interval key",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "extra", "protocol": "blackhole", "\u{0130}nterval": 1}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "extra outbound unicode dotted-I ip key",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "extra", "protocol": "blackhole", "\u{0130}p": 1}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "extra outbound unicode sigma/final-sigma keys",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "extra", "protocol": "blackhole", "\u{03C3}": 1, "\u{03C2}": 2}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
         ];
         for (name, bad) in parity_rejected {
             assert!(
                 validate_elarni_groups(bad, 1).is_err(),
                 "parity case {name} unexpectedly passed validate_elarni_groups"
+            );
+            let bad_str = serde_json::to_string(bad).unwrap();
+            let req = format!(
+                r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{bad_str},"name":"Bad"}}],"now":100.0}}}}"#
+            );
+            let (st, reply) = ffi_raw(&req);
+            assert_eq!(
+                st,
+                crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT,
+                "parity case {name} unexpectedly passed subscriptionMerge FFI: {reply}"
             );
         }
     }

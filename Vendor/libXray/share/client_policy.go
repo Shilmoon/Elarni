@@ -79,7 +79,7 @@ func ValidateClientFileAccessWithPolicy(raw []byte) error {
 
 const (
 	maxJSONNestingDepth     = 128
-	maxJSONRawScanDepth     = 10_000
+	maxJSONRawScanDepth     = 10_005
 	reservedPolicyTagPrefix = "elarni-policy-"
 	exactSelectorPrefix     = "elarni-exact:"
 )
@@ -107,6 +107,7 @@ func rawJSONMentionsElarniGroupsOrCapabilities(raw []byte) bool {
 		nextIgn   bool
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	stack := make([]frame, 0, 16)
 	for {
 		tok, err := dec.Token()
@@ -257,7 +258,7 @@ func decodeStrictJSONToken(dec *json.Decoder, tok json.Token, depth int) (any, e
 			}
 			folded := jsonKey(key)
 			if seen[folded] || (!isASCII(key) && isASCII(folded)) {
-				return nil, fmt.Errorf("duplicate or ambiguous JSON key %q", key)
+				return nil, fmt.Errorf("duplicate or ambiguous JSON key")
 			}
 			seen[folded] = true
 			val, err := decodeStrictJSONValue(dec, depth+1)
