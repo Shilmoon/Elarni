@@ -1580,6 +1580,27 @@ enum RoutingDomainDecoder {
   static func isRoutingLink(_ value: String) -> Bool {
     ["happ://routing/", "incy://routing/", "elarni://routing/"].contains(where: value.hasPrefix)
   }
+
+  /// Strictly decodes a v1 `classifyLinkAction` domain reply.
+  static func decodeLinkAction(_ response: [String: Any]) -> String? {
+    guard let version = response["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(version),
+          version.intValue == 1,
+          let kind = response["kind"] as? String else { return nil }
+    guard kind == "action",
+          let action = response["action"] as? String,
+          ["connect", "disconnect", "toggle", "status"].contains(action) else { return nil }
+    return action
+  }
+
+  /// Classifies a deep link via Rust `classifyLinkAction`, returning `"connect"`, `"disconnect"`,
+  /// `"toggle"`, `"status"`, or `nil` for non-command/invalid links.
+  static func classifyLinkAction(_ value: String) -> String? {
+    guard value.utf8.count <= 4 * 1024 * 1024,
+          let response = try? request("classifyLinkAction", payload: ["link": value]) else { return nil }
+    return decodeLinkAction(response)
+  }
   struct Result {
     let action: String
     let activate: Bool

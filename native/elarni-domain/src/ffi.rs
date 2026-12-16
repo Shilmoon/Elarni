@@ -529,6 +529,26 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "classifyLinkAction" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid link action payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<crate::link_action::ClassifyLinkActionRequest>(
+                envelope.payload,
+            ) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid link action payload"}),
+                );
+            };
+            (
+                ELARNI_STATUS_OK,
+                json!(crate::link_action::classify_link_action(&payload.link)),
+            )
+        }
         // Routing explanations (routing_explain.rs documents each request and response).
         "routingOverview" => {
             let Ok(payload) =

@@ -389,11 +389,26 @@ final class DesktopProxy {
   Future<void> _links = Future<void>.value();
   int _linkStopGeneration = 0;
 
+  ConnectionAction? _classifyLinkAction(String value) {
+    if (value.length > 4 * 1024 * 1024 ||
+        utf8.encode(value).length > 4 * 1024 * 1024) {
+      return null;
+    }
+    return ConnectionAction.decode(
+      _domainRequest('classifyLinkAction', {'link': value}),
+    );
+  }
+
   Future<void> handleLinks(List<String> values) {
     // A stop link must reach the command owner while a connect link is pending.
-    final action = values.length == 1
-        ? ConnectionAction.fromLink(values.single)
-        : null;
+    ConnectionAction? action;
+    if (values.length == 1) {
+      try {
+        action = _classifyLinkAction(values.single);
+      } on Object {
+        action = null;
+      }
+    }
     final generation = _linkStopGeneration;
     if (action == ConnectionAction.disconnect ||
         action == ConnectionAction.toggle && _automation.intent) {
@@ -429,7 +444,7 @@ final class DesktopProxy {
       try {
         if (utf8.encode(value).length > 4 * 1024 * 1024)
           throw desktopError('import_too_large');
-        final action = ConnectionAction.fromLink(value);
+        final action = _classifyLinkAction(value);
         if (action != null) {
           if (action == ConnectionAction.status) continue;
           final stop =

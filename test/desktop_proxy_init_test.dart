@@ -136,12 +136,18 @@ void main() {
     expect(loads, 1);
   });
 
+  Map<String, Object?> nonCommandDomain(String operation, Map<String, Object?> _) {
+    expect(operation, 'classifyLinkAction');
+    return {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null};
+  }
+
   // The window words the code in its language.
   test('a client link that cannot be imported is reported by code', () async {
     final notices = <String?>[];
     final proxy = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
+      domainSync: nonCommandDomain,
       catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
       platformIO: (_, _) async => {},
       confirmLink: (_) async => true,
@@ -161,6 +167,7 @@ void main() {
     final proxy = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
+      domainSync: nonCommandDomain,
       catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
       platformIO: (_, _) async => {},
       confirmLink: (prompt) async {
@@ -180,11 +187,23 @@ void main() {
   test(
     'external connect, open and toggle links require confirmation and decline in headless mode',
     () async {
+      final linkCases = <String, Map<String, Object?>>{
+        for (final item in ((jsonDecode(
+                  File('native/elarni-domain/tests/fixtures/link_actions.json').readAsStringSync(),
+                ) as Map<String, Object?>)['cases']! as List<Object?>).cast<Map<Object?, Object?>>())
+          (item['payload']! as Map)['link']! as String: Map<String, Object?>.from(item['response']! as Map),
+      };
+      Map<String, Object?> classifyFixture(String op, Map<String, Object?> payload) {
+        expect(op, 'classifyLinkAction');
+        return linkCases[payload['link']! as String]!;
+      }
+
       final asked = <String>[];
       final ioCalls = <String>[];
       final proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
+        domainSync: classifyFixture,
         catalogIO: (method, _) async {
           ioCalls.add(method);
           throw PlatformException(code: 'storage_busy');
@@ -209,6 +228,7 @@ void main() {
       final headless = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
+        domainSync: classifyFixture,
         unattended: true,
         catalogIO: (method, _) async {
           headlessCalls.add(method);
@@ -230,6 +250,7 @@ void main() {
       final dying = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
+        domainSync: classifyFixture,
         catalogIO: (method, _) async {
           disposedCalls.add(method);
           throw PlatformException(code: 'storage_busy');
@@ -243,6 +264,23 @@ void main() {
       gate.complete(true);
       await pending;
       expect(disposedCalls, isEmpty);
+
+      // Malformed classifyLinkAction replies fail closed without prompting or acting.
+      final malformedNotices = <String?>[];
+      final malformedAsked = <String>[];
+      final malformed = DesktopProxy(
+        corePath: 'unused-core',
+        domainPath: 'unused-domain',
+        domainSync: (_, _) => {'schemaVersion': 2, 'kind': 'action', 'action': 'connect'},
+        catalogIO: (_, _) async => throw StateError('unexpected catalogIO'),
+        platformIO: (_, _) async => {},
+        confirmLink: (p) async { malformedAsked.add(p); return true; },
+      );
+      addTearDown(malformed.dispose);
+      malformed.control.setImportListener(malformedNotices.add);
+      await malformed.handleLinks(['elarni://connect']);
+      expect(malformedAsked, isEmpty);
+      expect(malformedNotices, ['links_failed']);
     },
   );
 
