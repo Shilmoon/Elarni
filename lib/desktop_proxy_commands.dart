@@ -822,6 +822,7 @@ extension _ProxyCommands on DesktopProxy {
                       domainPath,
                       candidate.data,
                       unchecked,
+                      portableDefaults: candidate.portableDefaults,
                     );
             } on PlatformException catch (error) {
               if (error.code != 'unsupported_profile') rethrow;
@@ -829,6 +830,7 @@ extension _ProxyCommands on DesktopProxy {
                 domainPath,
                 candidate.data,
                 {for (final node in nodes) node['id']! as String},
+                portableDefaults: candidate.portableDefaults,
               );
               if (refused.isEmpty) rethrow;
             }
@@ -937,6 +939,7 @@ extension _ProxyCommands on DesktopProxy {
                   domainPath,
                   candidate.data,
                   unchecked,
+                  portableDefaults: candidate.portableDefaults,
                 );
                 if (refused.isNotEmpty &&
                     !candidate.dropRefused(local.id, refused, added: added))
@@ -951,6 +954,7 @@ extension _ProxyCommands on DesktopProxy {
                 domainPath,
                 candidate.data,
                 added,
+                portableDefaults: candidate.portableDefaults,
               );
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;

@@ -323,7 +323,15 @@ struct AppTunnelSettings: Codable, Equatable {
     case is String where base == nil: break
     default: throw RunnerTunnelError.invalidSettings
     }
-    let merged = (base ?? Self.resolvedDefaults()).planMap.merging(arguments) { _, supplied in supplied }
+    var defaultsMap = (base ?? Self.resolvedDefaults()).planMap
+    if base == nil,
+       arguments["profileDNSMode"] == nil || arguments["profileDNSMode"] is NSNull,
+       let legacyDNS = arguments["useDNSFromJSON"] as? NSNumber,
+       CFGetTypeID(legacyDNS) == CFBooleanGetTypeID(),
+       !legacyDNS.boolValue {
+      defaultsMap.removeValue(forKey: "profileDNSMode")
+    }
+    let merged = defaultsMap.merging(arguments) { _, supplied in supplied }
     guard let data = try? JSONSerialization.data(withJSONObject: merged),
           let value = try? JSONDecoder().decode(Self.self, from: data) else {
       throw RunnerTunnelError.invalidSettings
@@ -468,6 +476,10 @@ struct AppTunnelSettings: Codable, Equatable {
     if let derived = normalized["useDNSFromJSON"] as? NSNumber,
        CFGetTypeID(derived) == CFBooleanGetTypeID() {
       useDNSFromJSON = derived.boolValue
+    }
+    if initialLoad, profileDNSMode == nil, !useDNSFromJSON,
+       let mode = normalized["profileDNSMode"] as? String {
+      profileDNSMode = mode
     }
     if normalized["profilePreferredIP"] == nil {
       profilePreferredIP = nil
@@ -645,10 +657,8 @@ struct AppTunnelSettings: Codable, Equatable {
     ]), var map = reply["runtimeSettings"] as? [String: Any] else {
       return [:]
     }
-    map["onDemandEnabled"] = onDemandEnabled
     map["enforceRoutes"] = enforceRoutes
     map["includeAllNetworks"] = includeAllNetworks
-    map["disconnectOnSleep"] = disconnectOnSleep
     map["resolveServer"] = resolveServer
     map["xrayTunEnabled"] = xrayTunEnabled
     if let perAppMode { map["perAppMode"] = perAppMode }

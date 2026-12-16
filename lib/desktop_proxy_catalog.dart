@@ -898,7 +898,12 @@ extension _ProxyCatalog on DesktopProxy {
                 'nodeIds': missing.toList(),
               }),
             )
-          : await DesktopProxy._digestsOff(domainPath, catalog.data, missing);
+          : await DesktopProxy._digestsOff(
+              domainPath,
+              catalog.data,
+              missing,
+              portableDefaults: catalog.portableDefaults,
+            );
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
         (_compiledMemo[node.shared] ??= {})[node.key] = _Compiled(digest, pass);
@@ -1075,6 +1080,7 @@ extension _ProxyCatalog on DesktopProxy {
       domainPath,
       catalog.data,
       node['id']! as String,
+      portableDefaults: catalog.portableDefaults,
     );
   }
 
@@ -1098,6 +1104,7 @@ extension _ProxyCatalog on DesktopProxy {
             catalog.data,
             node['id']! as String,
             backups,
+            portableDefaults: catalog.portableDefaults,
           );
     return (raw: reply['configUtf8']! as String, failover: reply['failover']);
   }

@@ -335,12 +335,13 @@ void main() {
           ...settingsPlanDomain(op, payload),
           'socksPort': 10999,
           'idleTimeoutSeconds': 900,
+          'memoryLimitMB': 256,
         };
       }
       return settingsPlanDomain(op, payload);
     }
 
-    // Fresh install takes injected portable defaults while keeping local fresh-install auth & TUN choices.
+    // Fresh install takes injected portable defaults (including memoryLimitMB) while keeping local fresh-install auth & TUN choices.
     final fresh = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
@@ -362,16 +363,33 @@ void main() {
     expect(defaultsCalls, isNotEmpty);
     expect(freshSettings.socksPort, 10999);
     expect(freshSettings.idleTimeoutSeconds, 900);
+    expect(freshSettings.memoryLimitMB, 256);
     expect(freshSettings.xrayTunEnabled, isTrue);
     expect(freshSettings.inboundAuthEnabled, isTrue);
     expect(savedCatalog, isNotNull);
 
-    // Persisted catalog with omitted portable fields falls back to injected Rust defaults.
+    // Persisted catalog with omitted portable fields falls back to injected Rust defaults in BOTH snapshot and worker compilation.
     final legacyCatalog = DesktopCatalog.empty();
     final legacySettings = catalogMap(legacyCatalog['settings']);
     legacySettings.remove('socksPort');
     legacySettings.remove('idleTimeoutSeconds');
+    legacySettings.remove('memoryLimitMB');
     legacyCatalog['settings'] = legacySettings;
+    legacyCatalog['subscriptions'] = [
+      {
+        'id': 'sub-1',
+        'name': 'Local',
+        'nodes': [
+          {
+            'id': 'node-1',
+            'name': 'One',
+            'format': 'xrayProfile',
+            'config': {'outbounds': []},
+          },
+        ],
+        'hiddenNodes': <Object?>[],
+      },
+    ];
     final loaded = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
@@ -391,6 +409,81 @@ void main() {
     final loadedSettings = await loaded.control.tunnelSettings();
     expect(loadedSettings.socksPort, 10999);
     expect(loadedSettings.idleTimeoutSeconds, 900);
+    expect(loadedSettings.memoryLimitMB, 256);
+
+    CatalogMap? compiledPayload;
+    final compiled = DesktopProxy.compileWithWorker(
+      copyCatalog(legacyCatalog),
+      (op, payload) {
+        if (op == 'compileProfile') {
+          compiledPayload = copyCatalog(payload);
+          return {'configUtf8': '{"compiled":true}'};
+        }
+        return customDefaults(op, payload);
+      },
+      'node-1',
+      portableDefaults: DesktopProxy.portableDefaults(customDefaults),
+    );
+    expect(compiled, '{"compiled":true}');
+    expect(compiledPayload?['socksPort'], 10999);
+    expect(catalogMap(compiledPayload?['runtime'])['connectionIdleSeconds'], 900);
+
+    // Legacy saved record with useDNSFromJSON: false and no profileDNSMode must stay 'default' / false on load, compile, and unrelated edits.
+    final legacyDnsCatalog = copyCatalog(legacyCatalog);
+    final legacyDnsSettings = catalogMap(legacyDnsCatalog['settings']);
+    legacyDnsSettings.remove('profileDNSMode');
+    legacyDnsSettings['useDNSFromJSON'] = false;
+    legacyDnsCatalog['settings'] = legacyDnsSettings;
+    CatalogMap? savedAfterEdit;
+    final legacyDnsProxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      linux: false,
+      catalogIO: (method, payload) async => switch (method) {
+        'loadCatalog' => {
+          'revision': 'rev-dns-1',
+          'catalog': {'version': 1, 'committed': copyCatalog(legacyDnsCatalog)},
+        },
+        'saveCatalog' => () {
+          savedAfterEdit = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-dns-2'};
+        }(),
+        _ => {'revision': 'rev-dns-1'},
+      },
+      platformIO: (_, _) async => {},
+      domainSync: customDefaults,
+      domainIO: (_, _) async => {},
+    );
+    addTearDown(legacyDnsProxy.dispose);
+    final dnsLoaded = await legacyDnsProxy.control.tunnelSettings();
+    expect(dnsLoaded.profileDNSMode, 'default');
+    expect(dnsLoaded.useDNSFromJSON, isFalse);
+
+    CatalogMap? legacyCompiledPayload;
+    DesktopProxy.compileWithWorker(
+      copyCatalog(legacyDnsCatalog),
+      (op, payload) {
+        if (op == 'compileProfile') {
+          legacyCompiledPayload = copyCatalog(payload);
+          return {'configUtf8': '{"compiled":true}'};
+        }
+        return customDefaults(op, payload);
+      },
+      'node-1',
+      portableDefaults: DesktopProxy.portableDefaults(customDefaults),
+    );
+    expect(catalogMap(legacyCompiledPayload?['runtime'])['profileDnsMode'], 'default');
+
+    // Unrelated credentials update must preserve the legacy opt-out instead of reversing it to inherit/true.
+    await legacyDnsProxy.control.updateInboundCredentials(
+      'user1',
+      'password123',
+    );
+    final persistedSettings = catalogMap(
+      catalogMap(savedAfterEdit!['committed'])['settings'],
+    );
+    expect(persistedSettings['profileDNSMode'], 'default');
+    expect(persistedSettings['useDNSFromJSON'], isFalse);
   });
 
   test('DesktopIntegration migrates legacy activeProxy probe mode through settingsPlan', () async {

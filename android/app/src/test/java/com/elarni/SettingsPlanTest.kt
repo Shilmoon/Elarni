@@ -196,5 +196,11 @@ class SettingsPlanTest {
         val activePlan = Settings.runtimePlan(activeCase.payload.getJSONObject("settings")) { _, _ -> activeCase.response }
         assertEquals("9.9.9.9", activePlan.getJSONObject("runtimeSettings").getJSONObject("customDNS").getString("RemoteDNSIP"))
         assertEquals("9.9.9.9", activePlan.getJSONObject("compilerRuntime").getJSONObject("customDns").getString("RemoteDNSIP"))
+
+        // Explicit JSON nulls on portable keys are preserved so Rust retains its strict type checks.
+        val nullPayload = Settings.portablePayload(obj("inboundAuthEnabled" to JSONObject.NULL, "theme" to "dark"))
+        assertTrue(nullPayload.has("inboundAuthEnabled"))
+        assertTrue(nullPayload.isNull("inboundAuthEnabled"))
+        assertFalse(nullPayload.has("theme"))
     }
 }

@@ -211,8 +211,70 @@ struct NativeControlChecks {
       }
       let plan = fullMac.connectionPlanMap
       guard plan["xrayTunEnabled"] as? Bool == true, plan["hideVPNIcon"] as? Bool == true,
-            plan["protectOnFailure"] == nil else {
+            plan["protectOnFailure"] == nil,
+            plan["onDemandEnabled"] == nil,
+            plan["disconnectOnSleep"] == nil else {
         throw Failure(message: "macOS connectionPlanMap did not preserve local runtime fields cleanly")
+      }
+      // Regression: legacy saved record with useDNSFromJSON: false and no profileDNSMode must stay default/false
+      // through load, runtime projection, compilerRuntime, and subsequent unrelated updates.
+      do {
+        let legacySuite = "elarni.settings-legacy-dns.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyJSON = try JSONSerialization.data(withJSONObject: ["useDNSFromJSON": false])
+        legacyDefaults.set(legacyJSON, forKey: "ElarniTunnelSettingsV1")
+        let legacyStore = TunnelSettingsStore(defaults: legacyDefaults)
+        guard legacyStore.current.useDNSFromJSON == false,
+              legacyStore.current.profileDNSMode == "default",
+              legacyStore.current.connectionPlanMap["profileDNSMode"] as? String == "default",
+              legacyStore.current.connectionPlanMap["useDNSFromJSON"] as? Bool == false,
+              legacyStore.current.compilerRuntime["profileDnsMode"] as? String == "default" else {
+          throw Failure(message: "macOS legacy useDNSFromJSON:false regressed to profile DNS")
+        }
+        let edited = try AppTunnelSettings(arguments: ["socksPort": 10_895], base: legacyStore.current)
+        guard edited.socksPort == 10_895,
+              edited.useDNSFromJSON == false,
+              edited.profileDNSMode == "default",
+              edited.connectionPlanMap["profileDNSMode"] as? String == "default" else {
+          throw Failure(message: "macOS unrelated update reversed legacy DNS opt-out")
+        }
+      }
+      // Regression: near-60KiB saved macOS settings (128 per-app block targets with 226-227 byte paths + UUID ref)
+      // must load cleanly without exceeding maxSettingsPayloadBytes or falling back to defaults.
+      do {
+        let nearSuite = "elarni.settings-near-limit.\(UUID().uuidString)"
+        let nearDefaults = UserDefaults(suiteName: nearSuite)!
+        defer { nearDefaults.removePersistentDomain(forName: nearSuite) }
+        var near = AppTunnelSettings.resolvedDefaults()
+        near.xrayTunEnabled = true
+        near.perAppMode = "bypass"
+        near.inboundAuthEnabled = true
+        let credRef = "inbound." + UUID().uuidString.lowercased()
+        near.inboundCredentialRef = credRef
+        let processes = (0..<128).map { i -> String in
+          let prefix = String(format: "/Applications/NearLimitApp-%03d-", i)
+          let suffix = ".app"
+          let targetLen = (i < 104) ? 228 : 227
+          return prefix + String(repeating: "a", count: max(1, targetLen - prefix.count - suffix.count)) + suffix
+        }
+        near.perAppProcesses = processes
+        near.perAppTargets = Dictionary(uniqueKeysWithValues: processes.map { ($0, "block") })
+        var sizedCheck = near.connectionPlanMap
+        sizedCheck["perAppTargets"] = near.perAppTargets
+        let sizedBytes = (try JSONSerialization.data(withJSONObject: sizedCheck, options: [.sortedKeys])).count
+        guard sizedBytes > AppTunnelSettings.maxSettingsPayloadBytes - 50,
+              sizedBytes <= AppTunnelSettings.maxSettingsPayloadBytes else {
+          throw Failure(message: "near-limit fixture size \(sizedBytes) not within 50 bytes of \(AppTunnelSettings.maxSettingsPayloadBytes)")
+        }
+        try near.validate()
+        nearDefaults.set(try JSONEncoder().encode(near), forKey: "ElarniTunnelSettingsV1")
+        let nearStore = TunnelSettingsStore(defaults: nearDefaults)
+        guard nearStore.current.perAppMode == "bypass",
+              nearStore.current.perAppTargets.count == 128,
+              nearStore.current.inboundCredentialRef == credRef else {
+          throw Failure(message: "near-limit saved macOS settings fell back to defaults on load")
+        }
       }
       // Changing a Rust default propagates through TunnelSettingsStore initialization and omitted-field loads.
       defer { AppTunnelSettings.domainPlan = nil }

@@ -167,11 +167,11 @@ final class DesktopCatalog {
   // Tests move the refresh schedule's clock instead of waiting for it.
   final DateTime Function() clock;
   final CatalogMap? _portableDefaults;
+  CatalogMap? get portableDefaults => _portableDefaults;
   static CatalogMap empty({CatalogMap? portableDefaults}) {
     final defaults = TunnelSettings.fromMap({
       ...?portableDefaults,
       'xrayTunEnabled': true,
-      'memoryLimitMB': 0,
       // Other local apps must not reach the listeners without a login (v2rayNG #5457).
       'inboundAuthEnabled': true,
     });
@@ -226,6 +226,7 @@ final class DesktopCatalog {
           native,
           domain,
           clock: clock,
+          portableDefaults: _portableDefaults,
         );
       }
     }
@@ -669,11 +670,19 @@ final class DesktopCatalog {
   List<CatalogMap> get routes => catalogList(data['profiles']);
   CatalogMap get assignments => catalogMap(data['assignments']);
   String? get selected => data['selectedNodeId'] as String?;
-  TunnelSettings get settings => TunnelSettings.fromMap({
-    ...?_portableDefaults,
-    ...catalogMap(data['settings']),
-    'inboundCredentialsConfigured': data['inboundCredentials'] is Map,
-  });
+  TunnelSettings get settings {
+    final stored = catalogMap(data['settings']);
+    final merged = <String, Object?>{
+      ...?_portableDefaults,
+      ...stored,
+      'inboundCredentialsConfigured': data['inboundCredentials'] is Map,
+    };
+    if (stored['profileDNSMode'] == null &&
+        stored['useDNSFromJSON'] == false) {
+      merged.remove('profileDNSMode');
+    }
+    return TunnelSettings.fromMap(merged);
+  }
   CatalogMap settingsSnapshot() => {
     ...settings.toMap(),
     'inboundCredentialsConfigured': data['inboundCredentials'] is Map,

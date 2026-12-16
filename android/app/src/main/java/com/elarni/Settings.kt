@@ -343,7 +343,7 @@ object Settings {
     /** Extracts only the portable settings keys allowed to cross the Rust `settingsPlan` boundary. */
     fun portablePayload(value: JSONObject): JSONObject = JSONObject().apply {
         for (key in portableKeys) {
-            if (value.has(key) && !value.isNull(key)) put(key, value.get(key))
+            if (value.has(key)) put(key, value.get(key))
         }
     }
     /** Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`. */

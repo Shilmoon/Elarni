@@ -850,12 +850,15 @@ final class DesktopProxy {
   static Future<Map<String, String>> _digestsOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(
       path,
       (request) => {
-        for (final input in _compileInputs(_workerCatalog(data, request)))
+        for (final input in _compileInputs(
+          _workerCatalog(data, request, portableDefaults: portableDefaults),
+        ))
           if (nodeIds.contains(input.node['id']))
             input.node['id']! as String: sha256
                 .convert(
@@ -877,12 +880,13 @@ final class DesktopProxy {
   static Future<Set<String>> _refusedOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String>{};
       for (final input in _compileInputs(
-        _workerCatalog(data, request),
+        _workerCatalog(data, request, portableDefaults: portableDefaults),
         checking: true,
       )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
@@ -898,16 +902,36 @@ final class DesktopProxy {
     }),
   );
 
+  static String compileWithWorker(
+    CatalogMap data,
+    DomainRequest request,
+    String nodeId, {
+    CatalogMap? portableDefaults,
+  }) {
+    final catalog = _workerCatalog(
+      data,
+      request,
+      portableDefaults: portableDefaults,
+    );
+    return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
+        as String;
+  }
+
   static Future<String> _compileOff(
     String path,
     CatalogMap data,
-    String nodeId,
-  ) => Isolate.run(
-    () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
-      return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
-          as String;
-    }),
+    String nodeId, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
+    () => _withDomain(
+      path,
+      (request) => compileWithWorker(
+        data,
+        request,
+        nodeId,
+        portableDefaults: portableDefaults,
+      ),
+    ),
   );
 
   // The config of a tunnel whose core may move to [backups] by itself, and
@@ -916,10 +940,15 @@ final class DesktopProxy {
     String path,
     CatalogMap data,
     String nodeId,
-    List<String> backups,
-  ) => Isolate.run(
+    List<String> backups, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
+      final catalog = _workerCatalog(
+        data,
+        request,
+        portableDefaults: portableDefaults,
+      );
       final reply = _compileWith(
         request,
         catalog,
@@ -932,11 +961,13 @@ final class DesktopProxy {
 
   static DesktopCatalog _workerCatalog(
     CatalogMap data,
-    DomainRequest request,
-  ) => DesktopCatalog(
+    DomainRequest request, {
+    CatalogMap? portableDefaults,
+  }) => DesktopCatalog(
     data,
     (_, _) => throw StateError('Compile workers make no platform calls.'),
     request,
+    portableDefaults: portableDefaults ?? DesktopProxy.portableDefaults(request),
   );
 
   static T _withDomain<T>(String path, T Function(DomainRequest) work) {
