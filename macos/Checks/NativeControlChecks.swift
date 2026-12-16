@@ -1033,12 +1033,24 @@ struct NativeControlChecks {
       throw Failure(message: "routingDescribe reply mismatch: \(described)")
     }
 
+    let plan = try await messenger.call("routePlan", arguments: [
+      "platform": "macos",
+      "includedRoutes": ["0.0.0.0/0", "::/0"],
+      "excludedRoutes": [],
+    ])
+    guard plan["schemaVersion"] as? Int == 1,
+          plan["ok"] as? Bool == true,
+          (plan["preview"] as? [String: Any])?["includeAll"] as? Bool == true else {
+      throw Failure(message: "routePlan reply mismatch: \(plan)")
+    }
+
     for (method, args, expectedCode) in [
       ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
       ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
       ("routingEntries", ["rule": "domain:ru"] as [String: Any], "not_a_list_rule"),
       ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("routePlan", ["unknownField": 1] as [String: Any], "native_unavailable"),
     ] {
       do {
         _ = try await messenger.call(method, arguments: args)

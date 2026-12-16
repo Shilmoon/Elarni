@@ -34,6 +34,16 @@ abstract interface class RoutingExplain {
     String rule, [
     GeoFilePaths files = GeoFilePaths.none,
   ]);
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  });
 }
 
 Map<String, Object?> routingOverviewPayload({
@@ -62,6 +72,26 @@ Map<String, Object?> routingEntriesPayload(GeoFilePaths files, String rule, {int
 
 Map<String, Object?> routingDescribePayload(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
     {'rule': rule, 'files': files.toMap()};
+
+Map<String, Object?> routePlanPayload({
+  required String platform,
+  required List<String> includedRoutes,
+  List<String> excludedRoutes = const [],
+  bool includeAllNetworks = false,
+  bool blockWithoutVpn = false,
+  bool hideVpnIcon = false,
+  bool keepDiscovery = false,
+  bool enforceRoutes = false,
+}) => {
+  'platform': platform,
+  'includedRoutes': includedRoutes,
+  'excludedRoutes': excludedRoutes,
+  'includeAllNetworks': includeAllNetworks,
+  'blockWithoutVpn': blockWithoutVpn,
+  'hideVpnIcon': hideVpnIcon,
+  'keepDiscovery': keepDiscovery,
+  'enforceRoutes': enforceRoutes,
+};
 
 /// Where the selected server's traffic goes Direct (`directSources` in
 /// `native/elarni-domain/src/direct_sources.rs`), in the domain's order.
@@ -164,6 +194,69 @@ final class NetworkRoutes extends _Value {
   @override
   List<Object?> get _props => [included, excluded, includeAll];
 }
+
+/// `routePlan` v1 response (`RoutePlanResponse` in `native/elarni-domain/src/cidr.rs`).
+final class RoutePlanData extends _Value {
+  const RoutePlanData({
+    required this.ok,
+    this.error,
+    required this.canonicalIncluded,
+    required this.canonicalExcluded,
+    required this.hasEffectiveRoutes,
+    required this.routesIpv6,
+    required this.requiredRoutes,
+    this.preview,
+    required this.installed,
+  });
+
+  factory RoutePlanData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutePlanData');
+    final ok = m.flag('ok');
+    final previewMap = m.objOrNull('preview');
+    if (ok && previewMap == null) {
+      throw const FormatException('Expected preview when RoutePlanData.ok is true.');
+    }
+    return RoutePlanData(
+      ok: ok,
+      error: m.strOrNull('error'),
+      canonicalIncluded: m.strs('canonicalIncluded'),
+      canonicalExcluded: m.strs('canonicalExcluded'),
+      hasEffectiveRoutes: m.flag('hasEffectiveRoutes'),
+      routesIpv6: m.flag('routesIpv6'),
+      requiredRoutes: m.strs('requiredRoutes'),
+      preview: previewMap == null
+          ? null
+          : NetworkRoutes(
+              included: previewMap.strs('included'),
+              excluded: previewMap.strs('excluded'),
+              includeAll: previewMap.flag('includeAll'),
+            ),
+      installed: m.strs('installed'),
+    );
+  }
+
+  final bool ok, hasEffectiveRoutes, routesIpv6;
+  final String? error;
+  final List<String> canonicalIncluded, canonicalExcluded, requiredRoutes, installed;
+  final NetworkRoutes? preview;
+
+  @override
+  List<Object?> get _props => [
+    ok,
+    error,
+    canonicalIncluded,
+    canonicalExcluded,
+    hasEffectiveRoutes,
+    routesIpv6,
+    requiredRoutes,
+    preview,
+    installed,
+  ];
+}
+
+/// Decodes a `routePlan` v1 reply, validating `schemaVersion == 1` and shape.
+RoutePlanData decodeRoutePlan(Object? reply) =>
+    RoutePlanData.fromMap(_asMap(reply, 'routePlan'));
 
 enum RuleAction { block, direct, proxy }
 enum RuleField { sites, ips }
@@ -683,6 +776,29 @@ final class RoutingExplainClient implements RoutingExplain {
   RuleMeaning? peekDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _peek<RuleMeaning>('routingDescribe', routingDescribePayload(rule, files));
 
+  RoutePlanData? peekRoutePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) => _peek<RoutePlanData>(
+    'routePlan',
+    routePlanPayload(
+      platform: platform,
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: includeAllNetworks,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+      keepDiscovery: keepDiscovery,
+      enforceRoutes: enforceRoutes,
+    ),
+  );
+
   @override
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -721,6 +837,40 @@ final class RoutingExplainClient implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _request('routingDescribe', routingDescribePayload(rule, files), () => _backend.routingDescribe(rule, files));
+
+  @override
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) => _request(
+    'routePlan',
+    routePlanPayload(
+      platform: platform,
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: includeAllNetworks,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+      keepDiscovery: keepDiscovery,
+      enforceRoutes: enforceRoutes,
+    ),
+    () => _backend.routePlan(
+      platform: platform,
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: includeAllNetworks,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+      keepDiscovery: keepDiscovery,
+      enforceRoutes: enforceRoutes,
+    ),
+  );
 
   static String _cacheKey(String op, Map<String, Object?> payload) => jsonEncode([op, payload]);
 

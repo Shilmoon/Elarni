@@ -186,7 +186,7 @@ final class TunnelMethodChannel {
       // Routing explanations are pure functions of profile text and file paths; they run off the
       // main actor on a serial queue and never wait on the catalog or command coordinator.
       switch call.method {
-      case "routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe":
+      case "routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe", "routePlan":
         Task { @MainActor in
           do {
             let arguments: [String: Any]

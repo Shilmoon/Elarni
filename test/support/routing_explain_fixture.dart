@@ -51,6 +51,78 @@ final class RoutingExplainFixture {
       _byKey[canonicalExplainRequestKey(operation, payload)]?.response;
 }
 
+typedef RoutePlanFixtureCase = ({
+  String name,
+  Map<String, Object?> payload,
+  Map<String, Object?> response,
+});
+
+/// Golden `routePlan` v1 fixture backed by
+/// `native/elarni-domain/tests/fixtures/route_plans.json`.
+final class RoutePlanFixture {
+  RoutePlanFixture._(this.cases, this._byKey);
+  static final RoutePlanFixture shared = RoutePlanFixture.load();
+
+  factory RoutePlanFixture.load([
+    String path = 'native/elarni-domain/tests/fixtures/route_plans.json',
+  ]) {
+    final decoded = jsonDecode(File(path).readAsStringSync()) as Map<String, Object?>;
+    final cases = <RoutePlanFixtureCase>[];
+    final byKey = <String, RoutePlanFixtureCase>{};
+    for (final raw in decoded['cases']! as List<Object?>) {
+      final item = raw! as Map<String, Object?>;
+      final entry = (
+        name: item['name']! as String,
+        payload: Map<String, Object?>.from(item['payload']! as Map),
+        response: Map<String, Object?>.from(item['response']! as Map),
+      );
+      final key = canonicalRoutePlanRequestKey(entry.payload);
+      if (byKey.containsKey(key)) throw StateError('Duplicate routePlan fixture key: ${entry.name}');
+      cases.add(entry);
+      byKey[key] = entry;
+    }
+    return RoutePlanFixture._(List.unmodifiable(cases), byKey);
+  }
+
+  final List<RoutePlanFixtureCase> cases;
+  final Map<String, RoutePlanFixtureCase> _byKey;
+
+  Map<String, Object?>? lookup(Map<String, Object?> payload) {
+    var hit = _byKey[canonicalRoutePlanRequestKey(payload)]?.response;
+    if (hit == null &&
+        const {'windows', 'linux'}.contains(payload['platform']) &&
+        payload['blockWithoutVpn'] == true &&
+        payload['keepDiscovery'] == true) {
+      hit = _byKey[canonicalRoutePlanRequestKey({...payload, 'keepDiscovery': false})]?.response;
+    }
+    return hit == null ? null : jsonDecode(jsonEncode(hit)) as Map<String, Object?>;
+  }
+
+  /// Synchronous domain stand-in for `DesktopProxy(domainSync: ...)` unit tests.
+  Map<String, Object?> domain(String operation, Map<String, Object?> payload) {
+    if (operation == 'routePlan') {
+      return lookup(payload) ??
+          (throw StateError('Unexpected routePlan request: ${jsonEncode(payload)}'));
+    }
+    throw StateError('Unexpected domainSync operation in RoutePlanFixture: $operation');
+  }
+}
+
+/// Canonical JSON key for a `routePlan` v1 request, normalizing Rust's serde
+/// defaults while preserving any mismatch or unknown field.
+String canonicalRoutePlanRequestKey(Map<String, Object?> payload) {
+  final normalized = <String, Object?>{
+    'excludedRoutes': const <Object?>[],
+    'includeAllNetworks': false,
+    'blockWithoutVpn': false,
+    'hideVpnIcon': false,
+    'keepDiscovery': false,
+    'enforceRoutes': false,
+    ...payload,
+  };
+  return jsonEncode(_sortKeys(normalized));
+}
+
 typedef RoutingExplainHandler =
     FutureOr<Map<String, Object?>?> Function(String operation, Map<String, Object?> payload);
 
@@ -68,6 +140,10 @@ mixin FakeRoutingExplain implements RoutingExplain {
     if (explainHandler case final handler?) {
       final handled = await handler(operation, payload);
       if (handled != null) return handled;
+    }
+    if (operation == 'routePlan') {
+      return RoutePlanFixture.shared.lookup(payload) ??
+          (throw StateError('Unexpected routePlan request: ${jsonEncode(payload)}'));
     }
     return explainFixture.lookup(operation, payload) ??
         (throw StateError('Unexpected routing explain request: $operation ${jsonEncode(payload)}'));
@@ -117,6 +193,32 @@ mixin FakeRoutingExplain implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
       RuleMeaning.fromMap(await _explain('routingDescribe', routingDescribePayload(rule, files)));
+
+  @override
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) async => decodeRoutePlan(
+    await _explain(
+      'routePlan',
+      routePlanPayload(
+        platform: platform,
+        includedRoutes: includedRoutes,
+        excludedRoutes: excludedRoutes,
+        includeAllNetworks: includeAllNetworks,
+        blockWithoutVpn: blockWithoutVpn,
+        hideVpnIcon: hideVpnIcon,
+        keepDiscovery: keepDiscovery,
+        enforceRoutes: enforceRoutes,
+      ),
+    ),
+  );
 }
 
 /// Standalone [RoutingExplain] fake for widgets and tests built without [FakeTunnelControl].

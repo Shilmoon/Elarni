@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: desktop (Windows, Linux, macOS Flutter UI) and Android route validation, canonicalization, preview, and tunnel route installation now delegate to Rust `elarni-domain`'s `routePlan` v1 operation with `schemaVersion == 1` checks, deleting `lib/cidr.dart`, `effectiveRoutes`, Android `Settings.Cidr`, and `RoutingPath.kt` CIDR subtraction while keeping Go `WindowsRoutes` and Apple `TunnelSettingsFactory` independent.
 - For contributors: `elarni-domain` gains pure CIDR parsing, binary prefix subtraction, and the `routePlan` v1 FFI operation (`native/elarni-domain/src/cidr.rs`), pinned by `native/elarni-domain/tests/fixtures/route_plans.json` and cross-checked without switching runtime callers against Dart, Android Kotlin, macOS/iOS Swift (`TunnelSettingsFactory`, `RoutingNetworkRoutes`, `AppTunnelSettings`), and Go `WindowsRoutes` (exact `netipx.IPSet` equivalence).
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.

@@ -438,7 +438,9 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
     }
 
     let keep_discovery_effective = match req.platform {
-        RoutePlatform::Windows | RoutePlatform::Linux => req.block_without_vpn,
+        RoutePlatform::Windows | RoutePlatform::Linux => {
+            req.block_without_vpn || req.keep_discovery
+        }
         RoutePlatform::Macos | RoutePlatform::Ios => req.include_all_networks,
         RoutePlatform::Android => req.keep_discovery,
     };

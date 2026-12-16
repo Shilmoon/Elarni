@@ -123,6 +123,35 @@ final class _ControlledExplain implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _run('describe', rule, () => RuleMeaning(form: RuleMeaningForm.domain, domain: rule));
+
+  @override
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) => _run(
+    'routePlan',
+    '$platform:${includedRoutes.join(",")}',
+    () => RoutePlanData(
+      ok: true,
+      canonicalIncluded: includedRoutes,
+      canonicalExcluded: excludedRoutes,
+      hasEffectiveRoutes: true,
+      routesIpv6: false,
+      requiredRoutes: const ['198.18.0.0/15'],
+      preview: NetworkRoutes(
+        included: includedRoutes,
+        excluded: excludedRoutes,
+        includeAll: includeAllNetworks,
+      ),
+      installed: includedRoutes,
+    ),
+  );
 }
 
 void main() {

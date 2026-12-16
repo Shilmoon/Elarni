@@ -200,14 +200,6 @@ object RoutingExplain {
         put("files", files); put("target", target)
         if (routes != null) put("routes", routes)
     }
-    // Effective tunnel routes mirror Settings.Cidr.routes: discovery multicast stays outside the VPN
-    // unless Android lockdown ("Block connections without VPN") is active, loopback stays outside,
-    // and custom include lists always carry tunnel DNS and FakeDNS pools.
-    private val androidDiscovery = listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8")
-    private val androidLoopback = listOf("127.0.0.0/8", "::1/128")
-    private val androidRequiredV4 = listOf("198.51.100.252/30", "198.18.0.0/15")
-    private val androidRequiredV6 = listOf("fdfe:dcba:9876::/126", "fc00::/18")
-
     /** Whether discovery multicast is routed inside the tunnel: uses the active tunnel's
      *  [tunnelKeepDiscovery] while a tunnel is open ([tunnelOpen]), else [lockdown] for the next connect. */
     fun keepDiscovery(tunnelOpen: Boolean, tunnelKeepDiscovery: Boolean, lockdown: Boolean): Boolean =
@@ -217,32 +209,8 @@ object RoutingExplain {
     fun routes(
         settings: JSONObject,
         lockdown: Boolean = false,
-        resolve: (String) -> java.net.InetAddress = Settings::numericAddress,
-    ): JSONObject? {
-        if (!settings.optBoolean("xrayTunEnabled", true)) return null
-        val includeAll = settings.optBoolean("includeAllNetworks")
-        val configured = settings.strings("includedRoutes")
-        val baseIncluded = if (includeAll) listOf("0.0.0.0/0", "::/0") else configured
-        val userExcluded = settings.strings("excludedRoutes")
-        val parsedIncluded = baseIncluded.mapNotNull { runCatching { Cidr.parse(it, resolve) }.getOrNull() }
-        val parsedUserExcluded = userExcluded.mapNotNull { runCatching { Cidr.parse(it, resolve) }.getOrNull() }
-        // Mirror Cidr.routes: IPv6 required ranges join only when IPv6 traffic remains routed after exclusions.
-        val routesIPv6 = parsedIncluded.filter { it.width == 128 }.any { cidr ->
-            parsedUserExcluded.fold(listOf(cidr)) { acc, ex -> acc.flatMap { it.subtract(ex) } }.isNotEmpty()
-        }
-        val required = (androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList())
-            .map { Cidr.parse(it, resolve) }
-        val included = if (includeAll) listOf("0.0.0.0/0", "::/0")
-            else (configured + androidRequiredV4 + if (routesIPv6) androidRequiredV6 else emptyList()).distinct()
-        val rawExcluded = (userExcluded + androidLoopback + if (lockdown) emptyList() else androidDiscovery).distinct()
-        // Mirror Cidr.routes: exclusions cannot carve out required tunnel DNS or FakeDNS ranges.
-        val excluded = rawExcluded.flatMap { entry ->
-            val cidr = runCatching { Cidr.parse(entry, resolve) }.getOrNull() ?: return@flatMap listOf(entry)
-            val kept = required.fold(listOf(cidr)) { acc, needed -> acc.flatMap { it.subtract(needed) } }
-            if (kept.size == 1 && kept.single() == cidr) listOf(entry) else kept.map(Cidr::toString)
-        }.distinct()
-        return obj("included" to JSONArray(included), "excluded" to JSONArray(excluded), "includeAll" to includeAll)
-    }
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject? = RoutePlan.checkRoutes(settings, keepDiscovery = lockdown, domain = domain)
 
     // The last overviews, by request: a tab switch or a return from an editor reads the same profile and files again.
     private val overviews = object : LinkedHashMap<String, PathOverview?>(16, 0.75f, true) {

@@ -1708,7 +1708,7 @@ void main() {
       settings: _vpn.copyWith(excludedRoutes: ['192.168.0.0/16']),
       explainHandler: (op, p) {
         if (op != 'routingCheck') return null;
-        expect((p['routes']! as Map)['excluded'], contains('192.168.0.0/16'));
+        expectSync((p['routes']! as Map)['excluded'], contains('192.168.0.0/16'));
         return switch (p['target']) {
           '192.168.1.10' => _fixtureResponse('check: roscom excluded address is outside vpn'),
           '[::ffff:192.168.1.10]' => _fixtureResponse('check: roscom ipv4-mapped address is outside vpn'),
@@ -2053,11 +2053,13 @@ void main() {
               {'action': 'block', 'rules': [_rule('ext:custom.dat:ads')]},
               {'action': 'direct', 'rules': [_rule('domain:ru', kind: 'tld', label: 'ru')]},
             ])
-          : _check(
+          : op == 'routingCheck'
+          ? _check(
               target: {'name': 'bob.ru'}, action: 'direct',
               hit: {'action': 'direct', 'rule': 'domain:ru'},
               unchecked: ['ext:custom.dat:ads'], uncertain: true,
-            ),
+            )
+          : null,
     );
     await tester.enterText(find.byKey(const Key('routing-check')), 'bob.ru');
     await tester.pumpAndSettle();
@@ -2086,10 +2088,12 @@ void main() {
           ? _overview(groups: [
               {'action': 'block', 'rules': [_rule('ext:custom.dat:ads'), _rule('domain:ru', kind: 'tld', label: 'ru')]},
             ])
-          : _check(
+          : op == 'routingCheck'
+          ? _check(
               target: {'name': 'bob.ru'}, action: 'block',
               hit: {'action': 'block', 'rule': 'domain:ru'},
-            ),
+            )
+          : null,
     );
     await tester.enterText(find.byKey(const Key('routing-check')), 'bob.ru');
     await tester.pumpAndSettle();
@@ -2254,7 +2258,9 @@ void main() {
                 networkNote: 'IPIfNonMatch',
                 groups: [{'action': 'block', 'rules': [_rule('192.0.2.0/24', field: 'ips')]}],
               )
-            : _check(target: {'name': 'example.org'}, action: 'proxy', note: 'addressNext', uncertain: true),
+            : op == 'routingCheck'
+            ? _check(target: {'name': 'example.org'}, action: 'proxy', note: 'addressNext', uncertain: true)
+            : null,
       );
       await tester.enterText(
         find.byKey(const Key('routing-check')),
@@ -2345,5 +2351,63 @@ void main() {
     expect(find.text('8.8.8.8 · DoH'), findsOneWidget);
     expect(find.text('Subscription · 18 rules'), findsOneWidget);
     expect(fake.explainCalls.length, 1);
+  });
+
+  testWidgets('routePlan skips proxy mode, caches repeat checks, and degrades safely on ok=false', (tester) async {
+    // 1. Outside VPN mode (desktopCore with TUN off), skip routePlan and pass routes: null.
+    final proxyRun = await pump(
+      tester,
+      desktopCore: true,
+      settings: const TunnelSettings(xrayTunEnabled: false),
+      explainHandler: (op, p) {
+        if (op == 'routePlan') throw AssertionError('routePlan must not run outside VPN mode');
+        if (op == 'routingCheck') {
+          expectSync(p.containsKey('routes'), isFalse);
+          return _check(target: {'address': '224.0.0.251'}, action: 'proxy');
+        }
+        return null;
+      },
+    );
+    await tester.enterText(find.byKey(const Key('routing-check')), '224.0.0.251');
+    await tester.pumpAndSettle();
+    expect(proxyRun.fake.explainCalls.where((c) => c.operation == 'routePlan'), isEmpty);
+
+    // 2. Inside VPN mode, routePlan runs once and repeat checks reuse the cached plan.
+    await tester.pumpWidget(const SizedBox());
+    var checkCalls = 0;
+    final vpnRun = await pump(
+      tester,
+      desktopCore: true,
+      settings: _vpn,
+      explainHandler: (op, p) {
+        if (op != 'routingCheck') return null;
+        checkCalls++;
+        expectSync((p['routes']! as Map)['excluded'], contains('224.0.0.0/4'));
+        return _check(target: {'address': p['target']}, action: 'proxy');
+      },
+    );
+    await tester.enterText(find.byKey(const Key('routing-check')), '8.8.8.8');
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('routing-check')), '1.1.1.1');
+    await tester.pumpAndSettle();
+    expect(vpnRun.fake.explainCalls.where((c) => c.operation == 'routePlan').length, 1);
+    expect(checkCalls, 2);
+
+    // 3. If routePlan returns ok=false (e.g. unsaved invalid routes), check runs with routes: null safely.
+    await tester.pumpWidget(const SizedBox());
+    await pump(
+      tester,
+      desktopCore: true,
+      settings: _vpn.copyWith(includedRoutes: const ['10.0.0.0/8'], excludedRoutes: const ['10.0.0.0/8']),
+      explainHandler: (op, p) {
+        if (op != 'routingCheck') return null;
+        expectSync(p.containsKey('routes'), isFalse);
+        return _check(target: {'address': '8.8.8.8'}, action: 'proxy');
+      },
+    );
+    await tester.enterText(find.byKey(const Key('routing-check')), '8.8.8.8');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('Stops at step 4:'), findsOneWidget);
   });
 }

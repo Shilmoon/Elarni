@@ -276,6 +276,7 @@ func TestWindowsRoutesMatchesRustRoutePlanFixture(t *testing.T) {
 				IncludeAllNetworks bool     `json:"includeAllNetworks"`
 				BlockWithoutVpn    bool     `json:"blockWithoutVpn"`
 				HideVpnIcon        bool     `json:"hideVpnIcon"`
+				KeepDiscovery      bool     `json:"keepDiscovery"`
 				EnforceRoutes      bool     `json:"enforceRoutes"`
 			} `json:"payload"`
 			Response struct {
@@ -326,11 +327,17 @@ func TestWindowsRoutesMatchesRustRoutePlanFixture(t *testing.T) {
 		return set
 	}
 
-	// 2. Exact IP address-set equivalence for all Windows and Linux plan cases.
-	checkedWindows, checkedLinux := 0, 0
+	// 2. Exact IP address-set equivalence for all Windows and Linux TUN plan cases.
+	// Desktop proxy-mode settings validation sets keepDiscovery without blockWithoutVpn;
+	// privileged WindowsRoutes only runs in TUN mode where discovery follows BlockWithoutVPN.
+	checkedWindows, checkedLinux, skippedProxyKeepDiscovery := 0, 0, 0
 	for _, tc := range fixture.Cases {
 		platform := tc.Payload.Platform
 		if platform != "windows" && platform != "linux" {
+			continue
+		}
+		if tc.Payload.KeepDiscovery && !tc.Payload.BlockWithoutVpn {
+			skippedProxyKeepDiscovery++
 			continue
 		}
 		if platform == "windows" {
@@ -388,7 +395,8 @@ func TestWindowsRoutesMatchesRustRoutePlanFixture(t *testing.T) {
 			t.Errorf("%s: routesIpv6 got %v, want %v", tc.Name, gotIPv6, tc.Response.RoutesIpv6)
 		}
 	}
-	if checkedWindows < 10 || checkedLinux < 5 {
-		t.Fatalf("expected >= 10 windows and >= 5 linux cases, got %d windows / %d linux", checkedWindows, checkedLinux)
+	if checkedWindows < 10 || checkedLinux < 5 || skippedProxyKeepDiscovery < 2 {
+		t.Fatalf("expected >= 10 windows, >= 5 linux, >= 2 proxy keepDiscovery cases, got %d / %d / %d",
+			checkedWindows, checkedLinux, skippedProxyKeepDiscovery)
 	}
 }

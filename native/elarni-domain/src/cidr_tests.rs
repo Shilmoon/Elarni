@@ -200,6 +200,75 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
             "windows: tooManyRoutes over 64 rejected",
             json!({"platform": "windows", "includedRoutes": over_limit, "excludedRoutes": []}),
         ),
+        (
+            "windows: keepDiscovery without blockWithoutVpn keeps discovery for proxy-mode validation",
+            req("windows", &["224.0.0.0/4"], &[], &[("keepDiscovery", true)]),
+        ),
+        (
+            "windows: default dual-stack with keepDiscovery for proxy-mode validation",
+            req("windows", all, &[], &[("keepDiscovery", true)]),
+        ),
+        (
+            "windows: default dual-stack with excluded 192.168.0.0/16",
+            req("windows", all, &["192.168.0.0/16"], &[]),
+        ),
+        (
+            "windows: blockWithoutVpn on default dual-stack keeps discovery",
+            req("windows", all, &[], &[("blockWithoutVpn", true)]),
+        ),
+        (
+            "windows: discovery-only include rejected in tun mode",
+            req("windows", &["224.0.0.0/4"], &[], &[]),
+        ),
+        (
+            "windows: discovery-only remainder rejected in tun mode",
+            req("windows", &["10.0.0.0/8", "ff00::/8"], ten, &[]),
+        ),
+        (
+            "windows: blockWithoutVpn keeps discovery when other include excluded",
+            req(
+                "windows",
+                &["10.0.0.0/8", "ff00::/8"],
+                ten,
+                &[("blockWithoutVpn", true)],
+            ),
+        ),
+        (
+            "windows: hideVpnIcon alone fully excludes ::/128",
+            req("windows", &["::/128"], &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "windows: ::/128 accepted without hideVpnIcon",
+            req("windows", &["::/128"], &[], &[]),
+        ),
+        (
+            "windows: proxy-mode fully excluded exact match",
+            req("windows", ten, ten, &[("keepDiscovery", true)]),
+        ),
+        (
+            "windows: proxy-mode fully excluded by split halves",
+            req("windows", ten, split, &[("keepDiscovery", true)]),
+        ),
+        (
+            "windows: proxy-mode default dual-stack fully excluded",
+            req("windows", all, all, &[("keepDiscovery", true)]),
+        ),
+        (
+            "windows: proxy-mode partial split accepted",
+            req("windows", ten, &["10.0.0.0/9"], &[("keepDiscovery", true)]),
+        ),
+        (
+            "windows: default dual-stack fully excluded",
+            req("windows", all, all, &[]),
+        ),
+        (
+            "windows: partial split accepted",
+            req("windows", ten, &["10.0.0.0/9"], &[]),
+        ),
+        (
+            "windows: canonicalized 10.0.0.0/8 minus 10.1.0.0/16",
+            req("windows", ten, &["10.1.0.0/16"], &[]),
+        ),
         // Linux
         (
             "linux: default dual-stack excludes discovery",
@@ -220,6 +289,75 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
         (
             "linux: partial split subtraction with enforceRoutes",
             req("linux", ten, &["10.1.0.0/16"], &[("enforceRoutes", true)]),
+        ),
+        (
+            "linux: keepDiscovery without blockWithoutVpn keeps discovery for proxy-mode validation",
+            req("linux", &["224.0.0.0/4"], &[], &[("keepDiscovery", true)]),
+        ),
+        (
+            "linux: default dual-stack with keepDiscovery for proxy-mode validation",
+            req("linux", all, &[], &[("keepDiscovery", true)]),
+        ),
+        (
+            "linux: discovery-only include rejected in tun mode",
+            req("linux", &["224.0.0.0/4"], &[], &[]),
+        ),
+        (
+            "linux: discovery-only remainder rejected in tun mode",
+            req("linux", &["10.0.0.0/8", "ff00::/8"], ten, &[]),
+        ),
+        (
+            "linux: blockWithoutVpn keeps discovery when other include excluded",
+            req(
+                "linux",
+                &["10.0.0.0/8", "ff00::/8"],
+                ten,
+                &[("blockWithoutVpn", true)],
+            ),
+        ),
+        (
+            "linux: hideVpnIcon does not drop ::/128 include",
+            req("linux", &["::/128"], &[], &[("hideVpnIcon", true)]),
+        ),
+        (
+            "linux: ::/128 accepted without hideVpnIcon",
+            req("linux", &["::/128"], &[], &[]),
+        ),
+        (
+            "linux: proxy-mode fully excluded exact match",
+            req("linux", ten, ten, &[("keepDiscovery", true)]),
+        ),
+        (
+            "linux: proxy-mode fully excluded by split halves",
+            req("linux", ten, split, &[("keepDiscovery", true)]),
+        ),
+        (
+            "linux: proxy-mode default dual-stack fully excluded",
+            req("linux", all, all, &[("keepDiscovery", true)]),
+        ),
+        (
+            "linux: proxy-mode partial split accepted",
+            req("linux", ten, &["10.0.0.0/9"], &[("keepDiscovery", true)]),
+        ),
+        (
+            "linux: blockWithoutVpn on default dual-stack keeps discovery",
+            req("linux", all, &[], &[("blockWithoutVpn", true)]),
+        ),
+        (
+            "linux: fully excluded exact match",
+            req("linux", ten, ten, &[]),
+        ),
+        (
+            "linux: fully excluded by split halves",
+            req("linux", ten, split, &[]),
+        ),
+        (
+            "linux: default dual-stack fully excluded",
+            req("linux", all, all, &[]),
+        ),
+        (
+            "linux: partial split accepted",
+            req("linux", ten, &["10.0.0.0/9"], &[]),
         ),
         // macOS
         (
@@ -360,6 +498,61 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
             "android: overlapping includes exceeding 4096 before dedup rejected",
             json!({"platform": "android", "includedRoutes": android_overlap_overflow, "excludedRoutes": ["::2/128"]}),
         ),
+        (
+            "android: partial fakedns exclusion restores carved subrange",
+            req("android", &["0.0.0.0/0"], &["198.18.0.0/16"], &[]),
+        ),
+        (
+            "android: wide dual-stack custom includes ipv6 required ranges",
+            req("android", &["198.0.0.0/8", "2001:db8::/32"], &[], &[]),
+        ),
+        (
+            "android: excluding all ipv6 omits ipv6 required ranges",
+            req("android", all, &["::/0"], &[]),
+        ),
+        (
+            "android: fully excluded exact match rejected",
+            req("android", ten, ten, &[]),
+        ),
+        (
+            "android: keepDiscovery lockdown with user exclusions keeps discovery and required ranges",
+            req(
+                "android",
+                all,
+                &["10.0.0.0/8", "fc00::/7"],
+                &[("keepDiscovery", true)],
+            ),
+        ),
+        (
+            "android: exclusions overlapping fakedns and tunnel dns protected without extra exclusion",
+            req(
+                "android",
+                all,
+                &["198.18.0.0/15", "198.51.100.0/24", "fc00::/7"],
+                &[],
+            ),
+        ),
+        (
+            "android: excluding all ipv6 and ipv4 fakedns protects ipv4 fakedns only",
+            req("android", all, &["::/0", "198.18.0.0/15"], &[]),
+        ),
+        (
+            "android: canonicalizes host bits and deduplicates",
+            req(
+                "android",
+                &["10.1.2.3/8", "10.9.9.9/8"],
+                &["10.1.2.3/16"],
+                &[],
+            ),
+        ),
+        (
+            "android: invalid CIDR rejected",
+            req("android", &["10.0.0.0/33"], &[], &[]),
+        ),
+        (
+            "android: empty includedRoutes rejected",
+            req("android", &[], &[], &[]),
+        ),
     ]
 }
 
@@ -424,6 +617,35 @@ fn cidr_algebra_exact_subtraction_and_coverage() {
             .any(|v| v.as_str().unwrap().starts_with("::ffff:")),
         "android must filter synthesized IPv4-mapped IPv6 sibling"
     );
+
+    // 32 scattered IPv6 /128 exclusions plus overlapping FakeDNS/DNS exclusions stay below
+    // Android's 4096-prefix cap and restore all four required tunnel DNS / FakeDNS ranges.
+    let mut scattered: Vec<String> = (1u16..=32)
+        .map(|i| format!("2001:db8:{i:x}::1/128"))
+        .collect();
+    scattered.push("198.18.0.0/15".to_owned());
+    scattered.push("fc00::/7".to_owned());
+    let (status, reply) = call_ffi(
+        "routePlan",
+        json!({"platform": "android", "includedRoutes": ["0.0.0.0/0", "::/0"], "excludedRoutes": scattered}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(reply["ok"], true);
+    let prefixes: Vec<CidrPrefix> = reply["installed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| CidrPrefix::parse(v.as_str().unwrap()).unwrap())
+        .collect();
+    let covers = |ip: &str| {
+        let p = CidrPrefix::parse(ip).unwrap();
+        prefixes.iter().any(|r| r.covers(p))
+    };
+    assert!(covers("198.51.100.254/32"));
+    assert!(covers("198.18.0.81/32"));
+    assert!(covers("fdfe:dcba:9876::2/128"));
+    assert!(covers("fc00::5/128"));
+    assert!(!covers("2001:db8:1::1/128"));
 }
 
 #[test]
