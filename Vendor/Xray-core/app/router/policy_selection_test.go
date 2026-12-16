@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1375,13 +1377,42 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 		removeDone <- ohm.RemoveHandler(context.Background(), "node-b")
 	}()
 
-	// Wait deterministically until RemoveHandler has deleted node-b and released m.access.
-	deadline := time.Now().Add(5 * time.Second)
-	for ohm.GetHandler("node-b") != nil {
-		if time.Now().After(deadline) {
-			t.Fatal("RemoveHandler did not delete node-b in time")
+	// Wait deterministically until RemoveHandler has deleted node-b, released m.access,
+	// and blocked inside ReconcilePolicyAvailability waiting on r.mu.
+	waitGoroutineMutexWait := func(desc string, frames ...string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		buf := make([]byte, 64*1024)
+		for {
+			n := runtime.Stack(buf, true)
+			for n == len(buf) {
+				buf = make([]byte, len(buf)*2)
+				n = runtime.Stack(buf, true)
+			}
+			for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+				if !strings.Contains(g, "[sync.Mutex.Lock") && !strings.Contains(g, "sync.(*Mutex).Lock") {
+					continue
+				}
+				matched := true
+				for _, frame := range frames {
+					if !strings.Contains(g, frame) {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s to block on mutex", desc)
+			}
+			runtime.Gosched()
 		}
-		time.Sleep(time.Millisecond)
+	}
+	waitGoroutineMutexWait("RemoveHandler reconciliation on r.mu", "(*Manager).RemoveHandler", "(*Router).ReconcilePolicyAvailability")
+	if ohm.GetHandler("node-b") != nil {
+		t.Fatal("RemoveHandler had not deleted node-b before reconciliation")
 	}
 
 	// 2. Concurrent PickRoute observes the missing handler and fails closed to blockTag.
@@ -1391,13 +1422,16 @@ func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
 	}
 
 	// 3. Concurrent AddHandler("node-b") arrives while RemoveHandler is still waiting on r.mu.
+	addEntered := make(chan struct{})
 	addDone := make(chan error, 1)
 	go func() {
+		close(addEntered)
 		addDone <- ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "node-b"})
 	}()
+	<-addEntered
 
-	// mutateMu must prevent AddHandler from inserting node-b before RemoveHandler reconciles.
-	time.Sleep(20 * time.Millisecond)
+	// Wait deterministically until AddHandler is actively contended on mutateMu (never relying on sleep).
+	waitGoroutineMutexWait("AddHandler on mutateMu", "(*Manager).AddHandler")
 	if ohm.GetHandler("node-b") != nil {
 		t.Fatal("AddHandler overtook RemoveHandler before reconciliation completed")
 	}
