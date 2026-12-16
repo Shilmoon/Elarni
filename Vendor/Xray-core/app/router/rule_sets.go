@@ -81,12 +81,13 @@ type routerState struct {
 
 // policyChoice is one managed policy balancer's immutable selection inside a snapshot.
 type policyChoice struct {
-	balancer   string
-	member     string
-	blockTag   string
-	generation uint64
-	available  bool
-	members    []string
+	balancer    string
+	member      string
+	blockTag    string
+	generation  uint64
+	available   bool
+	incarnation uint64
+	members     []string
 }
 
 func (p policyChoice) effectiveTag() string {
@@ -137,6 +138,13 @@ type selection struct {
 
 // A test waits here, in a decision that has read the snapshot in use and nothing else yet.
 var decisionPinned func()
+
+// A test observes snapshots committed by ReconcilePolicyAvailability here. Nil outside tests.
+var policyReconciled func(routing.PolicyPinned)
+
+type handlerIncarnationProvider interface {
+	TagIncarnation(tag string) (uint64, bool)
+}
 
 func (r *Router) loadState() *routerState {
 	if st := r.state.Load(); st != nil {
@@ -262,16 +270,37 @@ func (r *Router) content(st *routerState, chosen *selection, currentRules bool) 
 	return rules, chosen.set.strategy, chosen.set.dns
 }
 
-// policyMemberAvailable reports whether member is currently registered in r.ohm (when r.ohm is
-// present). Missing handlers always fail closed.
-func (r *Router) policyMemberAvailable(member string) bool {
+// policyMemberState reports whether member is currently registered in r.ohm (when r.ohm is
+// present) along with its monotonic handler incarnation when r.ohm exposes TagIncarnation.
+// Missing handlers always fail closed.
+func (r *Router) policyMemberState(member string) (available bool, incarnation uint64) {
 	if member == "" {
-		return false
+		return false, 0
 	}
 	if r.ohm == nil {
-		return true
+		return true, 0
 	}
-	return r.ohm.GetHandler(member) != nil
+	if provider, ok := r.ohm.(handlerIncarnationProvider); ok {
+		inc, present := provider.TagIncarnation(member)
+		return present, inc
+	}
+	return r.ohm.GetHandler(member) != nil, 0
+}
+
+// policyChoiceLive reports whether choice's selected member is marked available in the snapshot
+// and still refers to the same live handler incarnation in r.ohm.
+func (r *Router) policyChoiceLive(choice policyChoice) bool {
+	if choice.member == "" || !choice.available {
+		return false
+	}
+	avail, inc := r.policyMemberState(choice.member)
+	if !avail {
+		return false
+	}
+	if choice.incarnation != 0 && inc != choice.incarnation {
+		return false
+	}
+	return true
 }
 
 // resolveTag resolves rule's outbound under chosen. Managed policy balancers always resolve from
@@ -288,7 +317,7 @@ func (r *Router) resolveTag(chosen *selection, rule *Rule) (tag, policyGroup str
 			return chosen.member, "", 0, nil
 		}
 		if choice, managed := chosen.policies[btag]; managed {
-			if choice.member != "" && choice.available && r.policyMemberAvailable(choice.member) {
+			if r.policyChoiceLive(choice) {
 				return choice.member, btag, choice.generation, nil
 			}
 			return choice.blockTag, btag, choice.generation, nil
@@ -668,11 +697,11 @@ func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, ba
 				return nil, nil, errors.New("initial member ", group.Member, " is not declared in policy group ", group.Balancer)
 			}
 		}
-		avail := group.Member != "" && r.policyMemberAvailable(group.Member)
+		avail, inc := r.policyMemberState(group.Member)
 		gen := r.lastGroupGen[group.Balancer] + 1
 		if prev != nil {
 			if old, existed := prev.policies[group.Balancer]; existed {
-				if old.member == group.Member && old.available == avail && old.blockTag == blockTag {
+				if old.member == group.Member && old.available == avail && old.incarnation == inc && old.blockTag == blockTag {
 					gen = old.generation
 				} else {
 					gen = max(old.generation, r.lastGroupGen[group.Balancer]) + 1
@@ -681,7 +710,7 @@ func (r *Router) buildPolicyStateLocked(st *routerState, config PolicyConfig, ba
 		}
 		policies[group.Balancer] = policyChoice{
 			balancer: group.Balancer, member: group.Member, blockTag: blockTag,
-			generation: gen, available: avail, members: members,
+			generation: gen, available: avail, incarnation: inc, members: members,
 		}
 	}
 	var invalidated map[string]string
@@ -754,8 +783,12 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 	if len(updates) == 0 {
 		return cur, nil
 	}
+	type memberState struct {
+		avail bool
+		inc   uint64
+	}
 	seen := make(map[string]struct{}, len(updates))
-	avails := make([]bool, len(updates))
+	states := make([]memberState, len(updates))
 	changed := false
 	for i, upd := range updates {
 		if _, dup := seen[upd.Balancer]; dup {
@@ -772,9 +805,9 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 		if !old.allows(upd.Member) {
 			return nil, errors.New("member ", upd.Member, " is not allowed in policy group ", upd.Balancer)
 		}
-		avail := upd.Member != "" && r.policyMemberAvailable(upd.Member)
-		avails[i] = avail
-		if old.member != upd.Member || old.available != avail {
+		avail, inc := r.policyMemberState(upd.Member)
+		states[i] = memberState{avail: avail, inc: inc}
+		if old.member != upd.Member || old.available != avail || old.incarnation != inc {
 			changed = true
 		}
 	}
@@ -784,9 +817,10 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 	nextPolicies := maps.Clone(cur.policies)
 	for i, upd := range updates {
 		choice := nextPolicies[upd.Balancer]
-		if choice.member != upd.Member || choice.available != avails[i] {
+		if choice.member != upd.Member || choice.available != states[i].avail || choice.incarnation != states[i].inc {
 			choice.member = upd.Member
-			choice.available = avails[i]
+			choice.available = states[i].avail
+			choice.incarnation = states[i].inc
 			choice.generation++
 			nextPolicies[upd.Balancer] = choice
 		}
@@ -796,34 +830,41 @@ func (r *Router) UpdatePolicySelections(updates []PolicySelectionUpdate) (routin
 
 // ReconcilePolicyAvailability atomically reconciles every managed policy group's effective
 // availability against r.ohm (for example after adding or removing an outbound handler). Groups
-// whose availability changed advance their groupGeneration along with policySequence and
-// routeGeneration; unaffected groups, recoverySequence, and DNS PathMoved stay untouched. When no
-// group's availability changed, the current snapshot is returned with no counter advanced.
+// whose availability or handler incarnation changed advance their groupGeneration along with
+// policySequence and routeGeneration; unaffected groups, recoverySequence, and DNS PathMoved stay
+// untouched. When no group changed, the current snapshot is returned with no counter advanced.
 func (r *Router) ReconcilePolicyAvailability() (routing.PolicyPinned, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	prev := r.loadState()
 	cur := prev.current
 	if cur == nil || !cur.hasPolicies {
+		r.mu.Unlock()
 		return nil, nil
 	}
 	var nextPolicies map[string]policyChoice
 	for tag, choice := range cur.policies {
-		avail := choice.member != "" && r.policyMemberAvailable(choice.member)
-		if avail == choice.available {
+		avail, inc := r.policyMemberState(choice.member)
+		if avail == choice.available && inc == choice.incarnation {
 			continue
 		}
 		if nextPolicies == nil {
 			nextPolicies = maps.Clone(cur.policies)
 		}
 		choice.available = avail
+		choice.incarnation = inc
 		choice.generation++
 		nextPolicies[tag] = choice
 	}
 	if nextPolicies == nil {
+		r.mu.Unlock()
 		return cur, nil
 	}
-	return r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated), nil
+	snap := r.commitPolicyStateLocked(prev, prev.ownRules, nil, cur.manifestRevision, cur.blockTag, nextPolicies, cur.invalidated)
+	r.mu.Unlock()
+	if hook := policyReconciled; hook != nil {
+		hook(snap)
+	}
+	return snap, nil
 }
 
 // AdvancePolicySequence advances only F5 policySequence for non-routing group status events,

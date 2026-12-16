@@ -1281,3 +1281,224 @@ func TestPinnedEmptyRuleSetDoesNotFallBackToPostReloadRules(t *testing.T) {
 	// New unpinned PickRoute sees rev 2 rules and rev 2 selection (m2).
 	assertRoutes(t, r, nil, map[string]string{"g1.test": "m2"})
 }
+
+// incarnationOnlyOHM implements featoutbound.Manager + TagIncarnation without listener notifications
+// so tests can directly pin incarnation-mismatch detection on manual ReconcilePolicyAvailability.
+type incarnationOnlyOHM struct {
+	mu       sync.RWMutex
+	handlers map[string]featoutbound.Handler
+	incs     map[string]uint64
+	nextInc  uint64
+}
+
+func (*incarnationOnlyOHM) Type() interface{} { return featoutbound.ManagerType() }
+func (*incarnationOnlyOHM) Start() error      { return nil }
+func (*incarnationOnlyOHM) Close() error      { return nil }
+func (m *incarnationOnlyOHM) GetHandler(tag string) featoutbound.Handler {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.handlers[tag]
+}
+func (*incarnationOnlyOHM) GetDefaultHandler() featoutbound.Handler { return nil }
+func (m *incarnationOnlyOHM) AddHandler(_ context.Context, h featoutbound.Handler) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextInc++
+	m.handlers[h.Tag()] = h
+	m.incs[h.Tag()] = m.nextInc
+	return nil
+}
+func (m *incarnationOnlyOHM) RemoveHandler(_ context.Context, tag string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.handlers, tag)
+	delete(m.incs, tag)
+	return nil
+}
+func (*incarnationOnlyOHM) ListHandlers(context.Context) []featoutbound.Handler { return nil }
+func (m *incarnationOnlyOHM) TagIncarnation(tag string) (uint64, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	inc, ok := m.incs[tag]
+	return inc, ok
+}
+
+// Item 3 ABA concurrency regression: a concurrent RemoveHandler("node-b") + AddHandler("node-b")
+// while r.mu is temporarily held must never collapse the two transitions into a no-op under the
+// same groupGeneration. mutateMu serializes RemoveHandler's reconciliation ahead of AddHandler so
+// RemoveHandler publishes blockTag at G+1 and AddHandler publishes node-b at G+2; per-tag
+// incarnations additionally ensure ReconcilePolicyAvailability always detects a replaced handler.
+func TestConcurrentRemoveAndAddHandlerPublishesBothF5Transitions(t *testing.T) {
+	ohm, err := outbound.New(context.Background(), nil)
+	common.Must(err)
+	for _, tag := range []string{"freedom", "elarni-policy-block", "node-a", "node-b", "k1"} {
+		common.Must(ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
+	}
+	incBefore, ok := ohm.TagIncarnation("node-b")
+	if !ok || incBefore == 0 {
+		t.Fatalf("initial TagIncarnation(node-b) = (%d, %v), want (>0, true)", incBefore, ok)
+	}
+	own := &setDNS{answer: "10.0.0.1"}
+	r := new(Router)
+	common.Must(r.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "freedom"), own, ohm, nil))
+	t.Cleanup(func() { _ = r.Close() })
+
+	common.Must2(r.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{
+			{Balancer: "g1", Member: "node-b", Members: []string{"node-a", "node-b"}},
+			{Balancer: "g2", Member: "k1", Members: []string{"k1"}},
+		},
+	}))
+
+	var recMu sync.Mutex
+	var committed []routing.PolicyPinned
+	policyReconciled = func(snap routing.PolicyPinned) {
+		recMu.Lock()
+		committed = append(committed, snap)
+		recMu.Unlock()
+	}
+	t.Cleanup(func() { policyReconciled = nil })
+
+	// 1. Hold r.mu so RemoveHandler("node-b")'s ReconcilePolicyAvailability callback blocks on r.mu
+	//    after deleting node-b and releasing m.access.
+	r.mu.Lock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			r.mu.Unlock()
+		}
+	}()
+
+	removeDone := make(chan error, 1)
+	go func() {
+		removeDone <- ohm.RemoveHandler(context.Background(), "node-b")
+	}()
+
+	// Wait deterministically until RemoveHandler has deleted node-b and released m.access.
+	deadline := time.Now().Add(5 * time.Second)
+	for ohm.GetHandler("node-b") != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("RemoveHandler did not delete node-b in time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 2. Concurrent PickRoute observes the missing handler and fails closed to blockTag.
+	midRoute := common.Must2(r.PickRoute(domainContext("g1.test", nil)))
+	if midRoute.GetOutboundTag() != "elarni-policy-block" {
+		t.Fatalf("concurrent PickRoute while node-b removed = %q, want elarni-policy-block", midRoute.GetOutboundTag())
+	}
+
+	// 3. Concurrent AddHandler("node-b") arrives while RemoveHandler is still waiting on r.mu.
+	addDone := make(chan error, 1)
+	go func() {
+		addDone <- ohm.AddHandler(context.Background(), &recordingOutboundHandler{tag: "node-b"})
+	}()
+
+	// mutateMu must prevent AddHandler from inserting node-b before RemoveHandler reconciles.
+	time.Sleep(20 * time.Millisecond)
+	if ohm.GetHandler("node-b") != nil {
+		t.Fatal("AddHandler overtook RemoveHandler before reconciliation completed")
+	}
+	select {
+	case err := <-removeDone:
+		t.Fatalf("RemoveHandler returned while r.mu was held: %v", err)
+	case err := <-addDone:
+		t.Fatalf("AddHandler returned while r.mu was held: %v", err)
+	default:
+	}
+
+	// 4. Release r.mu: RemoveHandler publishes blockTag at G+1 (2), then AddHandler publishes node-b at G+2 (3).
+	r.mu.Unlock()
+	unlocked = true
+
+	select {
+	case err := <-removeDone:
+		common.Must(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("RemoveHandler timed out after releasing r.mu")
+	}
+	select {
+	case err := <-addDone:
+		common.Must(err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("AddHandler timed out after releasing r.mu")
+	}
+
+	recMu.Lock()
+	gotCommitted := append([]routing.PolicyPinned(nil), committed...)
+	recMu.Unlock()
+	if len(gotCommitted) != 2 {
+		t.Fatalf("reconcile commits = %d, want 2 (blockTag at G+1, node-b at G+2)", len(gotCommitted))
+	}
+
+	g1First, _ := gotCommitted[0].PolicySelection("g1")
+	g2First, _ := gotCommitted[0].PolicySelection("g2")
+	if g1First.Member != "node-b" || g1First.EffectiveTag != "elarni-policy-block" || g1First.Generation != 2 ||
+		g2First.Generation != 1 || gotCommitted[0].PolicySequence() != 2 || gotCommitted[0].RouteGeneration() != 2 ||
+		gotCommitted[0].RecoverySequence() != 0 {
+		t.Fatalf("first transition (RemoveHandler) = g1:%+v g2:%+v pol:%d route:%d rec:%d",
+			g1First, g2First, gotCommitted[0].PolicySequence(), gotCommitted[0].RouteGeneration(), gotCommitted[0].RecoverySequence())
+	}
+
+	g1Second, _ := gotCommitted[1].PolicySelection("g1")
+	g2Second, _ := gotCommitted[1].PolicySelection("g2")
+	if g1Second.Member != "node-b" || g1Second.EffectiveTag != "node-b" || g1Second.Generation != 3 ||
+		g2Second.Generation != 1 || gotCommitted[1].PolicySequence() != 3 || gotCommitted[1].RouteGeneration() != 3 ||
+		gotCommitted[1].RecoverySequence() != 0 || own.moves() != 0 {
+		t.Fatalf("second transition (AddHandler) = g1:%+v g2:%+v pol:%d route:%d rec:%d dns:%d",
+			g1Second, g2Second, gotCommitted[1].PolicySequence(), gotCommitted[1].RouteGeneration(), gotCommitted[1].RecoverySequence(), own.moves())
+	}
+
+	incAfter, ok := ohm.TagIncarnation("node-b")
+	if !ok || incAfter <= incBefore {
+		t.Fatalf("TagIncarnation(node-b) after re-add = (%d, %v), want > %d", incAfter, ok, incBefore)
+	}
+	if got, err := r.GetOverrideTarget("g1"); err != nil || got != "node-b" {
+		t.Fatalf("GetOverrideTarget(g1) after ABA = (%q, %v), want node-b", got, err)
+	}
+	finalRoute := common.Must2(r.PickRoute(domainContext("g1.test", nil)))
+	if pr := finalRoute.(routing.PolicyRoute); finalRoute.GetOutboundTag() != "node-b" ||
+		pr.GroupGeneration() != 3 || pr.RouteGeneration() != 3 {
+		t.Fatalf("final PickRoute(g1.test) = tag:%q groupGen:%d routeGen:%d, want node-b/3/3",
+			finalRoute.GetOutboundTag(), pr.GroupGeneration(), pr.RouteGeneration())
+	}
+
+	// 5. Direct incarnation-change defense: even on a non-notifying incarnation provider where
+	//    node-b is removed and re-added between reconciles, stale-incarnation traffic fails closed
+	//    and ReconcilePolicyAvailability advances groupGeneration, policySequence, and routeGeneration.
+	manualOHM := &incarnationOnlyOHM{
+		handlers: make(map[string]featoutbound.Handler),
+		incs:     make(map[string]uint64),
+	}
+	for _, tag := range []string{"elarni-policy-block", "node-b"} {
+		common.Must(manualOHM.AddHandler(context.Background(), &recordingOutboundHandler{tag: tag}))
+	}
+	rManual := new(Router)
+	common.Must(rManual.Init(context.Background(), policySetConfig(t, "10.0.0.0/8", "elarni-policy-block"), &setDNS{answer: "10.0.0.1"}, manualOHM, nil))
+	t.Cleanup(func() { _ = rManual.Close() })
+	common.Must2(rManual.InstallPolicyGroups(PolicyConfig{
+		Revision: 1, BlockTag: "elarni-policy-block",
+		Groups: []PolicyGroupConfig{{Balancer: "g1", Member: "node-b", Members: []string{"node-b"}}},
+	}))
+	assertRoutes(t, rManual, nil, map[string]string{"g1.test": "node-b"})
+
+	// Remove + re-add node-b without reconciling: incarnation changed, so old snapshot fails closed.
+	common.Must(manualOHM.RemoveHandler(context.Background(), "node-b"))
+	common.Must(manualOHM.AddHandler(context.Background(), &recordingOutboundHandler{tag: "node-b"}))
+	assertRoutes(t, rManual, nil, map[string]string{"g1.test": "elarni-policy-block"})
+	if got, err := rManual.GetOverrideTarget("g1"); err != nil || got != "elarni-policy-block" {
+		t.Fatalf("GetOverrideTarget(g1) on stale incarnation = (%q, %v), want elarni-policy-block", got, err)
+	}
+
+	// ReconcilePolicyAvailability sees liveIncarnation != choice.incarnation and advances F5 counters.
+	reconciled := common.Must2(rManual.ReconcilePolicyAvailability())
+	g1Rec, _ := reconciled.PolicySelection("g1")
+	if g1Rec.EffectiveTag != "node-b" || g1Rec.Generation != 2 ||
+		reconciled.PolicySequence() != 2 || reconciled.RouteGeneration() != 2 || reconciled.RecoverySequence() != 0 {
+		t.Fatalf("incarnation reconcile = g1:%+v pol:%d route:%d rec:%d",
+			g1Rec, reconciled.PolicySequence(), reconciled.RouteGeneration(), reconciled.RecoverySequence())
+	}
+	assertRoutes(t, rManual, nil, map[string]string{"g1.test": "node-b"})
+}

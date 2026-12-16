@@ -17,11 +17,23 @@ import (
 
 // Manager is to manage all outbound handlers.
 type Manager struct {
+	// Elarni: serializes lifecycle mutations (AddHandler, RemoveHandler, Close) with their
+	// post-unlock notifyHandlerChange() calls so concurrent RemoveHandler + AddHandler cannot
+	// overtake each other's reconciliation and suppress F5 generation updates.
+	// Lock order: mutateMu -> access (released before notifyHandlerChange) -> router.mu -> access.RLock;
+	// listenersMu is an isolated leaf lock never held across callbacks or other locks.
+	mutateMu sync.Mutex
+
 	access           sync.RWMutex
 	defaultHandler   outbound.Handler
 	taggedHandler    map[string]outbound.Handler
 	untaggedHandlers []outbound.Handler
 	running          bool
+	// Elarni: strictly monotonic per-tag incarnation assigned on AddHandler and cleared on
+	// RemoveHandler/Close under m.access so policy availability reconciliation always detects
+	// handler replacements and remove/re-add cycles.
+	nextIncarnation uint64
+	tagIncarnations map[string]uint64
 	// Elarni: Select reads the cache outside the lock that AddHandler and RemoveHandler replace
 	// it under, for every connection a balancer routes.
 	tagsCache atomic.Pointer[sync.Map]
@@ -72,10 +84,20 @@ func (m *Manager) notifyHandlerChange() {
 // New creates a new Manager.
 func New(ctx context.Context, config *proxyman.OutboundConfig) (*Manager, error) {
 	m := &Manager{
-		taggedHandler: make(map[string]outbound.Handler),
+		taggedHandler:   make(map[string]outbound.Handler),
+		tagIncarnations: make(map[string]uint64),
 	}
 	m.tagsCache.Store(&sync.Map{})
 	return m, nil
+}
+
+// TagIncarnation returns the strictly monotonic incarnation assigned to the currently registered
+// handler for tag, or (0, false) when tag is absent (Elarni: policy availability reconciliation).
+func (m *Manager) TagIncarnation(tag string) (uint64, bool) {
+	m.access.RLock()
+	defer m.access.RUnlock()
+	inc, ok := m.tagIncarnations[tag]
+	return inc, ok
 }
 
 // Type implements common.HasType.
@@ -107,23 +129,30 @@ func (m *Manager) Start() error {
 
 // Close implements core.Feature
 func (m *Manager) Close() error {
-	m.access.Lock()
-	m.running = false
-	handlers := make([]outbound.Handler, 0, len(m.taggedHandler)+len(m.untaggedHandlers))
-	for _, h := range m.taggedHandler {
-		handlers = append(handlers, h)
-	}
-	handlers = append(handlers, m.untaggedHandlers...)
-	clear(m.taggedHandler)
-	m.untaggedHandlers = nil
-	m.defaultHandler = nil
-	m.tagsCache.Store(&sync.Map{})
-	m.access.Unlock()
+	var handlers []outbound.Handler
+	func() {
+		m.mutateMu.Lock()
+		defer m.mutateMu.Unlock()
 
-	m.notifyHandlerChange()
+		m.access.Lock()
+		m.running = false
+		handlers = make([]outbound.Handler, 0, len(m.taggedHandler)+len(m.untaggedHandlers))
+		for _, h := range m.taggedHandler {
+			handlers = append(handlers, h)
+		}
+		handlers = append(handlers, m.untaggedHandlers...)
+		clear(m.taggedHandler)
+		clear(m.tagIncarnations)
+		m.untaggedHandlers = nil
+		m.defaultHandler = nil
+		m.tagsCache.Store(&sync.Map{})
+		m.access.Unlock()
 
-	// Close handlers outside m.access so workers shutting down (e.g. VLESS testpre with dialerProxy)
-	// cannot deadlock waiting on Manager.GetHandler's read lock.
+		m.notifyHandlerChange()
+	}()
+
+	// Close handlers outside m.mutateMu and m.access so workers shutting down (e.g. VLESS
+	// testpre with dialerProxy) cannot deadlock waiting on Manager.GetHandler or lifecycle mutations.
 	var errs []error
 	for _, h := range handlers {
 		errs = append(errs, h.Close())
@@ -155,6 +184,9 @@ func (m *Manager) GetHandler(tag string) outbound.Handler {
 
 // AddHandler implements outbound.Manager.
 func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) error {
+	m.mutateMu.Lock()
+	defer m.mutateMu.Unlock()
+
 	added, err := func() (bool, error) {
 		m.access.Lock()
 		defer m.access.Unlock()
@@ -171,6 +203,11 @@ func (m *Manager) AddHandler(ctx context.Context, handler outbound.Handler) erro
 				return false, errors.New("existing tag found: " + tag)
 			}
 			m.taggedHandler[tag] = handler
+			if m.tagIncarnations == nil {
+				m.tagIncarnations = make(map[string]uint64)
+			}
+			m.nextIncarnation++
+			m.tagIncarnations[tag] = m.nextIncarnation
 		} else {
 			m.untaggedHandlers = append(m.untaggedHandlers, handler)
 		}
@@ -192,6 +229,9 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 	if tag == "" {
 		return common.ErrNoClue
 	}
+	m.mutateMu.Lock()
+	defer m.mutateMu.Unlock()
+
 	func() {
 		m.access.Lock()
 		defer m.access.Unlock()
@@ -199,6 +239,7 @@ func (m *Manager) RemoveHandler(ctx context.Context, tag string) error {
 		m.tagsCache.Store(&sync.Map{})
 
 		delete(m.taggedHandler, tag)
+		delete(m.tagIncarnations, tag)
 		if m.defaultHandler != nil && m.defaultHandler.Tag() == tag {
 			m.defaultHandler = nil
 		}

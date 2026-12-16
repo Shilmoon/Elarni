@@ -188,7 +188,7 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 func (r *Router) GetOverrideTarget(tag string) (string, error) {
 	if chosen := r.loadState().current; chosen != nil {
 		if choice, ok := chosen.policies[tag]; ok {
-			if choice.member != "" && choice.available && r.policyMemberAvailable(choice.member) {
+			if r.policyChoiceLive(choice) {
 				return choice.member, nil
 			}
 			return choice.blockTag, nil
