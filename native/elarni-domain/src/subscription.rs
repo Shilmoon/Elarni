@@ -988,10 +988,6 @@ struct DeleteNodesRequest {
     target_ids: Vec<String>,
     per_app_targets: BTreeMap<String, String>,
     automation: MutationAutomation,
-    #[serde(default)]
-    allow_delete_selected: bool,
-    #[serde(default)]
-    allow_delete_last_node: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1547,17 +1543,9 @@ fn reconcile_automation_for_known(
 fn delete_nodes(request: DeleteNodesRequest) -> Result<Value, SubscriptionError> {
     let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
     let mut shown_owner: HashMap<&str, usize> = HashMap::new();
-    let mut total_nodes = 0usize;
     for (idx, sub) in request.subscriptions.iter().enumerate() {
         if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
             return Err(SubscriptionError::Invalid("subscriptions"));
-        }
-        total_nodes = total_nodes
-            .checked_add(sub.node_ids.len())
-            .and_then(|n| n.checked_add(sub.hidden_node_ids.len()))
-            .ok_or(SubscriptionError::Invalid("too many servers"))?;
-        if total_nodes > MAX_NODES {
-            return Err(SubscriptionError::Invalid("too many servers"));
         }
         for node_id in &sub.node_ids {
             if node_id.is_empty() || shown_owner.insert(node_id.as_str(), idx).is_some() {
@@ -1585,11 +1573,10 @@ fn delete_nodes(request: DeleteNodesRequest) -> Result<Value, SubscriptionError>
         }
     }
 
-    if !request.allow_delete_selected
-        && request
-            .selected_node_id
-            .as_deref()
-            .is_some_and(|sel| target_set.contains(sel))
+    if request
+        .selected_node_id
+        .as_deref()
+        .is_some_and(|sel| target_set.contains(sel))
     {
         return Ok(json!({
             "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
@@ -1613,15 +1600,13 @@ fn delete_nodes(request: DeleteNodesRequest) -> Result<Value, SubscriptionError>
             .push(target.clone());
     }
 
-    if !request.allow_delete_last_node {
-        for (&sub_idx, targets) in &targets_by_sub {
-            if request.subscriptions[sub_idx].node_ids.len() <= targets.len() {
-                return Ok(json!({
-                    "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
-                    "ok": false,
-                    "error": "cannotDeleteLastNode",
-                }));
-            }
+    for (&sub_idx, targets) in &targets_by_sub {
+        if request.subscriptions[sub_idx].node_ids.len() <= targets.len() {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "ok": false,
+                "error": "cannotDeleteLastNode",
+            }));
         }
     }
 
@@ -1691,17 +1676,9 @@ fn delete_nodes(request: DeleteNodesRequest) -> Result<Value, SubscriptionError>
 
 fn show_node(request: ShowNodeRequest) -> Result<Value, SubscriptionError> {
     let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
-    let mut total_nodes = 0usize;
     for sub in &request.subscriptions {
         if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
             return Err(SubscriptionError::Invalid("subscriptions"));
-        }
-        total_nodes = total_nodes
-            .checked_add(sub.node_ids.len())
-            .and_then(|n| n.checked_add(sub.hidden_node_ids.len()))
-            .ok_or(SubscriptionError::Invalid("too many servers"))?;
-        if total_nodes > MAX_NODES {
-            return Err(SubscriptionError::Invalid("too many servers"));
         }
     }
 
@@ -1747,18 +1724,18 @@ fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, Subscrip
     let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
     let mut known_node_ids = Vec::new();
     let mut known_set = HashSet::new();
-    let mut total_nodes = 0usize;
+    let mut removed_node_set = HashSet::new();
     for sub in &request.subscriptions {
         if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
             return Err(SubscriptionError::Invalid("subscriptions"));
         }
-        total_nodes = total_nodes
-            .checked_add(sub.node_ids.len())
-            .ok_or(SubscriptionError::Invalid("too many servers"))?;
-        if total_nodes > MAX_NODES {
-            return Err(SubscriptionError::Invalid("too many servers"));
-        }
         if request.removed_source_id.as_deref() == Some(sub.id.as_str()) {
+            for node_id in &sub.node_ids {
+                if node_id.is_empty() {
+                    return Err(SubscriptionError::Invalid("nodeIds"));
+                }
+                removed_node_set.insert(node_id.as_str());
+            }
             continue;
         }
         for node_id in &sub.node_ids {
@@ -1775,14 +1752,26 @@ fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, Subscrip
         .selected_node_id
         .filter(|sel| known_set.contains(sel.as_str()));
     let automation = reconcile_automation_for_known(&request.automation, &known_set);
+    // When deleting a specific subscription, remap only targets pointing to servers owned by
+    // that deleted subscription so pre-existing missing targets (e.g. from an earlier refresh)
+    // remain intact for Connect's explicit missing-server error. When removedSourceId is absent,
+    // general dangling-target cleanup rewrites any unknown server target to "routing".
     let per_app_targets: BTreeMap<String, String> = request
         .per_app_targets
         .iter()
         .map(|(app, target)| {
-            let rewritten = target
-                .strip_prefix("node:")
-                .filter(|id| !known_set.contains(*id))
-                .map_or_else(|| target.clone(), |_| "routing".to_owned());
+            let should_rewrite = target.strip_prefix("node:").is_some_and(|id| {
+                if request.removed_source_id.is_some() {
+                    removed_node_set.contains(id) && !known_set.contains(id)
+                } else {
+                    !known_set.contains(id)
+                }
+            });
+            let rewritten = if should_rewrite {
+                "routing".to_owned()
+            } else {
+                target.clone()
+            };
             (app.clone(), rewritten)
         })
         .collect();

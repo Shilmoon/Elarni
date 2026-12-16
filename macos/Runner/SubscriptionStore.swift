@@ -110,6 +110,9 @@ final class SubscriptionStore {
   private var catalog: SubscriptionCatalog
   // A join or restore must not replace edits saved while the helper was running.
   private var catalogRevision: UInt64 = 0
+  // Tracks durable catalog edits that can invalidate an in-flight refresh candidate
+  // (excluding concurrent selection/metadata updates explicitly merged at publication).
+  private var durableEditRevision: UInt64 = 0
   private let catalogURL: URL
   private var refreshTasks: [String: [(id: UUID, task: Task<SubscriptionOperationResult, Error>)]] = [:]
   private var refreshGenerations: [String: UUID] = [:]
@@ -229,7 +232,7 @@ final class SubscriptionStore {
     }
     needsServerRoutingBackfill = pending
     if changed {
-      try? saveCatalog()
+      try? saveCatalog(affectsRefreshMerge: false)
     }
   }
 
@@ -476,7 +479,7 @@ final class SubscriptionStore {
       }
       if catalog.installationID == nil {
         catalog.installationID = UUID().uuidString.lowercased()
-        try saveCatalog()
+        try saveCatalog(affectsRefreshMerge: false)
       }
       let identity = catalog.installationID
       migrationSource = sourceURL.absoluteString
@@ -509,6 +512,7 @@ final class SubscriptionStore {
       }
       // The core's work suspended the refresh; it goes on only while it is still the current one.
       let index = try requireRefresh(id, generation)
+      let expectedRevision = durableEditRevision
       let old = catalog.subscriptions[index]
       var metadata: ProviderMetadata
       if let provider = imported.provider {
@@ -580,7 +584,8 @@ final class SubscriptionStore {
         && !replacement.record.nodes.contains(where: { $0.id == catalog.selectedNodeID })
       guard let publishRefresh else { throw SubscriptionError.invalidState }
       let candidate = RefreshCandidate(record: replacement.record, generation: generation,
-        routingContent: routingContent, approvedChain: approvedChain, interactive: interactive, merge: replacement.merge)
+        expectedRevision: expectedRevision, routingContent: routingContent,
+        approvedChain: approvedChain, interactive: interactive, merge: replacement.merge)
       // Compiling every server validates the candidate before publication.
       let original = catalog
       let routingStage = try routing.beginStaging()
@@ -641,6 +646,7 @@ final class SubscriptionStore {
         })
         newRefs.filter { !retained.contains($0) }.forEach(deleteSecret)
       }
+      if error is CancellationError { throw error }
       let index = try requireRefresh(id, generation)
       catalog.subscriptions[index].status = (error as? SubscriptionError)?.hwidStatus ?? "refresh_failed"
       catalog.subscriptions[index].riskCodes = nil
@@ -758,6 +764,15 @@ final class SubscriptionStore {
   func beginPublication(_ candidate: RefreshCandidate) throws -> Bool {
     guard transaction == nil, !runtimeReconciliationRequired else { throw SubscriptionError.invalidState }
     let index = try requireRefresh(candidate.record.id, candidate.generation)
+    if candidate.expectedRevision != durableEditRevision {
+      let plan = try Self.catalogMutation([
+        "op": "refreshPlan",
+        "outcome": "staleRevision",
+        "expectedRevision": Int(candidate.expectedRevision),
+        "currentRevision": Int(durableEditRevision),
+      ])
+      if plan["apply"] as? Bool != true { throw CancellationError() }
+    }
     let prior = try JSONEncoder().encode(catalog)
     let oldRouting = try routing.checkpoint()
     let oldApproval = try readApprovalChain(subscriptionID: candidate.record.id)
@@ -851,7 +866,7 @@ final class SubscriptionStore {
     })
     let refs = Set(catalog.subscriptions.flatMap { $0.retiredSecretRefs ?? [] }).subtracting(active)
     for index in catalog.subscriptions.indices { catalog.subscriptions[index].retiredSecretRefs = nil }
-    do { try saveCatalog() } catch { catalog = prior; throw error }
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = prior; throw error }
     // A crash after this save may leak an old secret, never dangle an active reference.
     refs.forEach(deleteSecret)
   }
@@ -860,7 +875,7 @@ final class SubscriptionStore {
     guard transaction == nil, !publicationRecoveryRequired else { throw SubscriptionError.invalidState }
     let previous = catalog
     catalog.runtimeReconciliationRequired = nil
-    do { try saveCatalog() } catch { catalog = previous; throw error }
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
   }
 
   func updateFetchOptions(id: String, options: [String: Any]) throws -> [String: Any] {
@@ -902,7 +917,7 @@ final class SubscriptionStore {
     let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let previous = catalog
     catalog.subscriptions[index].manualName = trimmed.isEmpty ? nil : try displayText(trimmed)
-    do { try saveCatalog() } catch { catalog = previous; throw error }
+    do { try saveCatalog(affectsRefreshMerge: false) } catch { catalog = previous; throw error }
     return snapshot()
   }
 
@@ -1062,7 +1077,7 @@ final class SubscriptionStore {
     _ = try outboundRef(nodeID: nodeID)
     let previous = catalog.selectedNodeID
     catalog.selectedNodeID = nodeID
-    do { try saveCatalog() }
+    do { try saveCatalog(affectsRefreshMerge: false) }
     catch {
       catalog.selectedNodeID = previous
       throw error
@@ -1188,7 +1203,7 @@ final class SubscriptionStore {
           let source = String(data: try readSecret(ref: record.sourceRef), encoding: .utf8) else { throw SubscriptionError.notFound }
     if catalog.installationID == nil {
       catalog.installationID = UUID().uuidString.lowercased()
-      try saveCatalog()
+      try saveCatalog(affectsRefreshMerge: false)
     }
     // The URL a refresh fetches: the chosen format's link, if not the original.
     let links = providerLinks(record).urls
@@ -1267,7 +1282,7 @@ final class SubscriptionStore {
         if catalog.subscriptions[update.index].metadata == nil { catalog.subscriptions[update.index].metadata = ProviderMetadata() }
         catalog.subscriptions[update.index].metadata?.hideURL = true
       }
-      try saveCatalog()
+      try saveCatalog(affectsRefreshMerge: false)
     } catch {
       catalog = previous
       if let newRef { deleteSecret(newRef) }
@@ -2031,8 +2046,8 @@ final class SubscriptionStore {
         let plan = try Self.catalogMutation([
           "op": "refreshPlan",
           "outcome": "feed",
-          "expectedRevision": 0,
-          "currentRevision": 0,
+          "expectedRevision": Int(durableEditRevision),
+          "currentRevision": Int(durableEditRevision),
           "feed": [
             "importedCount": parsed.count + merge.refused.count,
             "notices": notices,
@@ -2421,7 +2436,8 @@ final class SubscriptionStore {
     defer { if refreshGenerations[record.id] == generation { refreshGenerations.removeValue(forKey: record.id) } }
     guard let publishRefresh else { throw SubscriptionError.invalidState }
     try await publishRefresh(RefreshCandidate(record: record, generation: generation,
-      routingContent: nil, approvedChain: try readApprovalChain(subscriptionID: record.id)))
+      expectedRevision: durableEditRevision, routingContent: nil,
+      approvedChain: try readApprovalChain(subscriptionID: record.id)))
     return SubscriptionOperationResult(snapshot: snapshot(), removedSelection: false, warning: nil)
   }
 
@@ -2461,7 +2477,7 @@ final class SubscriptionStore {
     do {
       guard let publishRefresh else { throw SubscriptionError.invalidState }
       try await publishRefresh(RefreshCandidate(record: replacement.record, generation: generation,
-        routingContent: nil, approvedChain: approvedChain))
+        expectedRevision: durableEditRevision, routingContent: nil, approvedChain: approvedChain))
     } catch {
       if transaction == nil {
         let retained = Set(catalog.subscriptions.flatMap { $0.allNodes.map(\.outboundRef) + ($0.retiredSecretRefs ?? []) + [$0.finalURLRef].compactMap { $0 } })
@@ -2524,7 +2540,8 @@ final class SubscriptionStore {
     do {
       guard let publishRefresh else { throw SubscriptionError.invalidState }
       try await publishRefresh(RefreshCandidate(record: record, generation: generation,
-        routingContent: nil, approvedChain: try readApprovalChain(subscriptionID: record.id)))
+        expectedRevision: durableEditRevision, routingContent: nil,
+        approvedChain: try readApprovalChain(subscriptionID: record.id)))
     } catch {
       if transaction == nil, !catalog.subscriptions.contains(where: {
         $0.allNodes.contains { $0.outboundRef == ref } || ($0.retiredSecretRefs ?? []).contains(ref)
@@ -2729,10 +2746,11 @@ final class SubscriptionStore {
     return trimmed
   }
 
-  private func saveCatalog() throws {
+  private func saveCatalog(affectsRefreshMerge: Bool = true) throws {
     let data = try JSONEncoder().encode(catalog)
     try data.write(to: catalogURL, options: [.atomic])
     catalogRevision &+= 1
+    if affectsRefreshMerge { durableEditRevision &+= 1 }
   }
 
   private func storeSecret(_ data: Data, ref: String) throws {
@@ -2942,6 +2960,7 @@ final class SubscriptionStore {
 struct RefreshCandidate {
   fileprivate let record: SubscriptionRecord
   fileprivate let generation: UUID
+  fileprivate let expectedRevision: UInt64
   fileprivate let routingContent: String?
   fileprivate let approvedChain: [String]
   let interactive: Bool
@@ -2949,9 +2968,10 @@ struct RefreshCandidate {
   fileprivate var merge: MergeDecision? = nil
   /// What the shared merge said about the selection.
   var selection: RefreshSelection? { merge?.selection }
-  fileprivate init(record: SubscriptionRecord, generation: UUID, routingContent: String?, approvedChain: [String], interactive: Bool = true, merge: MergeDecision? = nil) {
+  fileprivate init(record: SubscriptionRecord, generation: UUID, expectedRevision: UInt64, routingContent: String?, approvedChain: [String], interactive: Bool = true, merge: MergeDecision? = nil) {
     self.record = record
     self.generation = generation
+    self.expectedRevision = expectedRevision
     self.routingContent = routingContent
     self.approvedChain = approvedChain
     self.interactive = interactive

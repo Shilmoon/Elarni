@@ -386,9 +386,7 @@ CatalogMap _deleteNodes(CatalogMap request) {
     if (targetSet.add(t)) targets.add(t);
   }
   final selected = request['selectedNodeId'] as String?;
-  if (request['allowDeleteSelected'] != true &&
-      selected != null &&
-      targetSet.contains(selected)) {
+  if (selected != null && targetSet.contains(selected)) {
     return {'schemaVersion': 1, 'ok': false, 'error': 'cannotDeleteSelected'};
   }
   final owner = <String, int>{};
@@ -405,15 +403,13 @@ CatalogMap _deleteNodes(CatalogMap request) {
     }
     (bySub[idx] ??= []).add(t);
   }
-  if (request['allowDeleteLastNode'] != true) {
-    for (final entry in bySub.entries) {
-      if ((subs[entry.key]['nodeIds']! as List).length <= entry.value.length) {
-        return {
-          'schemaVersion': 1,
-          'ok': false,
-          'error': 'cannotDeleteLastNode',
-        };
-      }
+  for (final entry in bySub.entries) {
+    if ((subs[entry.key]['nodeIds']! as List).length <= entry.value.length) {
+      return {
+        'schemaVersion': 1,
+        'ok': false,
+        'error': 'cannotDeleteLastNode',
+      };
     }
   }
   final subPlans = <CatalogMap>[];
@@ -500,8 +496,12 @@ CatalogMap _reconcileCatalog(CatalogMap request) {
   final removed = request['removedSourceId'] as String?;
   final known = <String>[];
   final knownSet = <String>{};
+  final removedNodes = <String>{};
   for (final sub in catalogList(request['subscriptions'])) {
-    if (sub['id'] == removed) continue;
+    if (sub['id'] == removed) {
+      removedNodes.addAll(List<String>.from(sub['nodeIds']! as List));
+      continue;
+    }
     for (final id in List<String>.from(sub['nodeIds']! as List)) {
       if (knownSet.add(id)) known.add(id);
     }
@@ -517,14 +517,14 @@ CatalogMap _reconcileCatalog(CatalogMap request) {
       if (keptAuto.contains(id)) id,
   ];
   final perApp = catalogMap(request['perAppTargets']);
+  bool shouldRemap(Object? value) {
+    if (value is! String || !value.startsWith('node:')) return false;
+    final id = value.substring(5);
+    return removed != null ? removedNodes.contains(id) : !knownSet.contains(id);
+  }
   final remapped = <String, Object?>{
     for (final e in perApp.entries)
-      e.key:
-          e.value is String &&
-              (e.value! as String).startsWith('node:') &&
-              !knownSet.contains((e.value! as String).substring(5))
-          ? 'routing'
-          : e.value,
+      e.key: shouldRemap(e.value) ? 'routing' : e.value,
   };
   final assignments = catalogMap(request['assignments']);
   return {

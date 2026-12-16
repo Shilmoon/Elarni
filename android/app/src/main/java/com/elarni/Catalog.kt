@@ -567,7 +567,7 @@ class Catalog(
         if (!reconciled.enabled) current.put("enabled", false)
     }
     /** All-or-none hide/delete of [ids] planned by Rust `catalogMutation`. */
-    fun deleteNodes(ids: List<String>, allowDeleteSelected: Boolean = false, allowDeleteLastNode: Boolean = false, reconcileAutomation: Boolean = false) {
+    fun deleteNodes(ids: List<String>) {
         val plan = CatalogMutation.deleteNodes(obj(
             "op" to "deleteNodes",
             "selectedNodeId" to selected.ifEmpty { null },
@@ -582,11 +582,9 @@ class Catalog(
             "targetIds" to JSONArray(ids),
             "perAppTargets" to perAppTargetsInput(),
             "automation" to automationInput(),
-            "allowDeleteSelected" to allowDeleteSelected,
-            "allowDeleteLastNode" to allowDeleteLastNode,
         ), domain = domain)
         if (!plan.ok) {
-            throw AppFailure(if (plan.error == "notFound" || allowDeleteSelected && ids.singleOrNull().isNullOrEmpty()) "not_found" else "invalid_input")
+            throw AppFailure(if (plan.error == "notFound") "not_found" else "invalid_input")
         }
         plan.subscriptions.forEach { change ->
             val source = source(change.id)
@@ -599,7 +597,7 @@ class Catalog(
         }
         data.put("selectedNodeId", plan.selectedNodeId ?: JSONObject.NULL)
         applyPerAppTargets(plan.remappedPerAppTargets)
-        if (reconcileAutomation) applyAutomation(plan.automation)
+        applyAutomation(plan.automation)
     }
     /** Restores a hidden node back into its subscription's shown list via Rust `catalogMutation`. */
     fun showNode(id: String) {
@@ -662,7 +660,7 @@ class Catalog(
         val state = reply.getJSONObject("state")
         state.keys().forEach { key -> if (state.isNull(key)) item.remove(key) else item.put(key, state.get(key)) }
     }
-    fun reconcileSelection(removedSourceId: String? = null, applyPerAppTargets: Boolean = false, reconcileAutomation: Boolean = false) {
+    fun reconcileSelection(removedSourceId: String? = null, applyPerAppTargets: Boolean = false) {
         val plan = CatalogMutation.reconcileCatalog(obj(
             "op" to "reconcileCatalog",
             "selectedNodeId" to selected.ifEmpty { null },
@@ -675,7 +673,7 @@ class Catalog(
             "automation" to automationInput(),
         ), domain = domain)
         data.put("selectedNodeId", plan.selectedNodeId ?: JSONObject.NULL)
-        if (reconcileAutomation) applyAutomation(plan.automation)
+        applyAutomation(plan.automation)
         if (removedSourceId != null) {
             data.put("assignments", JSONObject().apply { plan.assignments.forEach { (k, v) -> put(k, v) } })
         }

@@ -257,10 +257,17 @@ class CatalogMutationsContractTest {
                         )
                         "deleteNodes" -> {
                             val targets = payload.strings("targetIds").toSet()
-                            if (!payload.optBoolean("allowDeleteSelected") && payload.string("selectedNodeId") in targets) {
-                                obj("schemaVersion" to 1, "ok" to false, "error" to "cannotDeleteSelected")
-                            } else {
-                                obj(
+                            val subs = payload.objects("subscriptions")
+                            val deletesLast = subs.any { sub ->
+                                val ids = sub.strings("nodeIds")
+                                ids.isNotEmpty() && ids.all { it in targets }
+                            }
+                            when {
+                                payload.string("selectedNodeId") in targets ->
+                                    obj("schemaVersion" to 1, "ok" to false, "error" to "cannotDeleteSelected")
+                                deletesLast ->
+                                    obj("schemaVersion" to 1, "ok" to false, "error" to "cannotDeleteLastNode")
+                                else -> obj(
                                     "schemaVersion" to 1,
                                     "ok" to true,
                                     "selectedNodeId" to "n1",
@@ -324,7 +331,7 @@ class CatalogMutationsContractTest {
 
         // Batch delete containing selected fails atomically without mutating nodes or perAppTargets.
         val refused = try {
-            catalog.deleteNodes(listOf("n2", "n1"), allowDeleteSelected = false, allowDeleteLastNode = true)
+            catalog.deleteNodes(listOf("n2", "n1"))
             null
         } catch (err: AppFailure) {
             err.code
@@ -333,26 +340,69 @@ class CatalogMutationsContractTest {
         assertEquals(2, catalog.source("remote").objects("nodes").size)
         assertEquals("node:n2", catalog.data.mapObject("settings").getJSONObject("perAppTargets").getString("com.a"))
 
-        // Valid delete hides n2, rewrites com.a -> routing, and reconciles automation when asked.
-        catalog.deleteNodes(listOf("n2"), allowDeleteSelected = false, allowDeleteLastNode = true, reconcileAutomation = true)
+        // Valid delete hides n2, rewrites com.a -> routing, and reconciles automation automatically via production defaults.
+        catalog.deleteNodes(listOf("n2"))
         assertEquals(listOf("n1"), catalog.source("remote").objects("nodes").map { it.getString("id") })
         assertEquals(listOf("n2"), catalog.source("remote").objects("hiddenNodes").map { it.getString("id") })
         assertEquals("routing", catalog.data.mapObject("settings").getJSONObject("perAppTargets").getString("com.a"))
         assertEquals(listOf("n1"), catalog.data.getJSONObject("automation").strings("nodeIDs"))
         assertTrue(catalog.data.getJSONObject("automation").strings("russianEntryNodeIDs").isEmpty())
 
+        // Deleting the last remaining node fails atomically (even when unselected).
+        catalog.data.put("selectedNodeId", "")
+        val refusedLast = try {
+            catalog.deleteNodes(listOf("n1"))
+            null
+        } catch (err: AppFailure) {
+            err.code
+        }
+        assertEquals("invalid_input", refusedLast)
+        assertEquals(listOf("n1"), catalog.source("remote").objects("nodes").map { it.getString("id") })
+        catalog.data.put("selectedNodeId", "n1")
+
         // showNode restores n2.
         catalog.showNode("n2")
         assertEquals(listOf("n1", "n2"), catalog.source("remote").objects("nodes").map { it.getString("id") })
         assertTrue(catalog.source("remote").objects("hiddenNodes").isEmpty())
 
-        // reconcileSelection with removedSourceId clears selection, assignment, and perAppTargets.
-        catalog.reconcileSelection(removedSourceId = "remote", applyPerAppTargets = true, reconcileAutomation = true)
+        // reconcileSelection with removedSourceId clears selection, assignment, perAppTargets, and automation via production defaults.
+        catalog.reconcileSelection(removedSourceId = "remote", applyPerAppTargets = true)
         assertEquals("", catalog.selected)
         assertEquals(0, catalog.assignments.length())
         assertEquals("routing", catalog.data.mapObject("settings").getJSONObject("perAppTargets").getString("com.b"))
         assertFalse(catalog.data.getJSONObject("automation").optBoolean("enabled"))
-        assertEquals(listOf("refreshPlan", "deleteNodes", "deleteNodes", "showNode", "reconcileCatalog"), calls)
+        assertEquals(listOf("refreshPlan", "deleteNodes", "deleteNodes", "deleteNodes", "showNode", "reconcileCatalog"), calls)
+    }
+
+    @Test fun reconcileSelectionWithRemovedSourcePreservesUnrelatedMissingPerAppTargets() {
+        val domain = fixtureDomain()
+        val catalog = Catalog(
+            obj(
+                "version" to 1,
+                "selectedNodeId" to "s1-n1",
+                "settings" to obj(
+                    "perAppTargets" to obj(
+                        "app.missing" to "node:gone",
+                        "app.removed" to "node:s2-n1",
+                        "app.kept" to "node:s1-n1",
+                    ),
+                ),
+                "automation" to obj("enabled" to false, "nodeIDs" to JSONArray(), "russianEntryNodeIDs" to JSONArray()),
+                "assignments" to obj("s1" to "r1", "s2" to "r2"),
+                "subscriptions" to JSONArray(
+                    listOf(
+                        obj("id" to "s1", "name" to "A", "nodes" to JSONArray(listOf(obj("id" to "s1-n1", "name" to "A1")))),
+                        obj("id" to "s2", "name" to "B", "nodes" to JSONArray(listOf(obj("id" to "s2-n1", "name" to "B1")))),
+                    ),
+                ),
+            ),
+            domain = domain,
+        )
+        catalog.reconcileSelection(removedSourceId = "s2", applyPerAppTargets = true)
+        val targets = catalog.data.mapObject("settings").getJSONObject("perAppTargets")
+        assertEquals("node:gone", targets.getString("app.missing"))
+        assertEquals("routing", targets.getString("app.removed"))
+        assertEquals("node:s1-n1", targets.getString("app.kept"))
     }
 
     @Test fun cancelledOrStaleRevisionRefreshNeverReplacesNewerCatalogOrDiscardsLastUsableServer() {

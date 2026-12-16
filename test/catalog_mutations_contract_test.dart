@@ -453,4 +453,48 @@ void main() {
       expect(mutationOps, contains('refreshPlan'));
     },
   );
+
+  test(
+    'DesktopCatalog deleteSubscription keeps unrelated missing perAppTargets while remapping removed source nodes',
+    () {
+      final catalog = DesktopCatalog(
+        {
+          ...DesktopCatalog.empty(),
+          'selectedNodeId': 'a1',
+          'settings': {
+            ...catalogMap(DesktopCatalog.empty()['settings']),
+            'perAppTargets': {
+              'app.missing': 'node:gone',
+              'app.removed': 'node:b1',
+              'app.kept': 'node:a1',
+            },
+          },
+          'subscriptions': [
+            {
+              'id': 'sub-a',
+              'name': 'A',
+              'nodes': [{..._vless('A1', 'a.example'), 'id': 'a1'}],
+            },
+            {
+              'id': 'sub-b',
+              'name': 'B',
+              'nodes': [{..._vless('B1', 'b.example'), 'id': 'b1'}],
+            },
+          ],
+        },
+        (method, payload) async => throw StateError(method),
+        (operation, payload) => subscriptionDomain(operation, payload) ?? {},
+      );
+      catalog.reconcileSelection(
+        removedSourceId: 'sub-b',
+        rewritePerAppTargets: true,
+      );
+      final targets = catalogMap(
+        catalogMap(catalog.data['settings'])['perAppTargets'],
+      );
+      expect(targets['app.missing'], 'node:gone');
+      expect(targets['app.removed'], 'routing');
+      expect(targets['app.kept'], 'node:a1');
+    },
+  );
 }

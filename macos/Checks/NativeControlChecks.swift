@@ -534,10 +534,31 @@ struct NativeControlChecks {
     guard refusedSelected && refusedMissing else {
       throw Failure(message: "deleteNode did not preserve Apple error codes")
     }
+    // Mutating the catalog while a refresh candidate awaits publication must discard the stale candidate
+    // via Rust `refreshPlan(outcome: "staleRevision")` even without calling `cancelRefreshes()`.
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
-      // Mutate catalog while refresh is in flight, then cancel the refresh before publication.
       _ = try store.renameNode(id: usableID, name: "Newer Name")
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    var staleRejected = false
+    do { _ = try await store.refresh(id: subID) } catch is CancellationError { staleRejected = true }
+    guard staleRejected else {
+      throw Failure(message: "stale refresh without cancelRefreshes() did not throw CancellationError")
+    }
+    var subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    var nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    guard store.selectedNodeID() == usableID,
+          subs.first?["status"] as? String == "ready",
+          nodes.count == 1,
+          nodes.first?["id"] as? String == usableID,
+          nodes.first?["name"] as? String == "Newer Name" else {
+      throw Failure(message: "stale refresh altered newer catalog or discarded last usable server: \(subs)")
+    }
+    // Explicit cancellation while in flight also throws CancellationError and preserves the newer catalog.
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
       store.cancelRefreshes()
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
@@ -547,8 +568,8 @@ struct NativeControlChecks {
     guard cancelled else {
       throw Failure(message: "cancelled refresh did not throw CancellationError")
     }
-    let subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
-    let nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
     guard store.selectedNodeID() == usableID,
           subs.first?["status"] as? String == "ready",
           nodes.count == 1,
@@ -556,7 +577,7 @@ struct NativeControlChecks {
           nodes.first?["name"] as? String == "Newer Name" else {
       throw Failure(message: "cancelled refresh altered newer catalog or discarded last usable server: \(subs)")
     }
-    print("PASS catalogMutation golden fixture (\(cases.count) cases), strict schemaVersion == 1, and cancelled refresh protection")
+    print("PASS catalogMutation golden fixture (\(cases.count) cases), strict schemaVersion == 1, and stale/cancelled refresh protection")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the

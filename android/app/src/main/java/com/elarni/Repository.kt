@@ -1276,7 +1276,7 @@ class Repository(private val app: ElarniApplication) {
             "resetDeviceID" -> candidate.source(id).also { if (!it.has("url")) throw AppFailure("invalid_input") }.put("deviceSalt", newId())
                 .put("nextRefreshAt", now())
             "deleteNode" -> {
-                candidate.deleteNodes(listOf(id), allowDeleteSelected = true, allowDeleteLastNode = true)
+                candidate.deleteNodes(listOf(id))
                 targetsMoved = true
             }
             "deleteNodes" -> {
@@ -1285,7 +1285,7 @@ class Repository(private val app: ElarniApplication) {
                 // As on the desktop: all or none, and the selected server stays.
                 val ids = args.strings("ids")
                 if (ids.size != ids.distinct().size) throw AppFailure("invalid_input")
-                candidate.deleteNodes(ids, allowDeleteSelected = false, allowDeleteLastNode = true)
+                candidate.deleteNodes(ids)
                 targetsMoved = true
             }
             "showNode" -> candidate.showNode(id)

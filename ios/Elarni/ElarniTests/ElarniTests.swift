@@ -6719,9 +6719,28 @@ final class ElarniTests: XCTestCase {
     XCTAssertThrowsError(try store.deleteNode(id: "missing-node")) { error in
       XCTAssertEqual(error as? SubscriptionError, .notFound)
     }
+    // A durable catalog mutation while a candidate awaits publication must discard the stale candidate
+    // via Rust `refreshPlan(outcome: "staleRevision")` even without `cancelRefreshes()`.
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.renameNode(id: usableID, name: "Newer Name")
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    do {
+      _ = try await store.refresh(id: subID)
+      XCTFail("stale refresh must throw CancellationError without cancelRefreshes()")
+    } catch is CancellationError {}
+    var subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    var nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    XCTAssertEqual(store.selectedNodeID(), usableID)
+    XCTAssertEqual(subs.first?["status"] as? String, "ready")
+    XCTAssertEqual(nodes.count, 1)
+    XCTAssertEqual(nodes.first?["id"] as? String, usableID)
+    XCTAssertEqual(nodes.first?["name"] as? String, "Newer Name")
+
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
       store.cancelRefreshes()
       _ = try store.beginPublication(candidate)
       try store.finishPublication(candidate)
@@ -6730,8 +6749,8 @@ final class ElarniTests: XCTestCase {
       _ = try await store.refresh(id: subID)
       XCTFail("cancelled refresh must throw CancellationError")
     } catch is CancellationError {}
-    let subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
-    let nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
     XCTAssertEqual(store.selectedNodeID(), usableID)
     XCTAssertEqual(subs.first?["status"] as? String, "ready")
     XCTAssertEqual(nodes.count, 1)

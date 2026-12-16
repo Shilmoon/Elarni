@@ -1089,21 +1089,6 @@ fn catalog_mutation_cases() -> Vec<(&'static str, Value)> {
             "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
         }),
     ));
-    cases.push((
-        "deleteNodes: allowDeleteSelected and allowDeleteLastNode clears selection and disables empty automation",
-        json!({
-            "op": "deleteNodes",
-            "selectedNodeId": "solo",
-            "subscriptions": [
-                {"id": "local", "isLocal": true, "nodeIds": ["solo"], "hiddenNodeIds": []}
-            ],
-            "targetIds": ["solo"],
-            "perAppTargets": {"app.a": "node:solo"},
-            "automation": {"enabled": true, "nodeIds": ["solo"], "russianEntryNodeIds": ["solo"]},
-            "allowDeleteSelected": true,
-            "allowDeleteLastNode": true
-        }),
-    ));
 
     // --- 6. showNode ---
     cases.push((
@@ -1194,6 +1179,25 @@ fn catalog_mutation_cases() -> Vec<(&'static str, Value)> {
             "assignments": {"s1": "r1", "s2": "r2"},
             "perAppTargets": {"app.gone": "node:s2-n2", "app.keep": "node:s1-n1", "app.proxy": "proxy:127.0.0.1:8080"},
             "automation": {"enabled": true, "nodeIds": ["s2-n1", "s1-n1"], "russianEntryNodeIds": ["s2-n1"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: removedSourceId scopes perAppTargets remapping to removed source and keeps unrelated missing targets",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "s1-n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["s1-n1"]},
+                {"id": "s2", "nodeIds": ["s2-n1"]}
+            ],
+            "removedSourceId": "s2",
+            "assignments": {"s1": "r1", "s2": "r2"},
+            "perAppTargets": {
+                "app.missing": "node:gone",
+                "app.removed": "node:s2-n1",
+                "app.kept": "node:s1-n1"
+            },
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
         }),
     ));
     cases.push((
@@ -1324,6 +1328,8 @@ fn catalog_mutation_rejects_malformed_and_positional_payloads() {
         json!({"op": "deleteNodes", "subscriptions": [], "targetIds": ["n1"], "perAppTargets": {}, "automation": [false, [], []]}),
         json!({"op": "deleteNodes", "subscriptions": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
         json!({"op": "deleteNodes", "subscriptions": [], "targetIds": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "extra": 1}),
+        json!({"op": "deleteNodes", "selectedNodeId": "n1", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}], "targetIds": ["n2"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "allowDeleteSelected": true}),
+        json!({"op": "deleteNodes", "selectedNodeId": "n1", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}], "targetIds": ["n2"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "allowDeleteLastNode": true}),
         json!({"op": "deleteNodes", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}, {"id": "s1", "isLocal": false, "nodeIds": ["n2"], "hiddenNodeIds": []}], "targetIds": ["n2"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
         json!({"op": "deleteNodes", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}, {"id": "s2", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}], "targetIds": ["n1"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
         // showNode: positional arrays, missing required fields, unknown fields
@@ -1451,4 +1457,63 @@ fn catalog_mutation_rejects_malformed_and_positional_payloads() {
         let (status, reply) = call("catalogMutation", payload.clone());
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
     }
+}
+
+#[test]
+fn catalog_mutation_handles_multi_subscription_catalog_above_per_subscription_cap() {
+    let sub_a: Vec<String> = (0..9000).map(|i| format!("a-{i}")).collect();
+    let sub_b: Vec<String> = (0..9000).map(|i| format!("b-{i}")).collect();
+
+    let (status, del_reply) = call(
+        "catalogMutation",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "a-0",
+            "subscriptions": [
+                {"id": "sub-a", "isLocal": false, "nodeIds": sub_a, "hiddenNodeIds": []},
+                {"id": "sub-b", "isLocal": true, "nodeIds": sub_b, "hiddenNodeIds": []}
+            ],
+            "targetIds": ["b-8999"],
+            "perAppTargets": {"app.b": "node:b-8999"},
+            "automation": {"enabled": true, "nodeIds": ["a-0", "b-8999"], "russianEntryNodeIds": []}
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{del_reply}");
+    assert_eq!(del_reply["ok"], true);
+    assert_eq!(del_reply["remappedPerAppTargets"]["app.b"], "routing");
+
+    let (status, show_reply) = call(
+        "catalogMutation",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "sub-a", "nodeIds": sub_a, "hiddenNodeIds": ["a-hidden"]},
+                {"id": "sub-b", "nodeIds": sub_b, "hiddenNodeIds": []}
+            ],
+            "nodeId": "a-hidden"
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{show_reply}");
+    assert_eq!(show_reply["ok"], true);
+    assert_eq!(show_reply["subscriptionId"], "sub-a");
+
+    let (status, rec_reply) = call(
+        "catalogMutation",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "a-0",
+            "subscriptions": [
+                {"id": "sub-a", "nodeIds": sub_a},
+                {"id": "sub-b", "nodeIds": sub_b}
+            ],
+            "removedSourceId": "sub-b",
+            "assignments": {"sub-a": "r1", "sub-b": "r2"},
+            "perAppTargets": {"app.b": "node:b-0", "app.missing": "node:gone"},
+            "automation": {"enabled": true, "nodeIds": ["a-0", "b-0"], "russianEntryNodeIds": []}
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{rec_reply}");
+    assert_eq!(rec_reply["knownNodeIds"].as_array().unwrap().len(), 9000);
+    assert_eq!(rec_reply["perAppTargets"]["app.b"], "routing");
+    assert_eq!(rec_reply["perAppTargets"]["app.missing"], "node:gone");
 }
