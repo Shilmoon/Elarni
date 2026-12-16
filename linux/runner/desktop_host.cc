@@ -124,6 +124,14 @@ const char* text_field(FlValue* args, const char* name, size_t limit) {
   const char* text = fl_value_get_string(value);
   return strlen(text) <= limit ? text : nullptr;
 }
+const char* localized_text_field(FlValue* args, const char* name, size_t limit) {
+  const char* text = text_field(args, name, limit);
+  if (!text || !*text || !g_utf8_validate(text, -1, nullptr)) return nullptr;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+    if (*p < 0x20 || *p == 0x7f) return nullptr;
+  }
+  return text;
+}
 void notify(FlMethodChannel* channel, const char* method, FlValue* value) {
   fl_method_channel_invoke_method(channel, method, value, nullptr, nullptr, nullptr);
 }
@@ -890,12 +898,15 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   } else if (method == "showExpiryReminder") {
     auto* count = field(args, "count", FL_VALUE_TYPE_INT);
     if (!count || fl_value_get_int(count) < 1 || fl_value_get_int(count) > 1024) { fail(call, "invalid_request"); return; }
-    g_autoptr(GNotification) notification = g_notification_new(localized("Elarni subscription expiry", "Срок подписок Elarni"));
+    const char* custom_title = localized_text_field(args, "title", 128);
+    const char* custom_body = localized_text_field(args, "body", 512);
+    g_autoptr(GNotification) notification = g_notification_new(
+        custom_title ? custom_title : localized("Elarni subscription expiry", "Срок подписок Elarni"));
     const char* russian[] = {" подписка скоро закончится. Откройте Elarni, чтобы проверить.",
         " подписки скоро закончатся. Откройте Elarni, чтобы проверить.", " подписок скоро закончатся. Откройте Elarni, чтобы проверить."};
-    std::string body = std::to_string(fl_value_get_int(count)) +
+    std::string fallback_body = std::to_string(fl_value_get_int(count)) +
         localized(" subscriptions expire soon. Open Elarni to review them.", russian[russian_plural_form(fl_value_get_int(count))]);
-    g_notification_set_body(notification, body.c_str());
+    g_notification_set_body(notification, custom_body ? custom_body : fallback_body.c_str());
     g_application_send_notification(G_APPLICATION(host->app), "subscription-expiry", notification);
     success(call);
   } else if (method == "setStatus") {
@@ -905,13 +916,19 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     auto* disconnect = field(args, "canDisconnect", FL_VALUE_TYPE_BOOL);
     gtk_widget_set_sensitive(host->connect, connect && fl_value_get_bool(connect));
     gtk_widget_set_sensitive(host->disconnect, disconnect && fl_value_get_bool(disconnect));
-    if (const char* language = text_field(args, "language", 8)) {
-      chosen_russian = strcmp(language, "ru") == 0;
-      g_autoptr(GList) items = gtk_container_get_children(GTK_CONTAINER(host->menu));
-      for (int index = 0; index < 4; ++index)
-        gtk_menu_item_set_label(GTK_MENU_ITEM(g_list_nth_data(items, index + 2)), tray_label(index));
+    const char* language = text_field(args, "language", 8);
+    if (language) chosen_russian = strcmp(language, "ru") == 0;
+    auto* labels = field(args, "labels", FL_VALUE_TYPE_MAP);
+    static const char* const keys[] = {"open", "connect", "disconnect", "quit"};
+    g_autoptr(GList) items = gtk_container_get_children(GTK_CONTAINER(host->menu));
+    for (int index = 0; index < 4; ++index) {
+      if (gpointer entry = g_list_nth_data(items, index + 2)) {
+        const char* custom = labels ? localized_text_field(labels, keys[index], 64) : nullptr;
+        gtk_menu_item_set_label(GTK_MENU_ITEM(entry), custom ? custom : tray_label(index));
+      }
     }
-    std::string title = std::string("Elarni - ") + tray_state(state);
+    const char* custom_state = localized_text_field(args, "stateLabel", 128);
+    std::string title = std::string("Elarni - ") + (custom_state ? custom_state : tray_state(state));
     app_indicator_set_title(host->indicator, title.c_str());
     app_indicator_set_icon_full(host->indicator, host->icon.c_str(), title.c_str());
     // Most status-icon hosts show neither title; the menu's first line does, as on Windows.

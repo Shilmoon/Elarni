@@ -393,13 +393,18 @@ extension _ProxyCommands on DesktopProxy {
         };
       case 'saveLogs':
         final content = args['content'];
-        if (content is! String || content.isEmpty)
+        if (content is! String ||
+            content.isEmpty ||
+            utf8.encode(content).length > 4 * 1024 * 1024)
           throw desktopError('invalid_settings');
         await _platformRequest('saveLogs', {'content': content});
         return {};
       case 'saveFile':
         final kind = args['kind'], bytes = args['bytes'];
-        if (!{'text', 'png', 'json'}.contains(kind) || bytes is! Uint8List)
+        if (!{'text', 'png', 'json'}.contains(kind) ||
+            bytes is! Uint8List ||
+            bytes.isEmpty ||
+            bytes.length > 16 * 1024 * 1024)
           throw desktopError('invalid_request');
         final CatalogMap picked;
         try {
@@ -408,8 +413,10 @@ extension _ProxyCommands on DesktopProxy {
           if (error.code == 'cancelled') return {'saved': false};
           rethrow;
         }
+        final path = picked['path'];
+        if (path is! String || path.isEmpty) return {'saved': false};
         try {
-          await File(picked['path']! as String).writeAsBytes(bytes);
+          await File(path).writeAsBytes(bytes);
         } on FileSystemException {
           throw desktopError('save_failed');
         }
@@ -447,8 +454,10 @@ extension _ProxyCommands on DesktopProxy {
             'destination': source,
           });
           final picked = await _platformRequest('pickRecordingPath', {});
+          final path = picked['path'];
+          if (path is! String || path.isEmpty) throw desktopError('cancelled');
           try {
-            await File(source).copy(picked['path']! as String);
+            await File(source).copy(path);
           } on FileSystemException {
             throw desktopError('recording_failed');
           }

@@ -8437,6 +8437,102 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'A list not read yet may change this.'**
   String get checkDnsUncertain;
+
+  /// No description provided for @trayShowElarni.
+  ///
+  /// In en, this message translates to:
+  /// **'Show Elarni'**
+  String get trayShowElarni;
+
+  /// No description provided for @trayQuitElarni.
+  ///
+  /// In en, this message translates to:
+  /// **'Quit Elarni'**
+  String get trayQuitElarni;
+
+  /// No description provided for @trayStateDisconnected.
+  ///
+  /// In en, this message translates to:
+  /// **'disconnected'**
+  String get trayStateDisconnected;
+
+  /// No description provided for @trayStatePreparing.
+  ///
+  /// In en, this message translates to:
+  /// **'preparing'**
+  String get trayStatePreparing;
+
+  /// No description provided for @trayStatePrepared.
+  ///
+  /// In en, this message translates to:
+  /// **'prepared'**
+  String get trayStatePrepared;
+
+  /// No description provided for @trayStateConnecting.
+  ///
+  /// In en, this message translates to:
+  /// **'connecting'**
+  String get trayStateConnecting;
+
+  /// No description provided for @trayStateConnected.
+  ///
+  /// In en, this message translates to:
+  /// **'connected'**
+  String get trayStateConnected;
+
+  /// No description provided for @trayStateDisconnecting.
+  ///
+  /// In en, this message translates to:
+  /// **'disconnecting'**
+  String get trayStateDisconnecting;
+
+  /// No description provided for @trayStateReasserting.
+  ///
+  /// In en, this message translates to:
+  /// **'reasserting'**
+  String get trayStateReasserting;
+
+  /// No description provided for @trayStateReconnecting.
+  ///
+  /// In en, this message translates to:
+  /// **'reconnecting'**
+  String get trayStateReconnecting;
+
+  /// No description provided for @trayStateInvalid.
+  ///
+  /// In en, this message translates to:
+  /// **'invalid'**
+  String get trayStateInvalid;
+
+  /// No description provided for @trayStateFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'failed'**
+  String get trayStateFailed;
+
+  /// No description provided for @trayStateConnectedNoTraffic.
+  ///
+  /// In en, this message translates to:
+  /// **'connected, no traffic'**
+  String get trayStateConnectedNoTraffic;
+
+  /// No description provided for @trayStateConnectedTransfersCutOff.
+  ///
+  /// In en, this message translates to:
+  /// **'connected, transfers cut off'**
+  String get trayStateConnectedTransfersCutOff;
+
+  /// No description provided for @expiryReminderTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Subscription expires soon'**
+  String get expiryReminderTitle;
+
+  /// No description provided for @expiryReminderBody.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 subscription expires within three days. Open Elarni for details.} other{{count} subscriptions expire within three days. Open Elarni for details.}}'**
+  String expiryReminderBody(int count);
 }
 
 class _AppLocalizationsDelegate

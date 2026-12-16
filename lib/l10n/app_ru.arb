@@ -1389,5 +1389,21 @@
   "checkDnsSystem": "DNS: сначала ваша сеть ({name}), затем {resolvers}.",
   "checkDnsResolvers": "DNS: {resolvers}.",
   "checkDnsFake": "Приложения сначала получают адрес Fake DNS.",
-  "checkDnsUncertain": "Ещё не прочитанный список может это изменить."
+  "checkDnsUncertain": "Ещё не прочитанный список может это изменить.",
+  "trayShowElarni": "Показать Elarni",
+  "trayQuitElarni": "Выйти из Elarni",
+  "trayStateDisconnected": "отключено",
+  "trayStatePreparing": "подготовка",
+  "trayStatePrepared": "подготовлено",
+  "trayStateConnecting": "подключение",
+  "trayStateConnected": "подключено",
+  "trayStateDisconnecting": "отключение",
+  "trayStateReasserting": "восстановление связи",
+  "trayStateReconnecting": "переподключение",
+  "trayStateInvalid": "требуется настройка",
+  "trayStateFailed": "ошибка подключения",
+  "trayStateConnectedNoTraffic": "подключено, нет трафика",
+  "trayStateConnectedTransfersCutOff": "подключено, передача обрывается",
+  "expiryReminderTitle": "Подписка скоро закончится",
+  "expiryReminderBody": "{count, plural, one{{count} подписка заканчивается в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.} few{{count} подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.} many{{count} подписок заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.} other{{count} подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.}}"
 }

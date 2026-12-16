@@ -48,6 +48,9 @@ object UpdateCheck {
     }
     /** Release builds read Elarni's releases until the user changes or clears the feed; debug builds start with it off. */
     const val ELARNI_RELEASES = "https://api.github.com/repos/Shilmoon/elarni/releases/latest"
+    /** Shared update schedule intervals: daily after a successful read, hourly after a failed read or cut download. */
+    const val CHECK_INTERVAL_MS = 86_400_000L
+    const val RETRY_INTERVAL_MS = 3_600_000L
     const val QUIET = "quiet"
     private const val RECONNECT = "reconnectAfterUpdate"
     private const val CHECKED = "updateChecked"
@@ -121,7 +124,7 @@ object UpdateCheck {
             show(null, JSONArray())
             withContext(Dispatchers.IO) { runCatching { directory.deleteRecursively() } }
         }
-        checked?.let { (url, at, read) -> if (url == feed && now - at < if (read) 86_400_000 else 3_600_000) return@withLock }
+        checked?.let { (url, at, read) -> if (url == feed && now - at < if (read) CHECK_INTERVAL_MS else RETRY_INTERVAL_MS) return@withLock }
         val reply = withContext(Dispatchers.IO) { runCatching { check(feed) }.getOrNull() }
             ?.takeIf { it.string("version").isNotEmpty() && isHttps(it.string("url")) }
         checked = Triple(feed, now, reply != null)
@@ -148,7 +151,13 @@ object UpdateCheck {
         available.value = release
     }
 
-    fun isHttps(url: String) = url.startsWith("https://") && url.length <= 2048 && Catalog.safeURL(url) != null
+    fun isHttps(url: String): Boolean {
+        if (!url.startsWith("https://") || url.toByteArray(Charsets.UTF_8).size > 2048) return false
+        if (url.any { it.code <= 0x20 || it.code == 0x7f || it == '"' || it == '\'' }) return false
+        if (Catalog.safeURL(url) == null) return false
+        val port = runCatching { java.net.URI(url).port }.getOrNull() ?: return false
+        return port == -1 || port in 1..65535
+    }
 
     /**
      * The refresh job's turn, with no screen. A process the job started reads the feed once a day, or each hour while a
@@ -160,7 +169,7 @@ object UpdateCheck {
         if (feed.isEmpty() || !settings.optBoolean("autoUpdate", true) || BuildConfig.ELARNI_RECORDING) return
         val waiting = withContext(Dispatchers.IO) { directory.list()?.isNotEmpty() == true }
         val last = prefs(app).getLong(CHECKED, 0)
-        if (checked == null && !waiting && System.currentTimeMillis() - last in 0..86_400_000) return
+        if (checked == null && !waiting && System.currentTimeMillis() - last in 0..CHECK_INTERVAL_MS) return
         refresh(feed)
         if (checked?.third == true) prefs(app).edit().putLong(CHECKED, System.currentTimeMillis()).apply()
         prepare(app, true)
@@ -212,7 +221,7 @@ object UpdateCheck {
             stage.value = "none"
             // A refused release is not asked for again, and its page stays one tap away; a download the network cut is tried again in an hour.
             if (refusedCode.isNotEmpty()) { refused = version; installable.value = false }
-            else retryAt = System.currentTimeMillis() + 3_600_000
+            else retryAt = System.currentTimeMillis() + RETRY_INTERVAL_MS
         }
     }
 

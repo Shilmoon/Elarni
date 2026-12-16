@@ -3,6 +3,7 @@
 #include <iphlpapi.h>
 #include "flutter_window.h"
 
+#include <array>
 #include <map>
 #include <optional>
 #include <flutter/standard_method_codec.h>
@@ -21,6 +22,31 @@
 namespace {
 const UINT kTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 constexpr UINT kTrayMessage = WM_APP + 17;
+// Optional Flutter-localized tray action labels (open, connect, disconnect, quit)
+// per window instance; empty entries fall back to pre-startup native labels.
+std::map<const FlutterWindow*, std::array<std::wstring, 4>> g_tray_labels;
+
+std::optional<std::wstring> ValidLocalizedText(const flutter::EncodableMap* args,
+                                               const char* key,
+                                               size_t max_bytes) {
+  if (!args) return std::nullopt;
+  const auto entry = args->find(flutter::EncodableValue(key));
+  const auto* text = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
+  if (!text || text->empty() || text->size() > max_bytes) return std::nullopt;
+  for (unsigned char ch : *text) {
+    if (ch < 0x20 || ch == 0x7f) return std::nullopt;
+  }
+  const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text->data(),
+                                        static_cast<int>(text->size()), nullptr, 0);
+  if (count <= 0) return std::nullopt;
+  std::wstring wide(static_cast<size_t>(count), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text->data(),
+                          static_cast<int>(text->size()), wide.data(), count) <= 0) {
+    return std::nullopt;
+  }
+  return wide;
+}
+
 // The tray line names the tunnel state Dart sends as a code.
 std::wstring TrayState(const std::string& state) {
   static const std::map<std::string, const wchar_t*> russian = {
@@ -288,20 +314,24 @@ bool FlutterWindow::OnCreate() {
         auto notification = tray_;
         notification.uFlags = NIF_INFO;
         notification.dwInfoFlags = NIIF_INFO;
-        wcscpy_s(notification.szInfoTitle, Localized(L"Subscription expires soon", L"Подписка скоро закончится"));
+        const auto custom_title = ValidLocalizedText(args, "title", 128);
+        const auto custom_body = ValidLocalizedText(args, "body", 512);
         const wchar_t* russian[] = {L" подписка заканчивается в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.",
             L" подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.",
             L" подписок заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."};
-        const auto body = std::to_wstring(*count) +
+        const auto fallback_body = std::to_wstring(*count) +
             Localized(L" subscription(s) expire within three days. Open Elarni for details.", russian[RussianPluralForm(*count)]);
-        wcsncpy_s(notification.szInfo, body.c_str(), _TRUNCATE);
+        wcsncpy_s(notification.szInfoTitle,
+            custom_title ? custom_title->c_str() : Localized(L"Subscription expires soon", L"Подписка скоро закончится"),
+            _TRUNCATE);
+        wcsncpy_s(notification.szInfo, custom_body ? custom_body->c_str() : fallback_body.c_str(), _TRUNCATE);
         if (!Shell_NotifyIconW(NIM_MODIFY, &notification)) { result->Error("notifications_failed", "Notification unavailable."); return; }
         result->Success(); return;
       }
       if (call.method_name() == "setStatus") {
         const auto entry = args->find(EncodableValue("state"));
         const auto* state = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
-        if (!state || state->size() > 32 || state->find_first_not_of("abcdefghijklmnopqrstuvwxyz, ") != std::string::npos) {
+        if (!state || state->empty() || state->size() > 32 || state->find_first_not_of("abcdefghijklmnopqrstuvwxyz, ") != std::string::npos) {
           result->Error("invalid_request", "Invalid desktop status."); return;
         }
         auto flag = [&](const char* key) {
@@ -314,7 +344,17 @@ bool FlutterWindow::OnCreate() {
         if (const auto* code = language == args->end() ? nullptr : std::get_if<std::string>(&language->second)) {
           SetRussianInterface(*code == "ru");
         }
-        const auto label = L"Elarni - " + TrayState(*state);
+        auto& labels = g_tray_labels[this];
+        labels = {};
+        const auto labels_entry = args->find(EncodableValue("labels"));
+        if (const auto* label_map = labels_entry == args->end() ? nullptr : std::get_if<EncodableMap>(&labels_entry->second)) {
+          constexpr const char* keys[] = {"open", "connect", "disconnect", "quit"};
+          for (size_t i = 0; i < 4; ++i) {
+            if (auto text = ValidLocalizedText(label_map, keys[i], 64)) labels[i] = std::move(*text);
+          }
+        }
+        const auto custom_state = ValidLocalizedText(args, "stateLabel", 128);
+        const auto label = L"Elarni - " + (custom_state ? *custom_state : TrayState(*state));
         wcsncpy_s(tray_.szTip, label.c_str(), _TRUNCATE);
         if (!tray_added_) AddTray();
         else Shell_NotifyIconW(NIM_MODIFY, &tray_);
@@ -505,6 +545,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  g_tray_labels.erase(this);
   if (routing_applications_) routing_applications_->Stop();
   if (camera_) camera_->Stop(true);
   if (tray_added_) Shell_NotifyIconW(NIM_DELETE, &tray_);
@@ -600,13 +641,18 @@ void FlutterWindow::AddTray() {
 void FlutterWindow::TrayMenu() {
   const auto menu = CreatePopupMenu();
   if (!menu) return;
+  const auto found = g_tray_labels.find(this);
+  const auto label_for = [&](size_t index, const wchar_t* english, const wchar_t* russian) -> const wchar_t* {
+    if (found != g_tray_labels.end() && !found->second[index].empty()) return found->second[index].c_str();
+    return Localized(english, russian);
+  };
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, tray_.szTip);
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING, 1, Localized(L"Show Elarni", L"Показать Elarni"));
-  AppendMenuW(menu, MF_STRING | (can_connect_ ? MF_ENABLED : MF_GRAYED), 2, Localized(L"Connect", L"Подключить"));
-  AppendMenuW(menu, MF_STRING | (can_disconnect_ ? MF_ENABLED : MF_GRAYED), 3, Localized(L"Disconnect", L"Отключить"));
+  AppendMenuW(menu, MF_STRING, 1, label_for(0, L"Show Elarni", L"Показать Elarni"));
+  AppendMenuW(menu, MF_STRING | (can_connect_ ? MF_ENABLED : MF_GRAYED), 2, label_for(1, L"Connect", L"Подключить"));
+  AppendMenuW(menu, MF_STRING | (can_disconnect_ ? MF_ENABLED : MF_GRAYED), 3, label_for(2, L"Disconnect", L"Отключить"));
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(menu, MF_STRING | (modal_ ? MF_GRAYED : MF_ENABLED), 4, Localized(L"Quit Elarni", L"Выйти из Elarni"));
+  AppendMenuW(menu, MF_STRING | (modal_ ? MF_GRAYED : MF_ENABLED), 4, label_for(3, L"Quit Elarni", L"Выйти из Elarni"));
   POINT point{}; GetCursorPos(&point); SetForegroundWindow(GetHandle());
   const auto action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, GetHandle(), nullptr);
   DestroyMenu(menu); PostMessageW(GetHandle(), WM_NULL, 0, 0);

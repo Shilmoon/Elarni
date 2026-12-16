@@ -1,3 +1,5 @@
+import 'dart:convert' show utf8;
+
 /// A release a user's update feed names, and the page that offers it.
 typedef AvailableUpdate = ({String version, String url});
 
@@ -48,7 +50,7 @@ UpdateFeedReply? readUpdateReply(Map<String, Object?> reply) {
 }
 
 bool isHttpsURL(String value) {
-  if (value.isEmpty || value.length > 2048) return false;
+  if (value.isEmpty || utf8.encode(value).length > 2048) return false;
   for (var i = 0; i < value.length; i++) {
     final code = value.codeUnitAt(i);
     if (code <= 0x20 || code == 0x7f || code == 0x22 || code == 0x27) {
@@ -56,10 +58,22 @@ bool isHttpsURL(String value) {
     }
   }
   final uri = Uri.tryParse(value);
-  return uri != null &&
-      uri.isScheme('https') &&
-      uri.host.isNotEmpty &&
-      uri.userInfo.isEmpty;
+  if (uri == null ||
+      !uri.isScheme('https') ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty) {
+    return false;
+  }
+  // Reject bare empty userinfo (e.g. "https://@host/") that Uri.tryParse drops.
+  final schemeEnd = value.indexOf('://');
+  if (schemeEnd < 0) return false;
+  final authorityEnd = value.indexOf(RegExp(r'[/?#]'), schemeEnd + 3);
+  final authority = authorityEnd < 0
+      ? value.substring(schemeEnd + 3)
+      : value.substring(schemeEnd + 3, authorityEnd);
+  if (authority.contains('@')) return false;
+  if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) return false;
+  return true;
 }
 
 /// Release builds read Elarni's releases until the user changes or clears

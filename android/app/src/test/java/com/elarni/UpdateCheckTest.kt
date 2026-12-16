@@ -210,4 +210,108 @@ class UpdateCheckTest {
             legacyDir.deleteRecursively()
         }
     }
+
+    private fun loadSharedUpdateFixture(): JSONObject {
+        var dir = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        repeat(5) {
+            val candidate = File(dir, "native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+            if (candidate.isFile) return JSONObject(candidate.readText(Charsets.UTF_8))
+            dir = dir.parentFile ?: return@repeat
+        }
+        error("Could not locate native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    }
+
+    private fun resolveFixtureUrl(item: JSONObject): String {
+        val spec = item.optJSONObject("urlSpec")
+        return if (spec != null) {
+            spec.getString("prefix") + spec.getString("repeat").repeat(spec.getInt("count"))
+        } else {
+            item.getString("url")
+        }
+    }
+
+    @Test fun sharedFixturePolicyAndUrlCasesReplayAgainstAndroidValidators() {
+        val fixture = loadSharedUpdateFixture()
+        val policy = fixture.getJSONObject("policy")
+        assertEquals(policy.getLong("checkIntervalSeconds") * 1000L, UpdateCheck.CHECK_INTERVAL_MS)
+        assertEquals(policy.getLong("retryIntervalSeconds") * 1000L, UpdateCheck.RETRY_INTERVAL_MS)
+
+        val cases = fixture.getJSONArray("urlCases")
+        assertTrue(cases.length() > 0)
+        for (i in 0 until cases.length()) {
+            val tc = cases.getJSONObject(i)
+            val name = tc.getString("name")
+            val url = resolveFixtureUrl(tc)
+            assertEquals("updateFeedAndroid [$name]", tc.getBoolean("updateFeedAndroid"), UpdateCheck.isHttps(url))
+            if (tc.has("browserOpenProvider")) {
+                assertEquals(
+                    "browserOpenProvider [$name]",
+                    tc.getBoolean("browserOpenProvider"),
+                    Catalog.safeURL(url, fragment = true) != null
+                )
+            }
+            if (tc.has("browserOpenTelegram")) {
+                val allowedTelegram = url.startsWith("tg://proxy?") &&
+                    url.toByteArray(Charsets.UTF_8).size <= policy.getInt("maxOpenUrlBytes") &&
+                    url.none { it.code <= 0x20 || it.code == 0x7f }
+                assertEquals("browserOpenTelegram [$name]", tc.getBoolean("browserOpenTelegram"), allowedTelegram)
+            }
+        }
+    }
+
+    @Test fun sharedFixtureUpdateScheduleCasesReplayAgainstUpdateCheck() = runBlocking {
+        val fixture = loadSharedUpdateFixture()
+        val cases = fixture.getJSONArray("updateScheduleCases")
+        assertTrue(cases.length() > 0)
+
+        val origCheck = UpdateCheck.check
+        val origDir = UpdateCheck.directoryOverride
+        val origFailed = UpdateCheck.readFailedVersion
+        try {
+            for (i in 0 until cases.length()) {
+                val tc = cases.getJSONObject(i)
+                val name = tc.getString("name")
+                val tempDir = File(System.getProperty("java.io.tmpdir"), "elarni-sched-$i-${System.nanoTime()}").apply { mkdirs() }
+                try {
+                    val now = AtomicLong(1_700_000_000_000L)
+                    val fetches = AtomicInteger(0)
+                    var nextReply: JSONObject? = null
+                    var nextFail = false
+
+                    UpdateCheck.resetForTest()
+                    UpdateCheck.clock = { now.get() }
+                    UpdateCheck.directoryOverride = tempDir
+                    val failedVersion = tc.optString("failedVersion", "")
+                    UpdateCheck.readFailedVersion = { failedVersion }
+                    UpdateCheck.check = {
+                        fetches.incrementAndGet()
+                        if (nextFail) throw RuntimeException("offline")
+                        nextReply ?: JSONObject()
+                    }
+
+                    val steps = tc.getJSONArray("steps")
+                    for (s in 0 until steps.length()) {
+                        val step = steps.getJSONObject(s)
+                        now.set(1_700_000_000_000L + step.getLong("atSeconds") * 1000L)
+                        nextFail = step.optBoolean("fail", false)
+                        nextReply = step.optJSONObject("reply")
+                        UpdateCheck.refresh(step.getString("feed"))
+
+                        assertEquals("$name step $s fetches", step.getInt("expectFetches"), fetches.get())
+                        val expectedAvailable = if (step.isNull("expectAvailable")) null else step.getString("expectAvailable")
+                        assertEquals("$name step $s available", expectedAvailable, UpdateCheck.available.value?.first)
+                        assertEquals("$name step $s installable", step.getBoolean("expectInstallable"), UpdateCheck.installable.value)
+                    }
+                } finally {
+                    UpdateCheck.resetForTest()
+                    tempDir.deleteRecursively()
+                }
+            }
+        } finally {
+            UpdateCheck.check = origCheck
+            UpdateCheck.directoryOverride = origDir
+            UpdateCheck.readFailedVersion = origFailed
+            UpdateCheck.resetForTest()
+        }
+    }
 }

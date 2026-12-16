@@ -330,7 +330,8 @@ extension _ProxyCatalog on DesktopProxy {
       'image': source == 'qrImage',
       'backup': source == 'backup',
     });
-    if (picked['path'] == null) throw desktopError('cancelled');
+    final path = picked['path'];
+    if (path is! String || path.isEmpty) throw desktopError('cancelled');
     final bytes = BytesBuilder(copy: false);
     final limit =
         (source == 'backup'
@@ -340,7 +341,7 @@ extension _ProxyCatalog on DesktopProxy {
             : 8) *
         1024 *
         1024;
-    await for (final chunk in File(picked['path']! as String).openRead()) {
+    await for (final chunk in File(path).openRead()) {
       if (bytes.length + chunk.length > limit)
         throw desktopError('import_too_large');
       bytes.add(chunk);

@@ -51,6 +51,31 @@ final class TunnelMethodChannel {
   var checkUpdateFetcher: (URL, String?) async throws -> [String: Any] = {
     try await SubscriptionFeedFetcher.checkUpdate($0, held: $1)
   }
+  /// Test hook overriding `NSWorkspace.shared.open` for `openUpdateLink` in standalone control checks.
+  var openExternalURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+
+  /// Validates an update feed URL (`checkUpdate`): HTTPS, at most 2048 UTF-8 bytes, no control
+  /// characters/spaces/quotes, non-empty host, no credentials, and valid explicit port (1...65535).
+  static func validUpdateFeedURL(_ text: String) -> URL? {
+    guard !text.isEmpty, text.utf8.count <= 2048,
+          !text.unicodeScalars.contains(where: {
+            $0.value <= 0x20 || $0.value == 0x7f || $0 == "\"" || $0 == "'"
+          }),
+          let url = URL(string: text), url.scheme?.lowercased() == "https",
+          url.host?.isEmpty == false, url.user == nil, url.password == nil,
+          url.port.map({ (1...65535).contains($0) }) ?? true else {
+      return nil
+    }
+    return url
+  }
+
+  /// Validates an update release page URL for browser opening (`openUpdateLink`): lowercase `https`,
+  /// at most 2048 UTF-8 bytes, no control characters/spaces/quotes, non-empty host, no credentials,
+  /// and valid explicit port (1...65535).
+  static func validUpdateOpenURL(_ text: String) -> URL? {
+    guard let url = validUpdateFeedURL(text), url.scheme == "https" else { return nil }
+    return url
+  }
   var automationUnreadable = false
   var automationStatus = "disabled"
   var automationCandidateFailures: [String: String] = [:]
@@ -242,12 +267,8 @@ final class TunnelMethodChannel {
           // Reading the update feed needs neither the catalog nor the connection command owner.
           if call.method == "checkUpdate" {
             let arguments = try Self.arguments(call)
-            guard let text = arguments["url"] as? String, text.utf8.count <= 2048,
-                  !text.unicodeScalars.contains(where: {
-                    $0.value <= 0x20 || $0.value == 0x7f || $0 == "\"" || $0 == "'"
-                  }),
-                  let url = URL(string: text), url.scheme?.lowercased() == "https",
-                  url.host?.isEmpty == false, url.user == nil, url.password == nil else {
+            guard let text = arguments["url"] as? String,
+                  let url = Self.validUpdateFeedURL(text) else {
               throw SubscriptionError.invalidURL
             }
             guard arguments["held"] == nil || arguments["held"] is NSNull || arguments["held"] is String else {
@@ -683,11 +704,11 @@ final class TunnelMethodChannel {
               result(["opened": true])
             case "openUpdateLink":
               // Only the https page an update feed named; the core reads the feed through checkUpdate.
-              guard let text = try Self.arguments(call)["url"] as? String, text.utf8.count <= 2048,
-                    let url = URL(string: text), url.scheme == "https", url.host?.isEmpty == false else {
+              guard let text = try Self.arguments(call)["url"] as? String,
+                    let url = Self.validUpdateOpenURL(text) else {
                 throw SubscriptionError.invalidURL
               }
-              guard NSWorkspace.shared.open(url) else { throw SubscriptionError.invalidURL }
+              guard self.openExternalURL(url) else { throw SubscriptionError.invalidURL }
               result(["opened": true])
             case "deleteSubscription":
               let arguments = try Self.arguments(call)

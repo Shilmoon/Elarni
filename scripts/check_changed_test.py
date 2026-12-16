@@ -110,6 +110,13 @@ class CheckChangedSelection(unittest.TestCase):
             self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'], path)
             (self.root / path).unlink()
 
+    def test_update_and_url_checks_fixture_selects_all_consuming_suites(self):
+        self.write('native/elarni-domain/tests/fixtures/update_and_url_checks.json', '{}\n')
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['flutter', 'go', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'rust', 'swift'],
+        )
+
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
                      'test/linux_desktop_host_test.cc',
