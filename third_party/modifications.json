@@ -687,6 +687,7 @@
         "Vendor/libXray/share/subscription_fetch_test.go",
         "Vendor/libXray/share/testdata/client_input_cases.json",
         "Vendor/libXray/share/testdata/compiled_routing.json",
+        "Vendor/libXray/share/testdata/compose_server_cases.json",
         "Vendor/libXray/share/testdata/fuzz/FuzzImportClientProfiles/3b25af9d6f0c7201",
         "Vendor/libXray/share/testdata/fuzz/FuzzImportClientProfiles/b051b34d1577a015",
         "Vendor/libXray/share/testdata/provider_reply_cases.json",

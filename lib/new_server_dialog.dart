@@ -23,7 +23,7 @@ class NewServerDialog extends StatefulWidget {
 }
 
 /// Ciphers as the core offers them for Shadowsocks.
-const _ciphers = [
+const newServerCiphers = [
   '2022-blake3-aes-128-gcm',
   '2022-blake3-aes-256-gcm',
   '2022-blake3-chacha20-poly1305',
@@ -32,6 +32,73 @@ const _ciphers = [
   'chacha20-ietf-poly1305',
   'xchacha20-ietf-poly1305',
 ];
+
+const _protocolOptions = [
+  ('vless', 'VLESS'), ('vmess', 'VMess'), ('trojan', 'Trojan'), ('shadowsocks', 'Shadowsocks'),
+  ('socks', 'SOCKS5'), ('http', 'HTTP'), ('https', 'HTTPS'),
+];
+const _transportOptions = [('tcp', 'TCP'), ('ws', 'WebSocket'), ('grpc', 'gRPC')];
+
+/// Protocols offered by New server, in form order.
+List<String> get newServerProtocols => [for (final (id, _) in _protocolOptions) id];
+
+/// Transports offered for stream protocols, in form order.
+List<String> get newServerTransports => [for (final (id, _) in _transportOptions) id];
+
+/// Allowed transport security modes for [protocol].
+List<String> newServerSecurities(String protocol) => switch (protocol) {
+  'vless' => const ['none', 'tls', 'reality'],
+  'vmess' => const ['none', 'tls'],
+  'trojan' => const ['tls'],
+  _ => const [],
+};
+
+/// Allowed flow values for [protocol].
+List<String> newServerFlows(String protocol) =>
+    protocol == 'vless' ? const ['', 'xtls-rprx-vision'] : const [];
+
+/// The form as the core reads it: only the fields of the chosen protocol.
+Map<String, Object?> buildNewServerFields(Map<String, String> draft) {
+  String value(String field) => draft[field] ?? '';
+  final protocol = value('protocol');
+  final transport = value('transport');
+  final security = value('security');
+  final flow = value('flow');
+  final stream = newServerSecurities(protocol).isNotEmpty;
+  return {
+    'protocol': protocol,
+    'name': value('name').trim(),
+    'host': value('host').trim(),
+    // An unreadable port is 0, which the core names as the field to fix.
+    'port': int.tryParse(value('port').trim()) ?? 0,
+    if (const {'socks', 'http', 'https'}.contains(protocol)) ...{
+      'username': value('username'),
+      'password': value('password'),
+    },
+    if (const {'trojan', 'shadowsocks'}.contains(protocol))
+      'password': value('password'),
+    if (protocol == 'shadowsocks') 'method': value('method'),
+    if (const {'vless', 'vmess'}.contains(protocol)) 'id': value('id').trim(),
+    if (protocol == 'vless' && flow.isNotEmpty) 'flow': flow,
+    if (stream) ...{
+      'transport': transport,
+      if (transport == 'ws') ...{
+        'path': value('path').trim(),
+        'hostHeader': value('hostHeader').trim(),
+      },
+      if (transport == 'grpc') 'serviceName': value('serviceName').trim(),
+      'security': security,
+      if (security != 'none') ...{
+        'sni': value('sni').trim(),
+        'fingerprint': value('fingerprint').trim(),
+      },
+      if (security == 'reality') ...{
+        'publicKey': value('publicKey').trim(),
+        'shortId': value('shortId').trim(),
+      },
+    },
+  };
+}
 
 class _NewServerDialogState extends State<NewServerDialog> {
   final _text = {
@@ -54,7 +121,7 @@ class _NewServerDialogState extends State<NewServerDialog> {
       field: TextEditingController(),
   };
   var _protocol = 'vless';
-  var _method = _ciphers.first;
+  var _method = newServerCiphers.first;
   var _flow = '';
   var _transport = 'tcp';
   var _security = 'tls';
@@ -73,51 +140,17 @@ class _NewServerDialogState extends State<NewServerDialog> {
     super.dispose();
   }
 
-  List<String> get _securities => switch (_protocol) {
-    'vless' => const ['none', 'tls', 'reality'],
-    'vmess' => const ['none', 'tls'],
-    'trojan' => const ['tls'],
-    _ => const [],
-  };
+  List<String> get _securities => newServerSecurities(_protocol);
 
   /// The form as the core reads it: only the fields of the chosen protocol.
-  Map<String, Object?> _fields() {
-    String value(String field) => _text[field]!.text;
-    final stream = _securities.isNotEmpty;
-    return {
-      'protocol': _protocol,
-      'name': value('name').trim(),
-      'host': value('host').trim(),
-      // An unreadable port is 0, which the core names as the field to fix.
-      'port': int.tryParse(value('port').trim()) ?? 0,
-      if (const {'socks', 'http', 'https'}.contains(_protocol)) ...{
-        'username': value('username'),
-        'password': value('password'),
-      },
-      if (const {'trojan', 'shadowsocks'}.contains(_protocol))
-        'password': value('password'),
-      if (_protocol == 'shadowsocks') 'method': _method,
-      if (const {'vless', 'vmess'}.contains(_protocol)) 'id': value('id').trim(),
-      if (_protocol == 'vless' && _flow.isNotEmpty) 'flow': _flow,
-      if (stream) ...{
-        'transport': _transport,
-        if (_transport == 'ws') ...{
-          'path': value('path').trim(),
-          'hostHeader': value('hostHeader').trim(),
-        },
-        if (_transport == 'grpc') 'serviceName': value('serviceName').trim(),
-        'security': _security,
-        if (_security != 'none') ...{
-          'sni': value('sni').trim(),
-          'fingerprint': value('fingerprint').trim(),
-        },
-        if (_security == 'reality') ...{
-          'publicKey': value('publicKey').trim(),
-          'shortId': value('shortId').trim(),
-        },
-      },
-    };
-  }
+  Map<String, Object?> _fields() => buildNewServerFields({
+    for (final MapEntry(:key, :value) in _text.entries) key: value.text,
+    'protocol': _protocol,
+    'method': _method,
+    'flow': _flow,
+    'transport': _transport,
+    'security': _security,
+  });
 
   Future<void> _submit() async {
     if (_pending) return;
@@ -219,15 +252,9 @@ class _NewServerDialogState extends State<NewServerDialog> {
 
   List<Widget> _form() => [
     _input('name', l10n.serverName),
-    _choice('protocol', l10n.serverProtocol, _protocol, const [
-      ('vless', 'VLESS'),
-      ('vmess', 'VMess'),
-      ('trojan', 'Trojan'),
-      ('shadowsocks', 'Shadowsocks'),
-      ('socks', 'SOCKS5'),
-      ('http', 'HTTP'),
-      ('https', 'HTTPS'),
-    ], (value) {
+    _choice('protocol', l10n.serverProtocol, _protocol, _protocolOptions, (
+      value,
+    ) {
       _protocol = value;
       if (!_securities.contains(_security)) {
         _security = _securities.firstOrNull ?? 'none';
@@ -252,7 +279,7 @@ class _NewServerDialogState extends State<NewServerDialog> {
     ],
     if (_protocol == 'shadowsocks')
       _choice('method', l10n.serverCipher, _method, [
-        for (final cipher in _ciphers) (cipher, cipher),
+        for (final cipher in newServerCiphers) (cipher, cipher),
       ], (value) => _method = value),
     if (const {'trojan', 'shadowsocks'}.contains(_protocol))
       _input('password', l10n.serverPassword, secret: true),
@@ -260,15 +287,17 @@ class _NewServerDialogState extends State<NewServerDialog> {
       _input('id', l10n.serverUuid, secret: true),
     if (_protocol == 'vless')
       _choice('flow', l10n.serverFlow, _flow, [
-        ('', l10n.serverNone),
-        ('xtls-rprx-vision', 'xtls-rprx-vision'),
+        for (final flow in newServerFlows(_protocol))
+          (flow, flow.isEmpty ? l10n.serverNone : flow),
       ], (value) => _flow = value),
     if (_securities.isNotEmpty) ...[
-      _choice('transport', l10n.serverTransport, _transport, const [
-        ('tcp', 'TCP'),
-        ('ws', 'WebSocket'),
-        ('grpc', 'gRPC'),
-      ], (value) => _transport = value),
+      _choice(
+        'transport',
+        l10n.serverTransport,
+        _transport,
+        _transportOptions,
+        (value) => _transport = value,
+      ),
       if (_transport == 'ws') ...[
         _input('path', l10n.serverPath),
         _input('hostHeader', l10n.serverHostHeader),

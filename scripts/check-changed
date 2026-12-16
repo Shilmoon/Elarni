@@ -78,6 +78,8 @@ def select(paths):
         hits = set()
         if path.startswith(('Vendor/Xray-core/', 'Vendor/libXray/', 'Vendor/quic-go/', 'Vendor/sagernet-quic-go/', 'Vendor/wireguard-go/')) or path in ('go.work', 'go.work.sum'):
             hits |= {'go', 'windows', 'swift', 'ios'}
+            if path == 'Vendor/libXray/share/testdata/compose_server_cases.json':
+                hits.add('flutter')
         if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
             hits |= {'rust', 'swift', 'ios'}
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.

@@ -79,6 +79,10 @@ class CheckChangedSelection(unittest.TestCase):
             self.write(f'Vendor/{fork}/flow_controller_connection.go')
             self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])
 
+    def test_the_compose_server_contract_fixture_also_runs_flutter(self):
+        self.write('Vendor/libXray/share/testdata/compose_server_cases.json')
+        self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'swift'])
+
     def test_documentation_only_runs_nothing(self):
         self.write('README.md', 'changed\n')
         self.write('docs/guide.md')
