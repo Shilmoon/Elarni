@@ -298,7 +298,7 @@ extension TunnelMethodChannel {
     try Task.checkCancellation()
     guard try settled.get() else { return false }
     // The retries that waited were the old server's (AutomationPolicy.followed).
-    automation.followed(now: automationNow())
+    _ = automation.followed(now: automationNow(), intent: commands.intent == .connected)
     saveEpisode()
     automationStatus = "selected"
     channel.invokeMethod("subscriptionsChanged", arguments: nil)
@@ -725,9 +725,15 @@ extension TunnelMethodChannel {
   }
 
   @MainActor
-  private func requireAutomationContext(_ context: AutomationContext, allowOffline: Bool = false) throws {
+  private func requireAutomationContext(_ context: AutomationContext, allowOffline: Bool = false, switchCountInEvent: Int = 0) throws {
     try Task.checkCancellation()
-    guard commands.intent == .connected,
+    let verdict = automation.acceptCompletion(
+      epoch: context.epoch,
+      now: self.automationNow(),
+      intent: commands.intent == .connected,
+      switchCountInEvent: switchCountInEvent
+    )
+    guard verdict.accepted, (switchCountInEvent == 0 || verdict.allowSwitch),
           automation.online || (allowOffline && settingsStore.current.includeAllNetworks), !automation.sleeping,
           try automationContext(nodeID: context.nodeID) == context else {
       throw AutomationFailure.staleContext
@@ -1128,7 +1134,10 @@ extension TunnelMethodChannel {
         _ = automation.failedHealth(failure)
         throw failure
       }
-      let failover = automation.failedHealth(failure)
+      // Read now: checking a backup below sets it for that backup.
+      let unverified = failure == .endpointFailure && healthFailureUnverified
+      let stalled = failure == .endpointFailure && healthFailureStalled
+      let failover = automation.failedHealth(failure, stalled: stalled)
       // The core leaves a failed server by itself while it has one to move to (the check read the
       // provider just now): this round only reports, and restarts nothing. Not a third in a row
       // (AutomationPolicy.leftToCore), which is recovery's as without such a core.
@@ -1138,9 +1147,6 @@ extension TunnelMethodChannel {
         return
       }
       if failover { automationFailover = true }
-      // Read now: checking a backup below sets it for that backup.
-      let unverified = failure == .endpointFailure && healthFailureUnverified
-      let stalled = failure == .endpointFailure && healthFailureStalled
       if retry {
         if automationFailover && automationConfiguration.policy != .fixed {
           do {
@@ -1200,13 +1206,15 @@ extension TunnelMethodChannel {
         commands.invalidateAutomatic()
       }
       defer { expiry.cancel() }
+      var switchesInEvent = 0
       for node in candidates {
-        try requireAutomationContext(current)
+        try requireAutomationContext(current, switchCountInEvent: switchesInEvent)
         guard automationNow() + 10 <= deadline else { throw AutomationFailure.deadline }
         do {
           try await spaceProbe(node, context: current, deadline: deadline, budget: 10)
           try await replaceAutomatically(automationContext(nodeID: node), previousHealthy: false, checkTransfer: true)
-          automation.switched(now: automationNow())
+          _ = automation.switched(now: automationNow(), intent: commands.intent == .connected, switchCountInEvent: switchesInEvent)
+          switchesInEvent += 1
           verifiedHealth = (node, automationNow(), automation.epoch)
           automation.healthy(now: automationNow(), jitter: automationJitter())
           automationStatus = "selected"
@@ -1354,8 +1362,11 @@ extension TunnelMethodChannel {
       chosen = next
     }
     if chosen != current.nodeID || !healthy {
+      var switchesInEvent = 0
+      try requireAutomationContext(current, switchCountInEvent: switchesInEvent)
       try await replaceAutomatically(automationContext(nodeID: chosen))
-      automation.switched(now: self.automationNow())
+      _ = automation.switched(now: self.automationNow(), intent: commands.intent == .connected, switchCountInEvent: switchesInEvent)
+      switchesInEvent += 1
       verifiedHealth = (chosen, automationNow(), automation.epoch)
       automation.healthy(now: self.automationNow(), jitter: self.automationJitter())
       automationStatus = "selected"

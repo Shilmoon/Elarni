@@ -773,7 +773,7 @@ final class TunnelMethodChannel {
               let selection = try await self.selectNode(id: id)
               // The picked server becomes the primary; the allowed backups stay.
               if self.automationConfiguration.enabled {
-                let next = Self.afterManualChoice(self.automationConfiguration, node: id,
+                let next = self.automationConfiguration.afterManualChoice(nodeID: id,
                   subscriptionID: try self.subscriptionStore().subscriptionID(nodeID: id))
                 self.automationConfiguration = next
                 self.automationDefaults.set(try JSONEncoder().encode(next), forKey: Self.automationKey)

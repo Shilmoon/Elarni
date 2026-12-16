@@ -713,7 +713,7 @@ class Repository(private val app: ElarniApplication) {
     /** The server that was left: its checks say nothing of the one the core uses now. A provider group's [servers], those the
      *  core left and took, lose every check, which may have gone through it while it moved (a command's, before this tick). */
     private fun forgetChecks(time: Double, servers: Set<String> = emptySet()) {
-        automation.lastSwitch = time; automation.healthy(time)
+        automation.coreSwitch(time); automation.healthy(time)
         livenessCheck.reset(); transfer.started(Automation.clock(), runningServer())
         mutable.update { value -> value.copy(liveness = null, noTrafficSince = null, stalled = false,
             pings = forgetServers(value.pings, servers), exits = forgetServers(value.exits, servers)) }
@@ -767,7 +767,8 @@ class Repository(private val app: ElarniApplication) {
                 // Only a newer Connect clears the request; the busy bar's Cancel must not drop it.
                 if (!stopRequested.get()) return@withLock
                 try {
-                    automation.stop(); catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
+                    runCatching { automation.stop() }
+                    catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
                     withoutListedApp = false; wakeResuming = false
                     // Stop remains effective even when persistence becomes unavailable.
                     runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }
@@ -822,7 +823,8 @@ class Repository(private val app: ElarniApplication) {
                 // Re-evaluated after ready.await() so Local-Proxy mode survives beside another VPN on cold START_STICKY restarts.
                 if (vpnTaken(taken, catalog.settings)) {
                     wakeResuming = false
-                    automation.stop(); catalog.data.put("connectionIntent", false)
+                    runCatching { automation.stop() }
+                    catalog.data.put("connectionIntent", false)
                     runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked")); state("disconnected"); owner.finish(startId); return
                 }
                 if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
@@ -830,7 +832,7 @@ class Repository(private val app: ElarniApplication) {
                 if (!automation.intent) { owner.finish(startId); return }
                 // A process the system killed while paused for sleep stays paused until the screen turns on.
                 if (restart && catalog.settings.optBoolean("disconnectOnSleep") && !app.getSystemService(android.os.PowerManager::class.java).isInteractive) {
-                    automation.sleeping = true; wakeResuming = false; state("paused"); return
+                    automation.sleepChanged(true, Automation.clock()); wakeResuming = false; state("paused"); return
                 }
                 // This start replaces one that waited for the network.
                 waiting = null; startRetry.reset(); wakeResuming = false
@@ -1163,7 +1165,7 @@ class Repository(private val app: ElarniApplication) {
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))
             "repair" -> {
-                stopRequested.set(true); cancel(); automation.stop(); wakeResuming = false
+                stopRequested.set(true); cancel(); runCatching { automation.stop() }; wakeResuming = false
                 catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
                 engine.stop(); engine.service?.finish(); approval = null; state("disconnected"); persist(catalog)
                 return obj("repaired" to true)
@@ -1773,7 +1775,7 @@ class Repository(private val app: ElarniApplication) {
                 }
                 return@withLock
             }
-            automation.sleeping = sleeping
+            automation.sleepChanged(sleeping, Automation.clock())
             if (sleeping) {
                 val hadWake = wakeResuming
                 wakeResuming = false
@@ -1934,8 +1936,11 @@ class Repository(private val app: ElarniApplication) {
                 if (recovery) automation.unattended(time)
                 val targets = config.objects("targets")
                 var healthy = engine.running
+                var triggerRecovery = false
                 if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
                     automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) run health@{
+                    val tickEpoch = automation.epoch
+                    var switchesInEvent = 0
                     val begun = watch.generation
                     // A path the callback published since this tick began is processed first: the stall evidence read next
                     // must be the path's that the check begins on, not the old one's.
@@ -1961,10 +1966,11 @@ class Repository(private val app: ElarniApplication) {
                     if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
                     automation.observe(catalog.selected, healthy, catalog.selected in russian)
-                    if (healthy) automation.healthy(time) else { automation.failures++; automation.healthAt = time + Automation.healthInterval }
+                    if (healthy) automation.healthy(time)
+                    else triggerRecovery = automation.failedHealth(time, failureKind = if (stalled) "stall" else "endpointFailure")
                     if (stalled) automation.cooldown[catalog.selected] = time + 60
                     val optimize = healthy && config.string("policy") == "lowestLatency" && time - automation.lastOptimization >= 300
-                    if (optimize || !healthy && automation.failures >= 3) {
+                    if (optimize || (!healthy && triggerRecovery)) {
                         val scores = mutableMapOf<String, Double>()
                         val order = config.strings("nodeIDs").let { ids -> if (healthy) ids else automation.recoveryOrder(ids, catalog.selected,
                             ids.filter { id -> runCatching { Automation.tcp443(catalog.node(id).mapObject("config")) }.getOrDefault(false) }.toSet(), russian) }
@@ -2006,17 +2012,18 @@ class Repository(private val app: ElarniApplication) {
                             chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         }
                         if (chosen != null && chosen != catalog.selected) {
-                            // The path moved during the round: the core may work on the new one, which the next tick checks.
-                            if (!decision.current) { healthy = engine.running; automation.healthAt = time; return@health }
+                            // The path moved during the round or epoch/switch budget lapsed: let the next tick re-check.
+                            val (accepted, allowSwitch) = automation.acceptCompletion(tickEpoch, Automation.clock(), switchCountInEvent = switchesInEvent)
+                            if (!decision.current || !accepted || !allowSwitch) { healthy = engine.running; automation.healthAt = time; return@health }
                             val candidate = catalog.copy(); candidate.data.put("selectedNodeId", chosen)
                             try { apply(candidate, generation, requireListedApp = !withoutListedApp, decision = decision) }
                             catch (error: Exception) { if (!dropped(error)) throw error; healthy = engine.running; automation.healthAt = time; return@health }
-                            automation.lastSwitch = time; automation.healthy(time); healthy = true
+                            automation.coreSwitch(time, switchCountInEvent = switchesInEvent); switchesInEvent++; automation.healthy(time); healthy = true
                         }
                         automation.lastOptimization = time
                     }
                 }
-                if (!healthy && (!engine.running || automation.failures >= 3)) automation.schedule(time)
+                if (!healthy && (!engine.running || triggerRecovery)) automation.schedule(time)
                 // Nor with a provider group's running core, which owns the retries.
                 if (!(engine.running && engine.providerSelector) && automation.begin(time)) {
                     // A failed save must not hold the retry back.

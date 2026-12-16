@@ -399,7 +399,7 @@ extension TunnelMethodChannel {
       let revision = try store.routing.runtimeRevision(subscriptionID: requestedSubscriptionID)
       // For recovery as the caller leaves it, so that the tunnel is not switched a second time for it.
       let candidate = try makePlan(secretRef: requestedRef, routingRevision: revision,
-        automation: Self.afterManualChoice(automationConfiguration, node: id, subscriptionID: requestedSubscriptionID))
+        automation: automationConfiguration.afterManualChoice(nodeID: id, subscriptionID: requestedSubscriptionID))
       try store.beginSelectionPublication()
       var activated = false
       var restartedProvider = false
@@ -940,17 +940,6 @@ extension TunnelMethodChannel {
       failover["reserve"] = reserve.compactMap { try? store.outboundRef(nodeID: $0) }
     }
     return failover
-  }
-
-  /// Recovery's configuration once the user picked `node` by hand: it becomes the primary, and the
-  /// allowed backups stay.
-  static func afterManualChoice(_ configuration: AutomationConfiguration, node: String, subscriptionID: String) -> AutomationConfiguration {
-    guard configuration.enabled else { return configuration }
-    var next = configuration
-    next.nodeIDs = [node] + (next.policy == .fixed ? [] : next.nodeIDs.filter { $0 != node }.prefix(999))
-    next.russianEntryNodeIDs = next.russianEntryNodeIDs?.filter(next.nodeIDs.contains)
-    next.subscriptionID = subscriptionID
-    return next
   }
 
   /// `automation`: recovery's configuration the plan is for, when it is not the current one yet.
