@@ -24,19 +24,38 @@ type syntheticLinuxReply struct {
 	Service string `json:"service,omitempty"`
 }
 
+func (r syntheticLinuxReply) MarshalJSON() ([]byte, error) {
+	return r.vpnReplyBase.marshalLinux(r.PID, r.Service)
+}
+
 // syntheticWindowsReply mirrors vpnReply (vpn_windows.go) on all hosts.
 type syntheticWindowsReply struct {
 	vpnReplyBase
 	SystemDNS *string `json:"systemDNS,omitempty"`
 }
 
+func (r syntheticWindowsReply) MarshalJSON() ([]byte, error) {
+	return r.vpnReplyBase.marshalWindows(r.SystemDNS)
+}
+
+type syntheticLinuxNetwork struct {
+	Name      string `json:"name"`
+	Table     int    `json:"table"`
+	Priority  int    `json:"priority"`
+	Mark      uint32 `json:"mark"`
+	DNSPort   int    `json:"dnsPort"`
+	NoIPv6    bool   `json:"noIPv6,omitempty"`
+	KeepOlder bool   `json:"keepOlder,omitempty"`
+}
+
 type syntheticLinuxCommand struct {
-	Action     string         `json:"action"`
-	Hold       bool           `json:"hold,omitempty"`
-	Release    bool           `json:"release,omitempty"`
-	Request    vpnRequest     `json:"request"`
-	Owner      int            `json:"owner"`
-	AssetSizes map[string]int `json:"assets"`
+	Action     string                `json:"action"`
+	Hold       bool                  `json:"hold,omitempty"`
+	Release    bool                  `json:"release,omitempty"`
+	Request    vpnRequest            `json:"request"`
+	Network    syntheticLinuxNetwork `json:"network"`
+	Owner      int                   `json:"owner"`
+	AssetSizes map[string]int        `json:"assets"`
 }
 
 type syntheticWindowsHandshake struct {
@@ -90,20 +109,6 @@ type failingWriter struct {
 func (w *failingWriter) Write(p []byte) (int, error) {
 	w.written += len(p)
 	return 0, w.err
-}
-
-func assertJSONEqual(t testing.TB, got, want []byte) {
-	t.Helper()
-	var gotVal, wantVal any
-	if err := json.Unmarshal(got, &gotVal); err != nil {
-		t.Fatalf("unmarshal got %s: %v", got, err)
-	}
-	if err := json.Unmarshal(want, &wantVal); err != nil {
-		t.Fatalf("unmarshal want %s: %v", want, err)
-	}
-	if !reflect.DeepEqual(gotVal, wantVal) {
-		t.Fatalf("JSON mismatch:\n got: %s\nwant: %s", got, want)
-	}
 }
 
 func TestVPNReplyBaseFlatWireFormatMatchesPlatformLayouts(t *testing.T) {
@@ -164,6 +169,11 @@ func TestVPNReplyBaseFlatWireFormatMatchesPlatformLayouts(t *testing.T) {
 			"full events with zero path generation",
 			syntheticLinuxReply{vpnReplyBase: vpnReplyBase{Metrics: metrics, Logs: logs, Connections: conns, Failover: failover, Lost: true, PathGeneration: &genZero}},
 			flatLinuxReply{Metrics: metrics, Logs: logs, Connections: conns, Failover: failover, Lost: true, PathGeneration: &genZero},
+		},
+		{
+			"all fields populated keeps helperPid before metrics",
+			syntheticLinuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Error: "vpn_reload_restart", Adapter: "rv000000000001", Metrics: metrics, Logs: logs, Connections: conns, Failover: failover, Lost: true, PathGeneration: &genZero}, PID: 4242, Service: "ready"},
+			flatLinuxReply{Ready: true, Error: "vpn_reload_restart", Adapter: "rv000000000001", PID: 4242, Metrics: metrics, Logs: logs, Connections: conns, Failover: failover, Lost: true, PathGeneration: &genZero, Service: "ready"},
 		},
 	}
 	for _, tc := range linuxCases {
@@ -238,7 +248,9 @@ func TestVPNReplyBaseFlatWireFormatMatchesPlatformLayouts(t *testing.T) {
 			if bytes.Contains(got, []byte("vpnReplyBase")) {
 				t.Fatalf("embedded struct leaked wrapper key: %s", got)
 			}
-			assertJSONEqual(t, got, want)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("windows JSON bytes differ:\n got: %s\nwant: %s", got, want)
+			}
 			var decoded syntheticWindowsReply
 			if err := decodeStrictJSON(got, &decoded); err != nil {
 				t.Fatalf("decodeStrictJSON(%s): %v", got, err)
@@ -280,6 +292,15 @@ func TestVPNIPCSyntheticFramesRoundTripLinuxAndWindows(t *testing.T) {
 		Transfers: []xray.FailoverTarget{{URL: "http://transfer.test/"}},
 	}
 
+	netCfg := syntheticLinuxNetwork{
+		Name:      "rv000000000001",
+		Table:     20010,
+		Priority:  20010,
+		Mark:      0x52562ee1,
+		DNSPort:   5353,
+		NoIPv6:    true,
+		KeepOlder: true,
+	}
 	linuxCmds := []syntheticLinuxCommand{
 		{
 			Action: "start",
@@ -296,12 +317,13 @@ func TestVPNIPCSyntheticFramesRoundTripLinuxAndWindows(t *testing.T) {
 				RecordDiagnostics: true,
 				Failover:          spec,
 			},
+			Network:    netCfg,
 			Owner:      1000,
 			AssetSizes: map[string]int{"geoip.dat": 128},
 		},
 		{Action: "stop", Hold: true},
 		{Action: "stop", Release: true},
-		{Action: "reload", Request: vpnRequest{Config: `{"routing":{}}`, RoutePolicy: policy, Failover: spec}},
+		{Action: "reload", Request: vpnRequest{Config: `{"routing":{}}`, RoutePolicy: policy, Failover: spec}, Network: netCfg},
 		{Action: "pause"},
 	}
 	for _, want := range linuxCmds {
@@ -404,11 +426,12 @@ func TestVPNRequestFailoverAbsentNullAndPresent(t *testing.T) {
 		t.Fatal("nil vs non-null failover must require a restart on reload")
 	}
 
-	// Synthetic Linux command and Windows handshake frames accept all three failover forms.
+	// Synthetic Linux command and Windows handshake frames accept all three failover forms
+	// (including a populated network field matching production linuxCommand).
 	for _, raw := range []string{
-		`{"action":"start","request":{"configJSON":"{}"}}`,
-		`{"action":"start","request":{"configJSON":"{}","failover":null}}`,
-		`{"action":"start","request":{"configJSON":"{}","failover":{"balancer":"elarni-failover","members":["a"],"targets":[{"url":"http://probe.test/"}]}}}`,
+		`{"action":"start","request":{"configJSON":"{}"},"network":{"name":"rv1","table":20010,"priority":20010,"mark":1,"dnsPort":5353}}`,
+		`{"action":"start","request":{"configJSON":"{}","failover":null},"network":{"name":"rv1","table":20010,"priority":20010,"mark":1,"dnsPort":5353,"noIPv6":true}}`,
+		`{"action":"reload","request":{"configJSON":"{}","failover":{"balancer":"elarni-failover","members":["a"],"targets":[{"url":"http://probe.test/"}]}},"network":{"name":"rv1","table":20010,"priority":20010,"mark":1,"dnsPort":5353,"keepOlder":true}}`,
 	} {
 		var cmd syntheticLinuxCommand
 		if err := readIPCFrame(bytes.NewReader(makeRawFrame(t, uint32(len(raw)), []byte(raw))), &cmd); err != nil {

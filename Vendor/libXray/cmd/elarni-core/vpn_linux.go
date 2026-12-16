@@ -87,6 +87,10 @@ type linuxReply struct {
 	Service string `json:"service,omitempty"`
 }
 
+func (r linuxReply) MarshalJSON() ([]byte, error) {
+	return r.vpnReplyBase.marshalLinux(r.PID, r.Service)
+}
+
 // linuxChild is a root supervisor: a pkexec process, or a connection to one the VPN service started.
 type linuxChild struct {
 	command    *exec.Cmd     // nil for a service connection

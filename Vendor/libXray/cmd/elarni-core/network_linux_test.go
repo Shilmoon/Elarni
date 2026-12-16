@@ -2477,3 +2477,64 @@ func TestLinuxResetProbeAgreesWithAReset(t *testing.T) {
 	}
 	t.Logf("connections can be reset here: %t", resets)
 }
+
+func TestLinuxCommandAndReplyWireMatchesSynthetic(t *testing.T) {
+	realCmd := linuxCommand{
+		Action:  "reload",
+		Request: vpnRequest{Config: `{"routing":{}}`, MemoryLimitMB: 128},
+		Network: linuxNetwork{
+			Name: "rv000000000001", Table: 20010, Priority: 20010, Mark: 0x52562ee1,
+			DNSPort: 5353, NoIPv6: true, KeepOlder: true,
+		},
+		Owner:      1000,
+		AssetSizes: map[string]int{"geoip.dat": 64},
+	}
+	synthCmd := syntheticLinuxCommand{
+		Action:  realCmd.Action,
+		Request: realCmd.Request,
+		Network: syntheticLinuxNetwork{
+			Name: realCmd.Network.Name, Table: realCmd.Network.Table, Priority: realCmd.Network.Priority,
+			Mark: realCmd.Network.Mark, DNSPort: realCmd.Network.DNSPort,
+			NoIPv6: realCmd.Network.NoIPv6, KeepOlder: realCmd.Network.KeepOlder,
+		},
+		Owner:      realCmd.Owner,
+		AssetSizes: realCmd.AssetSizes,
+	}
+	realBytes, err := json.Marshal(realCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synthBytes, err := json.Marshal(synthCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(realBytes, synthBytes) {
+		t.Fatalf("linuxCommand JSON differs from synthetic:\n real: %s\nsynth: %s", realBytes, synthBytes)
+	}
+	var decoded syntheticLinuxCommand
+	if err := decodeStrictJSON(realBytes, &decoded); err != nil {
+		t.Fatalf("syntheticLinuxCommand rejected real linuxCommand JSON %s: %v", realBytes, err)
+	}
+
+	gen := uint64(3)
+	realReply := linuxReply{
+		vpnReplyBase: vpnReplyBase{
+			Ready: true, Error: "vpn_reload_restart", Adapter: "rv000000000001",
+			Metrics: &xray.RuntimeMetrics{UplinkBytes: 7}, Lost: true, PathGeneration: &gen,
+		},
+		PID:     4242,
+		Service: "ready",
+	}
+	synthReply := syntheticLinuxReply{vpnReplyBase: realReply.vpnReplyBase, PID: realReply.PID, Service: realReply.Service}
+	realReplyBytes, err := json.Marshal(realReply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synthReplyBytes, err := json.Marshal(synthReply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(realReplyBytes, synthReplyBytes) {
+		t.Fatalf("linuxReply JSON differs from synthetic:\n real: %s\nsynth: %s", realReplyBytes, synthReplyBytes)
+	}
+}

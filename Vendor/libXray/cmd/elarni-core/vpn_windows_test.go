@@ -832,7 +832,22 @@ func TestWindowsFramingErrorMappingAndReloadStream(t *testing.T) {
 	if err := writeFrame(&oversizedDst, vpnReply{vpnReplyBase: vpnReplyBase{Adapter: strings.Repeat("a", maxMessage)}}); err == nil || err.Error() != "invalid_vpn_request" || oversizedDst.Len() != 0 {
 		t.Fatalf("oversized write: err=%v written=%d", err, oversizedDst.Len())
 	}
-	// Reload failure reply keeps its error and leaves subsequent frames intact on the stream.
+	// Reload failure reply keeps exact pre-refactor Windows JSON field order and leaves subsequent frames intact.
+	reloadFailureBytes, err := json.Marshal(vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-tun-1", Error: "vpn_reload_restart"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantReloadFailure = `{"ready":true,"adapter":"elarni-tun-1","error":"vpn_reload_restart"}`
+	if string(reloadFailureBytes) != wantReloadFailure {
+		t.Fatalf("windows reload reply bytes = %s, want %s", reloadFailureBytes, wantReloadFailure)
+	}
+	lostFailoverBytes, err := json.Marshal(vpnReply{vpnReplyBase: vpnReplyBase{Lost: true, Failover: &xray.FailoverStatus{Seq: 1, Active: "backup"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Index(lostFailoverBytes, []byte(`"lost":true`)) > bytes.Index(lostFailoverBytes, []byte(`"failover":`)) {
+		t.Fatalf("windows lost/failover field order drifted: %s", lostFailoverBytes)
+	}
 	var stream bytes.Buffer
 	reason := ""
 	failedReload := vpnReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: "vpn_reload_failed"}}

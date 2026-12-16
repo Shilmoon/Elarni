@@ -77,6 +77,10 @@ type vpnReply struct {
 	SystemDNS *string `json:"systemDNS,omitempty"`
 }
 
+func (r vpnReply) MarshalJSON() ([]byte, error) {
+	return r.vpnReplyBase.marshalWindows(r.SystemDNS)
+}
+
 // SHELLEXECUTEINFOW is pointer-aligned by Go on the supported Windows x64 build.
 type shellExecuteInfo struct {
 	Size                              uint32
