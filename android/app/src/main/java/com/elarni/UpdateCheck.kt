@@ -159,6 +159,14 @@ object UpdateCheck {
         return port == -1 || port in 1..65535
     }
 
+    /** Matches feeds accepted by older Android builds (UTF-16 <= 2048 and [Catalog.safeURL] without port/UTF-8 bounds). */
+    fun isLegacyPersistedFeed(url: String): Boolean =
+        url.startsWith("https://") && url.length <= 2048 && Catalog.safeURL(url) != null
+
+    /** Production browser-open guard shared between [MainActivity.openURL] and JVM contract tests. */
+    fun canOpenBrowserUrl(url: String, telegram: Boolean = false): Boolean =
+        Catalog.safeURL(url, fragment = true) != null || (telegram && url.startsWith("tg://proxy?"))
+
     /**
      * The refresh job's turn, with no screen. A process the job started reads the feed once a day, or each hour while a
      * download waits for the tunnel to stop; then it downloads and installs as [prepare] does.

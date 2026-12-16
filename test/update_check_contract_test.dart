@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -125,12 +126,98 @@ void main() {
             expect(opened, isEmpty, reason: 'openUpdateLink did not open [$name]');
           }
 
+          if (tc.containsKey('browserOpenUpdateNative')) {
+            // Native Windows (flutter_window.cpp) and Linux (desktop_host.cc) openURL
+            // require lowercase https:// prefix even when Dart openUpdateLink forwards uppercase HTTPS://.
+            final nativeAccepts = wantOpenUpdate && url.startsWith('https://');
+            expect(
+              nativeAccepts,
+              tc['browserOpenUpdateNative'],
+              reason: 'browserOpenUpdateNative [$name]',
+            );
+          }
+
           if (tc.containsKey('browserOpenProvider')) {
             expect(
               DesktopCatalog.safeURL(url, display: true) != null,
               tc['browserOpenProvider'],
               reason: 'DesktopCatalog.safeURL(display: true) [$name]',
             );
+          }
+        }
+
+        // Exercise DesktopProxy.openTelegramProxy production path on browserOpenTelegram cases.
+        for (final tc in cases.where(
+          (item) => (item['url'] as String? ?? '').startsWith('tg://'),
+        )) {
+          final name = tc['name']! as String;
+          final url = _resolveCaseUrl(tc);
+          final wantTelegram = tc['browserOpenTelegram']! as bool;
+          final openedTg = <String>[];
+          final tgCatalog = DesktopCatalog.empty()
+            ..['subscriptions'] = [
+              {
+                'id': 'sub-tg',
+                'name': 'Local',
+                'nodes': [
+                  {
+                    'id': 'tg-1',
+                    'name': 'TG',
+                    'format': 'telegram',
+                    'config': {'url': url},
+                  },
+                ],
+                'hiddenNodes': <Object?>[],
+              },
+            ];
+          final tgProxy = DesktopProxy(
+            corePath: 'unused-core',
+            domainPath: 'unused-domain',
+            catalogIO: (method, _) async => switch (method) {
+              'loadCatalog' => {
+                'revision': 'r1',
+                'catalog': {'version': 1, 'committed': tgCatalog},
+              },
+              _ => {'revision': 'r1'},
+            },
+            startProcess: (_) async => _ContractCore((method, payload) {
+              if (method == 'importClientProfiles') {
+                final text = payload['text']! as String;
+                return {
+                  'success': true,
+                  'data': {
+                    'profiles': text.startsWith('tg://proxy?')
+                        ? [
+                            {'format': 'telegram', 'url': text},
+                          ]
+                        : <Object?>[],
+                  },
+                };
+              }
+              return {'success': true, 'data': <String, Object?>{}};
+            }),
+            platformIO: (method, payload) async {
+              if (method == 'openURL') openedTg.add(payload['url']! as String);
+              return {};
+            },
+          );
+          addTearDown(tgProxy.dispose);
+          if (wantTelegram) {
+            await tgProxy.control.openTelegramProxy('tg-1');
+            expect(openedTg, [url], reason: 'openTelegramProxy [$name]');
+          } else {
+            await expectLater(
+              tgProxy.control.openTelegramProxy('tg-1'),
+              throwsA(
+                isA<PlatformException>().having(
+                  (e) => e.code,
+                  'code',
+                  anyOf('invalid_url', 'storage_corrupt'),
+                ),
+              ),
+              reason: 'openTelegramProxy reject [$name]',
+            );
+            expect(openedTg, isEmpty, reason: 'openTelegramProxy did not open [$name]');
           }
         }
       },
@@ -580,4 +667,56 @@ void main() {
       },
     );
   });
+}
+
+final class _ContractCore implements Process {
+  _ContractCore(this._handle);
+  final Map<String, Object?> Function(
+    String method,
+    Map<String, Object?> payload,
+  )
+  _handle;
+  final _output = StreamController<List<int>>();
+  final _exit = Completer<int>();
+
+  @override
+  late final IOSink stdin = _ContractRequests((line) {
+    final request = jsonDecode(line) as Map<String, Object?>;
+    final reply = _handle(
+      request['method']! as String,
+      (request['payload'] as Map<Object?, Object?>? ?? const {})
+          .cast<String, Object?>(),
+    );
+    _output.add(utf8.encode('${jsonEncode(reply)}\n'));
+    kill();
+  });
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  Future<int> get exitCode => _exit.future;
+  @override
+  int get pid => 1;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_exit.isCompleted) {
+      _exit.complete(0);
+      unawaited(_output.close());
+    }
+    return true;
+  }
+}
+
+final class _ContractRequests implements IOSink {
+  _ContractRequests(this._line);
+  final void Function(String) _line;
+  @override
+  void writeln([Object? object = '']) => _line('$object');
+  @override
+  Future<void> flush() async {}
+  @override
+  Future<void> close() async {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

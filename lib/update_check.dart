@@ -72,7 +72,40 @@ bool isHttpsURL(String value) {
       ? value.substring(schemeEnd + 3)
       : value.substring(schemeEnd + 3, authorityEnd);
   if (authority.contains('@')) return false;
-  if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) return false;
+  // Parse explicit port strictly as ASCII decimal digits without calling uri.port
+  // (which throws FormatException on huge integers and accepts 0x/+ prefixes).
+  final String? rawPort;
+  if (authority.startsWith('[')) {
+    final close = authority.indexOf(']');
+    if (close < 0) return false;
+    final rest = authority.substring(close + 1);
+    if (rest.isEmpty) {
+      rawPort = null;
+    } else if (rest.startsWith(':')) {
+      rawPort = rest.substring(1);
+    } else {
+      return false;
+    }
+  } else {
+    final colon = authority.indexOf(':');
+    if (colon < 0) {
+      rawPort = null;
+    } else if (authority.indexOf(':', colon + 1) >= 0) {
+      return false;
+    } else {
+      rawPort = authority.substring(colon + 1);
+    }
+  }
+  if (rawPort != null) {
+    if (rawPort.isEmpty || rawPort.length > 5) return false;
+    var port = 0;
+    for (var i = 0; i < rawPort.length; i++) {
+      final digit = rawPort.codeUnitAt(i) - 0x30;
+      if (digit < 0 || digit > 9) return false;
+      port = port * 10 + digit;
+    }
+    if (port < 1 || port > 65535) return false;
+  }
   return true;
 }
 

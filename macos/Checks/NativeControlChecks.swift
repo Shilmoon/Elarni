@@ -701,8 +701,15 @@ struct NativeControlChecks {
           throw Failure(message: "ProviderLinks.safeURL mismatch for \(name)")
         }
       }
+      if rawURL.hasPrefix("tg://"), let wantTelegram = tc["browserOpenTelegram"] as? Bool {
+        let parsed = (try? store.parseImport(Data(rawURL.utf8)).nodes) ?? []
+        let accepted = parsed.count == 1 && parsed[0].format == "telegram" && URL(string: rawURL) != nil
+        guard accepted == wantTelegram else {
+          throw Failure(message: "SubscriptionStore telegram parseImport mismatch for \(name)")
+        }
+      }
     }
-    print("PASS shared update_and_url_checks.json urlCases replay against macOS checkUpdate, openUpdateLink, and ProviderLinks")
+    print("PASS shared update_and_url_checks.json urlCases replay against macOS checkUpdate, openUpdateLink, ProviderLinks, and telegramURL")
   }
 
   static func desktopTrayAndExpiryContractCheck() async throws {

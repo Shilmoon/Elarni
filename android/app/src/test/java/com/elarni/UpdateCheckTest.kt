@@ -6,6 +6,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -251,12 +252,51 @@ class UpdateCheckTest {
                 )
             }
             if (tc.has("browserOpenTelegram")) {
-                val allowedTelegram = url.startsWith("tg://proxy?") &&
-                    url.toByteArray(Charsets.UTF_8).size <= policy.getInt("maxOpenUrlBytes") &&
-                    url.none { it.code <= 0x20 || it.code == 0x7f }
-                assertEquals("browserOpenTelegram [$name]", tc.getBoolean("browserOpenTelegram"), allowedTelegram)
+                val openOnlyWithTelegram = UpdateCheck.canOpenBrowserUrl(url, telegram = true) &&
+                    !UpdateCheck.canOpenBrowserUrl(url, telegram = false)
+                assertEquals("browserOpenTelegram [$name]", tc.getBoolean("browserOpenTelegram"), openOnlyWithTelegram)
             }
         }
+    }
+
+    @Test fun legacyPersistedUpdateFeedsMigrateCleanlyWithoutLockingCatalog() {
+        val multibyteFeed = "https://mirror.example/" + "\u044f".repeat(1020)
+        assertTrue(multibyteFeed.length <= 2048)
+        assertTrue(multibyteFeed.toByteArray(Charsets.UTF_8).size > 2048)
+        fun catalogWithSettings(settings: JSONObject) = Catalog(
+            obj(
+                "version" to 1,
+                "installationID" to "inst-1",
+                "settings" to settings,
+                "subscriptions" to JSONArray(),
+                "profiles" to JSONArray(),
+                "assignments" to JSONObject(),
+            ),
+        )
+        for (legacyFeed in listOf("https://mirror.example:65536/feed.json", multibyteFeed)) {
+            assertFalse("strict validator must reject $legacyFeed", UpdateCheck.isHttps(legacyFeed))
+            assertTrue("legacy detector must match $legacyFeed", UpdateCheck.isLegacyPersistedFeed(legacyFeed))
+            val catalog = catalogWithSettings(
+                obj(
+                    "socksPort" to 10905,
+                    "theme" to "dark",
+                    "updateFeedURL" to legacyFeed,
+                ),
+            )
+            assertTrue("migrateUpdateFeed must clear legacy feed", catalog.migrateUpdateFeed())
+            val migratedSettings = catalog.data.getJSONObject("settings")
+            assertEquals("", migratedSettings.string("updateFeedURL"))
+            assertEquals(10905, migratedSettings.getInt("socksPort"))
+            assertEquals("dark", migratedSettings.string("theme"))
+            // Second run is a no-op once cleared.
+            assertFalse(catalog.migrateUpdateFeed())
+        }
+        // Truly non-legacy feeds (e.g. http://) are not silently cleared so validate() still rejects them.
+        val bad = catalogWithSettings(
+            obj("updateFeedURL" to "http://mirror.example/feed.json"),
+        )
+        assertFalse(bad.migrateUpdateFeed())
+        assertEquals("http://mirror.example/feed.json", bad.data.getJSONObject("settings").string("updateFeedURL"))
     }
 
     @Test fun sharedFixtureUpdateScheduleCasesReplayAgainstUpdateCheck() = runBlocking {

@@ -274,14 +274,14 @@ final class DesktopIntegration extends ChangeNotifier {
       if (storedFeed.isEmpty || isHttpsURL(storedFeed)) {
         nextFeed = storedFeed;
       } else {
-        // Older builds accepted userinfo in updateFeedURL; clear such a legacy
-        // feed instead of discarding all preferences.
+        // Older builds accepted userinfo, >2048 UTF-8 bytes within 2048 code
+        // units, and out-of-range explicit ports (e.g. 65536) in updateFeedURL;
+        // clear such a legacy feed instead of disabling preferences.
         final uri = Uri.tryParse(storedFeed);
         if (storedFeed.length <= 2048 &&
             uri != null &&
             uri.isScheme('https') &&
-            uri.host.isNotEmpty &&
-            uri.userInfo.isNotEmpty) {
+            uri.host.isNotEmpty) {
           nextFeed = '';
           migratedLegacyFeed = true;
         } else {
