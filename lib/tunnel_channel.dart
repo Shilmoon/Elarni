@@ -1550,14 +1550,16 @@ final class TunnelSettings {
     if (!perAppProcesses.every(_validPerAppRule)) {
       return (cause: 'rule', rule: null);
     }
-    String? ownPort;
+    final ownPorts = <String>{};
     for (final MapEntry(key: rule, value: target) in perAppTargets.entries) {
       final problem = !perAppProcesses.contains(rule)
           ? 'unlisted'
           : switch (target) {
               'direct' || 'routing' || 'block' => null,
               _ when target.startsWith('node:') =>
-                target.length > 5 && target.length <= 133 ? null : 'node',
+                target.length > 5 && utf8.encode(target.substring(5)).length <= 128
+                    ? null
+                    : 'node',
               _ when target.startsWith('proxy:') => perAppProxyError(
                 target.substring(6),
                 this,
@@ -1565,12 +1567,19 @@ final class TunnelSettings {
               _ => 'unknown',
             };
       if (problem == 'ownPort') {
-        ownPort ??= rule;
+        ownPorts.add(rule);
       } else if (problem != null) {
         return (cause: 'target', rule: null);
       }
     }
-    return ownPort == null ? null : (cause: 'ownPort', rule: ownPort);
+    if (ownPorts.isNotEmpty) {
+      final first = perAppProcesses.firstWhere(
+        ownPorts.contains,
+        orElse: () => ownPorts.first,
+      );
+      return (cause: 'ownPort', rule: first);
+    }
+    return null;
   }
 
   static bool _validPerAppRule(String name) =>
@@ -1591,24 +1600,56 @@ final class TunnelSettings {
   /// (scheme, notLocal, noPort, extra, ownPort), or null. The core takes
   /// SOCKS5 or HTTP on this device without a login.
   static String? perAppProxyError(String text, TunnelSettings settings) {
-    final uri = Uri.tryParse(text.trim());
+    final trimmed = text.trim();
+    if (trimmed.isEmpty ||
+        RegExp(r'[\x00-\x20\x7f\\]').hasMatch(trimmed)) {
+      return 'scheme';
+    }
+    final schemeEnd = trimmed.indexOf('://');
+    if (schemeEnd < 0) return 'scheme';
+    final rest = trimmed.substring(schemeEnd + 3);
+    final tailIndex = rest.indexOf(RegExp(r'[/?#]'));
+    final rawAuthority = tailIndex < 0 ? rest : rest.substring(0, tailIndex);
+    final rawTail = tailIndex < 0 ? '' : rest.substring(tailIndex);
+    final hostPort = rawAuthority.contains('@')
+        ? rawAuthority.substring(rawAuthority.lastIndexOf('@') + 1)
+        : rawAuthority;
+    final portSep = hostPort.startsWith('[')
+        ? (hostPort.indexOf(']:') >= 0 ? hostPort.indexOf(']:') + 1 : -1)
+        : hostPort.indexOf(':');
+    if (portSep >= 0) {
+      final rawPort = hostPort.substring(portSep + 1);
+      if (rawPort.isNotEmpty && !RegExp(r'^[0-9]+$').hasMatch(rawPort)) {
+        return 'scheme';
+      }
+    }
+    final uri = Uri.tryParse(trimmed);
     if (uri == null || !{'socks', 'socks5', 'http'}.contains(uri.scheme)) {
       return 'scheme';
     }
+    final int port;
+    try {
+      port = uri.port;
+    } on FormatException {
+      return 'scheme';
+    }
+    if (port < 0 || port > 65535) return 'scheme';
     if (uri.host != 'localhost' &&
         !(InternetAddress.tryParse(uri.host)?.isLoopback ?? false)) {
       return 'notLocal';
     }
     // HTTP defaults to port 80; SOCKS has no default.
-    if (uri.port == 0) return 'noPort';
+    if (port == 0) return 'noPort';
     if (uri.userInfo.isNotEmpty ||
+        rawAuthority.contains('@') ||
         !{'', '/'}.contains(uri.path) ||
+        !{'', '/'}.contains(rawTail) ||
         uri.hasQuery ||
         uri.hasFragment) {
       return 'extra';
     }
-    if (uri.port == settings.socksPort ||
-        settings.httpInboundEnabled && uri.port == settings.httpPort) {
+    if (port == settings.socksPort ||
+        settings.httpInboundEnabled && port == settings.httpPort) {
       return 'ownPort';
     }
     return null;

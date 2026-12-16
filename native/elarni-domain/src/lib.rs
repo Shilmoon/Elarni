@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod geodata;
 pub mod model;
 pub mod parser;
+mod per_app;
 pub mod profile;
 pub mod routing;
 pub mod routing_explain;
@@ -55,3 +56,4 @@ mod dns_lookups_tests;
 
 #[cfg(test)]
 mod per_app_target_eligibility_tests;
+mod per_app_tests;

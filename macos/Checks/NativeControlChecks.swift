@@ -441,6 +441,7 @@ struct NativeControlChecks {
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
+    await record("perAppRoutingFixtureCheck") { try await perAppRoutingFixtureCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -461,7 +462,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("43 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("44 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the
@@ -553,6 +554,152 @@ struct NativeControlChecks {
     try expect(false, "a registration without hidden after a removal")
     guard registrations == 6 else { throw Failure(message: "\(registrations) of 6 registrations ran") }
     print("PASS the hidden start is stored only after macOS took the change, and cleared with the login item")
+  }
+
+  // Replays the shared perAppRouting golden fixture against live libelarni_domain.a and verifies
+  // AppTunnelSettings validation, schemaVersion == 1 checks, target deletion and remapping.
+  static func perAppRoutingFixtureCheck() async throws {
+    let fixtureURL = URL(fileURLWithPath: "native/elarni-domain/tests/fixtures/per_app_routing.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let root = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let cases = root["cases"] as? [[String: Any]], !cases.isEmpty else {
+      throw Failure(message: "per_app_routing.json missing cases")
+    }
+    func canonical(_ value: [String: Any]) throws -> String {
+      let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+      return String(decoding: data, as: UTF8.self)
+    }
+    var seenOps = Set<String>()
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let operation = entry["operation"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any],
+            let op = payload["op"] as? String else {
+        throw Failure(message: "malformed per_app_routing.json case")
+      }
+      seenOps.insert(op)
+      let actual = try RoutingDomainDecoder.request(operation, payload: payload)
+      try AppTunnelSettings.validatePerAppSchemaVersion(actual)
+      guard try canonical(actual) == canonical(expected) else {
+        throw Failure(message: "perAppRouting fixture mismatch for \(name): expected \(try canonical(expected)), got \(try canonical(actual))")
+      }
+    }
+    let expectedOps: Set<String> = ["validateProxy", "validateSettings", "encodeProfile", "decodeProfile", "deleteTargets", "remapTargets"]
+    guard seenOps == expectedOps else {
+      throw Failure(message: "perAppRouting fixture ops mismatch: \(seenOps)")
+    }
+
+    // Strict schemaVersion == 1 validation rejects missing, wrong, float, string and boolean values.
+    try AppTunnelSettings.validatePerAppSchemaVersion(["schemaVersion": 1])
+    let badReplies: [[String: Any]] = [
+      [:],
+      ["schemaVersion": 0],
+      ["schemaVersion": 2],
+      ["schemaVersion": "1"],
+      ["schemaVersion": true],
+      ["schemaVersion": 1.5],
+    ]
+    for bad in badReplies {
+      do {
+        try AppTunnelSettings.validatePerAppSchemaVersion(bad)
+        throw Failure(message: "validatePerAppSchemaVersion accepted \(bad)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+
+    // AppTunnelSettings.validate delegates to Rust perAppRouting for macOS platform rules and ownPort.
+    var validSettings = AppTunnelSettings.defaults
+    validSettings.xrayTunEnabled = true
+    validSettings.perAppMode = "bypass"
+    validSettings.perAppProcesses = ["/Applications/Example.app/", "/usr/bin/curl"]
+    validSettings.perAppTargets = ["/Applications/Example.app/": "proxy:socks5://127.0.0.1:1080", "/usr/bin/curl": "direct"]
+    try validSettings.validate(requireEffectiveRoutes: false)
+
+    for foreignRule in ["flatpak:org.mozilla.firefox", "service:BITS", #"C:\Apps\Browser.exe"#] {
+      var badSettings = AppTunnelSettings.defaults
+      badSettings.xrayTunEnabled = true
+      badSettings.perAppMode = "bypass"
+      badSettings.perAppProcesses = [foreignRule]
+      do {
+        try badSettings.validate(requireEffectiveRoutes: false)
+        throw Failure(message: "macOS AppTunnelSettings.validate accepted foreign rule \(foreignRule)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+
+    // Legacy inactive foreign rules saved under perAppMode == "off" migrate cleanly on store load
+    // without resetting unrelated settings (custom listener port, failure protection), while new
+    // edits using the same rule stay strictly rejected.
+    let suiteName = "elarni.check.per-app-migration.\(UUID().uuidString)"
+    guard let migrationDefaults = UserDefaults(suiteName: suiteName) else {
+      throw Failure(message: "could not create migration UserDefaults suite")
+    }
+    defer { migrationDefaults.removePersistentDomain(forName: suiteName) }
+    var legacyPayload = AppTunnelSettings.defaults.planMap
+    legacyPayload["socksPort"] = 10_999
+    legacyPayload["protectOnFailure"] = true
+    legacyPayload["perAppMode"] = "off"
+    legacyPayload["perAppProcesses"] = ["service:BITS", "/Applications/Example.app/"]
+    legacyPayload["perAppTargets"] = ["service:BITS": "block", "/Applications/Example.app/": "direct"]
+    migrationDefaults.set(try JSONSerialization.data(withJSONObject: legacyPayload), forKey: "ElarniTunnelSettingsV1")
+    let migratedStore = TunnelSettingsStore(defaults: migrationDefaults)
+    guard migratedStore.current.socksPort == 10_999,
+          migratedStore.current.protectOnFailure == true,
+          migratedStore.current.perAppMode == "off",
+          migratedStore.current.perAppProcesses == ["/Applications/Example.app/"],
+          migratedStore.current.perAppTargets == ["/Applications/Example.app/": "direct"] else {
+      throw Failure(message: "legacy per-app migration lost unrelated settings: \(migratedStore.current)")
+    }
+    do {
+      _ = try AppTunnelSettings(
+        arguments: ["perAppMode": "off", "perAppProcesses": ["service:BITS"], "perAppTargets": [:]],
+        base: migratedStore.current
+      )
+      throw Failure(message: "new edit accepted foreign service:BITS rule")
+    } catch RunnerTunnelError.invalidSettings {}
+
+    var ownPortSettings = AppTunnelSettings.defaults
+    ownPortSettings.xrayTunEnabled = true
+    ownPortSettings.httpInboundEnabled = true
+    ownPortSettings.perAppMode = "bypass"
+    ownPortSettings.perAppProcesses = ["/Applications/Z.app/", "/Applications/A.app/", "/Applications/Z.app/"]
+    ownPortSettings.perAppTargets = [
+      "/Applications/A.app/": "proxy:http://127.0.0.1:\(ownPortSettings.httpPort)",
+      "/Applications/Z.app/": "proxy:socks5://127.0.0.1:\(ownPortSettings.socksPort)",
+    ]
+    do {
+      try ownPortSettings.validate(requireEffectiveRoutes: false)
+      throw Failure(message: "macOS AppTunnelSettings.validate accepted own-port proxies")
+    } catch RunnerTunnelError.perAppProxyOwnPort(let rules) {
+      guard rules == ["/Applications/Z.app/", "/Applications/A.app/"] else {
+        throw Failure(message: "own-port rule order mismatch: \(rules)")
+      }
+    }
+
+    // deleteTargets and remapTargets rewrite deleted/missing node:* targets to "routing", never dropping keys.
+    var targetSettings = AppTunnelSettings.defaults
+    targetSettings.perAppProcesses = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/"]
+    targetSettings.perAppTargets = [
+      "/Applications/A.app/": "node:old-1",
+      "/Applications/B.app/": "node:old-2",
+      "/Applications/C.app/": "block",
+    ]
+    let deleted = targetSettings.routingPerAppServersInstead(["old-1"])
+    guard deleted.perAppTargets == [
+      "/Applications/A.app/": "routing",
+      "/Applications/B.app/": "node:old-2",
+      "/Applications/C.app/": "block",
+    ] else {
+      throw Failure(message: "routingPerAppServersInstead mismatch: \(deleted.perAppTargets)")
+    }
+    let remapped = targetSettings.remappingPerAppServers(["old-1": "new-1"])
+    guard remapped.perAppTargets == [
+      "/Applications/A.app/": "node:new-1",
+      "/Applications/B.app/": "routing",
+      "/Applications/C.app/": "block",
+    ] else {
+      throw Failure(message: "remappingPerAppServers mismatch: \(remapped.perAppTargets)")
+    }
+    print("PASS perAppRouting golden fixture (\(cases.count) cases) and macOS AppTunnelSettings parity checks passed")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new

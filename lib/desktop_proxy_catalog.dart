@@ -1010,24 +1010,40 @@ extension _ProxyCatalog on DesktopProxy {
     if (!hasEffectiveUserRoutes(baseIncluded, effectiveExcluded)) {
       throw desktopError('invalid_settings');
     }
-    if (settings.perAppError case final error?) {
-      if (error.cause == 'ownPort') {
-        final seen = <String>{};
-        final rules = [
-          for (final rule in settings.perAppProcesses)
-            if (seen.add(rule))
-              if (settings.perAppTargets[rule] case final target?
-                  when target.startsWith('proxy:') &&
-                      TunnelSettings.perAppProxyError(
-                            target.substring(6),
-                            settings,
-                          ) ==
-                          'ownPort')
-                rule,
-        ];
-        throw desktopError('per_app_proxy_own_port', missing: rules);
+    if (settings.perAppMode != 'off' ||
+        settings.perAppProcesses.isNotEmpty ||
+        settings.perAppTargets.isNotEmpty) {
+      final CatalogMap reply;
+      try {
+        reply = _domainRequest('perAppRouting', {
+          'op': 'validateSettings',
+          'platform': _linux ? 'linux' : 'windows',
+          'mode': settings.perAppMode,
+          'processes': settings.perAppProcesses,
+          'targets': settings.perAppTargets,
+          'xrayTunEnabled': settings.xrayTunEnabled,
+          'socksPort': settings.socksPort,
+          'httpPort': settings.httpPort,
+          'httpInboundEnabled': settings.httpInboundEnabled,
+        });
+      } on PlatformException catch (error) {
+        if (error.code == 'native_unavailable') rethrow;
+        throw desktopError('invalid_settings');
       }
-      throw desktopError('invalid_settings');
+      final version = reply['schemaVersion'];
+      if (version is! int || version != 1) {
+        throw desktopError('invalid_settings');
+      }
+      if (reply['ok'] != true) {
+        if (reply['cause'] == 'ownPort') {
+          final rules = [
+            for (final rule in reply['ownPortRules'] as List? ?? const [])
+              if (rule is String) rule,
+          ];
+          throw desktopError('per_app_proxy_own_port', missing: rules);
+        }
+        throw desktopError('invalid_settings');
+      }
     }
   }
 

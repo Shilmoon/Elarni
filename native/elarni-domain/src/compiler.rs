@@ -1404,39 +1404,21 @@ pub(crate) fn block_tun_own_subnets(
 
 /// A per-app proxy target: SOCKS5 or HTTP on this device, without credentials.
 fn per_app_proxy_outbound(text: &str, config: &Value) -> Result<Value, CompileError> {
-    let url = url::Url::parse(text).map_err(|_| CompileError::InvalidRoute)?;
-    let protocol = match url.scheme() {
-        "socks" | "socks5" => "socks",
-        "http" => "http",
-        _ => return Err(CompileError::InvalidRoute),
-    };
-    // socks:// hosts are opaque to the URL parser, so it never reads them as IPs.
-    let host = match url.host_str().map(|host| host.trim_matches(['[', ']'])) {
-        Some(host) if host.eq_ignore_ascii_case("localhost") => "127.0.0.1".to_owned(),
-        Some(host) => host
-            .parse::<IpAddr>()
-            .ok()
-            .filter(IpAddr::is_loopback)
-            .ok_or(CompileError::InvalidRoute)?
-            .to_string(),
-        None => return Err(CompileError::InvalidRoute),
-    };
-    let port = url
-        .port_or_known_default()
-        .filter(|port| *port != 0)
-        .ok_or(CompileError::InvalidRoute)?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-        // One of this config's own listeners would loop.
-        || config["inbounds"].as_array().into_iter().flatten()
-            .any(|inbound| inbound["port"].as_u64() == Some(u64::from(port)))
+    let parsed =
+        crate::per_app::parse_per_app_proxy(text).map_err(|_| CompileError::InvalidRoute)?;
+    // One of this config's own listeners would loop.
+    if config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|inbound| inbound["port"].as_u64() == Some(u64::from(parsed.port)))
     {
         return Err(CompileError::InvalidRoute);
     }
-    Ok(json!({"protocol": protocol, "settings": {"servers": [{"address": host, "port": port}]}}))
+    Ok(json!({
+        "protocol": parsed.protocol,
+        "settings": {"servers": [{"address": parsed.host, "port": parsed.port}]}
+    }))
 }
 
 /// A per-app server target: a node's outbound, or its profile's first one.
@@ -1588,19 +1570,11 @@ pub(crate) fn apply_per_app_routing_on(
     windows: bool,
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
-    if runtime.per_app_processes.len() > 256
-        || runtime.per_app_processes.iter().any(|name| {
-            name.is_empty()
-                || name.len() > 1024
-                || name.trim() != name
-                || name.chars().any(char::is_control)
-                // "children:" wraps one rule of a program.
-                || name.strip_prefix("children:").is_some_and(|inner| {
-                    inner.is_empty() || inner == "-1" || inner.starts_with("children:")
-                })
-                // "exact:" names a path.
-                || name.strip_prefix("children:").unwrap_or(name) == "exact:"
-        })
+    if runtime.per_app_processes.len() > crate::per_app::MAX_PER_APP_RULES
+        || runtime
+            .per_app_processes
+            .iter()
+            .any(|name| !crate::per_app::valid_per_app_process(name))
     {
         return Err(CompileError::InvalidRoute);
     }

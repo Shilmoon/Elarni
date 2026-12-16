@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_integration.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/per_app_presets.dart';
 import 'package:elarni/per_app_routing.dart';
@@ -5857,6 +5860,518 @@ void main() {
         }
       });
     }
+  });
+
+  group('shared perAppRouting golden fixture parity', () {
+    final fixture =
+        jsonDecode(
+              File(
+                'native/elarni-domain/tests/fixtures/per_app_routing.json',
+              ).readAsStringSync(),
+            )
+            as Map<String, Object?>;
+    final cases = (fixture['cases']! as List)
+        .map((item) => Map<String, Object?>.from(item! as Map))
+        .toList();
+
+    test('fixture covers all six perAppRouting operations', () {
+      final ops = {
+        for (final entry in cases) (entry['payload']! as Map)['op'],
+      };
+      expect(ops, {
+        'validateProxy',
+        'validateSettings',
+        'encodeProfile',
+        'decodeProfile',
+        'deleteTargets',
+        'remapTargets',
+      });
+    });
+
+    test('replays validateProxy cases across sync and domain-backed helpers', () {
+      final proxyCases = cases
+          .where((entry) => (entry['payload']! as Map)['op'] == 'validateProxy')
+          .toList();
+      expect(proxyCases, isNotEmpty);
+      for (final entry in proxyCases) {
+        final name = entry['name']! as String;
+        final payload = Map<String, Object?>.from(entry['payload']! as Map);
+        final response = Map<String, Object?>.from(entry['response']! as Map);
+        final settings = TunnelSettings(
+          socksPort: payload['socksPort']! as int,
+          httpPort: payload['httpPort']! as int,
+          httpInboundEnabled: payload['httpInboundEnabled'] as bool? ?? false,
+        );
+        final text = payload['text']! as String;
+        final expected = response['ok'] == true
+            ? null
+            : response['problem']! as String;
+        expect(
+          TunnelSettings.perAppProxyError(text, settings),
+          expected,
+          reason: '$name (sync)',
+        );
+        CatalogMap? sent;
+        final actual = PerAppProfile.validateProxy(
+          text,
+          settings,
+          domain: (op, req) {
+            expect(op, 'perAppRouting', reason: name);
+            sent = req;
+            return response;
+          },
+        );
+        expect(actual, expected, reason: '$name (domain)');
+        expect(sent?['op'], 'validateProxy', reason: name);
+        expect(sent?['text'], text, reason: name);
+      }
+    });
+
+    test('replays validateSettings cases through PerAppProfile and DesktopProxy', () async {
+      final settingsCases = cases
+          .where(
+            (entry) => (entry['payload']! as Map)['op'] == 'validateSettings',
+          )
+          .toList();
+      expect(settingsCases, isNotEmpty);
+      for (final entry in settingsCases) {
+        final name = entry['name']! as String;
+        final payload = Map<String, Object?>.from(entry['payload']! as Map);
+        final response = Map<String, Object?>.from(entry['response']! as Map);
+        final platform = payload['platform']! as String;
+        final mode = payload['mode']! as String;
+        final processes = (payload['processes']! as List).cast<String>();
+        final targets = Map<String, String>.from(payload['targets']! as Map);
+        final edited = payload['edited'] as bool? ?? false;
+        final xrayTun = payload['xrayTunEnabled'] as bool? ?? true;
+        final hasPorts = payload.containsKey('socksPort');
+        final settings = hasPorts
+            ? TunnelSettings(
+                xrayTunEnabled: xrayTun,
+                socksPort: payload['socksPort']! as int,
+                httpPort: payload['httpPort']! as int,
+                httpInboundEnabled:
+                    payload['httpInboundEnabled'] as bool? ?? false,
+              )
+            : null;
+        final profile = PerAppProfile(platform, mode, processes, targets);
+
+        // Domain-backed validation matches the fixture response.
+        final domainError = profile.validationErrorFor(
+          settings,
+          edited: edited,
+          domain: (op, req) {
+            expect(op, 'perAppRouting', reason: name);
+            expect(req['op'], 'validateSettings', reason: name);
+            return response;
+          },
+        );
+        if (response['ok'] == true) {
+          expect(domainError, isNull, reason: name);
+        } else {
+          expect(domainError, isNotNull, reason: name);
+        }
+
+        // Sync parity for non-Android-cleaning active-TUN cases.
+        if (xrayTun &&
+            payload['clean'] != true &&
+            payload['selfPackage'] == null) {
+          final syncError = profile.validationErrorFor(
+            settings,
+            edited: edited,
+          );
+          expect(
+            syncError == null,
+            response['ok'] == true,
+            reason: '$name (sync parity)',
+          );
+          expect(syncError, domainError, reason: '$name (sync message)');
+        }
+
+        // DesktopProxy._validateSettings routes through Rust validateSettings.
+        if (platform == 'windows' || platform == 'linux') {
+          var revision = 1;
+          var committed = DesktopCatalog.empty();
+          final proxy = DesktopProxy(
+            corePath: 'unused-core',
+            domainPath: 'unused-domain',
+            linux: platform == 'linux',
+            catalogIO: (method, body) async {
+              if (method == 'loadCatalog') {
+                return {
+                  'revision': '$revision',
+                  'catalog': {'version': 1, 'committed': copyCatalog(committed)},
+                };
+              }
+              if (method == 'saveCatalog') {
+                committed = copyCatalog(
+                  catalogMap(catalogMap(body['catalog'])['committed']),
+                );
+                return {'revision': '${++revision}'};
+              }
+              return {'revision': '$revision'};
+            },
+            platformIO: (_, _) async => {},
+            domainSync: (op, req) {
+              if (op == 'perAppRouting') {
+                expect(req['op'], 'validateSettings', reason: name);
+                expect(req['platform'], platform, reason: name);
+                expect(req.containsKey('checkPlatformRules'), isFalse, reason: name);
+                expect(req['mode'], mode, reason: name);
+                expect(req['processes'], processes, reason: name);
+                expect(req['targets'], targets, reason: name);
+                return response;
+              }
+              throw StateError(op);
+            },
+          );
+          addTearDown(proxy.dispose);
+          final candidate = TunnelSettings(
+            xrayTunEnabled: xrayTun,
+            socksPort: payload['socksPort'] as int? ?? 10890,
+            httpPort: payload['httpPort'] as int? ?? 10891,
+            httpInboundEnabled: payload['httpInboundEnabled'] as bool? ?? false,
+            perAppMode: mode,
+            perAppProcesses: processes,
+            perAppTargets: targets,
+          );
+          if (response['ok'] == true) {
+            await proxy.control.updateTunnelSettings(candidate);
+          } else if (response['cause'] == 'ownPort') {
+            await expectLater(
+              proxy.control.updateTunnelSettings(candidate),
+              throwsA(
+                isA<PlatformException>()
+                    .having(
+                      (error) => error.code,
+                      'code',
+                      'per_app_proxy_own_port',
+                    )
+                    .having(
+                      (error) => error.details,
+                      'details',
+                      response['ownPortRules'],
+                    ),
+              ),
+              reason: '$name (proxy ownPort)',
+            );
+          } else {
+            await expectLater(
+              proxy.control.updateTunnelSettings(candidate),
+              throwsA(
+                isA<PlatformException>().having(
+                  (error) => error.code,
+                  'code',
+                  'invalid_settings',
+                ),
+              ),
+              reason: '$name (proxy reject)',
+            );
+          }
+        }
+      }
+    });
+
+    test('replays encodeProfile and decodeProfile cases across sync and domain', () {
+      for (final entry in cases) {
+        final name = entry['name']! as String;
+        final payload = Map<String, Object?>.from(entry['payload']! as Map);
+        final response = Map<String, Object?>.from(entry['response']! as Map);
+        if (payload['op'] == 'encodeProfile') {
+          final profile = PerAppProfile(
+            payload['platform']! as String,
+            payload['mode']! as String,
+            (payload['processes']! as List).cast<String>(),
+            Map<String, String>.from(payload['targets']! as Map),
+          );
+          if (response['ok'] == true) {
+            final viaDomain = profile.encode(
+              domain: (op, req) {
+                expect(op, 'perAppRouting', reason: name);
+                expect(req['op'], 'encodeProfile', reason: name);
+                return response;
+              },
+            );
+            expect(viaDomain, response['text'], reason: name);
+            expect(
+              jsonDecode(profile.encode()),
+              jsonDecode(viaDomain),
+              reason: '$name (sync parity)',
+            );
+          } else {
+            expect(
+              () => profile.encode(domain: (_, _) => response),
+              throwsFormatException,
+              reason: '$name (domain)',
+            );
+            expect(
+              profile.encode,
+              throwsFormatException,
+              reason: '$name (sync)',
+            );
+          }
+        } else if (payload['op'] == 'decodeProfile') {
+          final text = payload['text']! as String;
+          final platform = payload['platform']! as String;
+          final settings = payload.containsKey('socksPort')
+              ? TunnelSettings(
+                  socksPort: payload['socksPort']! as int,
+                  httpPort: payload['httpPort']! as int,
+                  httpInboundEnabled:
+                      payload['httpInboundEnabled'] as bool? ?? false,
+                )
+              : null;
+          if (response['ok'] == true) {
+            final viaDomain = PerAppProfile.decode(
+              text,
+              platform: platform,
+              settings: settings,
+              domain: (op, req) {
+                expect(op, 'perAppRouting', reason: name);
+                expect(req['op'], 'decodeProfile', reason: name);
+                return response;
+              },
+            );
+            expect(viaDomain.platform, response['platform'], reason: name);
+            expect(viaDomain.mode, response['mode'], reason: name);
+            expect(viaDomain.processes, response['processes'], reason: name);
+            expect(viaDomain.targets, response['targets'], reason: name);
+            if (payload['clean'] != true) {
+              final viaSync = PerAppProfile.decode(
+                text,
+                platform: platform,
+                settings: settings,
+              );
+              expect(viaSync.processes, viaDomain.processes, reason: name);
+              expect(viaSync.targets, viaDomain.targets, reason: name);
+            }
+          } else {
+            expect(
+              () => PerAppProfile.decode(
+                text,
+                platform: platform,
+                settings: settings,
+                domain: (_, _) => response,
+              ),
+              throwsFormatException,
+              reason: '$name (domain)',
+            );
+            if (payload['clean'] != true) {
+              expect(
+                () => PerAppProfile.decode(
+                  text,
+                  platform: platform,
+                  settings: settings,
+                ),
+                throwsFormatException,
+                reason: '$name (sync)',
+              );
+            }
+          }
+        }
+      }
+    });
+
+    test('replays deleteTargets and remapTargets through DesktopCatalog without dropping keys', () {
+      for (final entry in cases) {
+        final name = entry['name']! as String;
+        final payload = Map<String, Object?>.from(entry['payload']! as Map);
+        final response = Map<String, Object?>.from(entry['response']! as Map);
+        if (payload['op'] == 'deleteTargets') {
+          final targets = Map<String, String>.from(payload['targets']! as Map);
+          final processes = (payload['processes'] as List?)?.cast<String>() ??
+              targets.keys.toList();
+          final deleted = (payload['deletedNodeIds']! as List).cast<String>();
+          CatalogMap? sent;
+          final catalog = DesktopCatalog(
+            {
+              ...DesktopCatalog.empty(),
+              'settings': TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+                perAppProcesses: processes,
+                perAppTargets: targets,
+              ).toMap(),
+            },
+            (method, _) async => throw StateError(method),
+            (op, req) {
+              expect(op, 'perAppRouting', reason: name);
+              sent = req;
+              return response;
+            },
+          );
+          catalog.routePerAppTargetsInstead(deleted);
+          expect(sent?['op'], 'deleteTargets', reason: name);
+          expect(
+            catalog.settings.perAppTargets,
+            response['targets'],
+            reason: name,
+          );
+          expect(
+            catalog.settings.perAppTargets.keys.toSet(),
+            targets.keys.toSet(),
+            reason: '$name (never drops target key)',
+          );
+        } else if (payload['op'] == 'remapTargets') {
+          final targets = Map<String, String>.from(payload['targets']! as Map);
+          final processes = (payload['processes'] as List?)?.cast<String>() ??
+              targets.keys.toList();
+          CatalogMap? sent;
+          final catalog = DesktopCatalog(
+            {
+              ...DesktopCatalog.empty(),
+              'settings': TunnelSettings(
+                xrayTunEnabled: true,
+                perAppMode: 'bypass',
+                perAppProcesses: processes,
+                perAppTargets: targets,
+              ).toMap(),
+            },
+            (method, _) async => throw StateError(method),
+            (op, req) {
+              if (op == 'perAppRouting') {
+                sent = req;
+                return response;
+              }
+              throw StateError(op);
+            },
+          );
+          catalog.restoreBackup({
+            'version': 1,
+            'subscriptions': const <Object?>[],
+            'routes': const <Object?>[],
+            'assignments': const <String, Object?>{},
+          });
+          expect(sent?['op'], 'remapTargets', reason: name);
+          expect(
+            catalog.settings.perAppTargets,
+            response['targets'],
+            reason: name,
+          );
+          expect(
+            catalog.settings.perAppTargets.keys.toSet(),
+            targets.keys.toSet(),
+            reason: '$name (never drops target key)',
+          );
+        }
+      }
+    });
+
+    test('rejects invalid schemaVersion on every perAppRouting reply', () async {
+      const profile = PerAppProfile('windows', 'bypass', ['steam.exe']);
+      const settings = TunnelSettings(xrayTunEnabled: true);
+      for (final badVersion in [null, 0, 2, '1', true, 1.5]) {
+        CatalogMap badDomain(String op, CatalogMap req) => {
+          'schemaVersion': badVersion,
+          'ok': true,
+          'changed': true,
+          'targets': {'steam.exe': 'routing'},
+          'text': '{}',
+          'platform': 'windows',
+          'mode': 'bypass',
+          'processes': ['steam.exe'],
+        };
+        expect(
+          () => PerAppProfile.validateProxy(
+            'socks5://127.0.0.1:1080',
+            settings,
+            domain: badDomain,
+          ),
+          throwsFormatException,
+          reason: 'validateProxy schemaVersion=$badVersion',
+        );
+        expect(
+          () => profile.validationErrorFor(settings, domain: badDomain),
+          throwsFormatException,
+          reason: 'validationErrorFor schemaVersion=$badVersion',
+        );
+        expect(
+          () => profile.encode(domain: badDomain),
+          throwsFormatException,
+          reason: 'encode schemaVersion=$badVersion',
+        );
+        expect(
+          () => PerAppProfile.decode(
+            profile.encode(),
+            platform: 'windows',
+            domain: badDomain,
+          ),
+          throwsFormatException,
+          reason: 'decode schemaVersion=$badVersion',
+        );
+
+        final catalog = DesktopCatalog(
+          {
+            ...DesktopCatalog.empty(),
+            'settings': const TunnelSettings(
+              xrayTunEnabled: true,
+              perAppMode: 'bypass',
+              perAppProcesses: ['steam.exe'],
+              perAppTargets: {'steam.exe': 'node:s1'},
+            ).toMap(),
+          },
+          (method, _) async => throw StateError(method),
+          badDomain,
+        );
+        expect(
+          () => catalog.routePerAppTargetsInstead(['s1']),
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'invalid_settings',
+            ),
+          ),
+          reason: 'deleteTargets schemaVersion=$badVersion',
+        );
+        expect(
+          () => catalog.restoreBackup({
+            'version': 1,
+            'subscriptions': const <Object?>[],
+            'routes': const <Object?>[],
+            'assignments': const <String, Object?>{},
+          }),
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'invalid_settings',
+            ),
+          ),
+          reason: 'remapTargets schemaVersion=$badVersion',
+        );
+
+        var revision = 1;
+        final proxy = DesktopProxy(
+          corePath: 'unused-core',
+          domainPath: 'unused-domain',
+          catalogIO: (method, _) async => {
+            'revision': '$revision',
+            'catalog': {'version': 1, 'committed': DesktopCatalog.empty()},
+          },
+          platformIO: (_, _) async => {},
+          domainSync: badDomain,
+        );
+        addTearDown(proxy.dispose);
+        await expectLater(
+          proxy.control.updateTunnelSettings(
+            const TunnelSettings(
+              xrayTunEnabled: true,
+              perAppMode: 'bypass',
+              perAppProcesses: ['steam.exe'],
+            ),
+          ),
+          throwsA(
+            isA<PlatformException>().having(
+              (error) => error.code,
+              'code',
+              'invalid_settings',
+            ),
+          ),
+          reason: 'DesktopProxy._validateSettings schemaVersion=$badVersion',
+        );
+      }
+    });
   });
 }
 

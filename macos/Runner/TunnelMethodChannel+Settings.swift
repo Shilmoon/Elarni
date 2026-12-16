@@ -323,6 +323,29 @@ struct AppTunnelSettings: Codable, Equatable {
     // Migrate the former 40–50 MiB-only setting: it forces continuous GC on desktop workloads, and
     // the extension runs plans saved with it unlimited. A new choice in that range is refused below.
     if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
+    // Migrate inactive legacy per-app rules (e.g. Windows `service:BITS` saved under `perAppMode == "off"`
+    // before platform rule validation tightened) without resetting unrelated settings or changing active routing.
+    if base == nil, (perAppMode ?? "off") == "off", let existing = perAppProcesses, !existing.isEmpty {
+      let kept = existing.filter { rule in
+        guard let reply = try? Self.perAppDomainRequest([
+          "op": "validateSettings",
+          "platform": "macos",
+          "mode": "off",
+          "processes": [rule],
+          "targets": [:],
+          "xrayTunEnabled": xrayTunEnabled,
+          "socksPort": socksPort,
+          "httpPort": httpPort,
+          "httpInboundEnabled": httpInboundEnabled,
+        ]) else { return true }
+        return (reply["ok"] as? Bool) == true
+      }
+      if kept.count != existing.count {
+        let keptSet = Set(kept)
+        perAppProcesses = kept
+        perAppTargets = perAppTargets.filter { keptSet.contains($0.key) }
+      }
+    }
     includedRoutes = included
     excludedRoutes = excluded
     try validate(requireEffectiveRoutes: base != nil)
@@ -363,12 +386,6 @@ struct AppTunnelSettings: Codable, Equatable {
     }
     guard schemaVersion == 1,
           (1...168).contains(subscriptionAutoUpdateHours),
-          ["off", "bypass", "proxyOnly"].contains(perAppMode ?? "off"),
-          (perAppMode ?? "off") == "off" || (xrayTunEnabled && !(perAppProcesses ?? []).isEmpty),
-          (perAppProcesses ?? []).count <= 256,
-          (perAppProcesses ?? []).allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1024 &&
-            $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) &&
-            $0.rangeOfCharacter(from: .controlCharacters) == nil }),
           fragmentPackets == nil || fragmentPackets == "tlshello" || range(fragmentPackets!, 1, 65535),
           range(fragmentLength ?? "100-200", 1, 65535), range(fragmentInterval ?? "0-1", 0, 1000),
           (1...65_535).contains(socksPort), (1...65_535).contains(httpPort),
@@ -396,12 +413,23 @@ struct AppTunnelSettings: Codable, Equatable {
           !requireEffectiveRoutes || Self.hasEffectiveUserRoutes(
             included: includedRoutes.isEmpty ? ["0.0.0.0/0", "::/0"] : includedRoutes,
             excluded: effectiveExcludedRoutes
-          ),
-          perAppTargets.allSatisfy({ process, target in
-            (perAppProcesses ?? []).contains(process) && (["direct", "routing", "block"].contains(target) ||
-              target.hasPrefix("node:") && (6...133).contains(target.count) ||
-              target.hasPrefix("proxy:") && proxyPort(String(target.dropFirst(6))) != nil)
-          }) else {
+          ) else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    let perAppReply = try Self.perAppDomainRequest([
+      "op": "validateSettings",
+      "platform": "macos",
+      "mode": perAppMode ?? "off",
+      "processes": perAppProcesses ?? [],
+      "targets": perAppTargets,
+      "xrayTunEnabled": xrayTunEnabled,
+      "socksPort": socksPort,
+      "httpPort": httpPort,
+      "httpInboundEnabled": httpInboundEnabled,
+    ])
+    let perAppOK = (perAppReply["ok"] as? Bool) == true
+    let perAppCause = perAppReply["cause"] as? String
+    if !perAppOK && perAppCause != "ownPort" {
       throw RunnerTunnelError.invalidSettings
     }
     if let ref = inboundCredentialRef {
@@ -417,38 +445,52 @@ struct AppTunnelSettings: Codable, Equatable {
           encodedSettings.count <= Self.maxSettingsPayloadBytes else {
       throw RunnerTunnelError.invalidSettings
     }
-    var seen: Set<String> = []
-    let ownPortRules = (perAppProcesses ?? []).filter { process in
-      guard seen.insert(process).inserted,
-            let target = perAppTargets[process], target.hasPrefix("proxy:"),
-            let port = proxyPort(String(target.dropFirst(6))) else { return false }
-      return port == socksPort || (httpInboundEnabled && port == httpPort)
+    if !perAppOK {
+      guard let ownPortRules = perAppReply["ownPortRules"] as? [String], !ownPortRules.isEmpty else {
+        throw RunnerTunnelError.invalidSettings
+      }
+      throw RunnerTunnelError.perAppProxyOwnPort(ownPortRules)
     }
-    guard ownPortRules.isEmpty else { throw RunnerTunnelError.perAppProxyOwnPort(ownPortRules) }
   }
 
-  /// A per-app proxy's port when it is SOCKS5 or HTTP on this Mac without a login, else nil.
-  private func proxyPort(_ text: String) -> Int? {
-    guard let url = URLComponents(string: text), let scheme = url.scheme?.lowercased(),
-          ["socks", "socks5", "http"].contains(scheme),
-          let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
-          host.lowercased() == "localhost" || IPv4Address(host)?.isLoopback == true || IPv6Address(host)?.isLoopback == true,
-          // HTTP defaults to port 80; SOCKS has no default.
-          let port = url.port ?? (scheme == "http" ? 80 : nil), (1...65_535).contains(port),
-          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil, ["", "/"].contains(url.path)
-    else { return nil }
-    return port
+  /// Validates that a `perAppRouting` reply carries integer `schemaVersion == 1`.
+  static func validatePerAppSchemaVersion(_ reply: [String: Any]) throws {
+    guard let version = reply["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.intValue == 1,
+          version.doubleValue == 1.0 else {
+      throw RunnerTunnelError.invalidSettings
+    }
+  }
+
+  static func perAppDomainRequest(_ payload: [String: Any]) throws -> [String: Any] {
+    let reply: [String: Any]
+    do {
+      reply = try RoutingDomainDecoder.request("perAppRouting", payload: payload)
+    } catch {
+      throw RunnerTunnelError.invalidSettings
+    }
+    try validatePerAppSchemaVersion(reply)
+    return reply
   }
 
   /// These settings after a restore renumbered servers ([nodeIDs] from the old IDs to the new ones). A
   /// server target that did not come back follows the routing rules, as after a delete: with no target,
   /// Bypass would send its app around the VPN.
   func remappingPerAppServers(_ nodeIDs: [String: String]) -> AppTunnelSettings {
-    var result = self
-    result.perAppTargets = perAppTargets.mapValues { target in
-      guard target.hasPrefix("node:") else { return target }
-      return nodeIDs[String(target.dropFirst(5))].map { "node:" + $0 } ?? "routing"
+    guard !perAppTargets.isEmpty else { return self }
+    var payload: [String: Any] = [
+      "op": "remapTargets",
+      "targets": perAppTargets,
+      "nodeIdMap": nodeIDs,
+    ]
+    if let processes = perAppProcesses { payload["processes"] = processes }
+    guard let reply = try? Self.perAppDomainRequest(payload),
+          let updated = reply["targets"] as? [String: String] else {
+      preconditionFailure("perAppRouting remapTargets returned an invalid response")
     }
+    var result = self
+    result.perAppTargets = updated
     return result
   }
 
@@ -456,11 +498,18 @@ struct AppTunnelSettings: Codable, Equatable {
   /// the routing rules instead of pointing at a server that is no longer available.
   func routingPerAppServersInstead(_ nodeIDs: Set<String>) -> AppTunnelSettings {
     guard !nodeIDs.isEmpty, !perAppTargets.isEmpty else { return self }
-    var result = self
-    result.perAppTargets = perAppTargets.mapValues { target in
-      guard target.hasPrefix("node:"), nodeIDs.contains(String(target.dropFirst(5))) else { return target }
-      return "routing"
+    var payload: [String: Any] = [
+      "op": "deleteTargets",
+      "targets": perAppTargets,
+      "deletedNodeIds": Array(nodeIDs),
+    ]
+    if let processes = perAppProcesses { payload["processes"] = processes }
+    guard let reply = try? Self.perAppDomainRequest(payload),
+          let updated = reply["targets"] as? [String: String] else {
+      preconditionFailure("perAppRouting deleteTargets returned an invalid response")
     }
+    var result = self
+    result.perAppTargets = updated
     return result
   }
 
