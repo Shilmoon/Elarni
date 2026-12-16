@@ -624,6 +624,43 @@ class RepositoryTest {
             PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, recovered) { false })
         // Still preserved if per-app compilation remains blocked even after policy recovers.
         assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, recovered) { true })
+
+        // Recording a subsequent failed refresh MUST apply with refresh = true so an already-preserved
+        // live tunnel with empty selection never bypasses preservation and reaches engine.stop()!
+        val divergedNoSelection = Catalog(lostANoSelection.data.copy().put("subscriptions",
+            JSONArray(listOf(obj("id" to "sub-1", "name" to "S1", "url" to "https://s1.example/sub", "nodes" to JSONArray())))))
+        var recordedRefreshFlag: Boolean? = null
+        var preservedOnFailedRefresh: Boolean? = null
+        Repository.recordRefreshFailureToCatalog(
+            catalog = divergedNoSelection,
+            id = "sub-1",
+            code = "fetch_failed",
+            manual = false,
+            added = null,
+            markExistingFailed = { it.source("sub-1").put("status", "failed").put("refreshError", "fetch_failed") },
+            applyCatalog = { failed, refresh ->
+                recordedRefreshFlag = refresh
+                preservedOnFailedRefresh = PolicyRouting.shouldPreserveLiveTunnelOnRefresh(
+                    wasRunning = true, refresh = refresh, alreadyUsingPreviousConfig = true,
+                    before = divergedNoSelection, candidate = failed) { false }
+            },
+        )
+        assertEquals(true, recordedRefreshFlag)
+        assertEquals(true, preservedOnFailedRefresh)
+
+        // Same invariant when recording a failed new-import while an existing live tunnel is preserved.
+        var addedRefreshFlag: Boolean? = null
+        val keptAdded = Repository.recordRefreshFailureToCatalog(
+            catalog = divergedNoSelection,
+            id = "sub-new",
+            code = "fetch_failed",
+            manual = true,
+            added = obj("id" to "sub-new", "name" to "New", "url" to "https://new.example/sub", "nodes" to JSONArray()),
+            markAddedFailed = { true },
+            applyCatalog = { _, refresh -> addedRefreshFlag = refresh },
+        )
+        assertTrue(keptAdded)
+        assertEquals(true, addedRefreshFlag)
     }
 
     @Test fun productionRepositorySiblingStagingHandlesFull7MiBCatalogCrashRecoveryAndRollback() {

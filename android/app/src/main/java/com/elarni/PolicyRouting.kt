@@ -167,17 +167,81 @@ object PolicyRouting {
         return false
     }
 
+    private fun foldKey(s: String): String = buildString(s.length) {
+        for (ch in s) {
+            when (ch) {
+                '\u017f' -> append('s')
+                '\u212a' -> append('k')
+                '\u0130', '\u0131' -> append('i')
+                else -> append(ch.lowercaseChar())
+            }
+        }
+    }
+
+    private fun keyMatches(actual: String, expected: String): Boolean = foldKey(actual) == foldKey(expected)
+
+    private fun percentDecodeUtf8(value: String): String? {
+        val out = java.io.ByteArrayOutputStream(value.length)
+        var i = 0; val n = value.length
+        while (i < n) {
+            val ch = value[i]
+            if (ch == '%' && i + 2 < n) {
+                val hi = Character.digit(value[i + 1], 16)
+                val lo = Character.digit(value[i + 2], 16)
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            if (ch.code < 0x80) out.write(ch.code)
+            else out.write(ch.toString().toByteArray(Charsets.UTF_8))
+            i++
+        }
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        return runCatching { decoder.decode(java.nio.ByteBuffer.wrap(out.toByteArray())).toString() }.getOrNull()
+    }
+
+    private fun decodeBase64Utf8(raw: String): String? {
+        if (raw.isEmpty() || raw.length % 4 == 1) return null
+        val pad = if (raw.endsWith("=")) raw else raw + "=".repeat((4 - raw.length % 4) % 4)
+        val bytes = runCatching { java.util.Base64.getDecoder().decode(pad) }.getOrNull()
+            ?: runCatching { java.util.Base64.getUrlDecoder().decode(pad) }.getOrNull()
+            ?: return null
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        return runCatching { decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString() }.getOrNull()
+    }
+
+    private val routingLinkPrefixes = listOf("elarni://routing/", "happ://routing/", "incy://routing/", "://routing/")
+
+    private fun routingLinkCommand(trimmed: String): String? {
+        val prefix = routingLinkPrefixes.firstOrNull { trimmed.startsWith(it, ignoreCase = true) } ?: return null
+        return trimmed.substring(prefix.length)
+    }
+
     /** Detects raw text carrying forged capability keys, proxy/rule-providers, or disabled automatic Clash/elarni group types. */
     internal fun rawInputHasDisabledClashOrForgedCap(text: String, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY): Boolean {
-        val keys = scanJsonKeys(text)
-        if (keys.any { k -> forgedCapabilityKeys.any { it.equals(k, ignoreCase = true) } }) return true
-        val trimmed = text.trimStart()
-        if (policyGroupImportVersion == 0 && keys.any { it.equals("elarniGroups", ignoreCase = true) }) {
+        val payload = decodeRoutingPayloadJson(text)
+        val keys = scanJsonKeys(payload)
+        if (keys.any { k -> forgedCapabilityKeys.any { keyMatches(k, it) } }) return true
+        val trimmed = payload.trimStart()
+        if (policyGroupImportVersion == 0 && keys.any { keyMatches(it, "elarniGroups") }) {
             fun hasNonSelect(node: JSONObject): Boolean {
-                val groups = node.optJSONArray("elarniGroups") ?: return false
-                for (i in 0 until groups.length()) {
-                    val g = groups.optJSONObject(i) ?: return true
-                    if (g.string("type") != "select") return true
+                val iter = node.keys()
+                while (iter.hasNext()) {
+                    val k = iter.next()
+                    if (!keyMatches(k, "elarniGroups")) continue
+                    val groups = node.optJSONArray(k) ?: return true
+                    for (i in 0 until groups.length()) {
+                        val g = groups.optJSONObject(i) ?: return true
+                        val typeKey = g.keys().asSequence().firstOrNull { keyMatches(it, "type") }
+                        val typeVal = typeKey?.let { g.opt(it) as? String }
+                        if (typeVal != "select") return true
+                    }
                 }
                 return false
             }
@@ -191,7 +255,8 @@ object PolicyRouting {
             }
             if (bad) return true
         }
-        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+        val rawTrimmed = text.trimStart()
+        if (!rawTrimmed.startsWith("{") && !rawTrimmed.startsWith("[")) {
             if (Regex("(?mi)^(policyGroupImportVersion|allowBuiltinProbeSubstitution|elarniPolicy|policyManifest|proxy-providers|rule-providers)\\s*:").containsMatchIn(text)) {
                 return true
             }
@@ -205,7 +270,7 @@ object PolicyRouting {
         return false
     }
 
-    /** Scans JSON object keys in raw JSON text without collapsing duplicates or false-matching string values. */
+    /** Scans JSON object keys in raw JSON text, decoding standard and `\uXXXX` escapes without collapsing duplicates. */
     internal fun scanJsonKeys(text: String): Set<String> {
         val trimmed = text.trim()
         if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return emptySet()
@@ -216,7 +281,24 @@ object PolicyRouting {
                 val sb = StringBuilder(); i++
                 while (i < n) {
                     val c = trimmed[i++]
-                    if (c == '\\' && i < n) { sb.append(trimmed[i++]); continue }
+                    if (c == '\\' && i < n) {
+                        when (val esc = trimmed[i++]) {
+                            '"', '\\', '/' -> sb.append(esc)
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> {
+                                if (i + 4 <= n) {
+                                    val code = trimmed.substring(i, i + 4).toIntOrNull(16)
+                                    if (code != null) { sb.append(code.toChar()); i += 4 } else sb.append('u')
+                                } else sb.append('u')
+                            }
+                            else -> sb.append(esc)
+                        }
+                        continue
+                    }
                     if (c == '"') break
                     sb.append(c)
                 }
@@ -229,31 +311,41 @@ object PolicyRouting {
     }
 
     internal fun isRoutingLink(text: String): Boolean {
-        val trimmed = text.trim()
-        return listOf("elarni://routing/add/", "happ://routing/add/", "incy://routing/add/").any { trimmed.startsWith(it, ignoreCase = true) }
+        val cmd = routingLinkCommand(text.trim()) ?: return false
+        return listOf("add/", "onadd/", "add?data=", "onadd?data=").any { cmd.startsWith(it, ignoreCase = true) }
     }
 
-    private fun decodeRoutingLinkJsonIfApplicable(text: String): String {
+    /** Extracts JSON from routing links (`add/`, `onadd/`, `add?data=`, `onadd?data=` across all schemes), raw JSON, or bare Base64 (matching Rust `routing.rs:517–555`). */
+    internal fun decodeRoutingPayloadJson(text: String): String {
         val trimmed = text.trim()
-        val prefix = listOf("elarni://routing/add/", "happ://routing/add/", "incy://routing/add/").firstOrNull { trimmed.startsWith(it, ignoreCase = true) }
-            ?: return trimmed
-        val raw = trimmed.substring(prefix.length).substringBefore('?').substringBefore('#')
-        if (raw.isEmpty()) return trimmed
-        val padded = raw.replace('-', '+').replace('_', '/').let { s -> s + "=".repeat((4 - s.length % 4) % 4) }
-        return runCatching { String(java.util.Base64.getDecoder().decode(padded), Charsets.UTF_8) }.getOrDefault(trimmed)
+        val cmd = routingLinkCommand(trimmed)
+        if (cmd != null) {
+            val decoded = when {
+                cmd.startsWith("add/", ignoreCase = true) -> decodeBase64Utf8(cmd.substring(4))
+                cmd.startsWith("onadd/", ignoreCase = true) -> decodeBase64Utf8(cmd.substring(6))
+                cmd.startsWith("add?data=", ignoreCase = true) -> percentDecodeUtf8(cmd.substring(9))?.let(::decodeBase64Utf8)
+                cmd.startsWith("onadd?data=", ignoreCase = true) -> percentDecodeUtf8(cmd.substring(11))?.let(::decodeBase64Utf8)
+                else -> null
+            }
+            return decoded ?: trimmed
+        }
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) return trimmed
+        val bare = decodeBase64Utf8(trimmed)?.trim()
+        if (bare != null && (bare.startsWith("{") || bare.startsWith("["))) return bare
+        return trimmed
     }
 
     /**
-     * Rejects mixed Xray/Happ JSON or routing links carrying `elarniGroups` or forged capability keys
+     * Rejects mixed Xray/Happ JSON, bare Base64, or routing links carrying `elarniGroups` or forged capability keys
      * before `decodeRouting` (which ignores unknown fields) can silently accept them.
      */
     fun rejectUntrustedRoutingInput(text: String, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY) {
-        val payload = decodeRoutingLinkJsonIfApplicable(text)
+        val payload = decodeRoutingPayloadJson(text)
         val keys = scanJsonKeys(payload)
         if (keys.isEmpty()) return
-        val hasForged = keys.any { k -> forgedCapabilityKeys.any { it.equals(k, ignoreCase = true) } }
-        val hasElarniGroups = keys.any { it.equals("elarniGroups", ignoreCase = true) }
-        val hasClientOutbounds = keys.any { it.equals("outbounds", ignoreCase = true) }
+        val hasForged = keys.any { k -> forgedCapabilityKeys.any { keyMatches(k, it) } }
+        val hasElarniGroups = keys.any { keyMatches(it, "elarniGroups") }
+        val hasClientOutbounds = keys.any { keyMatches(it, "outbounds") }
         if (hasForged || hasElarniGroups) {
             throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("untrusted_routing_forged_or_groups"))
         }
@@ -262,11 +354,11 @@ object PolicyRouting {
         }
     }
 
-    /** Returns true when raw pasted text looks like a client Xray config rather than a Happ routing profile. */
+    /** Returns true when raw JSON, bare Base64, or routing link payload looks like a client Xray config or carries forbidden keys rather than a clean Happ routing profile. */
     fun looksLikeClientProfileJson(text: String): Boolean {
-        val keys = scanJsonKeys(text)
-        return keys.any { it.equals("outbounds", ignoreCase = true) || it.equals("elarniGroups", ignoreCase = true) ||
-            forgedCapabilityKeys.any { f -> f.equals(it, ignoreCase = true) } }
+        val keys = scanJsonKeys(decodeRoutingPayloadJson(text))
+        return keys.any { keyMatches(it, "outbounds") || keyMatches(it, "elarniGroups") ||
+            forgedCapabilityKeys.any { f -> keyMatches(it, f) } }
     }
 
     internal fun decodeLibXray(method: String, raw: String): JSONObject {
@@ -499,76 +591,79 @@ object PolicyRouting {
     )
 
     internal fun goRegexpValid(pattern: String): Boolean {
-        val chars = pattern.toCharArray()
+        val cps = pattern.codePoints().toArray()
+        if (cps.any { it in 0xD800..0xDFFF }) return false
+        fun slice(from: Int, to: Int): String = String(cps, from, to - from)
+        fun isOct(c: Int) = c in '0'.code..'7'.code
+        fun isDec(c: Int) = c in '0'.code..'9'.code
+        fun isHex(c: Int) = c in '0'.code..'9'.code || c in 'a'.code..'f'.code || c in 'A'.code..'F'.code
+        fun isAsciiAlphaNum(c: Int) = c in 'a'.code..'z'.code || c in 'A'.code..'Z'.code || c in '0'.code..'9'.code
         fun escape(i: Int, inClass: Boolean): Pair<Int, Int?>? {
-            if (i >= chars.size) return null
-            val c = chars[i]
+            if (i >= cps.size) return null
+            val c = cps[i]
             return when {
-                (c == 'A' || c == 'z' || c == 'b' || c == 'B') && !inClass -> (i + 1) to null
-                c == 'd' || c == 'D' || c == 's' || c == 'S' || c == 'w' || c == 'W' -> (i + 1) to null
-                c == 'p' || c == 'P' -> {
-                    if (i + 1 >= chars.size) return null
-                    if (chars[i + 1] == '{') {
-                        val end = (i + 2 until chars.size).firstOrNull { chars[it] == '}' } ?: return null
-                        val name = String(chars, i + 2, end - (i + 2)).removePrefix("^")
+                (c == 'A'.code || c == 'z'.code || c == 'b'.code || c == 'B'.code) && !inClass -> (i + 1) to null
+                c == 'd'.code || c == 'D'.code || c == 's'.code || c == 'S'.code || c == 'w'.code || c == 'W'.code -> (i + 1) to null
+                c == 'p'.code || c == 'P'.code -> {
+                    if (i + 1 >= cps.size) return null
+                    if (cps[i + 1] == '{'.code) {
+                        val end = (i + 2 until cps.size).firstOrNull { cps[it] == '}'.code } ?: return null
+                        val name = slice(i + 2, end).removePrefix("^")
                         if (name.isEmpty()) null else (end + 1) to null
                     } else (i + 2) to null
                 }
-                c in '1'..'7' && (i + 1 >= chars.size || chars[i + 1] !in '0'..'7') -> null
-                c in '0'..'7' -> {
+                c in '1'.code..'7'.code && (i + 1 >= cps.size || !isOct(cps[i + 1])) -> null
+                isOct(c) -> {
                     var end = i + 1
-                    while (end < i + 3 && end < chars.size && chars[end] in '0'..'7') end++
-                    val v = String(chars, i, end - i).toIntOrNull(8) ?: return null
+                    while (end < i + 3 && end < cps.size && isOct(cps[end])) end++
+                    val v = slice(i, end).toIntOrNull(8) ?: return null
                     end to v
                 }
-                c == 'x' && i + 1 < chars.size && chars[i + 1] == '{' -> {
-                    val end = (i + 2 until chars.size).firstOrNull { chars[it] == '}' } ?: return null
-                    val digits = String(chars, i + 2, end - (i + 2))
-                    if (digits.isEmpty() || !digits.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
-                    val v = digits.toIntOrNull(16)?.takeIf { it <= 0x10FFFF } ?: return null
+                c == 'x'.code && i + 1 < cps.size && cps[i + 1] == '{'.code -> {
+                    val end = (i + 2 until cps.size).firstOrNull { cps[it] == '}'.code } ?: return null
+                    if (end == i + 2 || !(i + 2 until end).all { isHex(cps[it]) }) return null
+                    val v = slice(i + 2, end).toIntOrNull(16)?.takeIf { it <= 0x10FFFF } ?: return null
                     (end + 1) to v
                 }
-                c == 'x' -> {
-                    if (i + 2 >= chars.size) return null
-                    val digits = String(chars, i + 1, 2)
-                    if (!digits.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
-                    (i + 3) to digits.toInt(16)
+                c == 'x'.code -> {
+                    if (i + 2 >= cps.size || !isHex(cps[i + 1]) || !isHex(cps[i + 2])) return null
+                    (i + 3) to slice(i + 1, i + 3).toInt(16)
                 }
-                c == 'a' -> (i + 1) to 7; c == 'f' -> (i + 1) to 12; c == 'n' -> (i + 1) to 10
-                c == 'r' -> (i + 1) to 13; c == 't' -> (i + 1) to 9; c == 'v' -> (i + 1) to 11
-                c.code < 128 && !c.isLetterOrDigit() -> (i + 1) to c.code
+                c == 'a'.code -> (i + 1) to 7; c == 'f'.code -> (i + 1) to 12; c == 'n'.code -> (i + 1) to 10
+                c == 'r'.code -> (i + 1) to 13; c == 't'.code -> (i + 1) to 9; c == 'v'.code -> (i + 1) to 11
+                c < 128 && !isAsciiAlphaNum(c) -> (i + 1) to c
                 else -> null
             }
         }
         fun classChar(i: Int): Pair<Int, Int>? {
-            if (i >= chars.size) return null
-            return if (chars[i] == '\\') {
+            if (i >= cps.size) return null
+            return if (cps[i] == '\\'.code) {
                 val (next, value) = escape(i + 1, true) ?: return null
                 value?.let { next to it }
-            } else (i + 1) to chars[i].code
+            } else (i + 1) to cps[i]
         }
         fun parseClass(start: Int): Int? {
             var i = start
-            if (i < chars.size && chars[i] == '^') i++
+            if (i < cps.size && cps[i] == '^'.code) i++
             var first = true
-            while (i < chars.size) {
-                val c = chars[i]
-                if (c == ']' && !first) return i + 1
+            while (i < cps.size) {
+                val c = cps[i]
+                if (c == ']'.code && !first) return i + 1
                 first = false
-                if (c == '[' && i + 1 < chars.size && chars[i + 1] == ':') {
-                    val end = (i + 2 until chars.size - 1).firstOrNull { chars[it] == ':' && chars[it + 1] == ']' }
+                if (c == '['.code && i + 1 < cps.size && cps[i + 1] == ':'.code) {
+                    val end = (i + 2 until cps.size - 1).firstOrNull { cps[it] == ':'.code && cps[it + 1] == ']'.code }
                     if (end != null) {
-                        val name = String(chars, i + 2, end - (i + 2)).removePrefix("^")
+                        val name = slice(i + 2, end).removePrefix("^")
                         if (name !in posixClasses) return null
                         i = end + 2; continue
                     }
                 }
-                if (c == '\\' && i + 1 < chars.size && chars[i + 1] in "dDsSwWpP") {
+                if (c == '\\'.code && i + 1 < cps.size && cps[i + 1] in intArrayOf('d'.code, 'D'.code, 's'.code, 'S'.code, 'w'.code, 'W'.code, 'p'.code, 'P'.code)) {
                     i = escape(i + 1, true)?.first ?: return null; continue
                 }
                 val (next, low) = classChar(i) ?: return null
                 i = next
-                if (i < chars.size && chars[i] == '-' && i + 1 < chars.size && chars[i + 1] != ']') {
+                if (i < cps.size && cps[i] == '-'.code && i + 1 < cps.size && cps[i + 1] != ']'.code) {
                     val (next2, high) = classChar(i + 1) ?: return null
                     if (high < low) return null
                     i = next2
@@ -579,21 +674,20 @@ object PolicyRouting {
         fun groupFlags(start: Int): Pair<Int, Boolean>? {
             var i = start
             val named = when {
-                i + 1 < chars.size && chars[i] == 'P' && chars[i + 1] == '<' -> i + 2
-                i < chars.size && chars[i] == '<' -> i + 1
+                i + 1 < cps.size && cps[i] == 'P'.code && cps[i + 1] == '<'.code -> i + 2
+                i < cps.size && cps[i] == '<'.code -> i + 1
                 else -> -1
             }
             if (named >= 0) {
-                val end = (named until chars.size).firstOrNull { chars[it] == '>' } ?: return null
-                val name = String(chars, named, end - named)
-                return if (name.isNotEmpty() && name.all { it == '_' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }) (end + 1) to true else null
+                val end = (named until cps.size).firstOrNull { cps[it] == '>'.code } ?: return null
+                return if (end > named && (named until end).all { cps[it] == '_'.code || isAsciiAlphaNum(cps[it]) }) (end + 1) to true else null
             }
             var negated = false; var flagSinceSign = false
-            while (i < chars.size) {
-                when (val ch = chars[i]) {
-                    'i', 'm', 's', 'U' -> flagSinceSign = true
-                    '-' -> if (!negated) { negated = true; flagSinceSign = false } else return null
-                    ':', ')' -> return if (!negated || flagSinceSign) (i + 1) to (ch == ':') else null
+            while (i < cps.size) {
+                when (val ch = cps[i]) {
+                    'i'.code, 'm'.code, 's'.code, 'U'.code -> flagSinceSign = true
+                    '-'.code -> if (!negated) { negated = true; flagSinceSign = false } else return null
+                    ':'.code, ')'.code -> return if (!negated || flagSinceSign) (i + 1) to (ch == ':'.code) else null
                     else -> return null
                 }
                 i++
@@ -604,44 +698,44 @@ object PolicyRouting {
             var i = start
             fun readNum(): Long? {
                 val s = i
-                while (i < chars.size && chars[i] in '0'..'9') i++
-                return if (i > s) String(chars, s, i - s).toLongOrNull() ?: Long.MAX_VALUE else null
+                while (i < cps.size && isDec(cps[i])) i++
+                return if (i > s) slice(s, i).toLongOrNull() ?: Long.MAX_VALUE else null
             }
             val min = readNum() ?: return true to null
-            val max = if (i < chars.size && chars[i] == ',') {
+            val max = if (i < cps.size && cps[i] == ','.code) {
                 i++
-                if (i < chars.size && chars[i] == '}') null else readNum() ?: return true to null
+                if (i < cps.size && cps[i] == '}'.code) null else readNum() ?: return true to null
             } else min
-            if (i >= chars.size || chars[i] != '}') return true to null
+            if (i >= cps.size || cps[i] != '}'.code) return true to null
             if (min > 1000L || (max != null && (max > 1000L || max < min))) return false to null
             return true to (i + 1)
         }
         var depth = 0; var last = 0 // 0=Nothing, 1=Operand, 2=Repeat, 3=Lazy
         var i = 0
-        while (i < chars.size) {
-            when (chars[i]) {
-                '\\' -> if (i + 1 < chars.size && chars[i + 1] == 'Q') {
+        while (i < cps.size) {
+            when (cps[i]) {
+                '\\'.code -> if (i + 1 < cps.size && cps[i + 1] == 'Q'.code) {
                     val restStart = i + 2
-                    val end = (restStart until chars.size - 1).firstOrNull { chars[it] == '\\' && chars[it + 1] == 'E' } ?: chars.size
+                    val end = (restStart until cps.size - 1).firstOrNull { cps[it] == '\\'.code && cps[it + 1] == 'E'.code } ?: cps.size
                     if (end > restStart) last = 1
-                    i = if (end < chars.size) end + 2 else chars.size
+                    i = if (end < cps.size) end + 2 else cps.size
                     continue
                 } else {
                     i = escape(i + 1, false)?.first ?: return false
                     last = 1; continue
                 }
-                '[' -> { i = parseClass(i + 1) ?: return false; last = 1; continue }
-                '(' -> if (i + 1 < chars.size && chars[i + 1] == '?') {
+                '['.code -> { i = parseClass(i + 1) ?: return false; last = 1; continue }
+                '('.code -> if (i + 1 < cps.size && cps[i + 1] == '?'.code) {
                     val (next, opens) = groupFlags(i + 2) ?: return false
                     if (opens) depth++
                     last = 0; i = next; continue
                 } else { depth++; last = 0 }
-                ')' -> { if (depth == 0) return false; depth--; last = 1 }
-                '|' -> last = 0
-                '*', '+', '?' -> {
-                    last = if (last == 1) 2 else if (last == 2 && chars[i] == '?') 3 else return false
+                ')'.code -> { if (depth == 0) return false; depth--; last = 1 }
+                '|'.code -> last = 0
+                '*'.code, '+'.code, '?'.code -> {
+                    last = if (last == 1) 2 else if (last == 2 && cps[i] == '?'.code) 3 else return false
                 }
-                '{' -> {
+                '{'.code -> {
                     val (ok, next) = counted(i + 1)
                     if (!ok) return false
                     if (next != null) {
@@ -662,11 +756,49 @@ object PolicyRouting {
         return parts.all { p -> p.length in 1..3 && p.all { it in '0'..'9' } && (p.length == 1 || p[0] != '0') && p.toInt() in 0..255 }
     }
 
+    /** Strict RFC 4291 IPv6 check matching Rust `std::net::Ipv6Addr::from_str` (rejects leading-zero IPv4 tails, >4-digit hex groups, invalid `::`). */
+    private fun validStrictIpv6(host: String): Boolean {
+        if (':' !in host || !Regex("^[0-9a-fA-F:.]+$").matches(host) || ":::" in host) return false
+        fun isHexGroup(g: String) = g.length in 1..4 && g.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        fun countSlots(groups: List<String>, allowTrailingIpv4: Boolean): Int {
+            var slots = 0
+            for (idx in groups.indices) {
+                val g = groups[idx]
+                if (g.isEmpty()) return -1
+                if ('.' in g) {
+                    if (!allowTrailingIpv4 || idx != groups.lastIndex || !validStrictIpv4(g)) return -1
+                    slots += 2
+                } else {
+                    if (!isHexGroup(g)) return -1
+                    slots += 1
+                }
+            }
+            return slots
+        }
+        val firstDouble = host.indexOf("::")
+        if (firstDouble < 0) {
+            return countSlots(host.split(':'), allowTrailingIpv4 = true) == 8
+        }
+        if (host.indexOf("::", firstDouble + 2) >= 0) return false
+        val left = host.substring(0, firstDouble)
+        val right = host.substring(firstDouble + 2)
+        val leftSlots = if (left.isEmpty()) 0 else countSlots(left.split(':'), allowTrailingIpv4 = false)
+        if (leftSlots < 0) return false
+        val rightSlots = if (right.isEmpty()) 0 else countSlots(right.split(':'), allowTrailingIpv4 = true)
+        if (rightSlots < 0) return false
+        return leftSlots + rightSlots <= 7
+    }
+
     /** Closed domain/IP matcher check matching native/elarni-domain/src/policy.rs (`validate_domain_matcher` / `validate_ip_matcher`). */
     internal fun validMatcher(text: String, isIp: Boolean): Boolean {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.isEmpty() || bytes.size > MAX_POLICY_MATCHER_BYTES || text.any { it.isWhitespace() || it.isISOControl() }) return false
         val bare = text.trimStart('!')
+        if (bare.startsWith("dotless:")) {
+            val sub = bare.removePrefix("dotless:")
+            if ('.' in sub || !goRegexpValid("^[^.]*$sub[^.]*$")) return false
+            if (!isIp && text.startsWith("dotless:")) return true
+        }
         val geoCode = when {
             bare.startsWith("geoip:") -> bare.removePrefix("geoip:")
             bare.startsWith("geosite:") -> bare.removePrefix("geosite:")
@@ -689,10 +821,6 @@ object PolicyRouting {
                 val pattern = text.removePrefix("regexp:")
                 return pattern.isNotEmpty() && goRegexpValid(pattern)
             }
-            if (text.startsWith("dotless:")) {
-                val sub = text.removePrefix("dotless:")
-                return '.' !in sub && goRegexpValid("^[^.]*$sub[^.]*$")
-            }
             if (text.startsWith("domain:")) {
                 if (text.removePrefix("domain:").trimStart('.').isEmpty()) return false
             } else if (text.startsWith("full:")) {
@@ -714,7 +842,7 @@ object PolicyRouting {
             if (!validStrictIpv4(host)) return false
             true
         } else {
-            if (!Regex("^[0-9a-fA-F:.]+$").matches(host)) return false
+            if (!validStrictIpv6(host)) return false
             val inet = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
             inet is Inet4Address // Java returns Inet4Address for IPv4-mapped IPv6 ::ffff:a.b.c.d, matching Xray/Rust!
         }
@@ -1038,18 +1166,21 @@ object PolicyRouting {
                     builtinByAction[action].orEmpty().forEachIndexed { bi, legacy ->
                         val d = legacy.optJSONArray("domains") ?: JSONArray(); val ip = legacy.optJSONArray("ips") ?: JSONArray()
                         if (d.length() > 0 || ip.length() > 0) effectiveRules.put(obj("id" to "builtin-$action-$bi",
-                            "target" to obj("kind" to action), "domains" to d, "ips" to ip, "origin" to obj("kind" to "builtin", "action" to action)))
+                            "target" to obj("kind" to action), "domains" to d, "ips" to ip, "origin" to obj("kind" to "builtin", "action" to action, "index" to idx)))
                     }
                 }
                 "custom" -> effectiveRules.put(obj("id" to rule.getString("id"), "target" to resolveTarget(rule.getJSONObject("target")),
                     "domains" to (rule.optJSONArray("domains") ?: JSONArray()), "ips" to (rule.optJSONArray("ips") ?: JSONArray()),
                     "origin" to obj("kind" to "custom", "index" to idx)))
                 "managed" -> {
-                    val sid = rule.getString("sourceId"); val t = resolveTarget(rule.getJSONObject("target"))
-                    if (!lists.has(sid)) missingManaged.add(sid)
-                    else (lists.optJSONArray(sid) ?: JSONArray()).takeIf { it.length() > 0 }?.let { d ->
+                    val sid = rule.getString("sourceId")
+                    if (!lists.has(sid)) {
+                        resolveTarget(rule.getJSONObject("target"))
+                        missingManaged.add(sid)
+                    } else (lists.optJSONArray(sid) ?: JSONArray()).takeIf { it.length() > 0 }?.let { d ->
+                        val t = resolveTarget(rule.getJSONObject("target"))
                         effectiveRules.put(obj("id" to "managed-$sid", "target" to t, "domains" to d, "ips" to JSONArray(),
-                            "origin" to obj("kind" to "managed", "sourceId" to sid)))
+                            "origin" to obj("kind" to "managed", "sourceId" to sid, "index" to idx)))
                     }
                 }
             }
@@ -1057,7 +1188,7 @@ object PolicyRouting {
         val routeModelV2 = obj("version" to ROUTE_MODEL_V2_VERSION, "rules" to effectiveRules,
             "fallbackAction" to if (profile.string("GlobalProxy", "true") == "false") "direct" else "proxy",
             "domainStrategy" to profile.string("DomainStrategy", "IPIfNonMatch")).apply {
-            listOf("dnsServers", "dnsPolicy", "dnsHosts", "fakeDns").forEach { k -> if (legacyModel.has(k) && !legacyModel.isNull(k)) put(k, legacyModel.get(k)) }
+            listOf("dnsServers", "dnsPolicy", "staticHosts", "fakeDns").forEach { k -> if (legacyModel.has(k) && !legacyModel.isNull(k)) put(k, legacyModel.get(k)) }
         }
         val runtimeServers = JSONArray(); val depEntries = JSONArray()
         serverSlots.forEachIndexed { slot, ref ->
@@ -1135,9 +1266,16 @@ object PolicyRouting {
         val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(route.getJSONObject("profile"))
         val groupsById = catalog.policyGroups.associateBy { it.string("id") }
         val nodesByRef = catalogNodeIndex(catalog)
-        val directServers = LinkedHashSet<Pair<String, String>>()
+        val lists = route.mapObject("lists")
+        val directServers = mutableListOf<Pair<String, String>>()
         val reachableGroupIds = LinkedHashSet<String>()
         policy.objects("rules").forEach { rule ->
+            // Match Rust `policy_budget.rs:1563–1570`: verified empty managed lists emit zero effective rules
+            // and are NOT counted as reachable; unfetched/missing lists remain conservatively counted.
+            if (rule.string("kind") == "managed") {
+                val sid = rule.string("sourceId")
+                if (lists.has(sid) && (lists.optJSONArray(sid)?.length() ?: -1) == 0) return@forEach
+            }
             val t = rule.optJSONObject("target") ?: return@forEach
             when (t.string("kind")) {
                 "server" -> t.optJSONObject("server")?.let { s -> directServers.add(s.getString("subscriptionId") to s.getString("nodeId")) }
@@ -1220,6 +1358,7 @@ object PolicyRouting {
         catalog: Catalog,
         existingBindings: List<JSONObject> = catalog.policyBindings,
         pruneAbsentGroupIds: Set<String> = emptySet(),
+        pruneMemberKeys: Set<String> = emptySet(),
         digestOf: (JSONObject) -> Pair<String, String> = { cfg -> nodeIdentityDigest(cfg) to stableNodeIdentityDigest(cfg) },
     ): List<JSONObject> {
         fun keyOf(loc: JSONObject) = when (loc.string("kind")) {
@@ -1271,12 +1410,12 @@ object PolicyRouting {
                 }
             }
         }
-        // Only preserve absent group-member repair bindings for groups NOT explicitly edited/pruned by the user.
+        // Only preserve absent group-member repair bindings for groups/members NOT explicitly pruned by the user.
         existing.forEach { (k, prior) ->
             if (k !in out) {
                 val loc = prior.getJSONObject("locator")
                 val gid = loc.string("groupId")
-                if (loc.string("kind") == "groupMember" && gid in groupIds && gid !in pruneAbsentGroupIds) {
+                if (loc.string("kind") == "groupMember" && gid in groupIds && gid !in pruneAbsentGroupIds && k !in pruneMemberKeys) {
                     out[k] = prior.copy()
                 }
             }

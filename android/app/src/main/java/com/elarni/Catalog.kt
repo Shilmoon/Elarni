@@ -1017,10 +1017,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             staged.putPolicyGroup(clean.copy())
             PolicyRouting.evaluateCatalogBudgets(staged, referencingRoutes, domain = domain)
         }
+        val oldGroup = policyGroups.firstOrNull { it.string("id") == gid }
+        val oldMemberIds = oldGroup?.objects("members")?.mapTo(HashSet()) { it.string("id") }.orEmpty()
+        val newMemberIds = clean.objects("members").mapTo(HashSet()) { it.string("id") }
+        val removedMemberKeys = (oldMemberIds - newMemberIds).mapTo(HashSet()) { "g:$gid:$it" }
         ensureV2()
         putPolicyGroup(clean)
-        // Intentionally edited group: prune removed member bindings so next reconciliation never resurrects them.
-        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneAbsentGroupIds = setOf(gid))))
+        // Prune ONLY members explicitly removed in this edit; preserve absent repair bindings for untouched missing members.
+        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneMemberKeys = removedMemberKeys)))
     }
 
     /** Deletes a catalog-level [PolicyGroup], refusing if referenced by any route policy (enabled or disabled). */
@@ -1053,6 +1057,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         staged.ensureV2()
         stagedRoute.put("profile", profile).put("policy", clean).put("edited", true)
         staged.rebuildRouteModel(stagedRoute, domain)
+        staged.pruneUnreferencedEmptyGroups()
         PolicyRouting.evaluateCatalogBudgets(staged, setOf(routeId), domain = domain)
         ensureV2()
         val route = route(routeId)
@@ -1060,6 +1065,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             .put("policy", stagedRoute.getJSONObject("policy").copy())
             .put("routeModel", stagedRoute.getJSONObject("routeModel").copy())
             .put("edited", true)
+        pruneUnreferencedEmptyGroups()
         data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
     }
 
@@ -1115,6 +1121,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         // 1. Update policyGroups first.
         val blockedGroups = HashSet<String>()
         val touchedGroupIds = HashSet<String>()
+        val removedMemberKeys = HashSet<String>()
         val updatedGroups = mutableListOf<JSONObject>()
         policyGroups.forEach { rawGroup ->
             val group = rawGroup.copy()
@@ -1140,6 +1147,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                     if (replacementRef != null && seenServers.add(replacementRef)) {
                         newMembers.add(obj("id" to mid, "server" to obj("subscriptionId" to replacementRef.first, "nodeId" to replacementRef.second)))
                         replacementMemberId = mid
+                    } else {
+                        removedMemberKeys.add("g:$gid:$mid")
                     }
                 }
             }
@@ -1203,8 +1212,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (mode == "replace" && touchedRouteIds.isNotEmpty()) {
             PolicyRouting.evaluateCatalogBudgets(this, touchedRouteIds, domain = domain)
         }
-        val pruneGroups = if (mode == "repair") emptySet() else touchedGroupIds
-        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneAbsentGroupIds = pruneGroups)))
+        val pruneMembers = if (mode == "repair") emptySet() else removedMemberKeys
+        data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this, pruneMemberKeys = pruneMembers)))
         pruneUnreferencedEmptyGroups()
         return true
     }
@@ -1230,6 +1239,19 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val copiedRoute = route(copyId)
         if (provenance.isNotEmpty()) copiedRoute.put("derivedFromSubscriptionIds", JSONArray(provenance))
         if (restricted) copiedRoute.put("hideURL", true)
+        val retainedLists = JSONObject()
+        val retainedRevs = JSONObject()
+        val origLists = original.mapObject("lists")
+        val origRevs = original.mapObject("listRevisions")
+        copiedRoute.getJSONObject("profile").objects("ManagedSources").forEach { src ->
+            val sid = src.string("id")
+            if (origLists.has(sid)) {
+                origLists.optJSONArray(sid)?.let { arr -> retainedLists.put(sid, JSONArray(arr.toString())) }
+                origRevs.optJSONObject(sid)?.let { rev -> retainedRevs.put(sid, rev.copy()) }
+            }
+        }
+        copiedRoute.put("lists", retainedLists)
+        if (retainedRevs.length() > 0) copiedRoute.put("listRevisions", retainedRevs) else copiedRoute.remove("listRevisions")
         original.optJSONObject("policy")?.let { srcPolicy ->
             val copiedPolicy = srcPolicy.copy()
             copiedPolicy.objects("rules").forEach { rule ->
@@ -1237,10 +1259,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             }
             PolicyRouting.syncProfileWithPolicy(copiedRoute.getJSONObject("profile"), copiedPolicy)
             copiedRoute.put("policy", copiedPolicy)
-            rebuildRouteModel(copiedRoute, domain)
             ensureV2()
             data.put("policyBindings", JSONArray(PolicyRouting.collectTrackedBindings(this)))
         }
+        rebuildRouteModel(copiedRoute, domain)
         return copyId
     }
 

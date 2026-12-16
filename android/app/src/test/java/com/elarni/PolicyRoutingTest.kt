@@ -1132,21 +1132,28 @@ class PolicyRoutingTest {
             "https://example.com", "http://example.com/a", "example.com/path", "foo\\bar",
             "geoip:us", "ext-ip:geoip.dat:us", "domain:", "domain:...", "full:", "keyword:",
             "regexp:", "regexp:[unclosed", "regexp:(?=lookahead)", "regexp:a{2,1}", "regexp:a{1001}",
-            "dotless:a.b", "geosite:", "geosite:@cn", "ext:../evil.dat:ads", "bad host",
+            "regexp:[\uD83D\uDE00-\uFF3A]", "dotless:a.b", "!dotless:a.b", "!dotless:(unclosed",
+            "geosite:", "geosite:@cn", "ext:../evil.dat:ads", "bad host",
         )
         for (d in rejectedDomains) assertFalse("Domain must be rejected: $d", PolicyRouting.validMatcher(d, isIp = false))
 
         val acceptedDomains = listOf(
             "example.com", "domain:example.com", "full:sub.example.com", "keyword:video",
-            "regexp:^foo\\.bar$", "dotless:localhost", "geosite:netflix", "geosite:google@cn",
-            "ext:custom.dat:ads", "!geosite:cn",
+            "regexp:^foo\\.bar$", "regexp:[\\x{1F600}-\uD83D\uDE00]", "dotless:localhost", "!dotless:localhost",
+            "geosite:netflix", "geosite:google@cn", "ext:custom.dat:ads", "!geosite:cn",
         )
         for (d in acceptedDomains) assertTrue("Domain must be accepted: $d", PolicyRouting.validMatcher(d, isIp = false))
 
-        val rejectedIps = listOf("1.2.3.4/+24", "1.2.3.4/33", "127.1", "01.2.3.4", "not-an-ip", "geosite:cn", "2001:db8::/129")
+        val rejectedIps = listOf(
+            "1.2.3.4/+24", "1.2.3.4/33", "127.1", "01.2.3.4", "not-an-ip", "geosite:cn", "2001:db8::/129",
+            "::ffff:192.000.2.1/32", "::ffff:192.0.2.1/33", "00001::1", "1:2:3:4:5:6:7::8", "192.0.2.1::",
+        )
         for (ip in rejectedIps) assertFalse("IP must be rejected: $ip", PolicyRouting.validMatcher(ip, isIp = true))
 
-        val acceptedIps = listOf("192.0.2.0/24", "10.0.0.1", "2001:db8::/32", "::ffff:192.0.2.1/32", "geoip:private", "!geoip:cn", "ext-ip:geoip.dat:us")
+        val acceptedIps = listOf(
+            "192.0.2.0/24", "10.0.0.1", "2001:db8::/32", "::ffff:192.0.2.1/32", "::ffff:c000:0201/32",
+            "1:2:3:4:5:6:7::", "geoip:private", "!geoip:cn", "ext-ip:geoip.dat:us",
+        )
         for (ip in acceptedIps) assertTrue("IP must be accepted: $ip", PolicyRouting.validMatcher(ip, isIp = true))
     }
 
@@ -1210,5 +1217,185 @@ class PolicyRoutingTest {
         cat2.resetRouting("r1", preview = false, domain = ::strictPolicyDomain)
         assertTrue(cat2.policyGroups.isEmpty())
         PolicyRouting.validateCatalogV2(cat2)
+
+        // Updating the sole route policy to remove the last reference to an empty blocked group ALSO prunes it cleanly!
+        val cat3 = sampleCatalog(version = 2, revision = 1L,
+            routes = listOf(sampleRoute("r1", policy = groupPolicy("g-empty-ref"))),
+            policyGroups = listOf(obj("id" to "g-empty-ref", "name" to "Empty", "strategy" to "select",
+                "members" to JSONArray(), "blockedReason" to "missing")))
+        PolicyRouting.validateCatalogV2(cat3)
+        val noGroupPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("geosite:youtube")), "target" to obj("kind" to "block")),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        cat3.updateRoutingPolicy("r1", noGroupPolicy, domain = ::strictPolicyDomain)
+        assertTrue("updateRoutingPolicy must prune newly unreferenced empty group", cat3.policyGroups.isEmpty())
+        PolicyRouting.validateCatalogV2(cat3)
+    }
+
+    @Test fun mixedQueryLinksBareBase64AndUnicodeEscapedKeysCannotBypassF7() {
+        val cat = sampleCatalog(version = 1)
+        val before = Catalog.canonical(cat.data)
+        val mixedJson = """{"Name":"R","RouteOrder":"block-proxy-direct","outbounds":[{"protocol":"vless"}],"elarniGroups":[{"name":"Auto","type":"url-test","options":["n1"]}]}"""
+        val escapedGroupsJson = """{"Name":"R","RouteOrder":"block-proxy-direct","\u0065larniGroups":[{"name":"Auto","type":"url-test","options":["n1"]}]}"""
+        val longSEscapedJson = """{"Name":"R","RouteOrder":"block-proxy-direct","elarniGroup\u017f":[{"name":"Auto","type":"url-test","options":["n1"]}]}"""
+        val escapedForgedJson = """{"Name":"R","RouteOrder":"block-proxy-direct","\u0070olicyGroupImportVersion":1}"""
+
+        val b64Std = java.util.Base64.getEncoder().encodeToString(mixedJson.toByteArray(Charsets.UTF_8))
+        val b64Pct = b64Std.replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+        val b64UrlNoPad = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(escapedGroupsJson.toByteArray(Charsets.UTF_8))
+
+        val routingLinks = listOf(
+            "elarni://routing/add?data=$b64Pct",
+            "happ://routing/onadd?data=$b64Std",
+            "incy://routing/onadd/$b64UrlNoPad",
+            "://routing/add/$b64UrlNoPad",
+            "://routing/onadd?data=$b64Pct",
+        )
+        for (link in routingLinks) {
+            assertTrue("Must recognize routing link: $link", PolicyRouting.isRoutingLink(link))
+            var decodeCalls = 0
+            val err = assertThrows(AppFailure::class.java) {
+                cat.importText(link, normalize = { obj("kind" to "text", "text" to it) },
+                    decodeRouting = { decodeCalls++; error("must not reach decodeRouting") })
+            }
+            assertEquals(0, decodeCalls)
+            assertTrue("Must classify as capability refusal: $link", PolicyRouting.isCapabilityRefusal(err))
+            val editErr = assertThrows(AppFailure::class.java) {
+                cat.importRouting(link, own = true, domain = { _, _ -> error("must reject before decodeRouting") })
+            }
+            assertTrue(PolicyRouting.isCapabilityRefusal(editErr))
+        }
+
+        // Bare Base64 & Unicode-escaped mixed JSON must trigger looksLikeClientProfileJson & rejectUntrustedRoutingInput!
+        val bareAndEscaped = listOf(b64Std, b64UrlNoPad, escapedGroupsJson, longSEscapedJson, escapedForgedJson)
+        for (payload in bareAndEscaped) {
+            assertTrue("Must flag as client/untrusted JSON: $payload", PolicyRouting.looksLikeClientProfileJson(payload))
+            assertTrue("rawInputHasDisabledClashOrForgedCap must detect: $payload",
+                PolicyRouting.rawInputHasDisabledClashOrForgedCap(payload, policyGroupImportVersion = 0))
+            val editErr = assertThrows(AppFailure::class.java) {
+                cat.importRouting(payload, own = true, domain = { _, _ -> error("must reject before decodeRouting") })
+            }
+            assertTrue(PolicyRouting.isCapabilityRefusal(editErr))
+        }
+
+        // Clean bare Base64 Happ routing JSON (no outbounds/elarniGroups/forged keys) is STILL accepted normally.
+        val cleanB64 = java.util.Base64.getEncoder().encodeToString("""{"Name":"Clean","RouteOrder":"block-proxy-direct"}""".toByteArray(Charsets.UTF_8))
+        assertFalse(PolicyRouting.looksLikeClientProfileJson(cleanB64))
+        PolicyRouting.rejectUntrustedRoutingInput(cleanB64)
+        assertEquals(before, Catalog.canonical(cat.data))
+    }
+
+    @Test fun duplicateRoutingPreservesVerifiedManagedListsAndRebuildsRouteModel() {
+        val m1 = obj("id" to "m1", "url" to "https://lists.example/a.txt", "destination" to "direct", "matchMode" to "full")
+        val lists = obj("m1" to JSONArray(listOf("full:a.example")))
+        val rev = obj("m1" to obj("digest" to PolicyRouting.managedListDigest(JSONArray(listOf("full:a.example"))),
+            "count" to 1, "url" to "https://lists.example/a.txt", "matchMode" to "full", "status" to "ready", "updatedAt" to 100.0))
+        val boundPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "managed", "sourceId" to "m1", "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        val rPolicy = sampleRoute("r-pol", managed = listOf(m1), lists = lists, policy = boundPolicy).apply {
+            put("listRevisions", rev.copy())
+        }
+        val rPlain = sampleRoute("r-plain", managed = listOf(m1.copy()), lists = lists.copy()).apply {
+            put("listRevisions", rev.copy())
+        }
+        val cat = sampleCatalog(version = 2, revision = 1L, routes = listOf(rPolicy, rPlain))
+
+        val dupPolId = cat.duplicateRouting("r-pol", domain = ::strictPolicyDomain)
+        val dupPol = cat.route(dupPolId)
+        assertEquals(listOf("full:a.example"), dupPol.mapObject("lists").strings("m1"))
+        assertEquals("ready", dupPol.mapObject("listRevisions").mapObject("m1").string("status"))
+        assertEquals("block", dupPol.getJSONObject("profile").objects("ManagedSources").single().string("destination"))
+        assertEquals("block", dupPol.getJSONObject("routeModel").objects("rules").single().string("action"))
+        assertEquals(listOf("full:a.example"), dupPol.getJSONObject("routeModel").objects("rules").single().strings("domains"))
+
+        val dupPlainId = cat.duplicateRouting("r-plain", domain = ::strictPolicyDomain)
+        val dupPlain = cat.route(dupPlainId)
+        assertEquals(listOf("full:a.example"), dupPlain.mapObject("lists").strings("m1"))
+        assertEquals("direct", dupPlain.getJSONObject("routeModel").objects("rules").single().string("action"))
+    }
+
+    @Test fun renamingGroupDuringTemporaryDisappearancePreservesAbsentMemberRepairBinding() {
+        val nodes = listOf(xrayNode("n1"), xrayNode("n2"), xrayNode("n3"))
+        val cat = sampleCatalog(
+            version = 2, revision = 1L,
+            sources = listOf(obj("id" to "sub-a", "name" to "A", "status" to "ready",
+                "metadata" to obj("hideURL" to false), "nodes" to JSONArray(nodes))),
+            routes = listOf(sampleRoute("r1")),
+            assignments = obj("sub-a" to "r1"),
+            selected = "n1",
+        )
+        cat.upsertPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3")), "m1"), domain = ::strictPolicyDomain)
+        cat.updateRoutingPolicy("r1", groupPolicy("g1"), domain = ::strictPolicyDomain)
+        val allThreeBindings = cat.policyBindings.map { it.copy() }
+        assertEquals(setOf("m1", "m2", "m3"), allThreeBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
+
+        // Simulate temporary disappearance of n3 after refresh: g1 has [m1, m2], while m3's repair binding remains stored.
+        cat.putPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2")), "m1"))
+        cat.data.put("policyBindings", JSONArray(allThreeBindings))
+
+        // Renaming g1 while n3 is temporarily gone MUST preserve m3's absent repair binding!
+        val renamed = selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2")), "m1").put("name", "Renamed Group")
+        cat.upsertPolicyGroup(renamed, domain = ::strictPolicyDomain)
+        assertEquals(setOf("m1", "m2", "m3"), cat.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
+
+        // Explicitly removing m2 MUST prune ONLY m2, leaving m3's absent repair binding intact!
+        val withoutM2 = selectGroup("g1", listOf(Triple("m1", "sub-a", "n1")), "m1").put("name", "Renamed Group")
+        cat.upsertPolicyGroup(withoutM2, domain = ::strictPolicyDomain)
+        assertEquals(setOf("m1", "m3"), cat.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
+    }
+
+    @Test fun budgetAdmissionExcludesVerifiedEmptyManagedListAndEmitsValidRouteModelV2() {
+        val nodes25 = (1..25).map { xrayNode("n$it") }
+        val emptySrc = obj("id" to "m-empty", "url" to "https://lists.example/empty.txt", "destination" to "block", "matchMode" to "full")
+        val route = sampleRoute("r1", managed = listOf(emptySrc), lists = obj("m-empty" to JSONArray())).apply {
+            getJSONObject("routeModel").put("staticHosts", obj("example.test" to JSONArray(listOf("192.0.2.1"))))
+        }
+        val cat = sampleCatalog(
+            version = 2, revision = 1L,
+            sources = listOf(obj("id" to "sub-big", "name" to "Big", "status" to "ready",
+                "metadata" to obj("hideURL" to false), "nodes" to JSONArray(nodes25))),
+            routes = listOf(route),
+            assignments = obj("sub-big" to "r1"),
+            selected = "n1",
+        )
+        // 24 custom server targets + 1 managed target pointing to 25th server backed by verified empty list -> 24 reachable -> ADMITTED!
+        val rules = JSONArray().apply {
+            put(obj("kind" to "builtin", "action" to "block"))
+            for (i in 1..24) {
+                put(obj("kind" to "custom", "id" to "c$i", "domains" to JSONArray(listOf("s$i.example")),
+                    "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-big", "nodeId" to "n$i"))))
+            }
+            put(obj("kind" to "managed", "sourceId" to "m-empty",
+                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-big", "nodeId" to "n25"))))
+            put(obj("kind" to "builtin", "action" to "proxy"))
+            put(obj("kind" to "builtin", "action" to "direct"))
+        }
+        val policy = obj("version" to 1, "rules" to rules)
+        cat.updateRoutingPolicy("r1", policy, domain = ::strictPolicyDomain)
+        cat.route("r1").getJSONObject("routeModel").put("staticHosts", obj("example.test" to JSONArray(listOf("192.0.2.1"))))
+
+        val resolved = PolicyRouting.resolveRoutingPolicy(cat, cat.route("r1"))
+        assertEquals(24, resolved.serverSlots.size)
+        assertTrue(resolved.routeModelV2.has("staticHosts"))
+        assertFalse(resolved.routeModelV2.has("dnsHosts"))
+        val budgetReq = PolicyRouting.buildPolicyBudgetRequest(cat, cat.route("r1"))
+        assertEquals(24, budgetReq.objects("directPolicyServers").size)
+        assertEquals(24, budgetReq.objects("policyServers").size)
+
+        // When the same managed source is MISSING (unfetched), it is conservatively counted -> 25 servers -> REJECTED!
+        val missingCat = cat.copy()
+        missingCat.route("r1").put("lists", JSONObject())
+        val missingReq = PolicyRouting.buildPolicyBudgetRequest(missingCat, missingCat.route("r1"))
+        assertEquals(25, missingReq.objects("policyServers").size)
+        assertEquals(PolicyRouting.ERR_BUDGET_EXCEEDED, assertThrows(AppFailure::class.java) {
+            PolicyRouting.evaluateCatalogBudgets(missingCat, setOf("r1"), domain = ::strictPolicyDomain)
+        }.code)
     }
 }

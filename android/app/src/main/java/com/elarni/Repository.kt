@@ -204,6 +204,29 @@ class Repository(private val app: ElarniApplication) {
         /** Whether a failed refresh should persist failure state on disk; F7 capability refusals write nothing. */
         internal fun shouldRecordRefreshFailure(error: Throwable, code: String): Boolean =
             error !is ResourceReview && code != "fetch_cancelled" && !PolicyRouting.isCapabilityRefusal(error)
+        /** Production refresh-failure recorder used directly by [Repository.recordingFailure]: always applies with `refresh = true` so a preserved live tunnel is never torn down. */
+        internal fun recordRefreshFailureToCatalog(
+            catalog: Catalog,
+            id: String,
+            code: String,
+            manual: Boolean,
+            added: JSONObject?,
+            markExistingFailed: (Catalog) -> Unit = { it.refreshFailed(id, code, manual) },
+            markAddedFailed: (Catalog) -> Boolean = { added != null && it.keepFailedImport(added, code, manual) },
+            applyCatalog: (candidate: Catalog, refresh: Boolean) -> Unit,
+        ): Boolean {
+            val failed = catalog.copy()
+            if (failed.sources.any { it.string("id") == id }) {
+                markExistingFailed(failed)
+                applyCatalog(failed, true)
+                return false
+            }
+            if (added != null && markAddedFailed(failed)) {
+                applyCatalog(failed, true)
+                return true
+            }
+            return false
+        }
         /** Production catalog-open recovery helper used directly by [Repository.open]: always loads committed, clears sibling pending. */
         internal fun openCatalogFromStore(
             loadCommitted: () -> JSONObject?,
@@ -1641,9 +1664,9 @@ class Repository(private val app: ElarniApplication) {
         if (error is ResourceReview) throw error
         // A download that a network change cancelled did not fail; F7 disabled-capability refusals write nothing.
         check(generation); if (!shouldRecordRefreshFailure(error, code(error))) throw error
-        val failed = catalog.copy()
-        if (failed.sources.any { it.string("id") == id }) { failed.refreshFailed(id, code(error), manual); apply(failed, generation) }
-        else if (added != null && failed.keepFailedImport(added, code(error), manual)) { apply(failed, generation); throw AppFailure(code(error), error, source = id) }
+        if (recordRefreshFailureToCatalog(catalog, id, code(error), manual, added) { failed, refresh -> apply(failed, generation, refresh = refresh) }) {
+            throw AppFailure(code(error), error, source = id)
+        }
         throw error
     }
     /** A subscription whose refresh needs the user's approval waits for it in the applied catalog too, a restart included: its
