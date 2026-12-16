@@ -6762,4 +6762,285 @@ mod portable_export_tests {
             assert_eq!(rep_exp["reason"], "unknownManagedList", "{rep_exp}");
         }
     }
+
+    #[test]
+    fn ipv6_and_apostrophe_embedded_urls_refused_across_fields() {
+        const RESTRICTED_IPV6: &str = "https://[::1]/sub/SECRET";
+        const CASES: [&str; 6] = [
+            "https://[::1]/list?access_token=SENTINEL",
+            "https://user:pa'ss@private.invalid/SECRET",
+            "https://[::1]:443/%73ub/SECRET",
+            "Mirror 'https://[::1]/list?access_token=SENTINEL'",
+            "Copy [https://[::1]:443/%73ub/SECRET]",
+            "Copy (https://user:pa'ss@private.invalid/SECRET).",
+        ];
+
+        for sample in CASES {
+            // 1. Profile Name -> UnsafeProfileName (Preview and Export).
+            let mut p_name = base_profile();
+            p_name.name = Some(sample.into());
+            let mut r_name = req(p_name, None, ExportMode::Export);
+            r_name.restricted_urls = vec![RESTRICTED_IPV6.into()];
+            assert_refused(&r_name, ExportRefusalReason::UnsafeProfileName);
+
+            // 2. BlockSites -> SensitiveUrl (Preview and Export).
+            let mut p_site = base_profile();
+            p_site.block_sites.push(sample.into());
+            let mut r_site = req(p_site, None, ExportMode::Export);
+            r_site.restricted_urls = vec![RESTRICTED_IPV6.into()];
+            assert_refused(&r_site, ExportRefusalReason::SensitiveUrl);
+
+            // 3. DnsHosts key -> SensitiveUrl (Preview and Export).
+            let mut p_host = base_profile();
+            p_host.dns_hosts.insert(sample.into(), "192.0.2.1".into());
+            let mut r_host = req(p_host, None, ExportMode::Export);
+            r_host.restricted_urls = vec![RESTRICTED_IPV6.into()];
+            assert_refused(&r_host, ExportRefusalReason::SensitiveUrl);
+        }
+    }
+
+    #[test]
+    fn nested_restricted_urls_and_credentials_refused_in_url_fields() {
+        const RESTRICTED_HOST: &str = "https://private.invalid/sub/SECRET";
+        const RESTRICTED_IPV6: &str = "https://[::1]/sub/SECRET";
+        const NESTED_URLS: [&str; 12] = [
+            "https://public.invalid/dns-query?next=https://private.invalid/sub/SECRET",
+            "https://public.invalid/dns-query?next=https://private.invalid:443/%73ub/SECRET&v=1",
+            "https://public.invalid/dns-query?next=https%3A%2F%2Fprivate.invalid%3A443%2F%2573ub%2FSECRET",
+            "https://public.invalid/dns-query?next=https%253A%252F%252Fprivate.invalid%252Fsub%252FSECRET",
+            "https://public.invalid/dns-query?next=https%3A%2F%2F%5B%3A%3A1%5D%3A443%2F%2573ub%2FSECRET",
+            "https://public.invalid/dns-query?next=https://user:pass@private.invalid/SECRET",
+            "https://public.invalid/dns-query?next=https://user:pa'ss@private.invalid/SECRET",
+            "https://public.invalid/dns-query?next=https%3A%2F%2Fuser%3Apass%40private.invalid%2FSECRET",
+            "https://public.invalid/dns-query?next=https://other.invalid/list?access_token=SENTINEL",
+            "https://public.invalid/proxy/https%3A%2F%2Fprivate.invalid%2Fsub%2FSECRET",
+            "https://public.invalid/dns-query#next=https%3A%2F%2Fprivate.invalid%2Fsub%2FSECRET",
+            "https://public.invalid/dns-query?v=1;next=https://private.invalid/sub/SECRET",
+        ];
+
+        let setters: [fn(&mut HappRoutingProfile, &str); 6] = [
+            |p, u| {
+                p.dns_lookups = Some(DnsLookups {
+                    version: 1,
+                    resolvers: vec![DnsLookupRow {
+                        kind: DnsType::DoH,
+                        url: u.into(),
+                        ip: "1.1.1.1".into(),
+                        domains: None,
+                        lists: vec![],
+                    }],
+                    system_domains: None,
+                });
+            },
+            |p, u| {
+                p.remote_dns_type = DnsType::DoH;
+                p.remote_dns_domain = u.into();
+            },
+            |p, u| {
+                p.domestic_dns_type = DnsType::DoH;
+                p.domestic_dns_domain = u.into();
+            },
+            |p, u| p.geoip_url = u.into(),
+            |p, u| p.geosite_url = u.into(),
+            |p, u| {
+                p.managed_sources.push(ManagedSource {
+                    id: "m-nested".into(),
+                    url: u.into(),
+                    destination: ManagedDestination::Block,
+                    match_mode: ManagedMatchMode::Exact,
+                });
+            },
+        ];
+
+        for bad_url in NESTED_URLS {
+            for set_field in setters {
+                let mut p = base_profile();
+                set_field(&mut p, bad_url);
+                let mut r = req(p, None, ExportMode::Export);
+                r.restricted_urls = vec![RESTRICTED_HOST.into(), RESTRICTED_IPV6.into()];
+                assert_refused(&r, ExportRefusalReason::SensitiveUrl);
+            }
+        }
+
+        // Benign DoH resolver URL with ordinary non-sensitive query params still exports cleanly.
+        let mut p_ok = base_profile();
+        p_ok.dns_lookups = Some(DnsLookups {
+            version: 1,
+            resolvers: vec![DnsLookupRow {
+                kind: DnsType::DoH,
+                url: "https://public.invalid/dns-query?v=2&lang=en".into(),
+                ip: "1.1.1.1".into(),
+                domains: None,
+                lists: vec![],
+            }],
+            system_domains: None,
+        });
+        let mut r_ok = req(p_ok, None, ExportMode::Export);
+        r_ok.restricted_urls = vec![RESTRICTED_HOST.into(), RESTRICTED_IPV6.into()];
+        assert_eq!(
+            export_routing_profile(&r_ok).unwrap().status,
+            ExportStatus::Exported
+        );
+    }
+
+    #[test]
+    fn oversized_matchers_and_repeated_scheme_separators_bounded_and_rejected() {
+        const RESTRICTED: &str = "https://private.invalid/sub/SECRET";
+        let oversized_matcher = "a://".repeat(768); // 3072 bytes (> MAX_POLICY_MATCHER_BYTES)
+        assert_eq!(oversized_matcher.len(), 3072);
+        let oversized_url = "a://".repeat(2049); // 8196 bytes (> MAX_URL_BYTES = 8192)
+        assert_eq!(oversized_url.len(), 8196);
+
+        // Oversized repeated-`://` strings across matchers, DNS fields, custom rules, managed
+        // lists, profile name, and URL fields are rejected immediately by size bounds.
+        let mut p_site = base_profile();
+        p_site.block_sites.push(oversized_matcher.clone());
+        let mut r_site = req(p_site, None, ExportMode::Export);
+        r_site.restricted_urls = vec![RESTRICTED.into()];
+        assert_refused(&r_site, ExportRefusalReason::UnsupportedSelector);
+
+        let mut p_ip = base_profile();
+        p_ip.direct_ip.push(oversized_matcher.clone());
+        assert_refused(
+            &req(p_ip, None, ExportMode::Export),
+            ExportRefusalReason::UnsupportedSelector,
+        );
+
+        let mut p_host = base_profile();
+        p_host
+            .dns_hosts
+            .insert(oversized_matcher.clone(), "192.0.2.1".into());
+        assert_refused(
+            &req(p_host, None, ExportMode::Export),
+            ExportRefusalReason::UnsupportedSelector,
+        );
+
+        let mut p_dom_dns = base_profile();
+        p_dom_dns.domestic_dns_domains = Some(vec![oversized_matcher.clone()]);
+        assert_refused(
+            &req(p_dom_dns, None, ExportMode::Export),
+            ExportRefusalReason::UnsupportedSelector,
+        );
+
+        let pol_big = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                custom_rule("c-big", &[&oversized_matcher], &[], PolicyTarget::Block),
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+            ],
+        };
+        assert_refused(
+            &req(base_profile(), Some(pol_big), ExportMode::Export),
+            ExportRefusalReason::UnsupportedSelector,
+        );
+
+        let mut p_ready = base_profile();
+        p_ready.managed_sources.push(ManagedSource {
+            id: "m1".into(),
+            url: "https://lists.example/m1.txt".into(),
+            destination: ManagedDestination::Block,
+            match_mode: ManagedMatchMode::Exact,
+        });
+        let mut r_ready = req(p_ready, None, ExportMode::Export);
+        r_ready.managed_lists.insert(
+            "m1".into(),
+            ExportManagedListState::Ready {
+                domains: vec![oversized_matcher.clone()],
+            },
+        );
+        assert_refused(&r_ready, ExportRefusalReason::UnsupportedSelector);
+
+        let mut p_name = base_profile();
+        p_name.name = Some(oversized_matcher);
+        assert_refused(
+            &req(p_name, None, ExportMode::Export),
+            ExportRefusalReason::UnsafeProfileName,
+        );
+
+        let mut p_big_geo = base_profile();
+        p_big_geo.geoip_url = oversized_url.clone();
+        assert_refused(
+            &req(p_big_geo, None, ExportMode::Export),
+            ExportRefusalReason::SensitiveUrl,
+        );
+
+        let mut p_unused_doh = base_profile();
+        p_unused_doh.remote_dns_type = DnsType::DoU;
+        p_unused_doh.remote_dns_ip = "1.1.1.1".into();
+        p_unused_doh.remote_dns_domain = oversized_url;
+        assert_refused(
+            &req(p_unused_doh, None, ExportMode::Export),
+            ExportRefusalReason::SensitiveUrl,
+        );
+
+        // Max-length repeated-`://` matcher & URL inputs stay strictly linear and still detect
+        // trailing nested restricted URLs.
+        let repeated_512 = "a://".repeat(128); // 512 bytes == MAX_POLICY_MATCHER_BYTES
+        let mut p_max_matcher = base_profile();
+        p_max_matcher.block_sites.push(repeated_512);
+        let mut r_max_matcher = req(p_max_matcher, None, ExportMode::Export);
+        r_max_matcher.restricted_urls = vec![RESTRICTED.into()];
+        assert_eq!(
+            export_routing_profile(&r_max_matcher).unwrap().status,
+            ExportStatus::Exported
+        );
+
+        let repeated_with_restricted = format!("{}{RESTRICTED}", "a://".repeat(119));
+        assert!(repeated_with_restricted.len() <= 512);
+        let mut p_rep_site = base_profile();
+        p_rep_site.block_sites.push(repeated_with_restricted);
+        let mut r_rep_site = req(p_rep_site, None, ExportMode::Export);
+        r_rep_site.restricted_urls = vec![RESTRICTED.into()];
+        assert_refused(&r_rep_site, ExportRefusalReason::SensitiveUrl);
+
+        let nested_in_repeated = format!(
+            "https://public.invalid/dns-query?q={}&next={RESTRICTED}",
+            "a://".repeat(2000)
+        );
+        assert!(nested_in_repeated.len() <= 8192);
+        let mut p_nested_rep = base_profile();
+        p_nested_rep.geoip_url = nested_in_repeated;
+        let mut r_nested_rep = req(p_nested_rep, None, ExportMode::Export);
+        r_nested_rep.restricted_urls = vec![RESTRICTED.into()];
+        assert_refused(&r_nested_rep, ExportRefusalReason::SensitiveUrl);
+
+        let start = std::time::Instant::now();
+        for _ in 0..25 {
+            assert_eq!(
+                export_routing_profile(&r_site)
+                    .unwrap_err()
+                    .refusal_reason(),
+                Some(ExportRefusalReason::UnsupportedSelector)
+            );
+            assert_eq!(
+                export_routing_profile(&r_max_matcher).unwrap().status,
+                ExportStatus::Exported
+            );
+            assert_eq!(
+                export_routing_profile(&r_rep_site)
+                    .unwrap_err()
+                    .refusal_reason(),
+                Some(ExportRefusalReason::SensitiveUrl)
+            );
+            assert_eq!(
+                export_routing_profile(&r_nested_rep)
+                    .unwrap_err()
+                    .refusal_reason(),
+                Some(ExportRefusalReason::SensitiveUrl)
+            );
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "repeated `://` URL scanning took {:?}",
+            start.elapsed()
+        );
+    }
 }

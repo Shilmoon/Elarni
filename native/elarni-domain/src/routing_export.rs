@@ -797,6 +797,12 @@ fn project_and_verify(
             }
             if domains
                 .iter()
+                .any(|d| d.is_empty() || d.len() > MAX_POLICY_MATCHER_BYTES)
+            {
+                return Ok(Err(ExportRefusalReason::UnsupportedSelector));
+            }
+            if domains
+                .iter()
                 .any(|d| text_has_sensitive_url(d, restricted))
             {
                 return Ok(Err(ExportRefusalReason::SensitiveUrl));
@@ -1164,32 +1170,71 @@ fn parse_restricted_urls(raw_urls: &[String]) -> Result<Vec<RestrictedUrl>, Poli
         .collect()
 }
 
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn key_matches_restricted(c: &NormalizedUrlKey, res: &NormalizedUrlKey) -> bool {
+    c.scheme == res.scheme
+        && c.host == res.host
+        && c.port == res.port
+        && (res.path == "/"
+            || c.path == res.path
+            || c.path
+                .strip_prefix(&res.path)
+                .is_some_and(|rest| rest.starts_with('/')))
+        && (res.query.is_none()
+            || c.query == res.query
+            || (!res.query_pairs.is_empty()
+                && res
+                    .query_pairs
+                    .iter()
+                    .all(|pair| c.query_pairs.contains(pair))))
+}
+
+fn key_is_restricted(c: &NormalizedUrlKey, restricted: &[RestrictedUrl]) -> bool {
+    restricted.iter().any(|r| {
+        r.parsed
+            .as_ref()
+            .is_some_and(|res| key_matches_restricted(c, res))
+    })
+}
+
 fn url_is_restricted(raw: &str, parsed: Option<&Url>, restricted: &[RestrictedUrl]) -> bool {
+    if restricted.is_empty() {
+        return false;
+    }
     let trimmed = raw.trim();
     let trimmed_lower = trimmed.to_ascii_lowercase();
-    let unreserved_lower = decode_unreserved_percent(trimmed).to_ascii_lowercase();
+    let unreserved_lower = if trimmed.contains('%') {
+        Some(decode_unreserved_percent(trimmed).to_ascii_lowercase())
+    } else {
+        None
+    };
     let cand_key = parsed.and_then(normalized_url_key);
     restricted.iter().any(|r| {
         trimmed_lower == r.raw_lower
-            || unreserved_lower == r.unreserved_lower
+            || unreserved_lower
+                .as_deref()
+                .is_some_and(|u| u == r.unreserved_lower)
             || matches!(
                 (&cand_key, &r.parsed),
-                (Some(c), Some(res))
-                    if c.scheme == res.scheme
-                        && c.host == res.host
-                        && c.port == res.port
-                        && (res.path == "/"
-                            || c.path == res.path
-                            || c.path
-                                .strip_prefix(&res.path)
-                                .is_some_and(|rest| rest.starts_with('/')))
-                        && (res.query.is_none()
-                            || c.query == res.query
-                            || (!res.query_pairs.is_empty()
-                                && res
-                                    .query_pairs
-                                    .iter()
-                                    .all(|pair| c.query_pairs.contains(pair))))
+                (Some(c), Some(res)) if key_matches_restricted(c, res)
             )
     })
 }
@@ -1291,59 +1336,204 @@ fn has_authority_at_sign(raw: &str) -> bool {
     })
 }
 
-fn text_has_sensitive_url(text: &str, restricted: &[RestrictedUrl]) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let unreserved_lower = decode_unreserved_percent(text).to_ascii_lowercase();
-    if restricted
-        .iter()
-        .any(|r| lower.contains(&r.raw_lower) || unreserved_lower.contains(&r.unreserved_lower))
+fn scheme_start_before(bytes: &[u8], sep: usize) -> usize {
+    let mut start = sep;
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+fn check_single_url_candidate(
+    cand: &str,
+    restricted: &[RestrictedUrl],
+    check_nested: bool,
+) -> bool {
+    let parsed = Url::parse(cand).ok();
+    if url_has_credentials(cand, parsed.as_ref()) {
+        return true;
+    }
+    if let Some(url) = parsed.as_ref() {
+        if !restricted.is_empty()
+            && normalized_url_key(url).is_some_and(|key| key_is_restricted(&key, restricted))
+        {
+            return true;
+        }
+        if check_nested && url_has_nested_sensitive(url, restricted) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates `candidate` (with `"://"` starting at `scheme_end`), preserving full RFC 3986 syntax
+/// such as `[ipv6]` brackets and apostrophes before iteratively peeling trailing enclosing
+/// punctuation (`'`, `)`, `]`, `,`, `;`, `.`).
+fn check_url_candidate_variants(
+    candidate: &str,
+    scheme_end: usize,
+    restricted: &[RestrictedUrl],
+    check_nested: bool,
+) -> bool {
+    const TRAILING_WRAPPERS: [char; 6] = ['\'', ')', ']', ',', ';', '.'];
+    let scheme_part = &candidate[..scheme_end];
+    let alt_start = scheme_part
+        .rfind(['-', '+', '.'])
+        .filter(|&pos| pos + 1 < scheme_part.len())
+        .map(|pos| pos + 1);
+    for rel_start in [Some(0usize), alt_start].into_iter().flatten() {
+        let mut current = &candidate[rel_start..];
+        if check_single_url_candidate(current, restricted, check_nested) {
+            return true;
+        }
+        for _ in 0..4 {
+            let Some(trimmed) = current.strip_suffix(TRAILING_WRAPPERS) else {
+                break;
+            };
+            if trimmed.len() <= scheme_end.saturating_sub(rel_start) + 3 {
+                break;
+            }
+            current = trimmed;
+            if check_single_url_candidate(current, restricted, check_nested) {
+                return true;
+            }
+        }
+        let fully_trimmed = current.trim_end_matches(TRAILING_WRAPPERS);
+        if fully_trimmed.len() < current.len()
+            && fully_trimmed.len() > scheme_end.saturating_sub(rel_start) + 3
+            && check_single_url_candidate(fully_trimmed, restricted, check_nested)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans decoded path, query keys/values (both `&`- and `;`-delimited, including percent-encoded
+/// inner URLs), and fragment of a parsed URL for nested restricted or credential-bearing URLs.
+fn url_has_nested_sensitive(url: &Url, restricted: &[RestrictedUrl]) -> bool {
+    let check_component = |raw_part: &str, decode_once: bool| -> bool {
+        if raw_part.is_empty() {
+            return false;
+        }
+        if scan_text_for_sensitive_url(raw_part, restricted, false) {
+            return true;
+        }
+        if decode_once && raw_part.contains('%') {
+            let decoded = percent_decode_lossy(raw_part);
+            if decoded != raw_part && scan_text_for_sensitive_url(&decoded, restricted, false) {
+                return true;
+            }
+        }
+        false
+    };
+
+    if check_component(url.path(), true) {
+        return true;
+    }
+    for (k, v) in url.query_pairs() {
+        if check_component(&k, true) || check_component(&v, true) {
+            return true;
+        }
+    }
+    if let Some(q) = url.query()
+        && q.contains(';')
+    {
+        for pair in q.split(['&', ';']) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if check_component(k, true) || check_component(v, true) {
+                return true;
+            }
+        }
+    }
+    if let Some(frag) = url.fragment()
+        && check_component(frag, true)
     {
         return true;
     }
-    // Extract every `<scheme>://...` span embedded anywhere in `text` (including after matcher
-    // prefixes such as `full:` or inside parentheses/spaces in a profile name) and check both
-    // normalized `restrictedUrls` equivalence and credential leakage.
-    let bytes = text.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = text[search_from..].find("://") {
-        let sep = search_from + rel;
-        let mut start = sep;
-        while start > 0 {
-            let b = bytes[start - 1];
-            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
-                start -= 1;
-            } else {
-                break;
-            }
+    false
+}
+
+fn scan_text_for_sensitive_url(
+    text: &str,
+    restricted: &[RestrictedUrl],
+    allow_nested: bool,
+) -> bool {
+    if !restricted.is_empty() {
+        let lower = text.to_ascii_lowercase();
+        let unreserved_lower = if text.contains('%') {
+            Some(decode_unreserved_percent(text).to_ascii_lowercase())
+        } else {
+            None
+        };
+        if restricted.iter().any(|r| {
+            lower.contains(&r.raw_lower)
+                || unreserved_lower
+                    .as_deref()
+                    .is_some_and(|u| u.contains(&r.unreserved_lower))
+        }) {
+            return true;
         }
-        let after_sep = sep + 3;
-        let end = text[after_sep..]
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
-            })
-            .map_or(text.len(), |off| after_sep + off);
-        let candidate = text[start..end].trim_end_matches([',', ';']);
-        let mut starts = vec![0usize];
-        let scheme_part = &text[start..sep];
-        if let Some(pos) = scheme_part.rfind(['-', '+', '.'])
-            && pos + 1 < scheme_part.len()
-        {
-            starts.push(pos + 1);
+    }
+    // Split on characters that never belong in a valid RFC 3986 URL (preserving `[ipv6]` brackets
+    // and apostrophes), then scan in strictly linear time: parse the outermost URL span once and
+    // any additional `://` occurrences as disjoint non-overlapping segments.
+    for tok in text.split(|c: char| {
+        c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '{' | '}')
+    }) {
+        if !tok.contains("://") {
+            continue;
         }
-        for rel_start in starts {
-            let sliced = &candidate[rel_start..];
-            for cand in [sliced, sliced.trim_end_matches('.')] {
-                let parsed = Url::parse(cand).ok();
-                if url_has_credentials(cand, parsed.as_ref())
-                    || url_is_restricted(cand, parsed.as_ref(), restricted)
+        let bytes = tok.as_bytes();
+        let spans: Vec<(usize, usize)> = tok
+            .match_indices("://")
+            .map(|(sep, _)| (scheme_start_before(bytes, sep), sep))
+            .collect();
+        let (first_start, first_sep) = spans[0];
+        if check_url_candidate_variants(
+            &tok[first_start..],
+            first_sep - first_start,
+            restricted,
+            allow_nested,
+        ) {
+            return true;
+        }
+        if spans.len() > 1 {
+            for (idx, &(start, sep)) in spans.iter().enumerate() {
+                let end = spans
+                    .get(idx + 1)
+                    .map_or(tok.len(), |&(next_start, _)| next_start.max(sep + 3));
+                let seg = &tok[start..end];
+                if check_url_candidate_variants(seg, sep - start, restricted, false) {
+                    return true;
+                }
+                if idx + 1 < spans.len()
+                    && seg.ends_with('=')
+                    && let Some(amp) = seg.rfind(['&', ';'])
+                    && amp > (sep - start) + 3
+                    && check_url_candidate_variants(&seg[..amp], sep - start, restricted, false)
                 {
                     return true;
                 }
             }
         }
-        search_from = after_sep;
+    }
+    if allow_nested && text.contains('%') {
+        let decoded = percent_decode_lossy(text);
+        if decoded != text && scan_text_for_sensitive_url(&decoded, restricted, false) {
+            return true;
+        }
     }
     false
+}
+
+fn text_has_sensitive_url(text: &str, restricted: &[RestrictedUrl]) -> bool {
+    scan_text_for_sensitive_url(text, restricted, true)
 }
 
 fn review_url(
@@ -1369,6 +1559,7 @@ fn review_url(
         || parsed.host_str().is_none()
         || url_has_credentials(raw, Some(&parsed))
         || url_is_restricted(raw, Some(&parsed), restricted)
+        || url_has_nested_sensitive(&parsed, restricted)
     {
         return Err(ExportRefusalReason::SensitiveUrl);
     }
@@ -1381,6 +1572,9 @@ fn review_unused_doh_url(
 ) -> Result<(), ExportRefusalReason> {
     if raw.is_empty() {
         return Ok(());
+    }
+    if raw.len() > MAX_URL_BYTES {
+        return Err(ExportRefusalReason::SensitiveUrl);
     }
     let parsed = Url::parse(raw).ok();
     if url_has_credentials(raw, parsed.as_ref())
@@ -1428,6 +1622,9 @@ fn review_profile_urls_and_dns(
         }
     }
     for source in &profile.managed_sources {
+        if source.id.len() > MAX_POLICY_MATCHER_BYTES {
+            return Err(ExportRefusalReason::UnsupportedSelector);
+        }
         if text_has_sensitive_url(&source.id, restricted) {
             return Err(ExportRefusalReason::SensitiveUrl);
         }
@@ -1440,6 +1637,9 @@ fn review_profile_urls_and_dns(
         &profile.legacy_remote_dns,
         &profile.legacy_domestic_dns,
     ] {
+        if ip_field.len() > MAX_POLICY_MATCHER_BYTES {
+            return Err(ExportRefusalReason::UnsupportedSelector);
+        }
         if !ip_field.is_empty() && text_has_sensitive_url(ip_field, restricted) {
             return Err(ExportRefusalReason::SensitiveUrl);
         }
@@ -1458,6 +1658,9 @@ fn review_profile_urls_and_dns(
     }
     if let Some(lookups) = &profile.dns_lookups {
         for row in &lookups.resolvers {
+            if row.ip.len() > MAX_POLICY_MATCHER_BYTES {
+                return Err(ExportRefusalReason::UnsupportedSelector);
+            }
             if !row.ip.is_empty() && text_has_sensitive_url(&row.ip, restricted) {
                 return Err(ExportRefusalReason::SensitiveUrl);
             }
@@ -1535,6 +1738,9 @@ fn check_profile_limits_and_selectors(
         .chain(&profile.direct_sites)
         .chain(&profile.proxy_sites)
     {
+        if s.is_empty() || s.len() > MAX_POLICY_MATCHER_BYTES {
+            return Err(ExportRefusalReason::UnsupportedSelector);
+        }
         if text_has_sensitive_url(s, restricted) {
             return Err(ExportRefusalReason::SensitiveUrl);
         }
@@ -1546,6 +1752,9 @@ fn check_profile_limits_and_selectors(
         .chain(&profile.direct_ip)
         .chain(&profile.proxy_ip)
     {
+        if ip.is_empty() || ip.len() > MAX_POLICY_MATCHER_BYTES {
+            return Err(ExportRefusalReason::UnsupportedSelector);
+        }
         if text_has_sensitive_url(ip, restricted) {
             return Err(ExportRefusalReason::SensitiveUrl);
         }
@@ -1553,6 +1762,9 @@ fn check_profile_limits_and_selectors(
     }
     let check_dns_list = |domains: &[String]| -> Result<(), ExportRefusalReason> {
         for d in domains {
+            if d.is_empty() || d.len() > MAX_POLICY_MATCHER_BYTES {
+                return Err(ExportRefusalReason::UnsupportedSelector);
+            }
             if text_has_sensitive_url(d, restricted) {
                 return Err(ExportRefusalReason::SensitiveUrl);
             }
@@ -1575,6 +1787,9 @@ fn check_profile_limits_and_selectors(
                 check_dns_list(domains)?;
             }
             for list_id in &row.lists {
+                if list_id.is_empty() || list_id.len() > MAX_POLICY_MATCHER_BYTES {
+                    return Err(ExportRefusalReason::UnknownManagedList);
+                }
                 if text_has_sensitive_url(list_id, restricted) {
                     return Err(ExportRefusalReason::SensitiveUrl);
                 }
@@ -1589,12 +1804,24 @@ fn check_profile_limits_and_selectors(
             if system.len() > MAX_SYSTEM_DNS_NAMES {
                 return Err(ExportRefusalReason::SizeLimitExceeded);
             }
-            if system.iter().any(|s| text_has_sensitive_url(s, restricted)) {
-                return Err(ExportRefusalReason::SensitiveUrl);
+            for s in system {
+                if s.is_empty() || s.len() > MAX_POLICY_MATCHER_BYTES {
+                    return Err(ExportRefusalReason::UnsupportedSelector);
+                }
+                if text_has_sensitive_url(s, restricted) {
+                    return Err(ExportRefusalReason::SensitiveUrl);
+                }
             }
         }
     }
     for (host, addr) in &profile.dns_hosts {
+        if host.is_empty()
+            || host.len() > MAX_POLICY_MATCHER_BYTES
+            || addr.is_empty()
+            || addr.len() > MAX_POLICY_MATCHER_BYTES
+        {
+            return Err(ExportRefusalReason::UnsupportedSelector);
+        }
         if text_has_sensitive_url(host, restricted) || text_has_sensitive_url(addr, restricted) {
             return Err(ExportRefusalReason::SensitiveUrl);
         }
@@ -1659,15 +1886,23 @@ fn validate_and_normalize_policy(
                         continue;
                     }
                 }
+                if deferred.is_some() {
+                    continue;
+                }
+                if domains
+                    .iter()
+                    .chain(ips)
+                    .any(|m| m.is_empty() || m.len() > MAX_POLICY_MATCHER_BYTES)
+                {
+                    deferred = Some(ExportRefusalReason::UnsupportedSelector);
+                    continue;
+                }
                 if domains
                     .iter()
                     .chain(ips)
                     .any(|m| text_has_sensitive_url(m, restricted))
                 {
-                    deferred.get_or_insert(ExportRefusalReason::SensitiveUrl);
-                    continue;
-                }
-                if deferred.is_some() {
+                    deferred = Some(ExportRefusalReason::SensitiveUrl);
                     continue;
                 }
                 match normalize_export_custom_matchers(domains, ips) {
