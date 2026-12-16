@@ -1505,7 +1505,12 @@ extension _ProxyCommands on DesktopProxy {
       // only when that cannot be saved does a scheduled refresh wait on its
       // own (_refreshDue).
       if (published case final id?
-          when !{'busy', 'cancelled'}.contains(error.code)) {
+          when !const {
+                'busy',
+                'cancelled',
+                'policy_revision_conflict',
+              }.contains(error.code) &&
+              !isPolicyGroupImportRefusal(error)) {
         try {
           await _mutate((candidate) async {
             if (candidate.sources.any((source) => source['id'] == id))

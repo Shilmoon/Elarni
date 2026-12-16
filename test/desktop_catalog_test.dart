@@ -5216,7 +5216,13 @@ void main() {
               return {
                 'policyVersion': 1,
                 'admitted': false,
-                'exceeded': ['additionalUniquePolicyServers'],
+                'code': 'policy_budget_exceeded',
+                'rejected': {
+                  'dimension': 'additionalUniquePolicyServers',
+                  'actual': 65,
+                  'allowed': 64,
+                },
+                'counts': {'additionalUniquePolicyServers': 65},
               };
             }
             return const {};
@@ -5270,7 +5276,456 @@ void main() {
       final restoreResult = catalog.restoreBackupV2(exported.document);
       final restoreBudget = catalogMap(restoreResult['budget']);
       expect(restoreBudget['admitted'], isFalse);
-      expect(catalogList(restoreBudget['unactivatableRoutes']), hasLength(1));
+      final unactivatable = catalogList(restoreBudget['unactivatableRoutes']);
+      expect(unactivatable, hasLength(1));
+      expect(unactivatable.single['code'], 'policy_budget_exceeded');
+      expect(
+        catalogMap(unactivatable.single['rejected'])['dimension'],
+        'additionalUniquePolicyServers',
+      );
+    });
+
+    test('v1 backup excludes needsApproval sources and their duplicates matching portable export', () {
+      final raw = baseCatalogV1(remoteSub2: true);
+      ((raw['subscriptions']! as List)[1] as Map)['status'] = 'needsApproval';
+      ((raw['subscriptions']! as List)[1] as Map)['metadata'] = {
+        'hideURL': false,
+      };
+      (raw['profiles']! as List).add({
+        'id': 'r-prov',
+        'name': 'Prov',
+        'source': 'provider',
+        'providerSubscriptionId': 's2',
+        'enabled': true,
+        'edited': false,
+        'profile': {'Name': 'Prov', 'RouteOrder': 'block-proxy-direct'},
+        'original': {'Name': 'Prov', 'RouteOrder': 'block-proxy-direct'},
+        'lists': <String, Object?>{},
+        'routeModel': {'rules': <Object?>[]},
+      });
+      final catalog = DesktopCatalog(
+        raw,
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      final dup = catalog.duplicateRoute('r-prov');
+      final v1 = catalog.backup();
+      final subIds = catalogList(v1.document['subscriptions'])
+          .map((s) => s['id'])
+          .toSet();
+      final routeIds = catalogList(v1.document['routes'])
+          .map((r) => r['id'])
+          .toSet();
+      expect(subIds, isNot(contains('s2')));
+      expect(routeIds, isNot(contains('r-prov')));
+      expect(routeIds, isNot(contains(dup['id'])));
+      expect(
+        v1.excluded.any((e) => e['reason'] == 'unconfirmed'),
+        isTrue,
+      );
+    });
+
+    test('automatic refresh refuses moving selection from one active policy to a different policy with zero writes', () async {
+      final raw = baseCatalogV1(remoteSub2: true);
+      (raw['profiles']! as List).add({
+        'id': 'r2',
+        'name': 'Strict',
+        'source': 'local',
+        'enabled': true,
+        'edited': true,
+        'profile': {'Name': 'Strict', 'RouteOrder': 'block-proxy-direct'},
+        'original': {'Name': 'Strict', 'RouteOrder': 'block-proxy-direct'},
+        'lists': <String, Object?>{},
+        'routeModel': {'rules': <Object?>[]},
+      });
+      raw['assignments'] = {'s1': 'r1', 's2': 'r2'};
+      raw['selectedNodeId'] = 'n2';
+      final seed = DesktopCatalog(
+        raw,
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      seed.updateRoutingPolicy('r1', {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      });
+      seed.updateRoutingPolicy('r2', {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'custom',
+            'id': 'blk-1',
+            'domains': ['domain:blocked.example'],
+            'ips': <String>[],
+            'target': {'kind': 'block'},
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      });
+      var catalogWrites = 0;
+      CatalogMap stored = {'version': 1, 'committed': copyCatalog(seed.data)};
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          catalogWrites++;
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-$catalogWrites'};
+        },
+        domainSync: policyDomainHarness(
+          override: (op, payload) {
+            if (op == 'subscriptionMerge') {
+              return {
+                'policyVersion': 1,
+                'nodes': <Object?>[],
+                'skipped': {'count': 0, 'kinds': <String>[]},
+                'selection': {
+                  'action': 'select',
+                  'candidates': [
+                    {'id': 'n1'},
+                  ],
+                },
+              };
+            }
+            return const {};
+          },
+        ),
+        onCore: (method, payload) async {
+          if (method == 'fetchSubscription') {
+            return {
+              'url': payload['url'],
+              'body': 'notices-only',
+              'headers': <String, Object?>{},
+              'approvedChain': const <String>[],
+            };
+          }
+          if (method == 'importClientProfiles') {
+            return {
+              'profiles': <Object?>[],
+              'notices': ['maintenance'],
+              'provider': {
+                'title': 'Sub2',
+                'hideURL': false,
+              },
+            };
+          }
+          return {'ok': true};
+        },
+      );
+      addTearDown(proxy.dispose);
+      await expectLater(
+        proxy.requestAutomatic('refreshSubscription', {'id': 's2'}),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_revision_conflict',
+          ),
+        ),
+      );
+      expect(catalogWrites, 0);
+    });
+
+    test('pure group rename on missing selected member and adding member preserve unrelated absent repair bindings', () {
+      final catalog = DesktopCatalog(
+        baseCatalogV1(),
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      final grp = catalog.createPolicyGroup(
+        name: 'Team',
+        members: [
+          {'id': 'm1', 'server': {'subscriptionId': 's1', 'nodeId': 'n1'}},
+          {'id': 'm2', 'server': {'subscriptionId': 's2', 'nodeId': 'n2'}},
+        ],
+        selectedMemberId: 'm1',
+      );
+      final gid = grp['id']! as String;
+      // Simulate temporary disappearance of selected member m1 (group blocked, m1 repair binding kept).
+      final allBindings = catalog.policyBindings.map(copyCatalog).toList();
+      catalog.data['policyGroups'] = [
+        {
+          'id': gid,
+          'name': 'Team',
+          'strategy': 'select',
+          'members': [
+            {'id': 'm2', 'server': {'subscriptionId': 's2', 'nodeId': 'n2'}},
+          ],
+          'blockedReason': 'missing',
+        },
+      ];
+      catalog.data['policyBindings'] = allBindings;
+
+      // 1) Pure rename succeeds, keeps blockedReason='missing', and preserves m1 repair binding.
+      final renamed = catalog.updatePolicyGroup(gid, name: 'Team Renamed');
+      expect(renamed['name'], 'Team Renamed');
+      expect(renamed['blockedReason'], 'missing');
+      expect(
+        catalog.policyBindings
+            .map((b) => catalogMap(b['locator'])['memberId'])
+            .toSet(),
+        {'m1', 'm2'},
+      );
+
+      // 2) Adding m3 preserves unrelated absent repair binding m1!
+      catalog.updatePolicyGroup(
+        gid,
+        members: [
+          {'id': 'm2', 'server': {'subscriptionId': 's2', 'nodeId': 'n2'}},
+          {'id': 'm3', 'server': {'subscriptionId': 's2', 'nodeId': 'n3'}},
+        ],
+      );
+      expect(
+        catalog.policyBindings
+            .map((b) => catalogMap(b['locator'])['memberId'])
+            .toSet(),
+        {'m1', 'm2', 'm3'},
+      );
+
+      // 3) Explicitly removing m2 prunes ONLY m2 while keeping m1 intact!
+      catalog.updatePolicyGroup(
+        gid,
+        members: [
+          {'id': 'm3', 'server': {'subscriptionId': 's2', 'nodeId': 'n3'}},
+        ],
+        selectedMemberId: 'm3',
+      );
+      expect(
+        catalog.policyBindings
+            .map((b) => catalogMap(b['locator'])['memberId'])
+            .toSet(),
+        {'m1', 'm3'},
+      );
+
+      // 4) Replacing a deleted server with an existing group member deduplicates and prunes the collapsed member binding!
+      catalog.updatePolicyGroup(
+        gid,
+        members: [
+          {'id': 'm2', 'server': {'subscriptionId': 's2', 'nodeId': 'n2'}},
+          {'id': 'm3', 'server': {'subscriptionId': 's2', 'nodeId': 'n3'}},
+        ],
+        selectedMemberId: 'm2',
+      );
+      catalog.deleteNode(
+        'n2',
+        policyResolution: {
+          'action': 'replaceWith',
+          'target': {
+            'kind': 'server',
+            'server': {'subscriptionId': 's2', 'nodeId': 'n3'},
+          },
+        },
+      );
+      final afterReplaceMembers = catalogList(
+        catalog.policyGroups.single['members'],
+      );
+      // m3 (duplicate n3) was collapsed & pruned; m1 (absent repair binding) recovered cleanly!
+      expect(
+        afterReplaceMembers.map((m) => m['id']).toSet(),
+        {'m1', 'm2'},
+      );
+      expect(
+        catalog.policyBindings
+            .map((b) => catalogMap(b['locator'])['memberId'])
+            .toSet(),
+        {'m1', 'm2'},
+      );
+    });
+
+    test('duplicateRoute synchronizes stale managed destination and rebuilds routeModel', () {
+      final raw = baseCatalogV1();
+      (raw['profiles']! as List)[0] = {
+        'id': 'r1',
+        'name': 'R1',
+        'source': 'local',
+        'enabled': true,
+        'edited': true,
+        'profile': {
+          'Name': 'R1',
+          'RouteOrder': 'block-proxy-direct',
+          'ManagedSources': [
+            {
+              'id': 'm1',
+              'url': 'https://lists.example/a.txt',
+              'destination': 'direct',
+              'matchMode': 'exact',
+            },
+          ],
+        },
+        'original': {
+          'Name': 'R1',
+          'RouteOrder': 'block-proxy-direct',
+          'ManagedSources': [
+            {
+              'id': 'm1',
+              'url': 'https://lists.example/a.txt',
+              'destination': 'direct',
+              'matchMode': 'exact',
+            },
+          ],
+        },
+        'lists': {
+          'm1': ['full:a.example'],
+        },
+        'routeModel': {
+          'rules': [
+            {'action': 'direct', 'domains': ['full:a.example']},
+          ],
+        },
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {
+              'kind': 'managed',
+              'sourceId': 'm1',
+              'target': {
+                'kind': 'server',
+                'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+              },
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+          ],
+        },
+      };
+      final catalog = DesktopCatalog(
+        raw,
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      final dup = catalog.duplicateRoute('r1');
+      expect(
+        catalogList(catalogMap(dup['profile'])['ManagedSources'])
+            .single['destination'],
+        'block',
+      );
+      expect(
+        catalogList(catalogMap(dup['routeModel'])['rules']).single['action'],
+        'block',
+      );
+    });
+
+    test('policyBudget excludes targets behind verified empty managed lists while counting missing ones', () {
+      final raw = baseCatalogV1();
+      (raw['profiles']! as List)[0] = {
+        'id': 'r1',
+        'name': 'R1',
+        'source': 'local',
+        'enabled': true,
+        'edited': true,
+        'profile': {
+          'Name': 'R1',
+          'RouteOrder': 'block-proxy-direct',
+          'ManagedSources': [
+            {
+              'id': 'm-empty',
+              'url': 'https://lists.example/empty.txt',
+              'destination': 'block',
+              'matchMode': 'exact',
+            },
+          ],
+        },
+        'original': {'Name': 'R1', 'RouteOrder': 'block-proxy-direct'},
+        'lists': {'m-empty': <String>[]},
+        'routeModel': {'rules': <Object?>[]},
+      };
+      final catalog = DesktopCatalog(
+        raw,
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      final grp = catalog.createPolicyGroup(
+        name: 'BehindEmpty',
+        members: [
+          {'id': 'm1', 'server': {'subscriptionId': 's2', 'nodeId': 'n2'}},
+        ],
+      );
+      catalog.updateRoutingPolicy('r1', {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'managed',
+            'sourceId': 'm-empty',
+            'target': {'kind': 'group', 'groupId': grp['id']},
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      });
+      final emptyBudget = catalog.policyBudget(routeId: 'r1');
+      expect(catalogMap(emptyBudget['counts'])['reachablePolicyGroups'], 0);
+      expect(catalogMap(emptyBudget['counts'])['policyServers'], 0);
+
+      // Removing the list makes it missing (unfetched) -> conservatively counted.
+      catalog.putRoute({...catalog.route('r1'), 'lists': <String, Object?>{}});
+      final missingBudget = catalog.policyBudget(routeId: 'r1');
+      expect(catalogMap(missingBudget['counts'])['reachablePolicyGroups'], 1);
+      expect(catalogMap(missingBudget['counts'])['policyServers'], 1);
+    });
+
+    test('JSON unicode-escaped disabled group type (fall\\u0062ack) refuses feed with zero catalog writes', () async {
+      final escapedFeed =
+          r'{"outbounds":[{"protocol":"vless"}],"elarniGroups":[{"name":"Auto","type":"fall\u0062ack","options":["p1"]}]}';
+      expect(looksLikeDisabledClashPolicyGroupInput(escapedFeed), isTrue);
+      expect(
+        looksLikeDisabledClashPolicyGroupInput(
+          r'{"\u0065larniGroups":[{"name":"Auto","type":"url-\u0074est","options":["p1"]}]}',
+        ),
+        isTrue,
+      );
+      expect(
+        isDisabledClashPolicyGroupErrorMessage(
+          'invalid or unsupported elarniGroups: unsupported Clash group type',
+        ),
+        isTrue,
+      );
+
+      var writes = 0;
+      CatalogMap stored = {
+        'version': 1,
+        'committed': baseCatalogV1(remoteSub2: true),
+      };
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          writes++;
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-$writes'};
+        },
+        onCore: (method, payload) async {
+          if (method == 'fetchSubscription') {
+            return {
+              'url': payload['url'],
+              'body': escapedFeed,
+              'headers': <String, Object?>{},
+              'approvedChain': const <String>[],
+            };
+          }
+          if (method == 'importClientProfiles') {
+            throw desktopError('unsupported_profile');
+          }
+          return {'ok': true};
+        },
+      );
+      addTearDown(proxy.dispose);
+      await expectLater(
+        proxy.request('refreshSubscription', {'id': 's2'}),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'unsupported_profile',
+          ),
+        ),
+      );
+      expect(writes, 0);
     });
 
     test('selectPolicyMember repairs a blocked manual group by clearing blockedReason', () {

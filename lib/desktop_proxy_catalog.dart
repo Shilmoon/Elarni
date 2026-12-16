@@ -538,15 +538,17 @@ extension _ProxyCatalog on DesktopProxy {
               throw desktopError('policy_revision_conflict');
             }
           }
-          bool hasActiveAssignedPolicy(DesktopCatalog cat, String subId) {
+          String? activeAssignedPolicyId(DesktopCatalog cat, String subId) {
             final rid = cat.assignments[subId];
-            if (rid is! String) return false;
+            if (rid is! String) return null;
             final assigned = cat.routes
                 .where((r) => r['id'] == rid)
                 .firstOrNull;
             return assigned != null &&
-                assigned['enabled'] == true &&
-                assigned['policy'] is Map;
+                    assigned['enabled'] == true &&
+                    assigned['policy'] is Map
+                ? rid
+                : null;
           }
 
           final candidateSubIds = {
@@ -554,23 +556,29 @@ extension _ProxyCatalog on DesktopProxy {
           };
           for (final s in before.sources) {
             final subId = s['id'] as String?;
+            final beforePid = subId == null
+                ? null
+                : activeAssignedPolicyId(before, subId);
             if (subId != null &&
                 candidateSubIds.contains(subId) &&
-                hasActiveAssignedPolicy(before, subId) &&
-                !hasActiveAssignedPolicy(candidate, subId)) {
+                beforePid != null &&
+                activeAssignedPolicyId(candidate, subId) != beforePid) {
               throw desktopError('policy_revision_conflict');
             }
           }
           if (before.selected case final String beforeSelectedId) {
             final beforeNode = before.findNodeById(beforeSelectedId);
-            if (beforeNode != null &&
-                hasActiveAssignedPolicy(before, beforeNode.subscriptionId)) {
+            final beforePid = beforeNode == null
+                ? null
+                : activeAssignedPolicyId(before, beforeNode.subscriptionId);
+            if (beforePid != null) {
               final candSelectedId = candidate.selected;
               final candNode = candSelectedId == null
                   ? null
                   : candidate.findNodeById(candSelectedId);
               if (candNode != null &&
-                  !hasActiveAssignedPolicy(candidate, candNode.subscriptionId)) {
+                  activeAssignedPolicyId(candidate, candNode.subscriptionId) !=
+                      beforePid) {
                 throw desktopError('policy_revision_conflict');
               }
             }

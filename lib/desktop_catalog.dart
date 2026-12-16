@@ -276,26 +276,30 @@ final class DesktopCatalog {
 
   String? _backupExclusionReason(CatalogMap source) {
     final metadata = catalogMap(source['metadata'] ?? {});
-    return metadata['hideURL'] == true ||
-            catalogList(source['nodes']).any((node) => node['hideURL'] == true) ||
-            catalogList(
-              source['hiddenNodes'] ?? const [],
-            ).any((node) => node['hideURL'] == true)
-        ? 'sharing_disabled'
-        : source['url'] != null && metadata['hideURL'] == null
-        ? 'sharing_refresh_required'
-        : null;
+    if (metadata['hideURL'] == true ||
+        catalogList(source['nodes']).any((node) => node['hideURL'] == true) ||
+        catalogList(
+          source['hiddenNodes'] ?? const [],
+        ).any((node) => node['hideURL'] == true)) {
+      return 'sharing_disabled';
+    }
+    if (source['url'] != null && metadata['hideURL'] == null) {
+      return 'sharing_refresh_required';
+    }
+    if (source['url'] != null &&
+        const {'pending', 'needsApproval'}.contains(source['status'])) {
+      return 'unconfirmed';
+    }
+    return null;
   }
 
   bool _sourceIsRestrictedForBackup(CatalogMap source) =>
-      _backupExclusionReason(source) != null ||
-      (source['url'] != null &&
-          const {'pending', 'needsApproval'}.contains(source['status']));
+      _backupExclusionReason(source) != null;
 
   /// What a backup carries: every subscription and its routing, minus
-  /// providers that forbid sharing (`hideURL`) or have not been refreshed
-  /// since Elarni checked that flag. Excluded subscriptions are named in
-  /// `excluded` so the user knows what stayed out.
+  /// providers that forbid sharing (`hideURL`), have not been refreshed since
+  /// Elarni checked that flag, or remain unconfirmed (`pending`/`needsApproval`).
+  /// Excluded subscriptions are named in `excluded` so the user knows what stayed out.
   ({CatalogMap document, List<CatalogMap> excluded}) backup() {
     final included = <CatalogMap>[], excluded = <CatalogMap>[];
     final left = <Object?>{};
@@ -328,11 +332,10 @@ final class DesktopCatalog {
     if ((excluded.isNotEmpty || hadRestrictedRoute) &&
         included.isEmpty &&
         kept.isEmpty) {
-      throw desktopError(
-        excluded.isNotEmpty
-            ? excluded.first['reason']! as String
-            : 'sharing_disabled',
-      );
+      final first = excluded.isNotEmpty
+          ? excluded.first['reason']! as String
+          : 'sharing_disabled';
+      throw desktopError(first == 'unconfirmed' ? 'approval_required' : first);
     }
     final keptRoutes = {for (final route in kept) route['id']};
     final document = {
@@ -402,12 +405,7 @@ final class DesktopCatalog {
         for (final source in sources)
           () {
             final metadata = catalogMap(source['metadata'] ?? const {});
-            final remote = source['url'] != null;
             final reason = _backupExclusionReason(source);
-            final unconfirmed =
-                remote &&
-                reason == null &&
-                const {'pending', 'needsApproval'}.contains(source['status']);
             final rawFetch = source['fetchOptions'];
             final fetchOptions = rawFetch is Map
                 ? <String, String>{
@@ -444,9 +442,8 @@ final class DesktopCatalog {
                     },
                 ],
               if (metadata['hideURL'] == true) 'hideURL': true,
-              'sharingStatus':
-                  reason ?? (unconfirmed ? 'unconfirmed' : 'eligible'),
-              'confirmed': !unconfirmed && reason == null,
+              'sharingStatus': reason ?? 'eligible',
+              'confirmed': reason == null,
             };
           }(),
       ],
@@ -518,9 +515,6 @@ final class DesktopCatalog {
       final reason = _backupExclusionReason(source);
       if (reason != null) {
         excluded.add({'name': source['name'], 'reason': reason});
-      } else if (source['url'] != null &&
-          const {'pending', 'needsApproval'}.contains(source['status'])) {
-        excluded.add({'name': source['name'], 'reason': 'unconfirmed'});
       }
     }
     final sanitized = RoutingPolicyBridge.sanitizeCatalogBackupV2(
@@ -743,9 +737,11 @@ final class DesktopCatalog {
           unactivatableRoutes.add({
             'profileId': item['id']! as String,
             'name': item['name'],
-            if (routeBudget['exceeded'] != null)
-              'exceeded': routeBudget['exceeded'],
-            if (routeBudget['error'] != null) 'error': routeBudget['error'],
+            if (routeBudget['code'] != null) 'code': routeBudget['code'],
+            if (routeBudget['rejected'] != null)
+              'rejected': routeBudget['rejected'],
+            if (routeBudget['counts'] != null) 'counts': routeBudget['counts'],
+            if (routeBudget['limits'] != null) 'limits': routeBudget['limits'],
           });
         }
       }
@@ -2066,11 +2062,33 @@ final class DesktopCatalog {
     final groupById = {
       for (final g in policyGroups) g['id']! as String: PolicyGroup.fromMap(g),
     };
-    final directServers = policy.referencedServers.toList();
-    final refGroups = [
-      for (final gid in policy.referencedGroups)
-        if (groupById[gid] case final g?) g,
-    ];
+    // Match Rust `policy_budget.rs:1551-1590`: exclude managed rules backed by
+    // a verified empty list (`[]`), while conservatively counting unfetched/missing lists.
+    final lists = catalogMap(activeRoute['lists'] ?? const {});
+    final directServers = <ServerRef>[];
+    final seenGroups = <String>{};
+    final refGroups = <PolicyGroup>[];
+    for (final rule in policy.rules) {
+      if (rule.kind == 'managed') {
+        final sid = rule.sourceId;
+        if (sid != null &&
+            lists.containsKey(sid) &&
+            lists[sid] is List &&
+            (lists[sid]! as List).isEmpty) {
+          continue;
+        }
+      }
+      final target = rule.target;
+      if (target == null) continue;
+      if (target.kind == 'server' && target.server != null) {
+        directServers.add(target.server!);
+      } else if (target.kind == 'group' && target.groupId != null) {
+        final gid = target.groupId!;
+        if (seenGroups.add(gid)) {
+          if (groupById[gid] case final g?) refGroups.add(g);
+        }
+      }
+    }
     final allServers = <ServerRef>{
       ...directServers,
       for (final g in refGroups) ...g.members.map((m) => m.server),
@@ -2176,8 +2194,9 @@ final class DesktopCatalog {
     final index = groups.indexWhere((g) => g['id'] == groupId);
     if (index < 0) throw desktopError('policy_reference_missing');
     final current = catalogMap(groups[index]);
+    final currentMembers = catalogList(current['members']);
     final nextMembers = members == null
-        ? catalogList(current['members'])
+        ? currentMembers
         : [
             for (final m in members)
               <String, Object?>{
@@ -2190,7 +2209,11 @@ final class DesktopCatalog {
                       },
               },
           ];
-    final nextStrategy = strategy ?? current['strategy']! as String;
+    if (members != null && nextMembers.isEmpty) {
+      throw desktopError('policy_group_empty');
+    }
+    final currentStrategy = current['strategy']! as String;
+    final nextStrategy = strategy ?? currentStrategy;
     Object? nextSelected = clearSelectedMember
         ? null
         : (selectedMemberId ?? current['selectedMemberId']);
@@ -2200,26 +2223,48 @@ final class DesktopCatalog {
           ? nextMembers.first['id']
           : null;
     }
+    final currentBlocked = current['blockedReason'] as String?;
+    final preserveBlocked =
+        currentBlocked != null &&
+        nextStrategy == currentStrategy &&
+        selectedMemberId == null &&
+        !clearSelectedMember &&
+        (nextMembers.isEmpty ||
+            (nextStrategy == 'select' && nextSelected == null));
     final nextGroup = <String, Object?>{
       'id': groupId,
       'name': name ?? current['name'],
       'strategy': nextStrategy,
       'members': nextMembers,
       if (nextSelected is String) 'selectedMemberId': nextSelected,
+      if (preserveBlocked) 'blockedReason': currentBlocked,
     };
     final candidateGroups = [
       for (var i = 0; i < groups.length; i++) i == index ? nextGroup : groups[i],
     ];
     final validated = validatePolicyGroups(
       candidateGroups,
-      PolicyValidationMode.userEdit,
+      preserveBlocked
+          ? PolicyValidationMode.trustedRepair
+          : PolicyValidationMode.userEdit,
       nodes: catalogNodeIndex(),
     );
+    final oldMemberIds = {
+      for (final m in currentMembers)
+        if (m['id'] case final String mid) mid,
+    };
+    final newMemberIds = {
+      for (final m in nextMembers)
+        if (m['id'] case final String mid) mid,
+    };
+    final removedMemberKeys = <String>{
+      if (members != null)
+        for (final mid in oldMemberIds)
+          if (!newMemberIds.contains(mid)) 'member:$groupId:$mid',
+    };
     _ensureV2();
     data['policyGroups'] = [for (final g in validated) g.toMap()];
-    rebuildPolicyBindings(
-      dropAbsentMembersForGroups: members != null ? {groupId} : const {},
-    );
+    rebuildPolicyBindings(dropAbsentMemberKeys: removedMemberKeys);
     bumpRevision();
     return validated[index].toMap();
   }
@@ -2525,11 +2570,20 @@ final class DesktopCatalog {
       final nextGroups = <CatalogMap>[];
       for (final rawGroup in policyGroups) {
         final group = PolicyGroup.fromMap(rawGroup);
+        final oldMemberIds = {for (final m in group.members) m.id};
         final nextMembers = <PolicyGroupMember>[];
         var changed = false;
+        String? replacementMemberId;
         for (final m in group.members) {
           if (!matchesServer(m.server)) {
-            nextMembers.add(m);
+            if (!nextMembers.any((e) => e.server == m.server)) {
+              nextMembers.add(m);
+              if (replacement?.kind == 'server' && m.server == replacement!.server) {
+                replacementMemberId = m.id;
+              }
+            } else {
+              changed = true;
+            }
             continue;
           }
           changed = true;
@@ -2538,23 +2592,22 @@ final class DesktopCatalog {
               nextMembers.add(
                 PolicyGroupMember(id: m.id, server: replacement!.server!),
               );
-            } else {
+              replacementMemberId = m.id;
+            }
+          }
+        }
+        if (action != 'repair') {
+          final finalMemberIds = {for (final m in nextMembers) m.id};
+          for (final mid in oldMemberIds) {
+            if (!finalMemberIds.contains(mid)) {
               dropAbsentMemberKeys.add(
                 _locatorKey({
                   'kind': 'groupMember',
                   'groupId': group.id,
-                  'memberId': m.id,
+                  'memberId': mid,
                 }),
               );
             }
-          } else if (action != 'repair') {
-            dropAbsentMemberKeys.add(
-              _locatorKey({
-                'kind': 'groupMember',
-                'groupId': group.id,
-                'memberId': m.id,
-              }),
-            );
           }
         }
         if (!changed) {
@@ -2565,7 +2618,7 @@ final class DesktopCatalog {
         String? blockedReason = group.blockedReason;
         if (nextSelected != null &&
             !nextMembers.any((m) => m.id == nextSelected)) {
-          nextSelected = null;
+          nextSelected = action == 'replaceWith' ? replacementMemberId : null;
         }
         if (nextMembers.isEmpty) {
           blockedReason = 'missing';
@@ -2817,7 +2870,7 @@ final class DesktopCatalog {
     final old = route(id);
     final copyId = desktopID();
     final copyName = '${old['name']} copy';
-    final profile = {...catalogMap(old['profile']), 'Name': copyName};
+    final profile = {...copyCatalog(catalogMap(old['profile'])), 'Name': copyName};
     CatalogMap? duplicatedPolicy;
     final customRuleIdRemap = <String, String>{};
     if (old['policy'] is Map) {
@@ -2825,7 +2878,17 @@ final class DesktopCatalog {
       final cloned = parsed.duplicateWithFreshIds(desktopID);
       duplicatedPolicy = cloned.policy.toMap();
       customRuleIdRemap.addAll(cloned.ruleIdMap);
+      profile['RouteOrder'] = cloned.policy.routeOrder;
+      syncManagedDestinations(profile, cloned.policy);
     }
+    final lists = copyCatalog(catalogMap(old['lists'] ?? const {}));
+    final rebuiltRouteModel =
+        (duplicatedPolicy != null || old['routeModel'] is! Map)
+        ? domain('mergeManagedRouting', {
+            'profile': profile,
+            'lists': lists,
+          })['routeModel']
+        : null;
     final derived = <String>{
       if (old['providerSubscriptionId'] case final String pid when pid.isNotEmpty)
         pid,
@@ -2847,8 +2910,10 @@ final class DesktopCatalog {
       ...copyCatalog(old),
       'id': copyId,
       'name': copyName,
-      'profile': profile,
-      'original': profile,
+      'profile': copyCatalog(profile),
+      'original': copyCatalog(profile),
+      'lists': lists,
+      if (rebuiltRouteModel != null) 'routeModel': rebuiltRouteModel,
       'source': 'local',
       'providerSubscriptionId': null,
       'edited': false,
@@ -3715,7 +3780,11 @@ final class DesktopCatalog {
     } on PlatformException catch (error) {
       if (error.code == 'unsupported_profile' &&
           policyGroupImportVersion < policyGroupImportV1 &&
-          looksLikeDisabledClashPolicyGroupInput(body, headers: feedHeaders)) {
+          (isDisabledClashPolicyGroupErrorMessage(error.message) ||
+              looksLikeDisabledClashPolicyGroupInput(
+                body,
+                headers: feedHeaders,
+              ))) {
         throw PlatformException(
           code: 'unsupported_profile',
           message: error.message ?? desktopError('unsupported_profile').message,

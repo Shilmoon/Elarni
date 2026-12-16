@@ -174,29 +174,143 @@ PlatformException _policyGroupImportRefused() => PlatformException(
   details: policyGroupImportRefusalMarker,
 );
 
-/// Best-effort detection of disabled F7 automatic Clash policy-group or forged
-/// capability payloads in raw (or base64-encoded) feed text and headers when
-/// `importClientProfiles` refuses it.
+/// Whether [message] matches a real Go `libXray` F7 capability/group refusal.
+bool isDisabledClashPolicyGroupErrorMessage(String? message) {
+  if (message == null || message.isEmpty) return false;
+  final lower = message.toLowerCase();
+  if (lower.contains('unsupported clash group') ||
+      lower.contains('clash automatic group') ||
+      lower.contains('clash group') ||
+      lower.contains('invalid or unsupported elarnigroups') ||
+      lower.contains('unsupported policygroupimportversion') ||
+      lower.contains('clash_probe_url_consent_required') ||
+      lower.contains('automatic group')) {
+    return true;
+  }
+  const topPrefix = 'unsupported clash top-level field ';
+  final idx = lower.indexOf(topPrefix);
+  if (idx >= 0) {
+    final field = lower
+        .substring(idx + topPrefix.length)
+        .trim()
+        .split(RegExp(r'[\s:]'))
+        .first;
+    if (const {
+      'policygroupimportversion',
+      'allowbuiltinprobesubstitution',
+      'elarnipolicy',
+      'policymanifest',
+      'proxy-providers',
+      'rule-providers',
+    }.contains(field)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+String _foldPolicyText(String input) {
+  final sb = StringBuffer();
+  for (final unit in input.codeUnits) {
+    switch (unit) {
+      case 0x017F: // Latin small letter long s
+        sb.writeCharCode(0x73);
+      case 0x212A: // Kelvin sign
+        sb.writeCharCode(0x6B);
+      case 0x0130:
+      case 0x0131:
+        sb.writeCharCode(0x69);
+      default:
+        sb.write(String.fromCharCode(unit).toLowerCase());
+    }
+  }
+  return sb.toString();
+}
+
+String _decodeJsonUnicodeEscapes(String raw) {
+  if (!raw.contains(r'\u') && !raw.contains(r'\U')) return raw;
+  return raw.replaceAllMapped(RegExp(r'\\u([0-9a-fA-F]{4})'), (m) {
+    final code = int.tryParse(m.group(1)!, radix: 16);
+    return code == null ? m.group(0)! : String.fromCharCode(code);
+  });
+}
+
+bool _jsonHasDisabledGroupOrForgedCap(Object? node) {
+  if (node is List) {
+    return node.any(_jsonHasDisabledGroupOrForgedCap);
+  }
+  if (node is! Map) return false;
+  for (final MapEntry(:key, :value) in node.entries) {
+    if (key is String) {
+      final folded = _foldPolicyText(key);
+      if (const {
+        'policygroupimportversion',
+        'allowbuiltinprobesubstitution',
+        'clashgroupimport',
+        'elarnipolicy',
+        'policymanifest',
+        'proxy-providers',
+        'rule-providers',
+      }.contains(folded)) {
+        return true;
+      }
+      if (folded == 'elarnigroups') {
+        if (value is! List) return true;
+        for (final entry in value) {
+          if (entry is! Map) return true;
+          String? groupType;
+          for (final MapEntry(key: ek, value: ev) in entry.entries) {
+            if (ek is String && _foldPolicyText(ek) == 'type') {
+              groupType = ev is String ? _foldPolicyText(ev) : null;
+              break;
+            }
+          }
+          if (groupType != 'select') return true;
+        }
+      }
+    }
+    if (_jsonHasDisabledGroupOrForgedCap(value)) return true;
+  }
+  return false;
+}
+
+/// Escape-aware detection of disabled F7 automatic Clash policy-group or forged
+/// capability payloads in raw, JSON (`\uXXXX`-escaped), YAML, or Base64-encoded
+/// feed text and headers when `importClientProfiles` refuses it.
 bool looksLikeDisabledClashPolicyGroupInput(
   String text, {
   CatalogMap? headers,
 }) {
   bool matchesText(String raw) {
-    final lower = raw.toLowerCase();
-    if (lower.contains('policygroupimportversion') ||
-        lower.contains('allowbuiltinprobesubstitution') ||
-        lower.contains('clashgroupimport')) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        if (_jsonHasDisabledGroupOrForgedCap(jsonDecode(trimmed))) return true;
+      } on Object {
+        // Fall through to escape-decoded text inspection for malformed JSON.
+      }
+    }
+    final normalized = _foldPolicyText(_decodeJsonUnicodeEscapes(raw));
+    if (normalized.contains('policygroupimportversion') ||
+        normalized.contains('allowbuiltinprobesubstitution') ||
+        normalized.contains('clashgroupimport') ||
+        normalized.contains('elarnipolicy') ||
+        normalized.contains('policymanifest') ||
+        RegExp(r'(^|\n|\{|,)\s*"?(proxy-providers|rule-providers)"?\s*:')
+            .hasMatch(normalized)) {
       return true;
     }
-    final hasAutoType =
-        RegExp(r'''\b(url-test|fallback)\b''').hasMatch(lower);
+    final hasAutoType = RegExp(
+      r'\b(url-test|fallback|load-balance|relay)\b',
+    ).hasMatch(normalized);
     if (!hasAutoType) return false;
-    return lower.contains('proxy-groups') || lower.contains('elarnigroups');
+    return normalized.contains('proxy-groups') ||
+        normalized.contains('elarnigroups');
   }
 
   if (headers != null) {
     for (final MapEntry(:key, :value) in headers.entries) {
-      final lk = key.toLowerCase();
+      final lk = _foldPolicyText(key);
       if (lk.contains('policygroupimportversion') ||
           lk.contains('allowbuiltinprobesubstitution') ||
           lk.contains('clashgroupimport')) {
