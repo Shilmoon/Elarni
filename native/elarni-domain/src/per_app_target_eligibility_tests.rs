@@ -595,6 +595,11 @@ fn per_app_target_eligibility_rejects_invalid_payloads() {
             json!({"servers": {}, "rules": [{"id": "a", "serverId": null}]}),
         ),
         ("rule is not object", json!({"servers": {}, "rules": ["a"]})),
+        ("positional array payload", json!([{}, []])),
+        (
+            "positional array rule",
+            json!({"servers": {}, "rules": [["app", "s"]]}),
+        ),
     ];
     for (name, payload) in invalid_payloads {
         let (status, reply) = call("perAppTargetEligibility", payload);

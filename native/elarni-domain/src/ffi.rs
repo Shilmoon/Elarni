@@ -675,9 +675,20 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
         },
         "directSources" => direct_sources(envelope.payload),
         "perAppTargetEligibility" => {
-            let Ok(payload) = serde_json::from_value::<
-                crate::profile::PerAppTargetEligibilityRequest,
-            >(envelope.payload) else {
+            let valid_objects = envelope.payload.as_object().is_some_and(|map| {
+                map.get("rules")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rules| rules.iter().all(Value::is_object))
+            });
+            let Some(payload) = valid_objects
+                .then(|| {
+                    serde_json::from_value::<crate::profile::PerAppTargetEligibilityRequest>(
+                        envelope.payload,
+                    )
+                    .ok()
+                })
+                .flatten()
+            else {
                 return (
                     ELARNI_STATUS_INVALID_ARGUMENT,
                     json!({"error": "invalid per-app target eligibility payload"}),
