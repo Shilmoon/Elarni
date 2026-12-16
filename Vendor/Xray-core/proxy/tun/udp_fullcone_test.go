@@ -305,9 +305,11 @@ func TestUDPPeerRoutingBoundedFlowsLRUEvictionAndExpiry(t *testing.T) {
 // peer storms while routing evaluation blocks bound pending maps at maxPendingPerSocket and clean up
 // safely on Close without double-release or races.
 func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
-	t.Run("bounded_peers_map", func(t *testing.T) {
+	t.Run("bounded_peers_map_and_no_overflow_migration", func(t *testing.T) {
 		var received atomic.Int64
-		started := make(chan *udpConn, 4)
+		var alikeAllow atomic.Bool
+		alikeAllow.Store(true)
+		started := make(chan *udpConn, maxSocketFlows+4)
 		h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
 			c := conn.(*udpConn)
 			started <- c
@@ -321,14 +323,17 @@ func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
 			}
 		}, func([]byte, net.Destination, net.Destination) error { return nil })
 		h.checkPeers = true
-		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool {
+			return alikeAllow.Load()
+		}
 		t.Cleanup(h.Close)
 
 		src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 43000)
 		totalPeers := peerLimit + 200
+		peers := make([]net.Destination, totalPeers)
 		for i := range totalPeers {
-			peer := net.UDPDestination(net.IPAddress([]byte{203, 0, byte(i / 250), byte(1 + i%250)}), net.Port(10000+i))
-			h.HandlePacket(src, peer, buf.FromBytes([]byte("m")))
+			peers[i] = net.UDPDestination(net.IPAddress([]byte{203, 0, byte(i / 250), byte(1 + i%250)}), net.Port(10000+i))
+			h.HandlePacket(src, peers[i], buf.FromBytes([]byte("m")))
 		}
 		primary := startedFlow(t, started)
 
@@ -337,25 +342,58 @@ func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
 			h.RLock()
 			pendingLen := len(h.pending)
 			h.RUnlock()
-			if pendingLen == 0 && received.Load() > 0 {
+			if pendingLen == 0 && received.Load() >= int64(totalPeers) {
 				break
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		names := primary.names.Load()
-		if names == nil {
-			t.Fatal("expected primary.names to be initialized")
+		// Collect all flows opened while admitting peerLimit+200 compatible peers.
+		// Once primary hits peerLimit, overflow peers must open a fresh bounded flow rather than
+		// riding primary unrecorded.
+		flows := []*udpConn{primary}
+		for {
+			select {
+			case extra := <-started:
+				flows = append(flows, extra)
+			default:
+				goto checkedFlows
+			}
 		}
-		names.Lock()
-		peerCount := len(names.peers)
-		names.Unlock()
-		if peerCount > peerLimit {
-			t.Fatalf("names.peers grew to %d, exceeds peerLimit %d", peerCount, peerLimit)
+	checkedFlows:
+		if len(flows) < 2 || len(flows) > maxSocketFlows {
+			t.Fatalf("opened %d flows for %d peers, want 2..%d", len(flows), totalPeers, maxSocketFlows)
+		}
+		for idx, fl := range flows {
+			if names := fl.names.Load(); names != nil {
+				names.Lock()
+				peerCount := len(names.peers)
+				names.Unlock()
+				if peerCount > peerLimit {
+					t.Fatalf("flow %d names.peers grew to %d, exceeds peerLimit %d", idx, peerCount, peerLimit)
+				}
+			}
+		}
+
+		// Simulate a policy switch (alike now returns false for new peers): every previously
+		// admitted peer — including all overflow peers past peerLimit — MUST stay on its live flow
+		// without opening any new flow or migrating.
+		alikeAllow.Store(false)
+		beforeRecv := received.Load()
+		for i := peerLimit - 10; i < totalPeers; i++ {
+			h.HandlePacket(src, peers[i], buf.FromBytes([]byte("s")))
+		}
+		deadline = time.Now().Add(5 * time.Second)
+		wantRecv := beforeRecv + int64(totalPeers-(peerLimit-10))
+		for time.Now().Before(deadline) && received.Load() < wantRecv {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if received.Load() < wantRecv {
+			t.Fatalf("post-switch packets received = %d, want %d", received.Load()-beforeRecv, totalPeers-(peerLimit-10))
 		}
 		select {
 		case extra := <-started:
-			t.Fatalf("compatible peer churn opened extra flow for %v", extra.dst)
-		default:
+			t.Fatalf("admitted overflow peer silently migrated to new flow %v after switch", extra.dst)
+		case <-time.After(30 * time.Millisecond):
 		}
 	})
 
@@ -408,4 +446,154 @@ func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
 		}
 		h.RUnlock()
 	})
+}
+
+// LRU eviction must cancel the evicted flow's dispatch context (so outbounds blocked on ctx.Done(),
+// such as blackhole, terminate immediately) and discard/release any unread queued buffers.
+func TestUDPPeerRoutingLRUEvictionCancelsDispatchAndDiscardsBuffers(t *testing.T) {
+	started := make(chan *udpConn, maxSocketFlows+8)
+	var active atomic.Int32
+	var canceled atomic.Int32
+	h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+		c := conn.(*udpConn)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if !c.attachCancel(cancel) {
+			canceled.Add(1)
+			_ = c.Close()
+			return
+		}
+		active.Add(1)
+		started <- c
+		defer func() {
+			active.Add(-1)
+			_ = c.Close()
+		}()
+		// Simulate blackhole: do not read c.queue, block only on ctx.Done().
+		<-ctx.Done()
+		canceled.Add(1)
+	}, func([]byte, net.Destination, net.Destination) error { return nil })
+	h.checkPeers = true
+	h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return false }
+	t.Cleanup(h.Close)
+
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44000)
+	total := maxSocketFlows + 4
+	flows := make([]*udpConn, 0, total)
+	for i := range total {
+		time.Sleep(time.Millisecond)
+		peer := net.UDPDestination(net.ParseAddress("203.0.113.10"), net.Port(5000+i))
+		h.HandlePacket(src, peer, buf.FromBytes([]byte("blocked")))
+		flows = append(flows, startedFlow(t, started))
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if active.Load() <= int32(maxSocketFlows) && canceled.Load() >= int32(total-maxSocketFlows) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := active.Load(); got > int32(maxSocketFlows) {
+		t.Fatalf("active blocked outbounds = %d, want <= %d after LRU eviction", got, maxSocketFlows)
+	}
+	if got := canceled.Load(); got < int32(total-maxSocketFlows) {
+		t.Fatalf("canceled evicted outbounds = %d, want >= %d", got, total-maxSocketFlows)
+	}
+	// Every evicted flow must have drained its unread packet queue.
+	for _, fl := range flows {
+		if !fl.over.Load() {
+			continue
+		}
+		fl.queue.mu.Lock()
+		remaining := len(fl.queue.items)
+		fl.queue.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("evicted flow %v retained %d unread queued buffers", fl.dst, remaining)
+		}
+	}
+}
+
+// A domain-first flow must account for its resolved IP address family (via FlowRoute.Resolved()
+// or local DNS resolution) so IPv4-resolved domain flows split from IPv6 literal peers and vice versa.
+func TestUDPPeerRoutingDomainFirstFlowSeparatesResolvedAddressFamily(t *testing.T) {
+	cases := []struct {
+		name         string
+		domain       string
+		resolvedIP   string
+		sameFamPeer  net.Destination
+		otherFamPeer net.Destination
+		viaDNSOnly   bool
+	}{
+		{
+			name:         "IPv4ResolvedSplitsIPv6Literal",
+			domain:       "v4.example.test",
+			resolvedIP:   "198.51.100.1",
+			sameFamPeer:  net.UDPDestination(net.ParseAddress("198.51.100.2"), 443),
+			otherFamPeer: net.UDPDestination(net.ParseAddress("2001:db8::1"), 443),
+		},
+		{
+			name:         "IPv6ResolvedSplitsIPv4Literal",
+			domain:       "v6.example.test",
+			resolvedIP:   "2001:db8::10",
+			sameFamPeer:  net.UDPDestination(net.ParseAddress("2001:db8::20"), 443),
+			otherFamPeer: net.UDPDestination(net.ParseAddress("198.51.100.20"), 443),
+		},
+		{
+			name:         "IPv4DNSBeforeResolveSplitsIPv6Literal",
+			domain:       "v4-pending.example.test",
+			resolvedIP:   "198.51.100.3",
+			sameFamPeer:  net.UDPDestination(net.ParseAddress("198.51.100.4"), 443),
+			otherFamPeer: net.UDPDestination(net.ParseAddress("2001:db8::2"), 443),
+			viaDNSOnly:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan *udpConn, 4)
+			h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+				c := conn.(*udpConn)
+				if !tc.viaDNSOnly && c.dst.Address.Family().IsDomain() && c.route != nil {
+					c.route.Resolve(net.ParseAddress(tc.resolvedIP))
+				}
+				started <- c
+			}, func([]byte, net.Destination, net.Destination) error { return nil })
+			h.checkPeers = true
+			h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+			if tc.viaDNSOnly {
+				h.realDomain = func(_ context.Context, addr net.Address, _ net.AddressFamily) (net.Address, error) {
+					if addr.Family().IsDomain() && addr.Domain() == tc.domain {
+						return net.ParseAddress(tc.resolvedIP), nil
+					}
+					return nil, io.EOF
+				}
+			}
+			t.Cleanup(h.Close)
+
+			src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 44100)
+			firstDst := net.UDPDestination(net.DomainAddress(tc.domain), 443)
+			h.HandlePacket(src, firstDst, buf.FromBytes([]byte("first")))
+			firstFlow := startedFlow(t, started)
+			if got := sent(t, firstFlow, 1); got[0] != "first to "+tc.domain+":443" {
+				t.Fatalf("first flow got %v", got)
+			}
+
+			// Same-family literal peer must share the domain-first flow.
+			h.HandlePacket(src, tc.sameFamPeer, buf.FromBytes([]byte("same")))
+			if got := sent(t, firstFlow, 1); got[0] != "same to "+tc.sameFamPeer.NetAddr() {
+				t.Fatalf("same-family literal did not share domain flow: got %v", got)
+			}
+
+			// Opposite-family literal peer must split onto its own flow.
+			h.HandlePacket(src, tc.otherFamPeer, buf.FromBytes([]byte("other")))
+			splitFlow := startedFlow(t, started)
+			if splitFlow == firstFlow || splitFlow.dst != tc.otherFamPeer {
+				t.Fatalf("opposite-family literal peer got flow dst=%v, want split flow for %v", splitFlow.dst, tc.otherFamPeer)
+			}
+			if got := sent(t, splitFlow, 1); got[0] != "other to "+tc.otherFamPeer.NetAddr() {
+				t.Fatalf("split flow got %v", got)
+			}
+		})
+	}
 }

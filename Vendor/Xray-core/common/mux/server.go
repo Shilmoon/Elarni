@@ -91,6 +91,10 @@ type routeRules interface {
 	InUseRoute(ctx context.Context) (context.Context, uint64)
 }
 
+type fakeDNSRules interface {
+	FakeDNSDomain(ctx context.Context, address net.Address) (string, bool)
+}
+
 // Moves is the number of the tunnel's last move, 0 for a dispatcher that tells of none.
 func (s *Server) Moves() uint64 {
 	if rules, ok := s.dispatcher.(movingRules); ok {
@@ -131,6 +135,14 @@ func (s *Server) SharesOutbound(ctx context.Context, flow *routing_session.FlowR
 		return rules.SharesOutbound(ctx, flow, original, target)
 	}
 	return true
+}
+
+// FakeDNSDomain forwards FakeDNS pool lookup to the underlying dispatcher when supported.
+func (s *Server) FakeDNSDomain(ctx context.Context, address net.Address) (string, bool) {
+	if rules, ok := s.dispatcher.(fakeDNSRules); ok {
+		return rules.FakeDNSDomain(ctx, address)
+	}
+	return "", false
 }
 
 // Start implements common.Runnable.

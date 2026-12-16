@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	goerrors "errors"
 	"slices"
 
 	"github.com/xtls/xray-core/common/buf"
@@ -43,14 +44,63 @@ func (u *udpConnectionHandler) currentGen() uint64 {
 	return 0
 }
 
-// compatibleAddressFamily reports whether a peer can share an outbound UDP socket dialed for flowDst.
+// familiesCompatible reports whether two address families can share a single outbound UDP socket.
 // Dual-stack sockets (e.g. SOCKS5 associations) keep IPv4 and IPv6 peers on separate flows so a
 // udp4 socket never attempts to write an IPv6 datagram or vice versa.
-func compatibleAddressFamily(flowDst, peerDst net.Destination) bool {
-	if flowDst.Address.Family().IsIP() && peerDst.Address.Family().IsIP() {
-		return flowDst.Address.Family() == peerDst.Address.Family()
+func familiesCompatible(a, b net.AddressFamily) bool {
+	if a.IsIP() && b.IsIP() {
+		return a == b
 	}
 	return true
+}
+
+func (c *udpConn) isFirstNamed() bool {
+	return (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
+		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
+}
+
+func (c *udpConn) resolvedFirstLocked(names *fakeNames) net.Address {
+	if c.route != nil {
+		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
+			return resolved
+		}
+	}
+	if names != nil && names.firstReal != nil && names.firstReal.Family().IsIP() {
+		return names.firstReal
+	}
+	return nil
+}
+
+// addressFamily returns the IP family of the flow's resolved endpoint when known, falling back
+// to the flow's first destination family.
+func (c *udpConn) addressFamily() net.AddressFamily {
+	if c.route != nil {
+		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
+			return resolved.Family()
+		}
+	}
+	if names := c.names.Load(); names != nil {
+		names.Lock()
+		firstReal := names.firstReal
+		names.Unlock()
+		if firstReal != nil && firstReal.Family().IsIP() {
+			return firstReal.Family()
+		}
+	}
+	if c.dst.Address != nil {
+		return c.dst.Address.Family()
+	}
+	return net.AddressFamilyDomain
+}
+
+func (c *udpConn) addressFamilyLocked(names *fakeNames) net.AddressFamily {
+	if resolved := c.resolvedFirstLocked(names); resolved != nil {
+		return resolved.Family()
+	}
+	if c.dst.Address != nil {
+		return c.dst.Address.Family()
+	}
+	return net.AddressFamilyDomain
 }
 
 // handlePeerPacket routes one non-DNS UDP datagram in per-peer mode (checkPeers && alike != nil):
@@ -59,6 +109,8 @@ func compatibleAddressFamily(flowDst, peerDst net.Destination) bool {
 // or start a new bounded flow on the socket.
 func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst net.Destination, data *buf.Buffer) {
 	isFake := u.real != nil && u.fake != nil && u.fake(dst.Address)
+	isDomain := dst.Address != nil && dst.Address.Family().IsDomain()
+	isNamed := isFake || isDomain
 
 	// Fast path: established peer on an existing live flow of this socket.
 	u.RLock()
@@ -68,7 +120,7 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 		return
 	}
 	if head := u.udpConns[key]; head != nil {
-		if handled, queued, retired := head.takeEstablishedChain(dst, isFake, data); handled && !retired {
+		if handled, queued, retired := head.takeEstablishedChain(dst, isNamed, data); handled && !retired {
 			if !queued {
 				errors.LogDebug(context.Background(), "drop udp with size ", data.Len(), " to ", dst.NetAddr(), " > queue full")
 				data.Release()
@@ -88,7 +140,7 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 	}
 	head := u.udpConns[key]
 	if head != nil {
-		if handled, queued, retired := head.takeEstablishedChain(dst, isFake, data); handled {
+		if handled, queued, retired := head.takeEstablishedChain(dst, isNamed, data); handled {
 			if retired {
 				u.pruneFlowChainLocked(key)
 				head = u.udpConns[key]
@@ -133,7 +185,7 @@ func (u *udpConnectionHandler) handlePeerPacket(key, own udpFlowKey, src, dst ne
 
 // takeEstablishedChain delivers b to whichever live flow in c's socket chain already owns dst,
 // preserving established peer stickiness across policy switches and Recovery moves.
-func (c *udpConn) takeEstablishedChain(dst net.Destination, isFake bool, b *buf.Buffer) (handled, queued, retired bool) {
+func (c *udpConn) takeEstablishedChain(dst net.Destination, isNamed bool, b *buf.Buffer) (handled, queued, retired bool) {
 	peer := udpPeer{dst.Address, dst.Port}
 	for flow := c; flow != nil; flow = flow.former.Load() {
 		if flow.over.Load() {
@@ -148,9 +200,13 @@ func (c *udpConn) takeEstablishedChain(dst net.Destination, isFake bool, b *buf.
 			continue
 		}
 		names.Lock()
-		if isFake {
+		if isNamed {
 			if alike, settled := names.alike[peer]; settled && alike {
-				queued, retired = flow.enqueueFor(names, dst.Address, b)
+				if dst.Address == flow.dst.Address {
+					queued, retired = flow.enqueue(b)
+				} else {
+					queued, retired = flow.enqueueFor(names, dst.Address, b)
+				}
 				names.Unlock()
 				return true, queued, retired
 			}
@@ -179,17 +235,152 @@ func (c *udpConn) fakeNamesFull() bool {
 	return full
 }
 
+func (c *udpConn) peersFull() bool {
+	names := c.names.Load()
+	if names == nil {
+		return false
+	}
+	names.Lock()
+	full := len(names.peers) >= peerLimit
+	names.Unlock()
+	return full
+}
+
+// conflictsWithLocked reports whether admitting dst (with resolved real IP when isNamed and
+// dst.Address != c.dst.Address) onto flow c would create an ambiguous reverse source mapping
+// with c.dst or any already-admitted peer on c. Caller holds names.Lock().
+func (c *udpConn) conflictsWithLocked(names *fakeNames, dst net.Destination, real net.Address, isNamed bool) bool {
+	firstIsNamed := c.isFirstNamed()
+	firstReal := c.resolvedFirstLocked(names)
+	if isNamed {
+		if dst.Address == c.dst.Address {
+			if firstReal != nil {
+				rp := udpPeer{firstReal, dst.Port}
+				if existing, ok := names.fake[rp]; ok && existing != dst.Address {
+					return true
+				}
+				if _, ok := names.literal[rp]; ok {
+					return true
+				}
+				if _, ok := names.peers[rp]; ok {
+					return true
+				}
+			} else {
+				for p, orig := range names.fake {
+					if p.port == dst.Port && orig != dst.Address {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		if real == nil || !real.Family().IsIP() {
+			return true
+		}
+		rp := udpPeer{real, dst.Port}
+		if !firstIsNamed {
+			if c.dst.Address == real && c.dst.Port == dst.Port {
+				return true
+			}
+		} else if firstReal == nil {
+			if dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}] {
+				return true
+			}
+		} else if real == firstReal && (dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}]) {
+			return true
+		}
+		if existing, ok := names.fake[rp]; ok && existing != dst.Address {
+			return true
+		}
+		if _, ok := names.literal[rp]; ok {
+			return true
+		}
+		if _, ok := names.peers[rp]; ok {
+			return true
+		}
+		return false
+	}
+	lp := udpPeer{dst.Address, dst.Port}
+	if firstIsNamed && firstReal != nil && dst.Address == firstReal &&
+		(dst.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, dst.Port}]) {
+		return true
+	}
+	if _, ok := names.fake[lp]; ok {
+		return true
+	}
+	return false
+}
+
+// resolveFirstReal resolves flow.dst to its real IP outside u.Lock() when FlowRoute.Resolved()
+// has not yet been populated (e.g. pipelined packets before outbound dial completes).
+func (u *udpConnectionHandler) resolveFirstReal(ctx context.Context, flow *udpConn) net.Address {
+	if flow.route != nil {
+		if resolved := flow.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
+			return resolved
+		}
+	}
+	if !flow.isFirstNamed() {
+		return nil
+	}
+	if names := flow.names.Load(); names != nil {
+		names.Lock()
+		cached := names.firstReal
+		names.Unlock()
+		if cached != nil && cached.Family().IsIP() {
+			return cached
+		}
+	}
+	var resolved net.Address
+	var err error
+	if u.fake != nil && u.real != nil && u.fake(flow.dst.Address) {
+		resolved, err = u.real(ctx, flow.dst.Address)
+	} else if flow.dst.Address != nil && flow.dst.Address.Family().IsDomain() && u.realDomain != nil {
+		resolved, err = u.realDomain(ctx, flow.dst.Address, net.AddressFamilyDomain)
+	}
+	if err != nil || resolved == nil || !resolved.Family().IsIP() {
+		return nil
+	}
+	return resolved
+}
+
+func (u *udpConnectionHandler) deliverEstablishedLocked(key udpFlowKey, dst net.Destination, isNamed bool, held []*buf.Buffer) bool {
+	head := u.udpConns[key]
+	if head == nil {
+		return false
+	}
+	for i, b := range held {
+		handled, queued, retired := head.takeEstablishedChain(dst, isNamed, b)
+		if !handled || retired {
+			if i == 0 {
+				return false
+			}
+			// First packet already delivered; release any remaining on sudden retirement.
+			buf.ReleaseMulti(held[i:])
+			return true
+		}
+		if !queued {
+			b.Release()
+		}
+	}
+	return true
+}
+
 // settlePeer evaluates a new peer against the socket's live flows under one coherent F5
-// routeGeneration snapshot: if a live flow has a compatible logical owner and selected outbound,
-// the peer joins it (resolving FakeDNS first if needed); otherwise it starts a new bounded flow
-// on the socket.
+// routeGeneration snapshot: if a live flow has a compatible logical owner, selected outbound,
+// address family, peer capacity, and unambiguous reverse mapping, the peer joins it; otherwise
+// it starts a new bounded flow on the socket.
 func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Destination, isFake bool, entry *pendingPeer) {
 	peer := udpPeer{dst.Address, dst.Port}
+	isDomain := dst.Address != nil && dst.Address.Family().IsDomain()
+	isNamed := isFake || isDomain
 	ctx, gen := context.Background(), uint64(0)
 	if u.inUse != nil {
 		ctx, gen = u.inUse()
 	}
 	var checked []*udpConn
+	var resolvedFake net.Address
+	var resolvedFakeErr error
+	var resolvedFakeDone bool
 	const maxChecks = maxSocketFlows * 2
 
 	for len(checked) < maxChecks {
@@ -203,7 +394,11 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			if flow.over.Load() || flow.route == nil || slices.Contains(checked, flow) {
 				continue
 			}
-			if !compatibleAddressFamily(flow.dst, dst) {
+			if (isNamed && flow.fakeNamesFull()) || (!isNamed && flow.peersFull()) {
+				checked = append(checked, flow)
+				continue
+			}
+			if !familiesCompatible(flow.addressFamily(), dst.Address.Family()) {
 				checked = append(checked, flow)
 				continue
 			}
@@ -218,7 +413,7 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 				continue
 			}
 			if u.alike(ctx, flow.route, dst) {
-				if isFake && flow.fakeNamesFull() {
+				if (isNamed && flow.fakeNamesFull()) || (!isNamed && flow.peersFull()) {
 					continue
 				}
 				matched = flow
@@ -227,15 +422,57 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 		}
 
 		if matched != nil {
+			firstReal := u.resolveFirstReal(ctx, matched)
+			flowFamily := matched.addressFamily()
+			if firstReal != nil && firstReal.Family().IsIP() {
+				flowFamily = firstReal.Family()
+			}
+
 			var real net.Address
 			var err error
-			if isFake && dst.Address != matched.dst.Address {
-				names := matched.loadNames()
-				names.Lock()
-				real = names.real[dst.Address]
-				names.Unlock()
+			splitCandidate := false
+			if isNamed && dst.Address != matched.dst.Address {
+				if names := matched.names.Load(); names != nil {
+					names.Lock()
+					real = names.real[dst.Address]
+					names.Unlock()
+				}
 				if real == nil {
-					real, err = u.real(ctx, dst.Address)
+					if isFake {
+						if !resolvedFakeDone {
+							resolvedFake, resolvedFakeErr = u.real(ctx, dst.Address)
+							resolvedFakeDone = true
+						}
+						real, err = resolvedFake, resolvedFakeErr
+						if err != nil && goerrors.Is(err, errFakeDNSLookupFailed) {
+							// Mapped FakeDNS name with no local DNS record (e.g. remote proxy):
+							// split to its own flow so the remote proxy resolves it remotely.
+							splitCandidate = true
+							err = nil
+						}
+					} else if u.realDomain != nil {
+						real, err = u.realDomain(ctx, dst.Address, flowFamily)
+						if err != nil || real == nil {
+							splitCandidate = true
+							err = nil
+						}
+					} else {
+						splitCandidate = true
+					}
+				}
+			}
+			if splitCandidate {
+				continue
+			}
+
+			peerFamily := dst.Address.Family()
+			if real != nil && real.Family().IsIP() {
+				peerFamily = real.Family()
+			}
+			if err == nil {
+				if !familiesCompatible(flowFamily, peerFamily) ||
+					(matched.dst.Address.Family().IsDomain() && !flowFamily.IsIP() && peerFamily.IsIP()) {
+					continue
 				}
 			}
 
@@ -251,32 +488,60 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 				buf.ReleaseMulti(held)
 				return
 			}
+			if head := u.udpConns[key]; head != nil && u.hasEstablishedLocked(head, dst, isNamed) {
+				held := u.takePendingLocked(own, src, entry)
+				if !u.deliverEstablishedLocked(key, dst, isNamed, held) {
+					u.startSocketFlowLocked(key, src, dst, gen, held)
+				}
+				u.Unlock()
+				return
+			}
 			if matched.over.Load() {
 				u.Unlock()
 				continue
 			}
 			names := matched.loadNames()
 			names.Lock()
-			if isFake && len(names.alike) >= fakeNameLimit {
+			if firstReal != nil && names.firstReal == nil {
+				names.firstReal = firstReal
+			}
+			effectiveFlowFamily := matched.addressFamilyLocked(names)
+			if !familiesCompatible(effectiveFlowFamily, peerFamily) ||
+				(matched.dst.Address.Family().IsDomain() && !effectiveFlowFamily.IsIP() && peerFamily.IsIP()) {
+				names.Unlock()
+				u.Unlock()
+				continue
+			}
+			if (isNamed && len(names.alike) >= fakeNameLimit) || (!isNamed && len(names.peers) >= peerLimit) {
+				names.Unlock()
+				u.Unlock()
+				continue
+			}
+			if matched.conflictsWithLocked(names, dst, real, isNamed) {
 				names.Unlock()
 				u.Unlock()
 				continue
 			}
 			held := u.takePendingLocked(own, src, entry)
-			if isFake {
+			if isNamed {
 				names.alike[peer] = true
-				if real != nil {
+				if dst.Address != matched.dst.Address && real != nil {
 					names.real[dst.Address] = real
-				}
-				for _, b := range held {
-					if queued, _ := matched.enqueueFor(names, dst.Address, b); !queued {
-						b.Release()
+					names.fake[udpPeer{real, dst.Port}] = dst.Address
+					for _, b := range held {
+						if queued, _ := matched.enqueueFor(names, dst.Address, b); !queued {
+							b.Release()
+						}
+					}
+				} else {
+					for _, b := range held {
+						if queued, _ := matched.enqueue(b); !queued {
+							b.Release()
+						}
 					}
 				}
 			} else {
-				if len(names.peers) < peerLimit {
-					names.peers[peer] = struct{}{}
-				}
+				names.peers[peer] = struct{}{}
 				matched.noteLiteralLocked(names, dst)
 				for _, b := range held {
 					if queued, _ := matched.enqueue(b); !queued {
@@ -294,12 +559,29 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 			u.Unlock()
 			return
 		}
+		if head := u.udpConns[key]; head != nil && u.hasEstablishedLocked(head, dst, isNamed) {
+			held := u.takePendingLocked(own, src, entry)
+			if !u.deliverEstablishedLocked(key, dst, isNamed, held) {
+				u.startSocketFlowLocked(key, src, dst, gen, held)
+			}
+			u.Unlock()
+			return
+		}
 		hasUnchecked := false
 		for flow := u.udpConns[key]; flow != nil; flow = flow.former.Load() {
-			if !flow.over.Load() && flow.route != nil && !slices.Contains(checked, flow) && compatibleAddressFamily(flow.dst, dst) {
-				hasUnchecked = true
-				break
+			if flow.over.Load() || flow.route == nil || slices.Contains(checked, flow) {
+				continue
 			}
+			if (isNamed && flow.fakeNamesFull()) || (!isNamed && flow.peersFull()) {
+				checked = append(checked, flow)
+				continue
+			}
+			if !familiesCompatible(flow.addressFamily(), dst.Address.Family()) {
+				checked = append(checked, flow)
+				continue
+			}
+			hasUnchecked = true
+			break
 		}
 		if hasUnchecked && len(checked) < maxChecks {
 			u.Unlock()
@@ -316,9 +598,45 @@ func (u *udpConnectionHandler) settlePeer(key, own udpFlowKey, src, dst net.Dest
 		u.Unlock()
 		return
 	}
+	if head := u.udpConns[key]; head != nil && u.hasEstablishedLocked(head, dst, isNamed) {
+		held := u.takePendingLocked(own, src, entry)
+		if !u.deliverEstablishedLocked(key, dst, isNamed, held) {
+			u.startSocketFlowLocked(key, src, dst, gen, held)
+		}
+		u.Unlock()
+		return
+	}
 	held := u.takePendingLocked(own, src, entry)
 	u.startSocketFlowLocked(key, src, dst, gen, held)
 	u.Unlock()
+}
+
+func (u *udpConnectionHandler) hasEstablishedLocked(head *udpConn, dst net.Destination, isNamed bool) bool {
+	peer := udpPeer{dst.Address, dst.Port}
+	for flow := head; flow != nil; flow = flow.former.Load() {
+		if flow.over.Load() {
+			continue
+		}
+		if dst == flow.dst {
+			return true
+		}
+		names := flow.names.Load()
+		if names == nil {
+			continue
+		}
+		names.Lock()
+		var owned bool
+		if isNamed {
+			owned = names.alike[peer]
+		} else {
+			_, owned = names.peers[peer]
+		}
+		names.Unlock()
+		if owned {
+			return true
+		}
+	}
+	return false
 }
 
 func (u *udpConnectionHandler) takePendingLocked(own udpFlowKey, src net.Destination, entry *pendingPeer) []*buf.Buffer {
@@ -365,11 +683,7 @@ func (u *udpConnectionHandler) startSocketFlowLocked(key udpFlowKey, src, dst ne
 		}
 	}
 	if !queuedAny {
-		conn.over.Store(true)
-		conn.queue.close()
-		if conn.route != nil {
-			conn.route.End()
-		}
+		conn.evict()
 		u.pruneFlowChainLocked(key)
 		return
 	}
@@ -396,12 +710,7 @@ func (c *udpConn) followBounded(prev *udpConn, limit int) {
 		}
 		victim := live[victimIdx]
 		live = append(live[:victimIdx], live[victimIdx+1:]...)
-		victim.over.Store(true)
-		victim.former.Store(nil)
-		victim.queue.close()
-		if victim.route != nil {
-			victim.route.End()
-		}
+		victim.evict()
 	}
 	cur := c
 	for _, flow := range live {
@@ -473,12 +782,7 @@ func (c *udpConn) follow(former *udpConn) {
 		if kept == formerFlows {
 			for evict := next; evict != nil; {
 				after := evict.former.Load()
-				evict.over.Store(true)
-				evict.former.Store(nil)
-				evict.queue.close()
-				if evict.route != nil {
-					evict.route.End()
-				}
+				evict.evict()
 				evict = after
 			}
 			next = nil

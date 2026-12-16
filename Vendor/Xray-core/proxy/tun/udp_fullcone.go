@@ -42,6 +42,8 @@ type udpConnectionHandler struct {
 	// fake reports a FakeDNS address and real looks up the address of its name; both nil without FakeDNS.
 	fake func(net.Address) bool
 	real func(context.Context, net.Address) (net.Address, error)
+	// realDomain looks up a literal domain destination (e.g. SOCKS5 ATYP domain) in preferredFamily.
+	realDomain func(context.Context, net.Address, net.AddressFamily) (net.Address, error)
 	// alike reports whether the rules send what a socket sends to a peer, by its name when it is a FakeDNS
 	// address, to the outbound its flow went to; nil when nothing can tell, and every peer then stays in
 	// the socket's flow.
@@ -149,7 +151,7 @@ func (u *udpConnectionHandler) placeAfter(key udpFlowKey, src, dst net.Destinati
 		if retired {
 			// Admission replaced this flow and its session is ending: the datagram starts a new one (Elarni).
 			delete(u.udpConns, key)
-			conn.queue.close()
+			conn.evict()
 			continue
 		}
 		if !queued {
@@ -174,12 +176,7 @@ func (u *udpConnectionHandler) Close() {
 		// with the socket's former flows, which still have their peers (udp_moves.go)
 		for conn != nil {
 			next := conn.former.Load()
-			conn.over.Store(true)
-			conn.former.Store(nil)
-			conn.queue.close()
-			if conn.route != nil {
-				conn.route.End()
-			}
+			conn.evict()
 			conn = next
 		}
 	}
@@ -200,9 +197,11 @@ func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	// Close runs twice per flow; a newer conn may already own this key, or conn may sit inside the
 	// socket's flow chain. Unlink any closed flows so expired flows release memory immediately.
 	u.pruneFlowChainLocked(conn.key)
-	// Also of a former flow, which no table entry ends: its reader waits on the queue.
-	conn.queue.close()
 	u.Unlock()
+	// Also of a former or evicted flow: cancel any active dispatch context and release unread
+	// queued buffers immediately.
+	conn.cancelDispatch()
+	conn.queue.closeAndDiscard()
 }
 
 // udp connection abstraction
@@ -227,6 +226,53 @@ type udpConn struct {
 	confirmed atomic.Uint64
 	former    atomic.Pointer[udpConn]
 	over      atomic.Bool
+	// Dispatch context cancellation attached by Handler.serve / SocketFlows.Open so LRU eviction
+	// or handler Close terminates blocked outbounds (e.g. blackhole) promptly.
+	cancelMu sync.Mutex
+	cancel   context.CancelFunc
+	canceled bool
+}
+
+// attachCancel binds the flow's dispatch context cancel func. It returns false (and invokes cancel
+// immediately) if the flow was already evicted or closed before serve started.
+func (c *udpConn) attachCancel(cancel context.CancelFunc) bool {
+	c.cancelMu.Lock()
+	already := c.canceled
+	if !already {
+		c.cancel = cancel
+	}
+	c.cancelMu.Unlock()
+	if already {
+		if cancel != nil {
+			cancel()
+		}
+		return false
+	}
+	return true
+}
+
+// cancelDispatch marks the flow canceled and invokes any attached dispatch context cancel func.
+func (c *udpConn) cancelDispatch() {
+	c.cancelMu.Lock()
+	c.canceled = true
+	cancel := c.cancel
+	c.cancel = nil
+	c.cancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// evict terminates an evicted or closed flow, canceling its dispatch context, discarding and
+// releasing any unread queued buffers, and signaling any route waiters.
+func (c *udpConn) evict() {
+	c.over.Store(true)
+	c.former.Store(nil)
+	c.cancelDispatch()
+	c.queue.closeAndDiscard()
+	if c.route != nil {
+		c.route.End()
+	}
 }
 
 // fakeNames turns the FakeDNS addresses one flow talks to, other than its first destination, into the
@@ -243,11 +289,12 @@ type udpConn struct {
 // keep their own set so they are noted even before the first name resolves and outside the fake-name cap.
 type fakeNames struct {
 	sync.Mutex
-	real    map[net.Address]net.Address // fake address -> the address of its name
-	fake    map[udpPeer]net.Address     // that address and the port the app sent to -> the address it sent to
-	literal map[udpPeer]struct{}        // literal address and port the app last sent to
-	alike   map[udpPeer]bool            // fake address and port -> the rules send it this flow's way
-	waiting map[udpPeer][]*buf.Buffer   // datagrams held while that is found out and the name looked up
+	firstReal net.Address                 // cached local resolution of flow.dst when FlowRoute.Resolved() is nil
+	real      map[net.Address]net.Address // fake/domain address -> the address of its name
+	fake      map[udpPeer]net.Address     // that address and the port the app sent to -> the address it sent to
+	literal   map[udpPeer]struct{}        // literal address and port the app last sent to
+	alike     map[udpPeer]bool            // fake/domain address and port -> the rules send it this flow's way
+	waiting   map[udpPeer][]*buf.Buffer   // datagrams held while that is found out and the name looked up
 	// the other peers the flow talks to, and so keeps over a move of the tunnel (udp_moves.go); a new one
 	// after a move waits in waiting as a name does
 	peers map[udpPeer]struct{}
@@ -363,12 +410,15 @@ func (c *udpConn) noteLiteral(dst net.Destination) {
 	if c.route != nil {
 		first = c.route.Resolved()
 	}
-	firstIsFake := c.handler.fake != nil && c.handler.fake(c.dst.Address)
-	if c.route == nil || (first != nil && dst.Address != first) || (first == nil && !firstIsFake) {
-		if names := c.names.Load(); names != nil {
-			names.Lock()
-			delete(names.fake, peer)
-			names.Unlock()
+	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
+		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
+	if c.route == nil || (first != nil && dst.Address != first) || (first == nil && !firstIsNamed) {
+		if !c.handler.checkPeers {
+			if names := c.names.Load(); names != nil {
+				names.Lock()
+				delete(names.fake, peer)
+				names.Unlock()
+			}
 		}
 		return
 	}
@@ -384,13 +434,16 @@ func (c *udpConn) noteLiteralLocked(names *fakeNames, dst net.Destination) {
 		return
 	}
 	peer := udpPeer{dst.Address, dst.Port}
-	delete(names.fake, peer)
+	if !c.handler.checkPeers {
+		delete(names.fake, peer)
+	}
 	var first net.Address
 	if c.route != nil {
 		first = c.route.Resolved()
 	}
-	firstIsFake := c.handler.fake != nil && c.handler.fake(c.dst.Address)
-	if (first != nil && dst.Address != first) || (first == nil && !firstIsFake) {
+	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
+		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
+	if (first != nil && dst.Address != first) || (first == nil && !firstIsNamed) {
 		return
 	}
 	if _, known := names.literal[peer]; known {
@@ -542,9 +595,11 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 		first = c.route.Resolved()
 	}
 	atFirst := first != nil && peer.Address == first
-	// A proxy outbound (Shadowsocks, Trojan, XUDP, ...) may resolve the flow's first FakeDNS
-	// destination remotely and report the real server IP on replies without calling FlowRoute.Resolve.
-	remoteFirst := first == nil && c.handler.fake != nil && c.handler.fake(c.dst.Address)
+	// A proxy outbound (Shadowsocks, Trojan, XUDP, ...) may resolve the flow's first FakeDNS or
+	// domain destination remotely and report the real server IP on replies without calling FlowRoute.Resolve.
+	firstIsNamed := (c.handler.fake != nil && c.handler.fake(c.dst.Address)) ||
+		(c.dst.Address != nil && c.dst.Address.Family().IsDomain())
+	remoteFirst := first == nil && firstIsNamed
 	p := udpPeer{peer.Address, peer.Port}
 	if names := c.names.Load(); names != nil {
 		names.Lock()
@@ -785,4 +840,17 @@ func (q *packetQueue) close() {
 		q.closed = true
 		close(q.notify)
 	}
+}
+
+// closeAndDiscard closes q and releases any unread queued buffers immediately.
+func (q *packetQueue) closeAndDiscard() {
+	q.mu.Lock()
+	items := q.items
+	q.items = nil
+	if !q.closed {
+		q.closed = true
+		close(q.notify)
+	}
+	q.mu.Unlock()
+	buf.ReleaseMulti(items)
 }

@@ -120,6 +120,19 @@ func (d *DefaultDispatcher) fakeDNSDomain(content *session.Content, address net.
 	return ""
 }
 
+// FakeDNSDomain reports whether address belongs to the instance's FakeDNS pool when FakeDNS
+// sniffing is enabled on ctx, returning its mapped domain name (empty if unmapped) and whether
+// it is in the pool.
+func (d *DefaultDispatcher) FakeDNSDomain(ctx context.Context, address net.Address) (string, bool) {
+	if d.fdns == nil || address == nil || !address.Family().IsIP() || !fakeDNSSniffingEnabled(session.ContentFromContext(ctx)) {
+		return "", false
+	}
+	if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(address) {
+		return fkr0.GetDomainFromFakeDNS(address), true
+	}
+	return "", false
+}
+
 // EvaluateFlowDecision resolves the terminal outbound and logical ownership that the rules ctx is
 // pinned to would give (original, target) for a flow whose first decision was link, following
 // loopback re-entry without routing a new connection or firing rule webhooks.
@@ -177,9 +190,10 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 	if !ok {
 		return false
 	}
-	// A caller that did not translate a FakeDNS IP (original == target, such as
-	// transport/internet/udp) cannot safely share a link for a different FakeDNS destination
-	// because secondary datagrams would reach the outbound as raw fake IPs without translation.
+	// A caller that did not translate a FakeDNS IP (original == target) cannot safely share a
+	// link for a different FakeDNS destination because secondary datagrams would reach the
+	// outbound as raw fake IPs without translation. Translating callers (proxy/tun and
+	// transport/internet/udp) pass target as the mapped FakeDNS domain (original != target).
 	if original == target && d.fakeDNSDomain(link.Content, original.Address) != "" {
 		if link.Outbound == nil || link.Outbound.OriginalTarget != original {
 			return false

@@ -21,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // idleTimeout ends a flow with no datagram in either direction.
@@ -35,22 +36,34 @@ type connEntry struct {
 	// Elarni: written by the timer's goroutine, read under the dispatcher's lock.
 	closed atomic.Bool
 	// Elarni (moves.go): where the core notes the link's routing; the routeGeneration the link was
-	// routed under; its first destination (for port-53 and family isolation); the destinations it
-	// carries; last activity timestamp (for LRU eviction); whether handleInput already finished;
-	// and the association's previous link. Non-atomic fields are guarded by the dispatcher's lock.
-	route    *routing_session.FlowRoute
-	move     uint64
-	first    net.Destination
-	peers    map[net.Destination]struct{}
-	lastUsed atomic.Int64
-	ended    bool
-	former   *connEntry
+	// routed under; its first destination (for port-53 and family isolation); whether first is a
+	// FakeDNS address and its cached local resolution; the destinations it carries; per-link
+	// FakeDNS/domain forward & reverse translation maps; literal peers noted on a named-first link;
+	// last activity timestamp (for LRU eviction); whether handleInput already finished; and the
+	// association's previous link. Non-atomic fields are guarded by the dispatcher's lock.
+	route     *routing_session.FlowRoute
+	move      uint64
+	first     net.Destination
+	firstFake bool
+	firstReal net.Address
+	peers     map[net.Destination]struct{}
+	real      map[net.Address]net.Address
+	fake      map[udpPeer]net.Address
+	literal   map[udpPeer]struct{}
+	lastUsed  atomic.Int64
+	ended     bool
+	former    *connEntry
 }
 
 func (c *connEntry) touch() { c.lastUsed.Store(time.Now().UnixNano()) }
 
 func (c *connEntry) Close() error {
-	c.timer.SetTimeout(0)
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.timer != nil {
+		c.timer.SetTimeout(0)
+	}
 	return nil
 }
 
@@ -77,6 +90,10 @@ type Dispatcher struct {
 	repliesOnly bool
 	// Elarni: the tunnel's moves, where the dispatcher tells of them (moves.go).
 	rules movingRules
+	// Elarni: per-peer in-flight settlement serialization and optional FakeDNS/DNS hooks (moves.go).
+	settling     map[net.Destination]chan struct{}
+	fakeDomainFn func(ctx context.Context, addr net.Address) (domain string, inPool bool)
+	resolveIPFn  func(ctx context.Context, domain string, strategy internet.DomainStrategy) (net.Address, error)
 }
 
 func NewDispatcher(dispatcher routing.Dispatcher, callback ResponseCallback) *Dispatcher {
@@ -108,6 +125,9 @@ func (v *Dispatcher) RemoveRay() {
 		next := link.former
 		link.former = nil
 		link.peers = nil
+		link.real = nil
+		link.fake = nil
+		link.literal = nil
 		link.Close()
 		link = next
 	}
@@ -116,7 +136,7 @@ func (v *Dispatcher) RemoveRay() {
 
 // getInboundRay is the link the datagram to peer goes by; dest is what its caller routes a new
 // link by. Elarni: evaluates new peers per routing policy and preserves compatible full-cone sharing (moves.go).
-func (v *Dispatcher) getInboundRay(ctx context.Context, dest, peer net.Destination) (*connEntry, error) {
+func (v *Dispatcher) getInboundRay(ctx context.Context, dest, peer net.Destination) (*connEntry, net.Destination, error) {
 	return v.resolveLink(ctx, dest, peer)
 }
 
@@ -141,10 +161,10 @@ func isolateLinkContext(ctx context.Context) context.Context {
 
 // open starts the association's newest link, routed as a connection to dest, with former the
 // one before it. Holds the lock.
-func (v *Dispatcher) open(ctx context.Context, dest net.Destination, former *connEntry) (*connEntry, error) {
+func (v *Dispatcher) open(ctx context.Context, dest net.Destination, firstFake bool, former *connEntry) (*connEntry, error) {
 	errors.LogInfo(ctx, "establishing new connection for ", dest)
 
-	entry := &connEntry{first: dest, former: former}
+	entry := &connEntry{first: dest, firstFake: firstFake, former: former}
 	entry.touch()
 	ctx = isolateLinkContext(ctx)
 	if v.rules != nil {
@@ -177,6 +197,9 @@ func (v *Dispatcher) linkFinished(ended *connEntry) {
 	v.Lock()
 	ended.ended = true
 	ended.peers = nil
+	ended.real = nil
+	ended.fake = nil
+	ended.literal = nil
 	v.conn = kept(v.conn)
 	others := v.conn != nil
 	callClose := v.callClose
@@ -186,11 +209,46 @@ func (v *Dispatcher) linkFinished(ended *connEntry) {
 	}
 }
 
-func (v *Dispatcher) hasPeer(conn *connEntry, peer net.Destination) bool {
+func (v *Dispatcher) replySource(conn *connEntry, dest, peer net.Destination) net.Destination {
+	if peer.Address == nil || peer.Address.Family().IsDomain() {
+		return peer
+	}
+	var first net.Address
+	if conn.route != nil {
+		first = conn.route.Resolved()
+	}
+	atFirst := first != nil && peer.Address == first
 	v.RLock()
-	ok := conn.has(peer)
+	firstIsNamed := conn.firstFake || (dest.Address != nil && dest.Address.Family().IsDomain())
+	remoteFirst := first == nil && firstIsNamed
+	p := udpPeer{peer.Address, peer.Port}
+	if atFirst && (peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))) {
+		v.RUnlock()
+		peer.Address = dest.Address
+		return peer
+	}
+	if orig, ok := conn.fake[p]; ok {
+		v.RUnlock()
+		peer.Address = orig
+		return peer
+	}
+	if atFirst || remoteFirst {
+		if _, ok := conn.literal[p]; ok {
+			v.RUnlock()
+			return peer
+		}
+		if conn.has(peer) {
+			v.RUnlock()
+			return peer
+		}
+	}
+	if remoteFirst && (peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))) {
+		v.RUnlock()
+		peer.Address = dest.Address
+		return peer
+	}
 	v.RUnlock()
-	return ok
+	return peer
 }
 
 func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, payload *buf.Buffer) {
@@ -203,11 +261,14 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 	if payload.UDP != nil {
 		peer = *payload.UDP
 	}
-	conn, err := v.getInboundRay(ctx, destination, peer)
+	conn, translated, err := v.getInboundRay(ctx, destination, peer)
 	if err != nil {
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
 		payload.Release()
 		return
+	}
+	if translated.IsValid() && (payload.UDP == nil || *payload.UDP != translated) {
+		payload.UDP = &translated
 	}
 	outputStream := conn.link.Writer
 	if outputStream == nil {
@@ -252,16 +313,11 @@ func handleInput(ctx context.Context, v *Dispatcher, conn *connEntry, dest net.D
 		}
 		timer.Update()
 		conn.touch()
-		var resolved net.Address
-		if conn.route != nil {
-			resolved = conn.route.Resolved()
-		}
 		for _, b := range mb {
 			src := dest
 			if b.UDP != nil {
-				src = *b.UDP
-				if resolved != nil && src.Address == resolved && src.Port == dest.Port && src.Address != dest.Address && !v.hasPeer(conn, src) {
-					src.Address = dest.Address
+				src = v.replySource(conn, dest, *b.UDP)
+				if src != *b.UDP {
 					b.UDP = &src
 				}
 			}

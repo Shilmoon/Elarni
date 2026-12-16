@@ -223,4 +223,14 @@ func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
 	if !f.d.SharesOutbound(context.Background(), flow, firstFake, firstFake) {
 		t.Fatal("same FakeDNS destination should share its own flow")
 	}
+	// FakeDNSDomain exposes pool membership and mapped domain only when FakeDNS sniffing is enabled.
+	if domain, inPool := f.d.FakeDNSDomain(ctx, secondFake.Address); !inPool || domain != "second.test" {
+		t.Fatalf("FakeDNSDomain(secondFake) = (%q, %v), want (\"second.test\", true)", domain, inPool)
+	}
+	if domain, inPool := f.d.FakeDNSDomain(context.Background(), secondFake.Address); inPool || domain != "" {
+		t.Fatalf("FakeDNSDomain without sniffing ctx = (%q, %v), want (\"\", false)", domain, inPool)
+	}
+	if domain, inPool := f.d.FakeDNSDomain(ctx, net.ParseAddress("203.0.113.1")); inPool || domain != "" {
+		t.Fatalf("FakeDNSDomain(literal IP) = (%q, %v), want (\"\", false)", domain, inPool)
+	}
 }

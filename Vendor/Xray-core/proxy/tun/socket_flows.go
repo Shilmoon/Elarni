@@ -77,6 +77,9 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		}
 		flowCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
+		if !flow.attachCancel(cancel) {
+			return
+		}
 		if flow.route != nil {
 			flowCtx = routing_session.ContextWithFlowRoute(flowCtx, flow.route)
 		}
@@ -96,6 +99,7 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 	udp.real = func(ctx context.Context, fake net.Address) (net.Address, error) {
 		return fakeDNSRealAddress(ctx, f.fakeDNS.Load(), fake)
 	}
+	udp.realDomain = domainRealAddress
 	udp.alike = func(ctx context.Context, route *routing_session.FlowRoute, dst net.Destination) bool {
 		return destinationSharesRoute(ctx, f.rules(), f.fakeDNS.Load(), route, dst)
 	}

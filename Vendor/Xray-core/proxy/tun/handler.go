@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	goerrors "errors"
 	"io"
 	"net/netip"
 	"strings"
@@ -83,7 +84,7 @@ type routeFlowRules interface {
 
 // attach gives the UDP flows of a stack what this handler knows of FakeDNS, the rules and the tunnel's moves.
 func (t *Handler) attach(u *udpConnectionHandler) {
-	u.fake, u.real, u.alike = t.fakeAddress, t.realAddress, t.sharesRoute
+	u.fake, u.real, u.realDomain, u.alike = t.fakeAddress, t.realAddress, domainRealAddress, t.sharesRoute
 	u.checkPeers = true
 	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
 	u.inUse = func() (context.Context, uint64) { return t.ctx, 0 }
@@ -95,6 +96,10 @@ func (t *Handler) attach(u *udpConnectionHandler) {
 		u.inUse = func() (context.Context, uint64) { return rules.InUse(t.ctx) }
 	}
 }
+
+// errFakeDNSLookupFailed distinguishes a DNS lookup miss for a mapped FakeDNS name (e.g. when a
+// remote proxy resolves names remotely) from an unmapped FakeDNS IP.
+var errFakeDNSLookupFailed = goerrors.New("FakeDNS domain lookup failed")
 
 // realAddress looks up the address of the name a FakeDNS address stands for, in that address's family, by
 // this core's DNS: the lookup the app would have made itself without FakeDNS. The DNS is the one ctx is
@@ -118,8 +123,27 @@ func fakeDNSRealAddress(ctx context.Context, engine *dns.FakeDNSEngineRev0, fake
 		strategy = internet.DomainStrategy_FORCE_IP6
 	}
 	ips, err := internet.LookupForIPContext(ctx, name, strategy, nil)
-	if err != nil {
-		return nil, errors.New("failed to look up ", name).Base(err)
+	if err != nil || len(ips) == 0 {
+		return nil, errors.New("failed to look up ", name).Base(goerrors.Join(errFakeDNSLookupFailed, err))
+	}
+	return net.IPAddress(ips[0]), nil
+}
+
+// domainRealAddress looks up a literal domain destination (e.g. SOCKS5 ATYP domain) using the DNS
+// pinned to ctx, constrained to preferredFamily when IPv4 or IPv6 is requested.
+func domainRealAddress(ctx context.Context, addr net.Address, preferredFamily net.AddressFamily) (net.Address, error) {
+	if addr == nil || !addr.Family().IsDomain() {
+		return nil, errors.New("not a domain address")
+	}
+	strategy := internet.DomainStrategy_FORCE_IP
+	if preferredFamily.IsIPv4() {
+		strategy = internet.DomainStrategy_FORCE_IP4
+	} else if preferredFamily.IsIPv6() {
+		strategy = internet.DomainStrategy_FORCE_IP6
+	}
+	ips, err := internet.LookupForIPContext(ctx, addr.Domain(), strategy, nil)
+	if err != nil || len(ips) == 0 {
+		return nil, errors.New("failed to look up ", addr.Domain()).Base(err)
 	}
 	return net.IPAddress(ips[0]), nil
 }
@@ -749,8 +773,13 @@ func (t *Handler) serve(conn net.Conn, destination net.Destination, admitted *ad
 	defer admitted.release()
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
-	if flow != nil && flow.route != nil {
-		ctx = routing_session.ContextWithFlowRoute(ctx, flow.route)
+	if flow != nil {
+		if !flow.attachCancel(cancel) {
+			return
+		}
+		if flow.route != nil {
+			ctx = routing_session.ContextWithFlowRoute(ctx, flow.route)
+		}
 	}
 	closeConn := conn.Close
 	if !admitted.attach(func() { cancel(); closeConn() }) {

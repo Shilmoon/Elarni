@@ -163,7 +163,11 @@ func otherLocalAddress(t *testing.T) string {
 
 // reflector answers each datagram with the address it came from, as a STUN server does; got counts them.
 func reflector(t *testing.T, address string) (at net.Destination, got *atomic.Int32) {
-	conn, err := stdnet.ListenPacket("udp4", stdnet.JoinHostPort(address, "0"))
+	network := "udp4"
+	if ip := stdnet.ParseIP(address); ip != nil && ip.To4() == nil {
+		network = "udp6"
+	}
+	conn, err := stdnet.ListenPacket(network, stdnet.JoinHostPort(address, "0"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,8 +404,8 @@ func TestSocksUDPToADomainNameIsAnswered(t *testing.T) {
 					if port != socket {
 						t.Errorf("a datagram for %v left from port %s, the socket from %s", name, port, socket)
 					}
-					if from.Port != name.Port {
-						t.Errorf("the answer to a datagram for %v reached the app from %v", name, from)
+					if from != name {
+						t.Errorf("the answer to a datagram for %v reached the app from %v, want %v", name, from, name)
 					}
 				}
 				if port := app.ask(t, first); port != socket {
@@ -548,114 +552,150 @@ func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 	unsolicited := net.UDPDestination(net.ParseAddress("198.51.100.9"), 51234)
 	remotePort := startRealIPReportingProxy(t, realServerIP, &unsolicited)
 
-	inboundPort := freeTCPPort(t)
-	instance, err := core.New(&core.Config{
-		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(&applog.Config{}),
-			serial.ToTypedMessage(&dispatcher.Config{}),
-			serial.ToTypedMessage(&proxyman.InboundConfig{}),
-			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
-			serial.ToTypedMessage(&dnsapp.Config{}),
-			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{
-				{IpPool: "198.18.0.0/15", LruSize: 65535},
-				{IpPool: "fc00::/18", LruSize: 65535},
-			}}),
-			serial.ToTypedMessage(&router.Config{}),
-		},
-		Inbound: []*core.InboundHandlerConfig{{
-			Tag: "bridge",
-			ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
-				PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(net.Port(inboundPort))}},
-				Listen:   net.NewIPOrDomain(net.LocalHostIP),
-				SniffingSettings: &proxyman.SniffingConfig{
-					Enabled:             true,
-					DestinationOverride: []string{"fakedns", "http", "tls", "quic"},
-					RouteOnly:           true,
+	modes := []struct {
+		name        string
+		socketFlows bool
+	}{
+		{name: "AppleBridge_UdpSocketFlows", socketFlows: true},
+		{name: "StandardSOCKS5_UDPDispatcher", socketFlows: false},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			inboundPort := freeTCPPort(t)
+			instance, err := core.New(&core.Config{
+				App: []*serial.TypedMessage{
+					serial.ToTypedMessage(&applog.Config{}),
+					serial.ToTypedMessage(&dispatcher.Config{}),
+					serial.ToTypedMessage(&proxyman.InboundConfig{}),
+					serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+					serial.ToTypedMessage(&dnsapp.Config{}),
+					serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{
+						{IpPool: "198.18.0.0/15", LruSize: 65535},
+						{IpPool: "fc00::/18", LruSize: 65535},
+					}}),
+					serial.ToTypedMessage(&router.Config{}),
 				},
-			}),
-			ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{AuthType: socks.AuthType_NO_AUTH, UdpEnabled: true, UdpSocketFlows: true}),
-		}},
-		Outbound: []*core.OutboundHandlerConfig{{
-			Tag: "proxy",
-			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
-				TargetStrategy: internet.DomainStrategy_AS_IS,
-			}),
-			ProxySettings: serial.ToTypedMessage(&socks.ClientConfig{
-				Server: &protocol.ServerEndpoint{
-					Address: net.NewIPOrDomain(net.LocalHostIP),
-					Port:    uint32(remotePort),
-				},
-			}),
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { instance.Close() })
-
-	server := stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(inboundPort))
-	engine := instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
-	fakeIPs := engine.GetFakeIPForDomain("quic.example.test")
-	var fakeV4, fakeV6 net.Address
-	for _, ip := range fakeIPs {
-		if ip.Family().IsIPv4() {
-			fakeV4 = ip
-		} else if ip.Family().IsIPv6() {
-			fakeV6 = ip
-		}
-	}
-	if fakeV4 == nil || fakeV6 == nil {
-		t.Fatalf("expected both IPv4 and IPv6 FakeDNS addresses, got %v", fakeIPs)
-	}
-
-	t.Run("IPv4 FakeDNS plus literal same port and unsolicited peer", func(t *testing.T) {
-		app := associate(t, server)
-		fakeDst := net.UDPDestination(fakeV4, 443)
-		app.send(t, fakeDst, "quic-v4")
-		from, payload := app.receive(t)
-		if from != fakeDst || payload != "quic-v4" {
-			t.Fatalf("reply = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v4")
-		}
-
-		// A literal peer on the same port 443 must keep its literal address.
-		literalDst := net.UDPDestination(net.ParseAddress("203.0.113.7"), 443)
-		app.send(t, literalDst, "literal-443")
-		from, payload = app.receive(t)
-		if from != literalDst || payload != "literal-443" {
-			t.Fatalf("literal reply = (%v, %q), want (%v, %q)", from, payload, literalDst, "literal-443")
-		}
-
-		// An unsolicited reply from another port must keep its real peer address (full cone).
-		app.send(t, fakeDst, "trigger-unsolicited")
-		gotFake, gotUnsolicited := false, false
-		for range 2 {
-			from, payload = app.receive(t)
-			switch {
-			case from == fakeDst && payload == "trigger-unsolicited":
-				gotFake = true
-			case from == unsolicited && payload == "from-peer":
-				gotUnsolicited = true
-			default:
-				t.Fatalf("unexpected reply (%v, %q)", from, payload)
+				Inbound: []*core.InboundHandlerConfig{{
+					Tag: "bridge",
+					ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+						PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(net.Port(inboundPort))}},
+						Listen:   net.NewIPOrDomain(net.LocalHostIP),
+						SniffingSettings: &proxyman.SniffingConfig{
+							Enabled:             true,
+							DestinationOverride: []string{"fakedns", "http", "tls", "quic"},
+							RouteOnly:           true,
+						},
+					}),
+					ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{AuthType: socks.AuthType_NO_AUTH, UdpEnabled: true, UdpSocketFlows: mode.socketFlows}),
+				}},
+				Outbound: []*core.OutboundHandlerConfig{{
+					Tag: "proxy",
+					SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+						TargetStrategy: internet.DomainStrategy_AS_IS,
+					}),
+					ProxySettings: serial.ToTypedMessage(&socks.ClientConfig{
+						Server: &protocol.ServerEndpoint{
+							Address: net.NewIPOrDomain(net.LocalHostIP),
+							Port:    uint32(remotePort),
+						},
+					}),
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		if !gotFake || !gotUnsolicited {
-			t.Fatalf("gotFake=%v gotUnsolicited=%v, want both", gotFake, gotUnsolicited)
-		}
-	})
+			if err := instance.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { instance.Close() })
 
-	t.Run("IPv6 FakeDNS with IPv4 real server reply", func(t *testing.T) {
-		app := associate(t, server)
-		fakeDst := net.UDPDestination(fakeV6, 443)
-		app.send(t, fakeDst, "quic-v6")
-		from, payload := app.receive(t)
-		if from != fakeDst || payload != "quic-v6" {
-			t.Fatalf("reply = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v6")
-		}
-	})
+			server := stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(inboundPort))
+			engine := instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+			fakeIPs := engine.GetFakeIPForDomain("quic.example.test")
+			var fakeV4, fakeV6 net.Address
+			for _, ip := range fakeIPs {
+				if ip.Family().IsIPv4() {
+					fakeV4 = ip
+				} else if ip.Family().IsIPv6() {
+					fakeV6 = ip
+				}
+			}
+			if fakeV4 == nil || fakeV6 == nil {
+				t.Fatalf("expected both IPv4 and IPv6 FakeDNS addresses, got %v", fakeIPs)
+			}
+			aliasIPs := engine.GetFakeIPForDomain("alias.example.test")
+			var aliasV4 net.Address
+			for _, ip := range aliasIPs {
+				if ip.Family().IsIPv4() {
+					aliasV4 = ip
+				}
+			}
+			if aliasV4 == nil {
+				t.Fatalf("expected IPv4 FakeDNS alias, got %v", aliasIPs)
+			}
+
+			t.Run("IPv4 FakeDNS plus literal same port and unsolicited peer", func(t *testing.T) {
+				app := associate(t, server)
+				fakeDst := net.UDPDestination(fakeV4, 443)
+				app.send(t, fakeDst, "quic-v4")
+				from, payload := app.receive(t)
+				if from != fakeDst || payload != "quic-v4" {
+					t.Fatalf("reply = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v4")
+				}
+
+				// A literal peer on the same port 443 must keep its literal address.
+				literalDst := net.UDPDestination(net.ParseAddress("203.0.113.7"), 443)
+				app.send(t, literalDst, "literal-443")
+				from, payload = app.receive(t)
+				if from != literalDst || payload != "literal-443" {
+					t.Fatalf("literal reply = (%v, %q), want (%v, %q)", from, payload, literalDst, "literal-443")
+				}
+
+				// An unsolicited reply from another port must keep its real peer address (full cone).
+				app.send(t, fakeDst, "trigger-unsolicited")
+				gotFake, gotUnsolicited := false, false
+				for range 2 {
+					from, payload = app.receive(t)
+					switch {
+					case from == fakeDst && payload == "trigger-unsolicited":
+						gotFake = true
+					case from == unsolicited && payload == "from-peer":
+						gotUnsolicited = true
+					default:
+						t.Fatalf("unexpected reply (%v, %q)", from, payload)
+					}
+				}
+				if !gotFake || !gotUnsolicited {
+					t.Fatalf("gotFake=%v gotUnsolicited=%v, want both", gotFake, gotUnsolicited)
+				}
+
+				// A second remotely resolved FakeDNS alias on the same port must split and keep
+				// its exact FakeDNS address without stealing replies from fakeDst.
+				aliasDst := net.UDPDestination(aliasV4, 443)
+				app.send(t, aliasDst, "alias-v4")
+				from, payload = app.receive(t)
+				if from != aliasDst || payload != "alias-v4" {
+					t.Fatalf("alias reply = (%v, %q), want (%v, %q)", from, payload, aliasDst, "alias-v4")
+				}
+				app.send(t, fakeDst, "quic-v4-again")
+				from, payload = app.receive(t)
+				if from != fakeDst || payload != "quic-v4-again" {
+					t.Fatalf("first fake reply after alias = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v4-again")
+				}
+			})
+
+			t.Run("IPv6 FakeDNS with IPv4 real server reply", func(t *testing.T) {
+				app := associate(t, server)
+				fakeDst := net.UDPDestination(fakeV6, 443)
+				app.send(t, fakeDst, "quic-v6")
+				from, payload := app.receive(t)
+				if from != fakeDst || payload != "quic-v6" {
+					t.Fatalf("reply = (%v, %q), want (%v, %q)", from, payload, fakeDst, "quic-v6")
+				}
+			})
+		})
+	}
 }
 
 // Literal IP and ATYP-domain destinations sent on a socket's UDP association must still obey
@@ -1022,8 +1062,8 @@ func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
 				app.expectNoReply(t, 60*time.Millisecond)
 				portA2 := app.ask(t, fakeA2)
 
-				if mode.socketFlows && portA1 != portA2 {
-					t.Fatalf("AppleBridge FakeDNS compatible A peers used ports %s and %s, want shared port", portA1, portA2)
+				if portA1 != portA2 {
+					t.Fatalf("%s FakeDNS compatible A peers used ports %s and %s, want shared port", mode.name, portA1, portA2)
 				}
 				if portA1 == portB1 {
 					t.Fatalf("FakeDNS A and B peers shared port %s", portA1)
@@ -1138,5 +1178,273 @@ func TestSocksUDPBridgeBoundedMemoryAndCleanClose(t *testing.T) {
 	app2 := associate(t, f.server)
 	if port := app2.ask(t, peers[0]); port == "" {
 		t.Fatal("fresh association failed after prior association closed")
+	}
+}
+
+// Two FakeDNS aliases or two distinct ATYP-domain destinations resolving to the same real IP:port
+// must split onto separate flows so each receives replies bearing its exact original destination
+// across both Apple bridge (SocketFlows) and standard SOCKS5 UDP (transport/internet/udp), while
+// a non-colliding third domain on another port keeps full-cone sharing and exact reverse source.
+func TestSocksUDPFakeDNSAliasesAndDistinctDomainsReverseSource(t *testing.T) {
+	modes := []struct {
+		name        string
+		socketFlows bool
+	}{
+		{name: "AppleBridge_UdpSocketFlows", socketFlows: true},
+		{name: "StandardSOCKS5_UDPDispatcher", socketFlows: false},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			shared, _ := reflector(t, "127.0.0.1")
+			other, _ := reflector(t, "127.0.0.1")
+
+			f := newPolicySocksCore(t, mode.socketFlows,
+				map[string]string{
+					"alias1.test": "127.0.0.1",
+					"alias2.test": "127.0.0.1",
+					"dom1.test":   "127.0.0.1",
+					"dom2.test":   "127.0.0.1",
+					"dom3.test":   "127.0.0.1",
+				},
+				[]*router.RoutingRule{
+					socksDomainBalancerRule(t, "alias1.test", "g1"),
+					socksDomainBalancerRule(t, "alias2.test", "g1"),
+					socksDomainBalancerRule(t, "dom1.test", "g1"),
+					socksDomainBalancerRule(t, "dom2.test", "g1"),
+					socksDomainBalancerRule(t, "dom3.test", "g1"),
+				},
+				[]router.PolicyGroupConfig{
+					{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+				},
+			)
+
+			t.Run("FakeDNSAliasesSameRealIPPort", func(t *testing.T) {
+				app := associate(t, f.server)
+				fake1 := f.fake("alias1.test", shared.Port)
+				fake2 := f.fake("alias2.test", shared.Port)
+
+				port1 := app.ask(t, fake1)
+				port2 := app.ask(t, fake2)
+				if port1 == port2 {
+					t.Fatalf("colliding FakeDNS aliases shared port %s, want split flows", port1)
+				}
+				if p := app.ask(t, fake1); p != port1 {
+					t.Fatalf("alias1 changed port %s -> %s", port1, p)
+				}
+				if p := app.ask(t, fake2); p != port2 {
+					t.Fatalf("alias2 changed port %s -> %s", port2, p)
+				}
+			})
+
+			t.Run("DistinctDomainsSameAndDifferentPorts", func(t *testing.T) {
+				app := associate(t, f.server)
+				dom1 := net.UDPDestination(net.DomainAddress("dom1.test"), shared.Port)
+				dom2 := net.UDPDestination(net.DomainAddress("dom2.test"), shared.Port)
+				dom3 := net.UDPDestination(net.DomainAddress("dom3.test"), other.Port)
+
+				port1 := app.ask(t, dom1)
+				port2 := app.ask(t, dom2)
+				if port1 == port2 {
+					t.Fatalf("colliding domain destinations shared port %s, want split flows", port1)
+				}
+				if p := app.ask(t, dom1); p != port1 {
+					t.Fatalf("dom1 changed port %s -> %s", port1, p)
+				}
+				if p := app.ask(t, dom2); p != port2 {
+					t.Fatalf("dom2 changed port %s -> %s", port2, p)
+				}
+				// Distinct domain on a different port shares a full-cone port AND gets exact dom3 reverse address.
+				port3 := app.ask(t, dom3)
+				if port3 != port1 && port3 != port2 {
+					t.Fatalf("non-colliding domain dom3 used port %s, want shared %s or %s", port3, port1, port2)
+				}
+			})
+		})
+	}
+}
+
+// Hitting 12 distinct blackhole routes on a single UDP association must evict older flows and
+// cancel their dispatch contexts so live tracked outbounds in DefaultDispatcher remain <= 8
+// instead of retaining all 12 blackhole handlers until inactivity timeout.
+func TestSocksUDPLRUEvictionCancelsBlackholeOutbounds(t *testing.T) {
+	modes := []struct {
+		name        string
+		socketFlows bool
+	}{
+		{name: "AppleBridge_UdpSocketFlows", socketFlows: true},
+		{name: "StandardSOCKS5_UDPDispatcher", socketFlows: false},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			const totalRoutes = 12
+			const maxLive = 8
+			outbounds := make([]*core.OutboundHandlerConfig, 0, totalRoutes)
+			rules := make([]*router.RoutingRule, 0, totalRoutes)
+			for i := range totalRoutes {
+				tag := "block-" + strconv.Itoa(i)
+				outbounds = append(outbounds, &core.OutboundHandlerConfig{
+					Tag:           tag,
+					ProxySettings: serial.ToTypedMessage(&blackhole.Config{}),
+				})
+				rules = append(rules, socksPortRule(net.Port(31000+i), tag))
+			}
+
+			port := freeTCPPort(t)
+			instance, err := core.New(&core.Config{
+				App: []*serial.TypedMessage{
+					serial.ToTypedMessage(&applog.Config{}),
+					serial.ToTypedMessage(&dispatcher.Config{}),
+					serial.ToTypedMessage(&proxyman.InboundConfig{}),
+					serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+					serial.ToTypedMessage(&dnsapp.Config{}),
+					serial.ToTypedMessage(&router.Config{Rule: rules}),
+				},
+				Inbound: []*core.InboundHandlerConfig{{
+					Tag: "socks-in",
+					ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+						PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(net.Port(port))}},
+						Listen:   net.NewIPOrDomain(net.LocalHostIP),
+					}),
+					ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{AuthType: socks.AuthType_NO_AUTH, UdpEnabled: true, UdpSocketFlows: mode.socketFlows}),
+				}},
+				Outbound: outbounds,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := instance.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { instance.Close() })
+
+			d := instance.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+			server := stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+
+			// Open controllable SOCKS5 association so we can verify cleanup on close too.
+			control, err := stdnet.DialTimeout("tcp", server, 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer control.Close()
+			udpConn, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udpConn.Close()
+			if _, err := control.Write([]byte{5, 1, 0}); err != nil {
+				t.Fatal(err)
+			}
+			method := make([]byte, 2)
+			if _, err := io.ReadFull(control, method); err != nil {
+				t.Fatal(err)
+			}
+			local := udpConn.LocalAddr().(*stdnet.UDPAddr)
+			req := append([]byte{5, 3, 0, 1}, local.IP.To4()...)
+			req = binary.BigEndian.AppendUint16(req, uint16(local.Port))
+			if _, err := control.Write(req); err != nil {
+				t.Fatal(err)
+			}
+			rep := make([]byte, 10)
+			if _, err := io.ReadFull(control, rep); err != nil {
+				t.Fatal(err)
+			}
+			app := &appSocket{
+				udp:   udpConn,
+				relay: &stdnet.UDPAddr{IP: stdnet.IP(rep[4:8]), Port: int(binary.BigEndian.Uint16(rep[8:]))},
+			}
+
+			for i := range totalRoutes {
+				dst := net.UDPDestination(net.ParseAddress("198.51.100.1"), net.Port(31000+i))
+				app.send(t, dst, "blocked-"+strconv.Itoa(i))
+				// Wait for each distinct blackhole route to register so LRU eviction is exercised deterministically.
+				wantTag := "block-" + strconv.Itoa(i)
+				deadline := time.Now().Add(3 * time.Second)
+				seen := false
+				for time.Now().Before(deadline) {
+					for _, own := range d.OpenConnectionsSnapshot() {
+						if own.SelectedTag == wantTag {
+							seen = true
+							break
+						}
+					}
+					if seen {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				if !seen {
+					t.Fatalf("route %s never registered in OpenConnectionsSnapshot", wantTag)
+				}
+			}
+
+			// Evicted blackhole outbounds must cancel promptly, keeping live tracked outbounds <= 8.
+			deadline := time.Now().Add(3 * time.Second)
+			var liveCount int
+			for time.Now().Before(deadline) {
+				liveCount = len(d.OpenConnectionsSnapshot())
+				if liveCount <= maxLive {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if liveCount > maxLive {
+				t.Fatalf("live tracked blackhole outbounds = %d after 12 distinct routes, want <= %d", liveCount, maxLive)
+			}
+			if liveCount == 0 {
+				t.Fatal("expected surviving blackhole outbounds to remain tracked until close")
+			}
+
+			// Closing the association must cancel all remaining tracked blackhole outbounds.
+			_ = control.Close()
+			deadline = time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if len(d.OpenConnectionsSnapshot()) == 0 {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatalf("after association close, %d blackhole outbounds remained tracked", len(d.OpenConnectionsSnapshot()))
+		})
+	}
+}
+
+// A domain-first UDP flow that resolves to IPv4 must split when an IPv6 literal peer arrives on
+// the same association so the IPv6 datagram is never written onto an IPv4-only outbound socket.
+func TestSocksUDPDomainFirstSeparatesIPv6Literal(t *testing.T) {
+	v6Probe, err := stdnet.ListenPacket("udp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	_ = v6Probe.Close()
+
+	modes := []struct {
+		name        string
+		socketFlows bool
+	}{
+		{name: "AppleBridge_UdpSocketFlows", socketFlows: true},
+		{name: "StandardSOCKS5_UDPDispatcher", socketFlows: false},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			v4Peer, _ := reflector(t, "127.0.0.1")
+			v6Peer, _ := reflector(t, "::1")
+			f := newSocketFlowsCore(t, mode.socketFlows, internet.DomainStrategy_AS_IS, map[string]string{
+				"v4only.test": "127.0.0.1",
+			})
+			app := associate(t, f.server)
+			domV4 := net.UDPDestination(net.DomainAddress("v4only.test"), v4Peer.Port)
+			if port := app.ask(t, domV4); port == "" {
+				t.Fatal("domain-first IPv4 exchange failed")
+			}
+			if port := app.ask(t, v6Peer); port == "" {
+				t.Fatal("IPv6 literal peer after IPv4-resolved domain flow failed")
+			}
+			if port := app.ask(t, domV4); port == "" {
+				t.Fatal("domain-first IPv4 follow-up failed")
+			}
+		})
 	}
 }

@@ -1010,3 +1010,97 @@ func TestTUNUDPPolicyGroupSwitchReevaluatesNewPeersWithoutMigratingEstablished(t
 		t.Fatalf("reopened Peer A did not route via exit-b")
 	}
 }
+
+// Two FakeDNS aliases (or distinct domain destinations) resolving to the same real IP:port must
+// split onto separate flows so each receives replies bearing its exact original destination
+// address, while compatible non-colliding FakeDNS/domain peers on other ports keep sharing one
+// full-cone port and still receive their exact original destination addresses.
+func TestTUNUDPFakeDNSAliasesAndDistinctDomainsPreserveReverseAddress(t *testing.T) {
+	t.Run("FakeDNSAliasesSameRealEndpoint", func(t *testing.T) {
+		shared, _ := reflector(t, "127.0.0.1")
+		otherPort, _ := reflector(t, "127.0.0.1")
+
+		p := newPolicyTUNCore(t,
+			map[string]string{
+				"alias1.test":    "127.0.0.1",
+				"alias2.test":    "127.0.0.1",
+				"otherport.test": "127.0.0.1",
+			},
+			[]*router.RoutingRule{
+				toDomainBalancer(t, "alias1.test", "g1"),
+				toDomainBalancer(t, "alias2.test", "g1"),
+				toDomainBalancer(t, "otherport.test", "g1"),
+			},
+			[]router.PolicyGroupConfig{
+				{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+			},
+		)
+
+		src := net.UDPDestination(net.ParseAddress("198.51.100.210"), 45100)
+		alias1 := p.fake("alias1.test", shared.Port)
+		alias2 := p.fake("alias2.test", shared.Port)
+		other := p.fake("otherport.test", otherPort.Port)
+
+		// p.ask asserts exact reverse source address (r.from == dst)!
+		port1 := p.ask(t, src, alias1, "a1-1")
+		port2 := p.ask(t, src, alias2, "a2-1")
+		if port1 == port2 {
+			t.Fatalf("colliding FakeDNS aliases shared port %s, want split flows", port1)
+		}
+		// Interleave follow-ups to verify neither alias steals the other's replies.
+		if port := p.ask(t, src, alias1, "a1-2"); port != port1 {
+			t.Fatalf("alias1 changed port %s -> %s", port1, port)
+		}
+		if port := p.ask(t, src, alias2, "a2-2"); port != port2 {
+			t.Fatalf("alias2 changed port %s -> %s", port2, port)
+		}
+		// A compatible FakeDNS peer on a different port still shares a full-cone port.
+		portOther := p.ask(t, src, other, "other-1")
+		if portOther != port1 && portOther != port2 {
+			t.Fatalf("non-colliding FakeDNS peer used new port %s, want shared port %s or %s", portOther, port1, port2)
+		}
+	})
+
+	t.Run("DistinctDomainsSameAndDifferentPorts", func(t *testing.T) {
+		shared, _ := reflector(t, "127.0.0.1")
+		otherPort, _ := reflector(t, "127.0.0.1")
+
+		p := newPolicyTUNCore(t,
+			map[string]string{
+				"dom1.test": "127.0.0.1",
+				"dom2.test": "127.0.0.1",
+				"dom3.test": "127.0.0.1",
+			},
+			[]*router.RoutingRule{
+				toDomainBalancer(t, "dom1.test", "g1"),
+				toDomainBalancer(t, "dom2.test", "g1"),
+				toDomainBalancer(t, "dom3.test", "g1"),
+			},
+			[]router.PolicyGroupConfig{
+				{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+			},
+		)
+
+		src := net.UDPDestination(net.ParseAddress("198.51.100.211"), 45101)
+		dom1 := net.UDPDestination(net.DomainAddress("dom1.test"), shared.Port)
+		dom2 := net.UDPDestination(net.DomainAddress("dom2.test"), shared.Port)
+		dom3 := net.UDPDestination(net.DomainAddress("dom3.test"), otherPort.Port)
+
+		port1 := p.ask(t, src, dom1, "d1-1")
+		port2 := p.ask(t, src, dom2, "d2-1")
+		if port1 == port2 {
+			t.Fatalf("colliding domain destinations shared port %s, want split flows", port1)
+		}
+		if port := p.ask(t, src, dom1, "d1-2"); port != port1 {
+			t.Fatalf("dom1 changed port %s -> %s", port1, port)
+		}
+		if port := p.ask(t, src, dom2, "d2-2"); port != port2 {
+			t.Fatalf("dom2 changed port %s -> %s", port2, port)
+		}
+		// Distinct domain on a different port shares one full-cone port AND gets exact dom3 reverse address.
+		port3 := p.ask(t, src, dom3, "d3-1")
+		if port3 != port1 && port3 != port2 {
+			t.Fatalf("non-colliding domain dom3 used new port %s, want shared port %s or %s", port3, port1, port2)
+		}
+	})
+}
