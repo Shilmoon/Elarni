@@ -62,6 +62,7 @@
 		A10000000000000000000006 /* ProfileTitle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000005 /* ProfileTitle.swift */; };
 		A10000000000000000000009 /* SubscriptionSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* SubscriptionSafety.swift */; };
 		A10000000000000000000011 /* ConnectionAutomation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000010 /* ConnectionAutomation.swift */; };
+		A10000000000000000000039 /* DiagnosticsAllowlists.generated.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000038 /* DiagnosticsAllowlists.generated.swift */; };
 		A10000000000000000000035 /* ConnectionIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000034 /* ConnectionIntents.swift */; };
 /* End PBXBuildFile section */
 
@@ -163,6 +164,7 @@
 		A10000000000000000000005 /* ProfileTitle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileTitle.swift; sourceTree = "<group>"; };
 		A10000000000000000000008 /* SubscriptionSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionSafety.swift; sourceTree = "<group>"; };
 		A10000000000000000000010 /* ConnectionAutomation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionAutomation.swift; sourceTree = "<group>"; };
+		A10000000000000000000038 /* DiagnosticsAllowlists.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsAllowlists.generated.swift; sourceTree = "<group>"; };
 		A10000000000000000000034 /* ConnectionIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionIntents.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -294,6 +296,7 @@
 				A10000000000000000000005 /* ProfileTitle.swift */,
 				A10000000000000000000008 /* SubscriptionSafety.swift */,
 				A10000000000000000000010 /* ConnectionAutomation.swift */,
+				A10000000000000000000038 /* DiagnosticsAllowlists.generated.swift */,
 				A10000000000000000000034 /* ConnectionIntents.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
@@ -577,6 +580,7 @@
 				A10000000000000000000006 /* ProfileTitle.swift in Sources */,
 				A10000000000000000000009 /* SubscriptionSafety.swift in Sources */,
 				A10000000000000000000011 /* ConnectionAutomation.swift in Sources */,
+				A10000000000000000000039 /* DiagnosticsAllowlists.generated.swift in Sources */,
 				A10000000000000000000035 /* ConnectionIntents.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);

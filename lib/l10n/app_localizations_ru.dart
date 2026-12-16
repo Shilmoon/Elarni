@@ -5294,4 +5294,67 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get checkDnsUncertain =>
       'Ещё не прочитанный список может это изменить.';
+
+  @override
+  String get trayShowElarni => 'Показать Elarni';
+
+  @override
+  String get trayQuitElarni => 'Выйти из Elarni';
+
+  @override
+  String get trayStateDisconnected => 'отключено';
+
+  @override
+  String get trayStatePreparing => 'подготовка';
+
+  @override
+  String get trayStatePrepared => 'подготовлено';
+
+  @override
+  String get trayStateConnecting => 'подключение';
+
+  @override
+  String get trayStateConnected => 'подключено';
+
+  @override
+  String get trayStateDisconnecting => 'отключение';
+
+  @override
+  String get trayStateReasserting => 'восстановление связи';
+
+  @override
+  String get trayStateReconnecting => 'переподключение';
+
+  @override
+  String get trayStateInvalid => 'требуется настройка';
+
+  @override
+  String get trayStateFailed => 'ошибка подключения';
+
+  @override
+  String get trayStateConnectedNoTraffic => 'подключено, нет трафика';
+
+  @override
+  String get trayStateConnectedTransfersCutOff =>
+      'подключено, передача обрывается';
+
+  @override
+  String get expiryReminderTitle => 'Подписка скоро закончится';
+
+  @override
+  String expiryReminderBody(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.',
+      many:
+          '$count подписок заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.',
+      few:
+          '$count подписки заканчиваются в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.',
+      one:
+          '$count подписка заканчивается в ближайшие три дня. Откройте Elarni, чтобы узнать подробности.',
+    );
+    return '$_temp0';
+  }
 }

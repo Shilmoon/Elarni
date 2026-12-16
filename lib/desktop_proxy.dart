@@ -6,6 +6,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' show sha256;
 import 'awake_timeout.dart';
+import 'bounded_process.dart';
 import 'cidr.dart';
 import 'platform_services.dart';
 import 'domain_ffi.dart';
@@ -61,6 +62,8 @@ final class DesktopProxy {
     SystemProxySession? systemProxy,
     bool? coreFailover,
     bool? linux,
+    Future<ProcessResult> Function(String executable, List<String> arguments)?
+    runRouteCommand,
     Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
     Future<List<InternetAddress>> Function(String host)? hostLookup,
   }) : _startProcess =
@@ -103,6 +106,7 @@ final class DesktopProxy {
        _systemProxy = systemProxy,
        _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
        _linux = linux ?? Platform.isLinux,
+       _runRouteCommand = runRouteCommand,
        _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel))),
        _hostLookupIO = hostLookup ?? InternetAddress.lookup;
   final String corePath, domainPath;
@@ -138,6 +142,11 @@ final class DesktopProxy {
   // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
   // On Linux and Windows, which run this class; tests choose.
   final bool _coreFailover, _linux;
+  final Future<ProcessResult> Function(
+    String executable,
+    List<String> arguments,
+  )?
+  _runRouteCommand;
   // The server each outbound of the running tunnel's failover is, and the
   // core's last status of it: null until its first, and with no failover.
   Map<String, String> _coreNodes = const {};
@@ -256,9 +265,7 @@ final class DesktopProxy {
       : _liveness;
   double _pathReadAt = -1000;
   final DateTime Function() _refreshClock;
-  static final _platform = MethodChannel(
-    Platform.isLinux ? 'com.elarni/linux' : 'com.elarni/windows',
-  );
+  static final _platform = desktopPlatformChannel(linux: Platform.isLinux);
   late final TunnelControl control = NativeTunnelControl(
     invoke: _invoke,
     importListener: (listener) => _listener = listener,
@@ -437,6 +444,7 @@ final class DesktopProxy {
       if (!{
         'elarni',
         'happ',
+        'incy',
         'vless',
         'vmess',
         'trojan',
@@ -450,7 +458,6 @@ final class DesktopProxy {
         'shadowquic',
         'vpn',
         'wireguard',
-        'incy',
       }.contains(scheme))
         continue;
       if (_disposed) return;

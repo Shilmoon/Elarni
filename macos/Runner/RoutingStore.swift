@@ -1789,27 +1789,25 @@ private struct RoutingRecord: Codable {
 enum RoutingApplicationRule {
   static func versionsFolder(of path: String, fileManager: FileManager = .default,
                              home: String = userHome) -> String? {
-    var folder = URL(fileURLWithPath: path)
-    for _ in 0..<4 {
-      folder = folder.deletingLastPathComponent()
-      guard folder.path != "/" else { return nil }
-      guard isVersion(folder.lastPathComponent) else { continue }
-      let root = folder.deletingLastPathComponent()
-      // At least two folders deep, so a version never widens to /opt/.
-      guard root.pathComponents.count >= 3 else { return nil }
-      do {
-        let entries = try fileManager.contentsOfDirectory(atPath: root.path)
-        guard entries.allSatisfy({ $0.hasPrefix(".") || isVersion($0) }) else { return nil }
-      } catch let error as CocoaError where error.code == .fileReadNoPermission {
-        // The App Sandbox lists no folder in the user's Library, where the Claude app keeps
-        // Claude Code. A folder of versions there belongs to the app that updates it.
-        guard root.path.hasPrefix(home + "/Library/") else { return nil }
-      } catch {
-        return nil
-      }
-      return root.path + "/"
+    guard let candidate = candidateRoot(of: path) else { return nil }
+    let directory: [String: Any]
+    do {
+      directory = ["status": "entries", "entries": try fileManager.contentsOfDirectory(atPath: candidate)]
+    } catch let error as CocoaError where error.code == .fileReadNoPermission {
+      // The App Sandbox lists no folder in the user's Library, where the Claude app keeps
+      // Claude Code. A folder of versions there belongs to the app that updates it.
+      directory = ["status": "permissionDenied"]
+    } catch {
+      directory = ["status": "unavailable"]
     }
-    return nil
+    guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [
+      "action": "resolve",
+      "platform": "macos",
+      "path": path,
+      "directory": directory,
+      "home": home,
+    ]) else { return nil }
+    return reply["folder"] as? String
   }
 
   // For a saved rule that names one version, even one an update removed, the rule that
@@ -1829,7 +1827,19 @@ enum RoutingApplicationRule {
   }()
 
   static func isVersion(_ name: String) -> Bool {
-    name.contains(".") && !name.hasPrefix(".") && !name.hasSuffix(".") && !name.contains("..") &&
-      name.allSatisfy { $0 == "." || ("0"..."9").contains($0) }
+    guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [
+      "action": "isVersionName",
+      "name": name,
+    ]) else { return false }
+    return reply["isVersion"] as? Bool ?? false
+  }
+
+  private static func candidateRoot(of path: String) -> String? {
+    guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [
+      "action": "candidateRoot",
+      "platform": "macos",
+      "path": path,
+    ]) else { return nil }
+    return reply["root"] as? String
   }
 }

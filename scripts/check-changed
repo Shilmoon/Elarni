@@ -87,13 +87,19 @@ def select(paths):
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
             if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
                 hits.add('go')
-            # Replayed by Go, Flutter, Apple, and Android JVM probe-contract tests.
-            if path == 'native/elarni-domain/tests/fixtures/probe_schedule.json':
+            # Replayed by Go, Flutter, Apple, and Android JVM contract tests.
+            if path in (
+                'native/elarni-domain/tests/fixtures/probe_schedule.json',
+                'native/elarni-domain/tests/fixtures/update_and_url_checks.json',
+            ):
                 hits |= {'go', 'flutter', 'android'}
-            if path.startswith('native/elarni-domain/tests/fixtures/'):
+            if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
                 hits |= {'flutter', 'android'}
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
+            # scripts/version_folder_test.py compiles native/shared/version_folder.h against version_folder_cases.json.
+            if path.startswith('native/shared/') or path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
+                hits.add('scripts')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
             hits |= {'flutter', 'windows'}
         if path == 'test/fixtures/desktop_snapshot_contract.json':
@@ -115,7 +121,17 @@ def select(paths):
             hits.add('ios')
             if path.endswith(('.xcstrings', '.strings')):
                 hits.add('flutter')
-        if path == 'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt':
+        if path in (
+            'design/diagnostics_allowlists.json',
+            'lib/diagnostics_allowlists.g.dart',
+            'macos/Runner/DiagnosticsAllowlists.generated.swift',
+            'ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift',
+        ):
+            hits |= {'scripts', 'flutter', 'swift', 'ios'}
+        if path in (
+            'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt',
+            'android/app/src/test/java/com/elarni/UpdateCheckTest.kt',
+        ):
             hits.add('android')
         if path == 'scripts/check-tests':
             hits |= {'go', 'rust', 'flutter', 'swift'}

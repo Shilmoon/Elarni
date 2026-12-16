@@ -6,6 +6,7 @@ import Network
 import NetworkExtension
 import Security
 import ServiceManagement
+import UserNotifications
 
 // Exercises the registered production handler, with no OS VPN preferences,
 // subscriptions, network observers or automation timers available to the fixture.
@@ -448,6 +449,10 @@ struct NativeControlChecks {
     await record("loginStartCheck") { try await loginStartCheck() }
     await record("darwinNetworkProbeCheck") { try await darwinNetworkProbeCheck() }
     await record("probeScheduleContractCheck") { try await probeScheduleContractCheck(defaults: defaults) }
+    await record("routingDeepLinkInboxCheck") { try routingDeepLinkInboxCheck() }
+    await record("diagnosticLogSyntheticParityCheck") { try diagnosticLogSyntheticParityCheck() }
+    await record("updateAndURLChecksFixtureCheck") { try await updateAndURLChecksFixtureCheck(defaults: defaults) }
+    await record("desktopTrayAndExpiryContractCheck") { try await desktopTrayAndExpiryContractCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -468,7 +473,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("45 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("49 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   private final class StallingProbeFramer: NWProtocolFramerImplementation {
@@ -814,6 +819,43 @@ struct NativeControlChecks {
     print("PASS the hidden start is stored only after macOS took the change, and cleared with the login item")
   }
 
+  static func routingDeepLinkInboxCheck() throws {
+    _ = RoutingDeepLinkInbox.takeAll()
+    defer { _ = RoutingDeepLinkInbox.takeAll() }
+    var notifications = 0
+    let observer = NotificationCenter.default.addObserver(
+      forName: RoutingDeepLinkInbox.notification, object: nil, queue: nil
+    ) { _ in notifications += 1 }
+    defer { NotificationCenter.default.removeObserver(observer) }
+
+    let maxBytes = 4 * 1024 * 1024, prefix = "vless://a#", bodyBytes = maxBytes - prefix.utf8.count
+    let atLimit = prefix + String(repeating: "中", count: bodyBytes / 3) + String(repeating: "a", count: bodyBytes % 3)
+    let overLimit = atLimit + "a"
+    guard atLimit.utf8.count == maxBytes, atLimit.utf16.count < maxBytes,
+          overLimit.utf8.count == maxBytes + 1, overLimit.utf16.count < maxBytes else {
+      throw Failure(message: "unexpected UTF-8 fixture sizes")
+    }
+    RoutingDeepLinkInbox.push(overLimit)
+    guard notifications == 0, RoutingDeepLinkInbox.takeAll().isEmpty else {
+      throw Failure(message: "RoutingDeepLinkInbox accepted link exceeding 4 MiB UTF-8")
+    }
+    RoutingDeepLinkInbox.push(atLimit)
+    guard notifications == 1, RoutingDeepLinkInbox.takeAll() == [atLimit], RoutingDeepLinkInbox.takeAll().isEmpty else {
+      throw Failure(message: "RoutingDeepLinkInbox rejected 4 MiB UTF-8 link or did not drain")
+    }
+    notifications = 0
+    let expected = (0..<16).map { "vless://127.0.0.1:443#\($0)" }
+    for index in 0..<18 { RoutingDeepLinkInbox.push("vless://127.0.0.1:443#\(index)") }
+    guard notifications == 16, RoutingDeepLinkInbox.takeAll() == expected else {
+      throw Failure(message: "RoutingDeepLinkInbox did not enforce 16-link queue cap (notifications=\(notifications))")
+    }
+    RoutingDeepLinkInbox.push("elarni://connect")
+    guard notifications == 17, RoutingDeepLinkInbox.takeAll() == ["elarni://connect"] else {
+      throw Failure(message: "RoutingDeepLinkInbox did not accept links after draining")
+    }
+    print("PASS RoutingDeepLinkInbox enforces 4 MiB UTF-8 byte and 16-link queue bounds")
+  }
+
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
   // version folder with each update. Its rule is the folder of versions, when that holds nothing else.
   static func versionsFolderCheck() async throws {
@@ -867,7 +909,333 @@ struct NativeControlChecks {
     guard channelSuggested == claude.path + "/",
           channelExact == nil, channelRelative == nil, channelMissingKey == nil
     else { throw Failure(message: "routingApplicationRule channel handler returned unexpected result: \(String(describing: channelSuggested))") }
+    // Replay the shared canonical fixture against live RoutingApplicationRule (versionFolderRule FFI).
+    let relativeFixture = "native/elarni-domain/tests/fixtures/version_folder_cases.json"
+    let fixtureURL = manager.fileExists(atPath: relativeFixture)
+      ? URL(fileURLWithPath: relativeFixture)
+      : URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+          .deletingLastPathComponent().appendingPathComponent(relativeFixture)
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let nameCases = fixture["versionNameCases"] as? [[String: Any]], nameCases.count >= 20,
+          let folderCases = fixture["folderRuleCases"] as? [[String: Any]] else {
+      throw Failure(message: "version_folder_cases.json had unexpected shape")
+    }
+    for item in nameCases {
+      guard let name = item["name"] as? String, let expected = item["expected"] as? Bool else {
+        throw Failure(message: "malformed versionNameCases entry: \(item)")
+      }
+      let actual = RoutingApplicationRule.isVersion(name)
+      guard actual == expected else {
+        throw Failure(message: "isVersion(\(name.debugDescription)) = \(actual), expected \(expected)")
+      }
+    }
+    final class FixtureLister: FileManager {
+      let expectedRoot: String?
+      let status: String
+      let entries: [String]
+      var unexpectedRoot: String?
+      init(expectedRoot: String?, status: String, entries: [String]) {
+        self.expectedRoot = expectedRoot; self.status = status; self.entries = entries
+      }
+      override func contentsOfDirectory(atPath path: String) throws -> [String] {
+        if path != expectedRoot { unexpectedRoot = path }
+        switch status {
+        case "entries": return entries
+        case "permissionDenied": throw CocoaError(.fileReadNoPermission)
+        default: throw CocoaError(.fileReadNoSuchFile)
+        }
+      }
+    }
+    var macCases = 0
+    for item in folderCases where (item["platform"] as? String) == "macos" {
+      macCases += 1
+      guard let caseName = item["name"] as? String,
+            let path = item["path"] as? String,
+            let dir = item["directory"] as? [String: Any],
+            let status = dir["status"] as? String else {
+        throw Failure(message: "malformed folderRuleCases entry: \(item)")
+      }
+      let expectedRoot = item["expectedCandidateRoot"] as? String
+      let expectedFolder = item["expectedFolder"] as? String
+      let caseHome = item["home"] as? String ?? ""
+      let lister = FixtureLister(expectedRoot: expectedRoot, status: status, entries: dir["entries"] as? [String] ?? [])
+      let actual = RoutingApplicationRule.versionsFolder(of: path, fileManager: lister, home: caseHome)
+      guard lister.unexpectedRoot == nil else {
+        throw Failure(message: "\(caseName): listed unexpected root \(lister.unexpectedRoot!), expected \(String(describing: expectedRoot))")
+      }
+      guard actual == expectedFolder else {
+        throw Failure(message: "\(caseName): versionsFolder = \(String(describing: actual)), expected \(String(describing: expectedFolder))")
+      }
+      let expectedSuggestion = (path.hasPrefix("/") && expectedFolder != path) ? expectedFolder : nil
+      let actualSuggestion = RoutingApplicationRule.suggestion(forSaved: path, fileManager: lister, home: caseHome)
+      guard actualSuggestion == expectedSuggestion else {
+        throw Failure(message: "\(caseName): suggestion = \(String(describing: actualSuggestion)), expected \(String(describing: expectedSuggestion))")
+      }
+      if let folder = expectedFolder {
+        guard RoutingApplicationRule.suggestion(forSaved: folder, fileManager: lister, home: caseHome) == nil else {
+          throw Failure(message: "\(caseName): already-widened rule \(folder) produced a suggestion")
+        }
+      }
+    }
+    guard macCases > 0 else { throw Failure(message: "version_folder_cases.json had no macos cases") }
     print("PASS apps in version folders, such as Claude Code, match every version")
+  }
+
+  static func updateAndURLChecksFixtureCheck(defaults: UserDefaults) async throws {
+    let fromFile = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    let fixtureURL = FileManager.default.fileExists(atPath: fromFile.path)
+      ? fromFile
+      : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+          .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    let data = try Data(contentsOf: fixtureURL)
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let cases = root["urlCases"] as? [[String: Any]], !cases.isEmpty else {
+      throw Failure(message: "failed to parse update_and_url_checks.json")
+    }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-url-fixture-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    var fetchedURLs: [String] = []
+    var openedURLs: [String] = []
+    controller.checkUpdateFetcher = { url, _ in
+      fetchedURLs.append(url.absoluteString)
+      return ["version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true]
+    }
+    controller.openExternalURL = { url in
+      openedURLs.append(url.absoluteString)
+      return true
+    }
+
+    for tc in cases {
+      guard let name = tc["name"] as? String,
+            let wantFeed = tc["updateFeed"] as? Bool,
+            let wantOpenMac = tc["browserOpenUpdateMac"] as? Bool else {
+        throw Failure(message: "malformed urlCase: \(tc)")
+      }
+      let rawURL: String
+      if let spec = tc["urlSpec"] as? [String: Any],
+         let prefix = spec["prefix"] as? String,
+         let unit = spec["repeat"] as? String,
+         let count = spec["count"] as? Int {
+        rawURL = prefix + String(repeating: unit, count: count)
+      } else if let direct = tc["url"] as? String {
+        rawURL = direct
+      } else {
+        throw Failure(message: "missing url in case \(name)")
+      }
+
+      guard (TunnelMethodChannel.validUpdateFeedURL(rawURL) != nil) == wantFeed else {
+        throw Failure(message: "validUpdateFeedURL mismatch for \(name)")
+      }
+      fetchedURLs.removeAll()
+      if wantFeed {
+        _ = try await messenger.call("checkUpdate", arguments: ["url": rawURL])
+        guard fetchedURLs.count == 1 else { throw Failure(message: "checkUpdate did not invoke fetcher for \(name)") }
+      } else {
+        do {
+          _ = try await messenger.call("checkUpdate", arguments: ["url": rawURL])
+          throw Failure(message: "checkUpdate unexpectedly accepted \(name)")
+        } catch let failure as Failure where failure.message == "checkUpdate: invalid_url" {}
+        guard fetchedURLs.isEmpty else { throw Failure(message: "checkUpdate invoked fetcher for rejected \(name)") }
+      }
+
+      guard (TunnelMethodChannel.validUpdateOpenURL(rawURL) != nil) == wantOpenMac else {
+        throw Failure(message: "validUpdateOpenURL mismatch for \(name)")
+      }
+      openedURLs.removeAll()
+      if wantOpenMac {
+        let reply = try await messenger.call("openUpdateLink", arguments: ["url": rawURL])
+        guard reply["opened"] as? Bool == true, openedURLs.count == 1 else {
+          throw Failure(message: "openUpdateLink did not open \(name)")
+        }
+      } else {
+        do {
+          _ = try await messenger.call("openUpdateLink", arguments: ["url": rawURL])
+          throw Failure(message: "openUpdateLink unexpectedly accepted \(name)")
+        } catch let failure as Failure where failure.message == "openUpdateLink: invalid_url" {}
+        guard openedURLs.isEmpty else { throw Failure(message: "openUpdateLink invoked opener for rejected \(name)") }
+      }
+
+      if let wantProvider = tc["browserOpenProvider"] as? Bool {
+        guard (ProviderLinks.safeURL(rawURL) != nil) == wantProvider else {
+          throw Failure(message: "ProviderLinks.safeURL mismatch for \(name)")
+        }
+      }
+      if rawURL.hasPrefix("tg://"), let wantTelegram = tc["browserOpenTelegram"] as? Bool {
+        let parsed = (try? store.parseImport(Data(rawURL.utf8)).nodes) ?? []
+        let accepted = parsed.count == 1 && parsed[0].format == "telegram" && URL(string: rawURL) != nil
+        guard accepted == wantTelegram else {
+          throw Failure(message: "SubscriptionStore telegram parseImport mismatch for \(name)")
+        }
+      }
+    }
+    for (bad, label) in [
+      ("https:/\\mirror.example:65536/feed?next=https://host/", "backslash authority"),
+      ("https://mirror.example\\@evil.example/feed", "backslash before at"),
+      ("https://mirror.example:000000/feed", "zero-padded port 0"),
+      ("https://mirror.example:00065536/feed", "zero-padded overflow port"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(bad) == nil else {
+        throw Failure(message: "validUpdateFeedURL unexpectedly accepted \(label)")
+      }
+    }
+    for (good, label) in [
+      ("https://mirror.example:000443/feed", "zero-padded port 443"),
+      ("https://mirror.example:00065535/feed", "zero-padded port 65535"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(good) != nil else {
+        throw Failure(message: "validUpdateFeedURL rejected \(label)")
+      }
+    }
+    print("PASS shared update_and_url_checks.json urlCases replay against macOS checkUpdate, openUpdateLink, ProviderLinks, and telegramURL")
+  }
+
+  static func desktopTrayAndExpiryContractCheck() async throws {
+    let messenger = ControlMessenger()
+    let window = MainFlutterWindow()
+    var posted: [UNNotificationRequest] = []
+    window.postNotification = { request, completion in
+      posted.append(request)
+      completion(nil)
+    }
+    window.installDesktopChannel(messenger: messenger)
+
+    // Pre-startup native fallback titles are present before Flutter sends any status.
+    guard window.statusLabel.title == "Elarni",
+          window.showItem.title == String(localized: "Show Elarni"),
+          window.connectItem.title == String(localized: "Connect"),
+          window.disconnectItem.title == String(localized: "Disconnect"),
+          window.quitItem.title == String(localized: "Quit Elarni") else {
+      throw Failure(message: "pre-startup menu labels changed unexpectedly")
+    }
+
+    // Backward-compatible setStatus without stateLabel/labels preserves native fallback.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "connected, no traffic",
+      "canConnect": false,
+      "canDisconnect": true,
+      "language": "en",
+    ])
+    guard window.statusLabel.title == "Elarni — \(String(localized: "connected, no traffic"))",
+          !window.connectItem.isEnabled, window.disconnectItem.isEnabled,
+          window.showItem.title == String(localized: "Show Elarni") else {
+      throw Failure(message: "setStatus fallback behavior mismatch: \(window.statusLabel.title)")
+    }
+
+    // Flutter-localized stateLabel and labels override native menu titles cleanly.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "connected, transfers cut off",
+      "canConnect": true,
+      "canDisconnect": false,
+      "language": "ru",
+      "stateLabel": "подключено, передача обрывается",
+      "labels": [
+        "open": "Показать Elarni",
+        "connect": "Подключить",
+        "disconnect": "Отключить",
+        "quit": "Выйти из Elarni",
+      ],
+    ])
+    guard window.statusLabel.title == "Elarni — подключено, передача обрывается",
+          window.connectItem.isEnabled, !window.disconnectItem.isEnabled,
+          window.showItem.title == "Показать Elarni",
+          window.connectItem.title == "Подключить",
+          window.disconnectItem.title == "Отключить",
+          window.quitItem.title == "Выйти из Elarni" else {
+      throw Failure(message: "setStatus localized labels were not applied")
+    }
+
+    // Embedded NUL is rejected directly by validLocalizedText (StandardMethodCodec truncates UTF8String at NUL).
+    guard MainFlutterWindow.validLocalizedText("bad\u{0000}label", maxBytes: 64) == nil else {
+      throw Failure(message: "validLocalizedText accepted embedded NUL")
+    }
+    // Malformed stateLabel/labels (empty, control chars, oversized) fall back safely without error.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "disconnected",
+      "canConnect": true,
+      "canDisconnect": false,
+      "stateLabel": "bad\nline",
+      "labels": [
+        "open": "",
+        "connect": "bad\tlabel",
+        "disconnect": String(repeating: "x", count: 65),
+        "quit": "bad\u{007f}quit",
+      ],
+    ])
+    guard window.statusLabel.title == "Elarni — \(String(localized: "disconnected"))",
+          window.showItem.title == String(localized: "Show Elarni"),
+          window.connectItem.title == String(localized: "Connect"),
+          window.disconnectItem.title == String(localized: "Disconnect"),
+          window.quitItem.title == String(localized: "Quit Elarni") else {
+      throw Failure(message: "invalid localized tray overrides did not fall back to native labels")
+    }
+
+    // Invalid state codes are rejected with invalid_request.
+    for badState in ["", "Connected", "connected;rm", String(repeating: "a", count: 33)] {
+      do {
+        _ = try await messenger.callAny("setStatus", arguments: ["state": badState])
+        throw Failure(message: "setStatus accepted invalid state \(badState)")
+      } catch let failure as Failure where failure.message == "setStatus: invalid_request" {}
+    }
+
+    // showExpiryReminder validates count 1...1024 and rejects invalid counts.
+    for badArgs: [String: Any] in [[:], ["count": 0], ["count": -1], ["count": 1025], ["count": true], ["count": "1"]] {
+      do {
+        _ = try await messenger.callAny("showExpiryReminder", arguments: badArgs)
+        throw Failure(message: "showExpiryReminder accepted invalid args \(badArgs)")
+      } catch let failure as Failure where failure.message == "showExpiryReminder: invalid_request" {}
+    }
+
+    // Omitted or invalid title/body falls back to native wording at boundary counts 1 and 1024.
+    for count in [1, 1024] {
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "bad\ntitle",
+        "body": String(repeating: "b", count: 513),
+      ])
+      guard let last = posted.last?.content,
+            last.title == String(localized: "Subscription expires soon"),
+            last.body == String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.") else {
+        throw Failure(message: "showExpiryReminder fallback mismatch for count \(count)")
+      }
+    }
+
+    // Flutter-localized English and Russian plural strings pass through unchanged for 1, 2, 5, 11, 21, 22, 25.
+    for count in [1, 2, 5, 11, 21, 22, 25] {
+      let enBody = count == 1
+        ? "1 subscription expires within three days. Open Elarni for details."
+        : "\(count) subscriptions expire within three days. Open Elarni for details."
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "Subscription expires soon",
+        "body": enBody,
+      ])
+      guard posted.last?.content.title == "Subscription expires soon",
+            posted.last?.content.body == enBody else {
+        throw Failure(message: "showExpiryReminder EN plural mismatch for \(count)")
+      }
+      let ruWord = (count == 1 || count == 21) ? "подписка заканчивается"
+        : (count == 2 || count == 22) ? "подписки заканчиваются" : "подписок заканчиваются"
+      let ruBody = "\(count) \(ruWord) в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "Подписка скоро закончится",
+        "body": ruBody,
+      ])
+      guard posted.last?.content.title == "Подписка скоро закончится",
+            posted.last?.content.body == ruBody else {
+        throw Failure(message: "showExpiryReminder RU plural mismatch for \(count)")
+      }
+    }
+    print("PASS MainFlutterWindow setStatus and showExpiryReminder contracts preserve native fallbacks and accept localized labels/plurals")
   }
 
   private static func makeFixtureStore(in directory: URL) throws -> SubscriptionStore {
@@ -7336,6 +7704,126 @@ struct NativeControlChecks {
     }
     print("PASS under Standard a stopped core restarts live only on the native backend with recovery off; " +
       "otherwise it stays failed with its routes and Connect rule until the user reconnects")
+  }
+
+  // Synthetic parity check: macOS GUI HostRecorder matches Go flightrecorder's schema, token rules,
+  // rotation, retention pruning, symlink/O_NOFOLLOW safety, and non-diagnostics idle/build restrictions.
+  static func diagnosticLogSyntheticParityCheck() throws {
+    guard !DiagnosticLog.always, !DiagnosticLog.isCollecting else {
+      throw Failure(message: "non-diagnostics build must keep DiagnosticLog.always == false and start idle")
+    }
+    DiagnosticLog.record("app_state", ["build": 1])
+    let expectedKinds: Set<String> = [
+      "app_state", "network_path", "path_restart", "path_restart_done", "provider_boundary", "provider_start",
+      "provider_stop", "sleep", "wake", "runtime_metrics", "settings", "subscription_refresh",
+    ]
+    guard DiagnosticLog.fileBytes == 8 << 20, DiagnosticLog.retainedBytes == 256 << 20,
+          DiagnosticLog.retentionSeconds == 72 * 3600, DiagnosticLog.allowedKinds == expectedKinds else {
+      throw Failure(message: "DiagnosticLog constants or allowedKinds drifted from flightrecorder")
+    }
+    guard DiagnosticLog.validToken("a"), DiagnosticLog.validToken("valid_key_09"),
+          DiagnosticLog.validToken(String(repeating: "k", count: 64)), !DiagnosticLog.validToken(""),
+          !DiagnosticLog.validToken(String(repeating: "k", count: 65)), !DiagnosticLog.validToken("Upper"),
+          !DiagnosticLog.validToken("has-dash"), !DiagnosticLog.validToken("has space") else {
+      throw Failure(message: "DiagnosticLog.validToken rules drifted")
+    }
+    let maxValues = Dictionary(uniqueKeysWithValues: (0..<32).map { ("k_\($0)", Int64($0)) })
+    var tooMany = maxValues; tooMany["k_32"] = 32
+    guard expectedKinds.allSatisfy({ DiagnosticLog.acceptsEvent($0, values: maxValues) }),
+          !DiagnosticLog.acceptsEvent("unknown_kind", values: [:]),
+          !DiagnosticLog.acceptsEvent("collector_started", values: [:]),
+          !DiagnosticLog.acceptsEvent("app_state", values: tooMany),
+          !DiagnosticLog.acceptsEvent("app_state", values: ["Bad-Key": 1]) else {
+      throw Failure(message: "DiagnosticLog.acceptsEvent rules drifted")
+    }
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("elarni-diag-parity-\(UUID())")
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. Common JSONL schema & collector_started fields with production retention defaults.
+    let schemaDir = root.appendingPathComponent("schema", isDirectory: true)
+    try fm.createDirectory(at: schemaDir, withIntermediateDirectories: true)
+    let recorder = DiagnosticLog.HostRecorder(directory: schemaDir, role: "host")
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000.123)
+    recorder.writeStartEvent(at: t0)
+    recorder.write(name: "app_state", values: ["build": 45, "generation": 2], at: t0.addingTimeInterval(0.5))
+    recorder.write(name: "sleep", values: [:], at: t0.addingTimeInterval(1.0))
+    recorder.close()
+    let segmentName = recorder.currentFile
+    guard !recorder.writeFailed, segmentName.hasPrefix("rvdiag-host-\(getpid())-"),
+          segmentName.hasSuffix("-000001.jsonl") else {
+      throw Failure(message: "unexpected segment state or filename: \(segmentName)")
+    }
+    let lines = try String(contentsOf: schemaDir.appendingPathComponent(segmentName), encoding: .utf8)
+      .split(separator: "\n", omittingEmptySubsequences: true)
+    guard lines.count == 3 else { throw Failure(message: "expected 3 JSONL lines, got \(lines.count)") }
+    let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let parsed = try lines.map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
+    let startEntry = parsed[0]
+    guard Set(startEntry.keys) == ["event", "time", "monotonicMs", "pid", "role", "values"],
+          startEntry["event"] as? String == "collector_started", startEntry["role"] as? String == "host",
+          startEntry["pid"] as? Int == Int(getpid()), (startEntry["monotonicMs"] as? Int64 ?? -1) >= 0,
+          let ts = startEntry["time"] as? String, ts.hasSuffix("Z"), iso.date(from: ts) != nil,
+          (startEntry["values"] as? [String: Int64]) == ["schema": 2, "retention_hours": 72, "retained_bytes": 256 << 20],
+          parsed[1]["event"] as? String == "app_state",
+          (parsed[1]["values"] as? [String: Int64]) == ["build": 45, "generation": 2],
+          parsed[2]["event"] as? String == "sleep", parsed[2]["values"] == nil else {
+      throw Failure(message: "synthetic JSONL entries drifted from flightrecorder schema: \(parsed)")
+    }
+
+    // 2. Rotation, byte-cap + age pruning, and symlink/unrelated-file preservation.
+    let rotDir = root.appendingPathComponent("rotation", isDirectory: true)
+    let secretDir = root.appendingPathComponent("secret", isDirectory: true)
+    try fm.createDirectory(at: rotDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: secretDir, withIntermediateDirectories: true)
+    let secretFile = secretDir.appendingPathComponent("private.json")
+    try Data("private-secret".utf8).write(to: secretFile)
+    let unrelated = rotDir.appendingPathComponent("profile.json")
+    try Data("unrelated".utf8).write(to: unrelated)
+    let symlinkSeg = rotDir.appendingPathComponent("rvdiag-symlink-000001.jsonl")
+    try fm.createSymbolicLink(at: symlinkSeg, withDestinationURL: secretFile)
+    let expiredSeg = rotDir.appendingPathComponent("rvdiag-expired-000001.jsonl")
+    try Data("{\"event\":\"old\"}\n".utf8).write(to: expiredSeg)
+    let now = Date()
+    try fm.setAttributes([.modificationDate: now.addingTimeInterval(-120)], ofItemAtPath: expiredSeg.path)
+
+    let rot = DiagnosticLog.HostRecorder(
+      directory: rotDir, role: "host", fileBytes: 256, retainedBytes: 1024, retentionSeconds: 60, prefix: "rvdiag-rot"
+    )
+    // First rotation removes the expired segment by age alone (total 16 B <= retainedBytes - fileBytes = 768 B).
+    rot.write(name: "runtime_metrics", values: ["seq": 0, "heap": 0], at: now)
+    guard !rot.writeFailed, !fm.fileExists(atPath: expiredSeg.path),
+          fm.fileExists(atPath: unrelated.path), (try? fm.destinationOfSymbolicLink(atPath: symlinkSeg.path)) != nil else {
+      throw Failure(message: "age pruning did not remove expired segment on first rotation")
+    }
+    for i in 1..<24 { rot.write(name: "runtime_metrics", values: ["seq": Int64(i), "heap": Int64(i * 1024)], at: now) }
+    rot.close()
+    let rotSegs = try fm.contentsOfDirectory(atPath: rotDir.path)
+      .filter { $0.hasPrefix("rvdiag-rot-") && $0.hasSuffix(".jsonl") }.sorted()
+    let totalBytes = try rotSegs.reduce(Int64(0)) { sum, name in
+      sum + ((try fm.attributesOfItem(atPath: rotDir.appendingPathComponent(name).path)[.size] as? NSNumber)?.int64Value ?? 0)
+    }
+    guard !rot.writeFailed, rotSegs.count >= 2, !rotSegs.contains("rvdiag-rot-000001.jsonl"),
+          totalBytes <= 1024 + 256, !fm.fileExists(atPath: expiredSeg.path),
+          fm.fileExists(atPath: unrelated.path), (try? fm.destinationOfSymbolicLink(atPath: symlinkSeg.path)) != nil,
+          try String(contentsOf: secretFile, encoding: .utf8) == "private-secret" else {
+      throw Failure(message: "rotation/pruning parity failed: segs=\(rotSegs) bytes=\(totalBytes)")
+    }
+
+    // 3. O_CREAT | O_EXCL | O_NOFOLLOW refuses planted regular files and symlinks without modifying them.
+    let planted = rotDir.appendingPathComponent("rvdiag-planted-000001.jsonl")
+    try Data("planted\n".utf8).write(to: planted)
+    let plantedRec = DiagnosticLog.HostRecorder(directory: rotDir, role: "host", prefix: "rvdiag-planted")
+    plantedRec.write(name: "app_state", values: ["build": 1], at: now); plantedRec.close()
+    let symlinkRec = DiagnosticLog.HostRecorder(directory: rotDir, role: "host", prefix: "rvdiag-symlink")
+    symlinkRec.write(name: "app_state", values: ["build": 1], at: now); symlinkRec.close()
+    guard plantedRec.writeFailed, try String(contentsOf: planted, encoding: .utf8) == "planted\n",
+          symlinkRec.writeFailed, try String(contentsOf: secretFile, encoding: .utf8) == "private-secret" else {
+      throw Failure(message: "HostRecorder appended to planted file or followed symlink")
+    }
+    print("PASS macOS DiagnosticLog matches flightrecorder schema, token rules, rotation, retention pruning, and symlink safety")
   }
 }
 

@@ -8,6 +8,9 @@ import 'tunnel_channel.dart';
 import 'update_check.dart';
 import 'strings.dart';
 
+export 'platform_services.dart'
+    show desktopPlatformChannel, desktopPlatformChannelName;
+
 /// The tray icon's look for a status [state] the app sends: grouped as Home
 /// colors the same states, and `off` for anything else.
 String trayIcon(String state) => switch (state) {
@@ -30,6 +33,44 @@ enum UpdateStage { none, downloading, ready, installing, installed, failed }
 // platform's encrypted catalog; desktop controls call the existing tunnel owner.
 final class DesktopIntegration extends ChangeNotifier {
   static const channel = MethodChannel('com.elarni/desktop');
+  /// Shared update check cadence: daily after a successful read, hourly after a failed read or cut download.
+  static const updateCheckInterval = Duration(hours: 24);
+  static const updateRetryInterval = Duration(hours: 1);
+  static const updateDownloadRetryInterval = Duration(hours: 1);
+
+  /// Localized tray status text for a canonical tunnel state code.
+  static String trayStateLabelFor(String state, AppLocalizations strings) =>
+      switch (state) {
+        'disconnected' => strings.trayStateDisconnected,
+        'preparing' => strings.trayStatePreparing,
+        'prepared' => strings.trayStatePrepared,
+        'connecting' => strings.trayStateConnecting,
+        'connected' => strings.trayStateConnected,
+        'disconnecting' => strings.trayStateDisconnecting,
+        'reasserting' => strings.trayStateReasserting,
+        'reconnecting' => strings.trayStateReconnecting,
+        'invalid' => strings.trayStateInvalid,
+        'failed' => strings.trayStateFailed,
+        'connected, no traffic' => strings.trayStateConnectedNoTraffic,
+        'connected, transfers cut off' =>
+          strings.trayStateConnectedTransfersCutOff,
+        _ => state,
+      };
+
+  /// Localized tray menu action labels sent alongside `setStatus`.
+  static Map<String, String> trayLabelsFor(AppLocalizations strings) => {
+    'open': strings.trayShowElarni,
+    'connect': strings.connect,
+    'disconnect': strings.disconnect,
+    'quit': strings.trayQuitElarni,
+  };
+
+  static AppLocalizations _stringsForLanguage(String languageCode) {
+    final locale = Locale(languageCode);
+    return AppLocalizations.delegate.isSupported(locale)
+        ? lookupAppLocalizations(locale)
+        : l10n;
+  }
   // The order of the Settings menu.
   static final accents = <String, PaletteAccent>{
     for (final name in ['evergreen', 'blue', 'teal', 'purple', 'orange'])
@@ -247,14 +288,14 @@ final class DesktopIntegration extends ChangeNotifier {
       if (storedFeed.isEmpty || isHttpsURL(storedFeed)) {
         nextFeed = storedFeed;
       } else {
-        // Older builds accepted userinfo in updateFeedURL; clear such a legacy
-        // feed instead of discarding all preferences.
+        // Older builds accepted userinfo, >2048 UTF-8 bytes within 2048 code
+        // units, and out-of-range explicit ports (e.g. 65536) in updateFeedURL;
+        // clear such a legacy feed instead of disabling preferences.
         final uri = Uri.tryParse(storedFeed);
         if (storedFeed.length <= 2048 &&
             uri != null &&
             uri.isScheme('https') &&
-            uri.host.isNotEmpty &&
-            uri.userInfo.isNotEmpty) {
+            uri.host.isNotEmpty) {
           nextFeed = '';
           migratedLegacyFeed = true;
         } else {
@@ -705,8 +746,8 @@ final class DesktopIntegration extends ChangeNotifier {
   /// Reads the feed once a day, or hourly while it cannot be read. A newer
   /// release raises a notice the user can dismiss; where the core replaces
   /// this install, it also downloads the release unless [autoUpdate] is off.
-  Future<void> checkForUpdate() async {
-    final feed = updateFeedURL, version = _appVersion, at = DateTime.now();
+  Future<void> checkForUpdate({DateTime? now}) async {
+    final feed = updateFeedURL, version = _appVersion, at = now ?? DateTime.now();
     final generation = _feedGeneration;
     final last = updateChecked;
     final reader = feedControl ?? updateControl;
@@ -730,7 +771,8 @@ final class DesktopIntegration extends ChangeNotifier {
         reader == null ||
         _updateCheckedFor == '$feed\n$version' &&
             last != null &&
-            at.difference(last.at) < Duration(hours: last.read ? 24 : 1))
+            at.difference(last.at) <
+                (last.read ? updateCheckInterval : updateRetryInterval))
       return;
     _checkingUpdate = true;
     AvailableUpdate? found;
@@ -1010,7 +1052,7 @@ final class DesktopIntegration extends ChangeNotifier {
         discardAfter = true;
       } else {
         // A download the network cut, or sleep cancelled, is tried again in an hour.
-        _downloadRetry = DateTime.now().add(const Duration(hours: 1));
+        _downloadRetry = DateTime.now().add(updateDownloadRetryInterval);
         if (updateStage == UpdateStage.downloading) {
           updateStage = UpdateStage.none;
           updateVersion = null;
@@ -1210,7 +1252,12 @@ final class DesktopIntegration extends ChangeNotifier {
     if (count == 0) return;
     _notifying = true;
     try {
-      await channel.invokeMethod<void>('showExpiryReminder', {'count': count});
+      final strings = l10n;
+      await channel.invokeMethod<void>('showExpiryReminder', {
+        'count': count,
+        'title': strings.expiryReminderTitle,
+        'body': strings.expiryReminderBody(count),
+      });
       if (_closed) return;
       // Keep the in-session receipt even if persisting preferences fails.
       lastExpiryReminderDay = day;
@@ -1277,12 +1324,15 @@ final class DesktopIntegration extends ChangeNotifier {
     _statusSending = true;
     var changed = false;
     try {
+      final strings = _stringsForLanguage(value.language);
       await channel.invokeMethod<void>('setStatus', {
         'state': value.state,
         'icon': trayIcon(value.state),
         'canConnect': value.canConnect,
         'canDisconnect': value.canDisconnect,
         'language': value.language,
+        'stateLabel': trayStateLabelFor(value.state, strings),
+        'labels': trayLabelsFor(strings),
       });
       if (_closed) return;
       _status = value;

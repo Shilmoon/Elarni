@@ -130,40 +130,46 @@ struct AutomationContext: Equatable {
 
 enum ConnectionSupportSnapshot {
   static func make(state: String, provider: [String: Any], automation: [String: Any], issueCodes: [String] = []) -> [String: Any] {
-    let states: Set<String> = ["disconnected", "prepared", "preparing", "connecting", "connected",
-      "disconnecting", "reasserting", "reconnecting", "invalid", "failed", "unavailable"]
     var counters: [String: Any] = [:]
-    for key in ["generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes", "rxBytes",
-                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "bridgeLost", "resourceRecoveryRequired"] {
-      if let value = provider[key] as? NSNumber, value.doubleValue.isFinite { counters[key] = value }
+    for key in DiagnosticsAllowlists.providerNumericFields {
+      if let value = provider[key] as? NSNumber,
+         CFGetTypeID(value) != CFBooleanGetTypeID(),
+         value.doubleValue.isFinite {
+        counters[key] = value
+      }
+    }
+    for key in DiagnosticsAllowlists.appleProviderBoolFields {
+      if let value = provider[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() {
+        counters[key] = value
+      }
     }
     if let source = provider["counters"] as? [String: Any] {
       var safe: [String: Any] = [:]
-      for key in ["uplinkBytes", "downlinkBytes", "packetsIn", "packetsOut", "activeTcpSessions",
-                  "activeUdpSessions", "droppedTcpSessions", "droppedUdpSessions", "heapAllocBytes", "memoryLimitBytes"] {
-        if let value = source[key] as? NSNumber, value.doubleValue.isFinite { safe[key] = value }
+      for key in DiagnosticsAllowlists.appleProviderCounterFields {
+        if let value = source[key] as? NSNumber,
+           CFGetTypeID(value) != CFBooleanGetTypeID(),
+           value.doubleValue.isFinite {
+          safe[key] = value
+        }
       }
       counters["counters"] = safe
     }
     let policy = automation["policy"] as? String ?? ""
     let status = automation["status"] as? String ?? ""
-    let statuses: Set<String> = ["healthy", "recovered", "selected", "disabled", "stopped", "waitingForPath",
-      "offline", "sleeping", "replacing", "exhausted", "healthFailure", "intentRequired", "connectedUnchecked"]
-    let issueAllowlist: Set<String> = ["permission_denied", "vpn_configuration_failed", "listener_unavailable", "check_target_failed",
-      "connection_failed", "unsupported_policy", "recovery_exhausted", "missing_credentials", "invalid_recovery",
-      "invalid_configuration", "recovery_required", "previous_restored", "status_unavailable", "check_failed",
-      "provider_unavailable", "disconnect_unconfirmed", "cancelled", "operation_failed", "export_failed",
-      "per_app_target_missing", "per_app_target_chained", "settings_busy_connecting"]
-    return ["schemaVersion": 2, "platform": "macos", "state": states.contains(state) ? state : "unavailable",
-      "recentIssues": issueCodes.prefix(8).map { issueAllowlist.contains($0) ? $0 : "operation_failed" },
+    return ["schemaVersion": DiagnosticsAllowlists.schemaVersion,
+      "platform": "macos",
+      "state": DiagnosticsAllowlists.states.contains(state) ? state : "unavailable",
+      "recentIssues": issueCodes.prefix(DiagnosticsAllowlists.maxRecentIssues).map {
+        DiagnosticsAllowlists.commonIssueCodes.contains($0) ? $0 : "operation_failed"
+      },
       "endpoint": "[REDACTED]", "provider": counters,
       "recovery": ["enabled": automation["enabled"] as? Bool ?? false,
-        "policy": ["fixed", "orderedFallback", "lowestLatency"].contains(policy) ? policy : "unknown",
+        "policy": DiagnosticsAllowlists.recoveryPolicies.contains(policy) ? policy : "unknown",
         "pendingRetry": automation["pendingRetry"] as? Bool ?? false,
         "exhausted": automation["exhausted"] as? Bool ?? false,
         "pathAvailable": automation["pathAvailable"] as? Bool ?? false,
         "attempts": automation["attempts"] as? Int ?? 0,
-        "lastResult": statuses.contains(status) || AutomationFailure(rawValue: status) != nil ? status : "unknown"]]
+        "lastResult": DiagnosticsAllowlists.appleRecoveryStatuses.contains(status) || AutomationFailure(rawValue: status) != nil ? status : "unknown"]]
   }
 }
 

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'desktop_integration.dart' show desktopPlatformChannel;
 import 'elarni_widgets.dart';
 import 'strings.dart';
 
@@ -57,9 +58,7 @@ class _CameraDialog extends StatefulWidget {
 }
 
 class _CameraDialogState extends State<_CameraDialog> {
-  late final _channel = MethodChannel(
-    widget.linux ? 'com.elarni/linux' : 'com.elarni/windows',
-  );
+  late final _channel = desktopPlatformChannel(linux: widget.linux);
   Uint8List? _frame;
   String? _error;
   bool _decoding = false, _done = false;

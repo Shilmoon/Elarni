@@ -2300,3 +2300,206 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
         ELARNI_STATUS_INVALID_ARGUMENT
     );
 }
+
+const VERSION_FOLDER_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/version_folder_cases.json"
+);
+
+#[test]
+fn version_folder_fixture() {
+    let handle = FfiHandle::new();
+    let call = |payload: Value| {
+        let req = json!({"schemaVersion": 1, "operation": "versionFolderRule", "payload": payload});
+        let (status, response) = handle.request(&serde_json::to_vec(&req).unwrap());
+        assert_eq!(status, ELARNI_STATUS_OK, "{payload} -> {response:?}");
+        let reply = response.unwrap();
+        assert_eq!(reply["schemaVersion"], 1, "{payload}");
+        reply
+    };
+
+    #[rustfmt::skip]
+    let version_name_cases: &[(&str, bool)] = &[
+        ("1.0", true), ("2.1.314", true), ("0.0.1", true), ("2026.12.15.1", true),
+        ("0.0", true), ("10.20.30.40.50", true), ("", false), (".", false), ("..", false),
+        ("1", false), ("2026", false), (".1.0", false), ("1.0.", false), ("1..0", false),
+        ("v1.0", false), ("1.0-beta", false), ("1.0_rc1", false), (" 1.0", false),
+        ("1.0 ", false), ("1/0", false), ("1\\0", false), ("1.0a", false),
+        ("app-1.0.9265", false), ("1.0.0-alpha.1", false), ("\u{0661}.\u{0660}", false),
+    ];
+    let mut pinned_names = Vec::with_capacity(version_name_cases.len());
+    for &(name, expected) in version_name_cases {
+        let reply = call(json!({"action": "isVersionName", "name": name}));
+        assert_eq!(reply["isVersion"], expected, "isVersionName({name:?})");
+        pinned_names.push(json!({"name": name, "expected": expected}));
+    }
+
+    let entries = |list: &[&str]| json!({"status": "entries", "entries": list});
+    let denied = || json!({"status": "permissionDenied"});
+    let unavailable = || json!({"status": "unavailable"});
+    // (name, platform, path, home, directory, expectedCandidateRoot, expectedFolder)
+    #[rustfmt::skip]
+    let folder_cases = vec![
+        ("windows_claude_code_nested", "windows", r"C:\Users\u\AppData\Local\Claude\claude-code\2.1.317\9078b9c1d466\claude.exe", None, entries(&[".", "..", "2.1.309", "2.1.317"]), Some(r"C:\Users\u\AppData\Local\Claude\claude-code"), Some(r"C:\Users\u\AppData\Local\Claude\claude-code\")),
+        ("windows_direct_version_parent", "windows", r"C:\Users\u\node\22.1.0\node.exe", None, entries(&[".", "..", "22.1.0"]), Some(r"C:\Users\u\node"), Some(r"C:\Users\u\node\")),
+        ("windows_fourth_parent_accepted", "windows", r"C:\a\b\1.0\p3\p2\p1\app.exe", None, entries(&[".", "..", "1.0", "2.0"]), Some(r"C:\a\b"), Some(r"C:\a\b\")),
+        ("windows_fifth_parent_rejected", "windows", r"C:\a\b\1.0\p4\p3\p2\p1\app.exe", None, entries(&[".", "..", "1.0"]), None, None),
+        ("windows_version_leaf_not_matched", "windows", r"C:\Users\u\claude\versions\2.1.314", None, entries(&[".", "..", "2.1.314"]), None, None),
+        ("windows_shallow_depth_one_rejected", "windows", r"C:\Tools\1.0\tool.exe", None, entries(&[".", "..", "1.0"]), None, None),
+        ("windows_drive_root_rejected", "windows", r"C:\1.0\tool.exe", None, entries(&[".", "..", "1.0"]), None, None),
+        ("windows_shallow_double_slash_rejected", "windows", r"C:\Tools\\1.0\tool.exe", None, entries(&[".", "..", "1.0"]), None, None),
+        ("windows_mixed_directory_refused", "windows", r"C:\Users\u\Mixed\1.0\tool.exe", None, entries(&[".", "..", "1.0", "plugins"]), Some(r"C:\Users\u\Mixed"), None),
+        ("windows_dotfiles_allowed", "windows", r"C:\Users\u\claude\1.0\app.exe", None, entries(&[".", "..", ".keep", "1.0", "2.0"]), Some(r"C:\Users\u\claude"), Some(r"C:\Users\u\claude\")),
+        ("windows_empty_directory_dots_only", "windows", r"C:\Users\u\claude\2.1.300\build\claude.exe", None, entries(&[".", ".."]), Some(r"C:\Users\u\claude"), Some(r"C:\Users\u\claude\")),
+        ("windows_unavailable_directory", "windows", r"C:\Users\u\claude\2.1.300\claude.exe", None, unavailable(), Some(r"C:\Users\u\claude"), None),
+        ("windows_squirrel_not_version", "windows", r"C:\Users\u\AppData\Local\Discord\app-1.0.9265\Discord.exe", None, entries(&[".", "..", "app-1.0.9265", "Update.exe"]), None, None),
+        ("windows_unc_path_rejected", "windows", r"\\server.invalid\share\a\b\1.0\app.exe", None, entries(&[".", "..", "1.0"]), None, None),
+        ("windows_nested_version_nearest_mixed_stops", "windows", r"C:\Users\u\apps\1.0\2.0\tool.exe", None, entries(&[".", "..", "2.0", "notes.txt"]), Some(r"C:\Users\u\apps\1.0"), None),
+        ("windows_saved_folder_nested_mixed_stops", "windows", r"C:\Users\u\apps\1.0\2.0\", None, entries(&[".", "..", "2.0", "plugins"]), Some(r"C:\Users\u\apps\1.0"), None),
+        ("windows_saved_folder_forward_slash_nested_mixed_stops", "windows", "C:/Users/u/apps/1.0/2.0/", None, entries(&[".", "..", "2.0", "plugins"]), Some("C:/Users/u/apps/1.0"), None),
+        ("windows_saved_folder_clean_widens", "windows", r"C:\Users\u\apps\1.0\", None, entries(&[".", "..", "1.0", "1.1"]), Some(r"C:\Users\u\apps"), Some(r"C:\Users\u\apps\")),
+        ("windows_forward_slash_separator", "windows", "C:/Users/u/node/22.1.0/node.exe", None, entries(&[".", "..", "22.1.0"]), Some("C:/Users/u/node"), Some(r"C:/Users/u/node\")),
+        ("linux_claude_code_leaf_binary", "linux", "/home/u/.local/share/claude/versions/2.1.314", None, entries(&["2.1.300", "2.1.314"]), Some("/home/u/.local/share/claude/versions"), Some("/home/u/.local/share/claude/versions/")),
+        ("linux_fourth_parent_accepted", "linux", "/a/b/1.0/p3/p2/p1/app", None, entries(&["1.0", "2.0"]), Some("/a/b"), Some("/a/b/")),
+        ("linux_fifth_parent_rejected", "linux", "/a/b/1.0/p4/p3/p2/p1/app", None, entries(&["1.0"]), None, None),
+        ("linux_shallow_opt_parent_rejected", "linux", "/opt/1.0/tool", None, entries(&["1.0"]), None, None),
+        ("linux_shallow_opt_leaf_rejected", "linux", "/opt/2.1.314", None, entries(&["2.1.314"]), None, None),
+        ("linux_shallow_double_slash_rejected", "linux", "/opt//1.0/tool", None, entries(&["1.0"]), None, None),
+        ("linux_dotdot_traversal_rejected", "linux", "/opt/../a/1.0/tool", None, entries(&["1.0"]), None, None),
+        ("linux_mixed_directory_refused", "linux", "/home/u/tools/1.0/tool", None, entries(&["1.0", "plugins"]), Some("/home/u/tools"), None),
+        ("linux_dotfiles_allowed", "linux", "/home/u/claude/versions/2.1.314", None, entries(&[".keep", "2.1.300", "2.1.314"]), Some("/home/u/claude/versions"), Some("/home/u/claude/versions/")),
+        ("linux_empty_directory_removed_version", "linux", "/home/u/claude/versions/2.1.200", None, entries(&[]), Some("/home/u/claude/versions"), Some("/home/u/claude/versions/")),
+        ("linux_unavailable_directory", "linux", "/home/u/claude/versions/2.1.314", None, unavailable(), Some("/home/u/claude/versions"), None),
+        ("linux_snap_not_version", "linux", "/snap/firefox/5134/usr/lib/firefox/firefox", None, entries(&["5134", "current"]), None, None),
+        ("linux_permission_denied_no_sandbox_exception", "linux", "/home/u/Library/Claude/claude-code/2.1.317/claude", Some("/home/u"), denied(), Some("/home/u/Library/Claude/claude-code"), None),
+        ("macos_claude_code_nested_dotfiles", "macos", "/Users/u/Library/Application Support/Claude/claude-code/2.1.317/91184d3d9ba3/claude.app", Some("/Users/u"), entries(&[".DS_Store", "2.1.309", "2.1.317"]), Some("/Users/u/Library/Application Support/Claude/claude-code"), Some("/Users/u/Library/Application Support/Claude/claude-code/")),
+        ("macos_saved_bundle_trailing_slash", "macos", "/Users/u/apps/claude-code/2.1.300/0f1e2d3c4b5a/claude.app/", Some("/Users/u"), entries(&[".DS_Store", "2.1.309", "2.1.317"]), Some("/Users/u/apps/claude-code"), Some("/Users/u/apps/claude-code/")),
+        ("macos_fourth_parent_accepted", "macos", "/Users/u/1.0/p3/p2/p1/Tool.app", Some("/Users/u"), entries(&["1.0", "2.0"]), Some("/Users/u"), Some("/Users/u/")),
+        ("macos_fifth_parent_rejected", "macos", "/Users/u/1.0/p4/p3/p2/p1/Tool.app", Some("/Users/u"), entries(&["1.0"]), None, None),
+        ("macos_version_leaf_not_matched", "macos", "/Users/u/claude/versions/2.1.314", Some("/Users/u"), entries(&["2.1.314"]), None, None),
+        ("macos_shallow_opt_rejected", "macos", "/opt/1.0/Tool.app", Some("/Users/u"), entries(&["1.0"]), None, None),
+        ("macos_shallow_applications_rejected", "macos", "/Applications/1.0/Tool.app", Some("/Users/u"), entries(&["1.0"]), None, None),
+        ("macos_mixed_directory_refused", "macos", "/Users/u/Mixed/1.0/Tool.app", Some("/Users/u"), entries(&["1.0", "Plugins"]), Some("/Users/u/Mixed"), None),
+        ("macos_empty_directory", "macos", "/Users/u/claude/2.1.300/build/claude.app", Some("/Users/u"), entries(&[]), Some("/Users/u/claude"), Some("/Users/u/claude/")),
+        ("macos_sandbox_library_allowed", "macos", "/Users/fixture/Library/Application Support/Claude/claude-code/2.1.317/91184d3d9ba3/claude.app", Some("/Users/fixture"), denied(), Some("/Users/fixture/Library/Application Support/Claude/claude-code"), Some("/Users/fixture/Library/Application Support/Claude/claude-code/")),
+        ("macos_sandbox_tools_refused", "macos", "/Users/fixture/Tools/1.0/Tool.app", Some("/Users/fixture"), denied(), Some("/Users/fixture/Tools"), None),
+        ("macos_sandbox_library_itself_refused", "macos", "/Users/fixture/Library/1.0/Tool.app", Some("/Users/fixture"), denied(), Some("/Users/fixture/Library"), None),
+        ("macos_sandbox_traversal_refused", "macos", "/Users/fixture/Library/../Tools/1.0/Tool.app", Some("/Users/fixture"), denied(), None, None),
+        ("macos_sandbox_missing_home_refused", "macos", "/Users/fixture/Library/Application Support/Claude/claude-code/2.1.317/claude.app", None, denied(), Some("/Users/fixture/Library/Application Support/Claude/claude-code"), None),
+        ("macos_unavailable_in_library_refused", "macos", "/Users/fixture/Library/Application Support/Claude/claude-code/2.1.317/claude.app", Some("/Users/fixture"), unavailable(), Some("/Users/fixture/Library/Application Support/Claude/claude-code"), None),
+        ("macos_nested_version_nearest_mixed_stops", "macos", "/Users/u/apps/1.0/2.0/Tool.app", Some("/Users/u"), entries(&["2.0", "README.md"]), Some("/Users/u/apps/1.0"), None),
+        ("macos_relative_path_rejected", "macos", "relative/a/b/1.0/Tool.app", Some("/Users/u"), entries(&["1.0"]), None, None),
+    ];
+
+    let mut pinned_folders = Vec::with_capacity(folder_cases.len());
+    for (name, platform, path, home, directory, expected_root, expected_folder) in folder_cases {
+        let root_reply =
+            call(json!({"action": "candidateRoot", "platform": platform, "path": path}));
+        assert_eq!(
+            root_reply["root"],
+            json!(expected_root),
+            "candidateRoot({name})"
+        );
+        let mut resolve_payload = json!({
+            "action": "resolve",
+            "platform": platform,
+            "path": path,
+            "directory": directory,
+        });
+        if let Some(home) = home {
+            resolve_payload["home"] = json!(home);
+        }
+        let folder_reply = call(resolve_payload);
+        assert_eq!(
+            folder_reply["folder"],
+            json!(expected_folder),
+            "resolve({name})"
+        );
+        let mut case = json!({
+            "name": name,
+            "platform": platform,
+            "path": path,
+            "directory": directory,
+            "expectedCandidateRoot": expected_root,
+            "expectedFolder": expected_folder,
+        });
+        if let Some(home) = home {
+            case["home"] = json!(home);
+        }
+        pinned_folders.push(case);
+    }
+
+    let mut formatted = String::from(
+        "{\n \"about\": \"Shared version-folder predicate and folder-rule cases pinned against elarni_request (versionFolderRule) and replayed across Rust, C++ (Windows/Linux char+wchar_t), and macOS Swift. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain version_folder_fixture.\",\n \"schemaVersion\": 1,\n \"versionNameCases\": [\n",
+    );
+    for (index, item) in pinned_names.iter().enumerate() {
+        let comma = if index + 1 < pinned_names.len() {
+            ","
+        } else {
+            ""
+        };
+        formatted.push_str(&format!(
+            "  {}{comma}\n",
+            serde_json::to_string(item).unwrap()
+        ));
+    }
+    formatted.push_str(" ],\n \"folderRuleCases\": [\n");
+    for (index, item) in pinned_folders.iter().enumerate() {
+        let comma = if index + 1 < pinned_folders.len() {
+            ","
+        } else {
+            ""
+        };
+        formatted.push_str(&format!(
+            "  {}{comma}\n",
+            serde_json::to_string(item).unwrap()
+        ));
+    }
+    formatted.push_str(" ]\n}\n");
+
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(VERSION_FOLDER_FIXTURE, &formatted).unwrap();
+    }
+    let committed = std::fs::read_to_string(VERSION_FOLDER_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain version_folder_fixture",
+    );
+    assert_eq!(
+        committed.replace("\r\n", "\n"),
+        formatted,
+        "stale fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain version_folder_fixture"
+    );
+}
+
+#[test]
+fn version_folder_ffi_rejects_malformed_payloads() {
+    let handle = FfiHandle::new();
+    for payload in [
+        json!(["isVersionName", "1.0"]),
+        json!(["candidateRoot", "macos", "/a/b/1.0/c"]),
+        json!("isVersionName"),
+        json!({}),
+        json!({"action": {"isVersionName": null}, "name": "1.0"}),
+        json!({"action": "unknown"}),
+        json!({"action": "isVersionName", "name": 1}),
+        json!({"action": "isVersionName", "name": "1.0", "extra": true}),
+        json!({"action": "candidateRoot", "platform": {"macos": null}, "path": "/a/b/1.0/c"}),
+        json!({"action": "candidateRoot", "platform": "android", "path": "/a/b/1.0/c"}),
+        json!({"action": "candidateRoot", "platform": "macos", "path": 42}),
+        json!({"action": "resolve", "platform": {"macos": null}, "path": "/a/b/1.0/c", "directory": {"status": "entries", "entries": ["1.0"]}}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": ["entries", ["1.0"]]}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": {"entries": null}, "entries": ["1.0"]}}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "entries"}}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "entries", "entries": null}}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "permissionDenied", "entries": []}}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "unavailable", "entries": null}}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "entries", "entries": ["1.0"], "extra": 1}}),
+        json!({"action": "resolve", "platform": "macos", "path": "/a/b/1.0/c", "directory": {"status": "entries", "entries": ["1.0"]}, "home": 123}),
+    ] {
+        let req = json!({"schemaVersion": 1, "operation": "versionFolderRule", "payload": payload});
+        let (status, response) = handle.request(&serde_json::to_vec(&req).unwrap());
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected INVALID_ARGUMENT for {payload}, got {status} {response:?}"
+        );
+    }
+}

@@ -3120,5 +3120,22 @@
   "checkDnsResolvers": "DNS: {resolvers}.",
   "@checkDnsResolvers": {"placeholders": {"resolvers": {"type": "String"}}},
   "checkDnsFake": "Apps get a Fake DNS address first.",
-  "checkDnsUncertain": "A list not read yet may change this."
+  "checkDnsUncertain": "A list not read yet may change this.",
+  "trayShowElarni": "Show Elarni",
+  "trayQuitElarni": "Quit Elarni",
+  "trayStateDisconnected": "disconnected",
+  "trayStatePreparing": "preparing",
+  "trayStatePrepared": "prepared",
+  "trayStateConnecting": "connecting",
+  "trayStateConnected": "connected",
+  "trayStateDisconnecting": "disconnecting",
+  "trayStateReasserting": "reasserting",
+  "trayStateReconnecting": "reconnecting",
+  "trayStateInvalid": "invalid",
+  "trayStateFailed": "failed",
+  "trayStateConnectedNoTraffic": "connected, no traffic",
+  "trayStateConnectedTransfersCutOff": "connected, transfers cut off",
+  "expiryReminderTitle": "Subscription expires soon",
+  "expiryReminderBody": "{count, plural, =1{1 subscription expires within three days. Open Elarni for details.} other{{count} subscriptions expire within three days. Open Elarni for details.}}",
+  "@expiryReminderBody": {"placeholders": {"count": {"type": "int"}}}
 }

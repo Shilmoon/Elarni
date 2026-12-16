@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 2,
+  "maxRecentIssues": 8,
+  "states": [
+    "disconnected", "prepared", "preparing", "connecting", "connected",
+    "disconnecting", "reasserting", "reconnecting", "invalid", "failed", "unavailable"
+  ],
+  "recoveryPolicies": ["fixed", "orderedFallback", "lowestLatency"],
+  "commonRecoveryStatuses": [
+    "healthy", "recovered", "selected", "disabled", "stopped", "waitingForPath",
+    "offline", "sleeping", "replacing", "intentRequired", "connectedUnchecked"
+  ],
+  "appleExtraRecoveryStatuses": ["exhausted", "healthFailure"],
+  "commonIssueCodes": [
+    "permission_denied", "vpn_configuration_failed", "listener_unavailable", "check_target_failed",
+    "connection_failed", "unsupported_policy", "recovery_exhausted", "missing_credentials",
+    "invalid_recovery", "invalid_configuration", "recovery_required", "previous_restored",
+    "status_unavailable", "check_failed", "provider_unavailable", "disconnect_unconfirmed",
+    "cancelled", "operation_failed", "export_failed", "settings_busy_connecting",
+    "per_app_target_missing", "per_app_target_chained"
+  ],
+  "desktopExtraIssueCodes": [
+    "busy", "storage_unavailable", "vpn_firewall_unavailable", "vpn_guard_busy",
+    "vpn_guard_stale", "assets_missing", "missing_geodata", "per_app_proxy_own_port"
+  ],
+  "providerNumericFields": [
+    "generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes",
+    "rxBytes", "tcpConnections", "udpConnections", "memoryBytes"
+  ],
+  "providerBoolFields": ["metricsAvailable", "resourceRecoveryRequired"],
+  "appleExtraProviderFields": ["bridgeLost"],
+  "commonProviderCounterFields": [
+    "uplinkBytes", "downlinkBytes", "packetsIn", "packetsOut",
+    "activeTcpSessions", "activeUdpSessions", "heapAllocBytes", "memoryLimitBytes"
+  ],
+  "appleExtraProviderCounterFields": ["droppedTcpSessions", "droppedUdpSessions"]
+}

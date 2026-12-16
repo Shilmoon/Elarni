@@ -2043,15 +2043,54 @@ struct CoreChecks {
     try check("support snapshots retain useful counters and exclude injected secrets") {
       let secret = "synthetic-private-secret"
       let snapshot = ConnectionSupportSnapshot.make(state: secret,
-        provider: ["endpoint": secret, "generation": 7, "memoryBytes": secret,
-          "counters": ["uplinkBytes": 12, "destination": secret]],
+        provider: ["endpoint": secret, "password": secret, "token": secret, "url": secret, "server": secret,
+          "generation": 7, "memoryBytes": secret, "uptimeSeconds": Double.nan, "uplinkBytes": Double.infinity,
+          "downlinkBytes": -Double.infinity, "txBytes": true, "metricsAvailable": 1, "bridgeLost": true,
+          "resourceRecoveryRequired": false,
+          "counters": ["uplinkBytes": 12, "downlinkBytes": Double.nan, "packetsIn": Double.infinity,
+            "packetsOut": true, "droppedTcpSessions": 3, "droppedUdpSessions": 4, "destination": secret]],
         automation: ["policy": secret, "status": secret, "configuration": ["targets": [secret]], "attempts": 2],
         issueCodes: ["permission_denied", secret, "per_app_target_missing", "per_app_target_chained"])
       let text = String(data: try JSONSerialization.data(withJSONObject: snapshot), encoding: .utf8)!
       try expect(!text.contains(secret), "support export exposed a secret")
+      try expect(snapshot["schemaVersion"] as? Int == DiagnosticsAllowlists.schemaVersion, "wrong schemaVersion")
+      try expect(snapshot["endpoint"] as? String == "[REDACTED]", "endpoint was not redacted")
       try expect(snapshot["state"] as? String == "unavailable", "unknown state became disconnected")
-      try expect((snapshot["provider"] as? [String: Any])?["generation"] as? Int == 7, "useful diagnostic lost")
+      let provider = snapshot["provider"] as? [String: Any] ?? [:]
+      try expect(provider["generation"] as? Int == 7, "useful diagnostic lost")
+      try expect(provider["uptimeSeconds"] == nil && provider["uplinkBytes"] == nil && provider["downlinkBytes"] == nil,
+                 "non-finite provider numbers survived")
+      try expect(provider["txBytes"] == nil && provider["metricsAvailable"] == nil, "wrong-typed provider fields survived")
+      try expect(provider["bridgeLost"] as? Bool == true && provider["resourceRecoveryRequired"] as? Bool == false,
+                 "Apple boolean provider fields lost")
+      let counters = provider["counters"] as? [String: Any] ?? [:]
+      try expect(counters["uplinkBytes"] as? Int == 12 && counters["droppedTcpSessions"] as? Int == 3
+                 && counters["droppedUdpSessions"] as? Int == 4, "Apple counter fields lost")
+      try expect(counters["downlinkBytes"] == nil && counters["packetsIn"] == nil && counters["packetsOut"] == nil
+                 && counters["destination"] == nil, "invalid or secret counters survived")
       try expect(snapshot["recentIssues"] as? [String] == ["permission_denied", "operation_failed", "per_app_target_missing", "per_app_target_chained"], "safe cause codes lost")
+
+      // Recent history stays bounded to maxRecentIssues (8) and preserves every Apple allowlisted code/status.
+      let manyIssues = (1...12).map { $0 <= 4 ? "permission_denied" : "unknown_\($0)" }
+      let bounded = ConnectionSupportSnapshot.make(state: "connected", provider: [:],
+        automation: ["policy": "lowestLatency", "status": "healthFailure", "enabled": true],
+        issueCodes: manyIssues)
+      let boundedIssues = bounded["recentIssues"] as? [String] ?? []
+      try expect(boundedIssues.count == DiagnosticsAllowlists.maxRecentIssues, "recentIssues exceeded cap: \(boundedIssues.count)")
+      try expect(boundedIssues == ["permission_denied", "permission_denied", "permission_denied", "permission_denied",
+                                   "operation_failed", "operation_failed", "operation_failed", "operation_failed"],
+                 "unexpected bounded recentIssues: \(boundedIssues)")
+      let recovery = bounded["recovery"] as? [String: Any] ?? [:]
+      try expect(recovery["policy"] as? String == "lowestLatency" && recovery["lastResult"] as? String == "healthFailure",
+                 "Apple recovery policy or extra status lost")
+      for code in DiagnosticsAllowlists.commonIssueCodes {
+        let single = ConnectionSupportSnapshot.make(state: "disconnected", provider: [:], automation: [:], issueCodes: [code])
+        try expect(single["recentIssues"] as? [String] == [code], "allowlisted issue code lost: \(code)")
+      }
+      for status in DiagnosticsAllowlists.appleRecoveryStatuses {
+        let single = ConnectionSupportSnapshot.make(state: "disconnected", provider: [:], automation: ["status": status])
+        try expect((single["recovery"] as? [String: Any])?["lastResult"] as? String == status, "allowlisted status lost: \(status)")
+      }
     }
     try check("debug switch faults bind to one operation, generation and expiry") {
       let instance = UUID().uuidString

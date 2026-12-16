@@ -16,9 +16,24 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
   private var busyTimer: Timer?
   /// Set in Settings: a closed window takes Elarni out of the Dock until the window opens again.
   static let hideDockWhenClosedKey = "hideDockWhenClosed"
-  private let statusLabel = NSMenuItem(title: "Elarni", action: nil, keyEquivalent: "")
-  private let connectItem = NSMenuItem(title: String(localized: "Connect"), action: #selector(desktopConnect), keyEquivalent: "")
-  private let disconnectItem = NSMenuItem(title: String(localized: "Disconnect"), action: #selector(desktopDisconnect), keyEquivalent: "")
+  let statusLabel = NSMenuItem(title: "Elarni", action: nil, keyEquivalent: "")
+  let showItem = NSMenuItem(title: String(localized: "Show Elarni"), action: #selector(desktopShow), keyEquivalent: "")
+  let connectItem = NSMenuItem(title: String(localized: "Connect"), action: #selector(desktopConnect), keyEquivalent: "")
+  let disconnectItem = NSMenuItem(title: String(localized: "Disconnect"), action: #selector(desktopDisconnect), keyEquivalent: "")
+  let quitItem = NSMenuItem(title: String(localized: "Quit Elarni"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+  /// Test hook overriding `UNUserNotificationCenter.current().add(...)` in standalone checks.
+  var postNotification: (UNNotificationRequest, @escaping (Error?) -> Void) -> Void = { request, completion in
+    UNUserNotificationCenter.current().add(request, withCompletionHandler: completion)
+  }
+
+  /// Accepts a non-empty Flutter-localized string within `maxBytes` UTF-8 bytes and free of control characters.
+  static func validLocalizedText(_ value: Any?, maxBytes: Int) -> String? {
+    guard let text = value as? String, !text.isEmpty, text.utf8.count <= maxBytes,
+          !text.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+      return nil
+    }
+    return text
+  }
   // The window waits for the launch event, which AppDelegate passes to finishStart.
   private var startWaits = false
 
@@ -133,13 +148,11 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
     menu.autoenablesItems = false
     statusLabel.isEnabled = false
     menu.addItem(statusLabel); menu.addItem(.separator())
-    let show = NSMenuItem(title: String(localized: "Show Elarni"), action: #selector(desktopShow), keyEquivalent: "")
-    show.target = self; menu.addItem(show)
+    showItem.target = self; menu.addItem(showItem)
     connectItem.target = self; disconnectItem.target = self
     connectItem.isEnabled = false; disconnectItem.isEnabled = false
     menu.addItem(connectItem); menu.addItem(disconnectItem); menu.addItem(.separator())
-    let quit = NSMenuItem(title: String(localized: "Quit Elarni"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-    quit.target = NSApp; menu.addItem(quit)
+    quitItem.target = NSApp; menu.addItem(quitItem)
     item.menu = menu
     // A Cmd-drag out of the menu bar removes the icon and Settings brings it back; the system keeps
     // the choice across launches.
@@ -197,16 +210,27 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         UserDefaults.standard.set(json, forKey: "desktopPreferencesV1")
         result(nil)
       case "setStatus":
-        guard let state = arguments["state"] as? String, state.utf8.count <= 32,
+        guard let state = arguments["state"] as? String, !state.isEmpty, state.utf8.count <= 32,
               state.allSatisfy({ $0.isASCII && ($0.isLowercase || $0 == " " || $0 == ",") }),
               let look = arguments["icon"] as? String, ["off", "busy", "on", "warning", "failed"].contains(look) else {
           return result(FlutterError(code: "invalid_request", message: "Invalid desktop status.", details: nil))
         }
         self.showStatusLook(look)
-        self.statusLabel.title = "Elarni — \(String(localized: String.LocalizationValue(state)))"
+        let stateText = Self.validLocalizedText(arguments["stateLabel"], maxBytes: 128)
+          ?? String(localized: String.LocalizationValue(state))
+        self.statusLabel.title = "Elarni — \(stateText)"
         self.statusItem?.button?.toolTip = self.statusLabel.title
         self.connectItem.isEnabled = arguments["canConnect"] as? Bool == true
         self.disconnectItem.isEnabled = arguments["canDisconnect"] as? Bool == true
+        let labels = arguments["labels"] as? [String: Any]
+        self.showItem.title = Self.validLocalizedText(labels?["open"], maxBytes: 64)
+          ?? String(localized: "Show Elarni")
+        self.connectItem.title = Self.validLocalizedText(labels?["connect"], maxBytes: 64)
+          ?? String(localized: "Connect")
+        self.disconnectItem.title = Self.validLocalizedText(labels?["disconnect"], maxBytes: 64)
+          ?? String(localized: "Disconnect")
+        self.quitItem.title = Self.validLocalizedText(labels?["quit"], maxBytes: 64)
+          ?? String(localized: "Quit Elarni")
         result(nil)
       case "getAppPresence":
         result(self.appPresence())
@@ -225,13 +249,19 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         self.desktopShow()
         result(nil)
       case "showExpiryReminder":
-        guard let count = arguments["count"] as? Int, (1...1024).contains(count) else {
+        guard let raw = arguments["count"] as? NSNumber,
+              CFGetTypeID(raw) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(raw),
+              let count = arguments["count"] as? Int,
+              (1...1024).contains(count) else {
           return result(FlutterError(code: "invalid_request", message: "Invalid reminder.", details: nil))
         }
         let content = UNMutableNotificationContent()
-        content.title = String(localized: "Subscription expires soon")
-        content.body = String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.")
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "subscription-expiry", content: content, trigger: nil)) { error in
+        content.title = Self.validLocalizedText(arguments["title"], maxBytes: 128)
+          ?? String(localized: "Subscription expires soon")
+        content.body = Self.validLocalizedText(arguments["body"], maxBytes: 512)
+          ?? String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.")
+        self.postNotification(UNNotificationRequest(identifier: "subscription-expiry", content: content, trigger: nil)) { error in
           DispatchQueue.main.async {
             result(error == nil ? nil : FlutterError(code: "notifications_failed", message: "Notification unavailable.", details: nil))
           }

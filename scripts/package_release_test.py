@@ -157,7 +157,8 @@ class PackageReleaseChecks(unittest.TestCase):
                              'scripts/build-core.cmake',
                              'Vendor/Xray-core/transport/internet/websocket/connection_test.go',
                              'assets/branding/elarni-mark.png',
-                             'assets/branding/elarni-app-icon.png'):
+                             'assets/branding/elarni-app-icon.png',
+                             'design/url_schemes.json'):
                 self.assertTrue(required in paths, 'Missing public source: ' + required)
             self.assertFalse(any(set(Path(path).parts) &
                                  {'.git', '.build', '.toolchains', '.gradle', '.kotlin', 'Evidence', 'artifacts'}

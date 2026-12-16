@@ -53,6 +53,7 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/protection_and_wifi.json"))
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/recovery_decisions.json"))
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/recovery_lifecycle.json"))
+    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/update_and_url_checks.json"))
 }
 kotlin { jvmToolchain(17) }
 dependencies {

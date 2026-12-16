@@ -22,6 +22,7 @@ swiftc -swift-version 5 -D DEBUG -parse-as-library \
   macos/ElarniPacketTunnel/TunnelPlan.swift \
   macos/ElarniPacketTunnel/TunnelSettingsFactory.swift \
   macos/ElarniPacketTunnel/TunnelComponents.swift \
+  macos/Runner/DiagnosticsAllowlists.generated.swift \
   macos/Runner/ConnectionAutomation.swift \
   macos/Runner/TunnelCommandCoordinator.swift \
   macos/Runner/AppleProtectionPolicy.swift \

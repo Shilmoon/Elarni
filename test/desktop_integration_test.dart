@@ -49,6 +49,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(status?['language'], 'en');
+      expect(status?['stateLabel'], 'disconnected');
+      expect((status?['labels'] as Map?)?['open'], 'Show Elarni');
       await tester.tap(find.byKey(const Key('nav-settings')));
       await tester.pumpAndSettle();
       await choose('Русский');
@@ -56,6 +58,8 @@ void main() {
       expect(find.text('Язык'), findsOneWidget);
       expect(find.text('Настройки'), findsWidgets);
       expect(status?['language'], 'ru');
+      expect(status?['stateLabel'], 'отключено');
+      expect((status?['labels'] as Map?)?['open'], 'Показать Elarni');
       // A restart starts in the saved language.
       await tester.pumpWidget(const SizedBox());
       await tester.pumpWidget(
@@ -1100,9 +1104,18 @@ void main() {
           'canConnect',
           'canDisconnect',
           'language',
+          'stateLabel',
+          'labels',
         });
         expect(status?['icon'], 'off');
         expect(status?['language'], 'en');
+        expect(status?['stateLabel'], 'disconnected');
+        expect(status?['labels'], {
+          'open': 'Show Elarni',
+          'connect': 'Connect',
+          'disconnect': 'Disconnect',
+          'quit': 'Quit Elarni',
+        });
         await tester.tap(find.byKey(const Key('nav-home')));
         await tester.pumpAndSettle();
         await messenger.handlePlatformMessage(
