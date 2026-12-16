@@ -481,13 +481,13 @@ final class TunnelMethodChannel {
             case "deleteNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
-              let expectedRev = Self.strictUInt64(arguments["expectedRevision"])
+              let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
               let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               result(try await self.deleteNodesAndCleanup(ids: [id], expectedRevision: expectedRev, approvedImpact: approvedImpact))
             case "deleteNodes":
               let arguments = try Self.arguments(call)
               guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
-              let expectedRev = Self.strictUInt64(arguments["expectedRevision"])
+              let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
               let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               result(try await self.deleteNodesAndCleanup(ids: ids, expectedRevision: expectedRev, approvedImpact: approvedImpact))
             case "showNode":
@@ -823,6 +823,8 @@ final class TunnelMethodChannel {
               guard let id = arguments["id"] as? String else {
                 throw SubscriptionError.notFound
               }
+              let expectedRev = try Self.optionalStrictUInt64(arguments["expectedRevision"])
+              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               let store = try self.subscriptionStore()
               let previousRouting = try store.routing.checkpoint()
               let previousRevision = try store.routing.runtimeRevision(subscriptionID: store.selectedSubscriptionID())
@@ -847,8 +849,6 @@ final class TunnelMethodChannel {
                 affectedTargets, deletedNodeIDs: deletedNodes, subscriptionID: id, store: store)
               let previousCorePlanStale = self.corePlanStale
               var synchronized = false, stopped = false, savedSettings = false
-              let expectedRev = Self.strictUInt64(arguments["expectedRevision"])
-              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
               do {
                 deleted = try await store.delete(id: id, perAppTargets: affectedTargets,
@@ -2501,9 +2501,18 @@ final class TunnelMethodChannel {
     return ["table": text, "timestamp": Date().timeIntervalSince1970]
   }
 
+  nonisolated private static func optionalStrictUInt64(_ raw: Any?) throws -> UInt64? {
+    guard let raw, !(raw is NSNull) else { return nil }
+    guard let parsed = strictUInt64(raw) else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+    }
+    return parsed
+  }
+
   nonisolated private static func strictUInt64(_ raw: Any?) -> UInt64? {
     guard let num = raw as? NSNumber,
           CFGetTypeID(num) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(num),
           num.doubleValue >= 0,
           num.doubleValue.isFinite,
           num.doubleValue == Double(num.uint64Value) else { return nil }

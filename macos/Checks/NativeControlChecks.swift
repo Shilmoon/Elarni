@@ -427,6 +427,7 @@ struct NativeControlChecks {
     await record("perAppTargetChainedFallbackFailureCheck") { try await perAppTargetChainedFallbackFailureCheck(defaults: defaults) }
     await record("retiredSecretDeletionCheck") { try await retiredSecretDeletionCheck(defaults: defaults) }
     await record("failedDeletionCheck") { try await failedDeletionCheck(defaults: defaults) }
+    await record("malformedDeleteRevisionCheck") { try await malformedDeleteRevisionCheck(defaults: defaults) }
     await record("coreLogCheck") { try await coreLogCheck(defaults: defaults) }
     await record("nodeConfigCheck") { try await nodeConfigCheck(defaults: defaults) }
     await record("shareLinksCheck") { try await shareLinksCheck(defaults: defaults) }
@@ -6609,6 +6610,66 @@ struct NativeControlChecks {
     }
     print("PASS under Standard a stopped core restarts live only on the native backend with recovery off; " +
       "otherwise it stays failed with its routes and Connect rule until the user reconnects")
+  }
+
+  static func malformedDeleteRevisionCheck(defaults: UserDefaults) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-malformed-rev-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, other) = try await twoSubscriptions(directory)
+    // Add a distinct 2-node local subscription so deleting one node via deleteNode is permitted.
+    let pairSubID = try await store.registerProfiles("#hide-url: yes\nsocks://127.0.0.1:1091#PairOne\nsocks://127.0.0.1:1092#PairTwo")
+    _ = try await store.refresh(id: pairSubID)
+    let pairNodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?
+      .first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? [])
+      .compactMap { $0["id"] as? String }
+    guard pairNodes.count == 2 else { throw Failure(message: "expected 2 nodes in pair subscription") }
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    let badRevisions: [Any] = ["1", true, -1, 1.5, 1.0, ["rev": 1]]
+    for bad in badRevisions {
+      do {
+        _ = try await messenger.call("deleteNode", arguments: ["nodeId": pairNodes[0], "expectedRevision": bad])
+        throw Failure(message: "deleteNode accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteNode malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+      do {
+        _ = try await messenger.call("deleteNodes", arguments: ["nodeIds": [pairNodes[0]], "expectedRevision": bad])
+        throw Failure(message: "deleteNodes accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteNodes malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+      do {
+        _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription, "expectedRevision": bad])
+        throw Failure(message: "deleteSubscription accepted malformed expectedRevision \(bad)")
+      } catch {
+        guard messenger.lastError?.code == "policy_invalid" else {
+          throw Failure(message: "deleteSubscription malformed expectedRevision \(bad) gave \(messenger.lastError?.code ?? "nil")")
+        }
+      }
+    }
+    // Verify neither unimpacted node nor subscription was deleted by any malformed call,
+    // and that omitting expectedRevision (or passing NSNull()) still succeeds cleanly.
+    let beforeSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let beforePairCount = (beforeSubs.first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? []).count
+    guard beforeSubs.count == 3, beforePairCount == 2 else {
+      throw Failure(message: "malformed expectedRevision deleted an unimpacted server or subscription")
+    }
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": pairNodes[0], "expectedRevision": NSNull()])
+    _ = try await messenger.call("deleteSubscription", arguments: ["id": other.subscription])
+    let afterSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let afterPairCount = (afterSubs.first(where: { $0["id"] as? String == pairSubID })?["nodes"] as? [[String: Any]] ?? []).count
+    guard afterSubs.count == 2, afterPairCount == 1,
+          afterSubs.contains(where: { $0["id"] as? String == selected.subscription }) else {
+      throw Failure(message: "valid delete after malformed revision checks failed")
+    }
+    print("PASS deleteNode, deleteNodes, and deleteSubscription reject non-null malformed expectedRevision with policy_invalid")
   }
 }
 

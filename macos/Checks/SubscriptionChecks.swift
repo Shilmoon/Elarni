@@ -4019,6 +4019,277 @@ struct SubscriptionChecks {
       try expect(desktopTarget.routing.policyGroupsSnapshot().first?.members.count == 5, "desktop restore did not keep 5-member group")
     }
 
+    try await record("PR 29 Round 2 fixes: missing-owner v1 backup, post-journal credential cleanup, v1/stale-journal revision persistence, query/schemeless F7 links, empty-list budget, and in-memory F7 backoff") {
+      let dir = directory.appendingPathComponent("r2-verify-fixes")
+      // #1: Existing derivative whose owner subscription was previously deleted is excluded from v1 backup (matching v2).
+      let r2Dir = dir.appendingPathComponent("r2-fixes-\(UUID().uuidString)")
+      let r2Secrets = MemorySecrets()
+      let r2Store = try openStore(at: r2Dir, secrets: r2Secrets, policyGroupsEnabled: true)
+      let keepSub = try await r2Store.registerProfiles(vlessA)
+      _ = try await r2Store.refresh(id: keepSub)
+      // Create a derivative referencing an owner subscription ID that no longer exists in SubscriptionStore.
+      let orphanDir = r2Dir.appendingPathComponent("routing")
+      let orphanProfile = try r2Store.routing.create(profileV1JSON)
+      let routingFile = orphanDir.appendingPathComponent("routing-v1.json")
+      var rawRouting = try JSONSerialization.jsonObject(with: Data(contentsOf: routingFile)) as! [String: Any]
+      var rawProfiles = rawRouting["profiles"] as! [[String: Any]]
+      for i in rawProfiles.indices where rawProfiles[i]["id"] as? String == orphanProfile {
+        rawProfiles[i]["derivedFromSubscriptionIDs"] = ["deleted-owner-sub-id"]
+      }
+      rawRouting["profiles"] = rawProfiles
+      try JSONSerialization.data(withJSONObject: rawRouting, options: [.sortedKeys]).write(to: routingFile, options: [.atomic])
+      let r2Reloaded = try openStore(at: r2Dir, secrets: r2Secrets, policyGroupsEnabled: true)
+      let v1Doc = try r2Reloaded.backupCatalog().document
+      let v1RouteIDs = (v1Doc["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+      try expect(!v1RouteIDs.contains(orphanProfile), "v1 backup leaked derivative whose owner subscription was missing")
+
+      // #6: V1 routing mutation persists coordinatedRevision to disk across restart (not wiped back to 0).
+      let v1RevDir = dir.appendingPathComponent("r2-v1-rev-\(UUID().uuidString)")
+      let v1RevSecrets = MemorySecrets()
+      let v1RevStore = try openStore(at: v1RevDir, secrets: v1RevSecrets)
+      try expect(v1RevStore.coordinatedRevision == 0, "fresh store starts at rev 0")
+      _ = try v1RevStore.routing.create(profileV1JSON)
+      let revAfterCreate = v1RevStore.coordinatedRevision
+      try expect(revAfterCreate >= 1, "v1 routing create must advance coordinatedRevision")
+      let v1RevRestarted = try openStore(at: v1RevDir, secrets: v1RevSecrets)
+      try expect(v1RevRestarted.coordinatedRevision == revAfterCreate,
+        "v1 coordinatedRevision lost across restart: expected \(revAfterCreate), got \(v1RevRestarted.coordinatedRevision)")
+
+      // #5: Stale journal when subscriptions-v1.json is missing and routing has a strictly higher revision
+      // discards the journal without rolling back routing and persists synchronized revision to disk.
+      let staleDir = dir.appendingPathComponent("r2-stale-no-sub-\(UUID().uuidString)")
+      let staleSecrets = MemorySecrets()
+      let staleInit = try openStore(at: staleDir, secrets: staleSecrets)
+      let keptID = try staleInit.routing.create(profileV1JSON)
+      let staleSnap = try staleInit.routing.checkpoint()
+      // Bump routing to a higher revision (> 1), then delete subscriptions-v1.json and plant a stale targetRevision=1 journal.
+      _ = try staleInit.routing.create(profileV1JSON)
+      _ = try staleInit.routing.create(profileV1JSON)
+      let highRev = staleInit.routing.currentRevision
+      try expect(highRev > 1, "expected routing revision > 1")
+      let subFile = staleDir.appendingPathComponent("subscriptions-v1.json")
+      try? FileManager.default.removeItem(at: subFile)
+      let emptySubData = Data(#"{"schemaVersion":1,"subscriptions":[]}"#.utf8)
+      let staleJournal: [String: Any] = [
+        "schemaVersion": 2,
+        "subscriptions": emptySubData.base64EncodedString(),
+        "routing": staleSnap.base64EncodedString(),
+        "subscriptionID": "stale-sub",
+        "approvedChain": [String](),
+        "candidateSecretRefs": ["orphaned.secret.ref"],
+        "baseRevision": 0,
+        "targetRevision": 1,
+        "phase": "prepared",
+      ]
+      try JSONSerialization.data(withJSONObject: staleJournal, options: [.sortedKeys])
+        .write(to: staleDir.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
+      let staleRecovered = try openStore(at: staleDir, secrets: staleSecrets)
+      try expect(staleRecovered.coordinatedRevision == highRev, "stale journal rolled back higher routing revision")
+      try expect(!FileManager.default.fileExists(atPath: staleDir.appendingPathComponent("refresh-transaction-v1.json").path),
+        "stale journal was not removed")
+      try expect(FileManager.default.fileExists(atPath: subFile.path),
+        "stale journal recovery did not persist synchronized revision to subscriptions-v1.json")
+      let staleProfiles = (staleRecovered.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+      try expect(staleProfiles.contains(keptID) && staleProfiles.count == 3, "newer routing profiles were rolled back by stale journal")
+      let staleReload2 = try openStore(at: staleDir, secrets: staleSecrets)
+      try expect(staleReload2.coordinatedRevision == highRev, "synchronized revision was not persisted across second restart")
+
+      // #4: finishBackupRestore and delete(id:) never delete Keychain secrets while the journal file still exists on disk!
+      let credDir = dir.appendingPathComponent("r2-cred-order-\(UUID().uuidString)")
+      let credSecrets = MemorySecrets()
+      let journalPath = credDir.appendingPathComponent("refresh-transaction-v1.json").path
+      var deletedWhileJournalExisted = false
+      let baseAccess = credSecrets.access()
+      let guardedAccess = SubscriptionSecretAccess(
+        add: baseAccess.add,
+        copy: baseAccess.copy,
+        update: baseAccess.update,
+        delete: { query in
+          if FileManager.default.fileExists(atPath: journalPath) {
+            deletedWhileJournalExisted = true
+          }
+          return baseAccess.delete(query)
+        },
+        accessGroup: baseAccess.accessGroup
+      )
+      let credStore = try SubscriptionStore(
+        directory: credDir,
+        routing: RoutingStore(directory: credDir.appendingPathComponent("routing")),
+        secretAccess: guardedAccess
+      )
+      credStore.publishRefresh = { [weak credStore] candidate in
+        guard let credStore else { return }
+        _ = try credStore.beginPublication(candidate)
+        try credStore.finishPublication(candidate)
+      }
+      let credSub = try await credStore.registerProfiles(vlessA)
+      _ = try await credStore.refresh(id: credSub)
+      let credBackup = try credStore.backupCatalog().document
+      deletedWhileJournalExisted = false
+      _ = try await credStore.beginBackupRestore(credBackup, expectedVersion: 1)
+      try credStore.finishBackupRestore()
+      try expect(!deletedWhileJournalExisted, "finishBackupRestore deleted a Keychain secret while journal still permitted rollback")
+      let restoredSubID = ((credStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["id"] as? String)!
+      deletedWhileJournalExisted = false
+      _ = try await credStore.delete(id: restoredSubID, synchronize: {})
+      try expect(!deletedWhileJournalExisted, "delete(id:) deleted a Keychain secret while journal still permitted rollback")
+
+      // #9: Query-form (add?data=, onadd?data=) and schemeless (://routing/add/, ://routing/onadd/) links carrying
+      // forbidden elarniGroups / policyGroupImportVersion keys are rejected before decodeRouting!
+      let mixedAuto = #"{"Name":"Bypass","GlobalProxy":"true","RouteOrder":"block-proxy-direct","elarniGroups":[{"name":"Auto","type":"url-test","options":["a"]}]}"#
+      let mixedForged = #"{"Name":"Forged","GlobalProxy":"true","RouteOrder":"block-proxy-direct","policyGroupImportVersion":1}"#
+      for rawJSON in [mixedAuto, mixedForged] {
+        let b64 = Data(rawJSON.utf8).base64EncodedString()
+        let pct = b64.replacingOccurrences(of: "+", with: "%2B")
+          .replacingOccurrences(of: "/", with: "%2F")
+          .replacingOccurrences(of: "=", with: "%3D")
+        for link in [
+          "happ://routing/add?data=\(pct)",
+          "elarni://routing/onadd?data=\(pct)",
+          "://routing/add/\(b64)",
+          "://routing/onadd/\(b64)",
+          "://routing/add?data=\(pct)",
+          "://routing/onadd?data=\(pct)",
+        ] {
+          try rejects { _ = try RoutingDomainDecoder.decode(link) }
+        }
+      }
+
+      // #11: Verified empty managed list is excluded from enforcePolicyBudget on updateRoutingPolicy,
+      // and expanding a referenced group via savePolicyGroup cannot bypass budget!
+      let emptyListDir = dir.appendingPathComponent("r2-empty-budget-\(UUID().uuidString)")
+      let emptyListSecrets = MemorySecrets()
+      let emptyListStore = try openStore(at: emptyListDir, secrets: emptyListSecrets, policyGroupsEnabled: true)
+      emptyListStore.budgetDeviceClass = "ios" // iOS limit: 4 members/group
+      var fiveLinks2: [String] = []
+      for i in 1...5 {
+        fiveLinks2.append("vless://22222222-2222-4000-8000-00000000000\(i)@198.51.100.\(30 + i):443?encryption=none&security=tls&sni=e\(i).example.invalid&type=tcp#E\(i)")
+      }
+      let eSub = try await emptyListStore.registerProfiles(fiveLinks2.joined(separator: "\n"))
+      _ = try await emptyListStore.refresh(id: eSub)
+      let eNodes = nodeIDs(in: emptyListStore, subID: eSub)
+      let managedProfileJSON = #"{"Name":"EmptyManaged","GlobalProxy":"true","RouteOrder":"block-proxy-direct","ManagedSources":[{"id":"m-empty","url":"https://lists.example.invalid/empty.txt","destination":"block","matchMode":"exact"}]}"#
+      let eProfile = try emptyListStore.routing.create(managedProfileJSON)
+      let fiveGroup2 = PolicyGroup(
+        id: "g-five-empty", name: "FiveBehindEmpty", strategy: .select,
+        members: eNodes.enumerated().map { PolicyGroupMember(id: "m\($0.offset + 1)", server: PolicyServerRef(subscriptionId: eSub, nodeId: $0.element)) },
+        selectedMemberId: "m1", blockedReason: nil
+      )
+      _ = try emptyListStore.savePolicyGroup(fiveGroup2, expectedRevision: emptyListStore.coordinatedRevision)
+      let managedPolicy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .managed(sourceId: "m-empty", target: .group("g-five-empty")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      // While m-empty is missing/unfetched -> conservatively counted -> iOS 4-member cap rejects!
+      do {
+        _ = try emptyListStore.updateRoutingPolicy(profileID: eProfile, policy: managedPolicy, expectedRevision: emptyListStore.coordinatedRevision)
+        throw Failure(message: "missing managed list targeting 5-member group was admitted on iOS")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded", "expected policy_budget_exceeded, got \(err)")
+      }
+      // Once m-empty is verified empty (lastSuccessfulFetch != nil, domains: []) -> NOT counted as reachable -> admitted on iOS!
+      let eRoutingFile = emptyListDir.appendingPathComponent("routing/routing-v1.json")
+      var eRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: eRoutingFile)) as! [String: Any]
+      var eProfs = eRaw["profiles"] as! [[String: Any]]
+      for i in eProfs.indices where eProfs[i]["id"] as? String == eProfile {
+        var sources = eProfs[i]["managedSources"] as! [[String: Any]]
+        sources[0]["domains"] = [String]()
+        sources[0]["lastSuccessfulFetch"] = 1.0
+        eProfs[i]["managedSources"] = sources
+      }
+      eRaw["profiles"] = eProfs
+      try JSONSerialization.data(withJSONObject: eRaw, options: [.sortedKeys]).write(to: eRoutingFile, options: [.atomic])
+      let emptyListReloaded = try openStore(at: emptyListDir, secrets: emptyListSecrets, policyGroupsEnabled: true)
+      emptyListReloaded.budgetDeviceClass = "ios"
+      _ = try emptyListReloaded.updateRoutingPolicy(profileID: eProfile, policy: managedPolicy, expectedRevision: emptyListReloaded.coordinatedRevision)
+      // Expanding an actively referenced 4-member group to 5 members on iOS via savePolicyGroup is also rejected!
+      let fourGroup = PolicyGroup(
+        id: "g-four-active", name: "FourActive", strategy: .select,
+        members: eNodes.prefix(4).enumerated().map { PolicyGroupMember(id: "m\($0.offset + 1)", server: PolicyServerRef(subscriptionId: eSub, nodeId: $0.element)) },
+        selectedMemberId: "m1", blockedReason: nil
+      )
+      _ = try emptyListReloaded.savePolicyGroup(fourGroup, expectedRevision: emptyListReloaded.coordinatedRevision)
+      let activeProfile = try emptyListReloaded.routing.create(profileV1JSON)
+      _ = try emptyListReloaded.updateRoutingPolicy(
+        profileID: activeProfile,
+        policy: RoutingPolicyDocument(rules: [
+          .builtin(action: "block"),
+          .custom(id: "r-act", domains: ["domain:act.example.invalid"], ips: [], target: .group("g-four-active")),
+          .builtin(action: "proxy"),
+          .builtin(action: "direct"),
+        ]),
+        expectedRevision: emptyListReloaded.coordinatedRevision
+      )
+      var grownGroup = fourGroup
+      grownGroup.members.append(PolicyGroupMember(id: "m5", server: PolicyServerRef(subscriptionId: eSub, nodeId: eNodes[4])))
+      do {
+        _ = try emptyListReloaded.savePolicyGroup(grownGroup, expectedRevision: emptyListReloaded.coordinatedRevision)
+        throw Failure(message: "expanding actively referenced group to 5 members passed on iOS")
+      } catch RoutingStoreError.policy(let err) {
+        try expect(err.code == "policy_budget_exceeded", "expected policy_budget_exceeded on group grow, got \(err)")
+      }
+
+      // P1 Regression: Overdue subscription hitting F7 refusal performs ZERO writes AND sets in-memory backoff (no zero-delay spin loop),
+      // while an unrelated malformed Clash feed still records refresh_failed normally.
+      let f7Dir = dir.appendingPathComponent("r2-f7-backoff-\(UUID().uuidString)")
+      let f7Secrets = MemorySecrets()
+      let f7Store = try openStore(at: f7Dir, secrets: f7Secrets)
+      var f7Clock = Date(timeIntervalSince1970: 1_800_000_000)
+      f7Store.now = { f7Clock }
+      var nextFeedBody = vlessA
+      let f7Server = try AssetFixtureServer { _, _ in .ok(Data(nextFeedBody.utf8)) }
+      defer { f7Server.stop() }
+      let f7Sub = try f7Store.register(urlText: "http://127.0.0.1:\(f7Server.port)/f7-backoff")
+      _ = try await approveRefresh(f7Store, id: f7Sub)
+      // Advance clock past regular interval so the subscription is overdue.
+      f7Clock = f7Clock.addingTimeInterval(24 * 3600)
+      try expect(f7Store.dueSubscriptions() == [f7Sub], "subscription must be overdue before F7 test")
+      let subBytesBefore = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      let revBeforeF7 = f7Store.coordinatedRevision
+      nextFeedBody = """
+      proxies:
+        - name: p1
+          type: ss
+          server: 198.51.100.40
+          port: 443
+          cipher: aes-128-gcm
+          password: test
+      proxy-groups:
+        - name: Auto
+          type: url-test
+          proxies: [p1]
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "disabled automatic Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      let subBytesAfter = try Data(contentsOf: f7Dir.appendingPathComponent("subscriptions-v1.json"))
+      try expect(subBytesAfter == subBytesBefore && f7Store.coordinatedRevision == revBeforeF7,
+        "F7 refusal mutated subscriptions-v1.json or coordinatedRevision")
+      try expect(f7Store.dueSubscriptions().isEmpty, "overdue F7-refused subscription stayed immediately due (spin loop)")
+      let nextDue = try expectNonNil(f7Store.nextRefreshDate(), "missing nextRefreshDate after F7 refusal")
+      try expect(nextDue >= f7Clock.addingTimeInterval(300), "in-memory F7 backoff delay too short: \(nextDue.timeIntervalSince(f7Clock))")
+
+      // Unrelated malformed Clash feed (not F7 automatic group / forged cap) still records refresh_failed normally.
+      f7Clock = nextDue.addingTimeInterval(1)
+      nextFeedBody = """
+      proxies:
+        - name: broken
+          type: vless
+          server: 198.51.100.40
+          port: not-a-port
+      """
+      do {
+        _ = try await f7Store.refresh(id: f7Sub, interactive: false)
+        throw Failure(message: "malformed Clash feed succeeded")
+      } catch SubscriptionError.incompatibleProfile {}
+      let afterMalformed = (f7Store.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == f7Sub }!
+      try expect(afterMalformed["status"] as? String == "refresh_failed",
+        "unrelated malformed Clash feed did not record refresh_failed (got \(afterMalformed["status"] ?? "nil"))")
+    }
+
     return count
   }
 

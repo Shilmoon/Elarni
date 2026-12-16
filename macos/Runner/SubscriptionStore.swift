@@ -357,7 +357,7 @@ final class SubscriptionStore {
       let currentCatalogURL = catalogURL
       let currentRoutingDigest = routing.catalogFileDigest()
       let isStaleJournal = recovery.targetRevision.map { targetRev in
-        onDiskCatalog != nil && highestCommittedRev > targetRev
+        highestCommittedRev > targetRev
       } ?? false
       let isAcknowledgedComplete: Bool = {
         guard recovery.phase == "acknowledged", onDiskCatalog != nil,
@@ -365,11 +365,20 @@ final class SubscriptionStore {
               let expRouting = recovery.committedRoutingDigest else { return false }
         return Self.fileDigest(currentCatalogURL) == expSub && currentRoutingDigest == expRouting
       }()
-      if isStaleJournal, var current = onDiskCatalog {
+      if isStaleJournal {
+        var current = onDiskCatalog ?? SubscriptionCatalog(schemaVersion: 1, subscriptions: [], selectedNodeID: nil)
         let liveRefs = Self.catalogLiveSecretRefs(current)
         let orphaned = recovery.candidateSecretRefs.filter { !liveRefs.contains($0) }
+        var needsWrite = onDiskCatalog == nil
         if !orphaned.isEmpty {
           current.detachedRetiredSecretRefs = Array(Set((current.detachedRetiredSecretRefs ?? []) + orphaned)).sorted()
+          needsWrite = true
+        }
+        if (current.catalogRevision ?? 0) < highestCommittedRev {
+          current.catalogRevision = highestCommittedRev
+          needsWrite = true
+        }
+        if needsWrite {
           try JSONEncoder().encode(current).write(to: catalogURL, options: [.atomic])
         }
         catalog = current
@@ -397,6 +406,15 @@ final class SubscriptionStore {
     }
     coordinatedRevision = max(catalog.catalogRevision ?? 0, routing.currentRevision)
     routing.setCoordinatedRevision(coordinatedRevision)
+    if coordinatedRevision > 0 {
+      if (catalog.catalogRevision ?? 0) < coordinatedRevision {
+        catalog.catalogRevision = coordinatedRevision
+        try JSONEncoder().encode(catalog).write(to: catalogURL, options: [.atomic])
+      }
+      if (routing.onDiskRevision() ?? 0) < coordinatedRevision {
+        try routing.persistCoordinatedRevision(coordinatedRevision)
+      }
+    }
     backfillServerRouting()
     // Only full profiles carry their own rules.
     routing.serverRefs = { [weak self] subscriptions in
@@ -416,16 +434,18 @@ final class SubscriptionStore {
     routing.nextCoordinatedRevision = { [weak self] in
       self?.coordinatedRevision ?? 0
     }
+    routing.activeTransactionTargetRevision = { [weak self] in
+      self?.transaction?.targetRevision
+    }
     routing.onRevisionCommitted = { [weak self] rev in
-      self?.syncCoordinatedRevisionFromRouting(rev)
+      try self?.syncCoordinatedRevisionFromRouting(rev)
     }
   }
 
-  private func syncCoordinatedRevisionFromRouting(_ rev: UInt64) {
+  private func syncCoordinatedRevisionFromRouting(_ rev: UInt64) throws {
     coordinatedRevision = max(coordinatedRevision, rev)
-    if transaction == nil &&
-       (routing.hasV2PolicyState || routing.catalogSchemaVersion == 2 || catalog.catalogRevision != nil) {
-      try? saveCatalog(coordinatedTarget: coordinatedRevision)
+    if transaction == nil {
+      try saveCatalog(coordinatedTarget: coordinatedRevision)
     }
   }
 
@@ -433,10 +453,8 @@ final class SubscriptionStore {
     guard transaction == nil else { return }
     let target = max(coordinatedRevision + 1, routing.currentRevision)
     coordinatedRevision = target
-    routing.setCoordinatedRevision(target)
-    if routing.hasV2PolicyState || routing.catalogSchemaVersion == 2 || catalog.catalogRevision != nil {
-      try saveCatalog(coordinatedTarget: target)
-    }
+    try routing.persistCoordinatedRevision(target)
+    try saveCatalog(coordinatedTarget: target)
   }
 
   /// True while any legacy `xrayProfile` node still has `serverRouting == nil` due to a
@@ -724,7 +742,7 @@ final class SubscriptionStore {
           importSkippedKinds: (container["elarniSkippedKinds"] as? String ?? "").components(separatedBy: ", ").filter { !$0.isEmpty })
       } else {
         // The core reads what the provider said from the headers (a local source has none) and the body.
-        imported = try await readImport(fetched.data, sourceURL: migrationSource, headers: fetched.headers)
+        imported = try await readImport(fetched.data, sourceURL: migrationSource, headers: fetched.headers, preserveCapabilityRefusal: true)
       }
       if let pendingInstallationID, catalog.installationID == nil {
         catalog.installationID = pendingInstallationID
@@ -857,11 +875,20 @@ final class SubscriptionStore {
         }).union(externalActiveSecretRefs)
         newRefs.filter { !retained.contains($0) }.forEach(deleteSecret)
       }
-      if case SubscriptionError.incompatibleProfile(Self.unsupportedClashGroupsMessage) = error {
-        // F7 capability/forged-capability/unsupported-automatic-Clash refusals perform zero store writes.
-        throw error
+      if let refusal = error as? CapabilityRefusalError {
+        // F7 capability/forged-capability/unsupported-automatic-Clash refusals perform zero store writes;
+        // apply an in-memory retry backoff so maintenance never busy-loops an overdue subscription.
+        if catalog.subscriptions.contains(where: { $0.id == id }) {
+          let attempt = (capabilityRefusalAttempts[id] ?? 0) + 1
+          capabilityRefusalAttempts[id] = attempt
+          let delays: [TimeInterval] = [300, 1800, 14400]
+          capabilityRefusalBackoffUntil[id] = now().addingTimeInterval(delays[min(attempt - 1, delays.count - 1)])
+        }
+        throw refusal.publicError
       }
       let index = try requireRefresh(id, generation)
+      capabilityRefusalBackoffUntil.removeValue(forKey: id)
+      capabilityRefusalAttempts.removeValue(forKey: id)
       if let pendingInstallationID, catalog.installationID == nil {
         catalog.installationID = pendingInstallationID
       }
@@ -958,11 +985,17 @@ final class SubscriptionStore {
     return (Date(timeInterval: at, since: current), due)
   }
 
+  private var capabilityRefusalBackoffUntil: [String: Date] = [:]
+  private var capabilityRefusalAttempts: [String: Int] = [:]
+
   func dueSubscriptions() -> [String] {
     guard !publicationRecoveryRequired else { return [] }
     let current = now()
-    return catalog.subscriptions.filter { $0.isLocal != true && refreshTasks[$0.id] == nil &&
-      scheduledRefresh($0, now: current)?.due == true }.map(\.id)
+    return catalog.subscriptions.filter { record in
+      guard record.isLocal != true, refreshTasks[record.id] == nil else { return false }
+      if let backoff = capabilityRefusalBackoffUntil[record.id], backoff > current { return false }
+      return scheduledRefresh(record, now: current)?.due == true
+    }.map(\.id)
   }
 
   func nextRefreshDate() -> Date? {
@@ -970,7 +1003,14 @@ final class SubscriptionStore {
     let current = now()
     // A time that clock wrote is due now, not when the clock reaches it.
     return catalog.subscriptions.filter { $0.isLocal != true && refreshTasks[$0.id] == nil }
-      .compactMap { scheduledRefresh($0, now: current).map { $0.due && $0.at > current ? current : $0.at } }.min()
+      .compactMap { record -> Date? in
+        guard let scheduled = scheduledRefresh(record, now: current) else { return nil }
+        let base = scheduled.due && scheduled.at > current ? current : scheduled.at
+        if let backoff = capabilityRefusalBackoffUntil[record.id], backoff > base {
+          return backoff
+        }
+        return base
+      }.min()
   }
 
   func cancelRefreshes() {
@@ -1106,6 +1146,8 @@ final class SubscriptionStore {
     try onTransactionPhase?("afterAcknowledge")
     try FileManager.default.removeItem(at: transactionURL)
     transaction = nil
+    capabilityRefusalBackoffUntil.removeValue(forKey: candidate.record.id)
+    capabilityRefusalAttempts.removeValue(forKey: candidate.record.id)
   }
 
   func rollbackPublication(recoveringAfterInterruption: Bool = false) throws {
@@ -1298,14 +1340,13 @@ final class SubscriptionStore {
       baseRevision: coordinatedRevision,
       targetRevision: targetRevision,
       phase: "prepared",
-      touchesApprovalChain: true
+      touchesApprovalChain: false
     )
     try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
     transaction = marker
     challengeVault.invalidate(subscriptionID: id)
     var synced = false
     do {
-      try deleteApprovalChain(subscriptionID: id)
       if let reconciledRouting { try routing.restore(reconciledRouting) }
       else { try routing.removeSubscription(id: id, restricted: ownerRestricted) }
       try onTransactionPhase?("afterRoutingWrite")
@@ -1316,20 +1357,32 @@ final class SubscriptionStore {
       try await synchronize()
       synced = true
       try Task.checkCancellation()
-      let retired = [record.sourceRef] + [record.finalURLRef].compactMap { $0 } +
-        record.allNodes.map(\.outboundRef) + (record.retiredSecretRefs ?? [])
+      let retired = Set([record.sourceRef, approvalRef(subscriptionID: id)] + [record.finalURLRef].compactMap { $0 } +
+        record.allNodes.map(\.outboundRef) + (record.retiredSecretRefs ?? []))
       let liveRefs = Self.catalogLiveSecretRefs(catalog)
-      let activeExternal = externalActiveSecretRefs
-      var retained: [String] = []
-      for ref in retired where !liveRefs.contains(ref) {
-        if activeExternal.contains(ref) || !tryDeleteSecret(ref) { retained.append(ref) }
-      }
-      if !retained.isEmpty {
-        catalog.detachedRetiredSecretRefs = Array(Set((catalog.detachedRetiredSecretRefs ?? []) + retained)).sorted()
+      let retiredToClean = retired.subtracting(liveRefs)
+      if !retiredToClean.isEmpty {
+        // Persist all retired refs BEFORE removing the journal and BEFORE deleting any Keychain item,
+        // so a crash or persistence failure can never roll back onto already-deleted credentials.
+        catalog.detachedRetiredSecretRefs = Array(Set((catalog.detachedRetiredSecretRefs ?? []) + retiredToClean)).sorted()
         try saveCatalog(bumpCoordinated: false)
       }
       try FileManager.default.removeItem(at: transactionURL)
       transaction = nil
+      capabilityRefusalBackoffUntil.removeValue(forKey: id)
+      capabilityRefusalAttempts.removeValue(forKey: id)
+      if !retiredToClean.isEmpty {
+        let activeExternal = externalActiveSecretRefs
+        var deleted: Set<String> = []
+        for ref in retiredToClean where !activeExternal.contains(ref) {
+          if tryDeleteSecret(ref) { deleted.insert(ref) }
+        }
+        if !deleted.isEmpty {
+          let remaining = (catalog.detachedRetiredSecretRefs ?? []).filter { !deleted.contains($0) }
+          catalog.detachedRetiredSecretRefs = remaining.isEmpty ? nil : remaining
+          try? saveCatalog(bumpCoordinated: false)
+        }
+      }
     } catch let crash as SimulatedCrashError {
       throw crash
     } catch {
@@ -1441,15 +1494,17 @@ final class SubscriptionStore {
     guard var marker = transaction, marker.selection != true else { throw SubscriptionError.invalidState }
     let target = max(coordinatedRevision + 1, routing.currentRevision, marker.targetRevision ?? 0)
     coordinatedRevision = target
-    routing.setCoordinatedRevision(target)
-    if routing.hasV2PolicyState || routing.catalogSchemaVersion == 2 || catalog.catalogRevision != nil {
-      try saveCatalog(coordinatedTarget: target)
-      marker.phase = "acknowledged"
-      marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
-      marker.committedRoutingDigest = routing.catalogFileDigest()
-      try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
-      transaction = marker
+    if (routing.onDiskRevision() ?? 0) < target {
+      try routing.persistCoordinatedRevision(target)
+    } else {
+      routing.setCoordinatedRevision(target)
     }
+    try saveCatalog(coordinatedTarget: target)
+    marker.phase = "acknowledged"
+    marker.committedSubscriptionsDigest = Self.fileDigest(catalogURL)
+    marker.committedRoutingDigest = routing.catalogFileDigest()
+    try JSONEncoder().encode(marker).write(to: transactionURL, options: [.atomic])
+    transaction = marker
     try FileManager.default.removeItem(at: transactionURL)
     transaction = nil
   }
@@ -2045,7 +2100,7 @@ final class SubscriptionStore {
   private func shareRequests(_ items: [ShareItem]) throws -> [SubscriptionFeedFetcher.CoreRequest] {
     try items.compactMap { item in
       switch item {
-      case .telegram(let value): return try importRequest(Data(value.utf8))
+      case .telegram(let value): return try Self.unwrapCapabilityRefusal { try importRequest(Data(value.utf8)) }
       case .convert(let json, _):
         return SubscriptionFeedFetcher.CoreRequest(method: "convertXrayJsonToShareLinks", payload: ["xrayJson": json])
       case .refuse, .failure: return nil
@@ -2069,7 +2124,7 @@ final class SubscriptionStore {
       switch answer.item {
       case .failure(let error): throw error
       case .telegram(let value):
-        telegram[index] = try checkedTelegramURL(value, summary(importedFeed(answer.reply)).nodes).absoluteString
+        telegram[index] = try checkedTelegramURL(value, Self.unwrapCapabilityRefusal { try summary(importedFeed(answer.reply)) }.nodes).absoluteString
       case .convert, .refuse: continue
       }
     }
@@ -2137,8 +2192,15 @@ final class SubscriptionStore {
       excluded.append(["name": record.manualName ?? record.providerName, "reason": reason])
       return false
     }
-    let hadExcludedRoutes = routing.hasExcludedBackupRoutes(excludedSubscriptionIDs: left)
-    var backup = try routing.backupCatalog(excludedSubscriptionIDs: left)
+    let validIDs = Set(catalog.subscriptions.map(\.id))
+    let hadExcludedRoutes = routing.hasExcludedBackupRoutes(
+      excludedSubscriptionIDs: left,
+      validSubscriptionIDs: validIDs
+    )
+    var backup = try routing.backupCatalog(
+      excludedSubscriptionIDs: left,
+      validSubscriptionIDs: validIDs
+    )
     let routes = backup["routes"] as? [[String: Any]] ?? []
     if included.isEmpty, routes.isEmpty {
       if let first = excluded.first {
@@ -2196,7 +2258,7 @@ final class SubscriptionStore {
               let name = node["name"] as? String else { throw SubscriptionError.invalidFeed }
         let content = format == "telegram" ? Data((config["url"] as? String ?? "").utf8) :
           try JSONSerialization.data(withJSONObject: config)
-        requests.append(try importRequest(content))
+        requests.append(try Self.unwrapCapabilityRefusal { try importRequest(content) })
         return (name, node["groupOverrides"] as? [String: String] ?? [:])
       }
     }
@@ -2206,7 +2268,7 @@ final class SubscriptionStore {
     return prepared.map { item in
       Result {
         let (name, choices) = try item.get()
-        let parsed = try summary(importedFeed(next.next() ?? nil)).nodes
+        let parsed = try Self.unwrapCapabilityRefusal { try summary(importedFeed(next.next() ?? nil)) }.nodes
         guard parsed.count == 1 else { throw SubscriptionError.invalidFeed }
         var result = ParsedNode(name: try storedName(name), protocolName: parsed[0].protocolName,
           transport: parsed[0].transport, security: parsed[0].security, outbound: parsed[0].outbound,
@@ -2214,7 +2276,7 @@ final class SubscriptionStore {
         guard choices.allSatisfy({ name, choice in result.groups?.contains(where: { $0.name == name && $0.options.contains(choice) }) == true }) else {
           throw SubscriptionError.invalidFeed
         }
-        if !choices.isEmpty { result = try applyingGroups(result, selections: choices) }
+        if !choices.isEmpty { result = try Self.unwrapCapabilityRefusal { try applyingGroups(result, selections: choices) } }
         return result
       }
     }
@@ -2675,20 +2737,30 @@ final class SubscriptionStore {
       if let final = old.finalURLRef { previousRefs.insert(final) }
     }
     let liveRefs = Self.catalogLiveSecretRefs(catalog)
-    let activeExternal = externalActiveSecretRefs
-    var retryable: Set<String> = []
-    for ref in previousRefs.subtracting(liveRefs) {
-      if activeExternal.contains(ref) || !tryDeleteSecret(ref) {
-        retryable.insert(ref)
-      }
-    }
-    if !retryable.isEmpty {
+    let retiredToClean = previousRefs.subtracting(liveRefs)
+    if !retiredToClean.isEmpty {
+      // Persist all retired refs BEFORE removing the journal and BEFORE deleting any Keychain item,
+      // so a crash or persistence failure can never roll back onto already-deleted credentials.
       let prior = catalog
-      catalog.detachedRetiredSecretRefs = Array(Set((catalog.detachedRetiredSecretRefs ?? []) + retryable)).sorted()
+      catalog.detachedRetiredSecretRefs = Array(Set((catalog.detachedRetiredSecretRefs ?? []) + retiredToClean)).sorted()
       do { try saveCatalog(bumpCoordinated: false) } catch { catalog = prior; throw error }
     }
     try FileManager.default.removeItem(at: transactionURL)
     transaction = nil
+    capabilityRefusalBackoffUntil.removeAll()
+    capabilityRefusalAttempts.removeAll()
+    if !retiredToClean.isEmpty {
+      let activeExternal = externalActiveSecretRefs
+      var deleted: Set<String> = []
+      for ref in retiredToClean where !activeExternal.contains(ref) {
+        if tryDeleteSecret(ref) { deleted.insert(ref) }
+      }
+      if !deleted.isEmpty {
+        let remaining = (catalog.detachedRetiredSecretRefs ?? []).filter { !deleted.contains($0) }
+        catalog.detachedRetiredSecretRefs = remaining.isEmpty ? nil : remaining
+        try? saveCatalog(bumpCoordinated: false)
+      }
+    }
   }
 
   /// The record a refresh (`merge` set) or a group choice (`merge` nil, every server keeps its place and ID)
@@ -2755,7 +2827,7 @@ final class SubscriptionStore {
       if reply.status == ELARNI_STATUS_UNSUPPORTED_VERSION ||
          reply.response?["code"] as? String == "policy_strategy_unsupported" ||
          reply.response?["code"] as? String == "policy_runtime_unsupported" {
-        throw SubscriptionError.incompatibleProfile(Self.unsupportedClashGroupsMessage)
+        throw Self.capabilityRefusal()
       }
       if reply.status == ELARNI_STATUS_COMPILE_ERROR {
         throw merge.refused.isEmpty ? SubscriptionError.invalidFeed : SubscriptionError.incompatibleProfile(
@@ -2938,7 +3010,9 @@ final class SubscriptionStore {
   /// lines ("📊 10GB left", "Device limit reached") as `notices` instead of servers. An import without it, such as a
   /// link pasted by hand, has none. Servers the compiler refuses are left out and counted with the importer's own.
   func parseImport(_ data: Data, sourceURL: String? = nil) throws -> ParsedImport {
-    try summary(importedFeed(importRequest(data, sourceURL: sourceURL).envelopeNow()))
+    try Self.unwrapCapabilityRefusal {
+      try summary(importedFeed(importRequest(data, sourceURL: sourceURL).envelopeNow()))
+    }
   }
 
   /// parseImport for an operation that may wait: the Mac app awaits its helper off the main actor.
@@ -2976,8 +3050,40 @@ final class SubscriptionStore {
 #endif
   }
 
+  private struct CapabilityRefusalError: Error {
+    let publicError: SubscriptionError
+  }
+
   private static let unsupportedClashGroupsMessage =
     "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
+
+  private static func capabilityRefusal() -> CapabilityRefusalError {
+    CapabilityRefusalError(publicError: .incompatibleProfile(Self.unsupportedClashGroupsMessage))
+  }
+
+  private static func unwrapCapabilityRefusal<T>(_ body: () throws -> T) throws -> T {
+    do { return try body() } catch let refusal as CapabilityRefusalError { throw refusal.publicError }
+  }
+
+  private static func isF7CapabilityRefusalDetail(_ detail: String) -> Bool {
+    let lower = detail.lowercased()
+    if lower.contains("unsupported clash group") ||
+       lower.contains("clash automatic group") ||
+       lower.contains("invalid or unsupported elarnigroups") ||
+       lower.contains("unsupported policygroupimportversion") ||
+       lower.contains("clash_probe_url_consent_required") ||
+       lower.contains("automatic group") {
+      return true
+    }
+    let topPrefix = "unsupported clash top-level field "
+    if let range = lower.range(of: topPrefix) {
+      let field = lower[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        .split { $0 == " " || $0 == ":" }.first.map(String.init) ?? ""
+      return ["policygroupimportversion", "allowbuiltinprobesubstitution", "elarnipolicy",
+              "policymanifest", "proxy-providers", "rule-providers"].contains(field)
+    }
+    return false
+  }
 
   private static func hasAutomaticProfileGroups(_ config: [String: Any]) -> Bool {
     guard let groups = config["elarniGroups"] as? [[String: Any]] else { return false }
@@ -2998,7 +3104,7 @@ final class SubscriptionStore {
     let groupCap = trustedPolicyGroupImportVersion
     if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(text) ||
        (groupCap == 0 && RoutingDomainDecoder.containsAutomaticElarniGroupsJSON(text)) {
-      throw SubscriptionError.incompatibleProfile(Self.unsupportedClashGroupsMessage)
+      throw Self.capabilityRefusal()
     }
     var payload: [String: Any] = [
       "text": text,
@@ -3010,14 +3116,23 @@ final class SubscriptionStore {
   }
 
   /// What the core read from a feed.
-  private func readImport(_ data: Data, sourceURL: String? = nil, headers: [String: String]? = nil) async throws -> ImportedFeed {
-    let request = try importRequest(data, sourceURL: sourceURL, headers: headers)
-    let replies = try await coreReplies([request])
-    return try importedFeed(replies[0])
+  private func readImport(
+    _ data: Data,
+    sourceURL: String? = nil,
+    headers: [String: String]? = nil,
+    preserveCapabilityRefusal: Bool = false
+  ) async throws -> ImportedFeed {
+    do {
+      let request = try importRequest(data, sourceURL: sourceURL, headers: headers)
+      let replies = try await coreReplies([request])
+      return try importedFeed(replies[0], rawInputText: String(data: data, encoding: .utf8))
+    } catch let refusal as CapabilityRefusalError where !preserveCapabilityRefusal {
+      throw refusal.publicError
+    }
   }
 
   /// The core's reply to importClientProfiles; nil when it gave none.
-  private func importedFeed(_ envelope: [String: Any]?) throws -> ImportedFeed {
+  private func importedFeed(_ envelope: [String: Any]?, rawInputText: String? = nil) throws -> ImportedFeed {
     guard let envelope else { throw SubscriptionError.invalidFeed }
     guard envelope["success"] as? Bool == true else {
       // Core errors may include provider-controlled keys or credentials. Only
@@ -3026,9 +3141,16 @@ final class SubscriptionStore {
       let detail = envelope["error"] as? String ?? ""
       let category = envelope["category"] as? String
       if detail == "unencrypted_server" { throw SubscriptionError.unencryptedServer }
+      let rawHasF7 = rawInputText.map {
+        RoutingDomainDecoder.containsForgedPolicyGroupImportVersion($0) ||
+        RoutingDomainDecoder.containsAutomaticElarniGroupsJSON($0) ||
+        RoutingDomainDecoder.containsDisabledClashGroupsYAML($0)
+      } ?? false
+      if Self.isF7CapabilityRefusalDetail(detail) || (category == "clash" && rawHasF7) {
+        throw Self.capabilityRefusal()
+      }
       let message: String
-      if category == "clash" || detail.contains("Clash") ||
-         detail.contains("elarniGroups") || detail.contains("policyGroupImportVersion") {
+      if category == "clash" || detail.contains("Clash") {
         message = Self.unsupportedClashGroupsMessage
       } else if category == "wireguard" || detail.contains("WireGuard") || detail.contains("Amnezia") {
         message = "The WireGuard or AmneziaWG configuration has invalid keys, endpoints, or unsupported interface options."
@@ -3066,7 +3188,7 @@ final class SubscriptionStore {
       let name = (profile["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
       let groupCap = trustedPolicyGroupImportVersion
       if groupCap == 0 && Self.hasAutomaticProfileGroups(config) {
-        throw SubscriptionError.incompatibleProfile(Self.unsupportedClashGroupsMessage)
+        throw Self.capabilityRefusal()
       }
       let compiledReply = try RoutingDomainDecoder.requestStatus("compileProfile", payload: [
         "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": groupCap,
@@ -3076,7 +3198,7 @@ final class SubscriptionStore {
         if compiledReply.status == ELARNI_STATUS_UNSUPPORTED_VERSION ||
            code == "policy_strategy_unsupported" || code == "policy_runtime_unsupported" {
           // Reject unsupported automatic groups across the entire import/refresh without partial replacement (Plan §3.7 F7).
-          throw SubscriptionError.incompatibleProfile(Self.unsupportedClashGroupsMessage)
+          throw Self.capabilityRefusal()
         }
         // Left out before the merge, so it never takes a stored server's ID (N-7); the merge counts it (M-13).
         feed.refusal = .incompatibleProfile("The profile contains an invalid or unsupported routing graph, dependency, or endpoint. The entire import was rejected.")
@@ -3132,13 +3254,13 @@ final class SubscriptionStore {
     config["elarniGroups"] = groups
     let groupCap = trustedPolicyGroupImportVersion
     if groupCap == 0 && Self.hasAutomaticProfileGroups(config) {
-      throw SubscriptionError.incompatibleProfile(Self.unsupportedClashGroupsMessage)
+      throw Self.capabilityRefusal()
     }
     let reply = try RoutingDomainDecoder.requestPolicy("compileProfile", payload: [
       "profile": config, "socksPort": 1080, "policyVersion": 1, "policyGroupImportVersion": groupCap,
     ])
     guard reply["policyVersion"] as? Int == 1 else {
-      throw SubscriptionError.incompatibleProfile(Self.unsupportedClashGroupsMessage)
+      throw Self.capabilityRefusal()
     }
     var updated = node
     updated.outbound = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
@@ -3182,15 +3304,17 @@ final class SubscriptionStore {
       return ParsedNode(name: node.name, protocolName: node.protocolName, transport: node.transport, security: node.security,
         outbound: raw, format: node.format ?? "xrayOutbound", groups: node.groups, serverRouting: routing)
     }
-    parsed[position] = try applyingGroups(parsed[position], selections: [group: choice])
+    parsed[position] = try Self.unwrapCapabilityRefusal { try applyingGroups(parsed[position], selections: [group: choice]) }
     let links = providerLinks(record)
     let approvedChain = try readApprovalChain(subscriptionID: record.id)
     let generation = UUID()
     refreshGenerations[record.id] = generation
     defer { if refreshGenerations[record.id] == generation { refreshGenerations.removeValue(forKey: record.id) } }
-    var replacement = try buildReplacement(old: record, parsed: parsed, metadata: record.metadata, links: links,
-      title: record.providerName, finalURL: links.urls["source"].flatMap(URL.init(string:)) ?? URL(string: "elarni://local")!,
-      data: try JSONEncoder().encode(parsed.map(\.outbound)), notices: record.notices ?? [], merge: nil)
+    var replacement = try Self.unwrapCapabilityRefusal {
+      try buildReplacement(old: record, parsed: parsed, metadata: record.metadata, links: links,
+        title: record.providerName, finalURL: links.urls["source"].flatMap(URL.init(string:)) ?? URL(string: "elarni://local")!,
+        data: try JSONEncoder().encode(parsed.map(\.outbound)), notices: record.notices ?? [], merge: nil)
+    }
     replacement.record.refreshSchedule = record.refreshSchedule
     replacement.record.refreshInterval = record.refreshInterval
     replacement.record.lastSuccessfulFetch = record.lastSuccessfulFetch
@@ -3784,15 +3908,47 @@ final class SubscriptionStore {
   private func enforcePolicyBudget(
     policy: RoutingPolicyDocument,
     groups: [PolicyGroup],
+    managedLists: [String: [String: Any]] = [:],
     routeModelBytes: UInt64? = nil,
     serverConfigBytes: [PolicyServerRef: UInt64] = [:]
   ) throws {
     let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-    let directServers = Array(Set(policy.referencedServers)).sorted {
+    // Match Rust `policy_budget.rs:1547-1590`: skip managed rules backed by a
+    // verified empty ready list, while conservatively counting missing/unfetched lists.
+    var directServers: [PolicyServerRef] = []
+    var seenGroupIDs: Set<String> = []
+    var reachableGroups: [PolicyGroup] = []
+    for rule in policy.rules {
+      let target: PolicyTarget?
+      switch rule {
+      case .builtin:
+        target = nil
+      case .custom(_, _, _, let t):
+        target = t
+      case .managed(let sid, let t):
+        if let state = managedLists[sid],
+           state["state"] as? String == "ready",
+           (state["domains"] as? [Any])?.isEmpty == true {
+          continue
+        }
+        target = t
+      }
+      guard let target else { continue }
+      switch target {
+      case .server(let ref):
+        directServers.append(ref)
+      case .group(let gid):
+        if seenGroupIDs.insert(gid).inserted, let g = groupsByID[gid] {
+          reachableGroups.append(g)
+        }
+      default:
+        break
+      }
+    }
+    let uniqueDirectServers = Array(Set(directServers)).sorted {
       ($0.subscriptionId, $0.nodeId) < ($1.subscriptionId, $1.nodeId)
     }
-    let reachableGroups = policy.referencedGroupIDs.sorted().compactMap { groupsByID[$0] }
-    var allRefs = Set(directServers)
+    var allRefs = Set(uniqueDirectServers)
     for group in reachableGroups {
       for member in group.members { allRefs.insert(member.server) }
     }
@@ -3809,7 +3965,7 @@ final class SubscriptionStore {
       "policyVersion": 1,
       "deviceClass": budgetDeviceClass,
       "policyActive": true,
-      "directPolicyServers": directServers.map { ["subscriptionId": $0.subscriptionId, "nodeId": $0.nodeId] },
+      "directPolicyServers": uniqueDirectServers.map { ["subscriptionId": $0.subscriptionId, "nodeId": $0.nodeId] },
       "reachableGroups": reachableGroups.map { group in
         [
           "groupId": group.id,
@@ -3835,6 +3991,40 @@ final class SubscriptionStore {
         allowed: (rejected?["allowed"] as? NSNumber)?.uint64Value
       ))
     }
+  }
+
+  private func enforceMeasuredPolicyBudget(
+    profileID: String,
+    policy: RoutingPolicyDocument,
+    groups: [PolicyGroup],
+    validated: [String: Any]
+  ) throws {
+    let managedLists = try routing.managedListStates(profileID: profileID)
+    var routeModelBytes: UInt64? = nil
+    if let model = validated["routeModelV2"] ?? validated["effectiveRouteModel"],
+       let data = try? JSONSerialization.data(withJSONObject: model, options: [.sortedKeys]) {
+      routeModelBytes = UInt64(data.count)
+    }
+    let groupsByID = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
+    var refs = Set(policy.referencedServers)
+    for gid in policy.referencedGroupIDs {
+      for member in groupsByID[gid]?.members ?? [] { refs.insert(member.server) }
+    }
+    var serverBytes: [PolicyServerRef: UInt64] = [:]
+    for ref in refs {
+      if let record = catalog.subscriptions.first(where: { $0.id == ref.subscriptionId }),
+         let node = record.nodes.first(where: { $0.id == ref.nodeId }) {
+        let raw = try readSecret(ref: node.outboundRef)
+        serverBytes[ref] = UInt64(raw.count)
+      }
+    }
+    try enforcePolicyBudget(
+      policy: policy,
+      groups: groups,
+      managedLists: managedLists,
+      routeModelBytes: routeModelBytes,
+      serverConfigBytes: serverBytes
+    )
   }
 
   func validatePolicyDraft(
@@ -3919,6 +4109,26 @@ final class SubscriptionStore {
       catalog: try explainCatalogPayload(groups: groups),
       validationMode: "userEdit"
     )
+    // Also enforce device budget for every existing profile whose policy references this group,
+    // so growing a group cannot bypass policy budget caps (Plan §3.1/§3.2).
+    for profileRecord in routing.snapshot()["profiles"] as? [[String: Any]] ?? [] {
+      guard let pid = profileRecord["id"] as? String,
+            let existingPolicy = routing.profilePolicy(id: pid),
+            existingPolicy.referencedGroupIDs.contains(group.id) else { continue }
+      let validated = try RoutingDomainDecoder.validateAndResolvePolicy(
+        profileJSON: try routing.profileWorkingJSON(id: pid),
+        policy: existingPolicy,
+        catalog: try explainCatalogPayload(groups: groups),
+        managedLists: try routing.managedListStates(profileID: pid),
+        validationMode: "userEdit"
+      )
+      try enforceMeasuredPolicyBudget(
+        profileID: pid,
+        policy: existingPolicy,
+        groups: groups,
+        validated: validated
+      )
+    }
     var bindings = routing.policyBindingsSnapshot().filter {
       if case .groupMember(let gid, _) = $0.locator { return gid != group.id }
       return true
@@ -3970,8 +4180,13 @@ final class SubscriptionStore {
       throw RoutingStoreError.policy(PolicyDomainError(code: "policy_revision_conflict"))
     }
     if let policy {
-      _ = try validatePolicyDraft(profileID: profileID, policy: policy, validationMode: "userEdit")
-      try enforcePolicyBudget(policy: policy, groups: routing.policyGroupsSnapshot())
+      let validated = try validatePolicyDraft(profileID: profileID, policy: policy, validationMode: "userEdit")
+      try enforceMeasuredPolicyBudget(
+        profileID: profileID,
+        policy: policy,
+        groups: routing.policyGroupsSnapshot(),
+        validated: validated
+      )
     }
     var bindings = routing.policyBindingsSnapshot().filter {
       switch $0.locator {
@@ -4097,10 +4312,8 @@ final class SubscriptionStore {
   private func saveCatalog(coordinatedTarget: UInt64? = nil, bumpCoordinated: Bool = true) throws {
     if let coordinatedTarget {
       coordinatedRevision = max(coordinatedRevision, coordinatedTarget)
-      if routing.hasV2PolicyState || routing.catalogSchemaVersion == 2 || catalog.catalogRevision != nil {
-        catalog.catalogRevision = coordinatedRevision
-      }
-    } else if bumpCoordinated && (routing.hasV2PolicyState || routing.catalogSchemaVersion == 2 || catalog.catalogRevision != nil) {
+      if coordinatedRevision > 0 { catalog.catalogRevision = coordinatedRevision }
+    } else if bumpCoordinated {
       coordinatedRevision += 1
       catalog.catalogRevision = coordinatedRevision
     }

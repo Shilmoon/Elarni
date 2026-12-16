@@ -415,7 +415,8 @@ final class RoutingStore {
   var isSubscriptionRestricted: (String) -> Bool = { _ in false }
   // Coordinated revision bridge with SubscriptionStore (Plan §3.1).
   var nextCoordinatedRevision: (() -> UInt64)?
-  var onRevisionCommitted: ((UInt64) -> Void)?
+  var activeTransactionTargetRevision: (() -> UInt64?)?
+  var onRevisionCommitted: ((UInt64) throws -> Void)?
 
   private static func excludeFromBackup(_ url: URL) {
     var target = url
@@ -807,10 +808,18 @@ final class RoutingStore {
     catalog.profiles.first(where: { $0.id == id })?.restrictedLineage == true
   }
 
-  func hasExcludedBackupRoutes(excludedSubscriptionIDs: Set<String>) -> Bool {
+  func hasExcludedBackupRoutes(
+    excludedSubscriptionIDs: Set<String>,
+    validSubscriptionIDs: Set<String>? = nil
+  ) -> Bool {
     catalog.profiles.contains { record in
-      record.restrictedLineage == true ||
-        profileDerivedSubscriptionIDs(id: record.id).contains(where: excludedSubscriptionIDs.contains)
+      if record.restrictedLineage == true { return true }
+      let derived = profileDerivedSubscriptionIDs(id: record.id)
+      if derived.contains(where: excludedSubscriptionIDs.contains) { return true }
+      if let validSubscriptionIDs, derived.contains(where: { !validSubscriptionIDs.contains($0) }) {
+        return true
+      }
+      return false
     }
   }
 
@@ -825,12 +834,24 @@ final class RoutingStore {
   }
 
   private func bumpRevisionForMutation() {
-    let base = max(currentRevision, nextCoordinatedRevision?() ?? currentRevision)
-    currentRevision = base + 1
-    if hasV2PolicyState || catalog.schemaVersion == 2 {
-      catalog.schemaVersion = 2
+    if let txTarget = activeTransactionTargetRevision?() {
+      currentRevision = max(currentRevision, txTarget)
+      catalog.revision = currentRevision
+    } else {
+      let base = max(currentRevision, nextCoordinatedRevision?() ?? currentRevision)
+      currentRevision = base + 1
       catalog.revision = currentRevision
     }
+    if hasV2PolicyState || catalog.schemaVersion == 2 {
+      catalog.schemaVersion = 2
+    }
+  }
+
+  func persistCoordinatedRevision(_ revision: UInt64) throws {
+    let target = max(currentRevision, revision)
+    currentRevision = target
+    if target > 0 { catalog.revision = target }
+    try save(notifyRevision: false)
   }
 
   private func preparedForPersistence() -> RoutingCatalog {
@@ -840,7 +861,7 @@ final class RoutingStore {
       snapshot.revision = currentRevision
     } else {
       snapshot.schemaVersion = 1
-      snapshot.revision = nil
+      snapshot.revision = currentRevision > 0 ? currentRevision : catalog.revision
       snapshot.policyGroups = nil
       snapshot.policyBindings = nil
     }
@@ -853,11 +874,18 @@ final class RoutingStore {
     return try encoder.encode(preparedForPersistence())
   }
 
-  func backupCatalog(excludedSubscriptionIDs: Set<String> = []) throws -> [String: Any] {
+  func backupCatalog(
+    excludedSubscriptionIDs: Set<String> = [],
+    validSubscriptionIDs: Set<String>? = nil
+  ) throws -> [String: Any] {
     let keptProfiles = catalog.profiles.filter { record in
       if record.restrictedLineage == true { return false }
       let derived = profileDerivedSubscriptionIDs(id: record.id)
-      return !derived.contains(where: excludedSubscriptionIDs.contains)
+      if derived.contains(where: excludedSubscriptionIDs.contains) { return false }
+      if let validSubscriptionIDs, derived.contains(where: { !validSubscriptionIDs.contains($0) }) {
+        return false
+      }
+      return true
     }
     let keptIDs = Set(keptProfiles.map(\.id))
     let routes: [[String: Any]] = try keptProfiles.map { record in
@@ -2583,6 +2611,9 @@ final class RoutingStore {
 
   private func save(notifyRevision: Bool = false) throws {
     if staging { return }
+    let priorBytes = try? Data(contentsOf: catalogURL)
+    let priorSchema = catalog.schemaVersion
+    let priorRev = catalog.revision
     let snapshot = preparedForPersistence()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
@@ -2590,7 +2621,18 @@ final class RoutingStore {
     catalog.schemaVersion = snapshot.schemaVersion
     catalog.revision = snapshot.revision
     if notifyRevision {
-      onRevisionCommitted?(currentRevision)
+      do {
+        try onRevisionCommitted?(currentRevision)
+      } catch {
+        if let priorBytes {
+          try? priorBytes.write(to: catalogURL, options: [.atomic])
+        } else {
+          try? FileManager.default.removeItem(at: catalogURL)
+        }
+        catalog.schemaVersion = priorSchema
+        catalog.revision = priorRev
+        throw error
+      }
     }
   }
 }
@@ -2606,13 +2648,14 @@ enum RoutingDomainDecoder {
   private static func decodeBase64Flexible(_ raw: String) -> Data? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, trimmed.utf8.count <= 12 * 1024 * 1024 else { return nil }
-    var candidate = trimmed
+    var candidate = String(trimmed.filter { !$0.isWhitespace })
       .replacingOccurrences(of: "-", with: "+")
       .replacingOccurrences(of: "_", with: "/")
+    guard !candidate.isEmpty else { return nil }
     let rem = candidate.count % 4
     if rem == 1 { return nil }
     if rem > 0 { candidate += String(repeating: "=", count: 4 - rem) }
-    return Data(base64Encoded: candidate, options: [.ignoreUnknownCharacters])
+    return Data(base64Encoded: candidate)
   }
 
   private static func unwrapRoutingJSONObjects(_ content: String) -> [Any] {
@@ -2621,13 +2664,13 @@ enum RoutingDomainDecoder {
     guard !trimmed.isEmpty else { return [] }
     candidates.append(trimmed)
     let lowered = trimmed.lowercased()
-    for prefix in [
-      "happ://routing/add/", "happ://routing/onadd/",
-      "incy://routing/add/", "incy://routing/onadd/",
-      "elarni://routing/add/", "elarni://routing/onadd/",
-    ] {
-      if lowered.hasPrefix(prefix) {
-        let suffix = String(trimmed.dropFirst(prefix.count))
+    for schemePrefix in ["happ://routing/", "incy://routing/", "elarni://routing/", "://routing/"] {
+      guard lowered.hasPrefix(schemePrefix) else { continue }
+      let command = String(trimmed.dropFirst(schemePrefix.count))
+      let loweredCmd = command.lowercased()
+      for actionPrefix in ["add/", "onadd/", "add?data=", "onadd?data="] {
+        guard loweredCmd.hasPrefix(actionPrefix) else { continue }
+        let suffix = String(command.dropFirst(actionPrefix.count))
         candidates.append(suffix)
         if let unescaped = suffix.removingPercentEncoding, unescaped != suffix {
           candidates.append(unescaped)
@@ -2663,17 +2706,55 @@ enum RoutingDomainDecoder {
 
   static func containsForgedPolicyGroupImportVersion(_ content: String) -> Bool {
     let matchesForged: (String) -> Bool = { folded in
-      folded == "policygroupimportversion" || folded == "policy_group_import_version"
+      folded == "policygroupimportversion" ||
+      folded == "policy_group_import_version" ||
+      folded == "allowbuiltinprobesubstitution" ||
+      folded == "elarnipolicy" ||
+      folded == "policymanifest"
     }
     for obj in unwrapRoutingJSONObjects(content) {
       if jsonContainsKey(obj, matching: matchesForged) { return true }
     }
-    // Also detect forged capability directives in YAML/plain-text inputs.
-    for line in content.split(whereSeparator: \.isNewline) {
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      guard !trimmed.hasPrefix("#"), let colon = trimmed.firstIndex(of: ":") else { continue }
-      let rawKey = trimmed[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-      if matchesForged(foldPolicyKey(rawKey)) { return true }
+    func textHasForgedYAML(_ text: String) -> Bool {
+      for line in text.split(whereSeparator: \.isNewline) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.hasPrefix("#"), let colon = trimmed.firstIndex(of: ":") else { continue }
+        let rawKey = trimmed[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+        if matchesForged(foldPolicyKey(rawKey)) { return true }
+      }
+      return false
+    }
+    if textHasForgedYAML(content) { return true }
+    if let decoded = decodeBase64Flexible(content), let text = String(data: decoded, encoding: .utf8),
+       textHasForgedYAML(text) {
+      return true
+    }
+    return false
+  }
+
+  static func containsDisabledClashGroupsYAML(_ content: String) -> Bool {
+    func inspect(_ text: String) -> Bool {
+      var hasProxyGroups = false
+      var hasAutoType = false
+      for line in text.split(whereSeparator: \.isNewline) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.hasPrefix("#") else { continue }
+        let lowered = foldPolicyKey(trimmed)
+        if lowered.hasPrefix("proxy-providers:") || lowered.hasPrefix("rule-providers:") {
+          return true
+        }
+        if lowered.hasPrefix("proxy-groups:") { hasProxyGroups = true }
+        if lowered.range(of: #"(^|[,\{\s\-])type\s*:\s*['"]?(url-test|fallback|load-balance|relay)['"]?(\s|$|,|\})"#,
+                         options: .regularExpression) != nil {
+          hasAutoType = true
+        }
+      }
+      return hasProxyGroups && hasAutoType
+    }
+    if inspect(content) { return true }
+    if let decoded = decodeBase64Flexible(content), let text = String(data: decoded, encoding: .utf8),
+       inspect(text) {
+      return true
     }
     return false
   }
