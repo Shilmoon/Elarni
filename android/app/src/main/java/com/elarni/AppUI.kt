@@ -942,37 +942,7 @@ fun updatedAgo(seconds: Double): String = when {
     val favoritesFirst = catalog.settings.optBoolean("favoritesFirst", true)
     // Clock ticks and test progress recompose Home often; its list changes only with these.
     val (sources, countries, rows, bySource, byCountry) = remember(catalog, sourceId, search, country, filter, if (sort == "latency") state.pings to clock else null) {
-    val sources = catalog.sources.filter { sourceId.isEmpty() || it.string("id") == sourceId }
-    val countries = sources.flatMap { it.objects("nodes") }.mapNotNull { locationByName[it.string("name")] }.distinct().sortedBy { it.name }
-                var rows = sources.sortedByDescending { it.optBoolean("pinned") }.flatMap { source -> source.objects("nodes").map { source to it } }
-                    .filter { (source, node) ->
-                        val location = locationByName[node.string("name")]
-                        val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
-                        val stream = outbound?.mapObject("streamSettings")
-                        val matches = listOf(source.string("name"), node.string("name"), location?.name.orEmpty(), outbound?.string("protocol").orEmpty(), if (outbound?.string("protocol") in listOf("tuic", "shadowquic")) "QUIC" else stream?.string("network").orEmpty(), stream?.string("security").orEmpty()).any { it.contains(search, true) }
-                        matches && (country.isEmpty() || country == (location?.code ?: "other")) && (filter != "favorites" || node.optBoolean("favorite"))
-                    }
-                rows = when (sort) {
-                    "alphabet" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { it.second.string("name").lowercase() })
-                    "latency" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { (_, node) -> state.pings[node.string("id")]?.takeIf { pingFresh(node, it, clock) && it.string("status") == "success" }?.optLong("latencyMs", Long.MAX_VALUE) ?: Long.MAX_VALUE })
-                    else -> rows
-                }.let { sorted ->
-                    // Stable, so the order chosen above holds among favorites and among the rest.
-                    if (favoritesFirst) sorted.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { !it.second.optBoolean("favorite") }) else sorted
-                }
-    fun countryGroups(entries: List<Pair<JSONObject, JSONObject>>, owner: String): List<CountryGroup> {
-        val grouped = entries.groupBy { locationByName[it.second.string("name")] }
-        return grouped.keys.sortedWith(compareBy<ServerLocation?> { it == null }.thenBy { it?.name.orEmpty() }).map { CountryGroup("$owner:${it?.code ?: "other"}", it, grouped.getValue(it)) }
-    }
-    // Home's "all" lists each subscription with its countries; "country" and a subscription's own
-    // list group by country alone; the favorites are one list without groups.
-    val nested = sourceId.isEmpty() && filter == "all"
-    HomeList(sources, countries, rows,
-        if (nested) sources.sortedByDescending { it.optBoolean("pinned") }.mapNotNull { source ->
-            // A provider whose feed holds only messages keeps its header, so the messages show.
-            rows.filter { it.first === source }.takeIf { it.isNotEmpty() || source.strings("notices").isNotEmpty() }?.let { SourceGroup(source, countryGroups(it, source.string("id"))) }
-        } else emptyList(),
-        if (nested || filter == "favorites") emptyList() else countryGroups(rows, sourceId))
+        buildHomeServerList(catalog.sources, locationByName, state.pings, clock, sourceId, search, country, filter, sort, favoritesFirst)
     }
     // A search shows what it found, also in a closed group.
     val open: (String) -> Boolean = { search.isNotBlank() || it !in closed }
@@ -1199,10 +1169,55 @@ fun updatedAgo(seconds: Double): String = when {
 
 // A country's servers, each with its subscription. `key` is what a closed group is remembered by:
 // `<subscription>:<code>` under a subscription, `:<code>` in Home's list by country.
-private data class CountryGroup(val key: String, val location: ServerLocation?, val entries: List<Pair<JSONObject, JSONObject>>)
-private data class SourceGroup(val source: JSONObject, val countries: List<CountryGroup>)
-private data class HomeList(val sources: List<JSONObject>, val countries: List<ServerLocation>, val rows: List<Pair<JSONObject, JSONObject>>,
+internal data class CountryGroup(val key: String, val location: ServerLocation?, val entries: List<Pair<JSONObject, JSONObject>>)
+internal data class SourceGroup(val source: JSONObject, val countries: List<CountryGroup>)
+internal data class HomeList(val sources: List<JSONObject>, val countries: List<ServerLocation>, val rows: List<Pair<JSONObject, JSONObject>>,
     val bySource: List<SourceGroup>, val byCountry: List<CountryGroup>)
+
+internal fun buildHomeServerList(
+    catalogSources: List<JSONObject>,
+    locationByName: Map<String, ServerLocation?>,
+    pings: Map<String, JSONObject>,
+    clock: Double,
+    sourceId: String = "",
+    search: String = "",
+    country: String = "",
+    filter: String = "all",
+    sort: String = "provider",
+    favoritesFirst: Boolean = true,
+): HomeList {
+    val sources = catalogSources.filter { sourceId.isEmpty() || it.string("id") == sourceId }
+    val countries = sources.flatMap { it.objects("nodes") }.mapNotNull { locationByName[it.string("name")] }.distinct().sortedBy { it.name }
+    var rows = sources.sortedByDescending { it.optBoolean("pinned") }.flatMap { source -> source.objects("nodes").map { source to it } }
+        .filter { (source, node) ->
+            val location = locationByName[node.string("name")]
+            val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
+            val stream = outbound?.mapObject("streamSettings")
+            val matches = listOf(source.string("name"), node.string("name"), location?.name.orEmpty(), outbound?.string("protocol").orEmpty(), if (outbound?.string("protocol") in listOf("tuic", "shadowquic")) "QUIC" else stream?.string("network").orEmpty(), stream?.string("security").orEmpty()).any { it.contains(search, true) }
+            matches && (country.isEmpty() || country == (location?.code ?: "other")) && (filter != "favorites" || node.optBoolean("favorite"))
+        }
+    rows = when (sort) {
+        "alphabet" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { it.second.string("name").lowercase() })
+        "latency" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { (_, node) -> pings[node.string("id")]?.takeIf { pingFresh(node, it, clock) && it.string("status") == "success" }?.optLong("latencyMs", Long.MAX_VALUE) ?: Long.MAX_VALUE })
+        else -> rows
+    }.let { sorted ->
+        // Stable, so the order chosen above holds among favorites and among the rest.
+        if (favoritesFirst) sorted.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { !it.second.optBoolean("favorite") }) else sorted
+    }
+    fun countryGroups(entries: List<Pair<JSONObject, JSONObject>>, owner: String): List<CountryGroup> {
+        val grouped = entries.groupBy { locationByName[it.second.string("name")] }
+        return grouped.keys.sortedWith(compareBy<ServerLocation?> { it == null }.thenBy { it?.name.orEmpty() }).map { CountryGroup("$owner:${it?.code ?: "other"}", it, grouped.getValue(it)) }
+    }
+    // Home's "all" lists each subscription with its countries; "country" and a subscription's own
+    // list group by country alone; the favorites are one list without groups.
+    val nested = sourceId.isEmpty() && filter == "all"
+    return HomeList(sources, countries, rows,
+        if (nested) sources.sortedByDescending { it.optBoolean("pinned") }.mapNotNull { source ->
+            // A provider whose feed holds only messages keeps its header, so the messages show.
+            rows.filter { it.first === source }.takeIf { it.isNotEmpty() || source.strings("notices").isNotEmpty() }?.let { SourceGroup(source, countryGroups(it, source.string("id"))) }
+        } else emptyList(),
+        if (nested || filter == "favorites") emptyList() else countryGroups(rows, sourceId))
+}
 
 // A provider's name is a label and the trace is evidence, so a disagreement is said.
 @Composable private fun ExitLine(node: JSONObject, exit: JSONObject, locations: ServerLocations) {

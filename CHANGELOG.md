@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: retired the duplicated Dart country-location fallback parser in `lib/server_locations.dart` (relying on Rust `elarni-domain` metadata and its cache, with the retired cases pinned in `native/elarni-domain/src/server_location.rs`) and pinned cross-platform server list sorting/grouping and traffic rate parity (including Kotlin's counter-decrease clamp-to-zero vs Dart/Swift `null`) in `test/fixtures/server_list_and_traffic.json` across Dart, Kotlin, and Swift.
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.
 - For contributors: the retired Dart routing modules are gone (`rule_check.dart`, `geodata.dart`, `profile_lists.dart`, `idna_nfc.dart`, their tests, and the legacy `RoutingRules`/`ruleLabel`/`ruleName` helpers in `routing_overview.dart`); routing explain and geodata indexing live in Rust `elarni-domain`, covered by `routing_explain_tests.rs`, `geodata_tests.rs` and `test/routing_explain_test.dart`.

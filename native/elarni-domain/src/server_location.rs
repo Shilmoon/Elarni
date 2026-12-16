@@ -611,6 +611,16 @@ mod tests {
             ("ОАЭ 03", "AE"),
             ("CF | 🇩🇪 Frankfurt", "DE"),
             ("🇺🇸 New Jersey", "US"),
+            ("🇺🇸 Jersey City", "US"),
+            ("🇺🇸 New Mexico", "US"),
+            ("🇺🇸 Нью-Джерси", "US"),
+            ("🇺🇸 Нью-Мексико", "US"),
+            ("(UK) London", "GB"),
+            ("[UAE] Dubai", "AE"),
+            ("Netherlands • Amsterdam 02", "NL"),
+            ("NL Rotterdam", "NL"),
+            ("Germany 2", "DE"),
+            ("US New York", "US"),
             ("🇪🇺 Europe", "EU"),
             ("EU-01", "EU"),
             ("European Union 02", "EU"),
@@ -676,6 +686,7 @@ mod tests {
             "Нью-Мексико 02",
             // Lowercase prefix and embedded alphanumerics
             "de Berlin",
+            "eu Europe",
             "Netherlands01",
             "01Netherlands",
             "ABCD test",
@@ -730,6 +741,24 @@ mod tests {
         assert_eq!(
             parse_location("🇪🇺 🇩🇪 Frankfurt").display_name.as_deref(),
             Some("Frankfurt")
+        );
+        assert_eq!(
+            parse_location("🇩🇪 Frankfurt").display_name.as_deref(),
+            Some("Frankfurt")
+        );
+        assert_eq!(
+            parse_location("Netherlands • Amsterdam 02")
+                .display_name
+                .as_deref(),
+            Some("Netherlands • Amsterdam 02")
+        );
+        assert_eq!(
+            parse_location("NL Rotterdam").display_name.as_deref(),
+            Some("NL Rotterdam")
+        );
+        assert_eq!(
+            parse_location("CF | 🇩🇪 Frankfurt").display_name.as_deref(),
+            Some("CF |  Frankfurt")
         );
         // Flag-only names return None so callers substitute the localized country name.
         assert_eq!(parse_location("🇪🇺").display_name, None);

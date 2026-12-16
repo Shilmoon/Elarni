@@ -1,12 +1,234 @@
 part of 'elarni_app.dart';
 
+typedef ServerEntry = ({SubscriptionNode node, SubscriptionGroup group});
+
+typedef OrderedCountryGroup = ({
+  String key,
+  ServerLocation? location,
+  List<ServerEntry> nodes,
+});
+
+typedef OrderedServerList = ({
+  List<({SubscriptionGroup group, List<OrderedCountryGroup> countries})>
+  sources,
+  List<OrderedCountryGroup> countries,
+  List<ServerEntry> visible,
+});
+
 typedef _CountryGroup = ({
   String key,
   ServerLocation? location,
-  List<({SubscriptionNode node, SubscriptionGroup group})> nodes,
+  List<ServerEntry> nodes,
   bool selected,
   bool open,
 });
+
+/// Fresh non-negative latency in ms, or a sentinel after all finite latencies.
+int serverLatencyScore(
+  SubscriptionNode node,
+  Map<String, PingResult> pingResults,
+  DateTime now,
+) {
+  final result = pingResults[node.id];
+  final value = result != null && probeFresh(result, node.revision, now)
+      ? result.latencyMs
+      : null;
+  return value != null && value >= 0 ? value : 1 << 62;
+}
+
+/// Orders subscriptions with [pinned] ones first, preserving relative order.
+List<SubscriptionGroup> orderSubscriptionGroups(
+  Iterable<SubscriptionGroup> groups,
+  Set<String> pinned,
+) => [
+  for (final group in groups)
+    if (pinned.contains(group.id)) group,
+  for (final group in groups)
+    if (!pinned.contains(group.id)) group,
+];
+
+/// Orders [nodes] of a single [group] by [sort] and [favoritesFirst].
+List<SubscriptionNode> orderSubscriptionNodes(
+  SubscriptionGroup group,
+  List<SubscriptionNode> nodes, {
+  required String sort,
+  required bool favoritesFirst,
+  required int Function(SubscriptionNode node) latencyOf,
+}) {
+  final ordered = List<SubscriptionNode>.of(nodes);
+  if (sort != 'provider') {
+    final positions = {
+      for (var i = 0; i < group.nodes.length; i++) group.nodes[i].id: i,
+    };
+    ordered.sort((a, b) {
+      final compared = sort == 'latency'
+          ? latencyOf(a).compareTo(latencyOf(b))
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      return compared != 0
+          ? compared
+          : positions[a.id]!.compareTo(positions[b.id]!);
+    });
+  }
+  return favoritesFirst
+      ? [
+          ...ordered.where((node) => node.favorite),
+          ...ordered.where((node) => !node.favorite),
+        ]
+      : ordered;
+}
+
+/// Orders [entries] across subscriptions by pinned status, [favoritesFirst],
+/// [sort], and stable input position.
+void sortServerEntries(
+  List<ServerEntry> entries, {
+  required String sort,
+  required bool favoritesFirst,
+  required Set<String> pinned,
+  required int Function(SubscriptionNode node) latencyOf,
+}) {
+  final positions = {
+    for (var i = 0; i < entries.length; i++) entries[i].node.id: i,
+  };
+  if (sort != 'provider') {
+    entries.sort((a, b) {
+      final pinnedOrder = (pinned.contains(a.group.id) ? 0 : 1).compareTo(
+        pinned.contains(b.group.id) ? 0 : 1,
+      );
+      if (pinnedOrder != 0) return pinnedOrder;
+      final favoriteOrder = favoritesFirst
+          ? (a.node.favorite ? 0 : 1).compareTo(b.node.favorite ? 0 : 1)
+          : 0;
+      if (favoriteOrder != 0) return favoriteOrder;
+      final compared = sort == 'latency'
+          ? latencyOf(a.node).compareTo(latencyOf(b.node))
+          : a.node.name.toLowerCase().compareTo(b.node.name.toLowerCase());
+      return compared != 0
+          ? compared
+          : positions[a.node.id]!.compareTo(positions[b.node.id]!);
+    });
+  }
+}
+
+/// Groups servers by country (`<owner>:<code>`, `"other"` last) and sorts each.
+List<OrderedCountryGroup> groupServersByCountry(
+  Iterable<SubscriptionGroup> groups, {
+  required String owner,
+  required List<SubscriptionNode> Function(SubscriptionGroup group) nodesOf,
+  required String sort,
+  required bool favoritesFirst,
+  required Set<String> pinned,
+  required int Function(SubscriptionNode node) latencyOf,
+}) {
+  final countries = <String, ServerLocation?>{};
+  final byCountry = <String, List<ServerEntry>>{};
+  for (final group in groups) {
+    for (final node in nodesOf(group)) {
+      final location = ServerLocation.of(node);
+      final code = location?.code ?? 'other';
+      countries[code] = location;
+      (byCountry[code] ??= []).add((node: node, group: group));
+    }
+  }
+  final codes = countries.keys.toList()
+    ..sort((a, b) {
+      if (a == 'other') return 1;
+      if (b == 'other') return -1;
+      return countries[a]!.name.compareTo(countries[b]!.name);
+    });
+  return [
+    for (final code in codes)
+      () {
+        final entries = byCountry[code]!;
+        sortServerEntries(
+          entries,
+          sort: sort,
+          favoritesFirst: favoritesFirst,
+          pinned: pinned,
+          latencyOf: latencyOf,
+        );
+        return (key: '$owner:$code', location: countries[code], nodes: entries);
+      }(),
+  ];
+}
+
+/// Builds Desktop Home's server list for [filter] using the UI ordering helpers.
+OrderedServerList orderDesktopServerList(
+  List<SubscriptionGroup> subscriptions, {
+  required String filter,
+  required String sort,
+  required bool favoritesFirst,
+  required Set<String> pinned,
+  required Map<String, PingResult> pingResults,
+  required DateTime now,
+}) {
+  int latencyOf(SubscriptionNode node) =>
+      serverLatencyScore(node, pingResults, now);
+  List<SubscriptionNode> nodesOf(SubscriptionGroup group) =>
+      orderSubscriptionNodes(
+        group,
+        [
+          for (final node in group.nodes)
+            if (filter != 'favorites' || node.favorite) node,
+        ],
+        sort: sort,
+        favoritesFirst: favoritesFirst,
+        latencyOf: latencyOf,
+      );
+  final orderedGroups = orderSubscriptionGroups(subscriptions, pinned);
+  if (filter == 'favorites') {
+    final entries = <ServerEntry>[
+      for (final group in orderedGroups)
+        for (final node in nodesOf(group)) (node: node, group: group),
+    ];
+    sortServerEntries(
+      entries,
+      sort: sort,
+      favoritesFirst: favoritesFirst,
+      pinned: pinned,
+      latencyOf: latencyOf,
+    );
+    return (sources: const [], countries: const [], visible: entries);
+  }
+  if (filter == 'country') {
+    final countries = groupServersByCountry(
+      orderedGroups,
+      owner: '',
+      nodesOf: nodesOf,
+      sort: sort,
+      favoritesFirst: favoritesFirst,
+      pinned: pinned,
+      latencyOf: latencyOf,
+    );
+    return (
+      sources: const [],
+      countries: countries,
+      visible: [for (final country in countries) ...country.nodes],
+    );
+  }
+  final sources = [
+    for (final group in orderedGroups)
+      (
+        group: group,
+        countries: groupServersByCountry(
+          [group],
+          owner: group.id,
+          nodesOf: nodesOf,
+          sort: sort,
+          favoritesFirst: favoritesFirst,
+          pinned: pinned,
+          latencyOf: latencyOf,
+        ),
+      ),
+  ];
+  return (
+    sources: sources,
+    countries: const [],
+    visible: [
+      for (final source in sources)
+        for (final country in source.countries) ...country.nodes,
+    ],
+  );
+}
 
 /// [subscriptionFailures] in the interface language, and other refresh
 /// failures: the short label, and the text with [provider] in place of "The
@@ -143,22 +365,15 @@ extension _HomePages on _ElarniHomeState {
         : l10n.connectionNotChecked;
   }
 
-  List<SubscriptionGroup> _displayGroups() {
-    final groups = _subscriptions.subscriptions
-        .where(
-          (group) =>
-              _search.isEmpty ||
-              group.name.toLowerCase().contains(_search) ||
-              _displayNodes(group).isNotEmpty,
-        )
-        .toList();
-    return [
-      for (final group in groups)
-        if (widget.desktop.pinned.contains(group.id)) group,
-      for (final group in groups)
-        if (!widget.desktop.pinned.contains(group.id)) group,
-    ];
-  }
+  List<SubscriptionGroup> _displayGroups() => orderSubscriptionGroups(
+    _subscriptions.subscriptions.where(
+      (group) =>
+          _search.isEmpty ||
+          group.name.toLowerCase().contains(_search) ||
+          _displayNodes(group).isNotEmpty,
+    ),
+    widget.desktop.pinned,
+  );
 
   // State cannot change while a frame is built; a handler computes afresh.
   List<SubscriptionNode> _displayNodes(SubscriptionGroup group) =>
@@ -190,35 +405,16 @@ extension _HomePages on _ElarniHomeState {
   List<SubscriptionNode> _orderedNodes(
     SubscriptionGroup group,
     List<SubscriptionNode> nodes,
-  ) {
-    if (widget.desktop.sort != 'provider') {
-      final positions = {
-        for (var i = 0; i < group.nodes.length; i++) group.nodes[i].id: i,
-      };
-      nodes.sort((a, b) {
-        final compared = widget.desktop.sort == 'latency'
-            ? _nodeLatency(a.id).compareTo(_nodeLatency(b.id))
-            : a.name.toLowerCase().compareTo(b.name.toLowerCase());
-        return compared != 0
-            ? compared
-            : positions[a.id]!.compareTo(positions[b.id]!);
-      });
-    }
-    return widget.desktop.favoritesFirst
-        ? [
-            ...nodes.where((node) => node.favorite),
-            ...nodes.where((node) => !node.favorite),
-          ]
-        : nodes;
-  }
+  ) => orderSubscriptionNodes(
+    group,
+    nodes,
+    sort: widget.desktop.sort,
+    favoritesFirst: widget.desktop.favoritesFirst,
+    latencyOf: _nodeLatency,
+  );
 
-  int _nodeLatency(String id) {
-    final result = _pingResults[id];
-    final value = result != null && _probeFresh(result)
-        ? result.latencyMs
-        : null;
-    return value != null && value >= 0 ? value : 1 << 62;
-  }
+  int _nodeLatency(SubscriptionNode node) =>
+      serverLatencyScore(node, _pingResults, DateTime.now());
 
   String _probeDescription(PingResult result) {
     final age =
@@ -2306,50 +2502,24 @@ extension _HomePages on _ElarniHomeState {
   );
 
   /// Each country's servers in display order, and whether its group is open.
-  List<_CountryGroup> _countryGroups(SubscriptionGroup? subscription) {
-    final countries = <String, ServerLocation?>{};
-    final byCountry =
-        <String, List<({SubscriptionNode node, SubscriptionGroup group})>>{};
-    for (final group
-        in subscription == null ? _displayGroups() : [subscription]) {
-      for (final node in _displayNodes(group)) {
-        final location = ServerLocation.of(node);
-        final code = location?.code ?? 'other';
-        countries[code] = location;
-        (byCountry[code] ??= []).add((node: node, group: group));
-      }
-    }
-    final codes = countries.keys.toList()
-      ..sort((a, b) {
-        if (a == 'other') return 1;
-        if (b == 'other') return -1;
-        return countries[a]!.name.compareTo(countries[b]!.name);
-      });
-    return [
-      for (final code in codes)
-        _countryGroup(
-          '${subscription?.id ?? ''}:$code',
-          countries[code],
-          byCountry[code]!,
-        ),
-    ];
-  }
-
-  _CountryGroup _countryGroup(
-    String key,
-    ServerLocation? location,
-    List<({SubscriptionNode node, SubscriptionGroup group})> nodes,
-  ) {
-    _sortServers(nodes);
-    final selected = nodes.any((entry) => entry.node.selected);
-    return (
-      key: key,
-      location: location,
-      nodes: nodes,
-      selected: selected,
-      open: _search.isNotEmpty || !_closedGroups.contains(key),
-    );
-  }
+  List<_CountryGroup> _countryGroups(SubscriptionGroup? subscription) => [
+    for (final group in groupServersByCountry(
+      subscription == null ? _displayGroups() : [subscription],
+      owner: subscription?.id ?? '',
+      nodesOf: _displayNodes,
+      sort: widget.desktop.sort,
+      favoritesFirst: widget.desktop.favoritesFirst,
+      pinned: widget.desktop.pinned,
+      latencyOf: _nodeLatency,
+    ))
+      (
+        key: group.key,
+        location: group.location,
+        nodes: group.nodes,
+        selected: group.nodes.any((entry) => entry.node.selected),
+        open: _search.isNotEmpty || !_closedGroups.contains(group.key),
+      ),
+  ];
 
   /// The Home groups the user closed: a subscription's id, `<id>:<country>`
   /// for a country in it and `:<country>` for one in the By country list.
@@ -2373,30 +2543,13 @@ extension _HomePages on _ElarniHomeState {
   }
 
   /// Orders servers of several subscriptions as the sort menu says.
-  void _sortServers(
-    List<({SubscriptionNode node, SubscriptionGroup group})> nodes,
-  ) {
-    final positions = {
-      for (var i = 0; i < nodes.length; i++) nodes[i].node.id: i,
-    };
-    if (widget.desktop.sort != 'provider') {
-      nodes.sort((a, b) {
-        final pinned = (widget.desktop.pinned.contains(a.group.id) ? 0 : 1)
-            .compareTo(widget.desktop.pinned.contains(b.group.id) ? 0 : 1);
-        if (pinned != 0) return pinned;
-        final favorite = widget.desktop.favoritesFirst
-            ? (a.node.favorite ? 0 : 1).compareTo(b.node.favorite ? 0 : 1)
-            : 0;
-        if (favorite != 0) return favorite;
-        final compared = widget.desktop.sort == 'latency'
-            ? _nodeLatency(a.node.id).compareTo(_nodeLatency(b.node.id))
-            : a.node.name.toLowerCase().compareTo(b.node.name.toLowerCase());
-        return compared != 0
-            ? compared
-            : positions[a.node.id]!.compareTo(positions[b.node.id]!);
-      });
-    }
-  }
+  void _sortServers(List<ServerEntry> nodes) => sortServerEntries(
+    nodes,
+    sort: widget.desktop.sort,
+    favoritesFirst: widget.desktop.favoritesFirst,
+    pinned: widget.desktop.pinned,
+    latencyOf: _nodeLatency,
+  );
 
   /// The favorites of every subscription in one list: they are few and picked
   /// by name, so no subscription or country group stands between them.

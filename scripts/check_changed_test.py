@@ -131,6 +131,12 @@ class CheckChangedSelection(unittest.TestCase):
                 self.assertEqual(notes, '', path)
                 (self.root / path).unlink()
 
+    def test_shared_server_list_and_traffic_fixture_selects_flutter_swift_and_ios(self):
+        self.write('test/fixtures/server_list_and_traffic.json', '{}\n')
+        selected, notes = self.selection()
+        self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
+        self.assertEqual(notes, '')
+
     def test_apple_localization_edits_select_flutter_l10n_checks(self):
         self.write('ios/Elarni/Elarni/Localizable.xcstrings')
         selected, _ = self.selection()
