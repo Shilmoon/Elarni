@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "protocols": ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "https"],
+  "transports": ["tcp", "ws", "grpc"],
+  "securities": {
+    "vless": ["none", "tls", "reality"],
+    "vmess": ["none", "tls"],
+    "trojan": ["tls"],
+    "shadowsocks": [],
+    "socks": [],
+    "http": [],
+    "https": []
+  },
+  "flows": {
+    "vless": ["", "xtls-rprx-vision"]
+  },
+  "shadowsocksMethods": [
+    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"
+  ],
+  "fieldIds": [
+    "protocol", "name", "host", "port", "username", "password", "id", "method", "flow",
+    "transport", "path", "hostHeader", "serviceName", "security", "sni", "fingerprint", "publicKey", "shortId"
+  ],
+  "rejectionFields": [
+    "protocol", "name", "host", "port", "username", "password", "id", "method", "flow",
+    "transport", "path", "security", "sni", "publicKey", "shortId", "server", "config"
+  ],
+  "cases": [
+    {
+      "name": "accept vless tcp tls vision",
+      "draft": {"protocol": "vless", "name": " VLESS Vision ", "host": " 192.0.2.10 ", "port": " 443 ", "username": "ignored", "password": "ignored", "id": " 00000000-0000-4000-8000-000000000001 ", "method": "aes-256-gcm", "flow": "xtls-rprx-vision", "transport": "tcp", "path": "/ignored", "hostHeader": "ignored.example", "serviceName": "ignored", "security": "tls", "sni": " vless.example ", "fingerprint": " chrome ", "publicKey": "ignored", "shortId": "ab12"},
+      "fields": {"protocol": "vless", "name": "VLESS Vision", "host": "192.0.2.10", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "flow": "xtls-rprx-vision", "transport": "tcp", "security": "tls", "sni": "vless.example", "fingerprint": "chrome"},
+      "wantText": "vless://00000000-0000-4000-8000-000000000001@192.0.2.10:443?encryption=none&flow=xtls-rprx-vision&fp=chrome&security=tls&sni=vless.example&type=tcp#VLESS%20Vision"
+    },
+    {
+      "name": "accept vless tcp reality",
+      "draft": {"protocol": "vless", "name": "Reality Node", "host": "198.51.100.20", "port": "443", "id": "00000000-0000-4000-8000-000000000001", "flow": "", "transport": "tcp", "path": "/ignored", "serviceName": "ignored", "security": "reality", "sni": " reality.example ", "fingerprint": "chrome", "publicKey": " AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA ", "shortId": " ab12 "},
+      "fields": {"protocol": "vless", "name": "Reality Node", "host": "198.51.100.20", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "reality", "sni": "reality.example", "fingerprint": "chrome", "publicKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", "shortId": "ab12"},
+      "wantText": "vless://00000000-0000-4000-8000-000000000001@198.51.100.20:443?encryption=none&fp=chrome&pbk=AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA&security=reality&sid=ab12&sni=reality.example&type=tcp#Reality%20Node"
+    },
+    {
+      "name": "accept vmess ws tls",
+      "draft": {"protocol": "vmess", "name": "VMess WS", "host": "vmess.example", "port": "443", "id": "00000000-0000-4000-8000-000000000001", "flow": "xtls-rprx-vision", "transport": "ws", "path": " /ws?ed=2048 ", "hostHeader": " cdn.example ", "serviceName": "ignored", "security": "tls", "sni": "cdn.example", "fingerprint": "firefox", "publicKey": "ignored"},
+      "fields": {"protocol": "vmess", "name": "VMess WS", "host": "vmess.example", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "ws", "path": "/ws?ed=2048", "hostHeader": "cdn.example", "security": "tls", "sni": "cdn.example", "fingerprint": "firefox"},
+      "wantText": "vmess://00000000-0000-4000-8000-000000000001@vmess.example:443?fp=firefox&host=cdn.example&path=%2Fws%3Fed%3D2048&security=tls&sni=cdn.example&type=ws#VMess%20WS"
+    },
+    {
+      "name": "accept trojan grpc tls",
+      "draft": {"protocol": "trojan", "name": "Trojan gRPC", "host": "trojan.example", "port": "443", "username": "ignored", "password": " pa:ss word ", "id": "ignored", "transport": "grpc", "path": "/ignored", "hostHeader": "ignored.example", "serviceName": " grpc-svc ", "security": "tls", "sni": "trojan.example", "fingerprint": ""},
+      "fields": {"protocol": "trojan", "name": "Trojan gRPC", "host": "trojan.example", "port": 443, "password": " pa:ss word ", "transport": "grpc", "serviceName": "grpc-svc", "security": "tls", "sni": "trojan.example", "fingerprint": ""},
+      "wantText": "trojan://%20pa%3Ass%20word%20@trojan.example:443?security=tls&serviceName=grpc-svc&sni=trojan.example&type=grpc#Trojan%20gRPC"
+    },
+    {
+      "name": "accept shadowsocks",
+      "draft": {"protocol": "shadowsocks", "name": "SS Node", "host": "203.0.113.40", "port": "8388", "username": "ignored", "method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "transport": "ws", "security": "tls", "sni": "ignored.example"},
+      "fields": {"protocol": "shadowsocks", "name": "SS Node", "host": "203.0.113.40", "port": 8388, "method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA=="},
+      "wantText": "ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==@203.0.113.40:8388#SS%20Node"
+    },
+    {
+      "name": "accept socks",
+      "draft": {"protocol": "socks", "name": "SOCKS Office", "host": "192.0.2.20", "port": "1080", "username": " user ", "password": " p@ss:w/rd?#% ", "id": "ignored", "method": "aes-256-gcm", "transport": "grpc", "security": "tls"},
+      "fields": {"protocol": "socks", "name": "SOCKS Office", "host": "192.0.2.20", "port": 1080, "username": " user ", "password": " p@ss:w/rd?#% "},
+      "wantText": "socks://%20user%20:%20p%40ss%3Aw%2Frd%3F%23%25%20@192.0.2.20:1080#SOCKS%20Office"
+    },
+    {
+      "name": "accept http",
+      "draft": {"protocol": "http", "name": "HTTP Proxy", "host": " 192.0.2.30 ", "port": " 8080 ", "username": "", "password": ""},
+      "fields": {"protocol": "http", "name": "HTTP Proxy", "host": "192.0.2.30", "port": 8080, "username": "", "password": ""},
+      "wantText": "http://192.0.2.30:8080#HTTP%20Proxy"
+    },
+    {
+      "name": "accept https",
+      "draft": {"protocol": "https", "name": "HTTPS Proxy", "host": "proxy.example", "port": "8443", "username": "proxy-user", "password": "secret pass"},
+      "fields": {"protocol": "https", "name": "HTTPS Proxy", "host": "proxy.example", "port": 8443, "username": "proxy-user", "password": "secret pass"},
+      "wantText": "https://proxy-user:secret%20pass@proxy.example:8443#HTTPS%20Proxy"
+    },
+    {"name": "accept advanced single link", "text": "  vless://00000000-0000-4000-8000-000000000001@192.0.2.10:443?encryption=none&security=tls&type=tcp#One\n", "wantText": "vless://00000000-0000-4000-8000-000000000001@192.0.2.10:443?encryption=none&security=tls&type=tcp#One"},
+    {"name": "accept advanced single json object", "text": "{\"remarks\":\"Kept\",\"outbounds\":[{\"protocol\":\"socks\",\"settings\":{\"address\":\"192.0.2.10\",\"port\":1080}}]}", "wantText": "[{\"remarks\":\"Kept\",\"outbounds\":[{\"protocol\":\"socks\",\"settings\":{\"address\":\"192.0.2.10\",\"port\":1080}}]}]"},
+    {"name": "reject blank config", "text": "   ", "wantField": "config"},
+    {"name": "reject invalid config", "text": "not a server", "wantField": "config"},
+    {"name": "reject subscription url config", "text": "https://provider.example/sub", "wantField": "config"},
+    {"name": "reject multi-server config", "text": "vless://00000000-0000-4000-8000-000000000001@192.0.2.10:443?encryption=none&security=tls&type=tcp#One\nsocks://192.0.2.11:1080#Two", "wantField": "config"},
+    {"name": "reject invalid protocol", "fields": {"protocol": "wireguard", "host": "192.0.2.10", "port": 51820}, "wantField": "protocol"},
+    {"name": "reject control-char name", "fields": {"protocol": "vless", "name": "line\nbreak", "host": "192.0.2.10", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "tls"}, "wantField": "name"},
+    {"name": "reject overlong name", "fields": {"protocol": "vless", "name": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn", "host": "192.0.2.10", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "tls"}, "wantField": "name"},
+    {"name": "reject invalid host", "fields": {"protocol": "vless", "host": "proxy.invalid/feed?x", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "tls"}, "wantField": "host"},
+    {"name": "reject out-of-range port", "fields": {"protocol": "vless", "host": "192.0.2.10", "port": 65536, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "tls"}, "wantField": "port"},
+    {"name": "reject unreadable port", "draft": {"protocol": "socks", "name": "", "host": "192.0.2.20", "port": "abc", "username": "", "password": ""}, "fields": {"protocol": "socks", "name": "", "host": "192.0.2.20", "port": 0, "username": "", "password": ""}, "wantField": "port"},
+    {"name": "reject password without username", "fields": {"protocol": "socks", "host": "192.0.2.20", "port": 1080, "username": "", "password": "secret"}, "wantField": "username"},
+    {"name": "reject missing password", "draft": {"protocol": "trojan", "name": "", "host": "trojan.example", "port": "443", "password": "", "transport": "tcp", "security": "tls", "sni": "", "fingerprint": ""}, "fields": {"protocol": "trojan", "name": "", "host": "trojan.example", "port": 443, "password": "", "transport": "tcp", "security": "tls", "sni": "", "fingerprint": ""}, "wantField": "password"},
+    {"name": "reject control-char password", "fields": {"protocol": "shadowsocks", "host": "203.0.113.40", "port": 8388, "method": "aes-256-gcm", "password": "bad\npass"}, "wantField": "password"},
+    {"name": "reject blank id", "fields": {"protocol": "vless", "host": "192.0.2.10", "port": 443, "id": " ", "transport": "tcp", "security": "tls"}, "wantField": "id"},
+    {"name": "reject whitespace id", "draft": {"protocol": "vmess", "name": "", "host": "vmess.example", "port": "443", "id": "00000000 0000", "transport": "tcp", "security": "tls", "sni": "", "fingerprint": ""}, "fields": {"protocol": "vmess", "name": "", "host": "vmess.example", "port": 443, "id": "00000000 0000", "transport": "tcp", "security": "tls", "sni": "", "fingerprint": ""}, "wantField": "id"},
+    {"name": "reject unknown method", "fields": {"protocol": "shadowsocks", "host": "203.0.113.40", "port": 8388, "method": "rc4-md5", "password": "secret"}, "wantField": "method"},
+    {"name": "reject vision flow over ws", "fields": {"protocol": "vless", "host": "192.0.2.10", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "flow": "xtls-rprx-vision", "transport": "ws", "security": "tls"}, "wantField": "flow"},
+    {"name": "reject vision flow without tls", "fields": {"protocol": "vless", "host": "192.0.2.10", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "flow": "xtls-rprx-vision", "transport": "tcp", "security": "none"}, "wantField": "flow"},
+    {"name": "reject unknown transport", "fields": {"protocol": "vless", "host": "192.0.2.10", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "kcp", "security": "tls"}, "wantField": "transport"},
+    {"name": "reject disallowed transport", "fields": {"protocol": "socks", "host": "192.0.2.20", "port": 1080, "transport": "ws"}, "wantField": "transport"},
+    {"name": "reject ws path without leading slash", "draft": {"protocol": "vless", "name": "", "host": "192.0.2.10", "port": "443", "id": "00000000-0000-4000-8000-000000000001", "transport": "ws", "path": "ws", "hostHeader": "", "security": "tls", "sni": "", "fingerprint": ""}, "fields": {"protocol": "vless", "name": "", "host": "192.0.2.10", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "ws", "path": "ws", "hostHeader": "", "security": "tls", "sni": "", "fingerprint": ""}, "wantField": "path"},
+    {"name": "reject disallowed security", "fields": {"protocol": "trojan", "host": "trojan.example", "port": 443, "password": "secret", "transport": "tcp", "security": "none"}, "wantField": "security"},
+    {"name": "reject missing reality sni", "fields": {"protocol": "vless", "host": "198.51.100.20", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "reality", "publicKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"}, "wantField": "sni"},
+    {"name": "reject missing reality publicKey", "fields": {"protocol": "vless", "host": "198.51.100.20", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "reality", "sni": "reality.example"}, "wantField": "publicKey"},
+    {"name": "reject invalid reality shortId", "fields": {"protocol": "vless", "host": "198.51.100.20", "port": 443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "reality", "sni": "reality.example", "publicKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA", "shortId": "xyz"}, "wantField": "shortId"},
+    {"name": "reject unusable unencrypted public vless server", "draft": {"protocol": "vless", "name": "Plain", "host": "198.51.100.10", "port": "8443", "id": "00000000-0000-4000-8000-000000000001", "flow": "", "transport": "tcp", "security": "none", "sni": "ignored.example", "fingerprint": "chrome", "publicKey": "ignored", "shortId": "ab12"}, "fields": {"protocol": "vless", "name": "Plain", "host": "198.51.100.10", "port": 8443, "id": "00000000-0000-4000-8000-000000000001", "transport": "tcp", "security": "none"}, "wantField": "server"}
+  ]
+}
