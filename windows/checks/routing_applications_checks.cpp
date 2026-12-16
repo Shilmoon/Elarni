@@ -11,6 +11,7 @@
 #include <thread>
 #include <flutter/method_result_functions.h>
 #include "../runner/utils.h"
+#include "../../native/shared/version_folder_fixture_json.h"
 
 static std::atomic<int> icon_calls{0};
 static std::atomic<DWORD> icon_thread{0};
@@ -117,110 +118,7 @@ bool MakeShortcut(const std::wstring& shortcut, const std::wstring& target) {
       SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(shortcut.c_str(), TRUE));
 }
 
-struct FixtureJson {
-  enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
-  Kind kind = Kind::kNull;
-  bool flag = false;
-  std::string text;
-  std::vector<FixtureJson> items;
-  std::map<std::string, FixtureJson> fields;
-};
-
-void SkipFixtureSpace(const std::string& s, size_t& i) {
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
-}
-
-bool ParseFixtureString(const std::string& s, size_t& i, std::string& out) {
-  if (i >= s.size() || s[i] != '"') return false;
-  ++i;
-  out.clear();
-  while (i < s.size()) {
-    const char c = s[i++];
-    if (c == '"') return true;
-    if (c != '\\') { out.push_back(c); continue; }
-    if (i >= s.size()) return false;
-    const char esc = s[i++];
-    if (esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
-    else if (esc == 'b') out.push_back('\b');
-    else if (esc == 'f') out.push_back('\f');
-    else if (esc == 'n') out.push_back('\n');
-    else if (esc == 'r') out.push_back('\r');
-    else if (esc == 't') out.push_back('\t');
-    else if (esc == 'u' && i + 4 <= s.size()) {
-      unsigned cp = 0;
-      for (int k = 0; k < 4; ++k) {
-        const char h = s[i++];
-        cp <<= 4;
-        if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
-        else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
-        else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
-        else return false;
-      }
-      if (cp < 0x80) out.push_back(static_cast<char>(cp));
-      else if (cp < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-      } else {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-      }
-    } else return false;
-  }
-  return false;
-}
-
-bool ParseFixtureJson(const std::string& s, size_t& i, FixtureJson& out) {
-  SkipFixtureSpace(s, i);
-  if (i >= s.size()) return false;
-  out = FixtureJson{};
-  if (s[i] == '"') { out.kind = FixtureJson::Kind::kString; return ParseFixtureString(s, i, out.text); }
-  if (s[i] == '[') {
-    out.kind = FixtureJson::Kind::kArray;
-    ++i;
-    SkipFixtureSpace(s, i);
-    if (i < s.size() && s[i] == ']') { ++i; return true; }
-    for (;;) {
-      FixtureJson item;
-      if (!ParseFixtureJson(s, i, item)) return false;
-      out.items.push_back(std::move(item));
-      SkipFixtureSpace(s, i);
-      if (i < s.size() && s[i] == ']') { ++i; return true; }
-      if (i >= s.size() || s[i++] != ',') return false;
-    }
-  }
-  if (s[i] == '{') {
-    out.kind = FixtureJson::Kind::kObject;
-    ++i;
-    SkipFixtureSpace(s, i);
-    if (i < s.size() && s[i] == '}') { ++i; return true; }
-    for (;;) {
-      SkipFixtureSpace(s, i);
-      std::string key;
-      if (!ParseFixtureString(s, i, key)) return false;
-      SkipFixtureSpace(s, i);
-      if (i >= s.size() || s[i++] != ':') return false;
-      FixtureJson value;
-      if (!ParseFixtureJson(s, i, value)) return false;
-      out.fields[std::move(key)] = std::move(value);
-      SkipFixtureSpace(s, i);
-      if (i < s.size() && s[i] == '}') { ++i; return true; }
-      if (i >= s.size() || s[i++] != ',') return false;
-    }
-  }
-  if (s.compare(i, 4, "true") == 0) { out.kind = FixtureJson::Kind::kBool; out.flag = true; i += 4; return true; }
-  if (s.compare(i, 5, "false") == 0) { out.kind = FixtureJson::Kind::kBool; out.flag = false; i += 5; return true; }
-  if (s.compare(i, 4, "null") == 0) { out.kind = FixtureJson::Kind::kNull; i += 4; return true; }
-  if (s[i] == '-' || (s[i] >= '0' && s[i] <= '9')) {
-    out.kind = FixtureJson::Kind::kNumber;
-    const size_t start = i;
-    while (i < s.size() && (s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' || s[i] == 'E' ||
-           (s[i] >= '0' && s[i] <= '9'))) ++i;
-    out.text = s.substr(start, i - start);
-    return true;
-  }
-  return false;
-}
+using elarni::test_fixture::FixtureJson;
 
 std::string ReadFixtureFile(const std::wstring& path) {
   const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -252,7 +150,7 @@ void ReplayVersionFolderFixture() {
   Require(!raw.empty(), "version_folder_cases.json fixture missing");
   size_t pos = 0;
   FixtureJson root;
-  Require(ParseFixtureJson(raw, pos, root) && root.kind == FixtureJson::Kind::kObject,
+  Require(elarni::test_fixture::Parse(raw, pos, root) && root.kind == FixtureJson::Kind::kObject,
       "version_folder_cases.json failed to parse");
   const auto& name_cases = root.fields.at("versionNameCases").items;
   Require(name_cases.size() >= 20, "version_folder_cases.json has fewer than 20 versionNameCases");
@@ -392,10 +290,12 @@ int main() {
     // version folder with each update, beside the previous one. A version folder matches the folder of
     // versions only when that folder holds nothing else.
     const auto versions = std::wstring(squirrel_temp) + L"elarni-versions-check-" + std::to_wstring(GetCurrentProcessId());
-    const auto claude = versions + L"\\claude-code", node = versions + L"\\node", mixed = versions + L"\\Mixed";
+    const auto claude = versions + L"\\claude-code", node = versions + L"\\node", mixed = versions + L"\\Mixed",
+        nested = versions + L"\\nested";
     const std::wstring version_folders[] = {versions, claude, claude + L"\\2.1.309", claude + L"\\2.1.309\\9078b9c1d466",
         claude + L"\\2.1.317", claude + L"\\2.1.317\\a33aa5518497", node, node + L"\\22.1.0", mixed, mixed + L"\\1.0",
-        mixed + L"\\plugins"};
+        mixed + L"\\plugins", nested, nested + L"\\1.0", nested + L"\\1.1", nested + L"\\1.0\\2.0",
+        nested + L"\\1.0\\plugins"};
     const std::wstring version_files[] = {claude + L"\\2.1.309\\9078b9c1d466\\claude.exe",
         claude + L"\\2.1.317\\a33aa5518497\\claude.exe", node + L"\\22.1.0\\node.exe", mixed + L"\\1.0\\tool.exe"};
     created = true;
@@ -409,6 +309,9 @@ int main() {
     for (size_t index = 0; index < std::size(version_files); ++index) version_rules[index] = ExecutableRule(version_files[index]);
     // A rule saved for a version that an update already removed.
     const auto stale = UpdateProofRule(claude + L"\\2.1.300\\0f1e2d3c4b5a\\claude.exe");
+    // A saved folder rule ending in a separator must check its own folder first and never bypass a mixed parent.
+    const auto nested_mixed_folder = UpdateProofRule(nested + L"\\1.0\\2.0\\");
+    const auto nested_clean_folder = UpdateProofRule(nested + L"\\1.0\\");
     // "Add to list" of a connection asks for one program's rule, off the window thread.
     auto rules_lookup = std::make_shared<RoutingApplicationLookup>();
     Reply versioned, exact;
@@ -430,6 +333,8 @@ int main() {
     Require(version_rules[2] == version_expected[2], "an executable in a version folder did not match its folder of versions");
     Require(version_rules[3] == version_expected[3], "a version folder beside other folders widened the rule");
     Require(stale == claude + L"\\", "a rule saved for a removed version was not offered the folder of versions");
+    Require(nested_mixed_folder.empty(), "a saved folder rule bypassed a mixed parent directory");
+    Require(nested_clean_folder == nested + L"\\", "a saved folder rule in a clean version directory did not widen");
     ReplayVersionFolderFixture();
     std::puts("PASS apps in version folders, such as Claude Code, match every version");
     const auto* offered = std::get_if<std::string>(&versioned.value);

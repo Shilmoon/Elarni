@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 HEADER = ROOT / 'native/shared/version_folder.h'
+FIXTURE_JSON_HEADER = ROOT / 'native/shared/version_folder_fixture_json.h'
 FIXTURE = ROOT / 'native/elarni-domain/tests/fixtures/version_folder_cases.json'
 
 
@@ -51,8 +52,11 @@ def cpp_wide_literal(text):
 def build_harness_source(fixture):
     lines = [
         f'#include "{HEADER.as_posix()}"',
+        f'#include "{FIXTURE_JSON_HEADER.as_posix()}"',
         '#include <cstdlib>',
+        '#include <fstream>',
         '#include <iostream>',
+        '#include <sstream>',
         '#include <string>',
         '#include <vector>',
         '',
@@ -123,6 +127,15 @@ def build_harness_source(fixture):
             f'{has_entries}, std::vector<std::wstring>{{{wide_entries}}}, '
             f'{cpp_wide_literal(expected_root)}, {cpp_wide_literal(expected_folder)});'
         )
+    lines.append(
+        f'  std::ifstream in({cpp_narrow_literal(FIXTURE.as_posix())});'
+        ' std::ostringstream ss; ss << in.rdbuf(); std::string raw = ss.str();'
+        ' std::size_t pos = 0; elarni::test_fixture::FixtureJson parsed;'
+        ' if (!elarni::test_fixture::Parse(raw, pos, parsed) ||'
+        '     parsed.kind != elarni::test_fixture::FixtureJson::Kind::kObject ||'
+        '     parsed.fields.at("folderRuleCases").items.size() < 40) {'
+        ' std::cerr << "FAIL shared FixtureJson parser\\n"; return 1; }'
+    )
     lines.append('  return 0;')
     lines.append('}')
     return '\n'.join(lines) + '\n'

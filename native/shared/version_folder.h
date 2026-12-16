@@ -90,7 +90,10 @@ std::basic_string<Char> CandidateRoot(const std::basic_string<Char>& path, const
   while (end > prefix_len && IsSeparator(path[end - 1], options.windows_style)) --end;
   if (end <= prefix_len) return {};
 
-  if (!options.include_leaf) {
+  // A Windows saved folder rule ending in a separator (for example C:\a\b\1.0\2.0\) already
+  // names a directory rather than an executable file, so its last folder must be checked first.
+  const bool ended_with_sep = end < path.size();
+  if (!options.include_leaf && !(options.windows_style && ended_with_sep)) {
     while (end > prefix_len && !IsSeparator(path[end - 1], options.windows_style)) --end;
     while (end > prefix_len && IsSeparator(path[end - 1], options.windows_style)) --end;
     if (end <= prefix_len) return {};

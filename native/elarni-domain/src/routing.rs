@@ -1235,7 +1235,10 @@ pub fn version_folder_candidate_root(
         return None;
     }
 
-    if !include_leaf {
+    // A Windows saved folder rule ending in a separator (for example C:\a\b\1.0\2.0\) already
+    // names a directory rather than an executable file, so its last folder must be checked first.
+    let ended_with_sep = end < bytes.len();
+    if !include_leaf && !(windows_style && ended_with_sep) {
         while end > prefix_len && !is_version_folder_separator(bytes[end - 1], windows_style) {
             end -= 1;
         }

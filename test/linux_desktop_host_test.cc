@@ -89,110 +89,7 @@ static int autostart_after_upgrade(const std::string& installed) {
   return exec == desktop_exec(installed) ? 0 : 1;
 }
 
-struct FixtureJson {
-  enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
-  Kind kind = Kind::kNull;
-  bool flag = false;
-  std::string text;
-  std::vector<FixtureJson> items;
-  std::map<std::string, FixtureJson> fields;
-};
-
-static void skip_fixture_space(const std::string& s, size_t& i) {
-  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
-}
-
-static bool parse_fixture_string(const std::string& s, size_t& i, std::string& out) {
-  if (i >= s.size() || s[i] != '"') return false;
-  ++i;
-  out.clear();
-  while (i < s.size()) {
-    const char c = s[i++];
-    if (c == '"') return true;
-    if (c != '\\') { out.push_back(c); continue; }
-    if (i >= s.size()) return false;
-    const char esc = s[i++];
-    if (esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
-    else if (esc == 'b') out.push_back('\b');
-    else if (esc == 'f') out.push_back('\f');
-    else if (esc == 'n') out.push_back('\n');
-    else if (esc == 'r') out.push_back('\r');
-    else if (esc == 't') out.push_back('\t');
-    else if (esc == 'u' && i + 4 <= s.size()) {
-      unsigned cp = 0;
-      for (int k = 0; k < 4; ++k) {
-        const char h = s[i++];
-        cp <<= 4;
-        if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
-        else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
-        else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
-        else return false;
-      }
-      if (cp < 0x80) out.push_back(static_cast<char>(cp));
-      else if (cp < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-      } else {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-      }
-    } else return false;
-  }
-  return false;
-}
-
-static bool parse_fixture_json(const std::string& s, size_t& i, FixtureJson& out) {
-  skip_fixture_space(s, i);
-  if (i >= s.size()) return false;
-  out = FixtureJson{};
-  if (s[i] == '"') { out.kind = FixtureJson::Kind::kString; return parse_fixture_string(s, i, out.text); }
-  if (s[i] == '[') {
-    out.kind = FixtureJson::Kind::kArray;
-    ++i;
-    skip_fixture_space(s, i);
-    if (i < s.size() && s[i] == ']') { ++i; return true; }
-    for (;;) {
-      FixtureJson item;
-      if (!parse_fixture_json(s, i, item)) return false;
-      out.items.push_back(std::move(item));
-      skip_fixture_space(s, i);
-      if (i < s.size() && s[i] == ']') { ++i; return true; }
-      if (i >= s.size() || s[i++] != ',') return false;
-    }
-  }
-  if (s[i] == '{') {
-    out.kind = FixtureJson::Kind::kObject;
-    ++i;
-    skip_fixture_space(s, i);
-    if (i < s.size() && s[i] == '}') { ++i; return true; }
-    for (;;) {
-      skip_fixture_space(s, i);
-      std::string key;
-      if (!parse_fixture_string(s, i, key)) return false;
-      skip_fixture_space(s, i);
-      if (i >= s.size() || s[i++] != ':') return false;
-      FixtureJson value;
-      if (!parse_fixture_json(s, i, value)) return false;
-      out.fields[std::move(key)] = std::move(value);
-      skip_fixture_space(s, i);
-      if (i < s.size() && s[i] == '}') { ++i; return true; }
-      if (i >= s.size() || s[i++] != ',') return false;
-    }
-  }
-  if (s.compare(i, 4, "true") == 0) { out.kind = FixtureJson::Kind::kBool; out.flag = true; i += 4; return true; }
-  if (s.compare(i, 5, "false") == 0) { out.kind = FixtureJson::Kind::kBool; out.flag = false; i += 5; return true; }
-  if (s.compare(i, 4, "null") == 0) { out.kind = FixtureJson::Kind::kNull; i += 4; return true; }
-  if (s[i] == '-' || (s[i] >= '0' && s[i] <= '9')) {
-    out.kind = FixtureJson::Kind::kNumber;
-    const size_t start = i;
-    while (i < s.size() && (s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' || s[i] == 'E' ||
-           (s[i] >= '0' && s[i] <= '9'))) ++i;
-    out.text = s.substr(start, i - start);
-    return true;
-  }
-  return false;
-}
+#include "../native/shared/version_folder_fixture_json.h"
 
 static void replay_version_folder_fixture() {
   const std::string relative = "native/elarni-domain/tests/fixtures/version_folder_cases.json";
@@ -208,8 +105,8 @@ static void replay_version_folder_fixture() {
   }
   std::string raw(contents, length);
   size_t pos = 0;
-  FixtureJson root;
-  assert(parse_fixture_json(raw, pos, root) && root.kind == FixtureJson::Kind::kObject);
+  elarni::test_fixture::FixtureJson root;
+  assert(elarni::test_fixture::Parse(raw, pos, root) && root.kind == elarni::test_fixture::FixtureJson::Kind::kObject);
   const auto& name_cases = root.fields.at("versionNameCases").items;
   assert(name_cases.size() >= 20);
   for (const auto& entry : name_cases) {
