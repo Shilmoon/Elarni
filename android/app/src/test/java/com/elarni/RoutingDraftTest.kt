@@ -452,10 +452,18 @@ class RoutingDraftTest {
         assertEquals("invalid_input", assertThrows(AppFailure::class.java) { draft.compose(strict = true) }.code)
         assertEquals(before, v2.toString())
         assertEquals(AddSystemNamesResult.Rejected(DnsProblem.Unsupported), draft.addSystemNames("one.lan"))
-        // Encoded/decoded draft preserves unsupported state.
+        // Encoded/decoded draft preserves unsupported state, and the editor maps it to a dedicated unsupported-version message.
         val restored = RoutingDraft.decode(draft.encode(), domain = replay)
         assertTrue(restored.dns.unsupported)
         assertEquals(DnsProblem.Unsupported, restored.dnsProblem())
+        assertEquals(R.string.dns_lookups_unsupported, dnsProblemStringRes(DnsProblem.Unsupported))
+        assertTrue(R.string.dns_lookups_unsupported != R.string.check_the_entered_value_and_try_again)
+        val saveRejected = DnsEditorBoundary.save(restored)
+        assertEquals(DnsEditorBoundary.SaveResult.Rejected(DnsProblem.Unsupported), saveRejected)
+        val enXml = DnsReplayFixture.locateFixture("android/app/src/main/res/values/strings.xml").readText()
+        val ruXml = DnsReplayFixture.locateFixture("android/app/src/main/res/values-ru/strings.xml").readText()
+        assertTrue(enXml.contains("""name="dns_lookups_unsupported">"""))
+        assertTrue(ruXml.contains("""name="dns_lookups_unsupported">"""))
     }
 
     @Test fun encodeDecodeRemainsBackwardCompatibleWithLegacySavedDrafts() {
@@ -592,5 +600,40 @@ class RoutingDraftTest {
         val after = RoutingDraft.load(before, domain = replay).sources(emptyList()).compose()
         val removed = RoutingChanges.describe(before, after, domain = failing).single { it.kind == ChangeKind.Removed && it.from == "dns" }
         assertEquals("invalid_input", assertThrows(AppFailure::class.java) { removed.revert() }.code)
+    }
+
+    @Test fun editorBoundaryHandlesTransportFailuresWithoutCrashingOrSaving() {
+        val original = JSONObject(profile)
+        val snapshot = original.toString()
+
+        // 1. Failing dnsDraft on open/decode/baseline preserves the original profile and blocks Save.
+        val alwaysFailing: (String, JSONObject) -> JSONObject = { _, _ -> throw AppFailure("invalid_input") }
+        val failedOpen = DnsEditorBoundary.open(original, domain = alwaysFailing)
+        assertTrue(failedOpen.transportFailed)
+        val roundTripped = DnsEditorBoundary.decode(failedOpen.encode(), original, domain = alwaysFailing)
+        assertTrue(roundTripped.transportFailed)
+        val failedBaseline = DnsEditorBoundary.baseline(original, domain = alwaysFailing)
+        assertEquals("Home", failedBaseline.string("Name"))
+        val failedOpenPreview = DnsEditorBoundary.preview(roundTripped)
+        assertTrue(failedOpenPreview.transportFailed)
+        assertTrue(DnsEditorBoundary.save(roundTripped) is DnsEditorBoundary.SaveResult.Rejected)
+
+        // 2. Succeeding dnsDraft with failing dnsCompose (e.g. RESPONSE_TOO_LARGE on an imported profile
+        //    or after switching DoU -> DoH) preserves the draft rows, surfaces an error, and prevents Save.
+        val composeFailing: (String, JSONObject) -> JSONObject = { op, payload ->
+            if (op == "dnsCompose") throw AppFailure("invalid_input") else replay(op, payload)
+        }
+        val opened = DnsEditorBoundary.open(original, domain = composeFailing)
+        assertFalse(opened.transportFailed)
+        val edited = opened.dnsRow(1) { it.copy(type = "DoH", url = "https://oversized.example/dns-query") }
+        val preview = DnsEditorBoundary.preview(edited)
+        assertTrue(preview.transportFailed)
+        assertEquals(2, preview.rows.size)
+        assertEquals("DoH", preview.rows[1].type)
+        assertEquals("https://oversized.example/dns-query", preview.rows[1].url)
+        assertNull(DnsEditorBoundary.mutate(edited) { it.moveDnsRow(1, -1) })
+        assertNull(DnsEditorBoundary.load(original, edited, domain = alwaysFailing))
+        assertTrue(DnsEditorBoundary.save(edited) is DnsEditorBoundary.SaveResult.Rejected)
+        assertEquals(snapshot, original.toString())
     }
 }
