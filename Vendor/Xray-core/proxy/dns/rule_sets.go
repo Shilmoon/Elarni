@@ -400,6 +400,16 @@ type upstreamKey struct {
 	dest net.Destination
 }
 
+// pendingQuery tracks an in-flight forwarded DNS query so asynchronous upstream failures can
+// synthesize controlled SERVFAIL replies for protected queries without duplicating answered ones.
+type pendingQuery struct {
+	id        uint16
+	qType     dnsmessage.Type
+	domain    string
+	protected bool
+	expires   time.Time
+}
+
 // upstream is one connection to a resolver that queries are sent on to.
 type upstream struct {
 	key    upstreamKey
@@ -408,7 +418,7 @@ type upstream struct {
 	cancel context.CancelFunc
 
 	mu          sync.Mutex
-	pending     map[uint16]time.Time
+	pending     map[uint16]pendingQuery
 	limits      map[uint16]int
 	retired     bool
 	closed      bool
@@ -417,8 +427,8 @@ type upstream struct {
 }
 
 func (u *upstream) prunePendingLocked(now time.Time) {
-	for id, expires := range u.pending {
-		if !now.Before(expires) {
+	for id, q := range u.pending {
+		if !now.Before(q.expires) {
 			delete(u.pending, id)
 			delete(u.limits, id)
 		}
@@ -426,10 +436,14 @@ func (u *upstream) prunePendingLocked(now time.Time) {
 }
 
 func (u *upstream) noteQuery(id uint16) {
-	u.noteQueryLimit(id, 0)
+	u.noteQueryMeta(id, 0, 0, "", false)
 }
 
 func (u *upstream) noteQueryLimit(id uint16, limit int) {
+	u.noteQueryMeta(id, limit, 0, "", false)
+}
+
+func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, domain string, protected bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.closed {
@@ -438,7 +452,7 @@ func (u *upstream) noteQueryLimit(id uint16, limit int) {
 	now := scopedNow()
 	u.prunePendingLocked(now)
 	if u.pending == nil {
-		u.pending = make(map[uint16]time.Time)
+		u.pending = make(map[uint16]pendingQuery)
 	}
 	if len(u.pending) >= 256 {
 		for oldID := range u.pending {
@@ -449,7 +463,13 @@ func (u *upstream) noteQueryLimit(id uint16, limit int) {
 			}
 		}
 	}
-	u.pending[id] = now.Add(scopedQueryTimeout)
+	u.pending[id] = pendingQuery{
+		id:        id,
+		qType:     qType,
+		domain:    domain,
+		protected: protected,
+		expires:   now.Add(scopedQueryTimeout),
+	}
 	if limit > 0 {
 		if u.limits == nil {
 			u.limits = make(map[uint16]int)
@@ -501,13 +521,30 @@ func (u *upstream) retire(grace time.Duration) {
 }
 
 func (u *upstream) close() {
+	u.closeInternal(false)
+}
+
+func (u *upstream) failClose() []pendingQuery {
+	return u.closeInternal(true)
+}
+
+func (u *upstream) closeInternal(collectProtected bool) []pendingQuery {
 	u.mu.Lock()
 	if u.closed {
 		u.mu.Unlock()
-		return
+		return nil
 	}
 	u.closed = true
 	u.retired = true
+	var pending []pendingQuery
+	if collectProtected && len(u.pending) > 0 {
+		u.prunePendingLocked(scopedNow())
+		for _, q := range u.pending {
+			if q.protected && q.domain != "" {
+				pending = append(pending, q)
+			}
+		}
+	}
 	timer := u.retireTimer
 	u.retireTimer = nil
 	onClose := u.onClose
@@ -525,20 +562,24 @@ func (u *upstream) close() {
 	if onClose != nil {
 		onClose()
 	}
+	return pending
 }
 
 // upstreams are the connections one connection of an app's resolver has open to resolvers,
 // keyed by compact F5 routing.DNSContextKey + destination so switching one policy group retires
 // only that group's upstream with a bounded drain deadline and never evicts unrelated owners.
 type upstreams struct {
-	target     net.Destination
-	srcNetwork net.Network
-	dialer     internet.Dialer
-	// replies gives the reply read from an upstream to the app; ended is told the error that ended
-	// the reading of a sole non-policy upstream.
-	replies func(*buf.Buffer) error
-	ended   func(error)
-	limit   int
+	target      net.Destination
+	srcNetwork  net.Network
+	dialer      internet.Dialer
+	hasPolicies bool
+	// replies gives the reply read from an upstream to the app; failReply synthesizes a
+	// controlled SERVFAIL when a protected upstream fails asynchronously; ended is told the error
+	// that ended the reading of a sole non-policy upstream.
+	replies   func(*buf.Buffer) error
+	failReply func(pendingQuery)
+	ended     func(error)
+	limit     int
 
 	mu            sync.Mutex
 	open          map[upstreamKey]*upstream
@@ -723,6 +764,21 @@ func (u *upstreams) drop(up *upstream) {
 	if up == nil {
 		return
 	}
+	u.detach(up)
+	up.close()
+}
+
+// failDrop removes up from active/retiring tracking, closes it, and returns any still-pending
+// protected queries so the caller can emit controlled SERVFAIL replies without duplicates.
+func (u *upstreams) failDrop(up *upstream) []pendingQuery {
+	if up == nil {
+		return nil
+	}
+	u.detach(up)
+	return up.failClose()
+}
+
+func (u *upstreams) detach(up *upstream) {
 	u.mu.Lock()
 	if u.open[up.key] == up {
 		delete(u.open, up.key)
@@ -734,11 +790,11 @@ func (u *upstreams) drop(up *upstream) {
 	delete(u.retiring, up)
 	u.retiringOrder = slices.DeleteFunc(u.retiringOrder, func(other *upstream) bool { return other == up })
 	u.mu.Unlock()
-	up.close()
 }
 
 // read gives the app what up answers. A sole non-policy upstream ends the app link on error as
-// before; a retired upstream or one sharing the link with other owners closes only itself.
+// before; a retired upstream or one sharing the link with other owners closes only itself and
+// synthesizes controlled SERVFAIL replies for still-pending protected queries on upstream failure.
 func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.MessageReader) {
 	// The reader takes its 64 KiB scratch on the first read, and most flows are answered here and never dial.
 	if _, open := <-up.conn.connReady; !open {
@@ -746,8 +802,9 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 	}
 	truncateForUDP := u.srcNetwork != net.Network_TCP && key.dest.Network == net.Network_TCP
 	for {
-		b, err := reader.ReadMessage()
-		if err == nil {
+		b, readErr := reader.ReadMessage()
+		var writeErr error
+		if readErr == nil {
 			var respID uint16
 			hasID := b.Len() >= 2
 			if hasID {
@@ -770,15 +827,16 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 					b = truncated
 				}
 			}
-			err = u.replies(b)
-			if err == nil && hasID {
+			if hasID {
 				up.doneQuery(respID)
 			}
+			writeErr = u.replies(b)
 		}
-		if err != nil {
+		if readErr != nil || writeErr != nil {
 			u.mu.Lock()
+			linkClosed := u.closed
 			active := !u.closed && u.open[key] == up
-			soleNonPolicy := active && len(u.open) == 1 && !key.ctx.PinEgress()
+			soleNonPolicy := active && len(u.open) == 1 && !key.ctx.PinEgress() && !u.hasPolicies
 			if active && !soleNonPolicy {
 				delete(u.open, key)
 				slot := upstreamSlotOf(key.ctx)
@@ -786,9 +844,22 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 					delete(u.bySlot, slot)
 				}
 			}
+			delete(u.retiring, up)
+			u.retiringOrder = slices.DeleteFunc(u.retiringOrder, func(other *upstream) bool { return other == up })
 			u.mu.Unlock()
 			if soleNonPolicy {
-				u.ended(err)
+				if readErr != nil {
+					u.ended(readErr)
+				} else {
+					u.ended(writeErr)
+				}
+			} else if readErr != nil && !linkClosed {
+				pending := up.failClose()
+				if u.failReply != nil {
+					for _, q := range pending {
+						u.failReply(q)
+					}
+				}
 			} else {
 				up.close()
 			}

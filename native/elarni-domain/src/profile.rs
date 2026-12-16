@@ -1956,6 +1956,11 @@ fn compile_tunnel_internal(
     }
     let mut rules = Vec::new();
     let mut has_dns_bootstrap = false;
+    let owned_has_forward_target = owned["dns"]["servers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|server| crate::compiler::dns_forward_target(server).is_some());
     // Keep DNS interception, explicit DoH bootstrap routing, and remote plain-IP DNS pinning
     // from the owned configuration, binding remote DNS directly to the effective proxy outbound
     // (or failover balancer) so provider DIRECT / MATCH,DIRECT rules cannot leak DNS.
@@ -1978,6 +1983,15 @@ fn compile_tunnel_internal(
             && rule["inboundTag"] == json!(["elarni-dns-client"])
             && let Some(ref target) = dns_proxy
         {
+            // In policy v2, never carry over legacy v1's synthetic 1.1.1.1:53 fallback pin
+            // when no configured plain/TCP forwarding IP exists (e.g., named DoH only).
+            if routes_v2.is_some()
+                && !owned_has_forward_target
+                && rule["port"] == 53
+                && rule["ip"] == json!(["1.1.1.1"])
+            {
+                continue;
+            }
             let mut rule = rule.clone();
             rename_owned_refs(&mut rule, &prefix);
             target.apply_to_rule(&mut rule);
@@ -2052,6 +2066,15 @@ fn compile_tunnel_internal(
         if !dns.is_object() {
             return Err(CompileError::InvalidDns);
         }
+        if routes_v2.is_some() {
+            let servers = dns
+                .get("servers")
+                .and_then(Value::as_array)
+                .ok_or(CompileError::InvalidDns)?;
+            for server in servers {
+                crate::compiler::validate_dns_server_entry(server, true)?;
+            }
+        }
         owned["dns"] = dns.clone();
         // A provider DNS without a tag takes the tag of Elarni's compiled DNS client: the two
         // then forward their lookups alike, so a server under either stands in for one under
@@ -2065,30 +2088,52 @@ fn compile_tunnel_internal(
         let (forwarder, forward) = (format!("{prefix}dns"), format!("{prefix}dns-forward"));
         for outbound in &mut helper_outbounds {
             if outbound["tag"] == forwarder.as_str() {
-                outbound["settings"] = crate::compiler::dns_forward_settings(
-                    &dns["servers"],
-                    owned_runtime.preferred_ip,
-                );
+                outbound["settings"] = if routes_v2.is_some() {
+                    crate::compiler::dns_forward_settings_v2(
+                        &dns["servers"],
+                        effective_preferred_ip,
+                        dns_proxy_is_http,
+                    )
+                } else {
+                    crate::compiler::dns_forward_settings(
+                        &dns["servers"],
+                        owned_runtime.preferred_ip,
+                    )
+                };
             } else if outbound["tag"] == forward.as_str() {
                 outbound["settings"]["inboundTag"] = dns_tag.clone();
             }
         }
-    } else if let Some(dns) = provider_dns {
-        // Provider hosts may be the only address of its own servers, whichever DNS
-        // replaces the provider's; the app's and routing profile's hosts still win.
-        let hosts = dns
-            .as_object()
-            .ok_or(CompileError::InvalidDns)?
-            .get("hosts");
-        if let Some(hosts) = hosts.filter(|hosts| !hosts.is_null()) {
-            if !owned["dns"]["hosts"].is_object() {
-                owned["dns"]["hosts"] = json!({});
+    } else {
+        if routes_v2.is_some() {
+            let forwarder = format!("{prefix}dns");
+            for outbound in &mut helper_outbounds {
+                if outbound["tag"] == forwarder.as_str() {
+                    outbound["settings"] = crate::compiler::dns_forward_settings_v2(
+                        &owned["dns"]["servers"],
+                        effective_preferred_ip,
+                        dns_proxy_is_http,
+                    );
+                }
             }
-            let owned_hosts = owned["dns"]["hosts"].as_object_mut().unwrap();
-            for (name, address) in hosts.as_object().ok_or(CompileError::InvalidDns)? {
-                owned_hosts
-                    .entry(name.clone())
-                    .or_insert_with(|| address.clone());
+        }
+        if let Some(dns) = provider_dns {
+            // Provider hosts may be the only address of its own servers, whichever DNS
+            // replaces the provider's; the app's and routing profile's hosts still win.
+            let hosts = dns
+                .as_object()
+                .ok_or(CompileError::InvalidDns)?
+                .get("hosts");
+            if let Some(hosts) = hosts.filter(|hosts| !hosts.is_null()) {
+                if !owned["dns"]["hosts"].is_object() {
+                    owned["dns"]["hosts"] = json!({});
+                }
+                let owned_hosts = owned["dns"]["hosts"].as_object_mut().unwrap();
+                for (name, address) in hosts.as_object().ok_or(CompileError::InvalidDns)? {
+                    owned_hosts
+                        .entry(name.clone())
+                        .or_insert_with(|| address.clone());
+                }
             }
         }
     }
@@ -2130,26 +2175,25 @@ fn compile_tunnel_internal(
                 .as_str()
                 .unwrap_or("elarni-dns-client")
                 .to_owned();
-            let provider_pins_dns = inherit_dns
-                && provider_rules.iter().any(|rule| {
-                    rule.get("inboundTag")
-                        .and_then(Value::as_array)
-                        .is_some_and(|tags| {
-                            tags.iter()
-                                .any(|t| t.as_str() == Some(effective_dns_tag.as_str()))
-                        })
-                });
-            if !provider_pins_dns {
-                let block_tag_for_dns = format!("{prefix}block");
-                crate::compiler::ensure_primary_dns_pin_rules(
-                    &owned["dns"],
-                    &mut rules,
-                    &effective_dns_tag,
-                    dns_proxy_is_http,
-                    |rule| target.apply_to_rule(rule),
-                    &block_tag_for_dns,
-                );
+            let mut direct_tags: BTreeSet<String> = BTreeSet::from([format!("{prefix}direct")]);
+            for ob in &outbounds[..provider_outbound_count] {
+                if ob["protocol"].as_str() == Some("freedom")
+                    && let Some(tag) = ob["tag"].as_str()
+                {
+                    direct_tags.insert(tag.to_owned());
+                }
             }
+            let block_tag_for_dns = format!("{prefix}block");
+            crate::compiler::ensure_protected_dns_pin_rules(
+                &owned["dns"],
+                &mut rules,
+                &provider_rules,
+                &direct_tags,
+                &effective_dns_tag,
+                dns_proxy_is_http,
+                |rule| target.apply_to_rule(rule),
+                &block_tag_for_dns,
+            );
         }
         for helper in &helper_outbounds {
             if let Some(tag) = helper["tag"].as_str() {
@@ -2171,6 +2215,7 @@ fn compile_tunnel_internal(
             v2,
             runtime.policy_routing.as_ref(),
             runtime,
+            effective_preferred_ip,
             &finalized_tunnel_hosts,
             &mut registry,
             retained,
@@ -2225,6 +2270,11 @@ fn compile_tunnel_internal(
         }
         rules.extend(overlay);
     }
+    let provider_has_ip_rule = provider_rules.iter().any(|rule| {
+        rule.get("ip")
+            .and_then(Value::as_array)
+            .is_some_and(|ips| !ips.is_empty())
+    });
     rules.extend(provider_rules);
     // An explicit rule preserves Xray's original first-outbound fallback even
     // after generated helpers are appended, including after loopback re-entry.
@@ -2273,62 +2323,186 @@ fn compile_tunnel_internal(
             &mut owned,
             v2,
             runtime.policy_routing.as_ref(),
-            owned_runtime.preferred_ip,
+            effective_preferred_ip,
             &dns_outbound_tag,
         )?;
-        let default_http_tags: Vec<String> = if policy_draft
+        let strategy_resolves = matches!(
+            owned
+                .pointer("/routing/domainStrategy")
+                .and_then(Value::as_str),
+            Some("IPIfNonMatch" | "IPOnDemand")
+        );
+        let needs_preliminary_dns = strategy_resolves
+            && (v2.rules.iter().any(|r| !r.ips.is_empty()) || provider_has_ip_rule);
+        let needs_default_dns = policy_draft
             .as_ref()
             .is_some_and(|draft| draft.requires_default_proxy)
-        {
+            || needs_preliminary_dns;
+        if needs_preliminary_dns && dns_proxy.is_none() {
+            return Err(CompileError::PolicyDnsConflict(
+                "preliminary DNS lookup has no protected proxy outbound",
+            ));
+        }
+        let default_http_tags: Vec<String> = if needs_default_dns {
             let mut tags_http = Vec::new();
             if let Some(obs) = owned["outbounds"].as_array() {
-                if let Some(first) = obs.first()
-                    && first["protocol"].as_str() == Some("http")
-                    && let Some(tag) = first["tag"].as_str()
-                {
-                    tags_http.push(tag.to_owned());
+                let mut ob_by_tag: BTreeMap<&str, &Value> = BTreeMap::new();
+                for ob in obs {
+                    if let Some(tag) = ob["tag"].as_str() {
+                        ob_by_tag.insert(tag, ob);
+                    }
                 }
-                if let Some(ref fo) = failover {
-                    for member in &fo.members {
-                        if obs.iter().any(|ob| {
-                            ob["tag"].as_str() == Some(member.tag.as_str())
-                                && ob["protocol"].as_str() == Some("http")
-                        }) && !tags_http.iter().any(|t| t == &member.tag)
-                        {
-                            tags_http.push(member.tag.clone());
+                let mut bal_by_tag: BTreeMap<&str, &Value> = BTreeMap::new();
+                if let Some(balancers) = owned["routing"]["balancers"].as_array() {
+                    for bal in balancers {
+                        if let Some(tag) = bal["tag"].as_str() {
+                            bal_by_tag.insert(tag, bal);
                         }
                     }
                 }
-                if provider_outbound_count > 1 {
-                    let mut referenced = BTreeSet::new();
-                    if let Some(balancers) = owned["routing"]["balancers"].as_array() {
-                        for bal in balancers {
-                            if let Some(sels) = bal["selector"].as_array() {
-                                for s in sels.iter().filter_map(Value::as_str) {
-                                    if let Some(exact) = s
-                                        .strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
-                                    {
-                                        referenced.insert(exact.to_owned());
+                let mut queue: std::collections::VecDeque<String> =
+                    std::collections::VecDeque::new();
+                let mut visited_obs: BTreeSet<String> = BTreeSet::new();
+                let mut visited_bals: BTreeSet<String> = BTreeSet::new();
+                let mut visited_inbounds: BTreeSet<String> = BTreeSet::new();
+
+                let enqueue_ob = |tag: &str,
+                                  queue: &mut std::collections::VecDeque<String>,
+                                  visited: &mut BTreeSet<String>| {
+                    if !tag.is_empty() && visited.insert(tag.to_owned()) {
+                        queue.push_back(tag.to_owned());
+                    }
+                };
+                if let Some(first) = obs.first().and_then(|o| o["tag"].as_str()) {
+                    enqueue_ob(first, &mut queue, &mut visited_obs);
+                }
+                if let Some(ref fo) = failover {
+                    for member in &fo.members {
+                        enqueue_ob(&member.tag, &mut queue, &mut visited_obs);
+                    }
+                }
+                if let Some(ref target) = dns_proxy {
+                    match target {
+                        DnsProxyTarget::Outbound { tag, .. } => {
+                            enqueue_ob(tag, &mut queue, &mut visited_obs);
+                        }
+                        DnsProxyTarget::Balancer { tag, .. } => {
+                            visited_bals.insert(tag.clone());
+                        }
+                    }
+                }
+                if let Some(r_arr) = owned["routing"]["rules"].as_array() {
+                    for rule in r_arr {
+                        if let Some(t) = rule["outboundTag"].as_str()
+                            && !crate::policy_manifest::has_policy_prefix_fold(t)
+                        {
+                            enqueue_ob(t, &mut queue, &mut visited_obs);
+                        }
+                        if let Some(b) = rule["balancerTag"].as_str()
+                            && !crate::policy_manifest::has_policy_prefix_fold(b)
+                        {
+                            visited_bals.insert(b.to_owned());
+                        }
+                    }
+                }
+
+                // Expand all reached balancers (selectors AND fallbackTag) and transitive outbound
+                // dependencies (`proxySettings.tag`, `dialerProxy`, and `loopback` re-entry).
+                let mut expanded_bals: BTreeSet<String> = BTreeSet::new();
+                loop {
+                    let pending_bals: Vec<String> =
+                        visited_bals.difference(&expanded_bals).cloned().collect();
+                    let mut progressed = false;
+                    for bal_tag in pending_bals {
+                        expanded_bals.insert(bal_tag.clone());
+                        progressed = true;
+                        let Some(bal) = bal_by_tag.get(bal_tag.as_str()) else {
+                            continue;
+                        };
+                        if let Some(sels) = bal["selector"].as_array() {
+                            for s in sels.iter().filter_map(Value::as_str) {
+                                if let Some(exact) =
+                                    s.strip_prefix(crate::policy_manifest::EXACT_SELECTOR_PREFIX)
+                                {
+                                    enqueue_ob(exact, &mut queue, &mut visited_obs);
+                                } else {
+                                    for ob in &obs[..provider_outbound_count] {
+                                        if let Some(tag) = ob["tag"].as_str()
+                                            && tag.starts_with(s)
+                                        {
+                                            enqueue_ob(tag, &mut queue, &mut visited_obs);
+                                        }
                                     }
                                 }
                             }
                         }
+                        if let Some(fb) = bal["fallbackTag"].as_str().filter(|fb| !fb.is_empty()) {
+                            enqueue_ob(fb, &mut queue, &mut visited_obs);
+                        }
                     }
-                    if let Some(r_arr) = owned["routing"]["rules"].as_array() {
-                        for rule in r_arr {
-                            if let Some(t) = rule["outboundTag"].as_str() {
-                                referenced.insert(t.to_owned());
+                    while let Some(tag) = queue.pop_front() {
+                        progressed = true;
+                        let Some(ob) = ob_by_tag.get(tag.as_str()) else {
+                            continue;
+                        };
+                        if let Some(dep) = ob
+                            .pointer("/proxySettings/tag")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            enqueue_ob(dep, &mut queue, &mut visited_obs);
+                        }
+                        if let Some(dep) = ob
+                            .pointer("/streamSettings/sockopt/dialerProxy")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            enqueue_ob(dep, &mut queue, &mut visited_obs);
+                        }
+                        if ob["protocol"].as_str() == Some("loopback")
+                            && let Some(in_tag) = ob
+                                .pointer("/settings/inboundTag")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            && visited_inbounds.insert(in_tag.to_owned())
+                            && let Some(r_arr) = owned["routing"]["rules"].as_array()
+                        {
+                            for rule in r_arr {
+                                let matches_in = match rule.get("inboundTag") {
+                                    None | Some(Value::Null) => true,
+                                    Some(Value::Array(arr)) => {
+                                        arr.is_empty()
+                                            || arr.iter().any(|t| t.as_str() == Some(in_tag))
+                                    }
+                                    _ => false,
+                                };
+                                if !matches_in {
+                                    continue;
+                                }
+                                if let Some(t) = rule["outboundTag"].as_str()
+                                    && !crate::policy_manifest::has_policy_prefix_fold(t)
+                                {
+                                    enqueue_ob(t, &mut queue, &mut visited_obs);
+                                }
+                                if let Some(b) = rule["balancerTag"].as_str()
+                                    && !crate::policy_manifest::has_policy_prefix_fold(b)
+                                {
+                                    visited_bals.insert(b.to_owned());
+                                }
                             }
                         }
                     }
-                    for ob in &obs[..provider_outbound_count] {
-                        if ob["protocol"].as_str() == Some("http")
-                            && let Some(tag) = ob["tag"].as_str()
-                            && referenced.contains(tag)
-                            && !tags_http.iter().any(|t| t == tag)
-                        {
-                            tags_http.push(tag.to_owned());
-                        }
+                    if !progressed {
+                        break;
+                    }
+                }
+
+                for tag in visited_obs {
+                    if let Some(ob) = ob_by_tag.get(tag.as_str())
+                        && ob["protocol"].as_str() == Some("http")
+                        && !crate::policy_manifest::has_policy_prefix_fold(&tag)
+                    {
+                        tags_http.push(tag);
                     }
                 }
             }
@@ -2342,6 +2516,7 @@ fn compile_tunnel_internal(
             v2,
             runtime.policy_routing.as_ref(),
             &default_http_refs,
+            inherit_dns,
         )?;
     }
     for section in [

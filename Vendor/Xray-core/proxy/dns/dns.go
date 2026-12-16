@@ -304,10 +304,16 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	// routing.DNSContextKey (rule_sets.go).
 	ended := make(chan error, 1)
 	sent := &upstreams{
-		target:     ob.Target,
-		srcNetwork: srcNetwork,
-		dialer:     d,
-		limit:      h.upstreamLimit(false, hasPolicies),
+		target:      ob.Target,
+		srcNetwork:  srcNetwork,
+		dialer:      d,
+		hasPolicies: hasPolicies,
+		limit:       h.upstreamLimit(false, hasPolicies),
+		failReply: func(q pendingQuery) {
+			if ctx.Err() == nil && q.protected && q.domain != "" {
+				_ = h.rejectNonIPQuery(q.id, q.qType, q.domain, writer, dnsmessage.RCodeServerFailure)
+			}
+		},
 		ended: func(err error) {
 			select {
 			case ended <- err:
@@ -374,22 +380,19 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	// same flow.
 	sendLoop := func(key scopedKey, u *scopedUpstream) {
 		defer scoped.drop(key, u)
-		dk, _ := key.pinned.(routing.DNSContextKey)
-		failClosed := dk.PinEgress() || hasPolicies
 		for q := range u.send {
 			if err := u.writer.WriteMessage(q.msg); err != nil {
-				// The writer released q.msg. The link goes on, and the next query for server dials again.
-				u.doneQuery(q.id)
+				// The writer released q.msg. Atomically failClose u before draining u.send so
+				// every still-pending protected query (including earlier written and queued ones)
+				// gets exactly one SERVFAIL without racing pump.
 				errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", q.domain, " to ", key.server)
-				if failClosed {
-					_ = h.rejectNonIPQuery(q.id, q.qType, q.domain, writer, dnsmessage.RCodeServerFailure)
-				}
-				scoped.drop(key, u)
+				pending := scoped.failDrop(key, u)
 				for rest := range u.send {
-					u.doneQuery(rest.id)
 					rest.msg.Release()
-					if failClosed {
-						_ = h.rejectNonIPQuery(rest.id, rest.qType, rest.domain, writer, dnsmessage.RCodeServerFailure)
+				}
+				if ctx.Err() == nil {
+					for _, pq := range pending {
+						_ = h.rejectNonIPQuery(pq.id, pq.qType, pq.domain, writer, dnsmessage.RCodeServerFailure)
 					}
 				}
 				return
@@ -407,6 +410,12 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		for {
 			b, err := u.reader.ReadMessage()
 			if err != nil {
+				pending := scoped.failDrop(key, u)
+				if ctx.Err() == nil {
+					for _, pq := range pending {
+						_ = h.rejectNonIPQuery(pq.id, pq.qType, pq.domain, writer, dnsmessage.RCodeServerFailure)
+					}
+				}
 				return
 			}
 			var respID uint16
@@ -432,11 +441,11 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 					b = truncated
 				}
 			}
-			if err := writer.WriteMessage(b); err != nil {
-				return
-			}
 			if hasID {
 				u.doneQuery(respID)
+			}
+			if err := writer.WriteMessage(b); err != nil {
+				return
 			}
 		}
 	}
@@ -520,15 +529,19 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			if srcNetwork != net.Network_TCP && server.Network == net.Network_TCP {
 				limit = udpAnswerLimit(ednsSize)
 			}
-			q := scopedQuery{msg: b, domain: domain, qType: qType, id: id, limit: limit}
+			failClosed := dnsKey.PinEgress() || hasPolicies
+			q := scopedQuery{msg: b, domain: domain, qType: qType, id: id, limit: limit, protected: failClosed}
 			if !upstream.enqueue(q) {
 				if server, upstream, matched, err = scopedFor(now, set, domain, dnsKey); matched && err == nil && upstream != nil {
 					if !upstream.enqueue(q) {
 						b.Release()
+						if failClosed {
+							return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+						}
 					}
 				} else {
 					b.Release()
-					if go_errors.Is(err, dns.ErrContextLimitExceeded) || go_errors.Is(err, dns.ErrStaleContext) {
+					if failClosed || go_errors.Is(err, dns.ErrContextLimitExceeded) || go_errors.Is(err, dns.ErrStaleContext) {
 						return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
 					}
 				}
@@ -547,13 +560,20 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		if srcNetwork != net.Network_TCP && up.key.dest.Network == net.Network_TCP {
 			limit = udpAnswerLimit(ednsSize)
 		}
-		up.noteQueryLimit(id, limit)
+		failClosed := dnsKey.PinEgress() || hasPolicies
+		up.noteQueryMeta(id, limit, qType, domain, failClosed)
 		if err := up.writer.WriteMessage(b); err != nil {
-			up.doneQuery(id)
-			if dnsKey.PinEgress() || hasPolicies {
-				sent.drop(up)
-				return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+			if failClosed {
+				pending := sent.failDrop(up)
+				var firstErr error
+				for _, pq := range pending {
+					if werr := h.rejectNonIPQuery(pq.id, pq.qType, pq.domain, writer, dnsmessage.RCodeServerFailure); werr != nil && firstErr == nil {
+						firstErr = werr
+					}
+				}
+				return firstErr
 			}
+			up.doneQuery(id)
 			return err
 		}
 		return nil
@@ -971,11 +991,12 @@ const maxScopedUpstreams = 4
 const scopedSendQueueSize = 64
 
 type scopedQuery struct {
-	msg    *buf.Buffer
-	domain string
-	qType  dnsmessage.Type
-	id     uint16
-	limit  int
+	msg       *buf.Buffer
+	domain    string
+	qType     dnsmessage.Type
+	id        uint16
+	limit     int
+	protected bool
 }
 
 func isProtectedDNSKey(key routing.DNSContextKey) bool {
@@ -1020,12 +1041,12 @@ type scopedUpstream struct {
 	onClose     func()
 	send        chan scopedQuery
 	limits      map[uint16]int
-	pending     map[uint16]time.Time
+	pending     map[uint16]pendingQuery
 }
 
 func (u *scopedUpstream) prunePendingLocked(now time.Time) {
-	for id, expires := range u.pending {
-		if !now.Before(expires) {
+	for id, q := range u.pending {
+		if !now.Before(q.expires) {
 			delete(u.pending, id)
 			delete(u.limits, id)
 		}
@@ -1059,7 +1080,7 @@ func (u *scopedUpstream) enqueue(q scopedQuery) bool {
 	now := scopedNow()
 	u.prunePendingLocked(now)
 	if u.pending == nil {
-		u.pending = map[uint16]time.Time{}
+		u.pending = map[uint16]pendingQuery{}
 	}
 	if len(u.pending) >= 256 {
 		for id := range u.pending {
@@ -1070,9 +1091,15 @@ func (u *scopedUpstream) enqueue(q scopedQuery) bool {
 			}
 		}
 	}
-	// Record the pending ID before sending into u.send so sendLoop/pump cannot finish
+	// Record the pending query before sending into u.send so sendLoop/pump cannot finish
 	// and call doneQuery before enqueue registers it.
-	u.pending[q.id] = now.Add(scopedQueryTimeout)
+	u.pending[q.id] = pendingQuery{
+		id:        q.id,
+		qType:     q.qType,
+		domain:    q.domain,
+		protected: q.protected,
+		expires:   now.Add(scopedQueryTimeout),
+	}
 	if q.limit > 0 {
 		if u.limits == nil || len(u.limits) >= 256 {
 			u.limits = map[uint16]int{}
@@ -1124,13 +1151,30 @@ func (u *scopedUpstream) retire(grace time.Duration) {
 }
 
 func (u *scopedUpstream) close() {
+	u.closeInternal(false)
+}
+
+func (u *scopedUpstream) failClose() []pendingQuery {
+	return u.closeInternal(true)
+}
+
+func (u *scopedUpstream) closeInternal(collectProtected bool) []pendingQuery {
 	u.mu.Lock()
 	if u.closed {
 		u.mu.Unlock()
-		return
+		return nil
 	}
 	u.closed = true
 	u.retired = true
+	var pending []pendingQuery
+	if collectProtected && len(u.pending) > 0 {
+		u.prunePendingLocked(scopedNow())
+		for _, q := range u.pending {
+			if q.protected && q.domain != "" {
+				pending = append(pending, q)
+			}
+		}
+	}
 	retireTimer := u.retireTimer
 	u.retireTimer = nil
 	onClose := u.onClose
@@ -1148,6 +1192,7 @@ func (u *scopedUpstream) close() {
 	if onClose != nil {
 		onClose()
 	}
+	return pending
 }
 
 // truncateUDPResponse builds a truncated (TC=1) header+question response from an oversized TCP
@@ -1422,6 +1467,18 @@ func (s *scopedUpstreams) getWithError(key scopedKey, recSeq uint64, create func
 
 // drop removes u, the upstream for key, unless another has taken its place, and closes it.
 func (s *scopedUpstreams) drop(key scopedKey, u *scopedUpstream) {
+	s.detach(key, u)
+	u.close()
+}
+
+// failDrop removes u, closes it, and returns any still-pending protected queries once so callers
+// can synthesize controlled SERVFAIL replies without duplicates.
+func (s *scopedUpstreams) failDrop(key scopedKey, u *scopedUpstream) []pendingQuery {
+	s.detach(key, u)
+	return u.failClose()
+}
+
+func (s *scopedUpstreams) detach(key scopedKey, u *scopedUpstream) {
 	s.access.Lock()
 	if s.byServer[key] == u {
 		delete(s.byServer, key)
@@ -1430,7 +1487,6 @@ func (s *scopedUpstreams) drop(key scopedKey, u *scopedUpstream) {
 	delete(s.retired, u)
 	s.retiredOrder = slices.DeleteFunc(s.retiredOrder, func(other *scopedUpstream) bool { return other == u })
 	s.access.Unlock()
-	u.close()
 }
 
 // closeAll closes every active and retiring upstream, and get makes no more.

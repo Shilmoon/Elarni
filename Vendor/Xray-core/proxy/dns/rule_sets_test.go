@@ -541,7 +541,7 @@ func TestScopedUpstreamEvictionPrefersStalePinThenIdle(t *testing.T) {
 			send: make(chan scopedQuery, scopedSendQueueSize),
 		}
 		if active {
-			u.pending = map[uint16]time.Time{1: scopedNow().Add(scopedQueryTimeout)}
+			u.pending = map[uint16]pendingQuery{1: {id: 1, expires: scopedNow().Add(scopedQueryTimeout)}}
 		}
 		return u
 	}

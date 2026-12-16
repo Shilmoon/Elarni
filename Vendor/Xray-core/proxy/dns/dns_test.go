@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	gonet "net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,11 +17,13 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	dns_proto "github.com/xtls/xray-core/common/protocol/dns"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
 	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/net/dns/dnsmessage"
@@ -1015,5 +1018,201 @@ func TestProtectedDNSOverUDPAndTCPIngressZeroLocalLeakAndControlledError(t *test
 		if obs.localHits.Load() != 0 {
 			t.Fatalf("%s leaked to local/system DNS", tc.name)
 		}
+	}
+}
+
+// asyncDropDialer returns an in-memory TCP pipe whose server side reads answerCount queries and
+// answers them, then reads one more query and closes the connection asynchronously without
+// replying (Round 1 Finding 8).
+type asyncDropDialer struct {
+	answerCount int
+}
+
+func (*asyncDropDialer) DestIpAddress() net.IP                                 { return nil }
+func (*asyncDropDialer) SetOutboundGateway(context.Context, *session.Outbound) {}
+
+var _ internet.Dialer = (*asyncDropDialer)(nil)
+
+func (d *asyncDropDialer) Dial(_ context.Context, _ net.Destination) (stat.Connection, error) {
+	client, server := gonet.Pipe()
+	go func() {
+		defer server.Close()
+		reader := dns_proto.NewTCPReader(buf.NewReader(server))
+		writer := &dns_proto.TCPWriter{Writer: buf.NewWriter(server)}
+		for i := 0; i < d.answerCount; i++ {
+			b, err := reader.ReadMessage()
+			if err != nil {
+				return
+			}
+			var q dnsmessage.Message
+			err = q.Unpack(b.Bytes())
+			b.Release()
+			if err != nil || len(q.Questions) == 0 {
+				return
+			}
+			reply := dnsmessage.Message{
+				Header:    dnsmessage.Header{ID: q.ID, Response: true, RecursionAvailable: true},
+				Questions: q.Questions,
+				Answers: []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Questions[0].Name, Type: q.Questions[0].Type, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.TXTResource{TXT: []string{"ok"}},
+				}},
+			}
+			packed, err := reply.Pack()
+			if err != nil {
+				return
+			}
+			out := buf.New()
+			_, _ = out.Write(packed)
+			if err := writer.WriteMessage(out); err != nil {
+				return
+			}
+		}
+		// Accept one more query and close asynchronously without answering.
+		if b, err := reader.ReadMessage(); err == nil {
+			b.Release()
+		}
+	}()
+	return stat.Connection(client), nil
+}
+
+// Round 1 audit (Finding 8): when an upstream accepts a protected forwarded query and then
+// closes asynchronously, both default and scoped protected forwarding must emit a controlled
+// SERVFAIL without hanging and without sending duplicate replies for already-answered queries.
+func TestProtectedDNSAsyncUpstreamFailureReturnsSERVFAILWithoutDuplicates(t *testing.T) {
+	rules, err := buildRules(&Config{
+		Rule: []*DNSRuleConfig{
+			{Action: RuleAction_Hijack, QType: []int32{1, 28}},
+			{Action: RuleAction_Direct},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	protectedKey := routing.DNSContextKey{
+		Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "elarni-policy-group-0"},
+		Member:          "exit-a",
+		OwnerGeneration: 1,
+	}
+	namedQuery := func(id uint16, name string, qt dnsmessage.Type) []byte {
+		m := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: id, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName(name), Type: qt, Class: dnsmessage.ClassINET}},
+		}
+		raw, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	for _, tc := range []struct {
+		name        string
+		domain      string
+		scopedDest  net.Destination
+		answerFirst bool
+	}{
+		{"default-accept-then-close", "secret.corp.test.", net.Destination{}, false},
+		{"scoped-accept-then-close", "scoped.corp.test.", net.TCPDestination(net.ParseAddress("192.0.2.77"), 53), false},
+		{"default-answer-then-close-no-dup", "secret.corp.test.", net.Destination{}, true},
+		{"scoped-answer-then-close-no-dup", "scoped.corp.test.", net.TCPDestination(net.ParseAddress("192.0.2.77"), 53), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answerCount := 0
+			if tc.answerFirst {
+				answerCount = 1
+			}
+			obs := &pr21SystemObserverClient{scopedDest: tc.scopedDest}
+			h := &Handler{client: obs, timeout: 5 * time.Second, rules: rules}
+			dialer := &asyncDropDialer{answerCount: answerCount}
+
+			uplinkR, uplinkW := pipe.New()
+			downlinkR, downlinkW := pipe.New()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun"})
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{Target: net.TCPDestination(net.ParseAddress("192.0.2.53"), 53)}})
+			ctx = routing.ContextWithDNSContext(ctx, protectedKey)
+
+			done := make(chan error, 1)
+			go func() {
+				done <- h.Process(ctx, &transport.Link{Reader: uplinkR, Writer: downlinkW}, dialer)
+			}()
+
+			reqWriter := &dns_proto.TCPWriter{Writer: uplinkW}
+			respReader := dns_proto.NewTCPReader(downlinkR)
+			sendQ := func(id uint16) {
+				b := buf.New()
+				_, _ = b.Write(namedQuery(id, tc.domain, dnsmessage.TypeTXT))
+				if err := reqWriter.WriteMessage(b); err != nil {
+					t.Fatalf("WriteMessage(%d): %v", id, err)
+				}
+			}
+			readMsg := func() dnsmessage.Message {
+				t.Helper()
+				ch := make(chan dnsmessage.Message, 1)
+				errCh := make(chan error, 1)
+				go func() {
+					rb, err := respReader.ReadMessage()
+					if err != nil {
+						errCh <- err
+						return
+					}
+					defer rb.Release()
+					var msg dnsmessage.Message
+					if err := msg.Unpack(rb.Bytes()); err != nil {
+						errCh <- err
+						return
+					}
+					ch <- msg
+				}()
+				select {
+				case msg := <-ch:
+					return msg
+				case err := <-errCh:
+					t.Fatalf("ReadMessage failed: %v", err)
+				case <-time.After(2 * time.Second):
+					t.Fatalf("timed out waiting for DNS reply (client hung instead of receiving SERVFAIL)")
+				}
+				return dnsmessage.Message{}
+			}
+
+			if tc.answerFirst {
+				sendQ(101)
+				first := readMsg()
+				if first.ID != 101 || first.RCode != dnsmessage.RCodeSuccess || len(first.Answers) != 1 {
+					t.Fatalf("first query = id %d rcode %v answers %d, want id 101 NOERROR with 1 TXT", first.ID, first.RCode, len(first.Answers))
+				}
+			}
+			sendQ(102)
+			failed := readMsg()
+			if failed.ID != 102 || failed.RCode != dnsmessage.RCodeServerFailure {
+				t.Fatalf("async-closed query = id %d rcode %v, want id 102 SERVFAIL", failed.ID, failed.RCode)
+			}
+
+			// Verify no duplicate reply arrives for id 101 or 102.
+			dupCh := make(chan dnsmessage.Message, 1)
+			dupDone := make(chan struct{})
+			go func() {
+				defer close(dupDone)
+				if rb, err := respReader.ReadMessage(); err == nil {
+					var m dnsmessage.Message
+					if m.Unpack(rb.Bytes()) == nil {
+						dupCh <- m
+					}
+					rb.Release()
+				}
+			}()
+			select {
+			case dup := <-dupCh:
+				t.Fatalf("unexpected duplicate reply after async failure: id=%d rcode=%v", dup.ID, dup.RCode)
+			case <-time.After(150 * time.Millisecond):
+			}
+			_ = uplinkW.Close()
+			cancel()
+			<-done
+			_ = downlinkW.Close()
+			<-dupDone
+		})
 	}
 }

@@ -1145,6 +1145,33 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 		"forbidden policyManifest": func(cfg map[string]any) {
 			cfg["policyManifest"] = map[string]any{"version": 1}
 		},
+		// Round 1 audit (Finding 4): alternate field casing and missing revision.
+		"missing elarniPolicy revision": func(cfg map[string]any) {
+			delete(cfg["elarniPolicy"].(map[string]any), "revision")
+		},
+		"managed balancer bad selector via alternate casing": func(cfg map[string]any) {
+			delete(cfg["routing"].(map[string]any), "balancers")
+			cfg["routing"].(map[string]any)["Balancers"] = []any{map[string]any{
+				"Tag":      "elarni-policy-group-0",
+				"Selector": []any{"elarni-exact:elarni-policy-client-a"},
+			}}
+		},
+		"rule set managed balancer bad selector via alternate casing": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			delete(set["routing"].(map[string]any), "balancers")
+			set["routing"].(map[string]any)["Balancers"] = []any{map[string]any{
+				"Tag":      "elarni-policy-group-0",
+				"Selector": []any{"elarni-proxy"},
+			}}
+		},
+		"rule targets elarni-windows-dns via alternate OutboundTag casing": func(cfg map[string]any) {
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "OutboundTag": "elarni-windows-dns"})
+		},
+		"rule targets elarni-windows-dns-forward via alternate Rules casing": func(cfg map[string]any) {
+			delete(cfg["routing"].(map[string]any), "rules")
+			cfg["routing"].(map[string]any)["Rules"] = []any{map[string]any{"type": "field", "outboundTag": "elarni-windows-dns-forward"}}
+		},
 	}
 	for name, mutate := range badCases {
 		cfg := validPolicyFixture()
@@ -1153,4 +1180,107 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 			t.Errorf("%s: got err=%v, want invalid_vpn_config", name, err)
 		}
 	}
+
+	// Round 1 audit (Finding 3): named-DoH-only config must never invent 1.1.1.1:53 in
+	// WindowsTunnelConfig (main outbound or elarniRuleSets); non-A/AAAA (TXT/HTTPS/SVCB) return empty.
+	t.Run("named DoH never invents 1.1.1.1:53 and returns TXT empty", func(t *testing.T) {
+		cfg := validPolicyFixture()
+		cfg["dns"].(map[string]any)["servers"] = []any{"https://dns.example/dns-query"}
+		set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+		set["dns"].(map[string]any)["servers"] = []any{"https://dns.example/dns-query"}
+		rawNamed, err := WindowsTunnelConfig(encode(cfg), "elarni-policy-tun")
+		if err != nil {
+			t.Fatalf("WindowsTunnelConfig rejected named-DoH policy config: %v", err)
+		}
+		var outNamed map[string]any
+		if err := json.Unmarshal(rawNamed, &outNamed); err != nil {
+			t.Fatal(err)
+		}
+		obsNamed := outNamed["outbounds"].([]any)
+		winDNSNamed := obsNamed[len(obsNamed)-1].(map[string]any)["settings"].(map[string]any)
+		if _, hasAddr := winDNSNamed["address"]; hasAddr {
+			t.Fatalf("named DoH invented forwarding address: %v", winDNSNamed)
+		}
+		wantRules := []any{
+			map[string]any{"action": "hijack", "qType": "1,28"},
+			map[string]any{"action": "return"},
+		}
+		if !reflect.DeepEqual(winDNSNamed["rules"], wantRules) {
+			t.Fatalf("named DoH elarni-windows-dns rules = %v, want %v", winDNSNamed["rules"], wantRules)
+		}
+		setNamed := outNamed["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+		setWinDNS := setNamed["dnsOutbounds"].(map[string]any)["elarni-windows-dns"].(map[string]any)
+		if _, hasAddr := setWinDNS["address"]; hasAddr || !reflect.DeepEqual(setWinDNS["rules"], wantRules) {
+			t.Fatalf("named DoH ruleSet elarni-windows-dns = %v, want no address and return rules", setWinDNS)
+		}
+
+		// Start a real Xray core with the resulting elarni-windows-dns settings and verify TXT
+		// returns empty NOERROR without attempting any upstream dial to 1.1.1.1:53.
+		tunPort := trafficPort(t)
+		socksPort := trafficPort(t)
+		liveCfg := map[string]any{
+			"log": map[string]any{"loglevel": "none"},
+			"inbounds": []any{
+				map[string]any{
+					"tag":      "elarni-tun",
+					"protocol": "dokodemo-door",
+					"listen":   "127.0.0.1",
+					"port":     tunPort,
+					"settings": map[string]any{"address": TunDNS4, "port": 53, "network": "udp"},
+				},
+				map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": socksPort},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "elarni-block", "protocol": "blackhole"},
+				map[string]any{"tag": "elarni-windows-dns-forward", "protocol": "loopback", "settings": map[string]any{"inboundTag": "elarni-dns-client"}},
+				map[string]any{
+					"tag":            "elarni-windows-dns",
+					"protocol":       "dns",
+					"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-windows-dns-forward"}},
+					"settings":       winDNSNamed,
+				},
+			},
+			"dns": map[string]any{
+				"tag":            "elarni-dns-client",
+				"useSystemHosts": false,
+				"servers":        []any{"https://dns.example/dns-query"},
+			},
+			"routing": map[string]any{
+				"rules": []any{
+					map[string]any{"type": "field", "inboundTag": []string{"elarni-tun"}, "port": "53", "network": "tcp,udp", "outboundTag": "elarni-windows-dns"},
+				},
+			},
+		}
+		_, stop := startTrafficCore(t, liveCfg)
+		defer stop()
+		conn, err := net.Dial("udp", net.JoinHostPort("127.0.0.1", strconv.Itoa(tunPort)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		q := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: 77, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("named-doh.example."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
+		}
+		pkt, err := q.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(pkt); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 2048)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("TXT over named-DoH-only WindowsTunnelConfig failed: %v", err)
+		}
+		var ans dnsmessage.Message
+		if err := ans.Unpack(buf[:n]); err != nil {
+			t.Fatal(err)
+		}
+		if ans.ID != 77 || ans.RCode != dnsmessage.RCodeSuccess || len(ans.Answers) != 0 {
+			t.Fatalf("TXT reply = id %d rcode %v answers %d, want empty NOERROR", ans.ID, ans.RCode, len(ans.Answers))
+		}
+	})
 }
