@@ -500,7 +500,12 @@ pub enum RoutingError {
     InvalidField(&'static str),
 }
 
-pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
+enum ExtractedRouting {
+    Off,
+    Payload { activate: bool, bytes: Vec<u8> },
+}
+
+fn extract_routing_payload(input: &str) -> Result<ExtractedRouting, RoutingError> {
     if input.len() > MAX_ROUTING_INPUT_BYTES {
         return Err(RoutingError::TooLarge);
     }
@@ -518,7 +523,7 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
     .iter()
     .find_map(|prefix| input.strip_prefix(prefix));
     if command == Some("off") || input.eq_ignore_ascii_case("off") {
-        return Ok(RoutingImport::Off);
+        return Ok(ExtractedRouting::Off);
     }
     // Happ's query form: .../add?data=<base64>, the base64 possibly percent-encoded.
     let query = |value: &str| -> Result<Vec<u8>, RoutingError> {
@@ -528,7 +533,7 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
         decode_base64(&data)
     };
 
-    let (activate, payload) =
+    let (activate, bytes) =
         if let Some(payload) = command.and_then(|value| value.strip_prefix("add/")) {
             (false, decode_base64(payload)?)
         } else if let Some(payload) = command.and_then(|value| value.strip_prefix("onadd/")) {
@@ -549,9 +554,17 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
             (false, decode_base64(input)?)
         };
 
-    if payload.len() > MAX_ROUTING_INPUT_BYTES {
+    if bytes.len() > MAX_ROUTING_INPUT_BYTES {
         return Err(RoutingError::TooLarge);
     }
+    Ok(ExtractedRouting::Payload { activate, bytes })
+}
+
+pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
+    let (activate, payload) = match extract_routing_payload(input)? {
+        ExtractedRouting::Off => return Ok(RoutingImport::Off),
+        ExtractedRouting::Payload { activate, bytes } => (activate, bytes),
+    };
     // Defaults fill missing fields and other fields are ignored, so JSON without one of the
     // profile's own fields (a server config, `{}`) would pass; every app tries pasted text as
     // routing first.
@@ -573,6 +586,95 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
         profile,
         route_model,
     })
+}
+
+/// Strict versioned decoder for embedded routing profiles (Plan §3.5): rejects duplicate JSON
+/// keys anywhere in the document, unknown or wrong-cased top-level keys, conflicting field
+/// aliases (e.g. `FakeDNS` + `FakeDns`), and unrecognized enum spellings, while leaving legacy
+/// v1 [`decode_routing`] untouched.
+pub(crate) fn decode_routing_strict(input: &str) -> Result<RoutingImport, RoutingError> {
+    let (activate, payload) = match extract_routing_payload(input)? {
+        ExtractedRouting::Off => return Ok(RoutingImport::Off),
+        ExtractedRouting::Payload { activate, bytes } => (activate, bytes),
+    };
+    let unique: crate::policy::UniqueJsonValue =
+        serde_json::from_slice(&payload).map_err(|_| RoutingError::InvalidJson)?;
+    let serde_json::Value::Object(fields) = unique.0 else {
+        return Err(RoutingError::InvalidJson);
+    };
+    if fields.is_empty() {
+        return Err(RoutingError::InvalidJson);
+    }
+    let own = profile_field_names();
+    let mut folded_keys = BTreeSet::new();
+    for key in fields.keys() {
+        if !own.contains(&key.as_str()) {
+            return Err(RoutingError::InvalidJson);
+        }
+        if !folded_keys.insert(key.to_ascii_lowercase()) {
+            return Err(RoutingError::InvalidJson);
+        }
+    }
+    let mut profile: HappRoutingProfile = serde_json::from_value(serde_json::Value::Object(fields))
+        .map_err(|_| RoutingError::InvalidJson)?;
+    validate_strict_embedded_dns(&profile)?;
+    profile.fill_happ_defaults();
+    let route_model = profile.to_route_model()?;
+    crate::compiler::validate_routing_model(&route_model)
+        .map_err(|_| RoutingError::InvalidField("compiler"))?;
+    Ok(RoutingImport::Add {
+        activate,
+        profile,
+        route_model,
+    })
+}
+
+/// Validates every DNS field present on a strict embedded profile BEFORE `fill_happ_defaults()`
+/// or `DnsLookups` precedence can drop legacy fields or ignore a `DoU` row's `Url`.
+fn validate_strict_embedded_dns(profile: &HappRoutingProfile) -> Result<(), RoutingError> {
+    for (domain, ip, legacy_ip, field) in [
+        (
+            &profile.remote_dns_domain,
+            &profile.remote_dns_ip,
+            &profile.legacy_remote_dns,
+            "RemoteDNS",
+        ),
+        (
+            &profile.domestic_dns_domain,
+            &profile.domestic_dns_ip,
+            &profile.legacy_domestic_dns,
+            "DomesticDNS",
+        ),
+    ] {
+        if !domain.is_empty() && crate::compiler::valid_doh_dns_server(domain).is_none() {
+            return Err(RoutingError::InvalidField(field));
+        }
+        if (!ip.is_empty() && ip.parse::<IpAddr>().is_err())
+            || (!legacy_ip.is_empty() && legacy_ip.parse::<IpAddr>().is_err())
+        {
+            return Err(RoutingError::InvalidField(field));
+        }
+    }
+    if let Some(lookups) = &profile.dns_lookups {
+        for row in &lookups.resolvers {
+            match row.kind {
+                DnsType::DoH => {
+                    if crate::compiler::valid_doh_dns_server(&row.url).is_none() {
+                        return Err(RoutingError::InvalidField("DnsLookups"));
+                    }
+                    if !row.ip.is_empty() && row.ip.parse::<IpAddr>().is_err() {
+                        return Err(RoutingError::InvalidField("DnsLookups"));
+                    }
+                }
+                DnsType::DoU => {
+                    if !row.url.is_empty() || row.ip.parse::<IpAddr>().is_err() {
+                        return Err(RoutingError::InvalidField("DnsLookups"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [import] without the names asked of the network's own resolver

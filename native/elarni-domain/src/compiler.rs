@@ -5415,6 +5415,12 @@ fn policy_target_is_http(server: &Value) -> bool {
     server.get("protocol").and_then(Value::as_str) == Some("http")
 }
 
+pub(crate) struct PolicyHttpTargets {
+    pub(crate) default_is_http: bool,
+    pub(crate) http_server_slots: BTreeSet<u32>,
+    pub(crate) http_group_slots: BTreeSet<u32>,
+}
+
 /// Validates resolver syntax and F6 DNS transport compatibility for EVERY selectable target and
 /// member (primary proxy, provider balancer including `fallbackTag`, admitted Recovery members,
 /// fixed policy servers, and every member of every reachable `select` / `fallback` / `url-test`
@@ -5424,6 +5430,46 @@ pub(crate) fn validate_policy_dns_compatibility(
     routes_v2: &RouteModelV2,
     policy_routing: Option<&PolicyRoutingRuntime>,
     default_http_tags: &[&str],
+    allow_provider_schemes: bool,
+) -> Result<(), CompileError> {
+    let mut http_server_slots = BTreeSet::new();
+    let mut http_group_slots = BTreeSet::new();
+    if let Some(pr) = policy_routing {
+        http_server_slots = pr
+            .servers
+            .iter()
+            .filter(|target| policy_target_is_http(&target.server))
+            .map(|target| target.slot)
+            .collect();
+        http_group_slots = pr
+            .groups
+            .iter()
+            .filter(|group| {
+                group
+                    .members
+                    .iter()
+                    .any(|slot| http_server_slots.contains(slot))
+            })
+            .map(|group| group.slot)
+            .collect();
+    }
+    let http_targets = PolicyHttpTargets {
+        default_is_http: !default_http_tags.is_empty(),
+        http_server_slots,
+        http_group_slots,
+    };
+    validate_policy_dns_compatibility_with_http_targets(
+        dns,
+        routes_v2,
+        &http_targets,
+        allow_provider_schemes,
+    )
+}
+
+pub(crate) fn validate_policy_dns_compatibility_with_http_targets(
+    dns: &Value,
+    routes_v2: &RouteModelV2,
+    http_targets: &PolicyHttpTargets,
     allow_provider_schemes: bool,
 ) -> Result<(), CompileError> {
     let servers_arr = dns
@@ -5464,35 +5510,23 @@ pub(crate) fn validate_policy_dns_compatibility(
         });
     }
 
-    let mut general_http = !default_http_tags.is_empty();
+    let mut general_http = http_targets.default_is_http;
     let mut scoped_http_patterns: Vec<DomainPattern> = Vec::new();
     let mut direct_before_any_http: Vec<DomainPattern> = Vec::new();
     let mut seen_http_rule = false;
 
-    if let Some(pr) = policy_routing {
-        let http_slots: BTreeSet<u32> = pr
-            .servers
-            .iter()
-            .filter(|target| policy_target_is_http(&target.server))
-            .map(|target| target.slot)
-            .collect();
-        let http_groups: BTreeSet<u32> = pr
-            .groups
-            .iter()
-            .filter(|group| group.members.iter().any(|slot| http_slots.contains(slot)))
-            .map(|group| group.slot)
-            .collect();
-        for rule in &routes_v2.rules {
-            let rule_uses_http = match rule.target {
-                EffectiveTarget::Server { slot } => http_slots.contains(&slot),
-                EffectiveTarget::Group { slot } => http_groups.contains(&slot),
-                EffectiveTarget::Proxy => !default_http_tags.is_empty(),
-                EffectiveTarget::Direct
-                | EffectiveTarget::Block
-                | EffectiveTarget::Unavailable { .. } => false,
-            };
-            if rule_uses_http {
-                seen_http_rule = true;
+    for rule in &routes_v2.rules {
+        let rule_uses_http = match rule.target {
+            EffectiveTarget::Server { slot } => http_targets.http_server_slots.contains(&slot),
+            EffectiveTarget::Group { slot } => http_targets.http_group_slots.contains(&slot),
+            EffectiveTarget::Proxy => http_targets.default_is_http,
+            EffectiveTarget::Direct
+            | EffectiveTarget::Block
+            | EffectiveTarget::Unavailable { .. } => false,
+        };
+        if rule_uses_http {
+            seen_http_rule = true;
+            if !general_http {
                 if !rule.ips.is_empty() {
                     general_http = true;
                 }
@@ -5504,25 +5538,12 @@ pub(crate) fn validate_policy_dns_compatibility(
                         scoped_http_patterns.push(pattern);
                     }
                 }
-            } else if rule.target == EffectiveTarget::Direct && !seen_http_rule {
-                for domain in &rule.domains {
-                    let pattern = parse_domain_pattern(domain);
-                    if !matches!(pattern, DomainPattern::Opaque) {
-                        direct_before_any_http.push(pattern);
-                    }
-                }
             }
-        }
-    } else if !default_http_tags.is_empty() {
-        for rule in &routes_v2.rules {
-            if rule.target == EffectiveTarget::Proxy {
-                seen_http_rule = true;
-            } else if rule.target == EffectiveTarget::Direct && !seen_http_rule {
-                for domain in &rule.domains {
-                    let pattern = parse_domain_pattern(domain);
-                    if !matches!(pattern, DomainPattern::Opaque) {
-                        direct_before_any_http.push(pattern);
-                    }
+        } else if rule.target == EffectiveTarget::Direct && !seen_http_rule {
+            for domain in &rule.domains {
+                let pattern = parse_domain_pattern(domain);
+                if !matches!(pattern, DomainPattern::Opaque) {
+                    direct_before_any_http.push(pattern);
                 }
             }
         }
@@ -5611,19 +5632,68 @@ pub(crate) fn validate_policy_dns_compatibility(
     Ok(())
 }
 
-/// Validates F6 DNS resolver syntax, transport compatibility, and `SystemDomains` safety directly
-/// on a [`RouteModelV2`] and optional [`PolicyRoutingRuntime`] (used by save/validate entrypoints).
-pub(crate) fn validate_policy_model_dns(
-    routes_v2: &RouteModelV2,
-    policy_routing: Option<&PolicyRoutingRuntime>,
+fn validate_dns_resolver_with_bootstrap(
+    address: &str,
+    bootstrap_ips: &[String],
 ) -> Result<(), crate::policy::PolicyError> {
-    use crate::policy::{PolicyError, PolicyErrorCode};
-    let map_err = |err: CompileError| match err {
-        CompileError::PolicyDnsConflict(_) => PolicyError::Code(PolicyErrorCode::PolicyDnsConflict),
-        _ => PolicyError::InvalidField("dnsPolicy"),
-    };
+    use crate::policy::PolicyError;
+    validate_dns_resolver_address(address, false)
+        .map_err(|_| PolicyError::InvalidField("dnsPolicy"))?;
+    if valid_tcp_dns_server(address).is_some() && !bootstrap_ips.is_empty() {
+        return Err(PolicyError::InvalidField("dnsPolicy"));
+    }
+    if !bootstrap_ips.is_empty()
+        && (valid_doh_dns_server(address).is_none()
+            || bootstrap_ips.len() != 1
+            || bootstrap_ips.iter().any(|ip| ip.parse::<IpAddr>().is_err()))
+    {
+        return Err(PolicyError::InvalidField("dnsPolicy"));
+    }
+    Ok(())
+}
+
+/// Shared strict DNS syntax validator for [`RouteModelV2`] used by both save/compilation
+/// validation and versioned routing explanations (rejecting credentials, malformed resolvers,
+/// invalid bootstrap IPs, invalid lookup domains, invalid `systemDomains` syntax, and invalid
+/// `staticHosts` identically to compilation).
+pub(crate) fn validate_policy_model_dns_syntax(
+    routes_v2: &RouteModelV2,
+) -> Result<(), crate::policy::PolicyError> {
+    use crate::policy::PolicyError;
+    if routes_v2.dns_servers.len() > crate::routing::MAX_DNS_LOOKUPS {
+        return Err(PolicyError::InvalidField("dnsServers"));
+    }
+    for server in &routes_v2.dns_servers {
+        validate_dns_resolver_address(server, false)
+            .map_err(|_| PolicyError::InvalidField("dnsServers"))?;
+    }
+    if routes_v2.static_hosts.len() > crate::routing::MAX_DNS_HOSTS {
+        return Err(PolicyError::InvalidField("staticHosts"));
+    }
+    for (domain, addresses) in &routes_v2.static_hosts {
+        if domain.is_empty()
+            || domain.len() > 253
+            || !domain.is_ascii()
+            || addresses.is_empty()
+            || addresses.len() > 4
+            || addresses.iter().any(|ip| ip.parse::<IpAddr>().is_err())
+        {
+            return Err(PolicyError::InvalidField("staticHosts"));
+        }
+    }
     if let Some(policy) = &routes_v2.dns_policy {
-        resolve_system_domains_v2(routes_v2, &policy.system_domains, false).map_err(map_err)?;
+        validate_dns_resolver_with_bootstrap(&policy.remote.address, &policy.remote.bootstrap_ips)?;
+        validate_dns_resolver_with_bootstrap(
+            &policy.domestic.address,
+            &policy.domestic.bootstrap_ips,
+        )?;
+        if policy.system_domains.len() > crate::routing::MAX_SYSTEM_DNS_NAMES
+            || policy.system_domains.iter().any(|name| {
+                crate::dns_names::parse_dns_name(name).is_none_or(|parsed| &parsed.key() != name)
+            })
+        {
+            return Err(PolicyError::InvalidField("dnsPolicy"));
+        }
         let lookups = policy.ordered();
         if lookups.is_empty()
             || lookups.len() > crate::routing::MAX_DNS_LOOKUPS
@@ -5632,29 +5702,30 @@ pub(crate) fn validate_policy_model_dns(
             return Err(PolicyError::InvalidField("dnsPolicy"));
         }
         for lookup in &lookups {
-            validate_dns_resolver_address(&lookup.address, false).map_err(map_err)?;
-            if valid_tcp_dns_server(&lookup.address).is_some() && !lookup.bootstrap_ips.is_empty() {
-                return Err(PolicyError::InvalidField("dnsPolicy"));
-            }
-            if !lookup.bootstrap_ips.is_empty()
-                && (valid_doh_dns_server(&lookup.address).is_none()
-                    || lookup.bootstrap_ips.len() != 1
-                    || lookup
-                        .bootstrap_ips
-                        .iter()
-                        .any(|ip| ip.parse::<IpAddr>().is_err()))
+            validate_dns_resolver_with_bootstrap(&lookup.address, &lookup.bootstrap_ips)?;
+            if let Some(domains) = &lookup.domains
+                && (domains.len() > crate::routing::MAX_ROUTING_TARGETS
+                    || domains.iter().any(|domain| {
+                        domain.is_empty()
+                            || domain.len() > 512
+                            || unreadable_geodata(domain)
+                            || invalid_regexp(domain)
+                            || domain.chars().any(char::is_whitespace)
+                            || domain.parse::<IpAddr>().is_ok()
+                            || domain.contains('/')
+                    }))
             {
                 return Err(PolicyError::InvalidField("dnsPolicy"));
             }
         }
-    } else if routes_v2.dns_servers.len() > 4 {
-        return Err(PolicyError::InvalidField("dnsServers"));
-    } else {
-        for server in &routes_v2.dns_servers {
-            validate_dns_resolver_address(server, false).map_err(map_err)?;
-        }
     }
-    let dns_json = if let Some(policy) = &routes_v2.dns_policy {
+    Ok(())
+}
+
+/// Builds the compiler-equivalent DNS JSON view of a [`RouteModelV2`] (including its default
+/// scaffold resolver when `dnsPolicy` is absent and `dnsServers` is empty).
+pub(crate) fn policy_model_dns_json(routes_v2: &RouteModelV2) -> Value {
+    if let Some(policy) = &routes_v2.dns_policy {
         let lookups = policy.ordered();
         let mut servers = Vec::with_capacity(lookups.len());
         let mut has_scoped = false;
@@ -5673,10 +5744,28 @@ pub(crate) fn validate_policy_model_dns(
         })
     } else {
         json!({
-            "servers": routes_v2.dns_servers,
+            "servers": routes_v2.dns_scaffold().dns_servers,
             "disableFallbackIfMatch": false,
         })
+    }
+}
+
+/// Validates F6 DNS resolver syntax, transport compatibility, and `SystemDomains` safety directly
+/// on a [`RouteModelV2`] and optional [`PolicyRoutingRuntime`] (used by save/validate entrypoints).
+pub(crate) fn validate_policy_model_dns(
+    routes_v2: &RouteModelV2,
+    policy_routing: Option<&PolicyRoutingRuntime>,
+) -> Result<(), crate::policy::PolicyError> {
+    use crate::policy::{PolicyError, PolicyErrorCode};
+    let map_err = |err: CompileError| match err {
+        CompileError::PolicyDnsConflict(_) => PolicyError::Code(PolicyErrorCode::PolicyDnsConflict),
+        _ => PolicyError::InvalidField("dnsPolicy"),
     };
+    validate_policy_model_dns_syntax(routes_v2)?;
+    if let Some(policy) = &routes_v2.dns_policy {
+        resolve_system_domains_v2(routes_v2, &policy.system_domains, false).map_err(map_err)?;
+    }
+    let dns_json = policy_model_dns_json(routes_v2);
     validate_policy_dns_compatibility(&dns_json, routes_v2, policy_routing, &[], false)
         .map_err(map_err)
 }

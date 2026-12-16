@@ -1551,22 +1551,57 @@ impl Default for RouteModelV2Options<'_> {
     }
 }
 
+/// Resolution status of one declared managed source (Plan §3.1: distinguishes valid empty from
+/// absent/failed download).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ManagedSourceStatus {
+    Ready,
+    Empty,
+    Missing,
+}
+
+/// Ordered metadata for one declared managed source resolved alongside [`RouteModelV2`], preserving
+/// policy position and target even when empty or missing.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ResolvedManagedSource {
+    pub source_id: String,
+    pub url: String,
+    pub destination: ManagedDestination,
+    pub index: Option<u32>,
+    pub target: Option<PolicyTarget>,
+    pub status: ManagedSourceStatus,
+    pub count: usize,
+}
+
+impl fmt::Debug for ResolvedManagedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ResolvedManagedSource([REDACTED], destination={:?}, index={:?}, status={:?}, count={})",
+            self.destination, self.index, self.status, self.count
+        )
+    }
+}
+
 /// Effective ordered v2 route model, reachable slot map, and any recorded missing managed sources.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ResolvedRouteModelV2 {
     pub route_model: RouteModelV2,
     pub slots: PolicySlotMap,
     pub missing_managed_sources: Vec<String>,
+    pub managed_sources: Vec<ResolvedManagedSource>,
 }
 
 impl fmt::Debug for ResolvedRouteModelV2 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "ResolvedRouteModelV2(route_model={:?}, slots={:?}, missing_managed_sources={})",
+            "ResolvedRouteModelV2(route_model={:?}, slots={:?}, missing_managed_sources={}, managed_sources={})",
             self.route_model,
             self.slots,
-            self.missing_managed_sources.len()
+            self.missing_managed_sources.len(),
+            self.managed_sources.len()
         )
     }
 }
@@ -1621,6 +1656,7 @@ pub fn resolve_effective_route_model_v2(
 
     let mut validated_routing_lists: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut missing_managed_sources = Vec::new();
+    let mut managed_meta: BTreeMap<&str, (ManagedSourceStatus, usize)> = BTreeMap::new();
     let mut dns_policy = base_model.dns_policy;
     for source in &profile.managed_sources {
         match managed_lists.get(&source.id) {
@@ -1629,7 +1665,8 @@ pub fn resolve_effective_route_model_v2(
                     return Err(PolicyError::Code(PolicyErrorCode::PolicyAssetsMissing));
                 }
                 MissingManagedListBehavior::Record => {
-                    missing_managed_sources.push(source.id.clone())
+                    missing_managed_sources.push(source.id.clone());
+                    managed_meta.insert(source.id.as_str(), (ManagedSourceStatus::Missing, 0));
                 }
             },
             Some(ManagedListState::Ready(domains)) => {
@@ -1637,6 +1674,13 @@ pub fn resolve_effective_route_model_v2(
                 let deduped =
                     crate::routing::validate_persisted_managed_domains(domains, source.match_mode)
                         .map_err(routing_error_to_policy)?;
+                let count = deduped.len();
+                let status = if count == 0 {
+                    ManagedSourceStatus::Empty
+                } else {
+                    ManagedSourceStatus::Ready
+                };
+                managed_meta.insert(source.id.as_str(), (status, count));
                 if source.destination == ManagedDestination::Dns {
                     if !deduped.is_empty() {
                         crate::routing::merge_dns_managed_list(
@@ -1664,6 +1708,7 @@ pub fn resolve_effective_route_model_v2(
         TargetSlotResolution::Deterministic => PolicySlotMap::new(),
         TargetSlotResolution::Fixed(fixed) => fixed.clone(),
     };
+    let mut managed_rule_info: BTreeMap<&str, (u32, PolicyTarget)> = BTreeMap::new();
     let mut rules = Vec::with_capacity(active_policy.rules.len());
     for (idx, rule) in active_policy.rules.iter().enumerate() {
         let index = idx as u32;
@@ -1703,6 +1748,7 @@ pub fn resolve_effective_route_model_v2(
                 });
             }
             PolicyRule::Managed { source_id, target } => {
+                managed_rule_info.insert(source_id.as_str(), (index, target.clone()));
                 if let Some(domains) = validated_routing_lists.get(source_id.as_str())
                     && !domains.is_empty()
                 {
@@ -1727,6 +1773,30 @@ pub fn resolve_effective_route_model_v2(
         }
     }
 
+    let managed_sources = profile
+        .managed_sources
+        .iter()
+        .map(|source| {
+            let (status, count) = managed_meta
+                .get(source.id.as_str())
+                .copied()
+                .unwrap_or((ManagedSourceStatus::Missing, 0));
+            let (index, target) = managed_rule_info
+                .get(source.id.as_str())
+                .map(|(i, t)| (Some(*i), Some(t.clone())))
+                .unwrap_or((None, None));
+            ResolvedManagedSource {
+                source_id: source.id.clone(),
+                url: source.url.clone(),
+                destination: source.destination,
+                index,
+                target,
+                status,
+                count,
+            }
+        })
+        .collect();
+
     let route_model = RouteModelV2 {
         version: ROUTE_MODEL_V2_VERSION,
         rules,
@@ -1742,6 +1812,7 @@ pub fn resolve_effective_route_model_v2(
         route_model,
         slots,
         missing_managed_sources,
+        managed_sources,
     })
 }
 
