@@ -547,7 +547,17 @@ func invokePing(payload json.RawMessage) string {
 	} else {
 		limit = nodep.ProbeLimit(request.Timeout, request.Samples, request.Mode)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if request.RunningCore {
+		// Running-core probes run through coreProbeScheduler, which separates admission wait from
+		// the per-request network timeout / transfer limits started strictly after admission.
+		ctx, cancel = context.WithCancel(context.Background())
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), limit)
+	}
 	defer cancel()
 	if request.OperationID != "" {
 		probeOperations.Lock()
@@ -866,35 +876,35 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 			folded, ambiguous = share.FoldJSONKey(key)
 		}
 		if ambiguous {
-			recordStrict(fmt.Errorf("%w: ambiguous invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			recordStrict(fmt.Errorf("%w: ambiguous invoke envelope field", xray.ErrPolicyInvalid))
 		}
 		switch folded {
 		case "apiversion":
 			if seenAPIVersion {
-				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field %q", xray.ErrPolicyInvalid, key))
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field", xray.ErrPolicyInvalid))
 			}
 			seenAPIVersion = true
 			if key != "apiVersion" {
-				recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
 			}
 		case "method":
 			if seenMethod {
-				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field %q", xray.ErrPolicyInvalid, key))
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field", xray.ErrPolicyInvalid))
 			}
 			seenMethod = true
 			if key != "method" {
-				recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
 			}
 		case "payload":
 			if seenPayload {
-				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field %q", xray.ErrPolicyInvalid, key))
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field", xray.ErrPolicyInvalid))
 			}
 			seenPayload = true
 			if key != "payload" {
-				recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
 			}
 		default:
-			recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
 		}
 
 		pos = skipJSONWS(trimmed, keyEnd)
@@ -1008,7 +1018,7 @@ func scanStrictJSONObject(trimmed []byte, fieldLabel string, invalidErr, trailin
 		}
 		folded, ambiguous := share.FoldJSONKey(key)
 		if seen[folded] || ambiguous {
-			return fmt.Errorf("%w: duplicate or ambiguous %s field %q", xray.ErrPolicyInvalid, fieldLabel, key)
+			return fmt.Errorf("%w: duplicate or ambiguous %s field", xray.ErrPolicyInvalid, fieldLabel)
 		}
 		seen[folded] = true
 		pos = skipJSONWS(trimmed, keyEnd)
@@ -1104,7 +1114,7 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 				}
 				return valEnd, nil
 			default:
-				return pos, fmt.Errorf("%w: unknown runXrayFromJson field %q", xray.ErrPolicyInvalid, key)
+				return pos, fmt.Errorf("%w: unknown runXrayFromJson field", xray.ErrPolicyInvalid)
 			}
 		})
 	if err != nil {
@@ -1382,7 +1392,7 @@ func validateEmptyPolicyPayload(payload json.RawMessage, method string) error {
 	}
 	val, err := share.DecodeStrictJSONNumbers(trimmed)
 	if err != nil {
-		return fmt.Errorf("%w: %v", xray.ErrPolicyInvalid, err)
+		return fmt.Errorf("%w: invalid JSON payload", xray.ErrPolicyInvalid)
 	}
 	obj, ok := val.(map[string]any)
 	if !ok || len(obj) != 0 {
@@ -1510,7 +1520,7 @@ func decodeReloadRoutingWithPolicyPayload(payload json.RawMessage) (ReloadRoutin
 				hasRevision = true
 				return valEnd, nil
 			default:
-				return pos, fmt.Errorf("%w: unknown reloadRoutingWithPolicy field %q", xray.ErrPolicyInvalid, key)
+				return pos, fmt.Errorf("%w: unknown reloadRoutingWithPolicy field", xray.ErrPolicyInvalid)
 			}
 		})
 	if err != nil {

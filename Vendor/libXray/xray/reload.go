@@ -477,6 +477,9 @@ func ReloadRouting(configJSON string) error {
 		removeOutboundHandler(manager, tag)
 	}
 	runningConfig = configJSON
+	if coreProbeScheduler != nil {
+		coreProbeScheduler.UpdateConfigDescriptors(configJSON)
+	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	// The rules and outbounds are in place: an app whose per-app route changed reconnects by the
@@ -699,8 +702,12 @@ func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, exp
 	nextSession.inheritRevisionHistory(corePolicy)
 	nextSession.replay = corePolicy.replay
 	nextSession.manualChoices = corePolicy.manualChoices
+	nextSession.scheduler = corePolicy.scheduler
 	corePolicy = nextSession
 	runningConfig = configJSON
+	if coreProbeScheduler != nil {
+		coreProbeScheduler.UpdateConfigDescriptors(configJSON)
+	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	if perAppRulesChanged(running, configJSON) {

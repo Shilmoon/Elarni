@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/session"
 )
 
 var ErrRetryFailed = errors.New("all retry attempts failed")
@@ -59,7 +60,7 @@ func (r *retryer) OnContext(ctx context.Context, method func() error) error {
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 			accumulatedError = append(accumulatedError, err)
 		}
-		if attempt >= r.totalAttempt || ctx.Err() != nil || futile(err) {
+		if attempt >= r.totalAttempt || session.IsProbe(ctx) || ctx.Err() != nil || futile(err) {
 			break
 		}
 		timer := time.NewTimer(time.Duration(r.nextDelay()) * time.Millisecond)

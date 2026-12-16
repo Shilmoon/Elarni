@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/retry"
+	"github.com/xtls/xray-core/common/session"
 )
 
 func refusedDialError(t *testing.T) error {
@@ -109,3 +110,29 @@ type timeoutError struct{}
 func (*timeoutError) Error() string   { return "i/o timeout" }
 func (*timeoutError) Timeout() bool   { return true }
 func (*timeoutError) Temporary() bool { return true }
+
+// Scheduled probes must issue at most one physical dial attempt per scheduler admission.
+func TestOnContextStopsAfterSingleAttemptForProbes(t *testing.T) {
+	probeCtx := session.ContextWithProbe(context.Background())
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"reset", io.ErrUnexpectedEOF},
+		{"marked again", retry.Again(context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			err := retry.ExponentialBackoff(5, 100).OnContext(probeCtx, func() error {
+				attempts++
+				return tc.err
+			})
+			if !errors.Is(err, retry.ErrRetryFailed) {
+				t.Fatalf("err = %v, want ErrRetryFailed", err)
+			}
+			if attempts != 1 {
+				t.Fatalf("probe executed %d attempts, want strictly 1", attempts)
+			}
+		})
+	}
+}

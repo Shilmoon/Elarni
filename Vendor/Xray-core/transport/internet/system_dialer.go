@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 )
@@ -153,6 +154,11 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		if err != nil {
 			return nil, err
 		}
+		if obs := session.ProbeDialObserverFromContext(ctx); obs != nil {
+			if err := obs(ctx, "udp", destAddr.String()); err != nil {
+				return nil, err
+			}
+		}
 		srcAddr := resolveSrcAddr(net.Network_UDP, src)
 		if srcAddr == nil {
 			// some OS don't support mapped IPv4 dual stack
@@ -223,11 +229,17 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		KeepAliveConfig: keepAliveConfig,
 	}
 
-	if sockopt != nil || len(Controllers) > 0 || RequiredSocketController != nil {
+	probeDialObserver := session.ProbeDialObserverFromContext(ctx)
+	if sockopt != nil || len(Controllers) > 0 || RequiredSocketController != nil || probeDialObserver != nil {
 		if sockopt != nil && sockopt.TcpMptcp {
 			dialer.SetMultipathTCP(true)
 		}
 		dialer.Control = func(network, address string, c syscall.RawConn) error {
+			if probeDialObserver != nil {
+				if err := probeDialObserver(ctx, network, address); err != nil {
+					return err
+				}
+			}
 			for _, ctl := range Controllers {
 				if err := ctl(network, address, c); err != nil {
 					return errors.New("failed to apply external controller").Base(err)
@@ -281,6 +293,11 @@ func WithAdapter(dialer SystemDialerAdapter) SystemDialer {
 }
 
 func (v *SimpleSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	if obs := session.ProbeDialObserverFromContext(ctx); obs != nil {
+		if err := obs(ctx, dest.Network.SystemString(), dest.NetAddr()); err != nil {
+			return nil, err
+		}
+	}
 	return v.adapter.Dial(dest.Network.SystemString(), dest.NetAddr())
 }
 

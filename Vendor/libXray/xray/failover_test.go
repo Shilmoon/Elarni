@@ -2114,14 +2114,21 @@ func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
 		mu     sync.Mutex
 		starts []time.Duration
 	)
+	hedgeArmed := make(chan struct{}, 4)
 	timings := defaultFailoverTimings
 	timings.hedge = 200 * time.Millisecond // shorter than 500ms spacing: scheduler MUST still enforce 500ms!
 	timings.scheduler = sched
 	timings.memberKeys = map[string][]string{"a": {"hedge-sni.example"}, "b": {"b.example"}}
-	timings.onDialStart = func(_ string, admittedAt time.Time, _ time.Duration) {
+	timings.onDialStart = func(_ string, dialAt time.Time, _ time.Duration) {
 		mu.Lock()
-		starts = append(starts, admittedAt.Sub(baseTime))
+		starts = append(starts, dialAt.Sub(baseTime))
 		mu.Unlock()
+	}
+	timings.onHedgeArmed = func() {
+		select {
+		case hedgeArmed <- struct{}{}:
+		default:
+		}
 	}
 
 	if err := startFailover(FailoverSpec{
@@ -2154,15 +2161,25 @@ func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
 		mu.Unlock()
 		return n == 1 && sched.Stats().Queued == 1
 	})
+	// Drain page 1's hedgeArmed signal if delivered before page 1 failed.
+	for len(hedgeArmed) > 0 {
+		<-hedgeArmed
+	}
 	clock.Advance(500 * time.Millisecond)
 
-	// Page 2 (/slow) admitted at 500ms; hedge timer arms for 200ms -> at 700ms Page 3 (/ok) queues.
-	waitCondition(t, 2*time.Second, "page 2 admitted", func() bool {
+	// Page 2 (/slow) admitted at 500ms; wait deterministically for both actual dial start AND
+	// hedge timer registration before advancing the fake clock by 200ms.
+	waitCondition(t, 2*time.Second, "page 2 dialed", func() bool {
 		mu.Lock()
 		n := len(starts)
 		mu.Unlock()
 		return n == 2
 	})
+	select {
+	case <-hedgeArmed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for page 2 hedge timer registration")
+	}
 	clock.Advance(200 * time.Millisecond)
 	waitCondition(t, 2*time.Second, "hedge page 3 queued", func() bool {
 		return sched.Stats().Queued == 1
@@ -2211,9 +2228,10 @@ func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
 	defer sched.Stop()
 
 	// Hold candidate b's key busy for 5s so failover's 200ms queue wait times out.
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "b", Keys: []string{"busy-b.example"}})
 	ttl := int64(5000)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-qt", NetworkGeneration: 0, Keys: []string{"busy-b.example"}, TTLMs: &ttl,
+		Session: "sess-qt", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "b"}, TTLMs: &ttl,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2332,9 +2350,10 @@ func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *te
 	defer sched.Stop()
 
 	// Hold b's key busy for 3.5 s (> 3 s network timeout).
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "b", Keys: []string{"slow-last.example"}})
 	ttl := int64(3500)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-slow-last", NetworkGeneration: 0, Keys: []string{"slow-last.example"}, TTLMs: &ttl,
+		Session: "sess-slow-last", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "b"}, TTLMs: &ttl,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -2388,5 +2407,218 @@ func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *te
 	if f.active != 1 || f.switches != 1 || f.exhausted {
 		t.Fatalf("slow last responder after 3.5s queue wait should have succeeded: active=%d switches=%d exhausted=%v",
 			f.active, f.switches, f.exhausted)
+	}
+}
+
+// Regression for P0 Finding #1: cancelling the first pending attempt of a multi-page probe
+// before its hedge launches MUST exit the probe loop immediately and never deadlock StopXray().
+func TestFailoverMultiPageCancelBeforeHedgeDoesNotDeadlockStopXray(t *testing.T) {
+	accepted := make(chan struct{}, 2)
+	releaseConn := make(chan struct{})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		close(releaseConn)
+		_ = ln.Close()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				select {
+				case accepted <- struct{}{}:
+				default:
+				}
+				<-releaseConn
+			}(c)
+		}
+	}()
+
+	raw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"outbounds": []any{
+			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": ln.Addr().String()}},
+			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": ln.Addr().String()}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+		},
+	})
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+
+	timings := defaultFailoverTimings
+	timings.hedge = 10 * time.Second // ensure hedge never launches before cancellation
+	timings.probe = 10 * time.Second
+	timings.idle = time.Hour
+	timings.transferDelay = time.Hour
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"a", "b"},
+		Targets: []FailoverTarget{
+			{URL: "http://probe.test/page1"},
+			{URL: "http://probe.test/page2"},
+			{URL: "http://probe.test/page3"},
+		},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest 1: direct parent cancellation while attempt 1 is in-flight before hedge launches.
+	coreServerMu.Lock()
+	f := coreFailover
+	coreServerMu.Unlock()
+	probeCtx, probeCancel := context.WithCancel(context.Background())
+	probeDone := make(chan ProbeOutcome, 1)
+	go func() {
+		probeDone <- f.probe(probeCtx, f.members[0], ProbePriorityOutage)
+	}()
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first target never connected")
+	}
+	probeCancel()
+	select {
+	case outcome := <-probeDone:
+		if outcome != ProbeOutcomeCancelled || outcome.IsFailureEvidence() {
+			t.Fatalf("cancelled multi-page probe outcome = %q, want non-failure ProbeOutcomeCancelled", outcome)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("multi-page probe deadlocked on parent cancellation before hedge launch")
+	}
+
+	// Subtest 2: Start failover with a short idle trigger so its OWN background goroutine runs
+	// a 3-target probe blocked on attempt 1 before hedge launches, then call StopXray() while
+	// coreServerMu is held and verify StopXray() exits promptly with zero deadlock!
+	stopTimings := defaultFailoverTimings
+	stopTimings.tick = 10 * time.Millisecond
+	stopTimings.idle = 20 * time.Millisecond
+	stopTimings.hedge = 10 * time.Second
+	stopTimings.probe = 10 * time.Second
+	stopTimings.transferDelay = time.Hour
+	if err := StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"a", "b"},
+		Targets: []FailoverTarget{
+			{URL: "http://probe.test/page1"},
+			{URL: "http://probe.test/page2"},
+			{URL: "http://probe.test/page3"},
+		},
+	}, stopTimings); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background failover probe never connected")
+	}
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- StopXray()
+	}()
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("StopXray failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("StopXray deadlocked while multi-page probe was pending before hedge launch")
+	}
+}
+
+// Regression for P1 Finding #3: an HTTP proxy outbound probe MUST execute strictly 1 physical TCP
+// dial per scheduler admission (Xray-core retry.ExponentialBackoff must not retry probes).
+func TestHTTPOutboundProbeIssuesStrictlyOnePhysicalDialPerAdmission(t *testing.T) {
+	var dialCount atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dialCount.Add(1)
+			// Close immediately (EOF, not ECONNREFUSED): legacy retry.On(5, 100) retried 5 times!
+			_ = c.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	raw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "http-a",
+				"protocol": "http",
+				"settings": map[string]any{"address": "127.0.0.1", "port": port},
+			},
+			map[string]any{
+				"tag":      "http-b",
+				"protocol": "http",
+				"settings": map[string]any{"address": "127.0.0.1", "port": port},
+			},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:http-a"}}},
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+		},
+	})
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+
+	var observedDials atomic.Int32
+	timings := defaultFailoverTimings
+	timings.idle = time.Hour
+	timings.transferDelay = time.Hour
+	timings.onDialStart = func(string, time.Time, time.Duration) {
+		observedDials.Add(1)
+	}
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"http-a", "http-b"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	coreServerMu.Lock()
+	f := coreFailover
+	coreFailover = nil
+	coreServerMu.Unlock()
+	f.cancel()
+	<-f.done
+
+	outcome := f.probe(context.Background(), f.members[0], ProbePriorityOutage)
+	if outcome != ProbeOutcomeFailed {
+		t.Fatalf("HTTP outbound probe outcome = %q, want ProbeOutcomeFailed", outcome)
+	}
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("HTTP outbound issued %d physical TCP dials for 1 scheduler admission, want strictly 1", got)
+	}
+	if got := observedDials.Load(); got != 1 {
+		t.Fatalf("physical dial observer fired %d times, want strictly 1", got)
 	}
 }

@@ -6,14 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xtls/libxray/nodep"
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -151,13 +155,19 @@ func waitCondition(t *testing.T, timeout time.Duration, desc string, cond func()
 	}
 }
 
+func baselineGoroutines() int {
+	runtime.GC()
+	runtime.Gosched()
+	return runtime.NumGoroutine()
+}
+
 func assertNoSchedulerGoroutineLeak(t *testing.T, before int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		runtime.GC()
 		after := runtime.NumGoroutine()
-		if after <= before+2 {
+		if after <= before {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -220,7 +230,7 @@ func TestProbeSchedulerKeyNormalizationAndDeviceClasses(t *testing.T) {
 }
 
 func TestProbeSchedulerFakeClockThousandQueuedRequestsZeroLeaks(t *testing.T) {
-	beforeGoroutines := runtime.NumGoroutine()
+	beforeGoroutines := baselineGoroutines()
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
 	sched := NewProbeScheduler(ProbeSchedulerOptions{
@@ -529,11 +539,13 @@ func TestProbeSchedulerQueueWaitExceedsNetworkTimeoutAndSlowLastResponder(t *tes
 	defer sched.Stop()
 
 	// Hold key busy for 3.5 s (> 3.0 s network timeout) using an external permit.
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "slow-ob", Keys: []string{"slow.example"}})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "dead-ob", Keys: []string{"dead.example"}})
 	ttl := int64(3500)
 	permit, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
 		Session:           "sess-qwait",
 		NetworkGeneration: 0,
-		Keys:              []string{"slow.example"},
+		Target:            &ProbeReserveTarget{OutboundTag: "slow-ob"},
 		TTLMs:             &ttl,
 	})
 	if err != nil {
@@ -589,7 +601,7 @@ func TestProbeSchedulerQueueWaitExceedsNetworkTimeoutAndSlowLastResponder(t *tes
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
 		Session:           "sess-qwait",
 		NetworkGeneration: 0,
-		Keys:              []string{"dead.example"},
+		Target:            &ProbeReserveTarget{OutboundTag: "dead-ob"},
 		TTLMs:             &ttl2,
 	}); err != nil {
 		t.Fatalf("ReserveExternal(dead) failed: %v", err)
@@ -633,7 +645,7 @@ func TestProbeSchedulerQueueWaitExceedsNetworkTimeoutAndSlowLastResponder(t *tes
 }
 
 func TestProbeSchedulerNonFailureClassificationsAndCancellation(t *testing.T) {
-	beforeGoroutines := runtime.NumGoroutine()
+	beforeGoroutines := baselineGoroutines()
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
 	sched := NewProbeScheduler(ProbeSchedulerOptions{
@@ -764,9 +776,10 @@ func TestProbeSchedulerPriorityWithoutBackgroundStarvation(t *testing.T) {
 	defer sched.Stop()
 
 	// Occupy the key initially so all subsequent requests queue cleanly before we inspect ordering.
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "contended-ob", Keys: []string{"contended.example"}})
 	ttl := int64(500)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-prio", NetworkGeneration: 0, Keys: []string{"contended.example"}, TTLMs: &ttl,
+		Session: "sess-prio", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "contended-ob"}, TTLMs: &ttl,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -837,7 +850,7 @@ func TestProbeSchedulerPriorityWithoutBackgroundStarvation(t *testing.T) {
 }
 
 func TestProbeSchedulerCoalescingAndFreshSampleCompatibility(t *testing.T) {
-	beforeGoroutines := runtime.NumGoroutine()
+	beforeGoroutines := baselineGoroutines()
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
 	sched := NewProbeScheduler(ProbeSchedulerOptions{
@@ -1001,7 +1014,7 @@ func TestProbeSchedulerCoalescingAndFreshSampleCompatibility(t *testing.T) {
 }
 
 func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.T) {
-	beforeGoroutines := runtime.NumGoroutine()
+	beforeGoroutines := baselineGoroutines()
 	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	clock := newFakeProbeClock(baseTime)
 	sched := NewProbeScheduler(ProbeSchedulerOptions{
@@ -1011,15 +1024,19 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 		MinKeySpacing:        DefaultProbeKeySpacing,
 		Clock:                clock,
 	})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "ext-ob", Keys: []string{"Ext.Example.", "203.0.113.5"}})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "other-ob", Keys: []string{"other.example", "::ffff:203.0.113.5"}})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "expire-ob", Keys: []string{"expire.example"}})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "stop-ob", Keys: []string{"stop.example"}})
 
 	// 1. Session & network generation rejections.
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "wrong-session", NetworkGeneration: 0, Keys: []string{"ext.example"},
+		Session: "wrong-session", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "ext-ob"},
 	}); !errors.Is(err, ErrPolicySessionChanged) {
 		t.Fatalf("wrong session err = %v, want ErrPolicySessionChanged", err)
 	}
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 99, Keys: []string{"ext.example"},
+		Session: "sess-ext", NetworkGeneration: 99, Target: &ProbeReserveTarget{OutboundTag: "ext-ob"},
 	}); !errors.Is(err, ErrProbeNetworkChanged) {
 		t.Fatalf("wrong netGen err = %v, want ErrProbeNetworkChanged", err)
 	}
@@ -1027,7 +1044,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	// 2. Oversized requested TTL is capped to MaxExternalReservationTTL (30s).
 	bigTTL := int64(90_000)
 	p1, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 0, Keys: []string{"Ext.Example.", "203.0.113.5"}, TTLMs: &bigTTL,
+		Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "ext-ob"}, TTLMs: &bigTTL,
 	})
 	if err != nil {
 		t.Fatalf("ReserveExternal p1 failed: %v", err)
@@ -1039,7 +1056,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	// 3. Immediate zero-wait reservation on overlapping key fails with ErrProbeQueueTimeout.
 	zeroWait := int64(0)
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 0, Keys: []string{"other.example", "::ffff:203.0.113.5"}, MaxQueueWaitMs: &zeroWait,
+		Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "other-ob"}, MaxQueueWaitMs: &zeroWait,
 	}); !errors.Is(err, ErrProbeQueueTimeout) {
 		t.Fatalf("zero-wait overlapping reserve err = %v, want ErrProbeQueueTimeout", err)
 	}
@@ -1085,7 +1102,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	// 5. Permit auto-expiry frees concurrency slot and admits queued waiter.
 	shortTTL := int64(600)
 	p2, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: 0, Keys: []string{"expire.example"}, TTLMs: &shortTTL,
+		Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "expire-ob"}, TTLMs: &shortTTL,
 	})
 	if err != nil {
 		t.Fatalf("ReserveExternal p2 failed: %v", err)
@@ -1093,7 +1110,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	waiterDone := make(chan ProbeReserveResponse, 1)
 	go func() {
 		r, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-			Session: "sess-ext", NetworkGeneration: 0, Keys: []string{"expire.example"},
+			Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "expire-ob"},
 		})
 		if err != nil {
 			t.Errorf("queued ReserveExternal failed: %v", err)
@@ -1118,7 +1135,7 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	queuedNetErr := make(chan error, 1)
 	go func() {
 		_, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-			Session: "sess-ext", NetworkGeneration: 0, Keys: []string{"expire.example"},
+			Session: "sess-ext", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "expire-ob"},
 		})
 		queuedNetErr <- err
 	}()
@@ -1134,14 +1151,14 @@ func TestProbeSchedulerExternalReservationsLifecycleAndSharedSpacing(t *testing.
 	// 7. Stop() cancels queued reservations cleanly and leaks zero goroutines.
 	newGen := sched.NetworkGeneration()
 	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-		Session: "sess-ext", NetworkGeneration: newGen, Keys: []string{"stop.example"},
+		Session: "sess-ext", NetworkGeneration: newGen, Target: &ProbeReserveTarget{OutboundTag: "stop-ob"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	stopErr := make(chan error, 1)
 	go func() {
 		_, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
-			Session: "sess-ext", NetworkGeneration: newGen, Keys: []string{"stop.example"},
+			Session: "sess-ext", NetworkGeneration: newGen, Target: &ProbeReserveTarget{OutboundTag: "stop-ob"},
 		})
 		stopErr <- err
 	}()
@@ -1297,4 +1314,965 @@ func TestPolicyProbeMemberHookUsesSharedSchedulerAndStallTransfer(t *testing.T) 
 	if genAfter := ActiveProbeScheduler().NetworkGeneration(); genAfter <= genBefore {
 		t.Fatalf("SocketPathChanged did not advance active scheduler generation: %d -> %d", genBefore, genAfter)
 	}
+}
+
+// Regression for P1 Finding #2: PingRunningCore and TransferRunningCore MUST route through
+// coreProbeScheduler, sharing 500 ms spacing and concurrency caps with external permits and
+// starting per-request timeouts / transfer limits strictly AFTER admission.
+func TestRunningCorePingAndTransferShareSchedulerSpacingAndCaps(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	var hits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	bigBody := bytesRepeat('a', 110_000)
+	mux.HandleFunc("/big", func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(bigBody)))
+		_, _ = w.Write(bigBody)
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	cfgRaw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "direct",
+				"protocol": "freedom",
+				"settings": map[string]any{
+					"finalRules": []any{map[string]any{"action": "allow", "ip": []string{"127.0.0.1/32"}}},
+				},
+			},
+		},
+	})
+	if err := RunXrayFromJSON(string(cfgRaw)); err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	sessID := ActiveCoreSessionID()
+	netGen := ActiveProbeScheduler().NetworkGeneration()
+
+	// 1. PingRunningCore followed immediately by TransferRunningCore enforces >= 500 ms spacing.
+	t0 := time.Now()
+	if _, _, err := PingRunningCore(context.Background(), 2, baseURL+"/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
+		t.Fatalf("PingRunningCore failed: %v", err)
+	}
+	trRes, err := TransferRunningCore(context.Background(), baseURL+"/big", nodep.TransferLimits{Total: 2 * time.Second, Idle: 500 * time.Millisecond, Pass: 96_000})
+	elapsed := time.Since(t0)
+	if err != nil || trRes.Verdict != nodep.TransferOK || trRes.Bytes < 96_000 {
+		t.Fatalf("TransferRunningCore = (%+v, %v), want ok >= 96000 bytes", trRes, err)
+	}
+	if elapsed < 450*time.Millisecond {
+		t.Fatalf("TransferRunningCore bypassed 500ms spacing after PingRunningCore: elapsed=%v", elapsed)
+	}
+
+	// Immediately after TransferRunningCore, a zero-wait external reservation on 127.0.0.1 MUST hit queue timeout.
+	zeroWait := int64(0)
+	if _, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session:           sessID,
+		NetworkGeneration: netGen,
+		Target:            &ProbeReserveTarget{OutboundTag: "direct"},
+		Keys:              []string{"127.0.0.1"},
+		MaxQueueWaitMs:    &zeroWait,
+	}); !errors.Is(err, ErrProbeQueueTimeout) {
+		t.Fatalf("zero-wait ReserveProbeStart right after TransferRunningCore = %v, want ErrProbeQueueTimeout", err)
+	}
+
+	// 2. Fill MaxPerKeyConcurrency (2) on 127.0.0.1 via external permits -> PingRunningCore MUST queue
+	// (not bypass) and cancel cleanly without hitting the HTTP server!
+	ttl := int64(5000)
+	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen,
+		Target: &ProbeReserveTarget{OutboundTag: "direct"}, Keys: []string{"127.0.0.1"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p1 failed: %v", err)
+	}
+	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen,
+		Target: &ProbeReserveTarget{OutboundTag: "direct"}, Keys: []string{"127.0.0.1"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p2 failed: %v", err)
+	}
+
+	hitsBefore := hits.Load()
+	pingCtx, pingCancel := context.WithCancel(context.Background())
+	pingErrCh := make(chan error, 1)
+	go func() {
+		_, _, err := PingRunningCore(pingCtx, 1, baseURL+"/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
+		pingErrCh <- err
+	}()
+	waitCondition(t, 2*time.Second, "PingRunningCore queued behind permits", func() bool {
+		return ActiveProbeScheduler().Stats().Queued == 1
+	})
+	pingCancel()
+	if err := <-pingErrCh; !errors.Is(err, ErrProbeCancelled) {
+		t.Fatalf("cancelled queued PingRunningCore err = %v, want ErrProbeCancelled", err)
+	}
+	if hits.Load() != hitsBefore {
+		t.Fatalf("cancelled PingRunningCore bypassed scheduler and hit server")
+	}
+
+	// 3. Queue wait > transfer limit still gets its full post-admission transfer budget once released.
+	trDone := make(chan struct {
+		res nodep.TransferResult
+		err error
+	}, 1)
+	go func() {
+		r, e := TransferRunningCore(context.Background(), baseURL+"/big", nodep.TransferLimits{
+			Total: 800 * time.Millisecond, Idle: 400 * time.Millisecond, Pass: 96_000,
+		})
+		trDone <- struct {
+			res nodep.TransferResult
+			err error
+		}{r, e}
+	}()
+	waitCondition(t, 2*time.Second, "TransferRunningCore queued behind permits", func() bool {
+		return ActiveProbeScheduler().Stats().Queued == 1
+	})
+	// Hold permits for 900ms (> 800ms transfer Total limit!), then release.
+	time.Sleep(900 * time.Millisecond)
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p1.PermitID})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p2.PermitID})
+	got := <-trDone
+	if got.err != nil || got.res.Verdict != nodep.TransferOK || got.res.Bytes < 96_000 {
+		t.Fatalf("TransferRunningCore after queue wait > Total limit = (%+v, %v), want ok", got.res, got.err)
+	}
+}
+
+// Regression for P1 Finding #3: if an admitted goroutine is delayed before starting its physical
+// dial, the next intersecting probe MUST still wait >= 500 ms after the ACTUAL dial start.
+func TestProbeSchedulerDelayedGoroutineEnforcesActualDialSpacing(t *testing.T) {
+	beforeGoroutines := baselineGoroutines()
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-delay",
+		MaxGlobalConcurrency: 4,
+		MaxPerKeyConcurrency: 2,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+
+	p1Admitted := make(chan struct{})
+	allowP1Dial := make(chan struct{})
+	p1Dialed := make(chan time.Duration, 1)
+	releaseP1 := make(chan struct{})
+	p1Done := make(chan ProbeResult, 1)
+
+	go func() {
+		p1Done <- sched.Run(context.Background(), ProbeRequest{
+			Keys:           []string{"delayed-sni.example"},
+			TrackDialStart: true,
+			BypassCoalesce: true,
+		}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
+			close(p1Admitted)
+			<-allowP1Dial
+			if err := adm.MarkDialStart(dialCtx, "198.51.100.10:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			p1Dialed <- clock.Now().Sub(baseTime)
+			<-releaseP1
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	<-p1Admitted
+
+	// Queue Probe 2 on the exact same SNI at t=0.
+	p2Dialed := make(chan time.Duration, 1)
+	p2Done := make(chan ProbeResult, 1)
+	go func() {
+		p2Done <- sched.Run(context.Background(), ProbeRequest{
+			Keys:           []string{"delayed-sni.example"},
+			TrackDialStart: true,
+			BypassCoalesce: true,
+		}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
+			if err := adm.MarkDialStart(dialCtx, "198.51.100.10:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			p2Dialed <- clock.Now().Sub(baseTime)
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	waitCondition(t, 2*time.Second, "probe 2 queued", func() bool { return sched.Stats().Queued == 1 })
+
+	// Probe 1 goroutine is delayed 250ms between admission and actual physical dial start!
+	clock.Advance(250 * time.Millisecond)
+	close(allowP1Dial)
+	if got := <-p1Dialed; got != 250*time.Millisecond {
+		t.Fatalf("probe 1 actual dial start = %v, want 250ms", got)
+	}
+
+	// At t=500ms (500ms since admission, only 250ms since actual dial), probe 2 MUST still wait!
+	clock.Advance(250 * time.Millisecond)
+	select {
+	case at := <-p2Dialed:
+		t.Fatalf("probe 2 dialed prematurely at %v (only %v after probe 1 actual dial)", at, at-250*time.Millisecond)
+	default:
+	}
+
+	// At t=749ms (499ms after actual dial), probe 2 MUST still wait!
+	clock.Advance(249 * time.Millisecond)
+	select {
+	case at := <-p2Dialed:
+		t.Fatalf("probe 2 dialed prematurely at %v", at)
+	default:
+	}
+
+	// At t=750ms (exactly 500ms after probe 1 actual dial at 250ms), probe 2 dials while probe 1 is still in flight!
+	clock.Advance(1 * time.Millisecond)
+	if got := <-p2Dialed; got != 750*time.Millisecond {
+		t.Fatalf("probe 2 actual dial start = %v, want 750ms", got)
+	}
+	close(releaseP1)
+	if r1, r2 := <-p1Done, <-p2Done; r1.Outcome != ProbeOutcomeSuccess || r2.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("probes failed: r1=%+v r2=%+v", r1, r2)
+	}
+	sched.Stop()
+	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+}
+
+// Regression for P1 Finding #4: complete resolved-address overlap across (a) dynamic resolution
+// of distinct hostnames to the same IP, (b) elarniFailoverHosts and elarniRuleSets.sets[*].dns.hosts,
+// and (c) compiled outbounds with > 16 keys preserving shared SNI and resolved IPs.
+func TestProbeSchedulerResolvedAddressOverlapComplete(t *testing.T) {
+	t.Run("dynamic_ip_overlap_spacing_and_per_key_cap", func(t *testing.T) {
+		beforeGoroutines := baselineGoroutines()
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clock := newFakeProbeClock(baseTime)
+		sched := NewProbeScheduler(ProbeSchedulerOptions{
+			SessionID:            "sess-dyn-ip",
+			MaxGlobalConcurrency: 6,
+			MaxPerKeyConcurrency: 2,
+			MinKeySpacing:        DefaultProbeKeySpacing,
+			Clock:                clock,
+		})
+		sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "ob-alpha", Keys: []string{"alpha-only.example"}})
+		sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "ob-beta", Keys: []string{"beta-only.example"}})
+		sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "ob-gamma", Keys: []string{"gamma-only.example"}})
+
+		releaseA := make(chan struct{})
+		releaseB := make(chan struct{})
+		dialedA := make(chan time.Duration, 1)
+		dialedB := make(chan time.Duration, 1)
+		dialedC := make(chan time.Duration, 1)
+		doneA := make(chan ProbeResult, 1)
+		doneB := make(chan ProbeResult, 1)
+		doneC := make(chan ProbeResult, 1)
+
+		// Probe A (alpha-only.example) dynamically resolves to 198.51.100.42 at t=0.
+		go func() {
+			doneA <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"alpha-only.example"}, OutboundTag: "ob-alpha", TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				if err := adm.MarkDialStart(ctx, "198.51.100.42:443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				dialedA <- clock.Now().Sub(baseTime)
+				<-releaseA
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		if got := <-dialedA; got != 0 {
+			t.Fatalf("probe A dialed at %v, want 0", got)
+		}
+
+		// Probe B (beta-only.example, disjoint hostname!) dynamically resolves to the SAME IP 198.51.100.42.
+		// Must wait 500ms before connect!
+		go func() {
+			doneB <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"beta-only.example"}, OutboundTag: "ob-beta", TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				if err := adm.MarkDialStart(ctx, "198.51.100.42:443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				dialedB <- clock.Now().Sub(baseTime)
+				<-releaseB
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		waitCondition(t, 2*time.Second, "probe B waiting on dynamic IP spacing", func() bool {
+			return sched.Stats().DynamicWaiting == 1
+		})
+		clock.Advance(499 * time.Millisecond)
+		select {
+		case at := <-dialedB:
+			t.Fatalf("probe B dialed early at %v despite shared dynamic IP", at)
+		default:
+		}
+		clock.Advance(1 * time.Millisecond)
+		if got := <-dialedB; got != 500*time.Millisecond {
+			t.Fatalf("probe B dialed at %v, want 500ms", got)
+		}
+
+		// Probe C (gamma-only.example) ALSO resolves to 198.51.100.42 while A and B are both in flight
+		// (MaxPerKeyConcurrency=2): MUST stay blocked even after 500ms until A finishes!
+		go func() {
+			doneC <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"gamma-only.example"}, OutboundTag: "ob-gamma", TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				if err := adm.MarkDialStart(ctx, "198.51.100.42:443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				dialedC <- clock.Now().Sub(baseTime)
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		waitCondition(t, 2*time.Second, "probe C waiting on dynamic IP concurrency cap", func() bool {
+			return sched.Stats().DynamicWaiting == 1
+		})
+		clock.Advance(600 * time.Millisecond) // t=1100ms (> 500ms since B), still blocked by MaxPerKeyConcurrency=2!
+		select {
+		case at := <-dialedC:
+			t.Fatalf("probe C violated MaxPerKeyConcurrency=2 on dynamic IP at %v", at)
+		default:
+		}
+		close(releaseA)
+		<-doneA
+		if got := <-dialedC; got != 1100*time.Millisecond {
+			t.Fatalf("probe C dialed at %v after A released, want 1100ms", got)
+		}
+		close(releaseB)
+		<-doneB
+		<-doneC
+
+		// Learned dynamic IP is attached to ob-alpha's descriptor until network change clears it.
+		desc, ok := sched.OutboundDescriptor("ob-alpha")
+		if !ok || !slices.Contains(desc.Keys, "198.51.100.42") {
+			t.Fatalf("ob-alpha descriptor missing learned dynamic IP: %+v", desc)
+		}
+		sched.NotifyNetworkChanged()
+		descAfter, _ := sched.OutboundDescriptor("ob-alpha")
+		if slices.Contains(descAfter.Keys, "198.51.100.42") {
+			t.Fatalf("NotifyNetworkChanged failed to clear learned dynamic IP: %+v", descAfter)
+		}
+		sched.Stop()
+		assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+	})
+
+	t.Run("failover_hosts_and_rule_sets_dns_hosts_overlap", func(t *testing.T) {
+		cfgRaw, _ := json.Marshal(map[string]any{
+			"outbounds": []any{
+				map[string]any{"tag": "ob-fh", "protocol": "vless", "settings": map[string]any{"vnext": []any{map[string]any{"address": "fh-host.example", "port": 443}}}},
+				map[string]any{"tag": "ob-rs", "protocol": "vless", "settings": map[string]any{"vnext": []any{map[string]any{"address": "rs-host.example", "port": 443}}}},
+				map[string]any{"tag": "ob-other", "protocol": "vless", "settings": map[string]any{"vnext": []any{map[string]any{"address": "rs-host.example", "port": 443}}}},
+			},
+			"elarniFailoverHosts": map[string]any{
+				"ob-fh": map[string]any{"fh-host.example": "198.51.100.77"},
+			},
+			"elarniRuleSets": map[string]any{
+				"sets": []any{
+					map[string]any{
+						"name":    "backup-set",
+						"members": []string{"ob-rs"},
+						"dns": map[string]any{
+							"hosts": map[string]any{"full:rs-host.example": []string{"198.51.100.77"}},
+						},
+					},
+				},
+			},
+		})
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clock := newFakeProbeClock(baseTime)
+		sched := NewProbeScheduler(ProbeSchedulerOptions{
+			SessionID: "sess-static-hosts", MaxGlobalConcurrency: 4, MaxPerKeyConcurrency: 2, MinKeySpacing: DefaultProbeKeySpacing, Clock: clock,
+		})
+		defer sched.Stop()
+		sched.UpdateConfigDescriptors(string(cfgRaw))
+
+		descFH, ok := sched.OutboundDescriptor("ob-fh")
+		if !ok || !slices.Contains(descFH.Keys, "198.51.100.77") {
+			t.Fatalf("ob-fh descriptor missing elarniFailoverHosts IP: %+v", descFH)
+		}
+		descRS, ok := sched.OutboundDescriptor("ob-rs")
+		if !ok || !slices.Contains(descRS.Keys, "198.51.100.77") {
+			t.Fatalf("ob-rs descriptor missing elarniRuleSets dns.hosts IP: %+v", descRS)
+		}
+		// ob-other is NOT in backup-set.members, so it must NOT inherit backup-set's private DNS mapping.
+		descOther, ok := sched.OutboundDescriptor("ob-other")
+		if !ok || slices.Contains(descOther.Keys, "198.51.100.77") {
+			t.Fatalf("ob-other unexpectedly inherited another rule set's dns.hosts: %+v", descOther)
+		}
+
+		// Verify ob-fh and ob-rs actually share 500 ms spacing via 198.51.100.77.
+		sched.Run(context.Background(), ProbeRequest{Keys: descFH.Keys, BypassCoalesce: true}, func(context.Context, ProbeAdmission) ProbeRunResult {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+		admittedRS := make(chan time.Duration, 1)
+		go func() {
+			sched.Run(context.Background(), ProbeRequest{Keys: descRS.Keys, BypassCoalesce: true}, func(_ context.Context, adm ProbeAdmission) ProbeRunResult {
+				admittedRS <- adm.AdmittedAt.Sub(baseTime)
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		waitCondition(t, 2*time.Second, "ob-rs queued behind ob-fh via shared static IP", func() bool { return sched.Stats().Queued == 1 })
+		clock.Advance(DefaultProbeKeySpacing)
+		if got := <-admittedRS; got != DefaultProbeKeySpacing {
+			t.Fatalf("ob-rs admitted at %v, want 500ms", got)
+		}
+	})
+
+	t.Run("over_16_keys_preserves_shared_sni_and_resolved_ips", func(t *testing.T) {
+		ips := make([]string, 20)
+		for i := range ips {
+			ips[i] = fmt.Sprintf("10.0.0.%d", i+1)
+		}
+		cfgRaw, _ := json.Marshal(map[string]any{
+			"dns": map[string]any{
+				"hosts": map[string]any{"many-ips.example": ips},
+			},
+			"outbounds": []any{
+				map[string]any{
+					"tag":      "ob-many",
+					"protocol": "vless",
+					"settings": map[string]any{"vnext": []any{map[string]any{"address": "many-ips.example", "port": 443}}},
+					"streamSettings": map[string]any{
+						"network":     "tcp",
+						"security":    "tls",
+						"tlsSettings": map[string]any{"serverName": "zzz-shared-sni.example"},
+					},
+				},
+			},
+		})
+		sched := NewProbeScheduler(ProbeSchedulerOptions{SessionID: "sess-many"})
+		defer sched.Stop()
+		sched.UpdateConfigDescriptors(string(cfgRaw))
+
+		desc, ok := sched.OutboundDescriptor("ob-many")
+		if !ok {
+			t.Fatal("missing ob-many descriptor")
+		}
+		if !slices.Contains(desc.Keys, "zzz-shared-sni.example") || !slices.Contains(desc.Keys, "many-ips.example") {
+			t.Fatalf("descriptor truncated shared SNI or primary host: %+v", desc.Keys)
+		}
+		for _, ip := range ips {
+			if !slices.Contains(desc.Keys, ip) {
+				t.Fatalf("descriptor dropped resolved IP %s: %+v", ip, desc.Keys)
+			}
+		}
+	})
+}
+
+// Regression for P1 Finding #5: (a) queued policy probe aborts cleanly without dialing or caching
+// when ReloadRoutingWithPolicy changes membership, (b) Recovery rule-set switch changes authoritative
+// DNSView so incompatible cached evidence is never reused, and (c) explicit short header NetworkTimeout
+// on ProbeTypeTransfer still detects an idle stall longer than NetworkTimeout.
+func TestPolicyProbeStaleMembershipDNSViewAndTransferStallTimeout(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	backend := newFailoverServer(t, "policy-p5-backend")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+
+	// Local HTTP CONNECT proxy forwarding to backend.
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxyLn.Close() })
+	proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				if _, err := conn.Read(buf); err != nil {
+					return
+				}
+				up, err := net.Dial("tcp", backend.address)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					b := make([]byte, 4096)
+					for {
+						n, rerr := conn.Read(b)
+						if n > 0 {
+							if _, werr := up.Write(b[:n]); werr != nil {
+								return
+							}
+						}
+						if rerr != nil {
+							return
+						}
+					}
+				}()
+				b2 := make([]byte, 32*1024)
+				for {
+					n, rerr := up.Read(b2)
+					if n > 0 {
+						if _, werr := conn.Write(b2[:n]); werr != nil {
+							break
+						}
+					}
+					if rerr != nil {
+						break
+					}
+				}
+				_ = conn.Close()
+				<-done
+			}(c)
+		}
+	}()
+
+	socksPort := freePort(t)
+	buildFixture := func(rev uint64, aPrepared bool) (map[string]any, map[string]any) {
+		cfg, manifest := makePolicyFixture(socksPort, proxyPort, exitB.port, freedomTrap.address)
+		cfg["elarniPolicy"].(map[string]any)["revision"] = rev
+		manifest["revision"] = rev
+		cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
+		// Add a Recovery balancer + backup rule set carrying identical policy balancers/rules so
+		// routes.Select can switch Recovery DNS view live without restarting the core.
+		routingObj := cfg["routing"].(map[string]any)
+		balancers := append(routingObj["balancers"].([]any),
+			map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:first-freedom", "elarni-exact:backup-freedom"}},
+		)
+		routingObj["balancers"] = balancers
+		rules := append(routingObj["rules"].([]any),
+			map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
+		)
+		routingObj["rules"] = rules
+		rawObs := append(cfg["outbounds"].([]any),
+			map[string]any{"tag": "backup-freedom", "protocol": "freedom", "settings": map[string]any{"redirect": freedomTrap.address}},
+		)
+		if !aPrepared {
+			filteredObs := make([]any, 0, len(rawObs))
+			for _, rawOb := range rawObs {
+				if rawOb.(map[string]any)["tag"] == "elarni-policy-client-a" {
+					continue
+				}
+				filteredObs = append(filteredObs, rawOb)
+			}
+			rawObs = filteredObs
+			for _, rawG := range manifest["groups"].([]any) {
+				g := rawG.(map[string]any)
+				if sel, ok := g["selected"]; ok && sel == 0 {
+					g["selected"] = 1
+				}
+				for _, rawM := range g["members"].([]any) {
+					m := rawM.(map[string]any)
+					if m["tag"] == "elarni-policy-client-a" {
+						m["prepared"] = false
+					}
+				}
+			}
+			rawOwners := manifest["owners"].([]any)
+			filteredOwners := make([]any, 0, len(rawOwners))
+			for _, rawO := range rawOwners {
+				if rawO.(map[string]any)["tag"] == "elarni-policy-client-a" {
+					continue
+				}
+				filteredOwners = append(filteredOwners, rawO)
+			}
+			manifest["owners"] = filteredOwners
+		}
+		cfg["outbounds"] = rawObs
+		cfg["elarniRuleSets"] = map[string]any{
+			"sets": []any{
+				map[string]any{
+					"name":    "alt-dns-set",
+					"members": []string{"backup-freedom"},
+					"dns":     map[string]any{"servers": []string{"192.0.2.54"}},
+					"routing": map[string]any{
+						"domainStrategy": "AsIs",
+						"balancers":      balancers,
+						"rules":          rules,
+					},
+				},
+			},
+		}
+		return cfg, manifest
+	}
+
+	cfg1, manifest1 := buildFixture(42, true)
+	_, snap1 := startPolicyFixture(t, cfg1, manifest1)
+
+	// (b) Authoritative DNSView invalidates cached sample reuse across Recovery rule-set switch.
+	res1, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+		GroupSlot: 0, MemberSlot: 0, TargetURL: "http://probe.test/", ProbeType: ProbeTypeOrdinary,
+		DNSView: "caller-static-tag", NetworkTimeout: 2 * time.Second,
+	})
+	if err != nil || res1.Outcome != ProbeOutcomeSuccess || res1.ReusedSample {
+		t.Fatalf("first ProbePolicyMember = (%+v, %v), want fresh Success", res1, err)
+	}
+	hitsAfterFirst := backend.accepted.Load()
+	resCached, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+		GroupSlot: 0, MemberSlot: 0, TargetURL: "http://probe.test/", ProbeType: ProbeTypeOrdinary,
+		DNSView: "caller-static-tag", NetworkTimeout: 2 * time.Second,
+	})
+	if err != nil || !resCached.ReusedSample || backend.accepted.Load() != hitsAfterFirst {
+		t.Fatalf("same DNS view should reuse fresh sample: res=%+v err=%v", resCached, err)
+	}
+	// Switch Recovery rule set -> authoritative DNSView changes immediately even though caller passes same DNSView!
+	coreServerMu.Lock()
+	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	coreServerMu.Unlock()
+	if _, err := routes.Select("elarni-failover", "backup-freedom", "alt-dns-set"); err != nil {
+		t.Fatalf("routes.Select(alt-dns-set) failed: %v", err)
+	}
+	resAfterSwitch, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+		GroupSlot: 0, MemberSlot: 0, TargetURL: "http://probe.test/", ProbeType: ProbeTypeOrdinary,
+		DNSView: "caller-static-tag", NetworkTimeout: 2 * time.Second,
+	})
+	if err != nil || resAfterSwitch.Outcome != ProbeOutcomeSuccess || resAfterSwitch.ReusedSample || backend.accepted.Load() <= hitsAfterFirst {
+		t.Fatalf("probe after Recovery rule-set switch reused stale DNS evidence: res=%+v err=%v hits=%d->%d",
+			resAfterSwitch, err, hitsAfterFirst, backend.accepted.Load())
+	}
+
+	// (c) Explicit short NetworkTimeout on ProbeTypeTransfer MUST NOT cut off a longer TransferLimits.Idle stall watchdog!
+	backend.frozen.Store(200)
+	trRes, err := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+		GroupSlot:      0,
+		MemberSlot:     0,
+		TargetURL:      "http://probe.test/big",
+		ProbeType:      ProbeTypeTransfer,
+		Priority:       ProbePriorityOutage,
+		NetworkTimeout: 400 * time.Millisecond, // intentionally shorter than 700ms Idle watchdog!
+		TransferLimits: nodep.TransferLimits{Total: 2 * time.Second, Idle: 700 * time.Millisecond, Pass: failoverBody / 2},
+		BypassCache:    true,
+		BypassCoalesce: true,
+	})
+	if err != nil || trRes.Outcome != ProbeOutcomeStalled || trRes.TransferVerdict != nodep.TransferStalled {
+		t.Fatalf("transfer check with explicit 400ms header timeout vs 700ms idle = (%+v, %v), want Stalled", trRes, err)
+	}
+	backend.frozen.Store(0)
+
+	// (a) Queued policy probe whose membership is replaced by ReloadRoutingWithPolicy before admission
+	// MUST abort cleanly with non-failure ProbeOutcomeCancelled, never dial, and never cache.
+	sessID := snap1.Session
+	netGen := ActiveProbeScheduler().NetworkGeneration()
+	ttl := int64(5000)
+	g0, m0 := 0, 0
+	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p1 failed: %v", err)
+	}
+	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{Group: &g0, Member: &m0}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart p2 failed: %v", err)
+	}
+
+	hitsBeforeStale := backend.accepted.Load()
+	staleDone := make(chan ProbeResult, 1)
+	go func() {
+		r, rerr := ProbePolicyMember(context.Background(), PolicyMemberProbeRequest{
+			GroupSlot:      0,
+			MemberSlot:     0,
+			TargetURL:      "http://probe.test/stale",
+			ProbeType:      ProbeTypeOrdinary,
+			NetworkTimeout: 2 * time.Second,
+			BypassCache:    true,
+			BypassCoalesce: true,
+		})
+		if rerr != nil {
+			t.Errorf("unexpected immediate error from queued ProbePolicyMember: %v", rerr)
+		}
+		staleDone <- r
+	}()
+	waitCondition(t, 2*time.Second, "policy probe queued before reload", func() bool {
+		return ActiveProbeScheduler().Stats().Queued == 1
+	})
+
+	// Reload policy removing member 0's outbound handler (prepared=false) while the probe is still queued!
+	cfg2, manifest2 := buildFixture(43, false)
+	cfg2Raw, _ := json.Marshal(cfg2)
+	manifest2["configDigest"] = policySHA256(string(cfg2Raw))
+	manifest2Raw, _ := json.Marshal(manifest2)
+	if _, err := ReloadRoutingWithPolicy(string(cfg2Raw), manifest2Raw, sessID, 42); err != nil {
+		t.Fatalf("ReloadRoutingWithPolicy failed: %v", err)
+	}
+
+	// Release permits so the stale queued probe is admitted -> must abort cleanly before dialing!
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p1.PermitID})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p2.PermitID})
+	staleRes := <-staleDone
+	if staleRes.Outcome != ProbeOutcomeCancelled || staleRes.Outcome.IsFailureEvidence() || !errors.Is(staleRes.Err, ErrPolicySessionChanged) {
+		t.Fatalf("stale policy probe after reload = %+v, want non-failure ProbeOutcomeCancelled(ErrPolicySessionChanged)", staleRes)
+	}
+	if backend.accepted.Load() != hitsBeforeStale {
+		t.Fatalf("stale policy probe dialed backend after membership reload")
+	}
+}
+
+// Regression for P1 Finding #6: external permits reject uninstalled/arbitrary targets, enforce
+// the installed target's real keys even when caller omits keys, and never echo sensitive values.
+func TestProbeSchedulerExternalPermitTargetBindingAndSecretFreeErrors(t *testing.T) {
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID: "sess-target", MaxGlobalConcurrency: 4, MaxPerKeyConcurrency: 1, MinKeySpacing: DefaultProbeKeySpacing, Clock: clock,
+	})
+	defer sched.Stop()
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{
+		Tag:  "installed-ob",
+		Keys: []string{"real-sni.example", "203.0.113.9"},
+	})
+
+	// Arbitrary/uninstalled target rejected.
+	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
+		Session: "sess-target", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "unknown-ob"},
+	}); !errors.Is(err, ErrPolicyInvalid) {
+		t.Fatalf("uninstalled target err = %v, want ErrPolicyInvalid", err)
+	}
+
+	// Installed target with omitted keys MUST still enforce real-sni.example and 203.0.113.9!
+	ttl := int64(5000)
+	p, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
+		Session: "sess-target", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "installed-ob"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveExternal installed target failed: %v", err)
+	}
+	// Core probe sharing ONLY real-sni.example MUST wait behind the permit!
+	coreDone := make(chan ProbeResult, 1)
+	go func() {
+		coreDone <- sched.Run(context.Background(), ProbeRequest{
+			Keys: []string{"real-sni.example"}, MaxQueueWait: 200 * time.Millisecond, BypassCoalesce: true,
+		}, func(context.Context, ProbeAdmission) ProbeRunResult {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	waitCondition(t, 2*time.Second, "core probe blocked by installed target permit", func() bool { return sched.Stats().Queued == 1 })
+	clock.Advance(200 * time.Millisecond)
+	if res := <-coreDone; res.Outcome != ProbeOutcomeQueueTimeout {
+		t.Fatalf("core probe on real-sni.example bypassed installed-target permit: %+v", res)
+	}
+	_, _ = sched.ReleaseExternal(ProbeReleaseRequest{Session: "sess-target", PermitID: p.PermitID})
+
+	// Secret/URL in priority or unknown field MUST NEVER be echoed in decode/validation errors.
+	const secret = "ultra-secret-cred-777"
+	badPayloads := []string{
+		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob"},"priority":"https://u:%s@evil.invalid/p"}`, secret),
+		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob"},"https://u:%s@evil.invalid":1}`, secret),
+		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob","https://u:%s@evil.invalid":1}}`, secret),
+		fmt.Sprintf(`{"session":"sess-target","networkGeneration":0,"target":{"outboundTag":"installed-ob"},"keys":["https://u:%s@evil.invalid/x"]}`, secret),
+	}
+	for i, raw := range badPayloads {
+		_, err := DecodeProbeReserveRequest(json.RawMessage(raw))
+		if !errors.Is(err, ErrPolicyInvalid) {
+			t.Fatalf("badPayloads[%d] err = %v, want ErrPolicyInvalid", i, err)
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "evil.invalid") {
+			t.Fatalf("badPayloads[%d] echoed secret in error: %q", i, err.Error())
+		}
+	}
+	if _, err := DecodeProbeReleaseRequest(json.RawMessage(fmt.Sprintf(`{"session":"sess-target","permitId":"abc","https://u:%s@evil.invalid":1}`, secret))); !errors.Is(err, ErrPolicyInvalid) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("DecodeProbeReleaseRequest leaked secret or wrong err: %v", err)
+	}
+}
+
+// Regression for P1 Finding #7: coalesced subscribers with different queue deadlines MUST NEVER
+// receive shared failure evidence after their own queue timeout, MUST be charged against
+// MaxQueueDepth, and MUST detach immediately upon timeout or cancellation.
+func TestProbeSchedulerCoalescedSubscriberTimeoutNeverReceivesFailureEvidenceAndRespectsCapacity(t *testing.T) {
+	t.Run("expired_subscriber_never_races_into_failure_evidence", func(t *testing.T) {
+		beforeGoroutines := baselineGoroutines()
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clock := newFakeProbeClock(baseTime)
+		sched := NewProbeScheduler(ProbeSchedulerOptions{
+			SessionID:            "sess-coal-race",
+			MaxGlobalConcurrency: 2,
+			MaxPerKeyConcurrency: 1,
+			MinKeySpacing:        DefaultProbeKeySpacing,
+			DisableSampleCache:   false,
+			Clock:                clock,
+		})
+		sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "coal-ob", Keys: []string{"coal-race.example"}})
+
+		for iter := range 30 {
+			// Hold coal-race.example busy for 500ms so both coalesced subscribers queue first.
+			ttl := int64(500)
+			if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
+				Session: "sess-coal-race", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "coal-ob"}, TTLMs: &ttl,
+			}); err != nil {
+				t.Fatalf("iter %d ReserveExternal: %v", iter, err)
+			}
+			compat := ProbeCompatibility{
+				EffectiveServerIdentity: fmt.Sprintf("id-coal-%d", iter),
+				DNSView:                 "dns",
+				Transport:               "vless|tcp|tls",
+				ProbeTarget:             "http://probe.test/",
+				ProbeType:               ProbeTypeOrdinary,
+			}
+			res1Ch := make(chan ProbeResult, 1)
+			res2Ch := make(chan ProbeResult, 1)
+
+			// Subscriber 1 has a SHORT 200ms queue deadline.
+			go func() {
+				res1Ch <- sched.Run(context.Background(), ProbeRequest{
+					Keys:         []string{"coal-race.example"},
+					MaxQueueWait: 200 * time.Millisecond,
+					Compat:       compat,
+				}, func(context.Context, ProbeAdmission) ProbeRunResult {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: errors.New("server dead")}
+				})
+			}()
+			waitCondition(t, 2*time.Second, "sub 1 queued", func() bool { return sched.Stats().Queued == 1 })
+
+			// Subscriber 2 coalesces onto the SAME queued flight with a LONG 1000ms queue deadline.
+			go func() {
+				res2Ch <- sched.Run(context.Background(), ProbeRequest{
+					Keys:         []string{"coal-race.example"},
+					MaxQueueWait: 1000 * time.Millisecond,
+					Compat:       compat,
+				}, func(context.Context, ProbeAdmission) ProbeRunResult {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: errors.New("server dead")}
+				})
+			}()
+			waitCondition(t, 2*time.Second, "sub 2 joined flight", func() bool {
+				sched.mu.Lock()
+				n := sched.activeSubscribers
+				sched.mu.Unlock()
+				return n == 1
+			})
+
+			// Advance to 200ms (Sub 1 expires!) and IMMEDIATELY advance to 500ms (flight admits & fails)
+			// before reading res1Ch so both expiry and flight completion happen back-to-back.
+			clock.Advance(200 * time.Millisecond)
+			waitCondition(t, 2*time.Second, "sub 1 detached on queue timeout", func() bool {
+				sched.mu.Lock()
+				f := sched.inFlight[compat]
+				n := 0
+				if f != nil {
+					n = len(f.subscribers)
+				}
+				sched.mu.Unlock()
+				return n == 1
+			})
+			clock.Advance(300 * time.Millisecond)
+
+			r1 := <-res1Ch
+			r2 := <-res2Ch
+			if r1.Outcome != ProbeOutcomeQueueTimeout || r1.Outcome.IsFailureEvidence() {
+				t.Fatalf("iter %d expired subscriber 1 received %+v (failure=%v), want ProbeOutcomeQueueTimeout", iter, r1, r1.Outcome.IsFailureEvidence())
+			}
+			if r2.Outcome != ProbeOutcomeFailed {
+				t.Fatalf("iter %d surviving subscriber 2 received %+v, want ProbeOutcomeFailed", iter, r2)
+			}
+			// Clear spacing before next iteration.
+			clock.Advance(DefaultProbeKeySpacing)
+		}
+		sched.Stop()
+		assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+	})
+
+	t.Run("coalesced_subscribers_bounded_by_max_queue_depth_and_detach_immediately", func(t *testing.T) {
+		beforeGoroutines := baselineGoroutines()
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clock := newFakeProbeClock(baseTime)
+		sched := NewProbeScheduler(ProbeSchedulerOptions{
+			SessionID:            "sess-coal-cap",
+			MaxGlobalConcurrency: 2,
+			MaxPerKeyConcurrency: 1,
+			MaxQueueDepth:        2, // bounds queued waiters + coalesced followers
+			MinKeySpacing:        DefaultProbeKeySpacing,
+			Clock:                clock,
+		})
+
+		compat := ProbeCompatibility{
+			EffectiveServerIdentity: "id-cap",
+			DNSView:                 "dns",
+			Transport:               "vless|tcp|tls",
+			ProbeTarget:             "http://probe.test/",
+			ProbeType:               ProbeTypeOrdinary,
+		}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		leaderDone := make(chan ProbeResult, 1)
+		go func() {
+			leaderDone <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"cap.example"}, Compat: compat,
+			}, func(context.Context, ProbeAdmission) ProbeRunResult {
+				close(started)
+				<-release
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		<-started
+
+		// Attach 2 coalesced followers (reaching MaxQueueDepth == 2).
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		f1Done := make(chan ProbeResult, 1)
+		f2Done := make(chan ProbeResult, 1)
+		go func() {
+			f1Done <- sched.Run(ctx1, ProbeRequest{Keys: []string{"cap.example"}, Compat: compat}, func(context.Context, ProbeAdmission) ProbeRunResult {
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		go func() {
+			f2Done <- sched.Run(context.Background(), ProbeRequest{Keys: []string{"cap.example"}, Compat: compat}, func(context.Context, ProbeAdmission) ProbeRunResult {
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		waitCondition(t, 2*time.Second, "2 coalesced followers attached", func() bool {
+			sched.mu.Lock()
+			n := sched.activeSubscribers
+			sched.mu.Unlock()
+			return n == 2
+		})
+
+		// 3rd coalesced follower MUST be rejected with ProbeOutcomeRateLimited!
+		r3 := sched.Run(context.Background(), ProbeRequest{Keys: []string{"cap.example"}, Compat: compat}, func(context.Context, ProbeAdmission) ProbeRunResult {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+		if r3.Outcome != ProbeOutcomeRateLimited || !errors.Is(r3.Err, ErrProbeRateLimited) {
+			t.Fatalf("3rd coalesced follower = %+v, want ProbeOutcomeRateLimited", r3)
+		}
+
+		// Cancel follower 1 -> MUST detach immediately from f.subscribers and free capacity!
+		cancel1()
+		if r1 := <-f1Done; r1.Outcome != ProbeOutcomeCancelled {
+			t.Fatalf("cancelled follower 1 = %+v, want ProbeOutcomeCancelled", r1)
+		}
+		sched.mu.Lock()
+		activeAfterCancel := sched.activeSubscribers
+		subLen := len(sched.inFlight[compat].subscribers)
+		sched.mu.Unlock()
+		if activeAfterCancel != 1 || subLen != 2 { // leader + follower 2
+			t.Fatalf("cancelled follower remained retained: activeSubscribers=%d len(subscribers)=%d", activeAfterCancel, subLen)
+		}
+
+		// A new follower can now coalesce cleanly because follower 1 freed its capacity immediately!
+		f4Done := make(chan ProbeResult, 1)
+		go func() {
+			f4Done <- sched.Run(context.Background(), ProbeRequest{Keys: []string{"cap.example"}, Compat: compat}, func(context.Context, ProbeAdmission) ProbeRunResult {
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		waitCondition(t, 2*time.Second, "follower 4 attached", func() bool {
+			sched.mu.Lock()
+			n := sched.activeSubscribers
+			sched.mu.Unlock()
+			return n == 2
+		})
+
+		close(release)
+		if rL, r2, r4 := <-leaderDone, <-f2Done, <-f4Done; rL.Outcome != ProbeOutcomeSuccess || r2.Outcome != ProbeOutcomeSuccess || r4.Outcome != ProbeOutcomeSuccess {
+			t.Fatalf("unexpected final outcomes: leader=%+v f2=%+v f4=%+v", rL, r2, r4)
+		}
+		sched.Stop()
+		assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+	})
 }

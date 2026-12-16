@@ -2112,7 +2112,7 @@ func checkPolicyFailoverCompatibility(spec *FailoverSpec, nextSession *PolicySes
 func checkClosedKeys(obj map[string]any, required, optional []string, label string) error {
 	for key := range obj {
 		if !slices.Contains(required, key) && !slices.Contains(optional, key) {
-			return fmt.Errorf("%w: unknown %s field %q", ErrPolicyInvalid, label, key)
+			return fmt.Errorf("%w: unknown %s field", ErrPolicyInvalid, label)
 		}
 	}
 	for _, key := range required {
@@ -2257,6 +2257,27 @@ type PolicyMemberProbeRequest struct {
 	BypassCoalesce bool
 }
 
+func activePolicyDNSViewLocked(server *core.Instance, pol *PolicySession, callerHint string) string {
+	var (
+		seq       uint64
+		activeSet string
+	)
+	if server != nil {
+		if routes, ok := server.GetFeature(routing.RouterType()).(*router.Router); ok && routes != nil {
+			seq, activeSet, _, _ = routes.Selected()
+		}
+	}
+	var rev uint64
+	if pol != nil {
+		rev = pol.manifest.Revision
+	}
+	view := fmt.Sprintf("rs=%s#%d|rev=%d", activeSet, seq, rev)
+	if hint := strings.TrimSpace(callerHint); hint != "" {
+		view += "|sub=" + hint
+	}
+	return view
+}
+
 // ProbePolicyMember schedules an ordinary probe or 96,000-byte stall-confirmation transfer check
 // for an installed prepared policy group member through the core's shared ProbeScheduler.
 // It performs no strategy selection or ranking; callers evaluate the returned ProbeResult.
@@ -2265,7 +2286,7 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 		req.ProbeType = ProbeTypeOrdinary
 	}
 	if req.ProbeType != ProbeTypeOrdinary && req.ProbeType != ProbeTypeTransfer {
-		return ProbeResult{}, fmt.Errorf("%w: unsupported probe type %q", ErrPolicyInvalid, req.ProbeType)
+		return ProbeResult{}, fmt.Errorf("%w: unsupported probe type", ErrPolicyInvalid)
 	}
 	parsedURL, err := url.Parse(req.TargetURL)
 	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
@@ -2297,45 +2318,51 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 		coreServerMu.Unlock()
 		return ProbeResult{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
 	}
-	if !member.Prepared || !isUsablePolicyMemberHandler(manager.GetHandler(member.Tag)) {
+	expectedHandler := manager.GetHandler(member.Tag)
+	if !member.Prepared || !isUsablePolicyMemberHandler(expectedHandler) {
 		coreServerMu.Unlock()
 		return ProbeResult{}, fmt.Errorf("%w: group %d member %d is unavailable", ErrPolicyMemberUnavailable, req.GroupSlot, req.MemberSlot)
 	}
+	sessionID := pol.sessionID
+	expectedRev := pol.manifest.Revision
+	expectedBalancer := group.Balancer
+	expectedTag := member.Tag
+	authoritativeDNSView := activePolicyDNSViewLocked(server, pol, req.DNSView)
 	coreServerMu.Unlock()
 
 	if cfg != "" {
 		sched.UpdateConfigDescriptors(cfg)
 	}
-	desc, _ := sched.OutboundDescriptor(member.Tag)
+	desc, _ := sched.OutboundDescriptor(expectedTag)
 	keys := desc.Keys
 	if len(keys) == 0 {
-		keys = []string{"outbound:" + strings.ToLower(member.Tag)}
+		keys = []string{"outbound:" + strings.ToLower(expectedTag)}
 	}
 	limits := req.TransferLimits
 	if limits.Pass <= 0 || limits.Total <= 0 || limits.Idle <= 0 {
 		limits = nodep.DefaultTransferLimits
 	}
-	netTimeout := req.NetworkTimeout
-	if netTimeout <= 0 {
-		if req.ProbeType == ProbeTypeTransfer {
-			netTimeout = DefaultProbeNetworkTimeout + limits.Total
-		} else {
-			netTimeout = DefaultProbeNetworkTimeout
-		}
-	}
 	headerTimeout := req.NetworkTimeout
 	if headerTimeout <= 0 {
 		headerTimeout = DefaultProbeNetworkTimeout
 	}
+	netTimeout := headerTimeout
+	if req.ProbeType == ProbeTypeTransfer {
+		// Keep headerTimeout strictly separate from the download body limits so an explicit 3 s
+		// header timeout never truncates the 4 s idle stall watchdog or 8 s total body budget.
+		netTimeout = headerTimeout + limits.Total
+	}
 
 	probeReq := ProbeRequest{
 		Keys:           keys,
+		OutboundTag:    expectedTag,
 		Priority:       req.Priority,
 		NetworkTimeout: netTimeout,
 		MaxQueueWait:   req.MaxQueueWait,
+		TrackDialStart: true,
 		Compat: ProbeCompatibility{
 			EffectiveServerIdentity: desc.EffectiveServerIdentity,
-			DNSView:                 req.DNSView,
+			DNSView:                 authoritativeDNSView,
 			Transport:               desc.Transport,
 			ProbeTarget:             req.TargetURL,
 			ProbeType:               req.ProbeType,
@@ -2344,8 +2371,42 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 		BypassCoalesce: req.BypassCoalesce,
 	}
 
-	owner := proxyman.PolicyGroupHealthOwner(group.Balancer)
-	dialClient := func(check context.Context, heard *atomic.Bool) *http.Client {
+	validateStillInstalled := func() error {
+		coreServerMu.Lock()
+		defer coreServerMu.Unlock()
+		if coreServer != server || server == nil || !server.IsHealthy() || corePolicy == nil || corePolicy.sessionID != sessionID {
+			return fmt.Errorf("%w: policy session changed", ErrPolicySessionChanged)
+		}
+		if corePolicy.manifest.Revision != expectedRev {
+			return fmt.Errorf("%w: policy revision changed", ErrPolicySessionChanged)
+		}
+		if req.GroupSlot < 0 || req.GroupSlot >= len(corePolicy.manifest.Groups) {
+			return fmt.Errorf("%w: policy group removed", ErrPolicySessionChanged)
+		}
+		curGroup := corePolicy.manifest.Groups[req.GroupSlot]
+		if curGroup.Balancer != expectedBalancer || req.MemberSlot < 0 || req.MemberSlot >= len(curGroup.Members) {
+			return fmt.Errorf("%w: policy membership changed", ErrPolicySessionChanged)
+		}
+		curMember := curGroup.Members[req.MemberSlot]
+		if curMember.Tag != expectedTag || !curMember.Prepared {
+			return fmt.Errorf("%w: policy member no longer prepared", ErrPolicySessionChanged)
+		}
+		curManager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+		if !ok || curManager == nil {
+			return fmt.Errorf("%w: outbound manager unavailable", ErrPolicySessionChanged)
+		}
+		curHandler := curManager.GetHandler(expectedTag)
+		if !isUsablePolicyMemberHandler(curHandler) || curHandler != expectedHandler {
+			return fmt.Errorf("%w: policy member handler changed", ErrPolicySessionChanged)
+		}
+		if activePolicyDNSViewLocked(server, corePolicy, req.DNSView) != authoritativeDNSView {
+			return fmt.Errorf("%w: active DNS view changed", ErrPolicySessionChanged)
+		}
+		return nil
+	}
+
+	owner := proxyman.PolicyGroupHealthOwner(expectedBalancer)
+	dialClient := func(check context.Context, heard *atomic.Bool, dialObs session.ProbeDialObserver) *http.Client {
 		return &http.Client{
 			Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(dialParent context.Context, network, address string) (net.Conn, error) {
 				destination, err := xnet.ParseDestination(network + ":" + address)
@@ -2356,8 +2417,11 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 				stopTransport := context.AfterFunc(dialParent, dialCancel)
 				defer stopTransport()
 				dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
-				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, member.Tag)
+				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, expectedTag)
 				dialCtx = routing.ContextWithFlowOwner(dialCtx, owner)
+				if dialObs != nil {
+					dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
+				}
 				connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), server, destination)
 				if err != nil {
 					dialCancel()
@@ -2373,31 +2437,42 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 		}
 	}
 
-	res := sched.Run(ctx, probeReq, func(dialCtx context.Context, _ ProbeAdmission) ProbeRunResult {
+	res := sched.Run(ctx, probeReq, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
+		if err := validateStillInstalled(); err != nil {
+			return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: err}
+		}
+		var runRes ProbeRunResult
 		if req.ProbeType == ProbeTypeTransfer {
-			tr := nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil), req.TargetURL, headerTimeout, limits)
+			tr := nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil, adm.DialObserver()), req.TargetURL, headerTimeout, limits)
 			switch tr.Verdict {
 			case nodep.TransferOK:
-				return ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
 			case nodep.TransferStalled:
-				return ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
 			default:
-				return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes, Err: tr.Err}
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes, Err: tr.Err}
+			}
+		} else {
+			var heard atomic.Bool
+			httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
+			if err != nil {
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
+			} else {
+				resp, err := dialClient(dialCtx, &heard, adm.DialObserver()).Do(httpReq)
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+				if err == nil || heard.Load() {
+					runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+				} else {
+					runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
 			}
 		}
-		var heard atomic.Bool
-		httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
-		if err != nil {
-			return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
+		if err := validateStillInstalled(); err != nil {
+			return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: err}
 		}
-		resp, err := dialClient(dialCtx, &heard).Do(httpReq)
-		if err == nil {
-			_ = resp.Body.Close()
-		}
-		if err == nil || heard.Load() {
-			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
-		}
-		return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+		return runRes
 	})
 	return res, nil
 }
