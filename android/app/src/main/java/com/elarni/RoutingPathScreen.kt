@@ -387,7 +387,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         tunnelKeepDiscovery = tunnelKeepDiscovery,
         lockdown = lockdown,
     )
-    val routes = RoutingExplain.routes(settings, lockdown = keepDiscovery)
+    val routes = remember(settings, keepDiscovery) {
+        RoutingExplain.routes(settings, lockdown = keepDiscovery)
+    }
     val checkKey = if (first?.pending == true) listOf(query.trim(), overviewKey, unreadable, routes?.toString()) else null
     var checked by remember { mutableStateOf<Pair<Any?, PathCheck>?>(null) }
     LaunchedEffect(checkKey) {

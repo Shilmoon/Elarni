@@ -153,11 +153,18 @@ class RoutePlanContractTest {
                     RoutingExplain.routes(settings, lockdown = keepDiscovery, domain = RoutePlanFixture::domain))
 
                 if (!keepDiscovery) {
-                    val canonFailure = runCatching {
-                        RoutePlan.canonicalize(settings, domain = RoutePlanFixture::domain)
-                    }.exceptionOrNull()
-                    assertTrue("$name: canonicalize expected AppFailure", canonFailure is AppFailure)
-                    assertEquals("$name: canonicalize code", "invalid_settings", (canonFailure as AppFailure).code)
+                    val error = if (response.isNull("error")) null else response.getString("error")
+                    if (error == "noEffectiveRoutes" || error == "tooManyExpandedRoutes") {
+                        val (canonInc, canonExc) = RoutePlan.canonicalize(settings, domain = RoutePlanFixture::domain)
+                        assertEquals("$name: canonicalize included", plan.canonicalIncluded, canonInc)
+                        assertEquals("$name: canonicalize excluded", plan.canonicalExcluded, canonExc)
+                    } else {
+                        val canonFailure = runCatching {
+                            RoutePlan.canonicalize(settings, domain = RoutePlanFixture::domain)
+                        }.exceptionOrNull()
+                        assertTrue("$name: canonicalize expected AppFailure", canonFailure is AppFailure)
+                        assertEquals("$name: canonicalize code", "invalid_settings", (canonFailure as AppFailure).code)
+                    }
                 }
                 continue
             }
@@ -236,5 +243,73 @@ class RoutePlanContractTest {
             }.exceptionOrNull()
             assertEquals("invalid_settings", (err as? AppFailure)?.code)
         }
+    }
+
+    @Test
+    fun canonicalizeAllowsReopeningAndRepairingPreviouslySavedFullyExcludedRoutes() {
+        // Previously committed Android catalogs could save includedRoutes == excludedRoutes
+        // (e.g. while disconnected or in local proxy mode) or discovery-only routes; normalization
+        // must still open and canonicalize them so the user can edit them, while installation rejects.
+        val savedFullyExcluded = obj(
+            "xrayTunEnabled" to false,
+            "includeAllNetworks" to false,
+            "includedRoutes" to JSONArray(listOf("10.0.0.0/8")),
+            "excludedRoutes" to JSONArray(listOf("10.0.0.0/8")),
+        )
+        val (canonInc, canonExc) = RoutePlan.canonicalize(savedFullyExcluded, domain = RoutePlanFixture::domain)
+        assertEquals(listOf("10.0.0.0/8"), canonInc)
+        assertEquals(listOf("10.0.0.0/8"), canonExc)
+        assertEquals(
+            "invalid_settings",
+            (runCatching {
+                RoutePlan.installedRoutes(
+                    savedFullyExcluded,
+                    keepDiscovery = false,
+                    domain = RoutePlanFixture::domain,
+                    resolve = RoutePlanFixture::jvmNumericAddress,
+                )
+            }.exceptionOrNull() as? AppFailure)?.code,
+        )
+
+        // Discovery-only include also remains openable during normalization even before lockdown is known.
+        val savedDiscoveryOnly = obj(
+            "xrayTunEnabled" to true,
+            "includeAllNetworks" to false,
+            "includedRoutes" to JSONArray(listOf("ff00::/8")),
+            "excludedRoutes" to JSONArray(),
+        )
+        val (discInc, discExc) = RoutePlan.canonicalize(savedDiscoveryOnly, domain = RoutePlanFixture::domain)
+        assertEquals(listOf("ff00::/8"), discInc)
+        assertEquals(emptyList<String>(), discExc)
+        assertEquals(
+            "invalid_settings",
+            (runCatching {
+                RoutePlan.installedRoutes(
+                    savedDiscoveryOnly,
+                    keepDiscovery = false,
+                    domain = RoutePlanFixture::domain,
+                    resolve = RoutePlanFixture::jvmNumericAddress,
+                )
+            }.exceptionOrNull() as? AppFailure)?.code,
+        )
+
+        // Repairing the settings clears exclusions and installs cleanly.
+        val repaired = obj(
+            "xrayTunEnabled" to true,
+            "includeAllNetworks" to false,
+            "includedRoutes" to JSONArray(listOf("10.0.0.0/8")),
+            "excludedRoutes" to JSONArray(),
+        )
+        val (repInc, repExc) = RoutePlan.canonicalize(repaired, domain = RoutePlanFixture::domain)
+        assertEquals(listOf("10.0.0.0/8"), repInc)
+        assertEquals(emptyList<String>(), repExc)
+        val installed = RoutePlan.installedRoutes(
+            repaired,
+            keepDiscovery = false,
+            domain = RoutePlanFixture::domain,
+            resolve = RoutePlanFixture::jvmNumericAddress,
+        )
+        assertTrue(installed.isNotEmpty())
+        assertTrue(RoutePlanFixture.covers(installed, "10.1.2.3"))
     }
 }

@@ -529,7 +529,12 @@ object RoutePlan {
         return decode(reply)
     }
 
-    /** Validates and canonicalizes [settings]' `includedRoutes` and `excludedRoutes` via Rust `routePlan`. */
+    /**
+     * Validates CIDR syntax/counts and canonicalizes [settings]' `includedRoutes` and `excludedRoutes`
+     * via Rust `routePlan`. Preserves the distinction between persistent normalization and tunnel
+     * installation: `noEffectiveRoutes` and `tooManyExpandedRoutes` are enforced at [installedRoutes]
+     * once actual lockdown/VPN state is known, so previously saved catalogs remain openable and editable.
+     */
     fun canonicalize(
         settings: JSONObject,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
@@ -538,7 +543,10 @@ object RoutePlan {
         val excluded = settings.optJSONArray("excludedRoutes") ?: throw AppFailure("invalid_settings")
         if (included.length() !in 1..64 || excluded.length() > 64) throw AppFailure("invalid_settings")
         val result = plan(settings, keepDiscovery = false, domain = domain)
-        if (!result.ok || !result.hasEffectiveRoutes) throw AppFailure("invalid_settings")
+        val installationOnlyError = result.error == "noEffectiveRoutes" || result.error == "tooManyExpandedRoutes"
+        if (!result.ok && !installationOnlyError || result.canonicalIncluded.isEmpty()) {
+            throw AppFailure("invalid_settings")
+        }
         return result.canonicalIncluded to result.canonicalExcluded
     }
 
