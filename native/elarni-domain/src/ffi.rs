@@ -675,9 +675,12 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
         },
         "directSources" => direct_sources(envelope.payload),
         "routePlan" => {
-            let Ok(payload) =
-                serde_json::from_value::<crate::cidr::RoutePlanRequest>(envelope.payload)
-            else {
+            let payload = if envelope.payload.is_object() {
+                serde_json::from_value::<crate::cidr::RoutePlanRequest>(envelope.payload).ok()
+            } else {
+                None
+            };
+            let Some(payload) = payload else {
                 return (
                     ELARNI_STATUS_INVALID_ARGUMENT,
                     json!({"code": "invalidPayload", "error": "invalid route plan payload"}),

@@ -418,6 +418,16 @@ fn ffi_rejects_malformed_route_plan_payloads() {
     for payload in [
         json!(null),
         json!([]),
+        json!([
+            "windows",
+            ["10.0.0.0/8"],
+            [],
+            false,
+            false,
+            false,
+            false,
+            false
+        ]),
         json!("windows"),
         json!({}),
         json!({"platform": "freebsd", "includedRoutes": ["10.0.0.0/8"]}),
