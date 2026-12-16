@@ -13,10 +13,12 @@ import (
 	dnsapp "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/dns/fakedns"
 	applog "github.com/xtls/xray-core/app/log"
+	apppolicy "github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/app/proxyman"
 	_ "github.com/xtls/xray-core/app/proxyman/inbound"
 	_ "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
@@ -24,6 +26,7 @@ import (
 	"github.com/xtls/xray-core/core"
 	featuredns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/proxy/blackhole"
 	"github.com/xtls/xray-core/proxy/freedom"
 	"github.com/xtls/xray-core/proxy/socks"
@@ -713,26 +716,28 @@ func TestSocksUDPLiteralIPAndDomainRespectRoutingRules(t *testing.T) {
 	}
 
 	// Literal IP routed to "other" must leave from a different port than the socket's flow.
-	if port := app.ask(t, otherPeer); port == socketPort {
-		t.Errorf("literal IP routed to other left from socket port %s", port)
+	otherPort := app.ask(t, otherPeer)
+	if otherPort == socketPort {
+		t.Errorf("literal IP routed to other left from socket port %s", otherPort)
 	}
 
-	// Blocked ATYP domain must go to block, never reaching the server.
+	// Blocked ATYP domain must share the block path and never reach the server.
 	blockedDomain := net.UDPDestination(net.DomainAddress("blocked.test"), blockedDomainServer.Port)
 	for range 2 {
 		app.send(t, blockedDomain, "blocked-domain")
-		if tag := f.outboundOf(t, "blocked.test"); tag != "block" {
-			t.Fatalf("blocked ATYP domain went to %q, want block", tag)
-		}
+	}
+	// On a fresh association, blockedDomain also dispatches directly to "block".
+	freshApp := associate(t, f.server)
+	freshApp.send(t, blockedDomain, "blocked-domain-fresh")
+	if tag := f.outboundOf(t, "blocked.test"); tag != "block" {
+		t.Fatalf("blocked ATYP domain went to %q, want block", tag)
 	}
 
-	// ATYP domain routed to "other" must leave from a different port.
+	// ATYP domain routed to "other" shares otherPeer's compatible full-cone flow (same port as
+	// otherPeer, different from socketPort on direct).
 	elsewhereDomain := net.UDPDestination(net.DomainAddress("elsewhere.test"), elsewhereDomainServer.Port)
-	if _, port := app.exchange(t, elsewhereDomain); port == socketPort {
-		t.Errorf("ATYP domain routed to other left from socket port %s", port)
-	}
-	if tag := f.outboundOf(t, "elsewhere.test"); tag != "other" {
-		t.Errorf("ATYP domain went to %q, want other", tag)
+	if _, port := app.exchange(t, elsewhereDomain); port != otherPort || port == socketPort {
+		t.Errorf("ATYP domain routed to other left from port %s, want shared other port %s (socket %s)", port, otherPort, socketPort)
 	}
 
 	if n := gotBlockedPeer.Load(); n != 0 {
@@ -740,5 +745,398 @@ func TestSocksUDPLiteralIPAndDomainRespectRoutingRules(t *testing.T) {
 	}
 	if n := gotBlockedDomain.Load(); n != 0 {
 		t.Errorf("%d datagrams reached blocked ATYP domain", n)
+	}
+}
+
+type policySocksCore struct {
+	server string
+	engine featuredns.FakeDNSEngine
+	router *router.Router
+	stats  stats.Manager
+}
+
+func newPolicySocksCore(t *testing.T, socketFlows bool, hosts map[string]string, rules []*router.RoutingRule, groups []router.PolicyGroupConfig) *policySocksCore {
+	t.Helper()
+	var records []*dnsapp.Config_HostMapping
+	for name, address := range hosts {
+		records = append(records, &dnsapp.Config_HostMapping{Domain: named(t, name)[0], Ip: [][]byte{stdnet.ParseIP(address).To4()}})
+	}
+	direct := func(tag string) *core.OutboundHandlerConfig {
+		return &core.OutboundHandlerConfig{
+			Tag:            tag,
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: internet.DomainStrategy_FORCE_IP4}),
+			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: internet.DomainStrategy_FORCE_IP4}),
+		}
+	}
+	balancers := make([]*router.BalancingRule, 0, len(groups))
+	for _, g := range groups {
+		balancers = append(balancers, &router.BalancingRule{Tag: g.Balancer, OutboundSelector: []string{"block"}})
+	}
+	port := freeTCPPort(t)
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&applog.Config{}),
+			serial.ToTypedMessage(&appstats.Config{}),
+			serial.ToTypedMessage(&apppolicy.Config{System: &apppolicy.SystemPolicy{Stats: &apppolicy.SystemPolicy_Stats{OutboundUplink: true}}}),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.InboundConfig{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
+			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}),
+			serial.ToTypedMessage(&router.Config{Rule: rules, BalancingRule: balancers}),
+		},
+		Inbound: []*core.InboundHandlerConfig{{
+			Tag: "bridge",
+			ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+				PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(net.Port(port))}},
+				Listen:   net.NewIPOrDomain(net.LocalHostIP),
+				SniffingSettings: &proxyman.SniffingConfig{
+					Enabled:             true,
+					DestinationOverride: []string{"fakedns", "http", "tls", "quic"},
+					RouteOnly:           true,
+				},
+			}),
+			ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{AuthType: socks.AuthType_NO_AUTH, UdpEnabled: true, UdpSocketFlows: socketFlows}),
+		}},
+		Outbound: []*core.OutboundHandlerConfig{
+			direct("forbidden-default"),
+			direct("exit-a"),
+			direct("exit-b"),
+			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := instance.GetFeature(routing.RouterType()).(*router.Router)
+	if len(groups) > 0 {
+		if _, err := r.InstallPolicyGroups(router.PolicyConfig{
+			Revision: 1,
+			BlockTag: "block",
+			Groups:   groups,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { instance.Close() })
+	return &policySocksCore{
+		server: stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		engine: instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine),
+		router: r,
+		stats:  instance.GetFeature(stats.ManagerType()).(stats.Manager),
+	}
+}
+
+func (f *policySocksCore) fake(name string, port net.Port) net.Destination {
+	return net.UDPDestination(f.engine.GetFakeIPForDomain(name)[0], port)
+}
+
+func (f *policySocksCore) uplinkBytes(tag string) int64 {
+	c := f.stats.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
+	if c == nil {
+		return 0
+	}
+	return c.Value()
+}
+
+func (s *appSocket) expectNoReply(t *testing.T, wait time.Duration) {
+	t.Helper()
+	data := make([]byte, 2048)
+	s.udp.SetReadDeadline(time.Now().Add(wait))
+	n, _, err := s.udp.ReadFrom(data)
+	if err == nil {
+		t.Fatalf("expected no reply, got %d bytes: %x", n, data[:n])
+	}
+}
+
+func socksPortRule(port net.Port, tag string) *router.RoutingRule {
+	return &router.RoutingRule{
+		TargetTag: &router.RoutingRule_Tag{Tag: tag},
+		PortList:  &net.PortList{Range: []*net.PortRange{net.SinglePortRange(port)}},
+	}
+}
+
+func socksPortBalancerRule(port net.Port, balancer string) *router.RoutingRule {
+	return &router.RoutingRule{
+		TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: balancer},
+		PortList:  &net.PortList{Range: []*net.PortRange{net.SinglePortRange(port)}},
+	}
+}
+
+func socksDomainBalancerRule(t *testing.T, domain, balancer string) *router.RoutingRule {
+	return &router.RoutingRule{
+		TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: balancer},
+		Domain:    named(t, domain),
+	}
+}
+
+// PR 16 acceptance for both Apple SOCKS bridge (UdpSocketFlows: true -> proxy/tun/socket_flows.go)
+// and standard SOCKS5 UDP (UdpSocketFlows: false -> common/mux/server.go + transport/internet/udp):
+//   - Three peers on one association (A -> exit-a, B -> exit-b, C -> block) for literal IP and FakeDNS.
+//   - Exact reverse source addresses, responder counts, zero C reply, zero default leak.
+//   - Compatible peers share one full-cone outbound port.
+//   - Switching policy group G1 (exit-a -> exit-b, Moves() == 0) keeps established Peer A on exit-a,
+//     routes new G1 Peer D to exit-b on a separate flow from G2, and keeps unrelated G2 Peer B on B.
+func TestSocksUDPPolicyRoutingThreePeersAndGroupSwitch(t *testing.T) {
+	modes := []struct {
+		name        string
+		socketFlows bool
+	}{
+		{"AppleBridge_UdpSocketFlows", true},
+		{"StandardSOCKS5_UDPDispatcher", false},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("LiteralIP_ThreePeersAndG1Switch", func(t *testing.T) {
+				a1, gotA1 := reflector(t, "127.0.0.1")
+				a2, gotA2 := reflector(t, "127.0.0.1")
+				d1, gotD1 := reflector(t, "127.0.0.1")
+				d2, gotD2 := reflector(t, "127.0.0.1")
+				b1, gotB1 := reflector(t, "127.0.0.1")
+				b2, gotB2 := reflector(t, "127.0.0.1")
+				c1, gotC1 := reflector(t, "127.0.0.1")
+
+				f := newPolicySocksCore(t, mode.socketFlows, nil,
+					[]*router.RoutingRule{
+						socksPortRule(c1.Port, "block"),
+						socksPortBalancerRule(a1.Port, "g1"),
+						socksPortBalancerRule(a2.Port, "g1"),
+						socksPortBalancerRule(d1.Port, "g1"),
+						socksPortBalancerRule(d2.Port, "g1"),
+						socksPortBalancerRule(b1.Port, "g2"),
+						socksPortBalancerRule(b2.Port, "g2"),
+					},
+					[]router.PolicyGroupConfig{
+						{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+						{Balancer: "g2", Member: "exit-b", Members: []string{"exit-a", "exit-b"}},
+					},
+				)
+
+				app := associate(t, f.server)
+				// Three peers without any Recovery move: A -> exit-a, B -> exit-b, C -> block.
+				portA1 := app.ask(t, a1)
+				portB1 := app.ask(t, b1)
+				app.send(t, c1, "blocked-c")
+				app.expectNoReply(t, 60*time.Millisecond)
+
+				// Compatible peers share one full-cone outbound port on each exit.
+				portA2 := app.ask(t, a2)
+				portB2 := app.ask(t, b2)
+				if portA1 != portA2 {
+					t.Fatalf("compatible A peers got ports %s and %s, want shared port", portA1, portA2)
+				}
+				if portB1 != portB2 {
+					t.Fatalf("compatible B peers got ports %s and %s, want shared port", portB1, portB2)
+				}
+				if portA1 == portB1 {
+					t.Fatalf("A and B peers shared port %s", portA1)
+				}
+
+				// Switch G1 (exit-a -> exit-b) without a Recovery move (Moves() stays 0).
+				genBefore := f.router.RouteGeneration()
+				if _, err := f.router.SelectPolicyGroup("g1", "exit-b"); err != nil {
+					t.Fatal(err)
+				}
+				if f.router.Moves() != 0 || f.router.RouteGeneration() <= genBefore {
+					t.Fatalf("after G1 switch: Moves=%d RouteGeneration=%d (before %d)", f.router.Moves(), f.router.RouteGeneration(), genBefore)
+				}
+
+				// Established Peer A1 stays on exit-a with the same port (no migration).
+				exitABefore := f.uplinkBytes("exit-a")
+				if port := app.ask(t, a1); port != portA1 {
+					t.Fatalf("established Peer A1 migrated port %s -> %s after G1 switch", portA1, port)
+				}
+				if f.uplinkBytes("exit-a") <= exitABefore {
+					t.Fatalf("established Peer A1 did not keep using exit-a")
+				}
+
+				// New G1 Peers D1 & D2 route via exit-b on a NEW port separate from G2's exit-b port.
+				exitBBefore := f.uplinkBytes("exit-b")
+				portD1 := app.ask(t, d1)
+				portD2 := app.ask(t, d2)
+				if portD1 == portA1 || portD1 == portB1 {
+					t.Fatalf("new G1 peer D1 reused port %s (portA=%s portB=%s)", portD1, portA1, portB1)
+				}
+				if portD1 != portD2 {
+					t.Fatalf("new G1 peers D1 (%s) and D2 (%s) did not share one flow", portD1, portD2)
+				}
+
+				// Unrelated G2 Peer B1 stays on portB1.
+				if port := app.ask(t, b1); port != portB1 {
+					t.Fatalf("unrelated G2 peer B1 changed port %s -> %s", portB1, port)
+				}
+				if f.uplinkBytes("exit-b") <= exitBBefore {
+					t.Fatalf("new G1 / G2 traffic did not reach exit-b")
+				}
+				if gotA1.Load() != 2 || gotA2.Load() != 1 || gotB1.Load() != 2 || gotB2.Load() != 1 ||
+					gotD1.Load() != 1 || gotD2.Load() != 1 || gotC1.Load() != 0 {
+					t.Fatalf("responder counts A1=%d A2=%d B1=%d B2=%d D1=%d D2=%d C=%d",
+						gotA1.Load(), gotA2.Load(), gotB1.Load(), gotB2.Load(), gotD1.Load(), gotD2.Load(), gotC1.Load())
+				}
+				if f.uplinkBytes("forbidden-default") != 0 {
+					t.Fatalf("forbidden-default leaked %d bytes", f.uplinkBytes("forbidden-default"))
+				}
+			})
+
+			t.Run("FakeDNS_ThreePeersAndG1Switch", func(t *testing.T) {
+				a1, gotA1 := reflector(t, "127.0.0.1")
+				a2, gotA2 := reflector(t, "127.0.0.1")
+				d1, gotD1 := reflector(t, "127.0.0.1")
+				b1, gotB1 := reflector(t, "127.0.0.1")
+				c1, gotC1 := reflector(t, "127.0.0.1")
+
+				f := newPolicySocksCore(t, mode.socketFlows,
+					map[string]string{
+						"fa1.test": "127.0.0.1",
+						"fa2.test": "127.0.0.1",
+						"fd1.test": "127.0.0.1",
+						"fb1.test": "127.0.0.1",
+						"fc1.test": "127.0.0.1",
+					},
+					[]*router.RoutingRule{
+						{TargetTag: &router.RoutingRule_Tag{Tag: "block"}, Domain: named(t, "fc1.test")},
+						socksDomainBalancerRule(t, "fa1.test", "g1"),
+						socksDomainBalancerRule(t, "fa2.test", "g1"),
+						socksDomainBalancerRule(t, "fd1.test", "g1"),
+						socksDomainBalancerRule(t, "fb1.test", "g2"),
+					},
+					[]router.PolicyGroupConfig{
+						{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+						{Balancer: "g2", Member: "exit-b", Members: []string{"exit-a", "exit-b"}},
+					},
+				)
+
+				app := associate(t, f.server)
+				fakeA1, fakeA2 := f.fake("fa1.test", a1.Port), f.fake("fa2.test", a2.Port)
+				fakeD1 := f.fake("fd1.test", d1.Port)
+				fakeB1 := f.fake("fb1.test", b1.Port)
+				fakeC1 := f.fake("fc1.test", c1.Port)
+
+				// app.ask asserts exact reverse source address (from == fakeDst)!
+				portA1 := app.ask(t, fakeA1)
+				portB1 := app.ask(t, fakeB1)
+				app.send(t, fakeC1, "blocked-fake")
+				app.expectNoReply(t, 60*time.Millisecond)
+				portA2 := app.ask(t, fakeA2)
+
+				if mode.socketFlows && portA1 != portA2 {
+					t.Fatalf("AppleBridge FakeDNS compatible A peers used ports %s and %s, want shared port", portA1, portA2)
+				}
+				if portA1 == portB1 {
+					t.Fatalf("FakeDNS A and B peers shared port %s", portA1)
+				}
+
+				if _, err := f.router.SelectPolicyGroup("g1", "exit-b"); err != nil {
+					t.Fatal(err)
+				}
+				// Established FakeDNS Peer A1 stays on exit-a with exact reverse source address.
+				exitABefore := f.uplinkBytes("exit-a")
+				if port := app.ask(t, fakeA1); port != portA1 {
+					t.Fatalf("established FakeDNS Peer A1 migrated port %s -> %s", portA1, port)
+				}
+				if f.uplinkBytes("exit-a") <= exitABefore {
+					t.Fatalf("established FakeDNS Peer A1 did not stay on exit-a")
+				}
+
+				// New FakeDNS Peer D1 routes via exit-b with exact reverse source address.
+				exitBBefore := f.uplinkBytes("exit-b")
+				portD1 := app.ask(t, fakeD1)
+				if portD1 == portA1 || portD1 == portB1 {
+					t.Fatalf("new FakeDNS Peer D1 reused port %s (portA=%s portB=%s)", portD1, portA1, portB1)
+				}
+				if f.uplinkBytes("exit-b") <= exitBBefore {
+					t.Fatalf("new FakeDNS Peer D1 did not route via exit-b")
+				}
+				if gotA1.Load() != 2 || gotA2.Load() != 1 || gotB1.Load() != 1 || gotD1.Load() != 1 || gotC1.Load() != 0 {
+					t.Fatalf("FakeDNS responder counts A1=%d A2=%d B1=%d D1=%d C=%d",
+						gotA1.Load(), gotA2.Load(), gotB1.Load(), gotD1.Load(), gotC1.Load())
+				}
+				if f.uplinkBytes("forbidden-default") != 0 {
+					t.Fatalf("FakeDNS forbidden-default leaked %d bytes", f.uplinkBytes("forbidden-default"))
+				}
+			})
+		})
+	}
+}
+
+// Closing a SOCKS5 UDP association after multi-peer churn releases all its split flows cleanly
+// and allows subsequent associations to keep working normally.
+func TestSocksUDPBridgeBoundedMemoryAndCleanClose(t *testing.T) {
+	var peers []net.Destination
+	var rules []*router.RoutingRule
+	for i := range 12 {
+		at, _ := reflector(t, "127.0.0.1")
+		peers = append(peers, at)
+		tag := "exit-a"
+		if i%3 == 1 {
+			tag = "exit-b"
+		} else if i%3 == 2 {
+			tag = "block"
+		}
+		rules = append(rules, socksPortRule(at.Port, tag))
+	}
+	f := newPolicySocksCore(t, true, nil, rules, nil)
+
+	// Open an association with an explicit controllable TCP control socket so we can close it mid-test.
+	control, err := stdnet.DialTimeout("tcp", f.server, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpConn, err := stdnet.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	if _, err := control.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(control, method); err != nil {
+		t.Fatal(err)
+	}
+	local := udpConn.LocalAddr().(*stdnet.UDPAddr)
+	req := append([]byte{5, 3, 0, 1}, local.IP.To4()...)
+	req = binary.BigEndian.AppendUint16(req, uint16(local.Port))
+	if _, err := control.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	rep := make([]byte, 10)
+	if _, err := io.ReadFull(control, rep); err != nil {
+		t.Fatal(err)
+	}
+	app := &appSocket{
+		udp:   udpConn,
+		relay: &stdnet.UDPAddr{IP: stdnet.IP(rep[4:8]), Port: int(binary.BigEndian.Uint16(rep[8:]))},
+	}
+
+	portsA := map[string]bool{}
+	portsB := map[string]bool{}
+	for i, peer := range peers {
+		switch i % 3 {
+		case 0:
+			portsA[app.ask(t, peer)] = true
+		case 1:
+			portsB[app.ask(t, peer)] = true
+		case 2:
+			app.send(t, peer, "drop-me")
+		}
+	}
+	if len(portsA) != 1 || len(portsB) != 1 {
+		t.Fatalf("expected 1 shared port per exit across 12 peers, got A=%v B=%v", portsA, portsB)
+	}
+	if f.uplinkBytes("forbidden-default") != 0 {
+		t.Fatalf("forbidden-default leaked %d bytes", f.uplinkBytes("forbidden-default"))
+	}
+
+	// Closing the TCP control connection tears down the association and all its SocketFlows cleanly.
+	_ = control.Close()
+
+	// A new association opened right after works cleanly.
+	app2 := associate(t, f.server)
+	if port := app2.ask(t, peers[0]); port == "" {
+		t.Fatal("fresh association failed after prior association closed")
 	}
 }

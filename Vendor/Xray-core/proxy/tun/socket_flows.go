@@ -100,7 +100,10 @@ func (f *SocketFlows) Open(ctx context.Context, source net.Destination,
 		return destinationSharesRoute(ctx, f.rules(), f.fakeDNS.Load(), route, dst)
 	}
 	udp.inUse = func() (context.Context, uint64) { return f.ctx, 0 }
-	if rules, ok := f.rules().(flowRules); ok {
+	if rules, ok := f.rules().(routeFlowRules); ok {
+		udp.moves = rules.RouteGeneration
+		udp.inUse = func() (context.Context, uint64) { return rules.InUseRoute(f.ctx) }
+	} else if rules, ok := f.rules().(flowRules); ok {
 		udp.moves = rules.Moves
 		udp.inUse = func() (context.Context, uint64) { return rules.InUse(f.ctx) }
 	}

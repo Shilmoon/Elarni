@@ -2,9 +2,11 @@ package dispatcher
 
 import (
 	"context"
+	"slices"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
@@ -26,7 +28,14 @@ type reentering interface {
 // decision for a loopback outbound is not.
 func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, handler outbound.Handler, ownership routing.FlowOwnership) {
 	if link, ok := decision.(*routing_session.Context); ok {
-		flow.Read(func() *routing_session.Context { return firstDecision(link) })
+		flow.Read(func() *routing_session.Context {
+			kept := firstDecision(link)
+			if link.Content != nil && kept.Content != nil {
+				kept.Content.SniffingRequest = link.Content.SniffingRequest
+				kept.Content.SniffingRequest.OverrideDestinationForProtocol = slices.Clone(link.Content.SniffingRequest.OverrideDestinationForProtocol)
+			}
+			return kept
+		})
 	}
 	if again, ok := handler.(reentering); ok {
 		if _, routed := again.NextInbound(); routed {
@@ -75,6 +84,10 @@ func (d *DefaultDispatcher) InUseRoute(ctx context.Context) (context.Context, ui
 	if !ok {
 		return ctx, 0
 	}
+	var genBefore uint64
+	if pp, ok := d.router.(routing.PolicyPinner); ok {
+		genBefore = pp.RouteGeneration()
+	}
 	ctx = pinner.Repin(ctx)
 	if state := routing.PolicyPinnedFromContext(ctx); state != nil {
 		return ctx, state.RouteGeneration()
@@ -82,7 +95,29 @@ func (d *DefaultDispatcher) InUseRoute(ctx context.Context) (context.Context, ui
 	if state, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && state != nil {
 		return ctx, state.Move()
 	}
-	return ctx, 0
+	return ctx, genBefore
+}
+
+func fakeDNSSniffingEnabled(content *session.Content) bool {
+	if content == nil || !content.SniffingRequest.Enabled {
+		return false
+	}
+	for _, p := range content.SniffingRequest.OverrideDestinationForProtocol {
+		if p == "fakedns" || p == "fakedns+others" {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *DefaultDispatcher) fakeDNSDomain(content *session.Content, address net.Address) string {
+	if d.fdns == nil || address == nil || !address.Family().IsIP() || !fakeDNSSniffingEnabled(content) {
+		return ""
+	}
+	if fkr0, ok := d.fdns.(dns.FakeDNSEngineRev0); ok && fkr0.IsIPInIPPool(address) {
+		return fkr0.GetDomainFromFakeDNS(address)
+	}
+	return ""
 }
 
 // EvaluateFlowDecision resolves the terminal outbound and logical ownership that the rules ctx is
@@ -91,6 +126,11 @@ func (d *DefaultDispatcher) InUseRoute(ctx context.Context) (context.Context, ui
 func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *routing_session.Context, original, target net.Destination) (routing.FlowOwnership, bool) {
 	if link == nil {
 		return routing.FlowOwnership{}, false
+	}
+	if original == target {
+		if domain := d.fakeDNSDomain(link.Content, target.Address); domain != "" {
+			target = net.UDPDestination(net.DomainAddress(domain), target.Port)
+		}
 	}
 	inbound := session.Inbound{}
 	if link.Inbound != nil {
@@ -136,6 +176,14 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 	link, ended, settledOwner, hasOwner, ok := flow.WaitOwnership()
 	if !ok {
 		return false
+	}
+	// A caller that did not translate a FakeDNS IP (original == target, such as
+	// transport/internet/udp) cannot safely share a link for a different FakeDNS destination
+	// because secondary datagrams would reach the outbound as raw fake IPs without translation.
+	if original == target && d.fakeDNSDomain(link.Content, original.Address) != "" {
+		if link.Outbound == nil || link.Outbound.OriginalTarget != original {
+			return false
+		}
 	}
 	candidate, ok := d.EvaluateFlowDecision(ctx, link, original, target)
 	if !ok || candidate.SelectedTag != ended {

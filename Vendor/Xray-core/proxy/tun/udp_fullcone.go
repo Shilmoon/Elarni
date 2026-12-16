@@ -47,13 +47,18 @@ type udpConnectionHandler struct {
 	// the socket's flow.
 	alike func(context.Context, *routing_session.FlowRoute, net.Destination) bool
 	// checkPeers asks alike for literal IP and domain peers too, not only FakeDNS names and stale
-	// flows after a move (SocketFlows on Apple SOCKS5 UDP associations).
+	// flows after a move (TUN and SocketFlows on Apple SOCKS5 UDP associations).
 	checkPeers bool
-	// moves is the number of the tunnel's last move, and inUse a context for one decision by what is in
-	// use now, the server, its rules and its DNS, with that number (udp_moves.go); nil when the tunnel
-	// never moves.
+	// moves is the router's F5 routeGeneration (or legacy Moves), and inUse a context for one
+	// decision by what is in use now, the server, its rules, policy selections and DNS, with that
+	// generation (udp_moves.go); nil when the tunnel never moves.
 	moves func() uint64
 	inUse func() (context.Context, uint64)
+	// pending holds datagrams for new peers whose routing decision is currently settling in
+	// checkPeers mode, keyed by (src, dst); guarded by RWMutex. socketPending bounds concurrent
+	// settlements per socket src.
+	pending       map[udpFlowKey]*pendingPeer
+	socketPending map[net.Destination]int
 }
 
 func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Destination), writePacket func(data []byte, src net.Destination, dst net.Destination) error) *udpConnectionHandler {
@@ -71,6 +76,10 @@ func newUdpConnectionHandler(handleConnection func(conn net.Conn, dest net.Desti
 func (u *udpConnectionHandler) HandlePacket(src net.Destination, dst net.Destination, data *buf.Buffer) {
 	data.UDP = &dst
 	key, own := flowKey(src, dst), udpFlowKey{src, dst}
+	if u.checkPeers && u.alike != nil && key != own {
+		u.handlePeerPacket(key, own, src, dst, data)
+		return
+	}
 	u.RLock()
 	if u.closed {
 		u.RUnlock()
@@ -163,23 +172,34 @@ func (u *udpConnectionHandler) Close() {
 	for key, conn := range u.udpConns {
 		delete(u.udpConns, key)
 		// with the socket's former flows, which still have their peers (udp_moves.go)
-		for ; conn != nil; conn = conn.former.Load() {
+		for conn != nil {
+			next := conn.former.Load()
+			conn.over.Store(true)
+			conn.former.Store(nil)
 			conn.queue.close()
+			if conn.route != nil {
+				conn.route.End()
+			}
+			conn = next
 		}
 	}
+	for key, entry := range u.pending {
+		delete(u.pending, key)
+		buf.ReleaseMulti(entry.held)
+		entry.held = nil
+	}
+	clear(u.socketPending)
 }
 
 func (u *udpConnectionHandler) connectionFinished(conn *udpConn) {
 	u.Lock()
 	conn.over.Store(true)
-	// Close runs twice per flow; a newer conn may already own this key.
-	if u.udpConns[conn.key] == conn {
-		delete(u.udpConns, conn.key)
-		// The socket's flow before this one, when it is still open, is the socket's again (udp_moves.go).
-		if former := conn.openFormer(); former != nil && !u.closed {
-			u.udpConns[conn.key] = former
-		}
+	if conn.route != nil {
+		conn.route.End()
 	}
+	// Close runs twice per flow; a newer conn may already own this key, or conn may sit inside the
+	// socket's flow chain. Unlink any closed flows so expired flows release memory immediately.
+	u.pruneFlowChainLocked(conn.key)
 	// Also of a former flow, which no table entry ends: its reader waits on the queue.
 	conn.queue.close()
 	u.Unlock()
@@ -588,6 +608,7 @@ func (c *udpConn) enqueue(b *buf.Buffer) (queued, retired bool) {
 		}
 	}
 	if c.queue.push(b) {
+		c.touch()
 		return true, false
 	}
 	// A reply may have counted for this datagram already: a plain decrement would go below zero and

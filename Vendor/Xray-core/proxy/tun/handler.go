@@ -72,12 +72,25 @@ type flowRules interface {
 	InUse(ctx context.Context) (context.Context, uint64)
 }
 
+// routeFlowRules extends flowRules with F5 routeGeneration tracking (app/dispatcher/flow_route.go)
+// so policy group switches and routing reloads trigger fresh evaluation for new UDP peers even when
+// global Recovery has not moved.
+type routeFlowRules interface {
+	flowRules
+	RouteGeneration() uint64
+	InUseRoute(ctx context.Context) (context.Context, uint64)
+}
+
 // attach gives the UDP flows of a stack what this handler knows of FakeDNS, the rules and the tunnel's moves.
 func (t *Handler) attach(u *udpConnectionHandler) {
 	u.fake, u.real, u.alike = t.fakeAddress, t.realAddress, t.sharesRoute
+	u.checkPeers = true
 	// Without a dispatcher that tells of moves the names are looked up by this core's DNS, as they were.
 	u.inUse = func() (context.Context, uint64) { return t.ctx, 0 }
-	if rules, ok := t.dispatcher.(flowRules); ok {
+	if rules, ok := t.dispatcher.(routeFlowRules); ok {
+		u.moves = rules.RouteGeneration
+		u.inUse = func() (context.Context, uint64) { return rules.InUseRoute(t.ctx) }
+	} else if rules, ok := t.dispatcher.(flowRules); ok {
 		u.moves = rules.Moves
 		u.inUse = func() (context.Context, uint64) { return rules.InUse(t.ctx) }
 	}

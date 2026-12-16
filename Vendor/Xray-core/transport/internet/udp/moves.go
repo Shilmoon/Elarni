@@ -2,19 +2,19 @@ package udp
 
 import (
 	"context"
+	"slices"
 
 	"github.com/xtls/xray-core/common/net"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
-// Elarni: the datagrams of one association, an app socket behind a proxy inbound, share one link,
-// routed once by its first destination. A tunnel that moves to a server with other rules
-// (app/router/rule_sets.go) left every later destination of the socket on that link: also one the
-// rules in use block or send elsewhere. As for a socket in the TUN (proxy/tun/udp_moves.go), the
-// destinations the socket talks to keep their link; the first one it sends to after a move is one
-// question to what is in use. Sent the way of the link, it rides it, and the link counts as routed
-// under that move; sent another way, it starts the association's new link, which takes the new
-// destinations from then, and the link before keeps its own until it ends.
+// Elarni: the datagrams of one association, an app socket behind a proxy inbound, may target
+// peers that routing rules or policy groups send to different outbounds, and policy groups or
+// Recovery may switch while the association is open (app/router/rule_sets.go). Established peers
+// keep the live link they were routed onto without transport migration. Every new peer is
+// evaluated under the current F5 routeGeneration snapshot (even without a Recovery move): peers
+// whose logical owner and selected outbound match an open link share that link (preserving
+// full-cone sharing), while incompatible peers open a separate bounded link on the association.
 
 // movingRules is what the core's dispatcher tells of the tunnel's moves (app/dispatcher/flow_route.go).
 type movingRules interface {
@@ -23,13 +23,41 @@ type movingRules interface {
 	SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool
 }
 
+// routeRules extends movingRules with F5 routeGeneration tracking so policy group switches and
+// routing reloads trigger fresh evaluation for new UDP peers even when Recovery has not moved.
+type routeRules interface {
+	movingRules
+	RouteGeneration() uint64
+	InUseRoute(ctx context.Context) (context.Context, uint64)
+}
+
 const (
-	// peerLimit is how many destinations a link remembers as its own; one over it is asked about
-	// after every move.
+	// peerLimit is how many destinations a link remembers as its own; peers over the cap are
+	// re-evaluated against the rules without growing the map past peerLimit.
 	peerLimit = 1024
-	// formerLinks is how many links before the newest an association keeps for their destinations.
-	formerLinks = 3
+	// maxAssociationLinks bounds the total concurrent split/former links kept by one association.
+	maxAssociationLinks = 8
 )
+
+func (v *Dispatcher) routeGeneration() uint64 {
+	if rules, ok := v.rules.(routeRules); ok {
+		return rules.RouteGeneration()
+	}
+	if v.rules != nil {
+		return v.rules.Moves()
+	}
+	return 0
+}
+
+func (v *Dispatcher) inUseRoute(ctx context.Context) (context.Context, uint64) {
+	if rules, ok := v.rules.(routeRules); ok {
+		return rules.InUseRoute(ctx)
+	}
+	if v.rules != nil {
+		return v.rules.InUse(ctx)
+	}
+	return ctx, 0
+}
 
 // has tells that the socket sent peer by this link. Under the dispatcher's lock.
 func (c *connEntry) has(peer net.Destination) bool {
@@ -47,88 +75,177 @@ func (c *connEntry) note(peer net.Destination) {
 	}
 }
 
-// kept is the chain of links that starts at head without those that ended, and with the ones
-// over the limit ended. Under the dispatcher's lock.
-func kept(head *connEntry) *connEntry {
-	var first, last *connEntry
-	count := 0
-	for link := head; link != nil; link = link.former {
-		if link.closed.Load() {
-			continue
-		}
-		if count > formerLinks {
-			link.Close()
-			continue
-		}
-		count++
-		if last == nil {
-			first = link
-		} else {
-			last.former = link
-		}
-		last = link
+// linkCompatibleWithPeer enforces port-53 DNS isolation and IP address-family compatibility so
+// DNS datagrams never ride a non-DNS full-cone link (or vice versa) and IPv4/IPv6 literal peers
+// never share a single-family outbound UDP socket.
+func linkCompatibleWithPeer(link *connEntry, peer net.Destination) bool {
+	if link.first.Port == 53 || peer.Port == 53 {
+		return link.first == peer
 	}
-	if last != nil {
-		last.former = nil
+	if link.first.Address != nil && peer.Address != nil &&
+		link.first.Address.Family().IsIP() && peer.Address.Family().IsIP() &&
+		link.first.Address.Family() != peer.Address.Family() {
+		return false
 	}
-	return first
+	return true
 }
 
-// linkOf is the link the datagram to peer goes by. asked is true when that is a question to the
-// rules in use first: the newest link was routed before the tunnel's last move, and the socket
-// did not send to peer yet.
-func (v *Dispatcher) linkOf(ctx context.Context, dest, peer net.Destination) (link *connEntry, asked bool, err error) {
+// kept prunes closed or finished links from head's chain and evicts the least-recently-used older
+// links when the association exceeds maxAssociationLinks. Under the dispatcher's lock.
+func kept(head *connEntry) *connEntry {
+	var live []*connEntry
+	for link := head; link != nil; link = link.former {
+		if link.closed.Load() || link.ended {
+			link.peers = nil
+			continue
+		}
+		live = append(live, link)
+	}
+	for len(live) > maxAssociationLinks {
+		victimIdx := len(live) - 1
+		victimLast := live[victimIdx].lastUsed.Load()
+		for i := len(live) - 2; i >= 1; i-- {
+			if last := live[i].lastUsed.Load(); last < victimLast {
+				victimLast = last
+				victimIdx = i
+			}
+		}
+		victim := live[victimIdx]
+		live = append(live[:victimIdx], live[victimIdx+1:]...)
+		victim.ended = true
+		victim.former = nil
+		victim.peers = nil
+		victim.Close()
+	}
+	if len(live) == 0 {
+		return nil
+	}
+	for i := 0; i < len(live)-1; i++ {
+		live[i].former = live[i+1]
+	}
+	live[len(live)-1].former = nil
+	return live[0]
+}
+
+// resolveLink returns the link that carries datagrams to peer. Established peers stay on their
+// live link without re-evaluation; new peers are evaluated against all open compatible links under
+// the current F5 routeGeneration snapshot (outside v.Lock()) and either share a compatible link or
+// open a new bounded link on the association.
+func (v *Dispatcher) resolveLink(ctx context.Context, dest, peer net.Destination) (*connEntry, error) {
+	var checked []*connEntry
+	const maxChecks = maxAssociationLinks * 2
+
+	openTarget := func() net.Destination {
+		if peer.IsValid() {
+			return peer
+		}
+		return dest
+	}
+
+	for len(checked) < maxChecks {
+		v.Lock()
+		if v.closed {
+			v.Unlock()
+			return nil, errClosed()
+		}
+		v.conn = kept(v.conn)
+		if v.conn == nil {
+			link, err := v.open(ctx, openTarget(), nil)
+			if err == nil {
+				link.note(peer)
+			}
+			v.Unlock()
+			return link, err
+		}
+		if v.rules == nil {
+			for link := v.conn; link != nil; link = link.former {
+				if !link.closed.Load() && !link.ended && linkCompatibleWithPeer(link, peer) {
+					link.touch()
+					v.Unlock()
+					return link, nil
+				}
+			}
+			link, err := v.open(ctx, openTarget(), v.conn)
+			if err == nil {
+				link.note(peer)
+			}
+			v.Unlock()
+			return link, err
+		}
+
+		// Established peer: stick to its live link without re-evaluation or migration.
+		for link := v.conn; link != nil; link = link.former {
+			if !link.closed.Load() && !link.ended && link.has(peer) {
+				link.touch()
+				v.Unlock()
+				return link, nil
+			}
+		}
+
+		var candidates []*connEntry
+		for link := v.conn; link != nil; link = link.former {
+			if link.closed.Load() || link.ended || link.route == nil || slices.Contains(checked, link) {
+				continue
+			}
+			if !linkCompatibleWithPeer(link, peer) {
+				checked = append(checked, link)
+				continue
+			}
+			candidates = append(candidates, link)
+		}
+
+		if len(candidates) == 0 {
+			link, err := v.open(ctx, openTarget(), v.conn)
+			if err == nil {
+				link.note(peer)
+			}
+			v.Unlock()
+			return link, err
+		}
+		v.Unlock()
+
+		// Evaluate against current F5 routeGeneration snapshot outside v.Lock().
+		now, gen := v.inUseRoute(ctx)
+		var matched *connEntry
+		for _, link := range candidates {
+			checked = append(checked, link)
+			if link.closed.Load() {
+				continue
+			}
+			if v.rules.SharesOutbound(now, link.route, peer, peer) {
+				matched = link
+				break
+			}
+		}
+
+		if matched != nil {
+			v.Lock()
+			if v.closed {
+				v.Unlock()
+				return nil, errClosed()
+			}
+			if !matched.closed.Load() && !matched.ended {
+				if gen > matched.move {
+					matched.move = gen
+				}
+				matched.note(peer)
+				matched.touch()
+				v.Unlock()
+				return matched, nil
+			}
+			v.Unlock()
+		}
+	}
+
 	v.Lock()
 	defer v.Unlock()
 	if v.closed {
-		return nil, false, errClosed()
+		return nil, errClosed()
 	}
-	if v.conn = kept(v.conn); v.conn == nil {
-		link, err = v.open(ctx, dest, nil)
-		if err == nil {
-			link.note(peer)
-		}
-		return link, false, err
-	}
-	if v.rules == nil {
-		return v.conn, false, nil
-	}
-	for link := v.conn; link != nil; link = link.former {
-		if link.has(peer) {
-			return link, false, nil
-		}
-	}
-	if v.conn.move == v.rules.Moves() {
-		v.conn.note(peer)
-		return v.conn, false, nil
-	}
-	return v.conn, true, nil
-}
-
-// settle asks the rules in use, read once, about peer, a new destination of the association whose
-// newest link was routed under an earlier move. It is asked outside the lock: the answer may wait
-// for that link's routing, and for a name.
-func (v *Dispatcher) settle(ctx context.Context, link *connEntry, peer net.Destination) error {
-	seen := v.rules.Moves()
-	now, _ := v.rules.InUse(ctx)
-	same := v.rules.SharesOutbound(now, link.route, peer, peer)
-	v.Lock()
-	defer v.Unlock()
-	if v.closed || v.conn != link || link.closed.Load() {
-		return nil
-	}
-	if same {
-		// As a socket opened under these rules: its later destinations ride the link unasked.
-		if seen > link.move {
-			link.move = seen
-		}
+	v.conn = kept(v.conn)
+	link, err := v.open(ctx, openTarget(), v.conn)
+	if err == nil {
 		link.note(peer)
-		return nil
 	}
-	next, err := v.open(ctx, peer, link)
-	if err != nil {
-		return err
-	}
-	next.note(peer)
-	return nil
+	return link, err
 }

@@ -5,11 +5,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/fakedns"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/pipe"
@@ -117,5 +119,108 @@ func TestANameWaitsForItsFlowToBeRouted(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no answer after the flow ended")
+	}
+}
+
+// A rules-only router (before any Recovery Select or InstallPolicyGroups) still advances F5
+// routeGeneration on ReloadRules, so InUseRoute must return the matching generation rather than 0.
+func TestInUseRouteTracksReloadRulesGenerationWithoutSnapshot(t *testing.T) {
+	f := newOpenFixture(t)
+	f.handlers.fallback = "elarni-direct"
+	if _, gen := f.d.InUseRoute(context.Background()); gen != f.d.RouteGeneration() {
+		t.Fatalf("initial InUseRoute gen = %d, RouteGeneration = %d", gen, f.d.RouteGeneration())
+	}
+	f.rules(t, forName(t, "elarni-tun", "blocked.test", "elarni-block"))
+	want := f.d.RouteGeneration()
+	if want == 0 {
+		t.Fatal("ReloadRules did not advance RouteGeneration")
+	}
+	if _, gen := f.d.InUseRoute(context.Background()); gen != want {
+		t.Fatalf("after ReloadRules InUseRoute gen = %d, want RouteGeneration %d", gen, want)
+	}
+}
+
+// When FakeDNS sniffing is enabled on a flow, EvaluateFlowDecision resolves FakeDNS IPs to their
+// domain names even if a caller passes original==target, while SharesOutbound refuses to let a
+// non-translating caller (original==target) ride an existing link for a different FakeDNS target.
+func TestFlowRouteFakeDNSEvaluationAndNonTranslatingGuard(t *testing.T) {
+	f := newOpenFixture(t)
+	f.handlers.fallback = "elarni-direct"
+	fdns, err := fakedns.NewFakeDNSHolderConfigOnly(&fakedns.FakeDnsPool{IpPool: "198.18.0.0/15", LruSize: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fdns.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fdns.Close() })
+	f.d.fdns = fdns
+	instance, err := core.New(&core.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.AddFeature(fdns); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = instance.Close() })
+	f.rules(t,
+		forName(t, "elarni-tun", "blocked.test", "elarni-block"),
+		forName(t, "elarni-tun", "other.test", "elarni-app-1"),
+	)
+
+	firstFake := net.UDPDestination(fdns.GetFakeIPForDomain("first.test")[0], 443)
+	secondFake := net.UDPDestination(fdns.GetFakeIPForDomain("second.test")[0], 443)
+	blockedFake := net.UDPDestination(fdns.GetFakeIPForDomain("blocked.test")[0], 443)
+
+	flow := routing_session.NewFlowRoute()
+	ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+	ctx = routing_session.ContextWithFlowRoute(ctx, flow)
+	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, 51000)})
+	ctx = session.ContextWithContent(ctx, &session.Content{
+		SniffingRequest: session.SniffingRequest{
+			Enabled:                        true,
+			MetadataOnly:                   true,
+			OverrideDestinationForProtocol: []string{"fakedns"},
+			RouteOnly:                      true,
+		},
+	})
+	uplinkReader, uplinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	downlinkReader, downlinkWriter := pipe.New(pipe.WithoutSizeLimit())
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		_ = f.d.DispatchLink(ctx, firstFake, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter})
+	}()
+	select {
+	case <-f.opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flow was not dispatched")
+	}
+	t.Cleanup(func() {
+		common.Interrupt(uplinkWriter)
+		common.Interrupt(downlinkReader)
+		<-returned
+	})
+
+	link, _, ok := flow.Wait()
+	if !ok {
+		t.Fatal("flow did not settle")
+	}
+	// EvaluateFlowDecision resolves FakeDNS IP -> domain even when original == target.
+	decision, ok := f.d.EvaluateFlowDecision(context.Background(), link, blockedFake, blockedFake)
+	if !ok || decision.SelectedTag != "elarni-block" {
+		t.Fatalf("EvaluateFlowDecision(blockedFake) = (%+v, %v), want elarni-block", decision, ok)
+	}
+	// Translating caller (proxy/tun, original != target) shares flow for compatible FakeDNS name.
+	if !f.d.SharesOutbound(context.Background(), flow, secondFake, net.UDPDestination(net.DomainAddress("second.test"), 443)) {
+		t.Fatal("translating caller should share flow for compatible FakeDNS name")
+	}
+	// Non-translating caller (transport/internet/udp, original == target) must not share flow for a different FakeDNS destination.
+	if f.d.SharesOutbound(context.Background(), flow, secondFake, secondFake) {
+		t.Fatal("non-translating caller must not share flow for a distinct FakeDNS destination")
+	}
+	// Same FakeDNS destination still shares.
+	if !f.d.SharesOutbound(context.Background(), flow, firstFake, firstFake) {
+		t.Fatal("same FakeDNS destination should share its own flow")
 	}
 }

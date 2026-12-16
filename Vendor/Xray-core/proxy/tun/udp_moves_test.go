@@ -8,14 +8,27 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/app/dispatcher"
 	dnsapp "github.com/xtls/xray-core/app/dns"
+	"github.com/xtls/xray-core/app/dns/fakedns"
+	applog "github.com/xtls/xray-core/app/log"
+	apppolicy "github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/router"
+	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
 	featuredns "github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
+	"github.com/xtls/xray-core/features/stats"
+	"github.com/xtls/xray-core/proxy/blackhole"
+	"github.com/xtls/xray-core/proxy/freedom"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 // Elarni: the tunnel may move to another server, with other rules and another DNS, while an app's
@@ -610,5 +623,390 @@ func TestSettleNonStalePeerDoesNotEvictFlowConfirmedForNewerMove(t *testing.T) {
 	}
 	if isolated == nil || isolated == c {
 		t.Fatal("non-matching peer Y did not get an isolated per-destination flow")
+	}
+}
+
+// policyTUNCore is a full Xray core with TUN UDP full-cone routing, FakeDNS, outbound uplink stats,
+// policy groups (g1, g2), distinct freedom exits ("exit-a", "exit-b", "forbidden-default"), and a
+// fail-closed "block" blackhole outbound.
+type policyTUNCore struct {
+	udp        *udpConnectionHandler
+	engine     featuredns.FakeDNSEngine
+	router     *router.Router
+	stats      stats.Manager
+	replies    chan fakeNameReply
+	started    chan net.Destination
+	startedMap chan *udpConn
+}
+
+func newPolicyTUNCore(t *testing.T, hosts map[string]string, rules []*router.RoutingRule, groups []router.PolicyGroupConfig) *policyTUNCore {
+	t.Helper()
+	var records []*dnsapp.Config_HostMapping
+	for name, address := range hosts {
+		rule, err := geodata.ParseDomainRule(name, geodata.Domain_Full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, &dnsapp.Config_HostMapping{Domain: rule, Ip: [][]byte{stdnet.ParseIP(address).To4()}})
+	}
+	direct := func(tag string) *core.OutboundHandlerConfig {
+		return &core.OutboundHandlerConfig{
+			Tag:            tag,
+			SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{TargetStrategy: internet.DomainStrategy_FORCE_IP4}),
+			ProxySettings:  serial.ToTypedMessage(&freedom.Config{DomainStrategy: internet.DomainStrategy_FORCE_IP4}),
+		}
+	}
+	balancers := make([]*router.BalancingRule, 0, len(groups))
+	for _, g := range groups {
+		balancers = append(balancers, &router.BalancingRule{Tag: g.Balancer, OutboundSelector: []string{"block"}})
+	}
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&applog.Config{}),
+			serial.ToTypedMessage(&appstats.Config{}),
+			serial.ToTypedMessage(&apppolicy.Config{System: &apppolicy.SystemPolicy{Stats: &apppolicy.SystemPolicy_Stats{OutboundUplink: true}}}),
+			serial.ToTypedMessage(&dispatcher.Config{}),
+			serial.ToTypedMessage(&proxyman.InboundConfig{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+			serial.ToTypedMessage(&dnsapp.Config{StaticHosts: records}),
+			serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{{IpPool: "198.18.0.0/15", LruSize: 65535}}}),
+			serial.ToTypedMessage(&router.Config{Rule: rules, BalancingRule: balancers}),
+		},
+		Outbound: []*core.OutboundHandlerConfig{
+			direct("forbidden-default"),
+			direct("exit-a"),
+			direct("exit-b"),
+			{Tag: "block", ProxySettings: serial.ToTypedMessage(&blackhole.Config{})},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := instance.GetFeature(routing.RouterType()).(*router.Router)
+	if len(groups) > 0 {
+		if _, err := r.InstallPolicyGroups(router.PolicyConfig{
+			Revision: 1,
+			BlockTag: "block",
+			Groups:   groups,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := instance.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { instance.Close() })
+
+	created, err := core.CreateObject(instance, &Config{Name: "test-policy-tun", MTU: 1500})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := created.(*Handler)
+	t.Cleanup(func() { handler.cancel() })
+	handler.sniffingRequest = session.SniffingRequest{
+		Enabled:                        true,
+		RouteOnly:                      true,
+		OverrideDestinationForProtocol: []string{"fakedns", "http", "tls", "quic"},
+	}
+
+	p := &policyTUNCore{
+		engine:     instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine),
+		router:     r,
+		stats:      instance.GetFeature(stats.ManagerType()).(stats.Manager),
+		replies:    make(chan fakeNameReply, 32),
+		started:    make(chan net.Destination, 32),
+		startedMap: make(chan *udpConn, 32),
+	}
+	p.udp = newUdpConnectionHandler(func(conn net.Conn, dst net.Destination) {
+		p.started <- dst
+		p.startedMap <- conn.(*udpConn)
+		handler.HandleConnection(conn, dst)
+	}, func(data []byte, src, _ net.Destination) error {
+		p.replies <- fakeNameReply{from: src, reported: string(data)}
+		return nil
+	})
+	handler.attach(p.udp)
+	t.Cleanup(p.udp.Close)
+	return p
+}
+
+func (p *policyTUNCore) fake(name string, port net.Port) net.Destination {
+	return net.UDPDestination(p.engine.GetFakeIPForDomain(name)[0], port)
+}
+
+func (p *policyTUNCore) uplinkBytes(tag string) int64 {
+	c := p.stats.GetCounter("outbound>>>" + tag + ">>>traffic>>>uplink")
+	if c == nil {
+		return 0
+	}
+	return c.Value()
+}
+
+func (p *policyTUNCore) ask(t *testing.T, src, dst net.Destination, payload string) string {
+	t.Helper()
+	p.udp.HandlePacket(src, dst, buf.FromBytes([]byte(payload)))
+	select {
+	case r := <-p.replies:
+		if r.from != dst {
+			t.Fatalf("reply for %v arrived from %v, want exact reverse source %v", dst, r.from, dst)
+		}
+		_, port, err := stdnet.SplitHostPort(r.reported)
+		if err != nil {
+			t.Fatalf("reflector for %v reported %q", dst, r.reported)
+		}
+		return port
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for reply from %v", dst)
+		return ""
+	}
+}
+
+func toPortBalancer(port net.Port, balancer string) *router.RoutingRule {
+	return &router.RoutingRule{
+		TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: balancer},
+		PortList:  &net.PortList{Range: []*net.PortRange{{From: uint32(port), To: uint32(port)}}},
+	}
+}
+
+func toDomainBalancer(t *testing.T, domain, balancer string) *router.RoutingRule {
+	return &router.RoutingRule{
+		TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: balancer},
+		Domain:    named(t, domain),
+	}
+}
+
+// PR 16 TUN acceptance: on one UDP socket (both literal IP and FakeDNS variants, without any
+// Recovery move), Peer A1/A2 exit via exit-a sharing one full-cone port, Peer B1/B2 exit via exit-b
+// sharing one full-cone port, and Peer C hits block with zero replies and zero leaks to default or
+// any other exit. Exact reverse source addresses are preserved for every reply.
+func TestTUNUDPSocketThreePeersLiteralIPAndFakeDNS(t *testing.T) {
+	t.Run("LiteralIP", func(t *testing.T) {
+		a1, gotA1 := reflector(t, "127.0.0.1")
+		a2, gotA2 := reflector(t, "127.0.0.1")
+		b1, gotB1 := reflector(t, "127.0.0.1")
+		b2, gotB2 := reflector(t, "127.0.0.1")
+		c1, gotC1 := reflector(t, "127.0.0.1")
+
+		p := newPolicyTUNCore(t, nil,
+			[]*router.RoutingRule{
+				toPort(c1.Port, "block"),
+				toPortBalancer(a1.Port, "g1"),
+				toPortBalancer(a2.Port, "g1"),
+				toPortBalancer(b1.Port, "g2"),
+				toPortBalancer(b2.Port, "g2"),
+			},
+			[]router.PolicyGroupConfig{
+				{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+				{Balancer: "g2", Member: "exit-b", Members: []string{"exit-a", "exit-b"}},
+			},
+		)
+
+		src := net.UDPDestination(net.ParseAddress("198.51.100.200"), 45000)
+		// Send Block FIRST to verify split flows for A and B still preserve full-cone sharing.
+		p.udp.HandlePacket(src, c1, buf.FromBytes([]byte("blocked")))
+		<-p.started
+
+		portA1 := p.ask(t, src, a1, "a1-pkt")
+		portB1 := p.ask(t, src, b1, "b1-pkt")
+		portA2 := p.ask(t, src, a2, "a2-pkt")
+		portB2 := p.ask(t, src, b2, "b2-pkt")
+		p.udp.HandlePacket(src, c1, buf.FromBytes([]byte("blocked2")))
+
+		if portA1 != portA2 {
+			t.Fatalf("compatible A peers used different ports %s and %s, want shared full-cone port", portA1, portA2)
+		}
+		if portB1 != portB2 {
+			t.Fatalf("compatible B peers used different ports %s and %s, want shared full-cone port", portB1, portB2)
+		}
+		if portA1 == portB1 {
+			t.Fatalf("incompatible A and B peers shared port %s", portA1)
+		}
+
+		// Ensure no unexpected reply from blocked peer C.
+		select {
+		case unexpected := <-p.replies:
+			t.Fatalf("blocked peer produced unexpected reply %+v", unexpected)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		if gotA1.Load() != 1 || gotA2.Load() != 1 || gotB1.Load() != 1 || gotB2.Load() != 1 || gotC1.Load() != 0 {
+			t.Fatalf("responder counts A1=%d A2=%d B1=%d B2=%d C=%d, want 1/1/1/1/0",
+				gotA1.Load(), gotA2.Load(), gotB1.Load(), gotB2.Load(), gotC1.Load())
+		}
+		if p.uplinkBytes("exit-a") != int64(len("a1-pkt")+len("a2-pkt")) {
+			t.Fatalf("exit-a uplink = %d, want %d", p.uplinkBytes("exit-a"), len("a1-pkt")+len("a2-pkt"))
+		}
+		if p.uplinkBytes("exit-b") != int64(len("b1-pkt")+len("b2-pkt")) {
+			t.Fatalf("exit-b uplink = %d, want %d", p.uplinkBytes("exit-b"), len("b1-pkt")+len("b2-pkt"))
+		}
+		if p.uplinkBytes("forbidden-default") != 0 {
+			t.Fatalf("forbidden-default leaked %d bytes", p.uplinkBytes("forbidden-default"))
+		}
+		// Exactly 3 flows: Block (c1), exit-a (a1+a2), exit-b (b1+b2).
+		if gotFlows := len(p.started); gotFlows != 2 { // 1 already drained for c1
+			t.Fatalf("started %d additional flows (total %d), want 2 additional (total 3)", gotFlows, gotFlows+1)
+		}
+	})
+
+	t.Run("FakeDNS", func(t *testing.T) {
+		a1, gotA1 := reflector(t, "127.0.0.1")
+		a2, gotA2 := reflector(t, "127.0.0.1")
+		b1, gotB1 := reflector(t, "127.0.0.1")
+		b2, gotB2 := reflector(t, "127.0.0.1")
+		c1, gotC1 := reflector(t, "127.0.0.1")
+
+		p := newPolicyTUNCore(t,
+			map[string]string{
+				"a1.test": "127.0.0.1",
+				"a2.test": "127.0.0.1",
+				"b1.test": "127.0.0.1",
+				"b2.test": "127.0.0.1",
+				"c1.test": "127.0.0.1",
+			},
+			[]*router.RoutingRule{
+				{TargetTag: &router.RoutingRule_Tag{Tag: "block"}, Domain: named(t, "c1.test")},
+				toDomainBalancer(t, "a1.test", "g1"),
+				toDomainBalancer(t, "a2.test", "g1"),
+				toDomainBalancer(t, "b1.test", "g2"),
+				toDomainBalancer(t, "b2.test", "g2"),
+			},
+			[]router.PolicyGroupConfig{
+				{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+				{Balancer: "g2", Member: "exit-b", Members: []string{"exit-a", "exit-b"}},
+			},
+		)
+
+		src := net.UDPDestination(net.ParseAddress("198.51.100.201"), 45001)
+		fakeA1, fakeA2 := p.fake("a1.test", a1.Port), p.fake("a2.test", a2.Port)
+		fakeB1, fakeB2 := p.fake("b1.test", b1.Port), p.fake("b2.test", b2.Port)
+		fakeC1 := p.fake("c1.test", c1.Port)
+
+		portA1 := p.ask(t, src, fakeA1, "fa1")
+		portB1 := p.ask(t, src, fakeB1, "fb1")
+		p.udp.HandlePacket(src, fakeC1, buf.FromBytes([]byte("fc1")))
+		portA2 := p.ask(t, src, fakeA2, "fa2")
+		portB2 := p.ask(t, src, fakeB2, "fb2")
+
+		if portA1 != portA2 {
+			t.Fatalf("FakeDNS compatible A peers used ports %s and %s, want shared port", portA1, portA2)
+		}
+		if portB1 != portB2 {
+			t.Fatalf("FakeDNS compatible B peers used ports %s and %s, want shared port", portB1, portB2)
+		}
+		if portA1 == portB1 {
+			t.Fatalf("FakeDNS incompatible A and B peers shared port %s", portA1)
+		}
+
+		select {
+		case unexpected := <-p.replies:
+			t.Fatalf("blocked FakeDNS peer produced unexpected reply %+v", unexpected)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		if gotA1.Load() != 1 || gotA2.Load() != 1 || gotB1.Load() != 1 || gotB2.Load() != 1 || gotC1.Load() != 0 {
+			t.Fatalf("FakeDNS responder counts A1=%d A2=%d B1=%d B2=%d C=%d, want 1/1/1/1/0",
+				gotA1.Load(), gotA2.Load(), gotB1.Load(), gotB2.Load(), gotC1.Load())
+		}
+		if p.uplinkBytes("exit-a") != int64(len("fa1")+len("fa2")) ||
+			p.uplinkBytes("exit-b") != int64(len("fb1")+len("fb2")) ||
+			p.uplinkBytes("forbidden-default") != 0 {
+			t.Fatalf("FakeDNS uplink stats A=%d B=%d default=%d",
+				p.uplinkBytes("exit-a"), p.uplinkBytes("exit-b"), p.uplinkBytes("forbidden-default"))
+		}
+		if len(p.started) != 3 {
+			t.Fatalf("FakeDNS started %d flows, want 3", len(p.started))
+		}
+	})
+}
+
+// PR 16 F5 TUN acceptance: switching policy group G1 (exit-a -> exit-b) bumps routeGeneration while
+// Recovery Moves() remains 0. Established Peer A stays on exit-a without migration, new G1 Peers D1
+// and D2 route via exit-b on a new shared flow (isolated from G2's existing exit-b flow!), and
+// unrelated G2 Peers B1 and B2 keep sharing G2's exit-b flow.
+func TestTUNUDPPolicyGroupSwitchReevaluatesNewPeersWithoutMigratingEstablished(t *testing.T) {
+	a1, _ := reflector(t, "127.0.0.1")
+	d1, _ := reflector(t, "127.0.0.1")
+	d2, _ := reflector(t, "127.0.0.1")
+	b1, _ := reflector(t, "127.0.0.1")
+	b2, _ := reflector(t, "127.0.0.1")
+
+	p := newPolicyTUNCore(t, nil,
+		[]*router.RoutingRule{
+			toPortBalancer(a1.Port, "g1"),
+			toPortBalancer(d1.Port, "g1"),
+			toPortBalancer(d2.Port, "g1"),
+			toPortBalancer(b1.Port, "g2"),
+			toPortBalancer(b2.Port, "g2"),
+		},
+		[]router.PolicyGroupConfig{
+			{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}},
+			{Balancer: "g2", Member: "exit-b", Members: []string{"exit-a", "exit-b"}},
+		},
+	)
+
+	src := net.UDPDestination(net.ParseAddress("198.51.100.202"), 45002)
+	portA := p.ask(t, src, a1, "a1-pre")
+	flowA := <-p.startedMap
+	portG2 := p.ask(t, src, b1, "b1-pre")
+	<-p.startedMap
+	if portA == portG2 {
+		t.Fatalf("G1 and G2 shared initial port %s", portA)
+	}
+
+	genBefore := p.router.RouteGeneration()
+	if _, err := p.router.SelectPolicyGroup("g1", "exit-b"); err != nil {
+		t.Fatal(err)
+	}
+	if p.router.Moves() != 0 {
+		t.Fatalf("policy switch bumped Recovery Moves() to %d, want 0", p.router.Moves())
+	}
+	if p.router.RouteGeneration() <= genBefore {
+		t.Fatalf("policy switch did not advance RouteGeneration: %d -> %d", genBefore, p.router.RouteGeneration())
+	}
+
+	// Established Peer A stays on exit-a with the exact same port (no migration!).
+	exitABefore := p.uplinkBytes("exit-a")
+	if port := p.ask(t, src, a1, "a1-post"); port != portA {
+		t.Fatalf("established Peer A migrated from port %s to %s after G1 switch", portA, port)
+	}
+	if p.uplinkBytes("exit-a") != exitABefore+int64(len("a1-post")) {
+		t.Fatalf("established Peer A did not stay on exit-a: uplink %d -> %d", exitABefore, p.uplinkBytes("exit-a"))
+	}
+
+	// New G1 Peers D1 and D2 must route via exit-b on a NEW flow separate from G2's exit-b flow.
+	exitBBefore := p.uplinkBytes("exit-b")
+	portD1 := p.ask(t, src, d1, "d1-post")
+	portD2 := p.ask(t, src, d2, "d2-post")
+	if portD1 == portA || portD1 == portG2 {
+		t.Fatalf("new G1 peer D1 reused port %s (portA=%s, portG2=%s), want distinct G1/exit-b flow", portD1, portA, portG2)
+	}
+	if portD1 != portD2 {
+		t.Fatalf("new G1 peers D1 (%s) and D2 (%s) did not share one full-cone flow", portD1, portD2)
+	}
+
+	// Unrelated G2 Peer B1 and new G2 Peer B2 continue sharing G2's existing exit-b flow.
+	if port := p.ask(t, src, b1, "b1-post"); port != portG2 {
+		t.Fatalf("established G2 Peer B1 changed port %s -> %s", portG2, port)
+	}
+	if port := p.ask(t, src, b2, "b2-post"); port != portG2 {
+		t.Fatalf("new G2 Peer B2 used port %s, want shared G2 port %s", port, portG2)
+	}
+	wantBDelta := int64(len("d1-post") + len("d2-post") + len("b1-post") + len("b2-post"))
+	if p.uplinkBytes("exit-b") != exitBBefore+wantBDelta {
+		t.Fatalf("exit-b uplink delta = %d, want %d", p.uplinkBytes("exit-b")-exitBBefore, wantBDelta)
+	}
+	if p.uplinkBytes("forbidden-default") != 0 {
+		t.Fatalf("forbidden-default leaked %d bytes", p.uplinkBytes("forbidden-default"))
+	}
+
+	// Once flowA expires/closes, a subsequent datagram to Peer A is treated as a new peer under
+	// the current routeGeneration and joins G1's new exit-b flow (portD1).
+	_ = flowA.Close()
+	exitBAfterClose := p.uplinkBytes("exit-b")
+	if port := p.ask(t, src, a1, "a1-reopen"); port != portD1 {
+		t.Fatalf("after flowA expired, Peer A used port %s, want G1's current exit-b port %s", port, portD1)
+	}
+	if p.uplinkBytes("exit-b") != exitBAfterClose+int64(len("a1-reopen")) {
+		t.Fatalf("reopened Peer A did not route via exit-b")
 	}
 }

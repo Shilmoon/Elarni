@@ -1,11 +1,16 @@
 package tun
 
 import (
+	"context"
+	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
+	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
 // BenchmarkUDPNewSession measures what one new UDP flow costs the
@@ -133,4 +138,274 @@ func TestPacketQueuePopAllTakesTheBacklogInOrder(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("close did not wake popAll")
 	}
+}
+
+// With checkPeers enabled (TUN and Apple bridge), port-53 DNS datagrams still stay strictly
+// isolated from non-DNS full-cone flows regardless of arrival order.
+func TestUDPPeerRoutingPort53IsolationWithCheckPeers(t *testing.T) {
+	for _, dnsFirst := range []bool{true, false} {
+		name := "non_dns_first"
+		if dnsFirst {
+			name = "dns_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			started := make(chan *udpConn, 8)
+			h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+				started <- conn.(*udpConn)
+			}, func([]byte, net.Destination, net.Destination) error { return nil })
+			h.checkPeers = true
+			h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+			t.Cleanup(h.Close)
+
+			src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 41000)
+			dns1 := net.UDPDestination(net.ParseAddress("203.0.113.1"), 53)
+			dns2 := net.UDPDestination(net.ParseAddress("203.0.113.2"), 53)
+			web1 := net.UDPDestination(net.ParseAddress("203.0.113.1"), 443)
+			web2 := net.UDPDestination(net.ParseAddress("203.0.113.2"), 443)
+
+			var order []net.Destination
+			if dnsFirst {
+				order = []net.Destination{dns1, web1, dns2, web2}
+			} else {
+				order = []net.Destination{web1, dns1, web2, dns2}
+			}
+			for _, dst := range order {
+				h.HandlePacket(src, dst, buf.FromBytes([]byte("p")))
+			}
+
+			flows := map[net.Destination]*udpConn{}
+			for range 3 {
+				c := startedFlow(t, started)
+				flows[c.dst] = c
+			}
+			if flows[dns1] == nil || flows[dns2] == nil || flows[web1] == nil {
+				t.Fatalf("unexpected flows started: %v", flows)
+			}
+			// web1 and web2 must share one non-DNS flow; dns1 and dns2 each get their own flow.
+			if got := sent(t, flows[web1], 2); len(got) != 2 {
+				t.Fatalf("non-DNS flow got %q, want 2 packets", got)
+			}
+			if got := sent(t, flows[dns1], 1); got[0] != "p to 203.0.113.1:53" {
+				t.Fatalf("dns1 flow got %q", got)
+			}
+			if got := sent(t, flows[dns2], 1); got[0] != "p to 203.0.113.2:53" {
+				t.Fatalf("dns2 flow got %q", got)
+			}
+			select {
+			case extra := <-started:
+				t.Fatalf("unexpected extra flow started for %v", extra.dst)
+			case <-time.After(30 * time.Millisecond):
+			}
+		})
+	}
+}
+
+// High peer churn across many incompatible routes bounds concurrent flows per socket to
+// maxSocketFlows, evicts least-recently-active flows while preserving active ones, unlinks closed
+// flows immediately, and cleans up cleanly on Close without leaks or races.
+func TestUDPPeerRoutingBoundedFlowsLRUEvictionAndExpiry(t *testing.T) {
+	started := make(chan *udpConn, maxSocketFlows+20)
+	var exited atomic.Int32
+	h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+		c := conn.(*udpConn)
+		started <- c
+		defer func() {
+			_ = c.Close()
+			exited.Add(1)
+		}()
+		for {
+			mb, err := c.ReadMultiBuffer()
+			if err != nil {
+				if err != io.EOF {
+					t.Errorf("unexpected read error: %v", err)
+				}
+				return
+			}
+			buf.ReleaseMulti(mb)
+		}
+	}, func([]byte, net.Destination, net.Destination) error { return nil })
+	h.checkPeers = true
+	// Every distinct peer port gets an incompatible route so each new peer opens a split flow.
+	h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return false }
+	t.Cleanup(h.Close)
+
+	src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 42000)
+	hotPeer := net.UDPDestination(net.ParseAddress("203.0.113.1"), 1000)
+	h.HandlePacket(src, hotPeer, buf.FromBytes([]byte("hot")))
+	hotFlow := startedFlow(t, started)
+
+	allFlows := []*udpConn{hotFlow}
+	totalChurn := maxSocketFlows + 10
+	for i := 1; i <= totalChurn; i++ {
+		time.Sleep(time.Millisecond)
+		peer := net.UDPDestination(net.ParseAddress("203.0.113.2"), net.Port(2000+i))
+		h.HandlePacket(src, peer, buf.FromBytes([]byte("churn")))
+		allFlows = append(allFlows, startedFlow(t, started))
+
+		// Periodically send on hotPeer so LRU eviction keeps hotFlow alive.
+		if i%2 == 0 {
+			time.Sleep(time.Millisecond)
+			h.HandlePacket(src, hotPeer, buf.FromBytes([]byte("hot")))
+		}
+
+		h.RLock()
+		count := 0
+		for f := h.udpConns[udpFlowKey{src: src}]; f != nil; f = f.former.Load() {
+			count++
+		}
+		h.RUnlock()
+		if count > maxSocketFlows {
+			t.Fatalf("socket flow chain grew to %d, exceeds maxSocketFlows %d", count, maxSocketFlows)
+		}
+	}
+
+	if hotFlow.over.Load() {
+		t.Fatal("actively used hotFlow was evicted by LRU churn")
+	}
+
+	// Explicitly closing a middle flow must unlink it from the chain immediately.
+	h.RLock()
+	head := h.udpConns[udpFlowKey{src: src}]
+	var middle *udpConn
+	if head != nil {
+		middle = head.former.Load()
+	}
+	h.RUnlock()
+	if middle == nil {
+		t.Fatal("expected at least 2 live flows in chain")
+	}
+	_ = middle.Close()
+	h.RLock()
+	for f := h.udpConns[udpFlowKey{src: src}]; f != nil; f = f.former.Load() {
+		if f == middle {
+			h.RUnlock()
+			t.Fatal("closed middle flow remained linked in chain")
+		}
+	}
+	h.RUnlock()
+
+	// Closing the handler must close every remaining flow and leave zero maps populated.
+	h.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for int(exited.Load()) < len(allFlows) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := int(exited.Load()); got != len(allFlows) {
+		t.Fatalf("%d of %d flow goroutines exited after Close", got, len(allFlows))
+	}
+	h.RLock()
+	connsLen, pendingLen, sockPendingLen := len(h.udpConns), len(h.pending), len(h.socketPending)
+	h.RUnlock()
+	if connsLen != 0 || pendingLen != 0 || sockPendingLen != 0 {
+		t.Fatalf("post-Close maps non-empty: udpConns=%d pending=%d socketPending=%d", connsLen, pendingLen, sockPendingLen)
+	}
+}
+
+// High peer churn against one compatible route bounds flow.names.peers at peerLimit, and concurrent
+// peer storms while routing evaluation blocks bound pending maps at maxPendingPerSocket and clean up
+// safely on Close without double-release or races.
+func TestUDPPeerRoutingBoundedPeerMapAndPendingCapUnderChurn(t *testing.T) {
+	t.Run("bounded_peers_map", func(t *testing.T) {
+		var received atomic.Int64
+		started := make(chan *udpConn, 4)
+		h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+			c := conn.(*udpConn)
+			started <- c
+			for {
+				mb, err := c.ReadMultiBuffer()
+				if err != nil {
+					return
+				}
+				received.Add(int64(len(mb)))
+				buf.ReleaseMulti(mb)
+			}
+		}, func([]byte, net.Destination, net.Destination) error { return nil })
+		h.checkPeers = true
+		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool { return true }
+		t.Cleanup(h.Close)
+
+		src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 43000)
+		totalPeers := peerLimit + 200
+		for i := range totalPeers {
+			peer := net.UDPDestination(net.IPAddress([]byte{203, 0, byte(i / 250), byte(1 + i%250)}), net.Port(10000+i))
+			h.HandlePacket(src, peer, buf.FromBytes([]byte("m")))
+		}
+		primary := startedFlow(t, started)
+
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			h.RLock()
+			pendingLen := len(h.pending)
+			h.RUnlock()
+			if pendingLen == 0 && received.Load() > 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		names := primary.names.Load()
+		if names == nil {
+			t.Fatal("expected primary.names to be initialized")
+		}
+		names.Lock()
+		peerCount := len(names.peers)
+		names.Unlock()
+		if peerCount > peerLimit {
+			t.Fatalf("names.peers grew to %d, exceeds peerLimit %d", peerCount, peerLimit)
+		}
+		select {
+		case extra := <-started:
+			t.Fatalf("compatible peer churn opened extra flow for %v", extra.dst)
+		default:
+		}
+	})
+
+	t.Run("bounded_pending_cap_and_close_race", func(t *testing.T) {
+		gate := make(chan struct{})
+		var gateOnce sync.Once
+		started := make(chan *udpConn, 4)
+		h := newUdpConnectionHandler(func(conn net.Conn, _ net.Destination) {
+			started <- conn.(*udpConn)
+		}, func([]byte, net.Destination, net.Destination) error { return nil })
+		h.checkPeers = true
+		h.alike = func(context.Context, *routing_session.FlowRoute, net.Destination) bool {
+			<-gate
+			return false
+		}
+
+		src := net.UDPDestination(net.ParseAddress("10.0.0.2"), 43001)
+		h.HandlePacket(src, net.UDPDestination(net.ParseAddress("203.0.113.1"), 443), buf.FromBytes([]byte("first")))
+		_ = startedFlow(t, started)
+
+		// Blast more than maxPendingPerSocket distinct peers while alike() is blocked.
+		for i := range maxPendingPerSocket + 40 {
+			peer := net.UDPDestination(net.IPAddress([]byte{203, 0, byte(10 + i/250), byte(1 + i%250)}), net.Port(20000+i))
+			for range fakeNameBacklog + 2 {
+				h.HandlePacket(src, peer, buf.FromBytes([]byte("burst")))
+			}
+		}
+
+		h.RLock()
+		pendingLen := len(h.pending)
+		sockPending := h.socketPending[src]
+		h.RUnlock()
+		if pendingLen > maxPendingPerSocket || sockPending > maxPendingPerSocket {
+			t.Fatalf("pending=%d socketPending=%d exceeded maxPendingPerSocket=%d", pendingLen, sockPending, maxPendingPerSocket)
+		}
+		if pendingLen != maxPendingPerSocket {
+			t.Fatalf("pending=%d, want %d saturated slots", pendingLen, maxPendingPerSocket)
+		}
+
+		// Close handler while all settlePeer goroutines are still blocked in alike(), then unblock them.
+		h.Close()
+		gateOnce.Do(func() { close(gate) })
+		// Wait briefly for in-flight settlePeer goroutines to unwind cleanly under -race.
+		time.Sleep(30 * time.Millisecond)
+
+		h.RLock()
+		if len(h.pending) != 0 || len(h.socketPending) != 0 || len(h.udpConns) != 0 {
+			h.RUnlock()
+			t.Fatalf("post-Close maps not empty: pending=%d socketPending=%d udpConns=%d", len(h.pending), len(h.socketPending), len(h.udpConns))
+		}
+		h.RUnlock()
+	})
 }

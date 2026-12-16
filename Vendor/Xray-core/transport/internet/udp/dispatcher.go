@@ -4,6 +4,7 @@ import (
 	"context"
 	goerrors "errors"
 	"io"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,8 +12,10 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol/udp"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/features/routing"
@@ -31,14 +34,20 @@ type connEntry struct {
 	cancel context.CancelFunc
 	// Elarni: written by the timer's goroutine, read under the dispatcher's lock.
 	closed atomic.Bool
-	// Elarni (moves.go): where the core notes the link's routing; the tunnel's move the link was
-	// routed under, or was last found to go the way of; the destinations it was sent; and the
-	// association's link before it. All but route under the dispatcher's lock.
-	route  *routing_session.FlowRoute
-	move   uint64
-	peers  map[net.Destination]struct{}
-	former *connEntry
+	// Elarni (moves.go): where the core notes the link's routing; the routeGeneration the link was
+	// routed under; its first destination (for port-53 and family isolation); the destinations it
+	// carries; last activity timestamp (for LRU eviction); whether handleInput already finished;
+	// and the association's previous link. Non-atomic fields are guarded by the dispatcher's lock.
+	route    *routing_session.FlowRoute
+	move     uint64
+	first    net.Destination
+	peers    map[net.Destination]struct{}
+	lastUsed atomic.Int64
+	ended    bool
+	former   *connEntry
 }
+
+func (c *connEntry) touch() { c.lastUsed.Store(time.Now().UnixNano()) }
 
 func (c *connEntry) Close() error {
 	c.timer.SetTimeout(0)
@@ -95,28 +104,39 @@ func (v *Dispatcher) RemoveRay() {
 	defer v.Unlock()
 	v.closed = true
 	// Elarni: with the links before the newest (moves.go).
-	for link := v.conn; link != nil; link = link.former {
+	for link := v.conn; link != nil; {
+		next := link.former
+		link.former = nil
+		link.peers = nil
 		link.Close()
+		link = next
 	}
 	v.conn = nil
 }
 
 // getInboundRay is the link the datagram to peer goes by; dest is what its caller routes a new
-// link by. Elarni: one link was the association's for good (moves.go).
+// link by. Elarni: evaluates new peers per routing policy and preserves compatible full-cone sharing (moves.go).
 func (v *Dispatcher) getInboundRay(ctx context.Context, dest, peer net.Destination) (*connEntry, error) {
-	// A move while the rules are asked has them asked again; a tunnel that moves on and on does
-	// not hold the datagram for it.
-	for range 3 {
-		link, asked, err := v.linkOf(ctx, dest, peer)
-		if err != nil || !asked {
-			return link, err
+	return v.resolveLink(ctx, dest, peer)
+}
+
+// isolateLinkContext gives each split UDP link its own Outbounds slice, cloned Content, and cloned
+// AccessMessage so concurrent links on one association never race on shared per-flow metadata.
+func isolateLinkContext(ctx context.Context) context.Context {
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{}})
+	if content := session.ContentFromContext(ctx); content != nil {
+		copied := &session.Content{
+			SniffingRequest: content.SniffingRequest,
+			Attributes:      maps.Clone(content.Attributes),
+			SkipDNSResolve:  content.SkipDNSResolve,
 		}
-		if err := v.settle(ctx, link, peer); err != nil {
-			return nil, err
-		}
+		ctx = session.ContextWithContent(ctx, copied)
 	}
-	link, _, err := v.linkOf(ctx, dest, peer)
-	return link, err
+	if msg := log.AccessMessageFromContext(ctx); msg != nil {
+		copied := *msg
+		ctx = log.ContextWithAccessMessage(ctx, &copied)
+	}
+	return ctx
 }
 
 // open starts the association's newest link, routed as a connection to dest, with former the
@@ -124,11 +144,12 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest, peer net.Destinati
 func (v *Dispatcher) open(ctx context.Context, dest net.Destination, former *connEntry) (*connEntry, error) {
 	errors.LogInfo(ctx, "establishing new connection for ", dest)
 
-	entry := &connEntry{former: former}
+	entry := &connEntry{first: dest, former: former}
+	entry.touch()
+	ctx = isolateLinkContext(ctx)
 	if v.rules != nil {
-		// Read before the link is routed: a move in between has it asked about once more, not
-		// taken for one routed under that move.
-		entry.move = v.rules.Moves()
+		// Read before the link is routed: a route change in between keeps the link conservative.
+		entry.move = v.routeGeneration()
 		entry.route = routing_session.NewFlowRoute()
 		ctx = routing_session.ContextWithFlowRoute(ctx, entry.route)
 	}
@@ -137,34 +158,39 @@ func (v *Dispatcher) open(ctx context.Context, dest net.Destination, former *con
 	link, err := v.dispatcher.Dispatch(ctx, dest)
 	if err != nil {
 		cancel()
+		if entry.route != nil {
+			entry.route.End()
+		}
 		return nil, errors.New("failed to dispatch request to ", dest).Base(err)
 	}
 	entry.link, entry.cancel = link, cancel
 
 	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, idleTimeout)
 	v.conn = kept(entry)
-	go handleInput(ctx, entry, dest, v.callback, v.over(entry))
+	go handleInput(ctx, v, entry, dest, v.callback)
 	return entry, nil
 }
 
-// over is what the end of a link's input calls: the caller's callClose, when no other link of
-// the association is open.
-func (v *Dispatcher) over(ended *connEntry) func() error {
-	if v.callClose == nil {
-		return nil
+// linkFinished unlinks an ended/expired link immediately to free its peer map and notifies
+// callClose when no other link of the association remains open.
+func (v *Dispatcher) linkFinished(ended *connEntry) {
+	v.Lock()
+	ended.ended = true
+	ended.peers = nil
+	v.conn = kept(v.conn)
+	others := v.conn != nil
+	callClose := v.callClose
+	v.Unlock()
+	if !others && callClose != nil {
+		_ = callClose()
 	}
-	return func() error {
-		v.Lock()
-		others := false
-		for link := v.conn; link != nil; link = link.former {
-			others = others || link != ended && !link.closed.Load()
-		}
-		v.Unlock()
-		if others {
-			return nil
-		}
-		return v.callClose()
-	}
+}
+
+func (v *Dispatcher) hasPeer(conn *connEntry, peer net.Destination) bool {
+	v.RLock()
+	ok := conn.has(peer)
+	v.RUnlock()
+	return ok
 }
 
 func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, payload *buf.Buffer) {
@@ -180,29 +206,31 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 	conn, err := v.getInboundRay(ctx, destination, peer)
 	if err != nil {
 		errors.LogInfoInner(ctx, err, "failed to get inbound")
+		payload.Release()
 		return
 	}
 	outputStream := conn.link.Writer
-	if outputStream != nil {
-		if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
-			errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
-			conn.Close()
-			return
-		}
-		// Elarni: only replies kept the flow, so one that sends without an answer for a minute (an
-		// upload, a telemetry or log stream) was ended under the sender and went on from a new port.
-		if !v.repliesOnly {
-			conn.timer.Update()
-		}
+	if outputStream == nil {
+		payload.Release()
+		return
+	}
+	if err := outputStream.WriteMultiBuffer(buf.MultiBuffer{payload}); err != nil {
+		errors.LogInfoInner(ctx, err, "failed to write first UDP payload")
+		conn.Close()
+		return
+	}
+	conn.touch()
+	// Elarni: only replies kept the flow, so one that sends without an answer for a minute (an
+	// upload, a telemetry or log stream) was ended under the sender and went on from a new port.
+	if !v.repliesOnly {
+		conn.timer.Update()
 	}
 }
 
-func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, callback ResponseCallback, callClose func() error) {
+func handleInput(ctx context.Context, v *Dispatcher, conn *connEntry, dest net.Destination, callback ResponseCallback) {
 	defer func() {
 		conn.Close()
-		if callClose != nil {
-			callClose()
-		}
+		v.linkFinished(conn)
 	}()
 
 	input := conn.link.Reader
@@ -223,13 +251,23 @@ func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, cal
 			return
 		}
 		timer.Update()
+		conn.touch()
+		var resolved net.Address
+		if conn.route != nil {
+			resolved = conn.route.Resolved()
+		}
 		for _, b := range mb {
+			src := dest
 			if b.UDP != nil {
-				dest = *b.UDP
+				src = *b.UDP
+				if resolved != nil && src.Address == resolved && src.Port == dest.Port && src.Address != dest.Address && !v.hasPeer(conn, src) {
+					src.Address = dest.Address
+					b.UDP = &src
+				}
 			}
 			callback(ctx, &udp.Packet{
 				Payload: b,
-				Source:  dest,
+				Source:  src,
 			})
 		}
 	}
