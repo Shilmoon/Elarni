@@ -2463,3 +2463,34 @@ fn validate_effective_targets_v2_enforces_exact_target_and_size_bounds() {
         Err(RoutingError::TooLarge)
     );
 }
+
+#[test]
+fn v2_legacy_derivation_matches_v1_for_escaped_dotless_regexp_matchers() {
+    use crate::compiler::{compile_routes, compile_routes_v2};
+    use crate::policy::{RouteModelV2Options, resolve_effective_route_model_v2};
+
+    let mut value = routing_profile();
+    value["RouteOrder"] = json!("block-direct-proxy");
+    value["DirectSites"] = json!(["dotless:", "dotless:\\d+", "dotless:app-[a-z]+\\d{1,3}"]);
+    let RoutingImport::Add {
+        profile,
+        route_model: v1,
+        ..
+    } = decode_routing(&value.to_string()).unwrap()
+    else {
+        panic!("expected routing profile");
+    };
+    let v1_xray = compile_routes(&v1.rules, v1.fallback_action).unwrap();
+    let v2 = resolve_effective_route_model_v2(
+        &profile,
+        None,
+        &BTreeMap::new(),
+        &RouteModelV2Options::default(),
+    )
+    .unwrap();
+    assert_eq!(v2.route_model.rules[0].domains, v1.rules[0].domains);
+    assert_eq!(
+        compile_routes_v2(&v2.route_model).unwrap().xray_rules(),
+        v1_xray
+    );
+}

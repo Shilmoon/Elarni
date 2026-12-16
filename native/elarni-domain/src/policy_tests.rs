@@ -14,7 +14,7 @@ use crate::model::*;
 use crate::policy::*;
 use crate::routing::{
     HappRoutingProfile, ManagedDestination, ManagedMatchMode, ManagedSource, RouteOrder,
-    RoutingImport, decode_routing,
+    RoutingImport, decode_routing, merge_managed_routing,
 };
 
 const CONTRACT_FIXTURE: &str = include_str!("../tests/fixtures/policy_contract.json");
@@ -1828,4 +1828,313 @@ fn v2_resolution_enforces_exact_128_129_rules_100000_100001_targets_and_8mib_cei
         domains.truncate(17_000);
     }
     res_v2(&plain, Some(&pol_8mib), &BTreeMap::new()).unwrap();
+}
+
+#[test]
+fn local_managed_binding_sets_portable_destination_to_block_and_undo_restores() {
+    let catalog = fixture_catalog(&fixture());
+    let mut v = base_profile_json(Some("block-direct-proxy"));
+    v["ManagedSources"] = json!([
+        {"id": "list1", "url": "https://lists.example.invalid/l1.txt", "destination": "direct", "matchMode": "subdomains"},
+        {"id": "dns1", "url": "https://lists.example.invalid/dns.txt", "destination": "dns", "matchMode": "exact"}
+    ]);
+    let mut profile = decode_profile(&v);
+    let mut policy = materialize_routing_policy(&profile).unwrap();
+    let legacy_lists = BTreeMap::from([
+        ("list1".into(), vec!["domain:corp.example".into()]),
+        ("dns1".into(), vec!["full:dns.example".into()]),
+    ]);
+    let v2_lists = BTreeMap::from([
+        ("list1".into(), ready(&["domain:corp.example"])),
+        ("dns1".into(), ready(&["full:dns.example"])),
+    ]);
+    assert_eq!(
+        merge_managed_routing(&profile, &legacy_lists)
+            .unwrap()
+            .rules[0]
+            .action,
+        RouteAction::Direct
+    );
+
+    let apply_bind = |prof: &mut HappRoutingProfile,
+                      pol: &mut RoutingPolicy,
+                      target: PolicyTarget,
+                      mode: ValidationMode| {
+        let mut next = pol.rules.clone();
+        let idx = next
+            .iter()
+            .position(
+                |r| matches!(r, PolicyRule::Managed { source_id, .. } if source_id == "list1"),
+            )
+            .unwrap();
+        next[idx] = managed_rule("list1", target);
+        apply_policy_rules(prof, pol, next, mode, Some(&catalog))
+    };
+
+    // Binding Direct -> Group fails closed to Block in portable profile & legacy merge; DNS stays Dns.
+    let s_group = apply_bind(
+        &mut profile,
+        &mut policy,
+        PolicyTarget::Group {
+            group_id: "g-office".into(),
+        },
+        ValidationMode::UserEdit,
+    )
+    .unwrap();
+    assert_eq!(
+        profile.managed_sources[0].destination,
+        ManagedDestination::Block
+    );
+    assert_eq!(
+        profile.managed_sources[1].destination,
+        ManagedDestination::Dns
+    );
+    assert_eq!(
+        merge_managed_routing(&profile, &legacy_lists)
+            .unwrap()
+            .rules[0]
+            .action,
+        RouteAction::Block
+    );
+    let resolved = resolve_effective_route_model_v2(
+        &profile,
+        Some(&policy),
+        &v2_lists,
+        &RouteModelV2Options {
+            catalog: Some(&catalog),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        resolved.route_model.rules[0].target,
+        EffectiveTarget::Group { slot: 0 }
+    );
+
+    // Server & Unavailable also force Block; portable Proxy syncs to Proxy.
+    let s_srv = apply_bind(
+        &mut profile,
+        &mut policy,
+        PolicyTarget::Server {
+            server: srv("s1", "n2"),
+        },
+        ValidationMode::UserEdit,
+    )
+    .unwrap();
+    assert_eq!(
+        profile.managed_sources[0].destination,
+        ManagedDestination::Block
+    );
+
+    let s_proxy = apply_bind(
+        &mut profile,
+        &mut policy,
+        PolicyTarget::Proxy,
+        ValidationMode::UserEdit,
+    )
+    .unwrap();
+    assert_eq!(
+        profile.managed_sources[0].destination,
+        ManagedDestination::Proxy
+    );
+
+    let s_unavail = apply_bind(
+        &mut profile,
+        &mut policy,
+        PolicyTarget::Unavailable {
+            reason: UnavailableReason::Missing,
+        },
+        ValidationMode::TrustedRepair,
+    )
+    .unwrap();
+    assert_eq!(
+        profile.managed_sources[0].destination,
+        ManagedDestination::Block
+    );
+
+    // Failed edit leaves profile.managed_sources untouched.
+    let before = (profile.clone(), policy.clone());
+    err_code(
+        apply_bind(
+            &mut profile,
+            &mut policy,
+            PolicyTarget::Group {
+                group_id: "g-missing".into(),
+            },
+            ValidationMode::UserEdit,
+        ),
+        PolicyErrorCode::PolicyReferenceMissing,
+    );
+    assert_eq!((&profile, &policy), (&before.0, &before.1));
+
+    // Undo restores exact prior portable destinations all the way back to Direct.
+    for (snap, mode, want_dest) in [
+        (
+            s_unavail,
+            ValidationMode::UserEdit,
+            ManagedDestination::Proxy,
+        ),
+        (s_proxy, ValidationMode::UserEdit, ManagedDestination::Block),
+        (s_srv, ValidationMode::UserEdit, ManagedDestination::Block),
+        (
+            s_group,
+            ValidationMode::UserEdit,
+            ManagedDestination::Direct,
+        ),
+    ] {
+        undo_policy_sequence_edit(&mut profile, &mut policy, snap, mode, Some(&catalog)).unwrap();
+        assert_eq!(profile.managed_sources[0].destination, want_dest);
+        assert_eq!(
+            profile.managed_sources[1].destination,
+            ManagedDestination::Dns
+        );
+    }
+    assert_eq!(
+        merge_managed_routing(&profile, &legacy_lists)
+            .unwrap()
+            .rules[0]
+            .action,
+        RouteAction::Direct
+    );
+}
+
+#[test]
+fn atomic_edits_normalize_consistently_reject_bad_idn_and_accept_escaped_dotless() {
+    let edit = ValidationMode::UserEdit;
+    let mut profile = decode_profile(&base_profile_json(Some("block-direct-proxy")));
+    let mut policy = materialize_routing_policy(&profile).unwrap();
+    let before = (profile.clone(), policy.clone());
+
+    // Unresolvable IDN fails normalization BEFORE commit and leaves profile + policy untouched.
+    for bad in ["domain:пример#bad.рф", "domain:пример%zz.рф"] {
+        err_field(
+            insert_policy_rule(
+                &mut profile,
+                &mut policy,
+                0,
+                custom("r-bad", &[bad], &[], PolicyTarget::Block),
+                edit,
+                None,
+            ),
+            "domains",
+        );
+    }
+    // Invalid dotless regexes are still rejected atomically.
+    for bad_dotless in [
+        "dotless:a.b",
+        "dotless:(",
+        "dotless:)",
+        "dotless:[z-a]",
+        "dotless:\\x",
+    ] {
+        err_field(
+            insert_policy_rule(
+                &mut profile,
+                &mut policy,
+                0,
+                custom("r-bad-dotless", &[bad_dotless], &[], PolicyTarget::Block),
+                edit,
+                None,
+            ),
+            "domains",
+        );
+    }
+    assert_eq!((&profile, &policy), (&before.0, &before.1));
+
+    // Raw duplicates + equivalent IDN/CIDR/negated-GeoIP spellings + escaped dotless normalize
+    // consistently within a rule, while cross-rule duplicates stay preserved.
+    insert_policy_rule(
+        &mut profile,
+        &mut policy,
+        0,
+        custom(
+            "r1",
+            &[
+                "domain:dup.example",
+                "domain:dup.example",
+                "domain:пример.рф",
+                "domain:xn--e1afmkfd.xn--p1ai",
+                "dotless:",
+                "dotless:\\d+",
+                "dotless:app-[a-z]+\\d{1,3}",
+            ],
+            &["10.20.0.5/16", "10.20.0.0/16", "!geoip:cn", "geoip:!cn"],
+            PolicyTarget::Direct,
+        ),
+        edit,
+        None,
+    )
+    .unwrap();
+    insert_policy_rule(
+        &mut profile,
+        &mut policy,
+        1,
+        custom(
+            "r2",
+            &["domain:dup.example", "dotless:\\d+"],
+            &["10.20.0.0/16"],
+            PolicyTarget::Block,
+        ),
+        edit,
+        None,
+    )
+    .unwrap();
+
+    let resolved = res_v2(&profile, Some(&policy), &BTreeMap::new()).unwrap();
+    assert_eq!(
+        resolved.route_model.rules[0].domains,
+        [
+            "domain:dup.example",
+            "domain:xn--e1afmkfd.xn--p1ai",
+            "dotless:",
+            "dotless:\\d+",
+            "dotless:app-[a-z]+\\d{1,3}",
+        ]
+    );
+    assert_eq!(
+        resolved.route_model.rules[0].ips,
+        ["10.20.0.0/16", "geoip:!cn"]
+    );
+    assert_eq!(
+        resolved.route_model.rules[1].domains,
+        ["domain:dup.example", "dotless:\\d+"]
+    );
+    assert_eq!(resolved.route_model.rules[1].ips, ["10.20.0.0/16"]);
+    assert_eq!(
+        compile_routes_v2(&resolved.route_model).unwrap().arms.len(),
+        4
+    );
+
+    // Direct resolver path also collapses raw + equivalent duplicates consistently, while strict
+    // RoutingPolicy::validate() continues rejecting raw duplicates on already-normalized contracts.
+    let unnormalized = policy_with([
+        custom(
+            "u1",
+            &[
+                "domain:dup.example",
+                "domain:dup.example",
+                "domain:пример.рф",
+                "domain:xn--e1afmkfd.xn--p1ai",
+            ],
+            &["10.20.0.5/16", "10.20.0.0/16"],
+            PolicyTarget::Direct,
+        ),
+        custom(
+            "u2",
+            &["domain:dup.example"],
+            &["10.20.0.0/16"],
+            PolicyTarget::Block,
+        ),
+    ]);
+    err_field(unnormalized.validate(edit), "domains");
+    let resolved_u = res_v2(&profile, Some(&unnormalized), &BTreeMap::new()).unwrap();
+    assert_eq!(
+        resolved_u.route_model.rules[0].domains,
+        ["domain:dup.example", "domain:xn--e1afmkfd.xn--p1ai"]
+    );
+    assert_eq!(resolved_u.route_model.rules[0].ips, ["10.20.0.0/16"]);
+    assert_eq!(
+        resolved_u.route_model.rules[1].domains,
+        ["domain:dup.example"]
+    );
 }

@@ -1136,11 +1136,13 @@ pub fn validate_policy_for_profile(
         .ok_or(PolicyError::InvalidField("builtin"))
 }
 
-/// Rollback/undo snapshot of a profile's rule sequence and synchronized [`RouteOrder`].
+/// Rollback/undo snapshot of a profile's rule sequence, synchronized [`RouteOrder`], and prior
+/// non-DNS managed source destinations.
 #[derive(Clone, Eq, PartialEq)]
 pub struct PolicySequenceSnapshot {
     rules: Vec<PolicyRule>,
     route_order: RouteOrder,
+    managed_destinations: BTreeMap<String, ManagedDestination>,
 }
 
 impl fmt::Debug for PolicySequenceSnapshot {
@@ -1164,8 +1166,10 @@ impl PolicySequenceSnapshot {
     }
 }
 
-/// Atomically replaces `policy.rules` and synchronizes `profile.route_order`, returning the prior
-/// snapshot for undo. Leaves both inputs untouched on validation failure.
+/// Atomically normalizes and replaces `policy.rules`, synchronizes `profile.route_order`, and
+/// synchronizes non-DNS `profile.managed_sources` destinations (setting `ManagedDestination::Block`
+/// whenever locally bound per Plan §3.1). Returns the prior snapshot for undo; leaves both inputs
+/// untouched on any normalization or validation failure.
 pub fn apply_policy_rules(
     profile: &mut HappRoutingProfile,
     policy: &mut RoutingPolicy,
@@ -1173,16 +1177,45 @@ pub fn apply_policy_rules(
     mode: ValidationMode,
     catalog: Option<&PolicyCatalogContext>,
 ) -> Result<PolicySequenceSnapshot, PolicyError> {
-    let candidate = RoutingPolicy {
+    let mut candidate = RoutingPolicy {
         version: policy.version,
         rules: next_rules,
     };
-    let next_order = validate_policy_for_profile(profile, &candidate, mode, catalog)?;
+    let next_order = prepare_candidate_policy(profile, &mut candidate, mode, catalog)?;
+    let next_destinations: BTreeMap<&str, ManagedDestination> = candidate
+        .rules
+        .iter()
+        .filter_map(|rule| match rule {
+            PolicyRule::Managed { source_id, target } => {
+                Some((source_id.as_str(), portable_managed_destination(target)))
+            }
+            _ => None,
+        })
+        .collect();
+    if profile
+        .managed_sources
+        .iter()
+        .filter(|s| s.destination != ManagedDestination::Dns)
+        .any(|s| !next_destinations.contains_key(s.id.as_str()))
+    {
+        return Err(PolicyError::InvalidField("managedSources"));
+    }
+
+    let mut prior_destinations = BTreeMap::new();
+    for source in &mut profile.managed_sources {
+        if source.destination != ManagedDestination::Dns {
+            let next = next_destinations[source.id.as_str()];
+            prior_destinations.insert(
+                source.id.clone(),
+                std::mem::replace(&mut source.destination, next),
+            );
+        }
+    }
     let prior = PolicySequenceSnapshot {
         rules: std::mem::replace(&mut policy.rules, candidate.rules),
-        route_order: profile.route_order,
+        route_order: std::mem::replace(&mut profile.route_order, next_order),
+        managed_destinations: prior_destinations,
     };
-    profile.route_order = next_order;
     Ok(prior)
 }
 
@@ -1264,7 +1297,8 @@ pub fn reorder_policy_rules(
     apply_policy_rules(profile, policy, next_rules, mode, catalog)
 }
 
-/// Atomically restores a prior [`PolicySequenceSnapshot`] (exact sequence and `RouteOrder`).
+/// Atomically restores a prior [`PolicySequenceSnapshot`] (exact sequence, `RouteOrder`, and
+/// non-DNS managed source destinations).
 pub fn undo_policy_sequence_edit(
     profile: &mut HappRoutingProfile,
     policy: &mut RoutingPolicy,
@@ -1280,9 +1314,74 @@ pub fn undo_policy_sequence_edit(
     if derived_order != snapshot.route_order {
         return Err(PolicyError::InvalidField("routeOrder"));
     }
+    let non_dns_count = profile
+        .managed_sources
+        .iter()
+        .filter(|s| s.destination != ManagedDestination::Dns)
+        .count();
+    if snapshot.managed_destinations.len() != non_dns_count
+        || snapshot
+            .managed_destinations
+            .values()
+            .any(|&dest| dest == ManagedDestination::Dns)
+        || profile
+            .managed_sources
+            .iter()
+            .filter(|s| s.destination != ManagedDestination::Dns)
+            .any(|s| !snapshot.managed_destinations.contains_key(&s.id))
+    {
+        return Err(PolicyError::InvalidField("managedSources"));
+    }
+    for source in &mut profile.managed_sources {
+        if source.destination != ManagedDestination::Dns {
+            source.destination = snapshot.managed_destinations[&source.id];
+        }
+    }
     policy.rules = candidate.rules;
     profile.route_order = snapshot.route_order;
     Ok(())
+}
+
+fn portable_managed_destination(target: &PolicyTarget) -> ManagedDestination {
+    match target {
+        PolicyTarget::Direct => ManagedDestination::Direct,
+        PolicyTarget::Proxy => ManagedDestination::Proxy,
+        PolicyTarget::Block
+        | PolicyTarget::Server { .. }
+        | PolicyTarget::Group { .. }
+        | PolicyTarget::Unavailable { .. } => ManagedDestination::Block,
+    }
+}
+
+fn prepare_candidate_policy(
+    profile: &HappRoutingProfile,
+    candidate: &mut RoutingPolicy,
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<RouteOrder, PolicyError> {
+    if candidate.version != ROUTING_POLICY_VERSION {
+        return Err(PolicyError::UnsupportedVersion {
+            field: "policy.version",
+            version: candidate.version,
+        });
+    }
+    ensure_limit("rules", candidate.rules.len(), MAX_POLICY_RULES)?;
+    let mut total_raw = 0usize;
+    for rule in &candidate.rules {
+        if let PolicyRule::Custom { domains, ips, .. } = rule {
+            total_raw = total_raw
+                .checked_add(domains.len())
+                .and_then(|n| n.checked_add(ips.len()))
+                .ok_or(PolicyError::LimitExceeded {
+                    field: "matchers",
+                    actual: usize::MAX,
+                    max: MAX_ROUTING_TARGETS,
+                })?;
+            ensure_limit("matchers", total_raw, MAX_ROUTING_TARGETS)?;
+        }
+    }
+    candidate.normalize()?;
+    validate_policy_for_profile(profile, candidate, mode, catalog)
 }
 
 /// State of a declared managed domain list (Plan §3.1): distinguishes valid empty `Ready(vec![])`
@@ -1482,17 +1581,18 @@ pub fn resolve_effective_route_model_v2(
     ensure_limit("matchers", raw_targets, MAX_ROUTING_TARGETS)?;
 
     let base_model = profile.to_route_model().map_err(routing_error_to_policy)?;
-    let managed_ctx = ManagedSourcesContext::from_sources(&profile.managed_sources)?;
-    let materialized;
     let active_policy = match policy {
         Some(policy) => {
-            policy.validate_with(options.validation_mode, options.catalog, Some(&managed_ctx))?;
-            policy
+            let mut candidate = policy.clone();
+            prepare_candidate_policy(
+                profile,
+                &mut candidate,
+                options.validation_mode,
+                options.catalog,
+            )?;
+            candidate
         }
-        None => {
-            materialized = materialize_routing_policy(profile)?;
-            &materialized
-        }
+        None => materialize_routing_policy(profile)?,
     };
     let source_ids: BTreeSet<&str> = profile
         .managed_sources
@@ -1575,7 +1675,6 @@ pub fn resolve_effective_route_model_v2(
                 ips,
                 target,
             } => {
-                let (domains, ips) = normalize_custom_matchers(domains, ips)?;
                 let target = resolve_effective_target(
                     target,
                     &mut slots,
@@ -1585,8 +1684,8 @@ pub fn resolve_effective_route_model_v2(
                 rules.push(EffectiveRuleV2 {
                     id: id.clone(),
                     target,
-                    domains,
-                    ips,
+                    domains: domains.clone(),
+                    ips: ips.clone(),
                     origin: EffectiveRouteOrigin::Custom { index },
                 });
             }
@@ -2002,6 +2101,14 @@ fn validate_domain_matcher(target: &str) -> Result<(), PolicyError> {
     validate_matcher_base(target, "domains")?;
     if let Some(pattern) = target.strip_prefix("regexp:") {
         if pattern.is_empty() || crate::compiler::invalid_regexp(target) {
+            return Err(PolicyError::InvalidField("domains"));
+        }
+        return Ok(());
+    }
+    if let Some(substring) = target.strip_prefix("dotless:") {
+        if substring.contains('.')
+            || crate::compiler::invalid_regexp(&format!("regexp:^[^.]*{substring}[^.]*$"))
+        {
             return Err(PolicyError::InvalidField("domains"));
         }
         return Ok(());
