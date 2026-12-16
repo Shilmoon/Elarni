@@ -2100,10 +2100,38 @@ fn atomic_edits_normalize_consistently_reject_bad_idn_and_accept_escaped_dotless
         ["domain:dup.example", "dotless:\\d+"]
     );
     assert_eq!(resolved.route_model.rules[1].ips, ["10.20.0.0/16"]);
+    let compiled = compile_routes_v2(&resolved.route_model).unwrap();
+    let expected_v1_rules = vec![
+        crate::model::RouteRule {
+            action: RouteAction::Direct,
+            domains: vec![
+                "domain:dup.example".to_owned(),
+                "domain:xn--e1afmkfd.xn--p1ai".to_owned(),
+                "dotless:".to_owned(),
+                "dotless:\\d+".to_owned(),
+                "dotless:app-[a-z]+\\d{1,3}".to_owned(),
+            ],
+            ips: vec!["10.20.0.0/16".to_owned(), "geoip:!cn".to_owned()],
+        },
+        crate::model::RouteRule {
+            action: RouteAction::Block,
+            domains: vec!["domain:dup.example".to_owned(), "dotless:\\d+".to_owned()],
+            ips: vec!["10.20.0.0/16".to_owned()],
+        },
+    ];
+    let expected_v1_xray =
+        crate::compiler::compile_routes(&expected_v1_rules, resolved.route_model.fallback_action)
+            .unwrap();
+    assert_eq!(compiled.arms.len(), 4);
     assert_eq!(
-        compile_routes_v2(&resolved.route_model).unwrap().arms.len(),
-        4
+        compiled
+            .arms
+            .iter()
+            .map(|arm| arm.logical_rule_id.as_str())
+            .collect::<Vec<_>>(),
+        ["r1", "r1", "r2", "r2"]
     );
+    assert_eq!(compiled.xray_rules(), expected_v1_xray);
 
     // Direct resolver path also collapses raw + equivalent duplicates consistently, while strict
     // RoutingPolicy::validate() continues rejecting raw duplicates on already-normalized contracts.
