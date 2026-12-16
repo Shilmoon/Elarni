@@ -23,6 +23,55 @@ type clientPolicyOptions struct {
 	rejectReverse             bool
 	strictObservatoryWildcard bool
 	ignoreTopLevelInbounds    bool
+	allowInternalPolicyMarker bool
+	nested                    bool
+}
+
+// IsClientProxyProtocol reports whether protocol is an allowed client proxy outbound protocol.
+func IsClientProxyProtocol(protocol string) bool {
+	return clientProxyProtocols[strings.ToLower(protocol)]
+}
+
+// DecodeStrictJSON decodes raw JSON bytes while rejecting duplicate, case-folded, or
+// Unicode-folded object keys, excessive nesting depth, and trailing tokens.
+func DecodeStrictJSON(raw []byte) (any, error) {
+	return decodeStrictJSON(raw)
+}
+
+// DecodeStrictJSONNumbers decodes raw JSON bytes like DecodeStrictJSON while preserving
+// json.Number values for exact integer decoding.
+func DecodeStrictJSONNumbers(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	val, err := decodeStrictJSONValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing JSON token")
+	}
+	return val, nil
+}
+
+// FoldJSONKey folds key using encoding/json's Unicode SimpleFold rules and reports whether
+// a non-ASCII key folds to ASCII (ambiguous under encoding/json).
+func FoldJSONKey(key string) (folded string, ambiguous bool) {
+	folded = jsonKey(key)
+	return folded, !isASCII(key) && isASCII(folded)
+}
+
+// ValidateClientFileAccessWithPolicy guards trusted compiled configurations that carry
+// an internal policy marker alongside a separately validated PolicyManifest.
+func ValidateClientFileAccessWithPolicy(raw []byte) error {
+	value, err := decodeStrictJSON(raw)
+	if err != nil {
+		return err
+	}
+	return validateClientPolicy(value, "", clientPolicyOptions{
+		requireNoKernelTunTrue:    true,
+		strictObservatoryWildcard: true,
+		allowInternalPolicyMarker: true,
+	})
 }
 
 const maxJSONNestingDepth = 128
@@ -670,6 +719,16 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			}
 			text, _ := child.(string)
 			switch folded {
+			case "elarnipolicymanifest", "policymanifest", "elarnipolicygroups", "elarnipolicyrouting":
+				return fmt.Errorf("internal policy field %q is not allowed", key)
+			case "elarnipolicy":
+				if !opts.allowInternalPolicyMarker || opts.nested {
+					return fmt.Errorf("internal policy field %q is not allowed", key)
+				}
+			case "elarnirulesets":
+				if opts.ignoreTopLevelInbounds || opts.nested {
+					return fmt.Errorf("internal field %q is not allowed", key)
+				}
 			case "masterkeylog":
 				if child != nil && child != "" {
 					return fmt.Errorf("client profiles cannot enable TLS key logging")
@@ -769,7 +828,9 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 					childField = field
 				}
 			}
-			if err := validateClientPolicy(child, childField, opts); err != nil {
+			childOpts := opts
+			childOpts.nested = true
+			if err := validateClientPolicy(child, childField, childOpts); err != nil {
 				return err
 			}
 		}

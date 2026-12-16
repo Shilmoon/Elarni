@@ -169,6 +169,9 @@ type RunXrayFromJSONRequest struct {
 	ConfigJSON string `json:"configJSON,omitempty"`
 	// The servers the core changes between by itself (xray/failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+	// PolicyManifest is the trusted compiled policy manifest to validate and install
+	// strictly before opening listeners (xray/policy.go). Omit when no policy is active.
+	PolicyManifest json.RawMessage `json:"policyManifest,omitempty"`
 }
 
 // ReadFailoverResponse is the selector of the running core; Running is false without one.

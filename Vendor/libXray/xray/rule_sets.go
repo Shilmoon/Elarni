@@ -257,6 +257,24 @@ func (s *ruleSets) setOf(member string) (set string, held bool) {
 	return "", !s.unheld[member]
 }
 
+// hasInstalled reports whether the named rule set was installed in this core.
+func (s *ruleSets) hasInstalled(name string) bool {
+	return s != nil && slices.Contains(s.installed, name)
+}
+
+// omittedReason returns the omission reason for name if installRuleSets left it out.
+func (s *ruleSets) omittedReason(name string) string {
+	if s == nil {
+		return ""
+	}
+	for _, entry := range s.omitted {
+		if entry.Name == name {
+			return entry.Reason
+		}
+	}
+	return ""
+}
+
 // start puts the tunnel on the server its configuration names and returns the number of that move.
 func (s *ruleSets) start(routes *router.Router, manager outbound.Manager, start *ruleSetStart) (uint64, error) {
 	if manager.GetHandler(start.Member) == nil {

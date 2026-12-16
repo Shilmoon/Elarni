@@ -643,3 +643,147 @@ func TestR2TrojanWhitespaceSecurityDefaultsToTLS(t *testing.T) {
 		t.Fatalf("trojan ?security=+ got security %q, want tls", cfg.Outbounds[0].StreamSettings.Security)
 	}
 }
+
+func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
+	baseOutbound := map[string]any{
+		"tag":      "proxy",
+		"protocol": "vless",
+		"settings": map[string]any{
+			"address": "127.0.0.1", "port": float64(443),
+			"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+		},
+	}
+	base := func() map[string]any {
+		return map[string]any{"outbounds": []any{baseOutbound}}
+	}
+	mustMarshal := func(v any) []byte {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// Forged manifest/policy fields must be rejected at EVERY boundary (import, raw execution,
+	// policy-aware execution, and Windows TUN).
+	alwaysForbidden := []string{
+		"elarniPolicyManifest", "ELARNIPOLICYMANIFEST", "policyManifest", "PolicyManifest",
+		"elarniPolicyGroups", "elarniPolicyRouting", "elarniPolicyManife\u017ft",
+	}
+	for _, key := range alwaysForbidden {
+		t.Run("always_forbidden_"+key, func(t *testing.T) {
+			cfg := base()
+			cfg[key] = map[string]any{"version": 1}
+			raw := mustMarshal(cfg)
+			if _, err := ImportClientProfiles(string(raw)); err == nil {
+				t.Fatalf("ImportClientProfiles accepted forged %q", key)
+			}
+			if _, err := ConvertShareLinksToXrayJson(string(raw)); err == nil {
+				t.Fatalf("ConvertShareLinksToXrayJson accepted forged %q", key)
+			}
+			if err := ValidateClientFileAccess(raw); err == nil {
+				t.Fatalf("ValidateClientFileAccess accepted forged %q", key)
+			}
+			if err := ValidateClientFileAccessWithPolicy(raw); err == nil {
+				t.Fatalf("ValidateClientFileAccessWithPolicy accepted forged %q", key)
+			}
+			if _, err := WindowsTunnelConfig(raw, "elarni-fixture"); err == nil {
+				t.Fatalf("WindowsTunnelConfig accepted forged %q", key)
+			}
+		})
+	}
+
+	// Internal markers (elarniPolicy and elarniRuleSets) must NEVER pass untrusted provider import.
+	// At execution boundary: ValidateClientFileAccess allows top-level elarniRuleSets (Recovery)
+	// and rejects elarniPolicy; ValidateClientFileAccessWithPolicy allows both at top level only,
+	// and rejects nested placements everywhere.
+	for _, key := range []string{"elarniPolicy", "ELARNIPOLICY", "elarniRuleSets"} {
+		t.Run("import_rejects_"+key, func(t *testing.T) {
+			cfg := base()
+			cfg[key] = true
+			raw := mustMarshal(cfg)
+			if _, err := ImportClientProfiles(string(raw)); err == nil {
+				t.Fatalf("ImportClientProfiles accepted internal field %q", key)
+			}
+			if _, err := ConvertShareLinksToXrayJson(string(raw)); err == nil {
+				t.Fatalf("ConvertShareLinksToXrayJson accepted internal field %q", key)
+			}
+		})
+	}
+
+	withMarker := base()
+	withMarker["elarniPolicy"] = true
+	withMarkerRaw := mustMarshal(withMarker)
+	if err := ValidateClientFileAccess(withMarkerRaw); err == nil {
+		t.Fatal("ValidateClientFileAccess accepted top-level elarniPolicy without policy validation")
+	}
+	if err := ValidateClientFileAccessWithPolicy(withMarkerRaw); err != nil {
+		t.Fatalf("ValidateClientFileAccessWithPolicy rejected top-level elarniPolicy: %v", err)
+	}
+	if _, err := WindowsTunnelConfig(withMarkerRaw, "elarni-fixture"); err == nil {
+		t.Fatal("WindowsTunnelConfig accepted top-level elarniPolicy")
+	}
+
+	withRuleSets := base()
+	withRuleSets["elarniRuleSets"] = map[string]any{"sets": []any{}}
+	withRuleSetsRaw := mustMarshal(withRuleSets)
+	if err := ValidateClientFileAccess(withRuleSetsRaw); err != nil {
+		t.Fatalf("ValidateClientFileAccess rejected compiled elarniRuleSets: %v", err)
+	}
+	if err := ValidateClientFileAccessWithPolicy(withRuleSetsRaw); err != nil {
+		t.Fatalf("ValidateClientFileAccessWithPolicy rejected compiled elarniRuleSets: %v", err)
+	}
+
+	// Nested elarniPolicy / elarniRuleSets must be rejected even under ValidateClientFileAccessWithPolicy.
+	for _, key := range []string{"elarniPolicy", "elarniRuleSets"} {
+		nested := map[string]any{
+			"outbounds": []any{
+				map[string]any{
+					"tag":      "proxy",
+					"protocol": "vless",
+					key:        true,
+					"settings": map[string]any{
+						"address": "127.0.0.1", "port": float64(443),
+						"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+					},
+				},
+			},
+		}
+		if err := ValidateClientFileAccessWithPolicy(mustMarshal(nested)); err == nil {
+			t.Fatalf("ValidateClientFileAccessWithPolicy accepted nested %q", key)
+		}
+	}
+
+	// HTTP headers remain arbitrary key-value pairs and are unaffected.
+	headerCfg := map[string]any{
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "proxy",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"address": "127.0.0.1", "port": float64(443),
+					"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+				},
+				"streamSettings": map[string]any{
+					"network":    "ws",
+					"wsSettings": map[string]any{"path": "/ws", "headers": map[string]any{"PolicyManifest": "ok"}},
+				},
+			},
+		},
+	}
+	if _, err := ImportClientProfiles(string(mustMarshal(headerCfg))); err != nil {
+		t.Fatalf("ImportClientProfiles rejected HTTP header named PolicyManifest: %v", err)
+	}
+
+	// Client proxy protocol allowlist rejects built-in non-proxy protocols.
+	for _, allowed := range []string{"vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic", "wireguard", "amneziawg"} {
+		if !IsClientProxyProtocol(allowed) {
+			t.Fatalf("IsClientProxyProtocol(%q) = false, want true", allowed)
+		}
+	}
+	for _, disallowed := range []string{"", "freedom", "blackhole", "dns", "loopback", "unknown"} {
+		if IsClientProxyProtocol(disallowed) {
+			t.Fatalf("IsClientProxyProtocol(%q) = true, want false", disallowed)
+		}
+	}
+}

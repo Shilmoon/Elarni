@@ -818,3 +818,159 @@ func freePort(t *testing.T) int {
 	t.Fatal("no free port below the ephemeral range")
 	return 0
 }
+
+func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	callRaw := func(raw string) invokeResponse {
+		t.Helper()
+		var resp invokeResponse
+		if err := json.Unmarshal([]byte(Invoke(raw)), &resp); err != nil {
+			t.Fatalf("invalid invoke JSON %q: %v", raw, err)
+		}
+		return resp
+	}
+	call := func(method string, payload any) invokeResponse {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return callRaw(string(body))
+	}
+
+	policyConfig := `{` +
+		`"log":{"loglevel":"none"},` +
+		`"elarniPolicy":true,` +
+		`"outbounds":[` +
+		`{"tag":"primary","protocol":"http","settings":{"address":"127.0.0.1","port":18080}},` +
+		`{"tag":"backup","protocol":"http","settings":{"address":"127.0.0.1","port":18081}},` +
+		`{"tag":"elarni-policy-block","protocol":"blackhole","settings":{}},` +
+		`{"tag":"elarni-policy-client-a","protocol":"http","settings":{"address":"127.0.0.1","port":18082}}` +
+		`],` +
+		`"routing":{` +
+		`"domainStrategy":"AsIs",` +
+		`"balancers":[` +
+		`{"tag":"elarni-failover","selector":["elarni-exact:primary","elarni-exact:backup"]},` +
+		`{"tag":"elarni-policy-media","selector":["elarni-exact:elarni-policy-block"]}` +
+		`],` +
+		`"rules":[` +
+		`{"type":"field","ruleTag":"elarni-rule-0","domain":["full:media.test"],"balancerTag":"elarni-policy-media"},` +
+		`{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}` +
+		`]}}`
+	validManifest := map[string]any{
+		"version": 1, "revision": 12, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+		"groups": []any{map[string]any{
+			"slot": 0, "balancer": "elarni-policy-media", "strategy": "select", "selected": 0,
+			"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
+		}},
+		"rules":  []any{map[string]any{"slot": 0, "tags": []string{"elarni-rule-0"}, "group": 0}},
+		"owners": []any{map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 0}},
+	}
+	failoverSpec := map[string]any{
+		"balancer": "elarni-failover",
+		"members":  []string{"primary", "backup"},
+		"targets":  []map[string]string{{"url": "http://probe.test/"}},
+	}
+
+	// 1. Reject explicit null, non-object, unknown outer field, wrong case, duplicate keys, and missing manifest for marked config.
+	badPayloads := map[string]string{
+		"null policyManifest":       fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":null}}`, policyConfig),
+		"array policyManifest":      fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":[]}}`, policyConfig),
+		"unknown outer field":       fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"unknownField":true}}`, `{"outbounds":[{"protocol":"freedom"}]}`),
+		"wrong case PolicyManifest": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"PolicyManifest":{}}}`, policyConfig),
+		"duplicate configJSON":      `{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":"{}","configJSON":"{}"}}`,
+		"marked without manifest":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q}}`, policyConfig),
+	}
+	for name, raw := range badPayloads {
+		t.Run(name, func(t *testing.T) {
+			resp := callRaw(raw)
+			if resp.Success || resp.Err == "" {
+				t.Fatalf("%s unexpectedly succeeded: %+v", name, resp)
+			}
+			if xray.GetXrayState() || xray.ActivePolicySession() != nil {
+				t.Fatalf("%s left running state behind", name)
+			}
+		})
+	}
+
+	// 2. Policy validation failure must abort BEFORE StartFailover runs.
+	badManifest := map[string]any{
+		"version": 1, "revision": 12, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+		"groups": []any{map[string]any{
+			"slot": 0, "balancer": "elarni-policy-media", "strategy": "fallback", "selected": 0,
+			"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
+		}},
+		"rules":  []any{map[string]any{"slot": 0, "tags": []string{"elarni-rule-0"}, "group": 0}},
+		"owners": []any{map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 0}},
+	}
+	if resp := call("runXrayFromJson", map[string]any{"configJSON": policyConfig, "policyManifest": badManifest, "failover": failoverSpec}); resp.Success {
+		t.Fatalf("invalid policy manifest unexpectedly succeeded: %+v", resp)
+	}
+	if xray.GetXrayState() || xray.ActivePolicySession() != nil {
+		t.Fatal("failed policy startup left core running")
+	}
+	if _, running := xray.ReadFailover(); running {
+		t.Fatal("failover started despite failed policy manifest installation")
+	}
+
+	// 3. Valid policyManifest + valid separate optional failover both start cleanly.
+	if resp := call("runXrayFromJson", map[string]any{"configJSON": policyConfig, "policyManifest": validManifest, "failover": failoverSpec}); !resp.Success {
+		t.Fatalf("valid policyManifest + failover failed: %+v", resp)
+	}
+	if sess := xray.ActivePolicySession(); sess == nil || sess.Revision() != 12 {
+		t.Fatalf("unexpected ActivePolicySession: %+v", sess)
+	}
+	if status, running := xray.ReadFailover(); !running || status.Active != "primary" {
+		t.Fatalf("expected optional failover running on primary, got (%+v, %v)", status, running)
+	}
+	if resp := call("stopXray", nil); !resp.Success {
+		t.Fatalf("stopXray failed: %+v", resp)
+	}
+	if xray.ActivePolicySession() != nil {
+		t.Fatal("policy session lingered after stopXray")
+	}
+
+	// 4. Optional failover targeting a policy balancer is refused without failing the policy core.
+	collidingFailover := map[string]any{
+		"balancer": "elarni-policy-media",
+		"members":  []string{"primary", "backup"},
+		"targets":  []map[string]string{{"url": "http://probe.test/"}},
+	}
+	if resp := call("runXrayFromJson", map[string]any{"configJSON": policyConfig, "policyManifest": validManifest, "failover": collidingFailover}); !resp.Success {
+		t.Fatalf("policy core failed when optional failover collided: %+v", resp)
+	}
+	if !xray.GetXrayState() || xray.ActivePolicySession() == nil {
+		t.Fatal("policy core should still be running when optional failover is refused")
+	}
+	if _, running := xray.ReadFailover(); running {
+		t.Fatal("colliding failover unexpectedly started on policy balancer")
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Legacy runXrayFromJson with elarni-core passthrough options and no policy remains unchanged.
+	if resp := call("runXrayFromJson", map[string]any{
+		"configJSON":    `{"log":{"loglevel":"none"},"outbounds":[{"tag":"direct","protocol":"freedom"}]}`,
+		"logLevel":      "warning",
+		"memoryLimitMB": 64,
+		"streamMetrics": true,
+	}); !resp.Success {
+		t.Fatalf("legacy runXrayFromJson failed: %+v", resp)
+	}
+	if !xray.GetXrayState() || xray.ActivePolicySession() != nil {
+		t.Fatal("legacy runXrayFromJson state unexpected")
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Untrusted provider input smuggling forged internal policy fields is rejected through importClientProfiles.
+	for _, key := range []string{"elarniPolicy", "elarniPolicyManifest", "policyManifest", "elarniRuleSets"} {
+		profile := fmt.Sprintf(`{"outbounds":[{"tag":"p","protocol":"socks","settings":{"servers":[{"address":"10.0.0.1","port":1080}]}}],%q:{"version":1}}`, key)
+		if resp := call("importClientProfiles", map[string]any{"text": profile}); resp.Success {
+			t.Fatalf("importClientProfiles accepted forged provider field %q: %+v", key, resp)
+		}
+	}
+}

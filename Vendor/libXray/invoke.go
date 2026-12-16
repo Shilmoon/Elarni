@@ -1,10 +1,12 @@
 package libXray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	stdlog "log"
 	"net"
 	"net/netip"
@@ -624,11 +626,15 @@ func packetProbeFailure(err error) (string, string) {
 }
 
 func invokeRunXrayFromJSON(payload json.RawMessage) string {
-	request, err := decodePayload[RunXrayFromJSONRequest](payload)
+	request, hasPolicyManifest, err := decodeRunXrayFromJSONPayload(payload)
 	if err != nil {
 		return encodeInvokeNoDataResponse(err)
 	}
-	err = xray.RunXrayFromJSON(request.ConfigJSON)
+	if hasPolicyManifest {
+		err = xray.RunXrayFromJSONWithPolicy(request.ConfigJSON, request.PolicyManifest)
+	} else {
+		err = xray.RunXrayFromJSON(request.ConfigJSON)
+	}
 	if err == nil && request.Failover != nil {
 		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
 		// why, and the app, which then reads no status, changes servers as it did before.
@@ -638,4 +644,77 @@ func invokeRunXrayFromJSON(payload json.RawMessage) string {
 		}
 	}
 	return encodeInvokeNoDataResponse(err)
+}
+
+// decodeRunXrayFromJSONPayload decodes runXrayFromJson's top-level payload strictly: rejecting
+// duplicate, case-folded, Unicode-folded, or unknown keys, trailing tokens, and explicit null
+// policyManifest values while preserving existing elarni-core passthrough options.
+func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONRequest, bool, error) {
+	var request RunXrayFromJSONRequest
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return request, false, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return request, false, errors.New("invalid runXrayFromJson payload")
+	}
+	seen := map[string]bool{}
+	hasPolicyManifest := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return request, false, errors.New("invalid runXrayFromJson payload")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return request, false, errors.New("invalid runXrayFromJson payload")
+		}
+		folded, ambiguous := share.FoldJSONKey(key)
+		if seen[folded] || ambiguous {
+			return request, false, fmt.Errorf("%w: duplicate or ambiguous runXrayFromJson field %q", xray.ErrPolicyInvalid, key)
+		}
+		seen[folded] = true
+		var rawVal json.RawMessage
+		if err := dec.Decode(&rawVal); err != nil {
+			return request, false, errors.New("invalid runXrayFromJson payload")
+		}
+		valTrimmed := bytes.TrimSpace(rawVal)
+		switch key {
+		case "configJSON":
+			if bytes.Equal(valTrimmed, []byte("null")) {
+				return request, false, errors.New("invalid runXrayFromJson configJSON")
+			}
+			if err := json.Unmarshal(valTrimmed, &request.ConfigJSON); err != nil {
+				return request, false, err
+			}
+		case "failover":
+			if !bytes.Equal(valTrimmed, []byte("null")) {
+				var spec xray.FailoverSpec
+				if err := json.Unmarshal(valTrimmed, &spec); err != nil {
+					return request, false, err
+				}
+				request.Failover = &spec
+			}
+		case "policyManifest":
+			hasPolicyManifest = true
+			if len(valTrimmed) == 0 || bytes.Equal(valTrimmed, []byte("null")) || valTrimmed[0] != '{' {
+				return request, false, fmt.Errorf("%w: policyManifest must be a JSON object", xray.ErrPolicyInvalid)
+			}
+			request.PolicyManifest = rawVal
+		case "memoryLimitMB", "logLevel", "streamMetrics", "recordDiagnostics", "assetRevision", "reuseSession":
+			// Wrapper options consumed by cmd/elarni-core before forwarding to InvokeRequest.
+		default:
+			return request, false, fmt.Errorf("%w: unknown runXrayFromJson field %q", xray.ErrPolicyInvalid, key)
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return request, false, errors.New("invalid runXrayFromJson payload")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return request, false, errors.New("unexpected trailing token in runXrayFromJson payload")
+	}
+	return request, hasPolicyManifest, nil
 }

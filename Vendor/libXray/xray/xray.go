@@ -2,6 +2,7 @@ package xray
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime/debug"
@@ -86,14 +87,47 @@ func GetRuntimeMetrics() (RuntimeMetrics, error) {
 }
 
 func StartXrayFromJSON(configJSON string) (*core.Instance, error) {
-	server, _, err := startCore(configJSON)
+	server, _, _, err := startCore(configJSON, nil, false)
 	return server, err
 }
 
-// startCore starts a core, with the rule sets its configuration holds for its backup servers.
-func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error) {
-	if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
-		return nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+// StartXrayFromJSONWithPolicy validates manifestRaw against configJSON and installs the
+// verified policy groups into the core's router strictly before listeners start.
+func StartXrayFromJSONWithPolicy(configJSON string, manifestRaw json.RawMessage) (*core.Instance, *PolicySession, error) {
+	server, _, policy, err := startCore(configJSON, manifestRaw, true)
+	return server, policy, err
+}
+
+// startCore starts a core, with the rule sets its configuration holds for its backup servers
+// and, when hasManifest is true, the validated policy manifest installed before server.Start().
+func startCore(configJSON string, manifestRaw json.RawMessage, hasManifest bool) (_ *core.Instance, _ *ruleSets, _ *PolicySession, startErr error) {
+	var (
+		manifest *PolicyManifest
+		graph    *compiledPolicyGraph
+	)
+	if hasManifest {
+		var err error
+		manifest, err = DecodePolicyManifest(manifestRaw)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if err := share.ValidateClientFileAccessWithPolicy([]byte(configJSON)); err != nil {
+			return nil, nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		graph, err = parseCompiledPolicyGraph(configJSON)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+		}
+		if err := validatePolicyGraph(configJSON, graph, manifest); err != nil {
+			return nil, nil, nil, err
+		}
+	} else {
+		if marked, err := HasPolicyMarker(configJSON); err == nil && marked {
+			return nil, nil, nil, fmt.Errorf("%w: %w: configuration carries policy markers without a policyManifest", ErrPolicyInvalid, ErrPolicyManifestRequired)
+		}
+		if err := share.ValidateClientFileAccess([]byte(configJSON)); err != nil {
+			return nil, nil, nil, fmt.Errorf("xray_config_invalid: %w", err)
+		}
 	}
 	if flightrecorder.Enabled() {
 		started := time.Now()
@@ -105,6 +139,7 @@ func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error
 	var (
 		server *core.Instance
 		sets   *ruleSets
+		policy *PolicySession
 	)
 	if err := WithAssetScope(nil, func() error {
 		config, err := core.LoadConfig("json", bytes.NewReader([]byte(configJSON)))
@@ -121,20 +156,40 @@ func startCore(configJSON string) (_ *core.Instance, _ *ruleSets, startErr error
 		}
 		// Before the listeners serve: the first connection is routed by the server the core starts on.
 		sets = installRuleSets(server, configJSON, section)
+		if manifest != nil {
+			policy, err = installPolicyManifest(server, sets, graph, manifest)
+			if err != nil {
+				_ = server.Close()
+				server.ForgetSystemDialer()
+				server = nil
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := server.Start(); err != nil {
 		_ = server.Close()
-		return nil, nil, fmt.Errorf("xray_start_failed: %w", err)
+		server.ForgetSystemDialer()
+		return nil, nil, nil, fmt.Errorf("xray_start_failed: %w", err)
 	}
-	return server, sets, nil
+	return server, sets, policy, nil
 }
 
 // Run Xray instance with JSON configuration string.
 // configJSON means the JSON configuration string.
 func RunXrayFromJSON(configJSON string) (err error) {
+	return runXrayFromJSON(configJSON, nil, false)
+}
+
+// RunXrayFromJSONWithPolicy validates manifestRaw against configJSON, installs the policy
+// groups into the router strictly before listeners start, and publishes the running core.
+func RunXrayFromJSONWithPolicy(configJSON string, manifestRaw json.RawMessage) error {
+	return runXrayFromJSON(configJSON, manifestRaw, true)
+}
+
+func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest bool) error {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer != nil {
@@ -142,11 +197,11 @@ func RunXrayFromJSON(configJSON string) (err error) {
 	}
 
 	memory.InitForceFree()
-	server, sets, err := startCore(configJSON)
+	server, sets, policy, err := startCore(configJSON, manifestRaw, hasManifest)
 	if err != nil {
-		return
+		return err
 	}
-	coreServer, coreRuleSets = server, sets
+	coreServer, coreRuleSets, corePolicy = server, sets, policy
 	// A tun that is gone ends the core for the apps: they are told rather than left to ask.
 	server.OnInboundFailure(coreChanged)
 	runningConfig = configJSON
@@ -179,7 +234,7 @@ func StopXray() error {
 		// core in this process, and on the iPhone the two together were the peak of the change. The
 		// system dialer held the core until the next one started.
 		coreServer.ForgetSystemDialer()
-		coreServer, coreRuleSets, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, "", nil
+		coreServer, coreRuleSets, corePolicy, tunnelRules, keptOpened, runningConfig, replacedGate = nil, nil, nil, nil, nil, "", nil
 		debug.FreeOSMemory()
 		if err != nil {
 			return err
