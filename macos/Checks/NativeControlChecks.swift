@@ -441,6 +441,7 @@ struct NativeControlChecks {
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
+    await record("diagnosticLogSyntheticParityCheck") { try diagnosticLogSyntheticParityCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -461,7 +462,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("43 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("44 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the
@@ -6609,6 +6610,120 @@ struct NativeControlChecks {
     }
     print("PASS under Standard a stopped core restarts live only on the native backend with recovery off; " +
       "otherwise it stays failed with its routes and Connect rule until the user reconnects")
+  }
+
+  // Synthetic parity check: macOS GUI HostRecorder matches Go flightrecorder's schema, token rules,
+  // rotation, retention pruning, symlink/O_NOFOLLOW safety, and non-diagnostics idle/build restrictions.
+  static func diagnosticLogSyntheticParityCheck() throws {
+    guard !DiagnosticLog.always, !DiagnosticLog.isCollecting else {
+      throw Failure(message: "non-diagnostics build must keep DiagnosticLog.always == false and start idle")
+    }
+    DiagnosticLog.record("app_state", ["build": 1])
+    let expectedKinds: Set<String> = [
+      "app_state", "network_path", "path_restart", "path_restart_done", "provider_boundary", "provider_start",
+      "provider_stop", "sleep", "wake", "runtime_metrics", "settings", "subscription_refresh",
+    ]
+    guard DiagnosticLog.fileBytes == 8 << 20, DiagnosticLog.retainedBytes == 256 << 20,
+          DiagnosticLog.retentionSeconds == 72 * 3600, DiagnosticLog.allowedKinds == expectedKinds else {
+      throw Failure(message: "DiagnosticLog constants or allowedKinds drifted from flightrecorder")
+    }
+    guard DiagnosticLog.validToken("a"), DiagnosticLog.validToken("valid_key_09"),
+          DiagnosticLog.validToken(String(repeating: "k", count: 64)), !DiagnosticLog.validToken(""),
+          !DiagnosticLog.validToken(String(repeating: "k", count: 65)), !DiagnosticLog.validToken("Upper"),
+          !DiagnosticLog.validToken("has-dash"), !DiagnosticLog.validToken("has space") else {
+      throw Failure(message: "DiagnosticLog.validToken rules drifted")
+    }
+    let maxValues = Dictionary(uniqueKeysWithValues: (0..<32).map { ("k_\($0)", Int64($0)) })
+    var tooMany = maxValues; tooMany["k_32"] = 32
+    guard expectedKinds.allSatisfy({ DiagnosticLog.acceptsEvent($0, values: maxValues) }),
+          !DiagnosticLog.acceptsEvent("unknown_kind", values: [:]),
+          !DiagnosticLog.acceptsEvent("collector_started", values: [:]),
+          !DiagnosticLog.acceptsEvent("app_state", values: tooMany),
+          !DiagnosticLog.acceptsEvent("app_state", values: ["Bad-Key": 1]) else {
+      throw Failure(message: "DiagnosticLog.acceptsEvent rules drifted")
+    }
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("elarni-diag-parity-\(UUID())")
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. Common JSONL schema & collector_started fields with production retention defaults.
+    let schemaDir = root.appendingPathComponent("schema", isDirectory: true)
+    try fm.createDirectory(at: schemaDir, withIntermediateDirectories: true)
+    let recorder = DiagnosticLog.HostRecorder(directory: schemaDir, role: "host")
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000.123)
+    recorder.writeStartEvent(at: t0)
+    recorder.write(name: "app_state", values: ["build": 45, "generation": 2], at: t0.addingTimeInterval(0.5))
+    recorder.write(name: "sleep", values: [:], at: t0.addingTimeInterval(1.0))
+    recorder.close()
+    let segmentName = recorder.currentFile
+    guard !recorder.writeFailed, segmentName.hasPrefix("rvdiag-host-\(getpid())-"),
+          segmentName.hasSuffix("-000001.jsonl") else {
+      throw Failure(message: "unexpected segment state or filename: \(segmentName)")
+    }
+    let lines = try String(contentsOf: schemaDir.appendingPathComponent(segmentName), encoding: .utf8)
+      .split(separator: "\n", omittingEmptySubsequences: true)
+    guard lines.count == 3 else { throw Failure(message: "expected 3 JSONL lines, got \(lines.count)") }
+    let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let parsed = try lines.map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
+    let startEntry = parsed[0]
+    guard Set(startEntry.keys) == ["event", "time", "monotonicMs", "pid", "role", "values"],
+          startEntry["event"] as? String == "collector_started", startEntry["role"] as? String == "host",
+          startEntry["pid"] as? Int == Int(getpid()), (startEntry["monotonicMs"] as? Int64 ?? -1) >= 0,
+          let ts = startEntry["time"] as? String, ts.hasSuffix("Z"), iso.date(from: ts) != nil,
+          (startEntry["values"] as? [String: Int64]) == ["schema": 2, "retention_hours": 72, "retained_bytes": 256 << 20],
+          parsed[1]["event"] as? String == "app_state",
+          (parsed[1]["values"] as? [String: Int64]) == ["build": 45, "generation": 2],
+          parsed[2]["event"] as? String == "sleep", parsed[2]["values"] == nil else {
+      throw Failure(message: "synthetic JSONL entries drifted from flightrecorder schema: \(parsed)")
+    }
+
+    // 2. Rotation, byte-cap + age pruning, and symlink/unrelated-file preservation.
+    let rotDir = root.appendingPathComponent("rotation", isDirectory: true)
+    let secretDir = root.appendingPathComponent("secret", isDirectory: true)
+    try fm.createDirectory(at: rotDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: secretDir, withIntermediateDirectories: true)
+    let secretFile = secretDir.appendingPathComponent("private.json")
+    try Data("private-secret".utf8).write(to: secretFile)
+    let unrelated = rotDir.appendingPathComponent("profile.json")
+    try Data("unrelated".utf8).write(to: unrelated)
+    let symlinkSeg = rotDir.appendingPathComponent("rvdiag-symlink-000001.jsonl")
+    try fm.createSymbolicLink(at: symlinkSeg, withDestinationURL: secretFile)
+    let expiredSeg = rotDir.appendingPathComponent("rvdiag-expired-000001.jsonl")
+    try Data("{\"event\":\"old\"}\n".utf8).write(to: expiredSeg)
+    let now = Date()
+    try fm.setAttributes([.modificationDate: now.addingTimeInterval(-120)], ofItemAtPath: expiredSeg.path)
+
+    let rot = DiagnosticLog.HostRecorder(
+      directory: rotDir, role: "host", fileBytes: 256, retainedBytes: 1024, retentionSeconds: 60, prefix: "rvdiag-rot"
+    )
+    for i in 0..<24 { rot.write(name: "runtime_metrics", values: ["seq": Int64(i), "heap": Int64(i * 1024)], at: now) }
+    rot.close()
+    let rotSegs = try fm.contentsOfDirectory(atPath: rotDir.path)
+      .filter { $0.hasPrefix("rvdiag-rot-") && $0.hasSuffix(".jsonl") }.sorted()
+    let totalBytes = try rotSegs.reduce(Int64(0)) { sum, name in
+      sum + ((try fm.attributesOfItem(atPath: rotDir.appendingPathComponent(name).path)[.size] as? NSNumber)?.int64Value ?? 0)
+    }
+    guard !rot.writeFailed, rotSegs.count >= 2, !rotSegs.contains("rvdiag-rot-000001.jsonl"),
+          totalBytes <= 1024 + 256, !fm.fileExists(atPath: expiredSeg.path),
+          fm.fileExists(atPath: unrelated.path), (try? fm.destinationOfSymbolicLink(atPath: symlinkSeg.path)) != nil,
+          try String(contentsOf: secretFile, encoding: .utf8) == "private-secret" else {
+      throw Failure(message: "rotation/pruning parity failed: segs=\(rotSegs) bytes=\(totalBytes)")
+    }
+
+    // 3. O_CREAT | O_EXCL | O_NOFOLLOW refuses planted regular files and symlinks without modifying them.
+    let planted = rotDir.appendingPathComponent("rvdiag-planted-000001.jsonl")
+    try Data("planted\n".utf8).write(to: planted)
+    let plantedRec = DiagnosticLog.HostRecorder(directory: rotDir, role: "host", prefix: "rvdiag-planted")
+    plantedRec.write(name: "app_state", values: ["build": 1], at: now); plantedRec.close()
+    let symlinkRec = DiagnosticLog.HostRecorder(directory: rotDir, role: "host", prefix: "rvdiag-symlink")
+    symlinkRec.write(name: "app_state", values: ["build": 1], at: now); symlinkRec.close()
+    guard plantedRec.writeFailed, try String(contentsOf: planted, encoding: .utf8) == "planted\n",
+          symlinkRec.writeFailed, try String(contentsOf: secretFile, encoding: .utf8) == "private-secret" else {
+      throw Failure(message: "HostRecorder appended to planted file or followed symlink")
+    }
+    print("PASS macOS DiagnosticLog matches flightrecorder schema, token rules, rotation, retention pruning, and symlink safety")
   }
 }
 

@@ -12,10 +12,10 @@ enum DiagnosticLog {
   static let always = false
 #endif
 
-  private static let fileBytes: Int64 = 8 << 20
-  private static let retainedBytes: Int64 = 256 << 20
-  private static let retentionSeconds: TimeInterval = 72 * 3600
-  private static let allowedKinds: Set<String> = [
+  static let fileBytes: Int64 = 8 << 20
+  static let retainedBytes: Int64 = 256 << 20
+  static let retentionSeconds: TimeInterval = 72 * 3600
+  static let allowedKinds: Set<String> = [
     "app_state", "network_path", "path_restart", "path_restart_done",
     "provider_boundary", "provider_start", "provider_stop", "sleep",
     "wake", "runtime_metrics", "settings", "subscription_refresh",
@@ -64,9 +64,7 @@ enum DiagnosticLog {
       session?.close()
       let recorder = HostRecorder(directory: directory, role: role)
       session = recorder
-      recorder.write(name: "collector_started", values: [
-        "schema": 2, "retention_hours": 72, "retained_bytes": retainedBytes,
-      ])
+      recorder.writeStartEvent()
       return !recorder.writeFailed
     }
     lock.withLock { collecting = started }
@@ -90,9 +88,12 @@ enum DiagnosticLog {
     }
   }
 
+  static func acceptsEvent(_ kind: String, values: [String: Int64]) -> Bool {
+    allowedKinds.contains(kind) && values.count <= 32 && values.keys.allSatisfy(validToken)
+  }
+
   static func record(_ kind: String, _ values: [String: Int64] = [:]) {
-    guard isCollecting, allowedKinds.contains(kind), values.count <= 32,
-          values.keys.allSatisfy(validToken) else { return }
+    guard isCollecting, acceptsEvent(kind, values: values) else { return }
     let timestamp = Date()
     ioQueue.async {
       session?.write(name: kind, values: values, at: timestamp)
@@ -129,7 +130,7 @@ enum DiagnosticLog {
     guard envelope["success"] as? Bool == true else { throw Failure.unavailable }
   }
 
-  private static func validToken(_ value: String) -> Bool {
+  static func validToken(_ value: String) -> Bool {
     guard !value.isEmpty, value.utf8.count <= 64 else { return false }
     return value.utf8.allSatisfy { b in
       b == UInt8(ascii: "_") || (b >= UInt8(ascii: "a") && b <= UInt8(ascii: "z")) ||
@@ -137,23 +138,36 @@ enum DiagnosticLog {
     }
   }
 
-  private final class HostRecorder {
+  final class HostRecorder {
     let directory: URL
     let role: String
+    let fileBytes: Int64
+    let retainedBytes: Int64
+    let retentionSeconds: TimeInterval
     private let prefix: String
     private let startUptime = DispatchTime.now().uptimeNanoseconds
     private let formatter: ISO8601DateFormatter
     private var fd: Int32 = -1
-    private var currentFile = ""
+    private(set) var currentFile = ""
     private var currentSize: Int64 = 0
     private var sequence = 0
     var writeFailed = false
 
-    init(directory: URL, role: String) {
+    init(
+      directory: URL,
+      role: String,
+      fileBytes: Int64 = DiagnosticLog.fileBytes,
+      retainedBytes: Int64 = DiagnosticLog.retainedBytes,
+      retentionSeconds: TimeInterval = DiagnosticLog.retentionSeconds,
+      prefix: String? = nil
+    ) {
       self.directory = directory
       self.role = role
+      self.fileBytes = fileBytes
+      self.retainedBytes = retainedBytes
+      self.retentionSeconds = retentionSeconds
       let nanos = clock_gettime_nsec_np(CLOCK_REALTIME)
-      self.prefix = "rvdiag-\(role)-\(getpid())-\(nanos)"
+      self.prefix = prefix ?? "rvdiag-\(role)-\(getpid())-\(nanos)"
       let formatter = ISO8601DateFormatter()
       formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
       self.formatter = formatter
@@ -168,9 +182,17 @@ enum DiagnosticLog {
       }
     }
 
+    func writeStartEvent(at date: Date = Date()) {
+      write(name: "collector_started", values: [
+        "schema": 2,
+        "retention_hours": Int64(retentionSeconds / 3600),
+        "retained_bytes": retainedBytes,
+      ], at: date)
+    }
+
     func write(name: String, values: [String: Int64], at date: Date = Date()) {
       if fd < 0 || currentSize >= fileBytes {
-        rotate()
+        rotate(now: date)
       }
       guard fd >= 0 else {
         writeFailed = true
@@ -203,17 +225,17 @@ enum DiagnosticLog {
       }
     }
 
-    private func rotate() {
+    private func rotate(now: Date) {
       close()
       sequence += 1
       currentFile = String(format: "%@-%06d.jsonl", prefix, sequence)
       currentSize = 0
-      prune()
+      prune(now: now)
       let path = directory.appendingPathComponent(currentFile).path
       fd = open(path, O_CREAT | O_EXCL | O_APPEND | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
     }
 
-    private func prune() {
+    func prune(now: Date = Date()) {
       let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
       guard let urls = try? FileManager.default.contentsOfDirectory(
         at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
@@ -226,9 +248,11 @@ enum DiagnosticLog {
               values.isSymbolicLink != true, values.isRegularFile == true else { continue }
         segments.append((url, Int64(values.fileSize ?? 0), values.contentModificationDate ?? .distantPast))
       }
-      segments.sort { $0.modified < $1.modified }
+      segments.sort {
+        $0.modified != $1.modified ? $0.modified < $1.modified : $0.url.lastPathComponent < $1.url.lastPathComponent
+      }
       var total = segments.reduce(Int64(0)) { $0 + $1.size }
-      let cutoff = Date().addingTimeInterval(-retentionSeconds)
+      let cutoff = now.addingTimeInterval(-retentionSeconds)
       for segment in segments {
         if total <= retainedBytes - fileBytes && segment.modified >= cutoff { continue }
         if (try? FileManager.default.removeItem(at: segment.url)) != nil {

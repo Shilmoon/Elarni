@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'bounded_process.dart' show readLinuxRouteTable;
 import 'desktop_catalog.dart';
 import 'desktop_proxy.dart';
 import 'desktop_version.dart';
@@ -9,6 +10,7 @@ import 'headless_transport.dart';
 import 'platform_services.dart';
 import 'tunnel_channel.dart' show TunnelControl, recordingBuild;
 
+export 'bounded_process.dart' show readLinuxRouteTable;
 export 'headless_transport.dart';
 
 // Dialog-free operations shared by the native macOS and Dart controllers.
@@ -505,65 +507,4 @@ Future<void> runHeadless({
       if (keyring != null) await keyring.exitCode;
     }
   }
-}
-
-/// Reads the Linux IPv4 and IPv6 route tables with a per-command timeout.
-/// Tolerates an IPv6 failure (for example on ipv6.disable=1 hosts) when IPv4
-/// succeeds, and throws `diagnostics_failed` only if neither family succeeds.
-Future<String> readLinuxRouteTable({
-  Future<ProcessResult> Function(String executable, List<String> arguments)?
-  run,
-  Duration timeout = const Duration(seconds: 5),
-}) async {
-  // Debian keeps ip in /usr/sbin, Arch in /usr/bin, NixOS elsewhere.
-  final ip =
-      [
-        '/usr/sbin/ip',
-        '/usr/bin/ip',
-        '/sbin/ip',
-        '/run/current-system/sw/bin/ip',
-      ].firstWhere(
-        (path) => File(path).existsSync(),
-        orElse: () => '/usr/sbin/ip',
-      );
-  Future<ProcessResult> runBounded(List<String> args) async {
-    if (run != null) {
-      return run(ip, args).timeout(timeout);
-    }
-    final process = await Process.start(ip, args);
-    final stdoutFuture = const Utf8Decoder(
-      allowMalformed: true,
-    ).bind(process.stdout).join();
-    final stderrFuture = const Utf8Decoder(
-      allowMalformed: true,
-    ).bind(process.stderr).join();
-    try {
-      final code = await process.exitCode.timeout(timeout);
-      final out = await stdoutFuture.timeout(timeout);
-      final err = await stderrFuture.timeout(timeout);
-      return ProcessResult(process.pid, code, out, err);
-    } on TimeoutException {
-      process.kill(ProcessSignal.sigkill);
-      unawaited(stdoutFuture.catchError((Object _) => ''));
-      unawaited(stderrFuture.catchError((Object _) => ''));
-      unawaited(process.exitCode.catchError((Object _) => -1));
-      rethrow;
-    }
-  }
-
-  final table = StringBuffer();
-  var succeeded = 0;
-  for (final family in ['-4', '-6']) {
-    try {
-      final result = await runBounded([family, 'route', 'show', 'table', 'all']);
-      if (result.exitCode == 0) {
-        table.write(result.stdout);
-        succeeded++;
-      }
-    } on Object {
-      // Tolerate one address family failing when the other succeeds.
-    }
-  }
-  if (succeeded == 0) throw desktopError('diagnostics_failed');
-  return table.toString();
 }

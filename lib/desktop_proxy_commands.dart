@@ -308,6 +308,12 @@ extension _ProxyCommands on DesktopProxy {
           'appVersion': ?desktopAppVersion,
         };
       case 'routeTable':
+        if (_platformIO == null && _linux) {
+          return readLinuxRouteTableSnapshot(
+            run: _runRouteCommand,
+            clock: _refreshClock,
+          );
+        }
         return _platformRequest(method, args);
       case 'runtimeMetrics':
         return _runtimeMetrics();

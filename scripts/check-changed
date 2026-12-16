@@ -104,6 +104,13 @@ def select(paths):
             hits.add('ios')
             if path.endswith(('.xcstrings', '.strings')):
                 hits.add('flutter')
+        if path in (
+            'design/diagnostics_allowlists.json',
+            'lib/diagnostics_allowlists.g.dart',
+            'macos/Runner/DiagnosticsAllowlists.generated.swift',
+            'ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift',
+        ):
+            hits |= {'scripts', 'flutter', 'swift', 'ios'}
         if path == 'scripts/check-tests':
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':

@@ -957,26 +957,6 @@ void platform_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     if (!url || strpbrk(url, "\r\n\t") || !(g_str_has_prefix(url, "http://") || g_str_has_prefix(url, "https://") || g_str_has_prefix(url, "tg://proxy?"))) { fail(call, "invalid_url"); return; }
     if (!gtk_show_uri_on_window(host->window, url, GDK_CURRENT_TIME, nullptr)) fail(call, "open_failed");
     else { g_autoptr(FlValue) result = fl_value_new_map(); success(call, result); }
-  } else if (method == "routeTable") {
-    // Fixed argv only; the helper never receives a profile or credentials.
-    std::string table;
-    // Debian keeps ip in /usr/sbin, Arch in /usr/bin, NixOS elsewhere.
-    const char* ip = "/usr/sbin/ip";
-    for (const char* candidate : {"/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/run/current-system/sw/bin/ip"}) {
-      if (g_file_test(candidate, G_FILE_TEST_IS_EXECUTABLE)) { ip = candidate; break; }
-    }
-    for (const char* family : {"-4", "-6"}) {
-      g_autoptr(GSubprocess) process = g_subprocess_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-          nullptr, ip, family, "route", "show", "table", "all", nullptr);
-      g_autofree char* output = nullptr;
-      if (!process || !g_subprocess_communicate_utf8(process, nullptr, nullptr, &output, nullptr, nullptr)
-          || !g_subprocess_get_successful(process) || !output || strlen(output) + table.size() > 512 * 1024) { fail(call, "diagnostics_failed"); return; }
-      table += output;
-    }
-    g_autoptr(FlValue) result = fl_value_new_map();
-    fl_value_set_string_take(result, "table", fl_value_new_string(table.c_str()));
-    fl_value_set_string_take(result, "timestamp", fl_value_new_float(g_get_real_time() / 1000000.0));
-    success(call, result);
   } else fl_method_call_respond_not_implemented(call, nullptr);
 }
 void sleep_changed(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant* parameters, gpointer data) {

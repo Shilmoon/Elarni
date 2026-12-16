@@ -6,6 +6,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' show sha256;
 import 'awake_timeout.dart';
+import 'bounded_process.dart';
 import 'cidr.dart';
 import 'platform_services.dart';
 import 'domain_ffi.dart';
@@ -61,6 +62,8 @@ final class DesktopProxy {
     SystemProxySession? systemProxy,
     bool? coreFailover,
     bool? linux,
+    Future<ProcessResult> Function(String executable, List<String> arguments)?
+    runRouteCommand,
     Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
   }) : _startProcess =
            startProcess ??
@@ -102,6 +105,7 @@ final class DesktopProxy {
        _systemProxy = systemProxy,
        _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
        _linux = linux ?? Platform.isLinux,
+       _runRouteCommand = runRouteCommand,
        _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel)));
   final String corePath, domainPath;
   // Links come from web pages and other apps. Imports and stops wait for the
@@ -134,6 +138,11 @@ final class DesktopProxy {
   // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
   // On Linux and Windows, which run this class; tests choose.
   final bool _coreFailover, _linux;
+  final Future<ProcessResult> Function(
+    String executable,
+    List<String> arguments,
+  )?
+  _runRouteCommand;
   // The server each outbound of the running tunnel's failover is, and the
   // core's last status of it: null until its first, and with no failover.
   Map<String, String> _coreNodes = const {};
