@@ -372,17 +372,18 @@ private enum ElarniDomainCompiler {
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
     try autoreleasepool {
-      let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": TunnelPlan.schemaVersion,
-        "operation": operation, "payload": payload])
-      guard let handle = elarni_handle_new() else { throw NativeAdapterError.operationFailed }
-      defer { elarni_handle_free(handle) }
-      var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-      let status = request.withUnsafeBytes { bytes in
-        elarni_request(handle, bytes.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+      let reply: DomainBridge.RawReply
+      do {
+        reply = try DomainBridge.request(
+          operation,
+          payload: payload,
+          schemaVersion: TunnelPlan.schemaVersion,
+          checkABI: false
+        )
+      } catch {
+        throw NativeAdapterError.operationFailed
       }
-      defer { elarni_buffer_free(output) }
-      guard status == ELARNI_STATUS_OK, let bytes = output.data,
-            let result = try JSONSerialization.jsonObject(with: Data(bytes: bytes, count: output.len)) as? [String: Any]
+      guard reply.status == ELARNI_STATUS_OK, let result = reply.jsonObject()
       else { throw NativeAdapterError.operationFailed }
       return result
     }

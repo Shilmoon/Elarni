@@ -63,6 +63,47 @@ struct SubscriptionChecks {
       print("PASS \(name)")
     }
 
+    try check("DomainBridge enforces ABI, handle allocation, buffer copy before free, and JSON parsing") {
+      final class Trace: @unchecked Sendable {
+        private let lock = NSLock(); private var list: [String] = []
+        func add(_ item: String) { lock.withLock { list.append(item) } }
+        var snapshot: [String] { lock.withLock { list } }
+      }
+      @Sendable func alloc(_ bytes: [UInt8]) -> DomainBridge.OutputBuffer {
+        let cap = max(bytes.count, 1), ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
+        if !bytes.isEmpty { bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) } }
+        return DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: cap)
+      }
+      let failTrace = Trace()
+      var hooks = DomainBridge.Hooks(
+        abiVersion: { DomainBridge.expectedABIVersion },
+        handleNew: { failTrace.add("new"); return nil },
+        handleFree: { _ in failTrace.add("hfree") },
+        request: { _, _, _, _ in failTrace.add("req"); return DomainBridge.okStatus },
+        bufferFree: { _ in failTrace.add("bfree") }
+      )
+      do { _ = try DomainBridge.request("op", payload: [:], hooks: hooks); throw Failure(message: "nil handle succeeded") }
+      catch DomainBridge.BridgeError.handleAllocationFailed { try expect(failTrace.snapshot == ["new"], "nil handle trace") }
+      hooks.abiVersion = { DomainBridge.expectedABIVersion + 1 }
+      do { _ = try DomainBridge.request("op", payload: [:], hooks: hooks); throw Failure(message: "bad ABI succeeded") }
+      catch DomainBridge.BridgeError.abiMismatch {}
+      for (bytes, status, expectCode) in [(nil as [UInt8]?, DomainBridge.okStatus, nil as String?),
+                                          ([], DomainBridge.okStatus, nil),
+                                          (Array("not-json".utf8), DomainBridge.okStatus, nil),
+                                          (Array("{\"code\":\"invalidRouting\"}".utf8), DomainBridge.parseErrorStatus, "invalidRouting")] {
+        let trace = Trace()
+        let reply = try DomainBridge.request("op", payload: [:], hooks: DomainBridge.Hooks(
+          abiVersion: { DomainBridge.expectedABIVersion }, handleNew: { trace.add("new"); return OpaquePointer(bitPattern: 0x1000) },
+          handleFree: { _ in trace.add("hfree") },
+          request: { _, _, _, out in trace.add("req"); out = bytes.map(alloc) ?? DomainBridge.OutputBuffer(); return status },
+          bufferFree: { trace.add("bfree"); if let p = $0.data { p.initialize(repeating: 0x58, count: max($0.capacity, 1)); p.deallocate() } }
+        ))
+        try expect(reply.status == status && reply.data == bytes.map(Data.init) && (reply.jsonObject()?["code"] as? String) == expectCode && trace.snapshot == ["new", "req", "bfree", "hfree"], "bridge reply")
+      }
+      let hex = String(repeating: "0123456789abcdef", count: 4), uuid = "01234567-89ab-cdef-0123-456789abcdef"
+      try expect(RoutingStore.isHexAssetRevision(hex) && RoutingStore.isLegacyUUIDAssetRevision(uuid) && !RoutingStore.isValidAssetRevision(hex.uppercased()) && !RoutingStore.isValidAssetRevision(""), "routing asset revision")
+    }
+
     // Force atomic replacement to fail without permissions assumptions. Only
     // these disposable fixture files are moved, and the original bytes survive.
     func blockedPublication(_ url: URL, _ body: () throws -> Void) throws {

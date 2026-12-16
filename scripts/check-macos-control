@@ -31,6 +31,8 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   macos/Runner/ProfileTitle.swift macos/Runner/ProbeProcess.swift \
   macos/Runner/DiagnosticLog.swift \
   macos/ElarniPacketTunnel/ProviderDebugFaults.swift \
+  macos/ElarniPacketTunnel/DomainBridge.swift \
+  macos/ElarniPacketTunnel/AssetRevision.swift \
   macos/Checks/NativeControlChecks.swift \
   .build/rust-macos/current/libelarni_domain.a \
   -o .build/checks/native-control

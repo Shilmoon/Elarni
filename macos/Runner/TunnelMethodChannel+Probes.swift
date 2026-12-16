@@ -580,22 +580,14 @@ extension TunnelMethodChannel {
 
   /// The config text a compile request gives.
   nonisolated static func compiledConfig(_ operation: String, _ payload: [String: Any]) throws -> String {
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": operation,
-      "payload": payload,
-    ])
-    guard let handle = elarni_handle_new() else { throw RunnerTunnelError.pingFailure }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes {
-      elarni_request(handle, $0.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+    let reply: DomainBridge.RawReply
+    do {
+      reply = try DomainBridge.request(operation, payload: payload, checkABI: false)
+    } catch {
+      throw RunnerTunnelError.pingFailure
     }
-    defer { elarni_buffer_free(output) }
-    guard status == ELARNI_STATUS_OK, let bytes = output.data,
-          let object = try JSONSerialization.jsonObject(
-            with: Data(bytes: bytes, count: output.len)
-          ) as? [String: Any],
+    guard reply.status == ELARNI_STATUS_OK,
+          let object = reply.jsonObject(),
           let config = object["configUtf8"] as? String else { throw RunnerTunnelError.pingFailure }
     return config
   }

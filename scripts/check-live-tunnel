@@ -32,6 +32,8 @@ swiftc -swift-version 5 -parse-as-library \
   macos/ElarniPacketTunnel/ProviderBoundaryEvidence.swift \
   macos/ElarniPacketTunnel/DiagnosticLog.swift \
   macos/ElarniPacketTunnel/KeychainSecretStore.swift \
+  macos/ElarniPacketTunnel/DomainBridge.swift \
+  macos/ElarniPacketTunnel/AssetRevision.swift \
   macos/ElarniPacketTunnel/TunnelPlan.swift \
   macos/ElarniPacketTunnel/TunnelSettingsFactory.swift \
   macos/ElarniPacketTunnel/TunnelComponents.swift \

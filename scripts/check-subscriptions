@@ -10,6 +10,7 @@ python3 scripts/native-build go
 mkdir -p .build/checks
 swiftc -swift-version 5 -parse-as-library \
   -import-objc-header macos/Runner/ElarniRunnerBridge.h \
+  macos/ElarniPacketTunnel/DomainBridge.swift macos/ElarniPacketTunnel/AssetRevision.swift \
   macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
   macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift macos/Runner/ProbeProcess.swift \
