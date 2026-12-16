@@ -126,6 +126,16 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
      *  for a core that has only its own. */
     var coreNodes: Map<String, String>? = null
         private set
+    /** What the running core was started with, for a provider group's missing servers to be restored into ([restore]): its
+     *  config, its selected server and backups, and the revision of each server's config. Null while none runs. */
+    @Volatile var providerSelector = false
+        private set
+    @Volatile private var coreStart: CoreStart? = null
+    /** The server a provider group's core uses when it is not the selected one ([Repository] reads the core); null otherwise. */
+    @Volatile var activeNode: String? = null
+    /** Whether a check of [id] goes through the running core: it is the server that core uses. */
+    fun usesRunningCore(catalog: Catalog, id: String) = running && (activeNode ?: catalog.selected) == id
+    private class CoreStart(val config: JSONObject, val selected: String, val backups: List<String>, val revisions: Map<String, String>)
     /** What the running core's start applied for its server endpoints; a restart replaces it, so it also tells one running
      *  core from the next. Null while none runs. */
     @Volatile var endpoints: EndpointTable? = null
@@ -361,10 +371,17 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
             endpoint to EndpointTable.Entry(path, host, selected, preference(reachedSetting), endpoint.string("domainStrategy"), pin, fixed, false, closed)
         }
+        // A blocked or fixed endpoint cannot recover through another DNS lookup.
+        val excluded = entries.mapNotNull { (endpoint, entry) ->
+            if (entry.selected == null && (entry.fixed || entry.path in failedMappings)) Automation.endpointOutbound(config, endpoint) else null
+        }.toSet()
         val prepared = try {
             Native.domain("prepareConfig", obj("config" to config, "resolved" to resolved, "unavailable" to JSONArray(unavailable),
                 "pin" to pin,
-                "pinHosts" to JSONArray(endpoints.filter { it.getString("addressPath") in mappings }.map { it.getString("host") }.distinct()))).getJSONObject("config")
+                "pinHosts" to JSONArray(endpoints.filter { it.getString("addressPath") in mappings }.map { it.getString("host") }.distinct())).apply {
+                    // A provider group's balancer stays while its first server's name has no address: the core starts on another member.
+                    Automation.preparedFailover(failover, catalog.coreConfig()?.strings("reserveNodeIDs").orEmpty().toSet())?.let { put("failover", it) }
+                }).getJSONObject("config")
         } catch (error: AppFailure) {
             // The profile compiled above; with servers left out, a failure means none could be reached. The cause tells a
             // start at boot that a name had no answer, which the network coming up may give.
@@ -376,7 +393,22 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val value = (pointer(prepared, entry.path) as? String)?.let { if (endpoint.optBoolean("endpointString")) it.substringBeforeLast(':').removeSurrounding("[", "]") else it }
             entry.copy(written = entry.selected != null && value != null && runCatching { Settings.numericAddress(value) }.isSuccess)
         })
-        return Prepared(prepared, Automation.corePlan(prepared, failover, id, backups, catalog.data.optJSONObject("automation")?.objects("targets").orEmpty(), transferTargets()), table, perAppOnlyEndpoint(config, unavailable))
+        // A provider's reserve group is checked by the app's own pages, and its reserve servers are named to the core.
+        val core = catalog.coreConfig()
+        val reserve = core?.strings("reserveNodeIDs").orEmpty().toSet()
+        val selector = Automation.corePlan(prepared, failover, id, backups, core?.objects("targets").orEmpty(), transferTargets(),
+            reserve, core?.strings("nodeIDs").orEmpty().filter { it != id }, excluded)
+        // Only a whole group can start without its entry. Never start a closed balancer without a selector.
+        if (selector == null && reserve.isNotEmpty() && failover != null) {
+            val entry = failover.objects("members").firstOrNull()?.string("tag")
+            if (prepared.objects("outbounds").none { it.string("tag") == entry && it.string("protocol") != "blackhole" })
+                throw AppFailure("connection_failed", unanswered)
+        }
+        // The members the selector holds as missing it asks for again itself: a network move does not restart the core for them.
+        val missing = selector?.spec?.strings("missing").orEmpty().toSet()
+        val endpointTable = if (missing.isEmpty()) table else EndpointTable(table.entries.map { entry ->
+            if (entry.selected == null && Automation.endpointOutbound(config, obj("addressPath" to entry.path)) in missing) entry.copy(managed = true) else entry })
+        return Prepared(prepared, selector, endpointTable, perAppOnlyEndpoint(config, unavailable))
     }
     // keepTunnel leaves a failed start's interface up, so traffic is dropped
     // instead of leaving the device while automatic recovery retries; not one this app alone enters ([stop]). answers: as for addresses().
@@ -424,8 +456,33 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             if (vpn) owner.awaitTunnelReady(valid)
             valid()
             activeAssets = directory; running = true; sessionAuth = auth; fetchProxy = socksProxy(catalog); this.network = network; this.endpoints = prepared.endpoints; listedUids = uids; perAppTargetUnresolved = prepared.perAppTargetUnresolved
+            providerSelector = prepared.core != null && catalog.providerGroup() != null
             coreNodes = prepared.core?.nodes
+            coreStart = prepared.core?.let { core -> CoreStart(config, catalog.selected, catalog.coreBackups(),
+                core.nodes.values.associateWith { id -> catalog.node(id).string("configurationRevision", id) }) }
         } catch (error: Exception) { stop(releaseTunnel = !keepTunnel); throw error }
+    }
+    /** Looks up the names of the running core's [missing] servers again, as its start did, and hands the core the outbounds of
+     *  those that have an address now, pinned as at a start: the core takes them without a restart and the tunnel stays on
+     *  its server. Only servers whose config is the one the core runs. What fails leaves them missing; the core asks again. */
+    fun restore(catalog: Catalog, missing: Set<String>, token: String) {
+        val start = coreStart ?: return; val nodes = coreNodes ?: return
+        val wanted = missing.filter { tag -> nodes[tag]?.let { id -> start.revisions[id] == catalog.nodeOrNull(id)?.string("configurationRevision", id) } == true }.toSet()
+        if (wanted.isEmpty() || catalog.selected != start.selected) return
+        val prepared = prepareTunnel(catalog, start.selected, sessionAuth, emptyMap(), start.backups); val next = prepared.config
+        val outbounds = Automation.restoredOutbounds(start.config, next, wanted)
+        if (outbounds.isEmpty()) return
+        synchronized(Native.runtimeLock) {
+            if (!running || coreStart !== start) return
+            Native.call("restoreFailover", obj("outbounds" to JSONArray(outbounds), "restoreToken" to token))
+            val byTag = outbounds.associateBy { it.string("tag") }
+            // What the core took now for those endpoints, which a network move judges as a start's.
+            fun tag(config: JSONObject, path: String) = Automation.endpointOutbound(config, obj("addressPath" to path))
+            endpoints?.restored(prepared.endpoints.entries.filter { entry -> tag(next, entry.path).let { it in byTag && it == tag(start.config, entry.path) } })
+            val config = JSONObject(start.config.toString())
+            config.put("outbounds", JSONArray(config.objects("outbounds").map { byTag[it.string("tag")] ?: it }))
+            coreStart = CoreStart(config, start.selected, start.backups, start.revisions)
+        }
     }
     /** Stops the core; [releaseTunnel] false keeps its interface for recovery to retry in, so the apps in it are not sent
      *  around the VPN meanwhile. A tunnel this app alone enters ([ElarniVpnService.selfOnly]) holds no other app's traffic
@@ -435,6 +492,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         try { Native.call("stopXray") }
         finally {
             running = false; activeAssets = ""; fetchProxy = null; sessionAuth = null; listedUids = null; endpoints = null; coreNodes = null; perAppTargetUnresolved = false
+            coreStart = null; activeNode = null
+            providerSelector = false
             runCatching { LibXray.setTunFD(-1) }
             resolver.reset()
             if (releaseTunnel) service?.closeTunnel()
@@ -514,7 +573,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 } finally { process.destroyForcibly() }
             }
         } else {
-            val active = running && catalog.selected == id
+            val active = usesRunningCore(catalog, id)
             if (method == "activeProxy" && !active) throw AppFailure("not_connected")
             val request = if (transfer) obj("timeout" to timeout, "url" to args.getString("url"), "method" to "GET", "transfer" to true)
                 .apply { if (args.has("transferIdleMs")) put("transferIdleMs", args.getInt("transferIdleMs")) }
@@ -554,7 +613,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     /** One transfer check of server [id] over the transfer targets ([TransferCheck.combine]): through the running core when it
      *  is the selected one, else through a probe core. A target the check could not reach says nothing about a freeze. */
     fun transfer(catalog: Catalog, id: String): String = TransferCheck.over(transferTargets()) { target ->
-        val args = target.copy().put("protocol", if (running && catalog.selected == id) "activeProxy" else "proxy").put("timeout", 8).put("transfer", true)
+        val args = target.copy().put("protocol", if (usesRunningCore(catalog, id)) "activeProxy" else "proxy").put("timeout", 8).put("transfer", true)
         TransferCheck.idleMs?.let { args.put("transferIdleMs", it) }
         probe(catalog, id, args).getString("verdict")
     }

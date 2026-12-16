@@ -351,6 +351,15 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 pin: bool,
                 #[serde(default, rename = "pinHosts")]
                 pin_hosts: std::collections::BTreeSet<String>,
+                /// The balancer the core's selector moves among its members, and those members.
+                #[serde(default)]
+                failover: Option<FailoverBalancer>,
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct FailoverBalancer {
+                balancer: String,
+                members: std::collections::BTreeSet<String>,
             }
             let Ok(payload) = serde_json::from_value::<Payload>(envelope.payload) else {
                 return (
@@ -374,12 +383,16 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     ),
                 }
             } else {
-                match crate::profile::prepare_config(
+                match crate::profile::prepare_config_with_failover(
                     payload.config,
                     &payload.resolved,
                     &payload.unavailable,
                     payload.pin,
                     &payload.pin_hosts,
+                    payload
+                        .failover
+                        .as_ref()
+                        .map(|failover| (failover.balancer.as_str(), &failover.members)),
                 ) {
                     Ok(config) => (
                         ELARNI_STATUS_OK,

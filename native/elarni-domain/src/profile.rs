@@ -2369,11 +2369,26 @@ fn pin_selected_config(
 // Unresolvable physical hops cannot safely be left to resolve after the tunnel
 // captures DNS. Keep their tags as closed routes and remove them from pools.
 pub fn prepare_config(
+    config: Value,
+    resolved: &BTreeMap<String, String>,
+    unavailable: &BTreeSet<String>,
+    pin: bool,
+    pin_hosts: &BTreeSet<String>,
+) -> Result<Value, CompileError> {
+    prepare_config_with_failover(config, resolved, unavailable, pin, pin_hosts, None)
+}
+
+/// `prepare_config` for a tunnel whose core runs a selector on `failover`'s balancer among its
+/// members (libXray's failover.go): that balancer stays with its closed selector when its pool
+/// empties, as when a provider's reserve group starts while its first server's name has no
+/// address, and its members that have an address count as reached.
+pub fn prepare_config_with_failover(
     mut config: Value,
     resolved: &BTreeMap<String, String>,
     unavailable: &BTreeSet<String>,
     pin: bool,
     pin_hosts: &BTreeSet<String>,
+    failover: Option<(&str, &BTreeSet<String>)>,
 ) -> Result<Value, CompileError> {
     migrate_removed_keys(&mut config)?;
     let endpoints = profile_endpoints(&config)?;
@@ -2463,9 +2478,12 @@ pub fn prepare_config(
             .and_then(Value::as_array_mut)
         {
             for balancer in balancers.iter_mut() {
+                // The selector picks the failover balancer's server itself.
+                let selected = failover.is_some_and(|(tag, _)| balancer["tag"] == tag);
                 let selectors = balancer["selector"]
                     .as_array_mut()
                     .ok_or(CompileError::InvalidRoute)?;
+                let closed = selectors.clone();
                 let removed = selectors
                     .iter()
                     .filter_map(Value::as_str)
@@ -2476,7 +2494,11 @@ pub fn prepare_config(
                         failed.iter().any(|tag| selector_matches(tag, selector))
                     })
                 });
-                if selectors.is_empty() {
+                if selectors.is_empty() && selected {
+                    // Xray refuses a balancer without a selector: it keeps the closed one, and
+                    // the selector moves to a member that has an address.
+                    *selectors = closed;
+                } else if selectors.is_empty() {
                     // A surviving explicit fallback still serves an empty pool.
                     let fallback = balancer["fallbackTag"]
                         .as_str()
@@ -2524,6 +2546,11 @@ pub fn prepare_config(
                 });
             }
         }
+        // The core restores a missing group member in place. Its routing and DNS
+        // must already be installed when its outbound comes back.
+        if let Some((_, members)) = failover {
+            failed.retain(|tag| !members.contains(tag));
+        }
         cleanup_failed_rule_sets(&mut config, &failed);
         // Do not report a usable tunnel when its only client path is closed. A
         // client counts only if routing reaches it: a rule, a balancer or the default.
@@ -2554,6 +2581,11 @@ pub fn prepare_config(
                 continue;
             }
             routed.extend(balancer["fallbackTag"].as_str());
+            if let Some((tag, members)) = failover
+                && balancer["tag"] == tag
+            {
+                routed.extend(members.iter().map(String::as_str));
+            }
             for selector in balancer["selector"]
                 .as_array()
                 .into_iter()

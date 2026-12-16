@@ -304,7 +304,7 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<String> state();
 
   /// Whether the connected server passes traffic, as of the last [state]:
-  /// ok, noTraffic, stalled (the server's network cuts transfers off), or null
+  /// ok, noTraffic, stalled (transfers cut off), exhausted (group retrying), or null
   /// when not checked yet.
   String? get liveness;
   Future<PingResult> pingNode(

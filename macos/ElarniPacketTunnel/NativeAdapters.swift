@@ -146,22 +146,46 @@ private struct CompiledEndpoint: Sendable {
   /// The configuration with its addresses resolved, and what its core changes servers by: a
   /// server that has no address is a closed outbound there, and the core is not told of it.
   func prepared(plan: TunnelPlan, resolved: [String: String], unavailable: [String], pin: Bool,
-                pinHosts: [String]) throws -> (config: String, failover: PreparedFailover?, perAppTargetUnresolved: Bool) {
+                pinHosts: [String], excluded: Set<String> = [], candidatesByPath: [String: Set<String>] = [:])
+    throws -> (config: String, failover: PreparedFailover?, perAppTargetUnresolved: Bool, addressesByTag: [String: Set<String>],
+               standbyTags: Set<String>) {
     try autoreleasepool {
       guard let data = config.data(using: .utf8),
             let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
       else { throw NativeAdapterError.invalidResponse }
-      let result = try ElarniDomainCompiler.request("prepareConfig", payload: ["config": object,
-        "resolved": resolved, "unavailable": unavailable, "pin": pin, "pinHosts": pinHosts])
+      let compiled = failover.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+      var payload: [String: Any] = ["config": object, "resolved": resolved, "unavailable": unavailable, "pin": pin, "pinHosts": pinHosts]
+      // A provider's reserve group keeps its balancer while its entry's name has no address: the core starts on another.
+      if plan.failover?.reserve?.isEmpty == false, let compiled, let balancer = compiled["balancer"] as? String,
+         let members = compiled["members"] as? [[String: Any]] {
+        payload["failover"] = ["balancer": balancer, "members": members.compactMap { $0["tag"] as? String }]
+      }
+      let result = try ElarniDomainCompiler.request("prepareConfig", payload: payload)
       guard let config = result["config"] as? [String: Any] else { throw NativeAdapterError.invalidResponse }
       let rewritten = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+      let tags = outboundTags(object)
+      var addressesByTag: [String: Set<String>] = [:]
+      for (path, candidates) in candidatesByPath {
+        if let tag = tags[path] { addressesByTag[tag, default: []].formUnion(candidates) }
+      }
       let selector = plan.failover.flatMap { asked in
-        PreparedFailover(compiled: failover.flatMap { try? JSONSerialization.jsonObject(with: $0) }, config: config,
+        PreparedFailover(compiled: compiled, config: config,
           selected: plan.secretRef, backups: backups, candidates: candidates, order: asked.servers, targets: asked.targets,
-          transfers: ProviderTransferCheck.targets)
+          transfers: ProviderTransferCheck.targets, reserve: asked.reserve ?? [], excluded: Set(excluded.compactMap { tags[$0] }))
+      }
+      if selector == nil, plan.failover?.reserve?.isEmpty == false,
+         let entry = (compiled?["members"] as? [[String: Any]])?.first?["tag"] as? String {
+        guard let outbounds = config["outbounds"] as? [[String: Any]],
+              outbounds.contains(where: { $0["tag"] as? String == entry && $0["protocol"] as? String != "blackhole" })
+        else { throw NativeAdapterError.resolutionFailed }
+      }
+      // Keep every compiled provider standby, even if the group was incomplete.
+      var standbyTags = Set<String>()
+      if plan.failover?.reserve?.isEmpty == false, let members = compiled?["members"] as? [[String: Any]] {
+        standbyTags = Set(members.dropFirst().compactMap { $0["tag"] as? String })
       }
       return (String(decoding: rewritten, as: UTF8.self), selector,
-              PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable))
+              PreparedXray.perAppOnlyEndpoint(config: object, unavailablePaths: unavailable), addressesByTag, standbyTags)
     }
   }
 }
@@ -598,6 +622,8 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
     var addresses = Set<String>()
     var resolved: [String: String] = [:]
     var unavailable: [String] = []
+    var excludedPaths = manifest.failed
+    var candidatesByPath: [String: Set<String>] = [:]
     let endpoints = manifest.endpoints
     var pinHosts: Set<String> = []
     // The hosts resolve at the same time. One after another, each with its 10 s limit, a profile with several
@@ -659,7 +685,17 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
         if mapping != nil { pinHosts.insert(endpoint.host) }
       }
       let candidates = TunnelSettingsFactory.endpointAddresses(known, strategy: endpoint.domainStrategy, preferredIP: preference(endpoint))
-      guard let first = candidates.first else { unavailable.append(endpoint.addressPath); continue }
+      guard let first = candidates.first else {
+        unavailable.append(endpoint.addressPath)
+        let host = mapping?["alias"] as? String ?? endpoint.host
+        var address = in6_addr()
+        if mapping?["blocked"] as? Bool == true || mapping?["addresses"] != nil ||
+           inet_pton(AF_INET, host, &address) == 1 || inet_pton(AF_INET6, host, &address) == 1 {
+          excludedPaths.insert(endpoint.addressPath)
+        }
+        continue
+      }
+      candidatesByPath[endpoint.addressPath] = Set(candidates)
       resolved[endpoint.addressPath] = first
       addresses.formUnion(candidates)
     }
@@ -670,21 +706,29 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       digest.update(data: inputs)
       digest.update(data: try JSONSerialization.data(withJSONObject: ["resolved": resolved, "unavailable": unavailable,
         "pin": pin, "pinHosts": pinHosts.sorted()], options: [.sortedKeys]))
+      // Route exclusions depend on every answer for each member, even when the first IP stays the same.
+      if plan.failover?.reserve?.isEmpty == false {
+        digest.update(data: try JSONSerialization.data(withJSONObject: candidatesByPath.mapValues { $0.sorted() },
+                                                       options: [.sortedKeys]))
+      }
       return Data(digest.finalize())
     }
     if let source, let current = lock.withLock({ started }), current.source == source {
       return PreparedXray(config: current.config, addresses: addresses.sorted(),
                           memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: current.failover,
-                          perAppTargetUnresolved: current.perAppTargetUnresolved)
+                          perAppTargetUnresolved: current.perAppTargetUnresolved, addressesByTag: current.addressesByTag,
+                          standbyTags: current.standbyTags)
     }
     // The same inputs resolved to other addresses: compile again, as a first start does.
     let base: CompiledEndpoint
     if let compiled { base = compiled } else { base = try await compile() }
-    let prepared = try base.prepared(plan: plan, resolved: resolved, unavailable: unavailable, pin: pin, pinHosts: pinHosts.sorted())
+    let prepared = try base.prepared(plan: plan, resolved: resolved, unavailable: unavailable, pin: pin,
+                                     pinHosts: pinHosts.sorted(), excluded: excludedPaths, candidatesByPath: candidatesByPath)
     return PreparedXray(
       config: prepared.config, addresses: addresses.sorted(),
       memoryLimitBytes: plan.runtimeSettings.memoryLimitBytes, source: source, failover: prepared.failover,
-      perAppTargetUnresolved: prepared.perAppTargetUnresolved
+      perAppTargetUnresolved: prepared.perAppTargetUnresolved, addressesByTag: prepared.addressesByTag,
+      standbyTags: prepared.standbyTags
     )
   }
 
@@ -849,6 +893,14 @@ final class NativeXrayCore: XrayCore, @unchecked Sendable {
       let read = try Self.invokeObject(method: "readFailover", payload: [:])
       guard read["running"] as? Bool == true, let status = read["status"] as? [String: Any] else { return nil }
       return asked.status(status)
+    }
+  }
+
+  func restoreFailover(_ outbounds: [Data], token: String) async throws {
+    guard lock.withLock({ running }) else { throw NativeAdapterError.notRunning }
+    let objects = try outbounds.map { try JSONSerialization.jsonObject(with: $0) }
+    _ = try await ProviderLifecycleRuntime.runBlocking {
+      try Self.invokeObject(method: "restoreFailover", payload: ["outbounds": objects, "restoreToken": token])
     }
   }
 

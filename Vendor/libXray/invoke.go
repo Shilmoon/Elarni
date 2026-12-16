@@ -303,6 +303,12 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 			response.Running, response.Status = true, &status
 		}
 		return encodeInvokeResponse(response, nil)
+	case LibXrayMethodRestoreFailover:
+		restore, err := decodePayload[RestoreFailoverRequest](request.Payload)
+		if err == nil {
+			err = xray.RestoreFailover(restore.RestoreToken, restore.Outbounds)
+		}
+		return encodeInvokeNoDataResponse(err)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}
@@ -632,9 +638,17 @@ func invokeRunXrayFromJSON(payload json.RawMessage) string {
 	if err == nil && request.Failover != nil {
 		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
 		// why, and the app, which then reads no status, changes servers as it did before.
-		if refused := xray.StartFailover(*request.Failover); refused != nil {
+		refused := xray.StartFailover(*request.Failover)
+		if refused != nil && !errors.Is(refused, xray.ErrFailoverNoServer) {
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 				Content: "The core does not change servers by itself: " + refused.Error()})
+		} else if refused != nil || !xray.FailoverStartWorks() {
+			// A provider's reserve policy has no server whose outbound is open, or found none that
+			// works: the start fails, as one on a server that does not answer does, rather than say
+			// it is connected.
+			xray.StopFailover()
+			_ = xray.StopXray()
+			err = errors.New("connection_failed")
 		}
 	}
 	return encodeInvokeNoDataResponse(err)

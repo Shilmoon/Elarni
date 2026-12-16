@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 
 import 'connection_diagnostics.dart' show wintunFailure;
+import 'desktop_automation.dart';
 import 'platform_services.dart';
 
 import 'tunnel_channel.dart';
@@ -1095,11 +1096,15 @@ final class DesktopCatalog {
   /// (subscriptionMerge); this keeps each pair's user state. [refused] are the
   /// positions of imported servers the compiler refuses: they take no ID and
   /// count as skipped. Throws unsupported_profile when every server was.
+  /// [previousAnchor] is the automatic entry of the subscription's last
+  /// reserve policy; the feed's policy ([imported]'s provider reserve) comes
+  /// back as [reserve], by server ID, when it holds.
   ({
     List<CatalogMap> nodes,
     List<CatalogMap> hidden,
     CatalogMap selection,
     CatalogMap skipped,
+    CatalogMap? reserve,
   })
   mergeNodes(
     CatalogMap imported,
@@ -1107,6 +1112,7 @@ final class DesktopCatalog {
     Set<Object?> hidden = const {},
     Set<int> refused = const {},
     bool explicitImport = false,
+    String? previousAnchor,
   }) {
     final parsed = [
       for (final item in catalogList(imported['profiles']))
@@ -1179,6 +1185,10 @@ final class DesktopCatalog {
       },
       'explicitImport': explicitImport,
       'now': now,
+      if (catalogMap(imported['provider'] ?? const {})['reserve']
+          case final Map reserve)
+        'reserve': reserve,
+      'previousAnchor': ?previousAnchor,
     });
     final accepted = [
       for (final (index, item) in parsed.indexed)
@@ -1215,6 +1225,11 @@ final class DesktopCatalog {
     }
     final selection = catalogMap(reply['selection']);
     final first = catalogList(selection['candidates']).firstOrNull;
+    List<Object?> byPosition(Object? list) => [
+      for (final position in list is List ? list : const [])
+        positions[position],
+    ];
+    final group = catalogMap(reply['reserve'] ?? const {});
     return (
       nodes: nodes,
       hidden: hiddenNodes,
@@ -1227,6 +1242,12 @@ final class DesktopCatalog {
         },
       },
       skipped: catalogMap(reply['skipped']),
+      reserve: group.isEmpty
+          ? null
+          : {
+              'primary': byPosition(group['primary']),
+              'reserve': byPosition(group['reserve']),
+            },
     );
   }
 
@@ -1710,6 +1731,13 @@ final class DesktopCatalog {
     // A feed of messages alone leaves the subscription without servers.
     if (profiles.isEmpty && notices.isEmpty)
       throw desktopError('unsupported_profile');
+    // The entry of the subscription's group while it still runs selected: one
+    // a hidden or deleted member, or the user's own recovery, ended leaves
+    // the selection to the usual rules.
+    final group = DesktopAutomation.providerGroup(this);
+    final previousAnchor = group?.subscription == id
+        ? group!.primary.first
+        : null;
     // Hidden servers match like the rest, and stay hidden while the provider lists them.
     final merged = mergeNodes(
       imported,
@@ -1723,6 +1751,7 @@ final class DesktopCatalog {
       },
       refused: refused,
       explicitImport: explicitImport,
+      previousAnchor: previousAnchor,
     );
     final usage = catalogMap(provider['usage'] ?? const {});
     final providerNotices = {...?(provider['notices'] as List?)};
@@ -1774,8 +1803,10 @@ final class DesktopCatalog {
     putSource({
       // Each refresh replaces the messages; a feed without any leaves none.
       for (final MapEntry(:key, :value) in current.entries)
-        if (key != 'notices') key: value,
+        if (key != 'notices' && key != 'reserve') key: value,
       if (notices.isNotEmpty) 'notices': notices,
+      // The provider's reserve policy, by server; each refresh replaces it.
+      'reserve': ?merged.reserve,
       if (migratedURL != null) ...{
         'url': migratedURL,
         'shareLink': migratedURL,

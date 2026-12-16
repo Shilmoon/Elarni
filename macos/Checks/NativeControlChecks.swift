@@ -400,6 +400,8 @@ struct NativeControlChecks {
     await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
     await record("coreFailoverCheck") { try await coreFailoverCheck(defaults: defaults) }
     await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
+    await record("providerReserveRefreshCheck") { try await providerReserveRefreshCheck(defaults: defaults) }
+    await record("providerReserveDefaultsCheck") { try await providerReserveRefreshCheck(defaults: defaults, strict: false) }
     await record("coreFailoverUnderRulesCheck") { try await coreFailoverUnderRulesCheck(defaults: defaults) }
     await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
@@ -3518,6 +3520,247 @@ struct NativeControlChecks {
       throw Failure(message: "a manual choice did not keep the backups of another subscription: \(String(describing: configuration))")
     }
     print("PASS recovery lists servers of any subscription, and a manual choice keeps them as backups")
+  }
+
+  // A running tunnel on a provider's reserve group takes each refresh that changes what its core is asked: a policy that
+  // only moves a server between the tiers, a new automatic entry the selection follows, and a server whose configuration
+  // changed under the same ID. The same feed again changes nothing. `strict`: under the Strict kill switch, or else as a
+  // fresh install has it, with no saved settings: a group asks for no level and no routes of the tunnel.
+  static func providerReserveRefreshCheck(defaults: UserDefaults, strict: Bool = true) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-refresh-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var values: [String: Data] = [:]
+    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let secrets = SubscriptionSecretAccess(add: { query, _ in
+      let account = key(query)
+      guard values[account] == nil else { return errSecDuplicateItem }
+      values[account] = (query as NSDictionary)[kSecValueData] as? Data
+      return errSecSuccess
+    }, copy: { query, output in
+      guard let data = values[key(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.reserve-refresh-checks" })
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+    // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
+    // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
+    let invoke = store.invokeCore
+    store.invokeCore = { requests in
+      try await invoke(requests.map { request in
+        let prefix = "#elarni-reserve: "
+        guard request.method == "importClientProfiles", let body = request.payload["text"] as? String,
+              let line = body.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else { return request }
+        var payload = request.payload
+        var headers = payload["headers"] as? [String: String] ?? [:]
+        headers["elarni-reserve"] = String(line.dropFirst(prefix.count))
+        payload["headers"] = headers
+        payload["sourceURL"] = "https://127.0.0.1/feed"
+        return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
+      })
+    }
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+    }
+    func feed(primary: [String], reserve: [String], ports: [String: Int] = [:]) throws -> String {
+      let policy = try JSONSerialization.data(withJSONObject: ["v": 1, "primary": primary, "reserve": reserve], options: [.sortedKeys])
+      let encoded = policy.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+      return "#elarni-reserve: \(encoded)\n" + ["Auto": 1080, "NL": 1081, "Mobile": 1082].sorted { $0.value < $1.value }
+        .map { "socks://127.0.0.1:\(ports[$0.key] ?? $0.value)#\($0.key)" }.joined(separator: "\n")
+    }
+    // A provider's policy comes only with a fetched feed: a loopback one serves the text the check sets.
+    let server = try LoopbackFeed(body: try feed(primary: ["Auto", "NL"], reserve: ["Mobile"]))
+    defer { server.close() }
+    let id = try store.register(urlText: "http://127.0.0.1:\(server.port)/feed")
+    func refresh(interactive: Bool = true) async throws {
+      var result = try await store.refresh(id: id, interactive: interactive)
+      for _ in 0..<8 {
+        guard let challenge = result.warning?.challenge else { break }
+        result = try await store.refresh(id: id, interactive: interactive, challenge: challenge)
+      }
+      guard result.warning == nil else { throw Failure(message: "the feed's refresh was not approved: \(String(describing: result.warning))") }
+    }
+    try await refresh()
+    func node(_ name: String) throws -> String {
+      let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+      guard let id = nodes.first(where: { $0["name"] as? String == name })?["id"] as? String else {
+        throw Failure(message: "no server \(name)")
+      }
+      return id
+    }
+    let auto = try node("Auto"), nl = try node("NL"), mobile = try node("Mobile")
+    try store.commitSelection(nodeID: auto)
+    guard store.providerGroup(nodeID: auto)?.reserve == [mobile] else {
+      throw Failure(message: "the feed's reserve policy was not kept: \(String(describing: store.providerGroup(nodeID: auto)))")
+    }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    if strict {
+      defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+        forKey: "ElarniTunnelSettingsV1")
+    } else {
+      defaults.removeObject(forKey: "ElarniTunnelSettingsV1")
+    }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.providerState = "connected"
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { manager.system() })
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+    _ = try await messenger.call("state")
+    func plan(_ data: Data?) throws -> [String: Any] {
+      try data.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+    func savedPlan() -> Data? {
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
+    }
+    func ref(_ node: String) throws -> String { try store.outboundRef(nodeID: node) }
+    func group(_ data: Data?) throws -> (own: String?, servers: [String], reserve: [String]) {
+      let object = try plan(data), failover = object["failover"] as? [String: Any]
+      return (object["secretRef"] as? String, failover?["servers"] as? [String] ?? [], failover?["reserve"] as? [String] ?? [])
+    }
+    let running = try controller.makePlan(secretRef: try ref(auto))
+    guard try group(running) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(mobile)]) else {
+      throw Failure(message: "the group's plan: \(try group(running))")
+    }
+    // The same two tiers at each kill switch level and under the user's own routes, which the plan keeps. The core's
+    // checks go through the member they check; what the app itself checks by, and Xray's own TUN, keep their limits.
+    var standard = AppTunnelSettings(), all = AppTunnelSettings(), routed = AppTunnelSettings(), ownTUN = AppTunnelSettings()
+    standard.protectOnFailure = true
+    all.includeAllNetworks = true
+    routed.includedRoutes = ["0.0.0.0/0"]
+    routed.excludedRoutes = ["192.168.0.0/16"]
+    ownTUN.xrayTunEnabled = true
+    for (name, settings) in [("defaults", AppTunnelSettings()), ("Standard", standard), ("Strict", all), ("own routes", routed)] {
+      let made = try controller.makePlan(secretRef: try ref(auto), settings: settings)
+      guard try group(made) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(mobile)]) else {
+        throw Failure(message: "the group's plan under \(name): \(try group(made))")
+      }
+      let kept = try plan(made)["settings"] as? [String: Any]
+      guard kept?["includedRoutes"] as? [String] == settings.includedRoutes,
+            kept?["excludedRoutes"] as? [String] == settings.excludedRoutes else {
+        throw Failure(message: "the group's plan changed the routes under \(name)")
+      }
+    }
+    guard try group(controller.makePlan(secretRef: try ref(auto), settings: ownTUN)).servers.isEmpty else {
+      throw Failure(message: "a group reached Xray's own TUN, whose core holds one server")
+    }
+    // The user's own recovery and a server picked by hand keep their rules: recovery moves only under Strict with
+    // the whole device in the tunnel, and names no reserve; a pick is that server alone.
+    var own = AutomationConfiguration()
+    own.enabled = true
+    own.policy = .orderedFallback
+    own.subscriptionID = id
+    own.nodeIDs = [auto, nl]
+    own.targets = AutomationConfiguration.builtInTargets
+    for settings in [AppTunnelSettings(), standard, routed] {
+      guard try group(controller.makePlan(secretRef: try ref(auto), automation: own, settings: settings)).servers.isEmpty else {
+        throw Failure(message: "the user's recovery moved servers without Strict")
+      }
+    }
+    guard try group(controller.makePlan(secretRef: try ref(auto), automation: own, settings: all)) == (try ref(auto), [try ref(nl)], []),
+          try group(controller.makePlan(secretRef: try ref(nl), settings: AppTunnelSettings())) == (try ref(nl), [], []),
+          try group(controller.makePlan(secretRef: try ref(nl), settings: all)) == (try ref(nl), [], []) else {
+      throw Failure(message: "the user's recovery or a picked server took the group's plan")
+    }
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
+    func refresh(_ text: String) async throws {
+      server.body = text
+      try await refresh(interactive: false)
+    }
+    // The same feed: nothing reaches the provider.
+    try await refresh(try feed(primary: ["Auto", "NL"], reserve: ["Mobile"]))
+    guard session.switches == 0, savedPlan() == running else {
+      throw Failure(message: "an unchanged feed switched the running tunnel")
+    }
+    // Only the tiers move, with the same servers: the running tunnel takes the new plan.
+    try await refresh(try feed(primary: ["Auto"], reserve: ["NL", "Mobile"]))
+    guard session.switches == 1, try group(session.switched) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(nl), try ref(mobile)]),
+          savedPlan() == session.switched, store.selectedNodeID() == auto else {
+      throw Failure(message: "a policy-only refresh did not reach the running tunnel: \(session.switches), \(try group(session.switched))")
+    }
+    // The provider names another automatic entry: the selection follows it, and so does the running tunnel.
+    try await refresh(try feed(primary: ["NL", "Auto"], reserve: ["Mobile"]))
+    guard store.selectedNodeID() == nl, session.switches == 2,
+          try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]),
+          savedPlan() == session.switched, store.providerGroup(nodeID: nl)?.primary == [nl, auto] else {
+      throw Failure(message: "the running tunnel did not follow the new entry: \(String(describing: store.selectedNodeID())), \(try group(session.switched))")
+    }
+    // A member's configuration changed under the same ID: the plan names its new secret.
+    let staleMobile = try ref(mobile)
+    try await refresh(try feed(primary: ["NL", "Auto"], reserve: ["Mobile"], ports: ["Mobile": 1083]))
+    guard try node("Mobile") == mobile, try ref(mobile) != staleMobile, session.switches == 3,
+          try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]), savedPlan() == session.switched else {
+      throw Failure(message: "a member's new configuration did not reach the running tunnel: \(try group(session.switched))")
+    }
+    // On the reserve, what goes through the tunnel is the reserve's: no check or session counts for the entry.
+    session.runningPlan = savedPlan()
+    session.failover = ["active": try ref(mobile), "switches": 1, "exhausted": false, "members": [[String: Any]]()]
+    func succeeded() -> Double? {
+      (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+        .first { $0["id"] as? String == nl }?["lastSuccessAt"] as? Double
+    }
+    // A new session of the provider, on the reserve.
+    session.generation += 1
+    let earlier = succeeded()
+    _ = try await messenger.call("state")
+    guard succeeded() == earlier else { throw Failure(message: "the reserve's session counted as the entry's success") }
+    do {
+      _ = try await messenger.call("pingNode", arguments: ["nodeId": nl, "protocol": "activeProxy", "method": "GET",
+        "mode": "default", "timeout": 5, "url": "https://127.0.0.1:9/generate_204"])
+      throw Failure(message: "the entry's check went through the reserve")
+    // Without Strict the app checks no server through the tunnel, a group's included (requireProbePolicy).
+    } catch let failure as Failure where failure.message == (strict ? "pingNode: disconnect_to_test" : "pingNode: automation_unsupportedPolicy") {}
+    session.failover?["reserveGroup"] = true
+    session.failover?["exhausted"] = true
+    let spent = try await messenger.call("state")
+    guard spent["state"] as? String == "connected", spent["liveness"] as? String == "exhausted" else {
+      throw Failure(message: "exhaustion lost the live tunnel or its failed verdict")
+    }
+    session.dropState = true
+    let missed = try await messenger.call("state")
+    session.dropState = false
+    guard missed["liveness"] as? String == "exhausted" else {
+      throw Failure(message: "a missing reply cleared the exhausted verdict")
+    }
+    session.failover?["exhausted"] = false
+    session.failover?["active"] = try ref(nl)
+    _ = try await messenger.call("state")
+    guard let later = succeeded(), later > earlier ?? 0 else {
+      throw Failure(message: "the entry's own session was not counted once the core was back")
+    }
+    session.failover = nil
+    // A hidden member leaves the running group, or it is not hidden: no recovery round offers the plan again for a
+    // group. A tunnel that refuses the plan without it keeps the server shown and the plan as it was.
+    let grouped = savedPlan()
+    session.switchCode = "rejected"
+    do {
+      _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
+      throw Failure(message: "a reserve was hidden though the running tunnel kept it")
+    } catch let failure as Failure where failure.message.hasPrefix("deleteNode: ") {}
+    guard store.providerGroup(nodeID: nl)?.reserve == [mobile], savedPlan() == grouped, !controller.corePlanStale else {
+      throw Failure(message: "a refused plan left the hide or a stale plan: \(String(describing: store.providerGroup(nodeID: nl)))")
+    }
+    // A tunnel that is down starts from its saved plan, which loses the hidden server with the hide.
+    session.switchCode = "switched"
+    session.fixtureStatus = .disconnected
+    let switches = session.switches
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
+    guard store.providerGroup(nodeID: nl) == nil, session.switches == switches,
+          try group(savedPlan()) == (try ref(nl), [], []) else {
+      throw Failure(message: "a hidden reserve stayed in the saved plan: \(try group(savedPlan()))")
+    }
+    print("PASS a running provider group takes a policy-only refresh, a new automatic entry and a member's new configuration\(strict ? "" : " (no saved settings)")")
   }
 
   // A tunnel that recovery may move names the other allowed servers in its plan, for its core to move to by
@@ -6866,5 +7109,59 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
     if let error = value as? FlutterError { throw NativeControlChecks.Failure(message: "\(method): \(error.code)") }
     guard let result = value as? [String: Any] else { throw NativeControlChecks.Failure(message: "invalid \(method) reply") }
     return result
+  }
+}
+
+/// A feed on loopback that answers every request with `body`, for checks of a provider's own lines.
+final class LoopbackFeed: @unchecked Sendable {
+  private let lock = NSLock()
+  private var text: String
+  private let socket: Int32
+  let port: UInt16
+  var body: String {
+    get { lock.withLock { text } }
+    set { lock.withLock { text = newValue } }
+  }
+
+  init(body: String) throws {
+    text = body
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw NativeControlChecks.Failure(message: "feed socket") }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(fd, $0, length) == 0 && listen(fd, 8) == 0 && getsockname(fd, $0, &length) == 0
+      }
+    }
+    guard bound else { Darwin.close(fd); throw NativeControlChecks.Failure(message: "feed bind") }
+    socket = fd
+    port = UInt16(bigEndian: address.sin_port)
+    let listening = fd
+    Thread.detachNewThread { [weak self] in
+      while true {
+        let client = accept(listening, nil, nil)
+        guard client >= 0 else { return }
+        var request = Data(), buffer = [UInt8](repeating: 0, count: 4096)
+        while !request.contains(Data("\r\n\r\n".utf8)) {
+          let count = read(client, &buffer, buffer.count)
+          guard count > 0 else { break }
+          request.append(contentsOf: buffer[0..<count])
+        }
+        let body = Data((self?.body ?? "").utf8)
+        var reply = Data("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+        reply.append(body)
+        _ = reply.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+        Darwin.close(client)
+      }
+    }
+  }
+
+  func close() {
+    Darwin.shutdown(socket, SHUT_RDWR)
+    Darwin.close(socket)
   }
 }

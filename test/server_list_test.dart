@@ -865,9 +865,77 @@ void main() {
         ),
         findsOneWidget,
       );
+      control.onPing = (_) async => throw PlatformException(code: 'automation_staleContext');
+      await tester.tap(
+        find.byKey(const ValueKey('node:unknown')),
+        buttons: kSecondaryButton,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Check exit'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Exit check failed'), findsNothing);
       expect(control.connectCalls, 0);
       expect(control.selectedIDs, isEmpty);
       expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'a core that moves the selected server\'s traffic to another member drops the exit seen through it, not another server\'s',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 1400));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final control = NoticeControl()
+        ..snapshot = countryFixture()
+        ..automation = {
+          'core': {'activeNodeID': 'de', 'switches': 0},
+        };
+      control.onPing = (id) async => PingResult(
+        nodeId: id,
+        status: 'success',
+        latencyMs: 40,
+        timestamp: DateTime.now().millisecondsSinceEpoch / 1000,
+        exitIP: '203.0.113.7',
+        exitCountry: 'DE',
+      );
+      await tester.pumpWidget(ElarniApp(tunnelControl: control, windows: true));
+      await tester.pumpAndSettle();
+      await openServers(tester, 'daily', 'boVPN');
+      await serverMenu(tester, 'de', 'Check exit');
+      await serverMenu(tester, 'nl-vless', 'Check exit');
+      Finder exit(String id) => find.descendant(
+        of: find.byKey(ValueKey('node:$id')),
+        matching: find.text('Exit: Germany · 203.0.113.7'),
+      );
+      expect(exit('de'), findsOneWidget);
+      expect(exit('nl-vless'), findsOneWidget);
+      control.automation = {
+        'core': {'activeNodeID': 'nl-trojan', 'switches': 1},
+      };
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(exit('de'), findsNothing);
+      expect(exit('nl-vless'), findsOneWidget);
+      control.automation = {
+        'core': {'activeNodeID': 'nl-vless', 'switches': 1, 'instance': 1},
+      };
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      await serverMenu(tester, 'nl-vless', 'Check exit');
+      expect(exit('nl-vless'), findsOneWidget);
+      control.automation = {
+        'core': {'activeNodeID': 'nl-vless', 'switches': 1, 'instance': 2},
+      };
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(exit('nl-vless'), findsNothing);
+      await serverMenu(tester, 'nl-vless', 'Check exit');
+      expect(exit('nl-vless'), findsOneWidget);
+      control.automation = {};
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(exit('nl-vless'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },
   );

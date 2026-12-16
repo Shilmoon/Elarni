@@ -214,7 +214,7 @@ extension _ProxyCommands on DesktopProxy {
         }
         if (_updateReserved) throw desktopError('busy');
         try {
-          return await _connectPreparingLostAssets();
+          return await _connectPreparingLostAssets(automatic: automatic);
         } on PlatformException catch (error) {
           // Recovery must not repeat a consent prompt the user declined; one
           // that timed out unanswered is asked again by the next retry.

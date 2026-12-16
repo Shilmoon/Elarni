@@ -267,6 +267,62 @@ final class DesktopAutomation {
     return backups;
   }
 
+  /// A provider's reserve group (docs/PROVIDERS.md) for the selected server:
+  /// its subscription's policy when the selected server is the group's
+  /// automatic entry, every member is still one of that subscription's shown
+  /// Xray servers, and the user's own recovery is off. Null otherwise: any
+  /// other server, the anchor's group after a member was hidden or deleted,
+  /// and every server while the user's recovery is on connect as before.
+  static ({String subscription, List<String> primary, List<String> reserve})?
+  providerGroup(DesktopCatalog catalog) {
+    final selected = catalog.selected;
+    if (selected == null ||
+        catalogMap(catalog.data['automation'] ?? const {})['enabled'] == true)
+      return null;
+    for (final source in catalog.sources) {
+      final policy = catalogMap(source['reserve'] ?? const {});
+      List<String> ids(Object? list) => [
+        for (final id in list is List ? list : const [])
+          if (id is String) id,
+      ];
+      final primary = ids(policy['primary']), reserve = ids(policy['reserve']);
+      if (primary.firstOrNull != selected || reserve.isEmpty) continue;
+      final shown = {
+        for (final node in catalogList(source['nodes']))
+          if (node['format'] == 'xrayProfile') node['id'],
+      };
+      if (![...primary, ...reserve].every(shown.contains)) return null;
+      return (
+        subscription: source['id']! as String,
+        primary: primary,
+        reserve: reserve,
+      );
+    }
+    return null;
+  }
+
+  /// What the core's failover is built from: the user's recovery when it is
+  /// on; else a provider's reserve group, checked by the app's own [targets];
+  /// else the saved recovery, which asks for none. The saved one is never
+  /// changed: the group is derived each time.
+  static CatalogMap coreConfig(
+    DesktopCatalog catalog,
+    List<CatalogMap> targets,
+  ) {
+    final group = providerGroup(catalog);
+    if (group == null)
+      return catalogMap(catalog.data['automation'] ?? const {});
+    return {
+      'schemaVersion': 1,
+      'enabled': true,
+      'policy': 'orderedFallback',
+      'subscriptionID': group.subscription,
+      'nodeIDs': [...group.primary, ...group.reserve],
+      'targets': targets,
+      'reserveNodeIDs': group.reserve,
+    };
+  }
+
   /// The SHA-256 digests of the original downloaded geofiles for each link
   /// configured on [route] (`geoip`, `geosite`); null if any configured link
   /// has no recorded digest (so its contents cannot be verified equal across
@@ -424,7 +480,15 @@ final class DesktopAutomation {
   /// candidates, and
   /// [prepared] that config once its addresses are resolved, where a server
   /// that has none is a closed outbound. Null when there is nothing to move
-  /// to, or nothing to tell a server that answers by.
+  /// to, or nothing to tell a server that answers by. [reserve] are a
+  /// provider group's reserve servers and [group] its other members: the core
+  /// is told the reserve's outbounds, and checks the pages strictly, only
+  /// while the group is [whole] (no member's name is blocked or unusable on
+  /// every network) and the compiler took every member; else the reserve is
+  /// left out, never an ordinary backup. A
+  /// whole group keeps the members whose names had no address, the selected
+  /// one too, as "missing": the core starts on another and asks for them
+  /// again (docs/PROVIDERS.md).
   static ({CatalogMap spec, Map<String, String> nodes})? corePlan({
     required CatalogMap prepared,
     required Object? compiled,
@@ -432,6 +496,9 @@ final class DesktopAutomation {
     required List<String> backups,
     required List<CatalogMap> targets,
     required List<CatalogMap> transfers,
+    Set<String> reserve = const {},
+    List<String> group = const [],
+    bool whole = true,
   }) {
     if (compiled is! Map) return null;
     final balancer = compiled['balancer'], members = compiled['members'];
@@ -448,28 +515,55 @@ final class DesktopAutomation {
         if (outbound is Map && outbound['protocol'] != 'blackhole')
           outbound['tag'],
     };
-    final nodes = <String, String>{};
+    // Every server the compiler took, resolved or not, by its outbound; the
+    // first is the selected server's own.
+    final taken = <String, String>{};
     for (final (index, member) in members.indexed) {
       if (member is! Map) return null;
       final tag = member['tag'], server = member['candidate'];
       if (tag is! String) return null;
-      // The first is the selected server's own outbound; the tunnel does not
-      // start without it.
       if (index == 0) {
-        if (!open.contains(tag)) return null;
-        nodes[tag] = selected;
-      } else if (server is int &&
-          server >= 0 &&
-          server < backups.length &&
-          open.contains(tag)) {
-        nodes[tag] = backups[server];
+        taken[tag] = selected;
+      } else if (server is int && server >= 0 && server < backups.length) {
+        taken.putIfAbsent(tag, () => backups[server]);
       }
     }
-    List<CatalogMap> pages(List<CatalogMap> from) => [
-      for (final page in from.take(8))
-        if (page['url'] case final String url) {'url': url},
+    final servers = taken.values.toSet();
+    final strict =
+        whole &&
+        reserve.isNotEmpty &&
+        [selected, ...group, ...reserve].every(servers.contains) &&
+        taken.keys.any(open.contains);
+    final Map<String, String> nodes;
+    if (strict) {
+      nodes = taken;
+    } else {
+      // Without a whole group the tunnel does not start without the selected
+      // server's own outbound, and no metered server takes the traffic.
+      if (!open.contains(taken.keys.first)) return null;
+      nodes = {
+        for (final MapEntry(:key, :value) in taken.entries)
+          if (open.contains(key) && !reserve.contains(value)) key: value,
+      };
+    }
+    final reserveTags = [
+      for (final MapEntry(:key, :value) in nodes.entries)
+        if (strict && reserve.contains(value)) key,
     ];
-    final asked = pages(targets), fetched = pages(transfers);
+    final missing = [
+      for (final tag in nodes.keys)
+        if (!open.contains(tag)) tag,
+    ];
+    List<CatalogMap> pages(List<CatalogMap> from, {bool expected = false}) => [
+      for (final page in from.take(8))
+        if (page['url'] case final String url)
+          {
+            'url': url,
+            if (expected && page['expectedStatus'] is int)
+              'expectedStatus': page['expectedStatus'],
+          },
+    ];
+    final asked = pages(targets, expected: strict), fetched = pages(transfers);
     if (nodes.length < 2 || asked.isEmpty) return null;
     return (
       spec: {
@@ -477,9 +571,28 @@ final class DesktopAutomation {
         'members': nodes.keys.toList(),
         'targets': asked,
         if (fetched.isNotEmpty) 'transfers': fetched,
+        if (strict) 'reserve': reserveTags,
+        if (missing.isNotEmpty) 'missing': missing,
       },
       nodes: nodes,
     );
+  }
+
+  /// What prepareConfig is told of a provider group's tunnel: the balancer
+  /// the core's selector moves among, and its members by their outbounds, so
+  /// the balancer stays while the selected server's name has no address.
+  /// Null without a group ([reserve] empty) or without a balancer.
+  static CatalogMap? preparedFailover(Object? compiled, Set<String> reserve) {
+    if (reserve.isEmpty || compiled is! Map) return null;
+    final balancer = compiled['balancer'], members = compiled['members'];
+    if (balancer is! String || members is! List) return null;
+    return {
+      'balancer': balancer,
+      'members': [
+        for (final member in members)
+          if (member is Map && member['tag'] is String) member['tag'],
+      ],
+    };
   }
 
   /// The core's failover status as the app reports it: by server, since an

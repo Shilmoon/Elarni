@@ -2017,6 +2017,107 @@ void main() {
 
   // A refused server takes no stored server's place (N-7): the feed is
   // applied again with it left out before pairing.
+  test('a provider reserve policy is kept by server, and its selected entry '
+      'follows a new one', () async {
+    CatalogMap server(String name) => {
+      'format': 'xrayProfile',
+      'name': name,
+      'config': {
+        'outbounds': [
+          {
+            'protocol': 'trojan',
+            'settings': {'address': '$name.example', 'port': 443},
+          },
+        ],
+      },
+    };
+    CatalogMap? policy = {
+      'primary': [0, 1],
+      'reserve': [2],
+    };
+    CatalogMap? selection;
+    final merges = <CatalogMap>[];
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
+        },
+        'importClientProfiles' => {
+          'profiles': [server('a'), server('b'), server('c')],
+          'provider': {'reserve': ?policy},
+        },
+        _ => throw StateError(method),
+      },
+      (operation, payload) {
+        if (operation == 'subscriptionMerge') merges.add(payload);
+        final reply = subscriptionDomain(operation, payload)!;
+        // The stand-in keeps every server, so positions stay as they came.
+        return {
+          ...reply,
+          'reserve': ?payload['reserve'],
+          'selection': ?selection,
+        };
+      },
+    );
+    catalog.putSource({
+      'id': 'feed',
+      'name': 'Feed',
+      'url': 'https://feed.example/sub',
+      'format': 'source',
+      'status': 'ready',
+      'nodes': <Object?>[],
+    });
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    final ids = [
+      for (final node in catalogList(catalog.source('feed')['nodes']))
+        node['id'],
+    ];
+    expect(merges.last['reserve'], policy);
+    expect(merges.last.containsKey('previousAnchor'), false);
+    expect(catalog.source('feed')['reserve'], {
+      'primary': [ids[0], ids[1]],
+      'reserve': [ids[2]],
+    });
+    // The provider names another entry, which the selected one follows.
+    catalog.data['selectedNodeId'] = ids[0];
+    selection = {
+      'action': 'anchor',
+      'candidates': [
+        {'position': 1},
+      ],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    expect(merges.last['previousAnchor'], ids[0]);
+    expect(catalog.selected, ids[1]);
+    // A refresh without a policy leaves the subscription without one.
+    policy = selection = null;
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    expect(catalog.source('feed').containsKey('reserve'), false);
+    expect(catalog.selected, ids[1]);
+    // The selected server is the entry again; the user hides its reserve,
+    // which ends the group. The next policy's entry does not move the
+    // selection, which is the user's own now.
+    policy = {
+      'primary': [1, 0],
+      'reserve': [2],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    catalog.deleteNode(ids[2]! as String);
+    expect(catalog.source('feed')['reserve'], {
+      'primary': [ids[1], ids[0]],
+      'reserve': [ids[2]],
+    });
+    policy = {
+      'primary': [0, 1],
+      'reserve': [2],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    expect(merges.last.containsKey('previousAnchor'), false);
+  });
+
   test('a refresh leaves out the servers the compiler refuses', () async {
     CatalogMap server(String name, String protocol) => {
       'format': 'xrayProfile',

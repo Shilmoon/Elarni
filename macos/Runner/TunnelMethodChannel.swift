@@ -845,7 +845,9 @@ final class TunnelMethodChannel {
               // A successful preferences read with no Elarni profile is a
               // known disconnected state. Actual query errors still propagate.
               catch RunnerTunnelError.notPrepared { state = "disconnected"; self.perAppUnresolvedNotified = nil }
-              let liveness = state == "connected" ? metrics?["liveness"] as? String : nil
+              var liveness = state == "connected" ? metrics?["liveness"] as? String : nil
+              if state == "connected", self.coreFailover?["reserveGroup"] as? Bool == true,
+                 self.coreFailover?["exhausted"] as? Bool == true { liveness = "exhausted" }
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull()])
@@ -1225,7 +1227,10 @@ final class TunnelMethodChannel {
     }
     guard let response = try await sendProviderMessage(Data("state".utf8), session: session),
           let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
-      coreFailover = nil
+      // No reply says nothing about a live group's recovery.
+      if coreFailover?["reserveGroup"] as? Bool != true || coreFailover?["exhausted"] as? Bool != true {
+        coreFailover = nil
+      }
       return [:]
     }
     coreFailover = object["state"] as? String == "connected" ? object["failover"] as? [String: Any] : nil
@@ -1259,7 +1264,9 @@ final class TunnelMethodChannel {
       // main thread at every poll; once per node, revision, session and running plan is enough.
       let revision = (try? store.configurationRevision(nodeID: node)) ?? ""
       let digest = object["configurationDigest"] as? String ?? ""
-      let session = "\(node) \(revision) \(instance):\(generation) \(digest)"
+      // A core on another of its servers (a provider's reserve) carries no session of the selected one.
+      let active = (object["failover"] as? [String: Any])?["active"] as? String ?? ""
+      let session = "\(node) \(revision) \(instance):\(generation) \(digest) \(active)"
       if session != recordedSession {
         recordedSessionMatched = false
         do {
@@ -1267,7 +1274,7 @@ final class TunnelMethodChannel {
           let plan = try makePlan(secretRef: store.outboundRef(nodeID: node), routingRevision: routing)
           let matched = !digest.isEmpty && digest == Self.planDigest(plan)
           recordedSessionMatched = matched
-          if matched {
+          if matched, try active.isEmpty || active == store.outboundRef(nodeID: node) {
             try store.recordSuccess(nodeID: node, revision: revision, session: "\(instance):\(generation)")
           }
           recordedSession = session
@@ -1717,6 +1724,25 @@ final class TunnelMethodChannel {
     }
   }
 
+  /// Whether the tunnel's saved plan, or the one its provider runs unsaved, has a provider's reserve group that
+  /// names one of `deletedNodeIDs`.
+  @MainActor
+  private func tunnelGroupHolds(_ deletedNodeIDs: Set<String>, store: SubscriptionStore) async throws -> Bool {
+    let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
+    guard !refs.isEmpty else { return false }
+    let saved: Data?
+    do {
+      let selected = try await loadManager()
+      saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    } catch RunnerTunnelError.notPrepared { saved = nil }
+    return [saved, corePlanUnsaved].compactMap { $0 }.contains {
+      let plan = try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+      guard let group = plan?["failover"] as? [String: Any],
+            (group["reserve"] as? [String])?.isEmpty == false else { return false }
+      return refs.contains(plan?["secretRef"] as? String ?? "") || !refs.isDisjoint(with: group["servers"] as? [String] ?? [])
+    }
+  }
+
   @MainActor
   private func reconcileDeleteCorePlan(store: SubscriptionStore, requirePerAppTargetSync: Bool) async throws {
     do { try await reconcileCorePlan(requirePerAppTargetSync: requirePerAppTargetSync) }
@@ -1734,18 +1760,21 @@ final class TunnelMethodChannel {
     let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
     let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedIDs)
     let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
+    // No recovery round offers a provider's reserve group its plan again (its recovery is off): the tunnel takes
+    // the plan without a hidden member with the hide, or the hide is undone.
+    let grouped = try await tunnelGroupHolds(deletedIDs, store: store)
     let snapshot: [String: Any]
-    if affected.isEmpty {
+    if affected.isEmpty && !grouped {
       snapshot = try store.deleteNodes(ids: ids)
       await reconcileCorePlanLater()
       return snapshot
     }
-    let requiresSync = try await runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
+    let requiresSync = try await grouped ? true : runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
     let previousStale = corePlanStale
     var savedSettings = false
     do {
       snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected) {
-        try self.settingsStore.save(rewrittenSettings); savedSettings = true
+        if !affected.isEmpty { try self.settingsStore.save(rewrittenSettings); savedSettings = true }
         try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresSync)
       }
     } catch {
@@ -1930,7 +1959,7 @@ final class TunnelMethodChannel {
               try await connect(automatic: automatic)
               try await waitForConnected()
             } else {
-              do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true) }
+              do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true, running: appliedPlan) }
               catch RunnerTunnelError.bridgeLost {
                 if !automatic || allowsAutomaticProviderRestart(current) {
                   try await fullRestartProvider(current, plan: previousPlan)
@@ -2081,7 +2110,7 @@ final class TunnelMethodChannel {
             try await connect(automatic: automatic)
             try await waitForConnected()
           } else {
-            do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true) }
+            do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true, running: plan) }
             catch RunnerTunnelError.bridgeLost {
               if !automatic || allowsAutomaticProviderRestart(current) {
                 // Rollback restores previously committed safe state even if the automatic budget is full.

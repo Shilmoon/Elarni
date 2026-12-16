@@ -21,6 +21,9 @@ protocol XrayCore: AnyObject, Sendable {
   /// Where the running core's selector stands, by server; nil for a core that has one server or
   /// could not take the others.
   func failover() async -> ProviderFailoverStatus?
+  /// Gives the running core the outbounds of missing members that have an address now (PreparedFailover.restoring);
+  /// it checks each before it moves traffic there.
+  func restoreFailover(_ outbounds: [Data], token: String) async throws
   /// Tells the running core its network moved, so it checks pooled connections and dials new ones on the
   /// current path. False when the core cannot take the signal.
   func socketPathChanged() async -> Bool
@@ -300,6 +303,46 @@ struct PreparedXray: Sendable {
   var failover: PreparedFailover? = nil
   /// Whether a per-app target server's hostname failed resolution and was closed to a blackhole outbound.
   var perAppTargetUnresolved: Bool = false
+  var addressesByTag: [String: Set<String>] = [:]
+  /// Standby outbounds in a provider group. Ordinary recovery can adopt a new entry without recompiling.
+  var standbyTags: Set<String> = []
+
+  /// A DNS refresh can move an address between the entry and a standby without changing their union.
+  func sameEndpointAddresses(as other: PreparedXray) -> Bool {
+    guard addresses.sorted() == other.addresses.sorted() else { return false }
+    if standbyTags.isEmpty && other.standbyTags.isEmpty { return true }
+    return standbyTags == other.standbyTags && addressesByTag == other.addressesByTag
+  }
+
+  /// The server addresses that leave the tunnel's routes. Under Strict (Include all networks) all of them, as recovery
+  /// always had it. Without it only a provider's reserve group has standby servers, and theirs stay in the routes: a
+  /// feed must not open a way around the tunnel to the addresses it names, and the extension reaches a server it is
+  /// not excluded for by its own sockets, as it does a Direct destination. An address the plan's own server or a
+  /// per-app target is reached by too stays out.
+  func routeExclusions(includeAllNetworks: Bool) -> [String] {
+    guard !includeAllNetworks, !standbyTags.isEmpty else { return addresses }
+    var standby: Set<String> = [], needed: Set<String> = []
+    for (tag, its) in addressesByTag {
+      if standbyTags.contains(tag) { standby.formUnion(its) } else { needed.formUnion(its) }
+    }
+    return addresses.filter { needed.contains($0) || !standby.contains($0) }
+  }
+
+  /// This core once it took `tags` back (PreparedFailover.restoring) with the addresses `next` found for them, running
+  /// `config`. Whose address each is stays known, for the routes of the next change.
+  func restoring(_ tags: [String], config: String, from next: PreparedXray) -> PreparedXray {
+    var byTag = addressesByTag
+    var updated = Set(addresses)
+    for tag in tags {
+      // A closed multi-peer outbound may have resolved only some of its addresses.
+      if let old = byTag[tag] { updated.subtract(old) }
+      byTag[tag] = next.addressesByTag[tag]
+    }
+    for owned in byTag.values { updated.formUnion(owned) }
+    return PreparedXray(config: config, addresses: updated.sorted(),
+                        memoryLimitBytes: memoryLimitBytes, failover: failover?.restored(tags),
+                        perAppTargetUnresolved: perAppTargetUnresolved, addressesByTag: byTag, standbyTags: standbyTags)
+  }
 
   private static let perAppOutboundTag = try! NSRegularExpression(pattern: "\\Aelarni[0-9]*-app-[0-9a-f]+(-[0-9]+)?\\z")
 
@@ -353,6 +396,12 @@ struct PreparedFailover: Sendable, Equatable {
   let targets: [String]
   let transfers: [String]
   let servers: [String: String]
+  /// A provider's reserve group's metered servers' outbounds (docs/PROVIDERS.md); empty without a group, or for one the
+  /// core cannot hold whole, whose reserve is then left out.
+  private(set) var reserve: [String] = []
+  /// The members of a reserve group whose names had no address: closed outbounds the core starts without, asks the
+  /// names of again (FailoverStatus.resolve), and takes back once they have one (`restoring`).
+  private(set) var missing: [String] = []
 
   /// `compiled` is compileProfile's "failover" for the servers it was given (`candidates`, each under its own rules,
   /// and `backups` under the tunnel's own: a member names its place in its list), `order` the order the plan tries
@@ -360,7 +409,7 @@ struct PreparedFailover: Sendable, Equatable {
   /// configuration once its addresses are resolved, where a server that has none is a closed
   /// outbound. Nil when there is nothing to move to, or no page to tell a server that answers by.
   init?(compiled: Any?, config: [String: Any], selected: String, backups: [String], candidates: [String] = [], order: [String] = [],
-        targets: [String], transfers: [String]) {
+        targets: [String], transfers: [String], reserve metered: [String] = [], excluded: Set<String> = []) {
     guard let compiled = compiled as? [String: Any], let balancer = compiled["balancer"] as? String,
           let named = compiled["members"] as? [[String: Any]],
           let outbounds = config["outbounds"] as? [[String: Any]],
@@ -368,16 +417,27 @@ struct PreparedFailover: Sendable, Equatable {
           balancers.contains(where: { $0["tag"] as? String == balancer }) else { return nil }
     let open = Set(outbounds.filter { $0["protocol"] as? String != "blackhole" }.compactMap { $0["tag"] as? String })
     var members: [String] = [], servers: [String: String] = [:]
+    // Every server the compiler took, resolved or not; the plan's own is the first.
+    var taken: Set<String> = [selected]
     for (index, member) in named.enumerated() {
       guard let tag = member["tag"] as? String else { return nil }
       if index == 0 {
-        // The plan's own server; the tunnel does not start without it.
-        guard open.contains(tag) else { return nil }
         servers[tag] = selected
-      } else if let server = Self.server(member, backups: backups, candidates: candidates), open.contains(tag), servers[tag] == nil {
+      } else if let server = Self.server(member, backups: backups, candidates: candidates), servers[tag] == nil {
+        taken.insert(server)
         servers[tag] = server
       } else { continue }
       members.append(tag)
+    }
+    // A provider's reserve group holds only whole: with a member the compiler left out, no metered server takes traffic.
+    // A whole group keeps a member whose name has no address for now, the plan's own too: the core starts on another.
+    let reserveTags = members.filter { servers[$0].map(metered.contains) == true }
+    let strict = !reserveTags.isEmpty && excluded.isDisjoint(with: members) && (order + metered).allSatisfy(taken.contains) && members.contains(where: open.contains)
+    if !strict {
+      // The plan's own server; the tunnel does not start without it.
+      guard let first = members.first, open.contains(first) else { return nil }
+      members.removeAll { !open.contains($0) || (!metered.isEmpty && servers[$0].map(metered.contains) == true) }
+      servers = servers.filter { members.contains($0.key) }
     }
     // The compiler names the backups under the tunnel's rules before the others; the core tries them in the plan's order.
     if !order.isEmpty {
@@ -391,6 +451,12 @@ struct PreparedFailover: Sendable, Equatable {
     guard members.count >= 2, !targets.isEmpty else { return nil }
     self.balancer = balancer
     self.members = members
+    if strict {
+      self.reserve = reserveTags
+      self.missing = members.filter { !open.contains($0) }
+    }
+    // A group is checked by the app's own pages, never edited ones.
+    let targets = strict ? ProviderLiveness.targets : targets
     self.targets = Array(targets.prefix(8))
     self.transfers = Array(transfers.prefix(8))
     self.servers = servers
@@ -415,9 +481,50 @@ struct PreparedFailover: Sendable, Equatable {
 
   /// The "failover" of the core's start request.
   var spec: [String: Any] {
-    var spec: [String: Any] = ["balancer": balancer, "members": members, "targets": targets.map { ["url": $0] }]
+    var spec: [String: Any] = ["balancer": balancer, "members": members,
+      "targets": targets.map { reserve.isEmpty ? ["url": $0] : ["url": $0, "expectedStatus": 204] as [String: Any] }]
     if !transfers.isEmpty { spec["transfers"] = transfers.map { ["url": $0] } }
+    if !reserve.isEmpty { spec["reserve"] = reserve }
+    if !missing.isEmpty { spec["missing"] = missing }
     return spec
+  }
+
+  /// What comes back to a running core of this request's missing members: their outbounds in `next`, the same plan
+  /// prepared again (with `nextFailover`, its request), that have an address there and name the same server. `config`
+  /// is `running` with them, what the core then runs, and `same` whether `next` differs from it in nothing else
+  /// beyond the balancers the missing members closed. Nil when none comes back.
+  func restoring(running: [String: Any], next: [String: Any], nextFailover: PreparedFailover?)
+      -> (tags: [String], outbounds: [[String: Any]], config: [String: Any], failover: PreparedFailover, same: Bool)? {
+    guard !missing.isEmpty, let nextFailover, nextFailover.balancer == balancer,
+          let ran = running["outbounds"] as? [[String: Any]], let coming = next["outbounds"] as? [[String: Any]] else { return nil }
+    let byTag = Dictionary(coming.compactMap { outbound in (outbound["tag"] as? String).map { ($0, outbound) } },
+                           uniquingKeysWith: { first, _ in first })
+    let tags = missing.filter { tag in
+      guard let outbound = byTag[tag], outbound["protocol"] as? String != "blackhole",
+            let server = servers[tag], nextFailover.servers[tag] == server else { return false }
+      return true
+    }
+    guard !tags.isEmpty else { return nil }
+    var config = running
+    config["outbounds"] = ran.map { outbound in (outbound["tag"] as? String).flatMap { tags.contains($0) ? byTag[$0] : nil } ?? outbound }
+    // What does not depend on the missing members' addresses.
+    func rest(_ config: [String: Any]) -> NSDictionary {
+      var config = config
+      config["outbounds"] = (config["outbounds"] as? [[String: Any]])?.filter { ($0["tag"] as? String).map(missing.contains) != true }
+      if var routing = config["routing"] as? [String: Any] {
+        routing["balancers"] = nil
+        config["routing"] = routing
+      }
+      return config as NSDictionary
+    }
+    return (tags, tags.compactMap { byTag[$0] }, config, restored(tags), rest(running) == rest(next))
+  }
+
+  /// This request once the core took `tags` back.
+  func restored(_ tags: [String]) -> PreparedFailover {
+    var next = self
+    next.missing.removeAll(where: tags.contains)
+    return next
   }
 
   /// The selector's status (libXray's FailoverStatus) by server; nil for one that names none of
@@ -429,7 +536,8 @@ struct PreparedFailover: Sendable, Equatable {
       return .init(server: server, state: member["state"] as? String ?? "", reason: member["reason"] as? String)
     }
     return ProviderFailoverStatus(active: active, switches: (core["switches"] as? NSNumber)?.intValue ?? 0,
-      exhausted: core["exhausted"] as? Bool == true, members: members)
+      exhausted: core["exhausted"] as? Bool == true, members: members, resolve: (core["resolve"] as? NSNumber)?.uint64Value ?? 0,
+      restoreToken: core["restoreToken"] as? String)
   }
 }
 
@@ -447,6 +555,12 @@ struct ProviderFailoverStatus: Sendable, Equatable {
   /// No server answers: the traffic stays where it is, and the app's own recovery takes over.
   let exhausted: Bool
   let members: [Member]
+  /// How many times the core asked for its missing members' names again (PreparedFailover.missing).
+  var resolve: UInt64 = 0
+  var restoreToken: String? = nil
+
+  /// A member of a reserve group runs without an address for now.
+  var missing: Bool { members.contains { $0.state == "missing" } }
 
   /// No server answers and the one in use hangs its transfers: what the provider's own transfer
   /// check, which does not run beside the selector's, reports as a confirmed stall.
@@ -694,6 +808,9 @@ struct ProviderPathTracker {
 
   /// Captures the current path right before starting a core or telling it `socketPathChanged()`.
   func token() -> Token { Token(signature: latest?.signature, version: version) }
+
+  /// Whether the path is still `token`'s and the core was told of it: what was looked up on it may reach the core.
+  func holds(_ token: Token) -> Bool { !moved && self.token() == token }
 
   /// Records that the core now knows `token`; leaves `moved` set if another change arrived since.
   mutating func noteCore(_ token: Token) {

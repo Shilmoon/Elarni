@@ -32,6 +32,27 @@ struct AutomationConfiguration: Codable, Equatable {
   /// Allowed servers labelled as entering through Russia; absent from older saves.
   var russianEntryNodeIDs: [String]?
 
+  /// The app's own pages a provider's reserve group is checked by (docs/PROVIDERS.md): HTTPS, answering 204, as the
+  /// failover defaults are on every platform. A group never uses edited or provider-supplied pages.
+  static let builtInTargets = [
+    Target(id: "gstatic", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: ""),
+    Target(id: "cloudflare", url: "https://cp.cloudflare.com/generate_204", expectedStatus: 204, expectedBody: "")]
+
+  /// What the core's failover is built from: `saved` while the user's recovery is on; else the provider's reserve
+  /// `group` whose automatic entry the tunnel runs on (SubscriptionStore.providerGroup), checked by the app's own pages;
+  /// else `saved`, which asks for none. The saved configuration is never changed. `reserve` names the metered servers.
+  static func core(_ saved: AutomationConfiguration, group: (subscriptionID: String, primary: [String], reserve: [String])?)
+    -> (configuration: AutomationConfiguration, reserve: [String]) {
+    guard !saved.enabled, let group else { return (saved, []) }
+    var configuration = AutomationConfiguration()
+    configuration.enabled = true
+    configuration.policy = .orderedFallback
+    configuration.subscriptionID = group.subscriptionID
+    configuration.nodeIDs = group.primary + group.reserve
+    configuration.targets = builtInTargets
+    return (configuration, group.reserve)
+  }
+
   /// Public bodies of at least 128 KB that the transfer check fetches from the server a failover or
   /// "lowest latency" round is about to switch to, as the provider's `ProviderTransferCheck` does for
   /// the running one; tests point them at a fixture.
@@ -184,6 +205,19 @@ struct AutomationPolicy {
   /// How long a probe of `samples` requests may take: its warm-up and each sample keep `timeout` seconds
   /// each, as separate probes did.
   static func probeSeconds(timeout: Int, samples: Int) -> Double { Double(timeout * (max(samples, 0) + 1)) }
+  /// How long the provider takes at most to start or switch to the plan whose bytes are `plan` (TunnelPlan.startSeconds):
+  /// a provider's reserve group waits for its core's verdict.
+  static func startSeconds(plan: Data?) -> Double {
+    guard let plan, let object = (try? JSONSerialization.jsonObject(with: plan)) as? [String: Any],
+          let reserve = (object["failover"] as? [String: Any])?["reserve"] as? [Any], !reserve.isEmpty else { return 15 }
+    return 90
+  }
+  /// How long the provider takes at most to switch to `plan` from `retained`, the plan that runs, which a failed
+  /// switch starts again (TunnelPlan.switchSeconds): both starts when either is a reserve group's.
+  static func switchSeconds(plan: Data?, retained: Data?) -> Double {
+    let next = startSeconds(plan: plan), back = startSeconds(plan: retained)
+    return next == 15 && back == 15 ? 15 : next + (retained == nil ? 0 : back)
+  }
   /// Whether a probe of `timeout` and `samples` still fits before `deadline` at `now`.
   static func probeFits(now: Double, deadline: Double?, timeout: Int, samples: Int) -> Bool {
     deadline.map { now + probeSeconds(timeout: timeout, samples: samples) < $0 } ?? true

@@ -573,7 +573,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   String? _healthNodeId;
   DateTime? _healthAt;
   // Whether the connected server passes traffic: ok, noTraffic, stalled (small
-  // probes pass, longer transfers are cut off) or null.
+  // probes pass, longer transfers are cut off), exhausted or null.
   String? _liveness;
   DateTime? _noTrafficAt;
   // The saved local proxy login, shown in Settings on request.
@@ -810,7 +810,9 @@ class _ElarniHomeState extends State<ElarniHome> {
   void _sendTrayStatus() {
     if (!mounted) return;
     widget.desktop.status(
-      _noTraffic
+      _groupExhausted
+          ? 'failed'
+          : _noTraffic
           ? 'connected, no traffic'
           : _stalled
           ? 'connected, transfers cut off'

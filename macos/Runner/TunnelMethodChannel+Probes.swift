@@ -54,8 +54,11 @@ extension TunnelMethodChannel {
       try Task.checkCancellation()
       if current?.connection.status == .connected &&
           (pingProtocol == "activeProxy" || settingsStore.current.includeAllNetworks) {
-        // The tunnel carries only the selected server's path.
-        guard store.selectedNodeID() == nodeID else { throw RunnerTunnelError.disconnectToTest }
+        guard let entry = store.selectedNodeID() else { throw RunnerTunnelError.disconnectToTest }
+        if nodeID != entry {
+          guard let group = store.providerGroup(nodeID: entry),
+                group.primary.contains(nodeID) || group.reserve.contains(nodeID) else { throw RunnerTunnelError.disconnectToTest }
+        }
         guard commands.intent == .connected else { throw RunnerTunnelError.pingFailure }
         let subscriptionID = try store.subscriptionID(nodeID: nodeID)
         let started = automationNow()
@@ -72,16 +75,17 @@ extension TunnelMethodChannel {
         }
         try requireProbePolicy(subscriptionID: subscriptionID)
         let reference = try store.outboundRef(nodeID: nodeID)
+        let anchor = try store.outboundRef(nodeID: entry)
         let settings = settingsStore.current
-        let plan = try makePlan(secretRef: reference,
+        let plan = try makePlan(secretRef: anchor,
           routingRevision: store.routing.runtimeRevision(subscriptionID: subscriptionID))
         func requireContext() throws {
           try Task.checkCancellation()
           guard commands.intent == .connected, commands.revision == intentRevision,
-                store.selectedNodeID() == nodeID, settingsStore.current == settings,
+                store.selectedNodeID() == entry, try store.outboundRef(nodeID: entry) == anchor, settingsStore.current == settings,
                 try store.subscriptionID(nodeID: nodeID) == subscriptionID,
                 try store.outboundRef(nodeID: nodeID) == reference,
-                try makePlan(secretRef: reference,
+                try makePlan(secretRef: anchor,
                   routingRevision: store.routing.runtimeRevision(subscriptionID: subscriptionID)) == plan else {
             throw AutomationFailure.staleContext
           }
@@ -100,6 +104,12 @@ extension TunnelMethodChannel {
               let generation = before["generation"] as? UInt64,
               let instance = before["instanceID"] as? String, !instance.isEmpty else {
           throw AutomationFailure.providerFailure
+        }
+        // A core on another of its servers (a provider's reserve, or a move not followed yet) carries the check there.
+        let runtime = before["failover"] as? [String: Any]
+        guard nodeID == entry || (runtime?["reserveGroup"] as? Bool == true && runtime?["active"] as? String == reference),
+              AutomationPolicy.coreOn(runtime, server: reference) else {
+          throw RunnerTunnelError.disconnectToTest
         }
         diagnostic.outcomes[.providerBridge] = .passed
         // A Runner-owned SOCKS probe is itself captured by full-tunnel policy.
@@ -127,7 +137,10 @@ extension TunnelMethodChannel {
                 after["state"] as? String == "connected",
                 after["bridgeLost"] as? Bool != true,
                 after["resourceRecoveryRequired"] as? Bool != true,
-                after["configurationDigest"] as? String == before["configurationDigest"] as? String else {
+                after["configurationDigest"] as? String == before["configurationDigest"] as? String,
+                runtime?["instance"] as? String == (after["failover"] as? [String: Any])?["instance"] as? String,
+                runtime?["switches"] as? Int == (after["failover"] as? [String: Any])?["switches"] as? Int,
+                AutomationPolicy.coreOn(after["failover"] as? [String: Any], server: reference) else {
             throw AutomationFailure.staleContext
           }
           diagnostic.outcomes[.providerBridge] = .passed

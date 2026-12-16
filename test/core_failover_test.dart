@@ -777,4 +777,183 @@ void main() {
     );
     expect(DesktopAutomation.coreStatus({'active': 7}, nodes), null);
   });
+
+  // A provider's reserve group (docs/PROVIDERS.md): its automatic entry runs the
+  // core's selector over the group, while the user's own recovery stays off.
+  group('a provider reserve group', () {
+    const builtIn = [
+      {
+        'id': 'gstatic',
+        'url': 'https://www.gstatic.com/generate_204',
+        'expectedStatus': 204,
+        'expectedBody': '',
+      },
+    ];
+    DesktopCatalog provider(
+      String? selected, {
+      CatalogMap? automation,
+      List<String> shown = const ['a', 'b', 'c', 'd'],
+    }) => DesktopCatalog(
+      {
+        'selectedNodeId': selected,
+        'automation': ?automation,
+        'subscriptions': [
+          {
+            'id': 'provider',
+            'nodes': [
+              for (final id in shown) {'id': id, 'format': 'xrayProfile'},
+            ],
+            'reserve': {
+              'primary': ['a', 'b'],
+              'reserve': ['d'],
+            },
+          },
+        ],
+      },
+      (_, _) async => {},
+      (_, _) => {},
+    );
+
+    test('runs only on the selected automatic entry', () {
+      final config = DesktopAutomation.coreConfig(provider('a'), builtIn);
+      expect(config['enabled'], true);
+      expect(config['nodeIDs'], ['a', 'b', 'd']);
+      expect(config['reserveNodeIDs'], ['d']);
+      expect(config['targets'], builtIn);
+      expect(DesktopAutomation.coreBackups(config, provider('a')), ['b', 'd']);
+      // Another server of the group, picked by hand, connects as it is.
+      expect(DesktopAutomation.providerGroup(provider('b')), null);
+      expect(
+        DesktopAutomation.coreBackups(
+          DesktopAutomation.coreConfig(provider('d'), builtIn),
+          provider('d'),
+        ),
+        isEmpty,
+      );
+      // The saved recovery is never turned on.
+      expect(provider('a').data.containsKey('automation'), false);
+    });
+
+    test('gives way to the user\'s own recovery, and ends with a member', () {
+      final own = automation(['a', 'c']);
+      expect(
+        DesktopAutomation.coreConfig(provider('a', automation: own), builtIn),
+        own,
+      );
+      // A fixed recovery the user turned on wins too.
+      expect(
+        DesktopAutomation.providerGroup(
+          provider('a', automation: automation(['a'], policy: 'fixed')),
+        ),
+        null,
+      );
+      // A member the user hid or deleted ends the group.
+      expect(
+        DesktopAutomation.providerGroup(provider('a', shown: ['a', 'b', 'c'])),
+        null,
+      );
+    });
+
+    test('names the reserve outbounds and the strict pages to the core', () {
+      final made = DesktopAutomation.corePlan(
+        prepared: prepared(),
+        compiled: compiled,
+        selected: 'a',
+        backups: const ['b', 'c', 'd'],
+        targets: targets,
+        transfers: transfers,
+        reserve: const {'d'},
+        group: const ['b', 'd'],
+      )!;
+      expect(made.spec['reserve'], ['elarni-failover-00000000000000d3']);
+      expect(made.spec['targets'], [
+        {'url': 'https://one.test/generate_204', 'expectedStatus': 204},
+        {'url': 'https://two.test/generate_204', 'expectedStatus': 204},
+      ]);
+      // A member the compiler left out ends the reserve: the ordinary servers
+      // carry on without it.
+      final left = DesktopAutomation.corePlan(
+        prepared: prepared(),
+        compiled: compiled,
+        selected: 'a',
+        backups: const ['b', 'c', 'd'],
+        targets: targets,
+        transfers: transfers,
+        reserve: const {'d'},
+        group: const ['b', 'c', 'd', 'e'],
+      )!;
+      expect(left.spec.containsKey('reserve'), false);
+      expect(left.spec['members'], [
+        'proxy',
+        'elarni-failover-00000000000000b1',
+      ]);
+      expect(left.spec['targets'], [
+        {'url': 'https://one.test/generate_204'},
+        {'url': 'https://two.test/generate_204'},
+      ]);
+    });
+
+    // A name that had no address now is not a member the group lost: the core
+    // keeps it as missing, starts on another and asks for it again.
+    test('keeps members whose names had no address, the selected one too', () {
+      ({CatalogMap spec, Map<String, String> nodes})? made(
+        Set<String> closed,
+      ) => DesktopAutomation.corePlan(
+        prepared: prepared(closed: closed),
+        compiled: compiled,
+        selected: 'a',
+        backups: const ['b', 'c', 'd'],
+        targets: targets,
+        transfers: transfers,
+        reserve: const {'d'},
+        group: const ['b', 'd'],
+      );
+      const b = 'elarni-failover-00000000000000b1',
+          d = 'elarni-failover-00000000000000d3';
+      final anchor = made({'proxy'})!;
+      expect(anchor.spec['members'], ['proxy', b, d]);
+      expect(anchor.spec['missing'], ['proxy']);
+      expect(anchor.spec['reserve'], [d]);
+      expect(anchor.nodes, {'proxy': 'a', b: 'b', d: 'd'});
+      final ordinary = made({'proxy', b})!;
+      expect(ordinary.spec['missing'], ['proxy', b]);
+      expect(ordinary.spec['reserve'], [d]);
+      expect(made({d})!.spec['missing'], [d]);
+      expect(made({'proxy', b, d}), null);
+      // Without a group the selected server's own outbound is still needed.
+      expect(plan(config: prepared(closed: {'proxy'})), null);
+      expect(DesktopAutomation.preparedFailover(compiled, const {'d'}), {
+        'balancer': 'elarni-failover',
+        'members': ['proxy', b, d],
+      });
+      expect(DesktopAutomation.preparedFailover(compiled, const {}), null);
+    });
+
+    // A member that cannot have an address on any network ends the group, but
+    // its reserve stays the provider's metered server: no ordinary failover
+    // takes it.
+    test('keeps the reserve out once the group is no longer whole', () {
+      const b = 'elarni-failover-00000000000000b1';
+      ({CatalogMap spec, Map<String, String> nodes})? made(
+        Set<String> closed,
+      ) => DesktopAutomation.corePlan(
+        prepared: prepared(closed: closed),
+        compiled: compiled,
+        selected: 'a',
+        backups: const ['b', 'c', 'd'],
+        targets: targets,
+        transfers: transfers,
+        reserve: const {'d'},
+        group: const ['b', 'd'],
+        whole: false,
+      );
+      final left = made({})!;
+      expect(left.spec['members'], ['proxy', b]);
+      expect(left.nodes.values, isNot(contains('d')));
+      expect(left.spec.containsKey('reserve'), false);
+      // Without the other primary only the metered server is left.
+      expect(made({b}), null);
+      expect(made({'proxy'}), null);
+    });
+  });
 }

@@ -506,7 +506,7 @@ struct HomeView: View {
               Text("Connected, but this server’s network cuts transfers off. Pages will not load; choose another server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            if let selected = model.selected {
+            if let selected = model.runningNode {
               Button { withAnimation(reduceMotion ? nil : .default) { scroll.scrollTo("servers", anchor: .top) } } label: {
                 Text(selected.name).font(.title2.bold()).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).foregroundStyle(AppPalette.text)
                   .frame(minHeight: 44)
@@ -868,7 +868,7 @@ struct ServerDetailView: View {
     } message: { Text("Leave the name empty to use the provider’s name.") }
     // A provider's server is hidden, so that its refresh keeps it out.
     .confirmationDialog(local ? String(localized: "Delete this server?") : String(localized: "Hide this server?"), isPresented: $deleting, titleVisibility: .visible) {
-      Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { if let node = model.nodes.first(where: { $0.id == nodeID }) { model.launch { try model.deleteNode(node); dismiss() } } }
+      Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { if let node = model.nodes.first(where: { $0.id == nodeID }) { model.launch { try await model.deleteNode(node); dismiss() } } }
     } message: {
       let name = model.nodes.first { $0.id == nodeID }?.name ?? String(localized: "This server")
       Text(local ? String(localized: "Delete \(name)?") : String(localized: "\(name) stays hidden after refreshes. Show it again from Hidden servers."))

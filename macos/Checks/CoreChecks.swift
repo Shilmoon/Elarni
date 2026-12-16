@@ -133,6 +133,7 @@ private final class LostCore: XrayCore, @unchecked Sendable {
   func passesTraffic(url: String, timeout: Int) async -> Bool { false }
   func transfer(url: String, timeout: Int, idleMs: Int?) async -> String { "inconclusive" }
   func failover() async -> ProviderFailoverStatus? { nil }
+  func restoreFailover(_ outbounds: [Data], token: String) async throws {}
   func socketPathChanged() async -> Bool { false }
   func moveOpenedConnections(shouldRun: @escaping @Sendable () -> Bool) async {}
   #if DEBUG
@@ -417,7 +418,7 @@ struct CoreChecks {
       }
       try expect(launched, "monitor launch")
       await firstPollDone.wait()
-      await runtime.pauseMonitor(generation)
+      await runtime.pauseMonitor(generation) {}
       try expect(core.stops.snapshot.isEmpty && protectedCallbacks.snapshot == 0 && lifecycle.state == .switching(generation),
                  "committed switch pause let monitor stop core or fire callback")
     }
@@ -746,6 +747,34 @@ struct CoreChecks {
       try expect(valid.failover?.servers == ["fixture.backup"] && valid.failover?.targets == ["https://probe.invalid/"],
         "failover servers decoded")
       try expect(try plan().failover == nil, "a plan without failover servers")
+      let grouped = try plan(base.merging(["failover": failover.merging(["reserve": ["fixture.backup"]]) { $1 }]) { $1 })
+      try grouped.validate()
+      try expect(grouped.failover?.reserve == ["fixture.backup"] && valid.failover?.reserve == nil, "a reserve group decoded")
+      // A group's start waits for the core's verdict (62 s in libXray's failoverVerdictBudget) after its lookups: the
+      // provider's switch and the app's wait for it are longer, and the same in both.
+      try expect(grouped.startSeconds == 90 && valid.startSeconds == 15 && (try plan()).startSeconds == 15,
+        "a plan's start bound: \(grouped.startSeconds), \(valid.startSeconds)")
+      try expect(AutomationPolicy.startSeconds(plan: try JSONEncoder().encode(grouped)) == 90 &&
+        AutomationPolicy.startSeconds(plan: try JSONEncoder().encode(valid)) == 15 && AutomationPolicy.startSeconds(plan: nil) == 15 &&
+        AutomationPolicy.startSeconds(plan: Data("{".utf8)) == 15, "the app's wait for a start")
+      // A failed switch starts the plan that ran again: with a group on either side the bound holds both starts,
+      // between ordinary plans it stays as it was. The app waits as long as the provider.
+      let bounds = [(valid, grouped, 105), (grouped, valid, 105), (grouped, grouped, 180), (valid, valid, 15)]
+      for (next, running, seconds) in bounds {
+        try expect(next.switchSeconds(from: running) == seconds &&
+          AutomationPolicy.switchSeconds(plan: try JSONEncoder().encode(next), retained: try JSONEncoder().encode(running)) == Double(seconds),
+          "a switch's bound: \(next.switchSeconds(from: running)) for \(seconds)")
+      }
+      try expect(grouped.switchSeconds(from: nil) == 90 && AutomationPolicy.switchSeconds(plan: nil, retained: nil) == 15,
+        "a switch with no plan that ran")
+      // A refresh that only moves a server between the tiers is another plan for the running tunnel (the iPhone's
+      // synchronize, the Mac's applyRefreshPlan).
+      func tiers(_ reserve: [String]) throws -> Data {
+        try JSONEncoder().encode(try plan(base.merging(["failover": failover.merging(
+          ["servers": ["fixture.backup", "fixture.r"], "reserve": reserve]) { $1 }]) { $1 }))
+      }
+      try expect(!TunnelPlan.sameEffectivePlan(try tiers(["fixture.r"]), try tiers(["fixture.backup"])) &&
+        TunnelPlan.sameEffectivePlan(try tiers(["fixture.r"]), try tiers(["fixture.r"])), "a policy-only change was the same plan")
       try rejects { try plan(["failover": failover]).validate() }
       for changes: [String: Any] in [["outboundFormat": "xrayOutbound"], ["backend": "xrayTun"]] {
         try rejects { try plan(base.merging(changes) { $1 }).validate() }
@@ -754,6 +783,8 @@ struct CoreChecks {
         ["servers": [String]()], ["servers": ["fixture.auth"]], ["servers": ["one", "one"]], ["servers": ["../secret"]],
         ["servers": (0..<17).map { "server\($0)" }], ["targets": [String]()], ["targets": ["ftp://probe.invalid/"]],
         ["targets": ["probe"]], ["targets": (0..<9).map { "https://probe.invalid/\($0)" }],
+        ["reserve": [String]()], ["reserve": ["fixture.other"]], ["reserve": ["fixture.backup", "fixture.backup"]],
+        ["reserve": ["fixture.r1", "fixture.r2", "fixture.r3"], "servers": ["fixture.backup", "fixture.r1", "fixture.r2", "fixture.r3"]],
       ] {
         try rejects { try plan(["outboundFormat": "xrayProfile", "failover": failover.merging(bad) { $1 }]).validate() }
       }
@@ -826,6 +857,22 @@ struct CoreChecks {
         AutomationPolicy.standIns(["s2", "s3"], kept: ["s9"], limit: 16) == ["s2", "s3"], "places that are free")
     }
 
+    try check("a provider's reserve group runs the core's selector only while the user's recovery is off") {
+      var saved = AutomationConfiguration()
+      saved.nodeIDs = ["mine"]
+      let group = (subscriptionID: "sub", primary: ["a", "b"], reserve: ["r"])
+      let derived = AutomationConfiguration.core(saved, group: group)
+      try expect(derived.configuration.enabled && derived.configuration.policy == .orderedFallback &&
+        derived.configuration.subscriptionID == "sub" && derived.configuration.nodeIDs == ["a", "b", "r"] &&
+        derived.configuration.targets.map(\.url) == ProviderLiveness.targets &&
+        derived.configuration.targets.allSatisfy { $0.expectedStatus == 204 } && derived.reserve == ["r"], "the group's failover")
+      try expect(AutomationConfiguration.core(saved, group: nil).configuration == saved, "no group")
+      saved.enabled = true
+      saved.policy = .fixed
+      let mine = AutomationConfiguration.core(saved, group: group)
+      try expect(mine.configuration == saved && mine.reserve.isEmpty, "the user's own recovery, even fixed, gave way to a group")
+    }
+
     try check("recovery leaves a failed server to a core that still has one to move to") {
       try expect(!AutomationPolicy.coreSelects(nil), "a core without servers to move to")
       try expect(AutomationPolicy.coreSelects(["active": "a", "exhausted": false]), "a core with a server left")
@@ -848,6 +895,9 @@ struct CoreChecks {
         .adopts(running)), "other probe pages were adopted")
       try expect(!(try plan(["secretRef": "b"]).adopts(running)), "a plan without failover servers was adopted")
       try expect(!(try tunnel("b", ["a", "c"]).adopts(try plan(["secretRef": "a"]))), "a tunnel without failover servers gave its core away")
+      let group: [String: Any] = ["failover": ["servers": ["b", "c"], "targets": ["https://probe.invalid/"], "reserve": ["c"]]]
+      try expect(!(try tunnel("b", ["a", "c"], ["failover": ["servers": ["a", "c"], "targets": ["https://probe.invalid/"], "reserve": ["c"]]])
+        .adopts(try tunnel("a", ["b", "c"], group))), "a provider's reserve group was adopted")
       // Each routing profile downloads its own copy of the geofiles: two profiles that say the same differ in it alone.
       func ruled(_ own: String, _ backups: [String], assets: String?, rules: Character = "a") throws -> TunnelPlan {
         let digest = String(repeating: rules, count: 64)
@@ -1042,6 +1092,131 @@ struct CoreChecks {
       let spent = all.status(["active": "proxy", "switches": 0, "exhausted": true, "members": [
         ["tag": "proxy", "state": "active", "reason": "stalled"], ["tag": "elarni-failover-1", "state": "failed", "reason": "probe"]]])
       try expect(spent?.exhausted == true && spent?.stalled == true, "an exhausted selector on a stalled server")
+    }
+
+    try check("a provider's reserve group reaches the core only whole, checked strictly by the app's own pages") {
+      let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
+        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]]
+      func config(closed: Set<String> = []) -> [String: Any] {
+        ["routing": ["balancers": [["tag": "elarni-failover"]]],
+         "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map {
+           ["tag": $0, "protocol": closed.contains($0) ? "blackhole" : "vless"]
+         }]
+      }
+      func make(_ config: [String: Any], order: [String] = ["ref.b", "ref.r"], compiled: Any? = compiled, excluded: Set<String> = []) -> PreparedFailover? {
+        PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: ["ref.b", "ref.r"], order: order,
+          targets: ["https://edited.invalid/"], transfers: ["https://big.invalid/"], reserve: ["ref.r"], excluded: excluded)
+      }
+      guard let whole = make(config()) else { throw Failure(message: "no failover request for a reserve group") }
+      try expect(whole.reserve == ["elarni-failover-2"] && whole.spec as NSDictionary == ["balancer": "elarni-failover",
+        "members": ["proxy", "elarni-failover-1", "elarni-failover-2"], "reserve": ["elarni-failover-2"],
+        "targets": ProviderLiveness.targets.map { ["url": $0, "expectedStatus": 204] },
+        "transfers": [["url": "https://big.invalid/"]]] as NSDictionary, "the group's request: \(whole.spec)")
+      try expect(whole.missing.isEmpty, "a whole group named a member without an address")
+      // A member whose name has no address for now stays in the group, and the core is told it is missing: it starts
+      // on another, and asks for the name again.
+      let unresolved = make(config(closed: ["elarni-failover-1"]))
+      try expect(unresolved?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] && unresolved?.reserve == ["elarni-failover-2"] &&
+        unresolved?.missing == ["elarni-failover-1"] && (unresolved?.spec["missing"] as? [String]) == ["elarni-failover-1"],
+        "an unresolved primary: \(String(describing: unresolved?.spec))")
+      try expect(make(config(closed: ["elarni-failover-1"]), excluded: ["elarni-failover-1"]) == nil,
+        "an intentionally blocked primary must not enable the reserve")
+      // The plan's own server too: the group does not fall apart for its entry's lookup.
+      let entry = make(config(closed: ["proxy"]))
+      try expect(entry?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] && entry?.missing == ["proxy"] &&
+        entry?.reserve == ["elarni-failover-2"], "an unresolved entry: \(String(describing: entry?.spec))")
+      // Every primary, while the reserve answers: the core starts on the reserve.
+      let primaries = make(config(closed: ["proxy", "elarni-failover-1"]))
+      try expect(primaries?.missing == ["proxy", "elarni-failover-1"] && primaries?.members.count == 3,
+        "no primary has an address: \(String(describing: primaries?.spec))")
+      try expect(make(config(closed: ["proxy", "elarni-failover-1", "elarni-failover-2"])) == nil, "a group with no address at all")
+      // A primary the compiler did not take (no budget, unreadable rules) drops the reserve, and the pages stay the plan's.
+      let partial: [String: Any] = ["balancer": "elarni-failover", "members": [
+        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 1]]]
+      let cut = make(["routing": ["balancers": [["tag": "elarni-failover"]]],
+        "outbounds": ["proxy", "elarni-failover-1"].map { ["tag": $0, "protocol": "vless"] }], compiled: partial)
+      try expect(cut == nil, "a group cut to its reserve gave the core a metered server: \(String(describing: cut?.spec))")
+      let threeCompiled: [String: Any] = ["balancer": "elarni-failover", "members": [
+        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]]
+      let short = PreparedFailover(compiled: threeCompiled, config: config(), selected: "ref.a", backups: ["ref.b", "ref.c"],
+        order: ["ref.b", "ref.c", "ref.d", "ref.r"], targets: ["https://edited.invalid/"], transfers: [], reserve: ["ref.r"])
+      try expect(short?.reserve == [] && short?.members == ["proxy", "elarni-failover-1", "elarni-failover-2"] &&
+        (short?.spec["targets"] as? [[String: String]]) == [["url": "https://edited.invalid/"]] && short?.spec["reserve"] == nil,
+        "a group with a member left out: \(String(describing: short?.spec))")
+      // Without a group, nothing changes.
+      let plain = PreparedFailover(compiled: compiled, config: config(), selected: "ref.a", backups: ["ref.b", "ref.r"],
+        targets: ["https://edited.invalid/"], transfers: [])
+      try expect(plain?.reserve == [] && plain?.spec["reserve"] == nil, "a plain failover named a reserve")
+      // Nor for a server without an address there: it is left out, and the plan's own must have one.
+      func plainMake(_ closed: Set<String>) -> PreparedFailover? {
+        PreparedFailover(compiled: compiled, config: config(closed: closed), selected: "ref.a", backups: ["ref.b", "ref.r"],
+          targets: ["https://edited.invalid/"], transfers: [])
+      }
+      try expect(plainMake(["elarni-failover-1"])?.members == ["proxy", "elarni-failover-2"] &&
+        plainMake(["elarni-failover-1"])?.missing == [] && plainMake(["elarni-failover-1"])?.spec["missing"] == nil &&
+        plainMake(["proxy"]) == nil, "a plain failover kept a server without an address")
+      // A group cut short keeps the old rule too.
+      let shortClosed = PreparedFailover(compiled: compiled, config: config(closed: ["proxy"]), selected: "ref.a", backups: ["ref.b", "ref.r"],
+        order: ["ref.b", "ref.c", "ref.r"], targets: ["https://edited.invalid/"], transfers: [], reserve: ["ref.r"])
+      try expect(shortClosed == nil, "a group cut short started without its entry's address")
+    }
+
+    try check("a reserve group's member that has an address again comes back to the running core, by its own server only") {
+      let compiled: [String: Any] = ["balancer": "elarni-failover", "members": [
+        ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]]
+      func config(closed: Set<String> = [], address: String = "192.0.2.1", entry: String = "192.0.2.10") -> [String: Any] {
+        ["routing": ["balancers": [["tag": "elarni-failover", "selector": closed.contains("proxy") ? [] : ["elarni-exact:proxy"]]],
+                     "rules": [["type": "field", "balancerTag": "elarni-failover"]]],
+         "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map { tag -> [String: Any] in
+           closed.contains(tag) ? ["tag": tag, "protocol": "blackhole"] :
+             ["tag": tag, "protocol": "vless", "settings": ["address": tag == "proxy" ? entry : address]]
+         } + [["tag": "direct", "protocol": "freedom"]]]
+      }
+      func make(_ config: [String: Any], backups: [String] = ["ref.b", "ref.r"]) -> PreparedFailover? {
+        PreparedFailover(compiled: compiled, config: config, selected: "ref.a", backups: backups, order: ["ref.b", "ref.r"],
+          targets: ["https://edited.invalid/"], transfers: [], reserve: ["ref.r"])
+      }
+      let running = config(closed: ["proxy", "elarni-failover-1"])
+      guard let failover = make(running) else { throw Failure(message: "no group without addresses") }
+      // The entry has an address again: its outbound goes to the core, and the rest is the configuration that runs.
+      let next = config(closed: ["elarni-failover-1"])
+      guard let back = failover.restoring(running: running, next: next, nextFailover: make(next)) else {
+        throw Failure(message: "the entry did not come back")
+      }
+      try expect(back.tags == ["proxy"] && back.outbounds.count == 1 && (back.outbounds[0] as NSDictionary) ==
+        ((next["outbounds"] as! [[String: Any]])[0] as NSDictionary) && back.same, "what comes back: \(back.tags), \(back.same)")
+      try expect(back.failover.missing == ["elarni-failover-1"] && back.failover.members == failover.members &&
+        back.failover.reserve == failover.reserve && back.failover.spec["missing"] as? [String] == ["elarni-failover-1"],
+        "the core's request after: \(back.failover.spec)")
+      let outbounds = back.config["outbounds"] as! [[String: Any]]
+      try expect((outbounds[0] as NSDictionary) == ((next["outbounds"] as! [[String: Any]])[0] as NSDictionary) &&
+        outbounds[1]["protocol"] as? String == "blackhole" && (back.config["routing"] as! NSDictionary) == (running["routing"] as! NSDictionary),
+        "the configuration that runs after: \(back.config)")
+      // Both at once, and the last of them empties the core's list.
+      let both = config()
+      let all = failover.restoring(running: running, next: both, nextFailover: make(both))
+      try expect(all?.tags == ["proxy", "elarni-failover-1"] && all?.failover.missing == [] && all?.failover.spec["missing"] == nil &&
+        all?.same == true, "both came back: \(String(describing: all?.tags))")
+      // Another server's address moved as well: the outbound still comes back, but the rest is not what runs.
+      let moved = config(closed: ["elarni-failover-1"], address: "192.0.2.2")
+      try expect(failover.restoring(running: running, next: moved, nextFailover: make(moved))?.same == false,
+        "a change beyond the missing members passed for a restore")
+      // Still no address, nothing missing, or the name now another server's: nothing comes back.
+      try expect(failover.restoring(running: running, next: running, nextFailover: make(running)) == nil, "nothing came back")
+      let whole = config()
+      try expect(make(whole)!.restoring(running: whole, next: whole, nextFailover: make(whole)) == nil, "a whole group restored")
+      let sibling = config(closed: ["elarni-failover-1"])
+      try expect(make(sibling)!.restoring(running: sibling, next: whole, nextFailover: make(whole, backups: ["ref.c", "ref.r"])) == nil &&
+        make(sibling)!.restoring(running: sibling, next: whole, nextFailover: make(whole))?.tags == ["elarni-failover-1"],
+        "a member's outbound came back from another server")
+      try expect(failover.restoring(running: running, next: next, nextFailover: nil) == nil, "a configuration without a group")
+      // The core counts its requests for the names; the provider asks again when the count moves.
+      let status = failover.status(["active": "elarni-failover-2", "switches": 0, "exhausted": false, "resolve": 3, "restoreToken": "path-3", "members": [
+        ["tag": "proxy", "state": "missing"], ["tag": "elarni-failover-1", "state": "missing"], ["tag": "elarni-failover-2", "state": "active"]]])
+      try expect(status?.restoreToken == "path-3", "the restore must carry the path that requested it")
+      try expect(status?.resolve == 3 && status?.missing == true && status?.active == "ref.r", "the core's lookups: \(String(describing: status))")
+      let settled = failover.status(["active": "proxy", "switches": 1, "exhausted": false, "members": [["tag": "proxy", "state": "active"]]])
+      try expect(settled?.resolve == 0 && settled?.missing == false, "a core with every address")
     }
 
     try check("per-app targets reach the compiler with each server's configuration") {
@@ -1720,6 +1895,116 @@ struct CoreChecks {
       try expect(ProviderPathCheck.settle <= .seconds(1), "a new network waits \(ProviderPathCheck.settle) for the core")
       // After sleep, Wi-Fi may still be reconnecting while NWPath holds the pre-sleep signature.
       try expect(ProviderPathCheck.wakeSettle >= .seconds(6), "wake settle shortened to \(ProviderPathCheck.wakeSettle)")
+    }
+    try check("a group's standby servers leave no hole in the tunnel's routes unless Strict is on") {
+      let failover = PreparedFailover(compiled: ["balancer": "elarni-failover", "members": [
+          ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]],
+        config: ["routing": ["balancers": [["tag": "elarni-failover"]]],
+                 "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map { ["tag": $0, "protocol": "vless"] }],
+        selected: "ref.a", backups: ["ref.b", "ref.r"], order: ["ref.b", "ref.r"], targets: ["https://edited.invalid/"],
+        transfers: [], reserve: ["ref.r"])
+      let standby: Set<String> = ["elarni-failover-1", "elarni-failover-2"]
+      func prepared(_ byTag: [String: Set<String>], failover: PreparedFailover? = failover, standby: Set<String> = standby) -> PreparedXray {
+        PreparedXray(config: "{}", addresses: byTag.values.reduce(into: Set<String>()) { $0.formUnion($1) }.sorted(), memoryLimitBytes: 0,
+                     failover: failover, addressesByTag: byTag, standbyTags: standby)
+      }
+      let entry = "203.0.113.1", primary = "203.0.113.2", reserve = "2001:db8::3", app = "203.0.113.9"
+      // A start: the plan's own server and a per-app target leave the routes as before, the group's others do not.
+      let started = prepared(["proxy": [entry], "elarni-failover-1": [primary], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
+      try expect(started.routeExclusions(includeAllNetworks: false) == [entry, app], "a start's exclusions: \(started.routeExclusions(includeAllNetworks: false))")
+      try expect(started.routeExclusions(includeAllNetworks: true) == started.addresses, "Strict lost an address it had")
+      // An address the plan's own server shares with a standby one stays the plan's own.
+      let shared = prepared(["proxy": [entry], "elarni-failover-1": [entry], "elarni-failover-2": [reserve]])
+      try expect(shared.routeExclusions(includeAllNetworks: false) == [entry], "a shared address left the exclusions")
+      // The old entry address becomes standby-only even though the set of addresses is unchanged.
+      let swapped = prepared(["proxy": [primary], "elarni-failover-1": [entry], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
+      try expect(started.addresses == swapped.addresses && !started.sameEndpointAddresses(as: swapped) &&
+        swapped.routeExclusions(includeAllNetworks: false) == [primary, app], "a DNS swap kept the old entry exclusion")
+      // No group: every address, at each level.
+      let plain = prepared(["proxy": [entry], "elarni-app-1a": [app]], failover: nil, standby: [])
+      try expect(plain.routeExclusions(includeAllNetworks: false) == plain.addresses && plain.routeExclusions(includeAllNetworks: true) == plain.addresses,
+        "a tunnel without a group lost an exclusion")
+      // A switch: a standby server's new address restarts the core and leaves the routes alone.
+      let moved = prepared(["proxy": [entry], "elarni-failover-1": ["203.0.113.22"], "elarni-failover-2": [reserve], "elarni-app-1a": [app]])
+      try expect(moved.addresses != started.addresses &&
+        moved.routeExclusions(includeAllNetworks: false) == started.routeExclusions(includeAllNetworks: false) &&
+        moved.routeExclusions(includeAllNetworks: true) != started.routeExclusions(includeAllNetworks: true), "a standby's new address changed the routes")
+      // A restore: a standby member that has an address again changes no route, and a rollback has none to put back;
+      // the plan's own does, as at a start. The core's request and the next comparison keep what came back.
+      let missing = PreparedFailover(compiled: ["balancer": "elarni-failover", "members": [
+          ["tag": "proxy"], ["tag": "elarni-failover-1", "server": 0], ["tag": "elarni-failover-2", "server": 1]]],
+        config: ["routing": ["balancers": [["tag": "elarni-failover"]]],
+                 "outbounds": ["proxy", "elarni-failover-1", "elarni-failover-2"].map {
+                   ["tag": $0, "protocol": $0 == "elarni-failover-2" ? "vless" : "blackhole"] }],
+        selected: "ref.a", backups: ["ref.b", "ref.r"], order: ["ref.b", "ref.r"], targets: ["https://edited.invalid/"],
+        transfers: [], reserve: ["ref.r"])
+      let running = prepared(["elarni-failover-2": [reserve]], failover: missing)
+      try expect(running.routeExclusions(includeAllNetworks: false) == [], "a start on the reserve excluded it")
+      let back = running.restoring(["elarni-failover-1"], config: "{\"restored\":1}", from: started)
+      try expect(back.config == "{\"restored\":1}" && back.addresses == [reserve, primary].sorted() && back.failover?.missing == ["proxy"] &&
+        back.routeExclusions(includeAllNetworks: false) == running.routeExclusions(includeAllNetworks: false) &&
+        back.routeExclusions(includeAllNetworks: true) != running.routeExclusions(includeAllNetworks: true),
+        "a standby that came back: \(back.addresses), \(back.routeExclusions(includeAllNetworks: false))")
+      let whole = back.restoring(["proxy"], config: "{}", from: started)
+      // One of a missing standby's peers had an old address. Its second peer now resolves too.
+      let oldPeer = "203.0.113.14", newPeer = "203.0.113.15"
+      let partial = prepared(["proxy": [entry], "elarni-failover-1": [oldPeer, entry], "elarni-app-1a": [app]])
+      let resolved = prepared(["proxy": [entry], "elarni-failover-1": [primary, newPeer], "elarni-app-1a": [app]])
+      let updated = partial.restoring(["elarni-failover-1"], config: "{}", from: resolved)
+      try expect(updated.sameEndpointAddresses(as: resolved) && updated.routeExclusions(includeAllNetworks: false) == [entry, app],
+        "a restored peer left its old address excluded or removed a shared address")
+      let alsoMoved = prepared(["proxy": [entry], "elarni-failover-1": [reserve], "elarni-failover-2": [primary]])
+      try expect(whole.addresses == alsoMoved.addresses && !whole.sameEndpointAddresses(as: alsoMoved),
+        "a partial restore hid a change to an existing endpoint")
+      try expect(whole.failover?.missing == [] && whole.routeExclusions(includeAllNetworks: false) == [entry] &&
+        whole.addresses == [entry, primary, reserve].sorted(), "the plan's own server came back: \(whole.routeExclusions(includeAllNetworks: false))")
+    }
+    try await checkAsync("a switch takes its routes and rollback core after a monitor restore commits") {
+      let lifecycle = ProviderLifecycleCoordinator(), runtime = ProviderLifecycleRuntime()
+      let generation = lifecycle.beginStart(reserving: { runtime.reserve($0) })!
+      try expect(lifecycle.markRunning(generation), "startup transition")
+      let address = "203.0.113.7"
+      let original = PreparedXray(config: "missing", addresses: [], memoryLimitBytes: 0)
+      let updated = PreparedXray(config: "restored", addresses: [address], memoryLimitBytes: 0)
+      let candidate = PreparedXray(config: "next", addresses: [address], memoryLimitBytes: 0,
+        addressesByTag: ["standby": [address]], standbyTags: ["standby"])
+      let running = Locked(original), routes = Locked<[String]>([])
+      let applied = Signal(), finish = Signal()
+      let launched = runtime.launchMonitor(generation: generation) {
+        routes.withValue { $0 = updated.routeExclusions(includeAllNetworks: false) }
+        await applied.fire()
+        // A blocking core operation already under way finishes even when the monitor is cancelled.
+        await withTaskCancellationHandler { await finish.wait() } onCancel: { Task { await finish.fire() } }
+        running.withValue { $0 = updated }
+      }
+      try expect(launched, "monitor launch")
+      await applied.wait()
+      try expect(lifecycle.beginSwitch() == .admitted(generation), "switch admission")
+      let rollback = await runtime.pauseMonitor(generation) { running.snapshot }
+      let previous = rollback.routeExclusions(includeAllNetworks: false)
+      let next = candidate.routeExclusions(includeAllNetworks: false)
+      if next != previous { routes.withValue { $0 = next } }
+      try expect(routes.snapshot.isEmpty, "switch left a standby-only address excluded")
+      try expect(rollback.config == updated.config && previous == [address], "rollback used the pre-restore core or routes")
+    }
+    try check("a reserve group's restored members commit only on the path the core was told of") {
+      var tracker = ProviderPathTracker()
+      tracker.pathChanged(signature: "wifi-a", satisfied: true, running: true)
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      let told = tracker.token()
+      tracker.noteCore(told)
+      try expect(tracker.holds(told), "the path the core was told of did not hold")
+      // Network C while B's lookups run, and back to B: neither is the network the core was told of.
+      tracker.pathChanged(signature: "wifi-c", satisfied: true, running: true)
+      try expect(!tracker.holds(told), "B's lookups committed on C")
+      tracker.pathChanged(signature: "cell-b", satisfied: true, running: true)
+      try expect(!tracker.holds(told), "B's lookups committed after C and back")
+      var woke = ProviderPathTracker()
+      woke.pathChanged(signature: "wifi-a", satisfied: true, running: true)
+      let before = woke.token()
+      woke.noteCore(before)
+      woke.markMoved()
+      try expect(!woke.holds(before), "lookups committed across a wake's move")
     }
     try check("path tracker keeps later moves across a refresh and does not back off while a refresh runs") {
       var tracker = ProviderPathTracker()

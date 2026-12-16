@@ -532,4 +532,50 @@ class RepositoryTest {
             }
         }
     }
+
+    // A provider's reserve group (docs/PROVIDERS.md): its Connect waits out a lookup that failed for every member as boot
+    // does; its core owns the retries, and the state says when it has no server that answers.
+    @Test fun aProviderGroupStartWaitsForItsNamesAndShowsTheCoresVerdict() {
+        assertTrue("Connect of a group", Repository.startWaits(untilOnline = false, providerGroup = true, recovery = false, retryable = true))
+        assertTrue("Boot, as before", Repository.startWaits(untilOnline = true, providerGroup = false, recovery = false, retryable = true))
+        assertFalse("Connect of any other server, as before", Repository.startWaits(untilOnline = false, providerGroup = false, recovery = false, retryable = true))
+        assertFalse("A failure that comes again", Repository.startWaits(untilOnline = false, providerGroup = true, recovery = false, retryable = false))
+        assertFalse("Recovery retries instead", Repository.startWaits(untilOnline = false, providerGroup = true, recovery = true, retryable = true))
+        assertEquals("failed", Repository.coreConnection("connected", selects = false))
+        assertEquals("connected", Repository.coreConnection("failed", selects = true))
+        assertNull(Repository.coreConnection("connected", selects = true))
+        assertNull(Repository.coreConnection("failed", selects = false))
+        assertNull("Only the core's own states", Repository.coreConnection("connecting", selects = false))
+    }
+
+    @Test fun anExhaustedLiveGroupCanStillBeStoppedWithoutMaskingFailure() {
+        val failed = AppState(catalog = JSONObject(), connection = "failed")
+        val retrying = failed.copy(retryingGroup = true)
+        assertEquals("failed", retrying.connection)
+        assertEquals(ACTION_DISCONNECT, resolveControlAction(ACTION_TOGGLE, retrying.controlConnection))
+        assertEquals(ViewLinkAction.DISCONNECT, classifyViewLink("elarni://toggle", retrying.controlConnection))
+        assertFalse(resetConnectionAllowed(retrying.controlConnection, busy = false))
+        assertEquals(ACTION_CONNECT, resolveControlAction(ACTION_TOGGLE, failed.controlConnection))
+        assertTrue(resetConnectionAllowed(failed.controlConnection, busy = false))
+    }
+
+    // The group's liveness asks the app's built-in pages: a page the user saved with recovery off is not one of them.
+    @Test fun aProviderGroupChecksOnlyTheBuiltInPages() {
+        val own = obj("id" to "own", "url" to "https://own.example/")
+        fun catalog(selected: String) = Catalog(obj("selectedNodeId" to selected,
+            "automation" to obj("enabled" to false, "targets" to JSONArray(listOf(own))),
+            "subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(listOf("a", "b", "d").map { obj("id" to it, "format" to "xrayProfile") }),
+                "reserve" to obj("primary" to JSONArray(listOf("a", "b")), "reserve" to JSONArray(listOf("d"))))))))
+        val builtIn = Automation.livenessTargets.let { all -> (0 until all.length()).map { all.getJSONObject(it).string("url") } }
+        assertEquals(builtIn, Repository.livenessTargets(catalog("a")).map { it.string("url") })
+        assertEquals("A server picked by hand keeps the saved page", listOf("https://own.example/"), Repository.livenessTargets(catalog("b")).map { it.string("url") })
+    }
+
+    // A move of the group's core forgets what was checked through it: the server it left and the one it uses now.
+    @Test fun aMoveOfTheGroupsCoreForgetsTheChecksThroughIt() {
+        val results = mapOf("a" to obj("protocol" to "proxy"), "b" to obj("protocol" to "proxy"), "c" to obj("protocol" to "proxy"),
+            "e" to obj("protocol" to "activeProxy"))
+        assertEquals(setOf("c"), Repository.forgetServers(results, setOf("a", "b")).keys)
+        assertEquals("Without a group, only the running core's own checks", setOf("a", "b", "c"), Repository.forgetServers(results, emptySet()).keys)
+    }
 }

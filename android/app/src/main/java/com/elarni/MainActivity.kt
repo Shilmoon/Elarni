@@ -217,7 +217,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (intent.action == Intent.ACTION_VIEW) intent.dataString?.let { link ->
-            when (classifyViewLink(link, repository.state.value.connection)) {
+            when (classifyViewLink(link, repository.state.value.controlConnection)) {
                 ViewLinkAction.CONNECT -> interaction.linkConnect = true
                 ViewLinkAction.DISCONNECT -> interaction.linkStop = true
                 ViewLinkAction.STATUS -> interaction.notice = tr(R.string.connection, repository.state.value.connection)

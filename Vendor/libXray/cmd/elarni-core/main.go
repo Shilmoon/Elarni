@@ -107,6 +107,9 @@ func dispatch(raw string) (result response) {
 		}
 	case libxray.LibXrayMethodPing:
 		code = "ping_failed"
+	case libxray.LibXrayMethodRestoreFailover:
+		// A running local proxy core's restore (serve); its outcome shows in the failover status.
+		code = "failover_restore_failed"
 	default:
 		return
 	}
@@ -186,6 +189,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	logCursor := xray.LastLogSeq()
 	// EOF detection cannot wait for Invoke: startup can hold the core mutex.
 	requests := make(chan string, 1)
+	restores := make(chan string, 1)
 	closed := make(chan struct{})
 	// Written before the first request is sent, read after it is received.
 	var request struct {
@@ -211,6 +215,22 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 						return
 					}
 				}
+			} else if request.Method == "runXrayFromJson" {
+				// A running local proxy core takes the outbounds of a reserve policy's missing
+				// servers (xray.RestoreFailover); any other command is a protocol violation.
+				for scanner.Scan() {
+					line := scanner.Text()
+					var next struct {
+						Method string `json:"method"`
+					}
+					if json.Unmarshal([]byte(line), &next) != nil || next.Method != "restoreFailover" {
+						break
+					}
+					select {
+					case restores <- line:
+					default: // One restore at a time; the core asks again for the next.
+					}
+				}
 			} else {
 				scanner.Scan() // A second one-shot command is a protocol violation.
 			}
@@ -231,6 +251,12 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	case raw = <-requests:
 	case <-closed:
 		return 0
+	}
+	// Elarni: the live proxy core hears network changes itself, from before its start until it stops
+	// (with the VPN, its helper does): a reserve policy's start waits in the request for a first
+	// verdict, which a change meanwhile must void (xray/failover.go).
+	if proxyPathWatch != nil && request.Method == string(libxray.LibXrayMethodRunXrayFromJson) {
+		defer proxyPathWatch(internet.SocketPathChanged)()
 	}
 	results := make(chan response, 1)
 	go func() { results <- invoke(raw) }()
@@ -259,9 +285,8 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 	if !result.run {
 		return 0
 	}
-	// Elarni: the live proxy core hears network changes itself, until it stops (with the VPN, its
-	// helper does). The app hears each path generation, first the one it starts on, so a check
-	// measured on an older path counts for nothing.
+	// The app hears each path generation of the live proxy core, first the one it is on now, so a
+	// check measured on an older path counts for nothing.
 	var pathChanged chan struct{}
 	if proxyPathWatch != nil {
 		pathChanged = make(chan struct{}, 1)
@@ -272,7 +297,6 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			default:
 			}
 		})()
-		defer proxyPathWatch(internet.SocketPathChanged)()
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -283,6 +307,11 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 		select {
 		case <-closed:
 			return 0
+		case raw := <-restores:
+			// Its outcome shows in the failover status the app reads; nothing answers it.
+			if result.run {
+				go invoke(raw)
+			}
 		case <-pathChanged:
 			if !request.Payload.StreamMetrics {
 				continue

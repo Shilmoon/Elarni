@@ -25,6 +25,8 @@ type vpnRequest struct {
 	RecordDiagnostics bool                      `json:"recordDiagnostics"`
 	// The servers the core changes between by itself (failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+	// A reload's: the failover status's restoreToken its missing servers were looked up under.
+	RestoreToken string `json:"restoreToken,omitempty"`
 }
 
 // vpnReplyBase holds the reply and event fields shared by the privileged Linux and Windows VPN

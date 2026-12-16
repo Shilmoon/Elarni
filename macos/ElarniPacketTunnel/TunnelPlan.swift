@@ -21,6 +21,18 @@ struct TunnelPlan: Codable, Sendable {
   /// The servers the core changes to by itself when this plan's own fails; none without it.
   var failover: TunnelFailover? = nil
 
+  /// How long the provider gives this plan's start or switch. A provider's reserve group starts only once its core
+  /// has a verdict (libXray's failoverVerdictBudget, 62 s), after the servers' lookups; the app waits as long
+  /// (AutomationPolicy.startSeconds).
+  var startSeconds: Int { failover?.reserve?.isEmpty == false ? 90 : 15 }
+
+  /// How long the provider gives a switch to this plan from `running`, which a failed switch starts again: both
+  /// starts when either waits for a group's verdict, else this plan's own (AutomationPolicy.switchSeconds).
+  func switchSeconds(from running: TunnelPlan?) -> Int {
+    let back = running?.startSeconds ?? 15
+    return startSeconds == 15 && back == 15 ? 15 : startSeconds + (running == nil ? 0 : back)
+  }
+
   var effectiveBackend: TunnelBackend { backend ?? .nativeTun2Proxy }
   var runtimeSettings: TunnelRuntimeSettings { settings ?? .defaults }
   var effectivePreferredIP: String {
@@ -121,7 +133,8 @@ struct TunnelPlan: Codable, Sendable {
   /// whichever of them is the plan's own. A profile whose files were made again is another tunnel: what its rules
   /// find in them may have changed.
   func adopts(_ running: TunnelPlan) -> Bool {
-    guard let failover, let was = running.failover, failover.targets == was.targets,
+    // A provider's reserve group is never adopted: the app keeps its selection on the group's entry (docs/PROVIDERS.md).
+    guard let failover, let was = running.failover, failover.targets == was.targets, failover.reserve == nil, was.reserve == nil,
           Set(failover.servers + [secretRef]) == Set(was.servers + [running.secretRef]),
           (failover.members == nil) == (was.members == nil) else { return false }
     let ruled = failover.members != nil
@@ -300,6 +313,9 @@ struct TunnelFailover: Codable, Sendable, Equatable {
   /// routing profile and IP preference, and the core changes rules with the server. Nil in a plan whose backups all
   /// run under the plan's own rules, which is all an app that does not name them can ask for.
   var members: [Member]? = nil
+  /// A provider's reserve group's metered servers among `servers` (docs/PROVIDERS.md): the core takes them only when no
+  /// other server qualifies, and checks every server strictly by the app's own pages. Nil without a group.
+  var reserve: [String]? = nil
 
   /// The rules of a backup: its routing profile's route model (none without a profile that is on), that profile's
   /// copy of the geofiles, and the IP preference its profile is compiled and its addresses are chosen by. The core
@@ -322,6 +338,10 @@ struct TunnelFailover: Codable, Sendable, Equatable {
       for member in members {
         try TunnelPlan.validateRouting(revision: member.routingRevision, digest: member.routingDigest, assets: member.assetRevision)
       }
+    }
+    if let reserve {
+      guard (1...2).contains(reserve.count), Set(reserve).count == reserve.count, !reserve.contains(own),
+            Set(reserve).isSubset(of: servers) else { throw TunnelPlanError.invalidBounds }
     }
     guard (1...Self.maxServers).contains(servers.count), Set(servers).count == servers.count, !servers.contains(own),
           servers.allSatisfy(TunnelPlan.validRef),

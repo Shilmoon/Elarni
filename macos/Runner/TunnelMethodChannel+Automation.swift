@@ -39,6 +39,7 @@ extension TunnelMethodChannel {
     guard let status = coreFailover, let store = try? subscriptionStore(),
           let active = (status["active"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
     return ["activeNodeID": active, "switches": status["switches"] as? Int ?? 0,
+      "instance": status["instance"] as? String ?? "",
       "exhausted": status["exhausted"] as? Bool == true,
       "members": (status["members"] as? [[String: Any]] ?? []).compactMap { member -> [String: Any]? in
         guard let node = (member["server"] as? String).flatMap({ try? store.nodeID(secretRef: $0) }) else { return nil }
@@ -208,7 +209,7 @@ extension TunnelMethodChannel {
       do { try await self.persistPlan(plan) }
       catch {
         do {
-          try await self.switchProvider(plan: saved, selected: selected, automatic: automatic, rollback: true)
+          try await self.switchProvider(plan: saved, selected: selected, automatic: automatic, rollback: true, running: plan)
           self.corePlanUnsaved = nil
         } catch { self.corePlanUnsaved = plan }
         throw error
@@ -1458,7 +1459,7 @@ extension TunnelMethodChannel {
           try await waitForConnected()
         } else {
           do {
-            try await switchProvider(plan: previous.plan, selected: currentManager, automatic: automatic, rollback: true)
+            try await switchProvider(plan: previous.plan, selected: currentManager, automatic: automatic, rollback: true, running: candidate.plan)
           } catch RunnerTunnelError.bridgeLost {
             if !automatic || allowsAutomaticProviderRestart(currentManager) {
               // Rollback restores previously committed safe state even when the automatic budget is full.

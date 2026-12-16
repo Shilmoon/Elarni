@@ -123,6 +123,32 @@ where
     (combined.config, combined.failover, left_out)
 }
 
+/// Whether a server can stand in behind another at all, whatever the tunnel: its profile reads,
+/// its first outbound is a server it dials itself, and its rules do not choose among its servers
+/// (the checks of `Combined::with` that depend on the server alone).
+pub(crate) fn can_stand_in(server: &Value) -> bool {
+    let mut chosen = server_profile(server);
+    if crate::compiler::reject_ambiguous_keys(&chosen).is_err()
+        || apply_group_selections(&mut chosen).is_err()
+    {
+        return false;
+    }
+    if standing_outbound(&mut chosen).is_none() {
+        return false;
+    }
+    // Only the compiler knows the effective tags of unnamed outbounds.
+    crate::profile::compile_tunnel(
+        server_profile(server),
+        None,
+        1080,
+        crate::model::PacketBackend::NativeTun2Proxy,
+        1500,
+        &crate::model::RuntimeOptions::default(),
+        None,
+    )
+    .is_ok_and(|tunnel| tunnel.led && profile_endpoints(&tunnel.config).is_ok())
+}
+
 impl Combined {
     /// The tunnel with one more candidate behind its first outbound, or why it does not stand in.
     fn with<F>(

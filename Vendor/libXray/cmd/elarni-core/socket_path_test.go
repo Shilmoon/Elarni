@@ -394,3 +394,38 @@ func TestPathWatchCountsOnlyLossesOfThePathRead(t *testing.T) {
 	path.change(pathChange{loss: true, interfaces: on(2)})
 	expectNoMove(t, moves, "an address of A, which the path left")
 }
+
+// A loss of the path in scope is told at once (pathLost), before the watcher reads the settled path
+// and moves the core's sockets; a loss on another link, and a notification without a loss, are not.
+func TestPathLossIsToldBeforeTheSettledMove(t *testing.T) {
+	var told atomic.Int32
+	previous := pathLost
+	pathLost = func() { told.Add(1) }
+	defer func() { pathLost = previous }()
+	path := &fakePath{current: testRoute{2, "192.0.2.1", "192.0.2.10"}}
+	timing := testPathTiming
+	timing.settle = time.Hour
+	moves := make(chan struct{}, 4)
+	stop := observePath(pathSource[testRoute]{read: path.read, scope: testRouteScope, subscriptions: []pathSubscribe{path.subscription}},
+		timing, func() { moves <- struct{}{} })
+	defer stop()
+	for deadline := time.Now().Add(3 * time.Second); !path.subscribed(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("not subscribed")
+		}
+	}
+	path.change(pathChange{loss: true, interfaces: []uint32{7}})
+	path.event(false)
+	if n := told.Load(); n != 0 {
+		t.Fatalf("told of %d losses that took nothing of the path", n)
+	}
+	path.change(pathChange{loss: true, interfaces: []uint32{2}})
+	if n := told.Load(); n != 1 {
+		t.Fatalf("told of %d losses at once", n)
+	}
+	select {
+	case <-moves:
+		t.Fatal("moved before the path settled")
+	default:
+	}
+}

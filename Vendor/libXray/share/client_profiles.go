@@ -30,6 +30,8 @@ type ClientProfile struct {
 	// notice: every server the profile names is one no provider runs (see noticeOutbounds), so its
 	// name is a provider's message rather than a server's. ImportFeedProfiles moves it to Notices.
 	notice bool
+	// generated: the app named it (cleanServerName); a provider's reserve policy cannot name it.
+	generated bool
 }
 
 type ClientImport struct {
@@ -322,6 +324,7 @@ func ImportClientProfiles(text string) (*ClientImport, error) {
 			// ImportFeedProfiles knows whether it is one.
 			profile.Name = withoutServerDescription(profile.Name)
 			if !profile.notice {
+				result.Profiles[index].generated = !explicitServerName(profile)
 				profile.Name = cleanServerName(profile)
 			}
 			result.Profiles[index].Name = profile.Name
@@ -361,6 +364,7 @@ func ImportFeedProfiles(text, sourceURL string) (*ClientImport, error) {
 	if !noticesApply(sourceURL) {
 		for index, profile := range result.Profiles {
 			if profile.notice {
+				result.Profiles[index].generated = !explicitServerName(profile)
 				result.Profiles[index].Name = cleanServerName(profile)
 			}
 		}

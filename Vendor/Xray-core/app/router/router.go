@@ -26,10 +26,11 @@ type Router struct {
 	balancers      atomic.Pointer[map[string]*Balancer]
 	dns            dns.Client
 
-	ctx        context.Context
-	ohm        outbound.Manager
-	dispatcher routing.Dispatcher
-	mu         sync.Mutex
+	ctx         context.Context
+	ohm         outbound.Manager
+	dispatcher  routing.Dispatcher
+	mu          sync.Mutex
+	publication atomic.Uint64 // Odd while handlers and rules are being published together.
 	// Elarni: whether this router holds the TUN's socket-owner prefetch (net.HoldSocketOwnerPrefetch).
 	ownerPrefetch bool
 	// Elarni: the programs that serve the loopback proxies process rules send programs to.
@@ -111,6 +112,34 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 	return route, nil
 }
 
+// PickRouteHandler resolves a new flow against one configuration. A match can
+// perform DNS through the dispatcher itself, so never hold the writer lock
+// across it. Retry only when a joint rule and handler update overlapped it.
+func (r *Router) PickRouteHandler(ctx routing.Context) (routing.Route, outbound.Handler, error) {
+	for {
+		version := r.publication.Load()
+		if version&1 != 0 {
+			r.mu.Lock()
+			r.mu.Unlock()
+			continue
+		}
+		route, rule, err := r.matchRoute(ctx)
+		var handler outbound.Handler
+		if err == nil {
+			handler = r.ohm.GetHandler(route.GetOutboundTag())
+		} else {
+			handler = r.ohm.GetDefaultHandler()
+		}
+		if r.publication.Load() != version {
+			continue
+		}
+		if err == nil && rule != nil && rule.Webhook != nil {
+			rule.Webhook.Fire(ctx, route.GetOutboundTag())
+		}
+		return route, handler, err
+	}
+}
+
 // MatchRoute is the route PickRoute gives ctx, without telling the rule's webhook (Elarni): the
 // dispatcher asks it again for a connection that is already open, after a change of the rules,
 // and that is no new connection.
@@ -163,6 +192,54 @@ var reloadRulesCopied func()
 func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.reloadRules(config, shouldAppend, nil)
+}
+
+// ReloadPublishing gives the router the rules of base, as ReloadRules does, or with sets those of
+// every rule set too, as ReloadRuleSets does, and runs publish once all of them are built and none
+// is in use yet (Elarni): publish puts in place the outbounds the new rules name. The new process
+// rules are then guarded against the outbounds publish left (own_proxy.go). A reload that fails
+// runs nothing.
+func (r *Router) ReloadPublishing(base *Config, sets map[string]*Config, publish func()) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if publish != nil {
+		apply := publish
+		publish = func() {
+			r.publication.Add(1)
+			apply()
+		}
+		defer func() {
+			if r.publication.Load()&1 != 0 {
+				r.publication.Add(1)
+			}
+		}()
+	}
+	if sets != nil {
+		return r.reloadRuleSets(base, sets, publish)
+	}
+	return r.reloadRules(base, false, publish)
+}
+
+// published runs publish, when set, and guards the process rules of the rule lists, which are
+// in use by none, against the outbounds it left. Holds r.mu.
+func (r *Router) published(publish func(), lists ...[]*Rule) {
+	if publish == nil {
+		return
+	}
+	publish()
+	if r.ownProxies == nil {
+		return
+	}
+	for _, rules := range lists {
+		for _, rule := range rules {
+			r.ownProxies.guard(rule)
+		}
+	}
+}
+
+// reloadRules is ReloadRules, with publish (ReloadPublishing). Holds r.mu.
+func (r *Router) reloadRules(config *Config, shouldAppend bool, publish func()) error {
 	// Elarni: a rule added to one of several rule sets would be missing from the others.
 	if shouldAppend && len(r.sets) != 0 {
 		return errors.New("rules are not added to one of several rule sets")
@@ -173,6 +250,7 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 	if err != nil {
 		return err
 	}
+	r.published(publish, newRules[len(newRules)-len(config.Rule):])
 
 	r.balancers.Store(&newBalancers)
 	r.rules.Store(&newRules)

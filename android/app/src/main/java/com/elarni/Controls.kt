@@ -269,7 +269,7 @@ suspend fun ElarniApplication.control(action: String): Boolean {
     repository.awaitReady()
     val state = repository.state.value
     val catalog = Catalog(state.catalog)
-    val running = state.connection in active
+    val running = state.controlConnection in active
     if (action == ACTION_DISCONNECT || action == ACTION_TOGGLE && running) {
         if (state.connection != "disconnected" || catalog.data.optBoolean("connectionIntent")) repository.requestStop()
         return true
@@ -346,7 +346,7 @@ class RemoteControl : BroadcastReceiver() {
                     refused()
                     false
                 } else {
-                    resolvedAction.set(resolveControlAction(action, state.connection))
+                    resolvedAction.set(resolveControlAction(action, state.controlConnection))
                     xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
                     hasSelection.set(catalog.selected.isNotEmpty())
                     true
@@ -415,7 +415,7 @@ class WidgetToggle : BroadcastReceiver() {
                 app.repository.awaitReady()
                 val state = app.repository.state.value
                 val catalog = Catalog(state.catalog)
-                resolvedAction.set(resolveControlAction(ACTION_TOGGLE, state.connection))
+                resolvedAction.set(resolveControlAction(ACTION_TOGGLE, state.controlConnection))
                 xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
                 hasSelection.set(catalog.selected.isNotEmpty())
                 true
@@ -496,8 +496,8 @@ object Widgets {
     }
     private fun views(app: ElarniApplication, state: AppState) = RemoteViews(app.packageName, R.layout.widget_connection).apply {
         val catalog = Catalog(state.catalog)
-        val server = catalog.selectedName
-        val running = state.connection in active
+        val server = state.currentServerName
+        val running = state.controlConnection in active
         setTextViewText(R.id.widget_status, if (server == null && !running) tr(R.string.choose_a_server_in_elarni) else statusLabel(state.connection, state.trafficState))
         setTextViewText(R.id.widget_server, server.orEmpty())
         setViewVisibility(R.id.widget_server, if (server == null) View.GONE else View.VISIBLE)

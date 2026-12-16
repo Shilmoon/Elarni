@@ -830,7 +830,7 @@ func TestSubscriptionBodyMetadataRequiresColonSeparator(t *testing.T) {
 		"#profile-update-interval\t12\n" +
 		"#announce new servers: next week\n" +
 		"# profile-title: Indented after hash\n"
-	if filled := applySubscriptionBodyMetadata(headers, http.Header{}, body); len(filled) != 0 || len(headers) != 0 {
+	if filled := applySubscriptionBodyMetadata(headers, http.Header{}, body, true); len(filled) != 0 || len(headers) != 0 {
 		t.Fatalf("filled = %v, headers = %v, want empty", filled, headers)
 	}
 }
@@ -847,7 +847,7 @@ func TestSubscriptionBodyMetadataSkipsNonBase64Decode(t *testing.T) {
 			headers := map[string]string{}
 			response := http.Header{}
 			allocs := testing.AllocsPerRun(5, func() {
-				if filled := applySubscriptionBodyMetadata(headers, response, body); len(filled) != 0 {
+				if filled := applySubscriptionBodyMetadata(headers, response, body, true); len(filled) != 0 {
 					t.Fatalf("filled = %v, want empty", filled)
 				}
 			})

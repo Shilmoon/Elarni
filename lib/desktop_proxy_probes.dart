@@ -62,9 +62,19 @@ extension _ProxyProbes on DesktopProxy {
   }) async {
     final catalog = usingCatalog ?? _catalog!;
     final protocol = args['protocol']! as String;
-    final id = protocol == 'activeProxy' ? catalog.selected : args['nodeId'];
-    if (id is! String || catalog.node(id)['format'] != 'xrayProfile')
+    final running = _coreGroup && _state == 'connected'
+        ? _coreNodes[_coreStatus?['active']] ?? catalog.selected
+        : catalog.selected;
+    final id = protocol == 'activeProxy' ? running : args['nodeId'];
+    if (id is! String) throw desktopError('invalid_profile');
+    final active =
+        _state == 'connected' &&
+        id == running &&
+        {'proxy', 'activeProxy'}.contains(protocol);
+    final retained = active && _coreGroup ? _coreRevisions[id] : null;
+    if (retained == null && catalog.node(id)['format'] != 'xrayProfile') {
       throw desktopError('invalid_profile');
+    }
     final timeout = args['timeout']! as int;
     // A transfer check (N9-01) instead of a latency probe: its answer is a
     // verdict, whatever the bytes did.
@@ -79,10 +89,9 @@ extension _ProxyProbes on DesktopProxy {
             mode: args['mode'] as String? ?? 'default',
           )
         : Duration(seconds: timeout);
-    final active =
-        _state == 'connected' &&
-        id == catalog.selected &&
-        {'proxy', 'activeProxy'}.contains(protocol);
+    final moves = _coreMoves;
+    bool obsolete() => moves != _coreMoves &&
+        (active || (_lastActiveMove[id] ?? 0) > moves);
     void fits() {
       if (deadline != null && _now + limit.inMilliseconds / 1000 > deadline)
         throw desktopError('deadline');
@@ -95,7 +104,9 @@ extension _ProxyProbes on DesktopProxy {
       // the next (40 ms let two handshakes 46 ms apart through on loaded CI).
       // Starts toward one SNI or server, the selected one's checks included,
       // are 500 ms apart.
-      final lanes = catalog.probeLanes(catalog.node(id));
+      final lanes = retained != null
+          ? _coreProbeLanes[id] ?? const <String>{}
+          : catalog.probeLanes(catalog.node(id));
       for (;;) {
         _checkGeneration(generation);
         final now = _clock.elapsedMilliseconds;
@@ -278,10 +289,14 @@ extension _ProxyProbes on DesktopProxy {
         if (transfer && verdict is! String) throw desktopError('ping_failed');
       }
       _checkGeneration(generation, manualProbe);
+      // Through a tunnel whose core moved meanwhile: of no one member.
+      if (obsolete()) {
+        throw desktopError('cancelled');
+      }
       return {
         'nodeId': id,
         'configurationRevision':
-            catalog.node(id)['configurationRevision'] ?? id,
+            retained ?? catalog.node(id)['configurationRevision'] ?? id,
         'protocol': protocol,
         'status': 'success',
         'latencyMs': latency,
@@ -293,11 +308,12 @@ extension _ProxyProbes on DesktopProxy {
       };
     } on Object catch (error) {
       if (error is PlatformException &&
-          {'unsupported_ping_method', 'deadline'}.contains(error.code)) {
+          {'unsupported_ping_method', 'deadline', 'cancelled'}.contains(error.code)) {
         _checkGeneration(generation, manualProbe);
         rethrow;
       }
       _checkGeneration(generation, manualProbe);
+      if (obsolete()) throw desktopError('cancelled');
       const code = 'ping_failed';
       throw PlatformException(
         code: code,
@@ -417,12 +433,14 @@ extension _ProxyProbes on DesktopProxy {
   }
 
   // An [optional] endpoint is a backup's: the tunnel starts without it.
+  // [names]: where the names looked up are kept, else _hostAddresses.
   Future<List<InternetAddress>> _endpointAddresses(
     CatalogMap endpoint,
     TunnelSettings settings, {
     Map? mapping,
     bool optional = false,
     int? manualProbe,
+    Map<String, List<InternetAddress>>? names,
   }) async {
     if (mapping?['blocked'] == true) throw desktopError('connection_failed');
     final host = mapping?['alias'] as String? ?? endpoint['host']! as String;
@@ -434,7 +452,12 @@ extension _ProxyProbes on DesktopProxy {
         ? hints.map(InternetAddress.new).toList()
         : literal != null
         ? [literal]
-        : await _hostLookup(host, optional: optional, manualProbe: manualProbe);
+        : await _hostLookup(
+            host,
+            optional: optional,
+            manualProbe: manualProbe,
+            names: names,
+          );
     final preferred = settings.profilePreferredIP == 'inherit'
         ? settings.preferredIP
         : settings.profilePreferredIP;
@@ -474,6 +497,7 @@ extension _ProxyProbes on DesktopProxy {
     String host, {
     bool optional = false,
     int? manualProbe,
+    Map<String, List<InternetAddress>>? names,
   }) async {
     if (_guardKept) {
       // A kept kill switch answers no lookup. A restart looked the name up
@@ -501,13 +525,11 @@ extension _ProxyProbes on DesktopProxy {
                     as List)
               InternetAddress(address as String),
           ]
-        : await InternetAddress.lookup(
-            host,
-          ).timeout(const Duration(seconds: 5));
+        : await _hostLookupIO(host).timeout(const Duration(seconds: 5));
     if (found.isNotEmpty) {
       // Servers that were deleted since leave their entries behind.
-      if (_hostAddresses.length >= 2048) _hostAddresses.clear();
-      _hostAddresses[host] = found;
+      if (names == null && _hostAddresses.length >= 2048) _hostAddresses.clear();
+      (names ?? _hostAddresses)[host] = found;
     }
     return found;
   }

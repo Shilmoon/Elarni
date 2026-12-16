@@ -759,7 +759,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.
 @Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, freshness: @Composable () -> Unit = {}) {
-    val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+    val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     val selected = catalog.nodes.firstOrNull { it.string("id") == catalog.selected }
     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         freshness()
@@ -824,7 +824,9 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             Text(tr(R.string.the_server_passed_no_traffic_at, time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
         if (stalled) Text(tr(R.string.this_server_s_network_cuts_transfers_off), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-        Text(selected?.string("name") ?: tr(R.string.no_server_selected), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = selected != null, onClick = scrollServers).wrapContentHeight(), color = if (selected != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
+        // A provider group's core may use another of its servers than the selected entry: the name says which.
+        val activeName = state.activeNode?.let { id -> catalog.nodes.firstOrNull { it.string("id") == id }?.string("name") }
+        Text(selected?.string("name")?.let { name -> name + activeName?.let { tr(R.string.route_via, it) }.orEmpty() } ?: tr(R.string.no_server_selected), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = selected != null, onClick = scrollServers).wrapContentHeight(), color = if (selected != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
         // A subscription update has its Cancel on the update line; Connect waits for it instead of turning into Stop.
         val stoppable = state.busy && !state.refreshing
         Button(onClick = { if (active) activity.repository.requestStop() else if (stoppable) activity.repository.cancel() else activity.connect() }, enabled = active || stoppable || selected != null && !state.refreshing,
@@ -1784,7 +1786,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
 
 @Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "") {
     var confirm by rememberSaveable { mutableStateOf(false) }
-    ActionTile(tr(R.string.reset_connection), "reset", summary, enabled = resetConnectionAllowed(state.connection, state.busy), destructive = true) { confirm = true }
+    ActionTile(tr(R.string.reset_connection), "reset", summary, enabled = resetConnectionAllowed(state.controlConnection, state.busy), destructive = true) { confirm = true }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(tr(R.string.reset_connection_2)) },
         text = { Text(tr(R.string.automatic_recovery_will_stop_your_saved)) },
         confirmButton = { TextButton({ confirm = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } },
@@ -1793,7 +1795,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
 }
 
 @Composable private fun BackupSupportScreen(state: AppState, activity: MainActivity, navigate: (String, String) -> Unit) {
-    val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+    val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     SettingsColumn {
         SettingsGroup(tr(R.string.encrypted_backup), tr(R.string.backups_contain_subscriptions_servers_and_routing)) {
             SettingsTile(tr(R.string.create_encrypted_backup), enabled = !state.busy) { navigate("backup", "") }

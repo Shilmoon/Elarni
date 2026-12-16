@@ -39,7 +39,10 @@ Standard keeps the tunnel's routes in place. It does not promise that nothing ev
   push notifications and iMessage.
 - iPhone: Enforce routes cannot be combined with Strict.
 
-Automatic recovery, which checks the connection and moves to a backup server, needs Strict.
+Connection recovery configured by the user still requires Strict for automatic
+backup selection. A [provider reserve group](PROVIDERS.md) works with Off,
+Standard and Strict. Its checks and server changes run inside the tunnel.
+The selected level still determines what happens if the tunnel itself stops.
 
 ## The warning under Strict
 
