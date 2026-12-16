@@ -6,12 +6,11 @@
 <title>Elarni: open-source VPN and proxy client</title>
 <meta name="description" content="Elarni is a free, open-source VPN and proxy client for Windows, macOS, Linux, Android and iPhone. VLESS, Hysteria2, TUIC, ShadowQUIC and WireGuard, with per-app routing.">
 <link rel="canonical" href="https://elarni.app/">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#284D42">
-<link rel="icon" href="/favicon.ico" sizes="48x48">
-<link rel="icon" type="image/png" sizes="96x96" href="/assets/favicon-96.png">
-<link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
-<link rel="preload" href="/fonts/onest-latin.woff2" as="font" type="font/woff2" crossorigin>
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0f1614">
+<link rel="icon" href="favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" sizes="96x96" href="assets/favicon-96.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Elarni">
 <meta property="og:title" content="Elarni: open-source VPN and proxy client">
@@ -51,211 +50,331 @@
   ]
 }
 </script>
-<style>
-@font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(/fonts/onest-cyrillic.woff2) format('woff2');unicode-range:U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116}
-@font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(/fonts/onest-latin-ext.woff2) format('woff2');unicode-range:U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF}
-@font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(/fonts/onest-latin.woff2) format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
-@font-face {font-family:'JetBrains Mono';font-style:normal;font-weight:400 600;font-display:swap;src:url(/fonts/jetbrains-mono-latin.woff2) format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
-*{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
-body{margin:0;background:var(--bg);color:var(--ink);font:400 18px/1.55 var(--sans);overflow-x:clip}
-a{color:var(--link);text-decoration-thickness:1px;text-underline-offset:3px}
-code,pre{font-family:var(--mono);font-size:.9em}
-.w{max-width:1160px;margin:0 auto;padding:0 32px}
-.top-bar{display:flex;justify-content:space-between;align-items:center;height:76px}
-.brand{display:flex;gap:11px;align-items:center;font-weight:600;font-size:21px;color:inherit;text-decoration:none;letter-spacing:-.01em}
-.brand img{width:32px;height:32px;display:block}
-.top-bar nav{display:flex;gap:28px;font-size:16px}
-.top-bar nav a{color:inherit;text-decoration:none}
-.top-bar nav a:hover{text-decoration:underline}
-h1{margin:0 0 24px}
-h2{font-weight:var(--h-weight);font-size:clamp(26px,2.7vw,32px);line-height:1.15;letter-spacing:-.02em;margin:0 0 22px}
-.lede{font-size:20px;line-height:1.5;margin:0 0 30px;max-width:31em}
-.download-heading{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:14px}
-.download-heading h2{margin:0;font-size:21px;font-weight:600;letter-spacing:-.01em}
-.download-heading a{font-size:16px}
-.actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:11px}
-.actions small{display:block;font-size:15px;font-weight:400}
-.btn{display:inline-block;background:var(--btn);color:var(--btn-ink);font-weight:600;padding:13px 22px;border-radius:7px;text-decoration:none}
-.btn:hover{filter:brightness(1.1)}
-[aria-busy=true]{cursor:progress;text-decoration:underline}
-section{padding-top:104px}
-table{border-collapse:collapse;width:100%}
-.files th,.files td{text-align:left;padding:15px 18px 15px 0;border-top:1px solid var(--rule);vertical-align:baseline;font-weight:400}
-.files th{font-weight:600;width:150px}
-.files td:nth-child(2){color:var(--muted);width:31%}
-.files td:last-child{text-align:right;padding-right:0}
-.formats{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:11px}
-.formats .btn{font-size:16px;padding:13px 16px}
-.files tr:last-child>*{border-bottom:1px solid var(--rule)}
-.small{font-size:16px;color:var(--muted);max-width:46em;margin:18px 0 0}
-.does{display:grid;grid-template-columns:1fr 1fr;gap:38px 72px}
-.does h3{font-size:19px;font-weight:600;margin:0 0 6px;letter-spacing:-.005em}
-.does p{margin:0;color:var(--muted);font-size:17px}
-.scroll{overflow-x:auto}
-.matrix{min-width:720px}
-.matrix th,.matrix td{padding:13px 16px 13px 0;border-top:1px solid var(--rule);text-align:left;font-size:16px;vertical-align:baseline;font-weight:400}
-.matrix thead th{border-top:0;font-weight:600}
-.matrix tbody th{font-weight:600;width:180px}
-.matrix tbody tr:last-child>*{border-bottom:1px solid var(--rule)}
-.matrix .no{color:var(--muted)}
-.verify p{max-width:40em;margin:0 0 16px}
-pre{background:var(--field);border:1px solid var(--rule);border-radius:8px;padding:16px 18px;overflow-x:auto;line-height:1.65;margin:0 0 16px;max-width:46em}
-footer{margin-top:112px;border-top:1px solid var(--rule)}
-footer .w{display:flex;justify-content:space-between;gap:14px 28px;flex-wrap:wrap;padding-top:26px;padding-bottom:44px;font-size:15px;color:var(--muted)}
-footer nav{display:flex;gap:22px;flex-wrap:wrap}
-footer a{color:var(--muted)}
-@media (max-width:860px){
-  body{font-size:17px}
-  .w{padding:0 20px}
-  section{padding-top:72px}
-  .does{grid-template-columns:1fr;gap:28px}
-  .files,.files tbody,.files tr,.files th,.files td{display:block;width:auto!important}
-  .files th{padding:16px 0 0;border-top:1px solid var(--rule)}
-  .files td{border:0!important;padding:2px 0;text-align:left!important}
-  .files td:last-child{padding-bottom:16px}
-  .formats{justify-content:flex-start;padding-top:6px}
-  .files tr:last-child>th{border-bottom:0}
-  .files tr:last-child{border-bottom:1px solid var(--rule)}
-  .top-bar nav{gap:20px}
-}
-
-:root{--sans:"Onest",system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,monospace;--h-weight:700;--bg:#F5F6F1;--ink:#14201b;--muted:#4f5d57;--rule:#d3d9cf;--link:#1d5a48;--btn:#284D42;--btn-ink:#F5F6F1;--field:#ffffff;}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1614;--ink:#e7ece8;--muted:#9baba4;--rule:#27322e;--link:#a9c6b8;--btn:#8FA79B;--btn-ink:#0f1614;--field:#161f1c;}}
-.w{max-width:1286px}
-.top{background:#284D42;color:#F5F6F1;--h1:clamp(40px,5vw,68px)}
-.hero{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,4fr);gap:56px;align-items:start;padding-top:64px}
-h1{font-weight:700;font-size:var(--h1);line-height:1.0;letter-spacing:-.035em;margin-bottom:28px}
-.top .lede{color:#cfdcd5}
-.top .btn{background:#F5F6F1;color:#1c3a31;text-align:center;padding-inline:0}
-.top .btn.secondary{background:transparent;color:inherit;box-shadow:inset 0 0 0 1px currentColor}
-.top .btn:hover{text-decoration:underline}
-.top .btn:focus-visible{outline-color:#F5F6F1}
-.top .ghost,.top .small{color:inherit}
-.shots{position:relative;margin-top:calc(var(--h1)*.115);padding-bottom:46px}
-.shots .desk{display:block;width:100%;height:auto;border-radius:10px;box-shadow:0 30px 70px rgba(5,18,14,.45)}
-.shots .phone{position:absolute;left:-12px;bottom:0;width:25%;height:auto;border-radius:20px;box-shadow:0 0 0 1px rgba(0,0,0,.6),0 22px 46px rgba(5,18,14,.5)}
-.top .hero{padding-bottom:72px}
-.feature .w{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:72px;align-items:start}
-.feature h2{font-size:clamp(30px,3.6vw,46px);line-height:1.05;letter-spacing:-.03em;margin-bottom:20px}
-.feature p{margin:0;color:var(--muted);max-width:26em}
-.feature dl{margin:0;display:grid;grid-template-columns:170px 1fr}
-.feature dt,.feature dd{margin:0;padding:17px 0;border-top:1px solid var(--rule)}
-.feature dt{font-weight:600}
-.feature dd{color:var(--muted)}
-.feature dl>:nth-last-child(-n+2){border-bottom:1px solid var(--rule)}
-@media (min-width:861px) and (min-aspect-ratio:5/4){
-  .top{min-height:100vh;min-height:100svh;display:flex;flex-direction:column}
-  .top .hero{flex:1;width:100%;align-content:center}
-}
-@media (max-width:860px){
-  h1{text-wrap:balance}
-  .hero{grid-template-columns:1fr;gap:36px;padding-top:28px}
-  .top .lede{font-size:18px;margin-bottom:26px}
-  .top .hero{padding-bottom:44px}
-  .shots{margin-top:0;padding-bottom:34px}
-  .shots .phone{left:16px;width:28%}
-  .feature .w{grid-template-columns:1fr;gap:28px}
-  .feature dl{grid-template-columns:1fr}
-  .feature dd{border-top:0;padding-top:0}
-  .feature dl>dt:nth-last-child(2){border-bottom:0}
-}
-:focus-visible{outline:2px solid currentColor;outline-offset:3px}
-</style>
+<link rel="stylesheet" href="site.css">
+<noscript><style>.demo-label span{display:none}.demo button:disabled{cursor:default}</style></noscript>
 </head>
-<body>
-<div class="top">
-<header><div class="w top-bar">
-  <a class="brand" href="/"><img src="/assets/mark-white.png" alt="" style="border-radius:0">Elarni</a>
-  <nav><a href="#download">Downloads</a><a href="https://github.com/Shilmoon/Elarni">Source</a></nav>
-</div></header>
-<div class="w hero">
-  <div>
-    <h1>An open-source VPN and proxy client.</h1>
-    <p class="lede">Import a link or QR code from your provider. On desktop and Android, choose which apps use the VPN.</p>
-    <div class="download-heading"><h2 id="get">Download Elarni</h2><a class="ghost" href="#download">All formats</a></div>
-    <div class="actions" role="group" aria-labelledby="get">
-      <a class="btn" data-package="msi" href="https://github.com/Shilmoon/Elarni/releases/latest">Windows <small>MSI x64</small></a>
-      <a class="btn" data-package="appimage" href="https://github.com/Shilmoon/Elarni/releases/latest">Linux <small>AppImage</small></a>
-      <a class="btn" data-package="apk" href="https://github.com/Shilmoon/Elarni/releases/latest">Android <small>APK arm64</small></a>
-    </div>
-    <p class="small"><a class="ghost" href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">macOS</a> and <a class="ghost" href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">iPhone</a> are source only.</p>
-  </div>
-  <div class="shots">
-    <img class="desk" fetchpriority="high" src="/assets/desktop.webp" width="2240" height="1480" alt="Elarni on a desktop, connected to a server, with the server list grouped by country">
-    <img class="phone" src="/assets/phone.webp" width="1080" height="2400" alt="Elarni on Android, connected to the same server">
-  </div>
-</div>
-</div>
+<body id="top" class="product">
+<header class="wrap topbar">
+  <a class="brand" href="#top"><img src="assets/mark-white.png" width="32" height="32" alt="">Elarni</a>
+  <nav aria-label="Main"><a href="#features">Features</a><a href="#setup">Get started</a><a href="#download">Downloads</a></nav>
+  <a class="source" href="https://github.com/Shilmoon/Elarni">
+    GitHub
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+      <path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/>
+    </svg>
+  </a>
+</header>
 <main>
-<section class="feature"><div class="w">
-  <div>
-    <h2>Decide app by app what goes through the tunnel.</h2>
-    <p>Per-app routing works on Windows, macOS, Linux and Android, in system VPN mode.</p>
+<section class="hero">
+<div class="intro wrap">
+  <h1>Choose which apps <em>use the VPN.</em></h1>
+  <p>A free, open-source VPN and proxy client for your own subscription.</p>
+  <div class="actions" role="group" aria-label="Download Elarni">
+  <a data-package="msi" href="https://github.com/Shilmoon/Elarni/releases/latest" aria-label="Download Elarni for Windows, MSI x64"><i aria-hidden="true" class="arrow_down"></i><span>Windows<small>MSI x64</small></span></a>
+  <a data-package="appimage" href="https://github.com/Shilmoon/Elarni/releases/latest" aria-label="Download Elarni for Linux, AppImage x64"><i aria-hidden="true" class="arrow_down"></i><span>Linux<small>AppImage</small></span></a>
+  <a data-package="apk" href="https://github.com/Shilmoon/Elarni/releases/latest" aria-label="Download Elarni for Android, APK ARM64"><i aria-hidden="true" class="arrow_down"></i><span>Android<small>APK arm64</small></span></a>
+</div>
+  <div class="options"><a href="#download">All downloads</a></div>
+</div>
+<div class="showcase wrap"><figure class="screens">
+  <img class="desktop" src="assets/desktop-dark.webp" width="2240" height="1480" fetchpriority="high" alt="Elarni on desktop with a connected server and a list of locations">
+  <img class="phone" src="assets/phone.webp" width="1080" height="2400" alt="Elarni on Android using the same example subscription">
+</figure></div>
+</section>
+<div class="field">
+<section id="features" class="wrap">
+  <div class="lead">
+    <h2>Try it before you install.</h2>
+    <p>Your device settings stay unchanged.</p>
   </div>
-  <dl>
-    <dt>Bypass</dt><dd>The apps you list connect directly. Everything else follows your routing.</dd>
-    <dt>Only listed</dt><dd>The apps you list follow your routing. Everything else connects directly.</dd>
-    <dt>A target per app</dt><dd>Direct, blocked, a server from any subscription, or a local SOCKS5 or HTTP proxy.</dd>
-  </dl>
-</div></section>
-<section><div class="w">
-  <h2>And the rest</h2>
-  <div class="does"><div><h3>Nine protocols</h3><p>VLESS, VMess, Trojan, Shadowsocks, SOCKS, Hysteria2, TUIC, ShadowQUIC and WireGuard.</p></div><div><h3>Links and subscriptions</h3><p>Share links, subscriptions, QR codes and config files.</p></div><div><h3>System VPN or local proxy</h3><p>The whole device through the tunnel, or only a local SOCKS and HTTP proxy.</p></div><div><h3>Routing profiles</h3><p>Routing rules and DNS in each profile, and the routing that providers publish for Happ.</p></div><div><h3>Encrypted storage</h3><p>Profiles are encrypted on disk, backups with a password.</p></div><div><h3>Command line</h3><p><code>elarni-cli</code> controls the app or runs it without a window, on Linux also as a boot service.</p></div><div><h3>Signed updates</h3><p>An installed copy accepts an update only when the release signature and the checksum check out.</p></div><div><h3>Open source</h3><p>GPL-3.0-or-later, on a fork of Xray-core. Each release has its sources and build provenance.</p></div></div>
-</div></section>
-
-<section id="download"><div class="w">
-  <h2>All downloads</h2>
-  <table class="files"><tbody>
-    <tr><th scope="row">Windows</th><td>x64. Unsigned, so SmartScreen may warn on first run.</td>
-      <td><div class="formats">
-        <a class="btn" data-package="msi" href="https://github.com/Shilmoon/Elarni/releases/latest">MSI installer</a>
-        <a class="btn" data-package="zip" href="https://github.com/Shilmoon/Elarni/releases/latest">Portable ZIP</a>
-      </div></td></tr>
-    <tr><th scope="row">Linux</th><td>Ubuntu 22.04 or newer, x86-64</td>
-      <td><div class="formats">
-        <a class="btn" data-package="deb" href="https://github.com/Shilmoon/Elarni/releases/latest">.deb</a>
-        <a class="btn" data-package="appimage" href="https://github.com/Shilmoon/Elarni/releases/latest">AppImage</a>
-        <a class="btn" data-package="tar" href="https://github.com/Shilmoon/Elarni/releases/latest">Portable tar.gz</a>
-      </div></td></tr>
-    <tr><th scope="row">Android</th><td>Android 11 or newer, ARM64</td>
-      <td><div class="formats"><a class="btn" data-package="apk" href="https://github.com/Shilmoon/Elarni/releases/latest">Download APK</a></div></td></tr>
-    <tr><th scope="row">macOS</th><td>Apple Silicon, macOS 13 or newer</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">Build from source</a></td></tr>
-    <tr><th scope="row">iPhone</th><td>iOS 18 or newer</td><td><a href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">Build with Xcode</a></td></tr>
-  </tbody></table>
-  <p class="small">MSI, <code>.deb</code>, AppImage and APK installs update themselves. See <a href="https://github.com/Shilmoon/Elarni/releases/latest">release notes and checksums</a> on GitHub.</p>
-</div></section>
-
-
-<section><div class="w">
-  <h2>What works where</h2>
-  <div class="scroll"><table class="matrix">
-    <thead><tr><th></th><th scope="col">Windows</th><th scope="col">macOS</th><th scope="col">Linux</th><th scope="col">Android</th><th scope="col">iPhone</th></tr></thead>
-    <tbody>
-      <tr><th scope="row">System VPN</th><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
-      <tr><th scope="row">Per-app routing</th><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td><td class="no">No</td></tr>
-      <tr><th scope="row"><code>elarni-cli</code></th><td>Yes</td><td>Yes</td><td>Yes</td><td class="no">No</td><td class="no">No</td></tr>
-      <tr><th scope="row">Updates itself</th><td>MSI</td><td class="no">No</td><td><code>.deb</code>, AppImage</td><td>APK</td><td class="no">No</td></tr>
-      <tr><th scope="row">Published build</th><td>Yes</td><td class="no">Source only</td><td>Yes</td><td>Yes</td><td class="no">Source only</td></tr>
-    </tbody>
-  </table></div>
-</div></section>
-
-
-<section class="verify"><div class="w">
-  <h2>Check a download</h2>
-  <p>Put <code>SHA256SUMS</code> next to the file you downloaded, then:</p>
-  <pre><code>sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify &lt;file&gt; --repo Shilmoon/elarni</code></pre>
-  <p class="small">The <a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md">release guide</a> has the Sigstore check for <code>SHA256SUMS</code> itself.</p>
-</div></section>
-
+  <div class="board">
+    <div class="zone zone-routing" id="example">
+      <div class="zone-copy">
+        <h3 id="routing-title">One device.<br>Different routes.</h3>
+        <p>Use system VPN mode on desktop and Android.</p>
+        <a class="more" href="https://github.com/Shilmoon/Elarni/blob/main/docs/PER_APP_ROUTING.md">Routing guide</a>
+      </div>
+      <div class="demo" id="routing-demo" role="group" aria-labelledby="routing-title">
+      <div class="demo-label"><span>Switch routes</span></div>
+      <div class="diagram">
+        <div class="apps">
+          <button type="button" aria-pressed="true" aria-label="Use VPN for browser" disabled>
+            <i aria-hidden="true" class="globe"></i><span>Browser</span>
+            <span class="switch" aria-hidden="true"></span>
+          </button>
+          <button type="button" aria-pressed="false" aria-label="Use VPN for calls" disabled>
+            <i aria-hidden="true" class="waveform_path"></i><span>Calls</span>
+            <span class="switch" aria-hidden="true"></span>
+          </button>
+          <button type="button" aria-pressed="true" aria-label="Use VPN for chat" disabled>
+            <i aria-hidden="true" class="chat_bubble"></i><span>Chat</span>
+            <span class="switch" aria-hidden="true"></span>
+          </button>
+        </div>
+        <svg class="paths" viewBox="0 0 100 120" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M0 20 C50 20 50 30 100 30" class="vpn"/>
+          <path d="M0 60 C50 60 50 90 100 90" class="direct"/>
+          <path d="M0 100 C50 100 50 30 100 30" class="vpn"/>
+        </svg>
+        <div class="targets">
+          <div class="vpn"><i class="lock" aria-hidden="true"></i>VPN</div>
+          <div class="direct"><i class="arrow_up_right" aria-hidden="true"></i>Direct</div>
+        </div>
+      </div>
+      <p class="example-note" aria-live="polite">Browser and chat use the VPN. Calls connect directly.</p>
+      <script>
+        const routing = document.getElementById('routing-demo');
+        const apps = Array.from(routing.querySelectorAll('.apps button'));
+        const paths = routing.querySelectorAll('.paths path');
+        const note = routing.querySelector('.example-note');
+        const routes = ['vpn', 'direct'];
+        const targets = routing.querySelectorAll('.targets div');
+        apps.forEach((app, index) => {
+          app.disabled = false;
+          app.addEventListener('click', () => {
+            const vpn = app.getAttribute('aria-pressed') !== 'true';
+            app.setAttribute('aria-pressed', vpn);
+            const start = 20 + 40 * index;
+            const end = vpn ? 30 : 90;
+            paths[index].setAttribute('d', 'M0 ' + start + ' C50 ' + start + ' 50 ' + end + ' 100 ' + end);
+            paths[index].setAttribute('class', vpn ? 'vpn' : 'direct');
+            const groups = routes.map((route, i) => {
+              const names = apps.filter(button => (button.getAttribute('aria-pressed') === 'true') === (i === 0))
+                .map(button => button.textContent.trim().toLowerCase());
+              targets[i].classList.toggle('idle', !names.length);
+              if (!names.length) return '';
+              const list = names.length === 3 ? 'all three apps' : names.join(' and ');
+              const verb = route === 'vpn' ? 'use' : 'connect';
+              const suffix = names.length === 1 && list !== 'calls' ? 's' : '';
+              return list[0].toUpperCase() + list.slice(1) + ' ' + verb + suffix +
+                (route === 'vpn' ? ' the VPN.' : ' directly.');
+            });
+            note.textContent = groups.filter(Boolean).join(' ');
+          });
+        });
+      </script>
+    </div>
+    </div>
+    <div class="zone zone-wifi">
+      <div class="zone-copy">
+        <h3 id="wifi-title">Wi-Fi rules</h3>
+        <p>Enable auto-connect on desktop for untrusted Wi-Fi.</p>
+      </div>
+      <div class="demo" id="wifi-demo" role="group" aria-labelledby="wifi-title">
+      <div class="demo-label"><span>Select Wi-Fi</span></div>
+      <div class="wifi-map">
+        <div class="networks">
+          <button type="button" class="direct" aria-pressed="false" disabled>
+            <i aria-hidden="true" class="house"></i><span>Home<small>Trusted</small></span>
+          </button>
+          <button type="button" class="vpn" aria-pressed="true" disabled>
+            <i aria-hidden="true" class="wifi"></i><span>Café<small>Untrusted</small></span>
+          </button>
+        </div>
+        <svg class="paths" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M25 0 C25 60 50 40 50 100" class="standby"/>
+          <path d="M75 0 C75 60 50 40 50 100" class="vpn"/>
+        </svg>
+        <div class="targets">
+          <div class="vpn"><i class="lock" aria-hidden="true"></i><span>Start VPN</span></div>
+        </div>
+      </div>
+      <p class="example-note" aria-live="polite">Café isn’t on your trusted list. Elarni starts the VPN.</p>
+      <script>
+        const wifi = document.getElementById('wifi-demo');
+        const networks = wifi.querySelectorAll('button');
+        const branches = wifi.querySelectorAll('path');
+        const outcome = wifi.querySelector('.targets div');
+        networks.forEach(network => {
+          network.disabled = false;
+          network.addEventListener('click', () => {
+            networks.forEach((choice, index) => {
+              choice.setAttribute('aria-pressed', choice === network);
+              branches[index].setAttribute('class', choice === network ? choice.className : 'standby');
+            });
+            const trusted = network.classList.contains('direct');
+            outcome.className = network.className;
+            outcome.querySelector('i').className = trusted ? 'check_mark' : 'lock';
+            outcome.querySelector('span').textContent = trusted ? 'No change' : 'Start VPN';
+            wifi.querySelector('.example-note').textContent = trusted
+              ? 'Home is trusted. The VPN stays as it was.'
+              : 'Café isn’t on your trusted list. Elarni starts the VPN.';
+          });
+        });
+      </script>
+    </div>
+    </div>
+    <div class="zone zone-recovery">
+      <div class="zone-copy">
+        <h3 id="recovery-title">Server recovery</h3>
+        <p>If reconnection fails, Elarni tries backups in order.</p>
+      </div>
+      <div class="demo" id="recovery-demo" role="group" aria-labelledby="recovery-title">
+      <div class="demo-label"><span>Toggle servers</span></div>
+      <div class="diagram recovery-map">
+        <div class="targets">
+          <div class="vpn"><i class="device_laptop" aria-hidden="true"></i>Device</div>
+        </div>
+        <svg class="paths" viewBox="0 0 100 120" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M0 60 C50 60 50 20 100 20" class="offline"/>
+          <path d="M0 60 H100" class="vpn"/>
+          <path d="M0 60 C50 60 50 100 100 100" class="standby"/>
+        </svg>
+        <div class="servers">
+          <button type="button" aria-pressed="false" aria-label="Frankfurt available" disabled>
+            <i class="xmark" aria-hidden="true"></i><span>Frankfurt</span><small>Offline</small>
+          </button>
+          <button type="button" aria-pressed="true" aria-label="Oslo available" aria-current="true" disabled>
+            <i class="check_mark" aria-hidden="true"></i><span>Oslo</span><small>In use</small>
+          </button>
+          <button type="button" aria-pressed="true" aria-label="Warsaw available" disabled>
+            <i class="globe" aria-hidden="true"></i><span>Warsaw</span><small>Ready</small>
+          </button>
+        </div>
+      </div>
+      <p class="example-note" aria-live="polite">Frankfurt is offline. Elarni connects to Oslo.</p>
+      <script>
+        const recovery = document.getElementById('recovery-demo');
+        const servers = Array.from(recovery.querySelectorAll('button'));
+        const connections = recovery.querySelectorAll('path');
+        const available = server => server.getAttribute('aria-pressed') === 'true';
+        servers.forEach(server => {
+          server.disabled = false;
+          server.addEventListener('click', () => {
+            server.setAttribute('aria-pressed', !available(server));
+            const active = servers.find(available);
+            servers.forEach((choice, index) => {
+              const selected = choice === active;
+              const ready = available(choice);
+              choice.setAttribute('aria-current', selected);
+              choice.querySelector('i').className = selected ? 'check_mark' : ready ? 'globe' : 'xmark';
+              choice.querySelector('small').textContent = selected ? 'In use' : ready ? 'Ready' : 'Offline';
+              connections[index].setAttribute('class', selected ? 'vpn' : ready ? 'standby' : 'offline');
+            });
+            recovery.querySelector('.targets div').className = active ? 'vpn' : 'offline';
+            const note = recovery.querySelector('.example-note');
+            if (!active) {
+              note.textContent = 'All three servers are offline. Elarni stops trying and alerts you.';
+            } else if (active === servers[0]) {
+              note.textContent = 'Frankfurt is available. Elarni uses your first choice.';
+            } else {
+              const city = active.querySelector('span').textContent;
+              note.textContent = 'Frankfurt is offline. Elarni connects to ' + city + '.';
+            }
+          });
+        });
+      </script>
+    </div>
+    </div>
+  </div>
+</section>
+<section id="setup" class="wrap">
+  <div class="lead">
+    <h2>Your first connection</h2>
+    <p>Bring your own subscription. Elarni doesn’t provide servers.</p>
+  </div>
+  <ol class="steps">
+  <li><div><h3>Get a link from your provider</h3><p>Ask for a subscription link or QR code.</p></div></li>
+  <li><div><h3>Import your subscription</h3><p>Paste the link, scan the code or open a configuration file.</p></div></li>
+  <li><div><h3>Choose a server and connect</h3><p>Press <strong>Connect</strong>. Allow VPN access when prompted.</p></div></li>
+</ol>
+</section>
+</div>
+<section class="block wrap split" id="more">
+  <div><h2>More features</h2></div>
+  <div><details>
+  <summary>Switch between work and home<i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><p>Keep separate routing rules and DNS settings in each profile. You can also import provider rules in the Happ format.</p></div>
+</details>
+<details>
+  <summary>Use an existing configuration<i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><p>Import links, subscriptions, QR codes or files. Choose a system VPN or a local SOCKS or HTTP proxy. Elarni supports VLESS, VMess, Trojan, Shadowsocks, SOCKS, Hysteria2, TUIC, ShadowQUIC and WireGuard.</p></div>
+</details>
+<details>
+  <summary>Move to a new device<i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><p>Profiles are encrypted on disk. Export a password-protected backup to transfer settings to another device.</p></div>
+</details>
+<details>
+  <summary>Run without a window<i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><p>Use <code>elarni-cli</code> on desktop or run Elarni as a boot service on Linux. <a href="https://github.com/Shilmoon/Elarni/blob/main/docs/HEADLESS.md">Command line guide</a></p></div>
+</details></div>
+</section>
+<section id="download" class="block">
+  <div class="wrap split">
+    <div><h2>All downloads</h2>
+      <p>Choose your system for installation options and requirements.</p>
+      <a class="more" href="https://github.com/Shilmoon/Elarni/releases/latest">Release notes and checksums <i aria-hidden="true" class="arrow_up_right"></i></a>
+    </div>
+    <div class="systems">
+<details>
+  <summary><span class="os">Windows<small>Windows 10 or 11, x64</small></span><span class="format">2 formats</span><i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><div class="formats"><a class="package" data-package="msi" href="https://github.com/Shilmoon/Elarni/releases/latest"><i aria-hidden="true" class="arrow_down"></i>MSI installer</a><a class="package" data-package="zip" href="https://github.com/Shilmoon/Elarni/releases/latest"><i aria-hidden="true" class="arrow_down"></i>Portable ZIP</a></div><p>The Windows packages are unsigned. SmartScreen may show a warning the first time you open Elarni. The MSI installation updates automatically. The ZIP is portable. System VPN, per-app routing and the command line are available.</p></div>
+</details>
+<details>
+  <summary><span class="os">Linux<small>Ubuntu 22.04 or newer, x86-64</small></span><span class="format">3 formats</span><i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><div class="formats"><a class="package" data-package="deb" href="https://github.com/Shilmoon/Elarni/releases/latest"><i aria-hidden="true" class="arrow_down"></i>.deb</a><a class="package" data-package="appimage" href="https://github.com/Shilmoon/Elarni/releases/latest"><i aria-hidden="true" class="arrow_down"></i>AppImage</a><a class="package" data-package="tar" href="https://github.com/Shilmoon/Elarni/releases/latest"><i aria-hidden="true" class="arrow_down"></i>Portable tar.gz</a></div><p>Use the Debian package on Ubuntu or make the AppImage executable before opening it. Both update automatically. The archive is portable. System VPN, per-app routing and the command line are available. <a href="https://github.com/Shilmoon/Elarni/blob/main/linux/README.md">Linux instructions</a></p></div>
+</details>
+<details>
+  <summary><span class="os">Android<small>Android 11 or newer, ARM64</small></span><span class="format">APK file</span><i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><div class="formats"><a class="package" data-package="apk" href="https://github.com/Shilmoon/Elarni/releases/latest"><i aria-hidden="true" class="arrow_down"></i>Android APK</a></div><p>Install the APK on an ARM64 device. The app supports system VPN, per-app routing and automatic updates.</p></div>
+</details>
+<details>
+  <summary><span class="os">macOS<small>macOS 13 or newer, Apple Silicon</small></span><span class="format">Source only</span><i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><div class="formats"><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md#macos">Build for macOS</a></div><p>There is no published installer. The desktop app supports system VPN, per-app routing and the command line.</p></div>
+</details>
+<details>
+  <summary><span class="os">iPhone<small>iOS 18 or newer</small></span><span class="format">Source only</span><i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><div class="formats"><a href="https://github.com/Shilmoon/Elarni/blob/main/ios/README.md">Build with Xcode</a></div><p>There is no published iPhone build. Build with Xcode to use the system VPN. Per-app routing and the command line are unavailable.</p></div>
+</details>
+<details>
+  <summary>Verify a download<i aria-hidden="true" class="chevron_down"></i></summary>
+  <div class="answer"><p>Save <code>SHA256SUMS</code> from the <a href="https://github.com/Shilmoon/Elarni/releases/latest">release</a> beside the file. On Linux, check the hash and build provenance with these commands, replacing <code>FILE</code> with the package name.</p>
+    <pre>sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify FILE --repo Shilmoon/elarni</pre>
+    <p><a href="https://github.com/Shilmoon/Elarni/blob/main/docs/RELEASING.md">Signature guide</a></p></div>
+</details>
+    </div>
+  </div>
+</section>
 </main>
-
-<footer><div class="w">
-  <span>Elarni is free software under GPL-3.0-or-later.</span>
-  <nav><a href="https://github.com/Shilmoon/Elarni">Source</a><a href="https://github.com/Shilmoon/Elarni/releases">Releases</a><a href="https://github.com/Shilmoon/Elarni/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/Shilmoon/Elarni/blob/main/SECURITY.md">Security</a></nav>
-</div></footer>
-<script src="/downloads.js"></script>
+<footer class="wrap">
+  <a class="brand" href="#top"><img src="assets/mark-white.png" width="32" height="32" alt="">Elarni</a>
+  <span>Free software under <a href="https://github.com/Shilmoon/Elarni/blob/main/LICENSE">GPL-3.0-or-later</a></span>
+  <nav aria-label="Project"><a href="https://github.com/Shilmoon/Elarni">Source</a><a href="https://github.com/Shilmoon/Elarni/releases">Releases</a><a href="https://github.com/Shilmoon/Elarni/blob/main/CHANGELOG.md">Changelog</a><a href="https://github.com/Shilmoon/Elarni/blob/main/SECURITY.md">Security</a></nav>
+</footer>
+<script src="downloads.js"></script>
+<script>
+  // Keep the keyboard and reading order in sync with the download layout.
+  const current = document.querySelector('.actions .secondary') &&
+    document.querySelector('.actions a:not(.secondary)');
+  if (current) {
+    current.parentElement.prepend(current);
+    const file = document.querySelector('.systems [data-package="' + current.dataset.package + '"]');
+    if (file) file.closest('details').open = true;
+  }
+</script>
 </body>
+<!-- GitHub mark from @primer/octicons (mark-github-16.svg)
+MIT License
+
+Copyright (c) 2026 GitHub Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
 </html>
