@@ -89,6 +89,11 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
     let android_overflow: Vec<String> = (1u16..=36)
         .map(|i| format!("{:04x}::1/128", i << 8))
         .collect();
+    // Overlapping IPv6 includes ::/0..::/36 (37 prefixes -> 4076 <= 4096 before dedup)
+    // vs ::/0..::/37 (38 prefixes -> 4161 > 4096 before dedup) when excluding ::2/128.
+    let android_overlap_ok: Vec<String> = (0u8..=36).map(|bits| format!("::/{bits}")).collect();
+    let android_overlap_overflow: Vec<String> =
+        (0u8..=37).map(|bits| format!("::/{bits}")).collect();
 
     vec![
         // Windows
@@ -347,6 +352,14 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
             "android: tooManyExpandedRoutes over 4096 rejected",
             json!({"platform": "android", "includedRoutes": ["::/0"], "excludedRoutes": android_overflow}),
         ),
+        (
+            "android: overlapping includes within 4096 before dedup accepted",
+            json!({"platform": "android", "includedRoutes": android_overlap_ok, "excludedRoutes": ["::2/128"]}),
+        ),
+        (
+            "android: overlapping includes exceeding 4096 before dedup rejected",
+            json!({"platform": "android", "includedRoutes": android_overlap_overflow, "excludedRoutes": ["::2/128"]}),
+        ),
     ]
 }
 
@@ -431,6 +444,8 @@ fn ffi_rejects_malformed_route_plan_payloads() {
         json!("windows"),
         json!({}),
         json!({"platform": "freebsd", "includedRoutes": ["10.0.0.0/8"]}),
+        json!({"platform": {"windows": null}, "includedRoutes": ["10.0.0.0/8"], "excludedRoutes": []}),
+        json!({"platform": {"android": null}, "includedRoutes": ["10.0.0.0/8"], "excludedRoutes": []}),
         json!({"platform": "windows"}),
         json!({"platform": "windows", "includedRoutes": [123]}),
         json!({"platform": "windows", "includedRoutes": ["10.0.0.0/8"], "excludedRoutes": [null]}),
@@ -475,6 +490,19 @@ fn route_plan_fixture_matches_the_library() {
         let (status, response) = call_ffi("routePlan", payload.clone());
         assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
         assert_eq!(response["schemaVersion"], 1, "{name}");
+        if platform == RoutePlatform::Android && response["ok"] == true {
+            let loopback = [
+                CidrPrefix::parse("127.0.0.0/8").unwrap(),
+                CidrPrefix::parse("::1/128").unwrap(),
+            ];
+            for item in response["installed"].as_array().unwrap() {
+                let p = CidrPrefix::parse(item.as_str().unwrap()).unwrap();
+                assert!(
+                    !loopback.iter().any(|lb| p.overlaps(*lb)),
+                    "{name}: Android installed prefix {p} must not cover loopback"
+                );
+            }
+        }
         if let Some(err) = response["error"].as_str() {
             errors.insert(err.to_owned());
         }

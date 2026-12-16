@@ -42,11 +42,11 @@ class RoutePlanContractTest {
     }
 
     /** Exact IP address-set equivalence: A == B iff (A \ B) and (B \ A) are both empty. */
-    private fun sameAddressSet(a: List<Cidr>, b: List<Cidr>): Boolean {
-        fun subtractAll(from: List<Cidr>, removed: List<Cidr>): List<Cidr> =
-            removed.fold(from) { acc, ex -> acc.flatMap { it.subtract(ex) } }
-        return subtractAll(a, b).isEmpty() && subtractAll(b, a).isEmpty()
-    }
+    private fun subtractAll(from: List<Cidr>, removed: List<Cidr>): List<Cidr> =
+        removed.fold(from) { acc, ex -> acc.flatMap { it.subtract(ex) } }
+
+    private fun sameAddressSet(a: List<Cidr>, b: List<Cidr>): Boolean =
+        subtractAll(a, b).isEmpty() && subtractAll(b, a).isEmpty()
 
     private fun JSONArray.toStringList(): List<String> = (0 until length()).map { getString(it) }
 
@@ -104,6 +104,22 @@ class RoutePlanContractTest {
         val routingPathDiscoveryV6Divergence =
             "android: discovery-only ipv6 include drops ipv6 required ranges"
 
+        // Pre-existing Android Settings.Cidr.routes divergence: filters only prefixes whose network
+        // address is loopback, leaving loopback covered when a broader prefix (e.g. 0.0.0.0/1 or
+        // ::/1) contains 127.0.0.0/8 or ::1/128, whereas Rust routePlan carves out both loopback
+        // ranges from installed coverage to match preview.
+        val loopbackV4 = Cidr.parse("127.0.0.0/8", ::jvmNumericAddress)
+        val loopbackV6 = Cidr.parse("::1/128", ::jvmNumericAddress)
+        val androidLoopback = listOf(loopbackV4, loopbackV6)
+        val kotlinRetainsLoopback = mapOf(
+            "android: default dual-stack excludes discovery" to listOf(loopbackV4, loopbackV6),
+            "android: keepDiscovery lockdown keeps discovery while preview excludes loopback" to listOf(loopbackV4, loopbackV6),
+            "android: includeAllNetworks expands to dual-stack" to listOf(loopbackV4, loopbackV6),
+            "android: exclusions overlapping fakedns and tunnel dns protected" to listOf(loopbackV4, loopbackV6),
+            "android: 0.0.0.0/0 excludes loopback in preview" to listOf(loopbackV4),
+            "android: overlapping includes within 4096 before dedup accepted" to listOf(loopbackV6),
+        )
+
         for (i in 0 until cases.length()) {
             val entry = cases.getJSONObject(i)
             val name = entry.getString("name")
@@ -134,15 +150,29 @@ class RoutePlanContractTest {
             val kotlinInstalled = Cidr.routes(settings, keepDiscovery = keepDiscovery, resolve = ::jvmNumericAddress)
             val rustInstalled = response.getJSONArray("installed").toStringList()
                 .map { Cidr.parse(it, ::jvmNumericAddress) }
-            assertEquals(
-                "$name: installed prefix set mismatch vs Settings.Cidr.routes",
-                rustInstalled.toSet(),
-                kotlinInstalled.toSet(),
-            )
-            assertTrue(
-                "$name: installed IP address set mismatch vs Settings.Cidr.routes",
-                sameAddressSet(kotlinInstalled, rustInstalled),
-            )
+            // Rust installed routes must never cover either loopback family.
+            assertEquals("$name: Rust installed routes must exclude 127.0.0.0/8", listOf(loopbackV4), subtractAll(listOf(loopbackV4), rustInstalled))
+            assertEquals("$name: Rust installed routes must exclude ::1/128", listOf(loopbackV6), subtractAll(listOf(loopbackV6), rustInstalled))
+            val retainedByKotlin = kotlinRetainsLoopback[name]
+            if (retainedByKotlin != null) {
+                for (lb in retainedByKotlin) {
+                    assertTrue("$name: expected pre-existing Kotlin Settings.Cidr.routes to retain $lb", subtractAll(listOf(lb), kotlinInstalled).isEmpty())
+                }
+                assertTrue(
+                    "$name: installed IP address set mismatch vs Settings.Cidr.routes after carving loopback",
+                    sameAddressSet(subtractAll(kotlinInstalled, androidLoopback), rustInstalled),
+                )
+            } else {
+                assertEquals(
+                    "$name: installed prefix set mismatch vs Settings.Cidr.routes",
+                    rustInstalled.toSet(),
+                    kotlinInstalled.toSet(),
+                )
+                assertTrue(
+                    "$name: installed IP address set mismatch vs Settings.Cidr.routes",
+                    sameAddressSet(kotlinInstalled, rustInstalled),
+                )
+            }
             assertEquals(
                 "$name: routesIpv6 mismatch vs Settings.Cidr.routes",
                 response.getBoolean("routesIpv6"),

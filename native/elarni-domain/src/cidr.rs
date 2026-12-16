@@ -212,6 +212,35 @@ pub fn subtract_cidrs_capped(
     Some(remaining)
 }
 
+/// Exact prefix subtraction preserving intermediate multiplicity until each step has passed
+/// `max_prefixes`, then deduplicating the result — matching Android `Settings.Cidr.routes`.
+fn subtract_cidrs_capped_preserving_duplicates(
+    included: &[CidrPrefix],
+    excluded: &[CidrPrefix],
+    max_prefixes: usize,
+) -> Option<Vec<CidrPrefix>> {
+    let mut remaining = included.to_vec();
+    if remaining.len() > max_prefixes {
+        return None;
+    }
+    for &removed in excluded {
+        if remaining.is_empty() {
+            break;
+        }
+        let mut next = Vec::with_capacity(remaining.len());
+        for prefix in remaining {
+            for piece in prefix.subtract(removed) {
+                next.push(piece);
+                if next.len() > max_prefixes {
+                    return None;
+                }
+            }
+        }
+        remaining = next;
+    }
+    Some(dedup_prefixes(remaining))
+}
+
 /// Whether at least one address in `included` survives subtracting `excluded`.
 pub fn has_uncovered_cidr(included: &[CidrPrefix], excluded: &[CidrPrefix]) -> bool {
     fn has_remainder(prefix: CidrPrefix, excluded: &[CidrPrefix], start: usize) -> bool {
@@ -439,9 +468,22 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
         _ => MAX_EXPANDED_DESKTOP,
     };
 
-    let Some(mut remaining) =
+    let Some(mut remaining) = (if req.platform == RoutePlatform::Android {
+        subtract_cidrs_capped_preserving_duplicates(
+            &base_included,
+            &effective_excluded,
+            max_expanded,
+        )
+        .and_then(|deduped| {
+            subtract_cidrs_capped(
+                &deduped,
+                &parse_constants(ANDROID_LOOPBACK_CIDRS),
+                max_expanded,
+            )
+        })
+    } else {
         subtract_cidrs_capped(&base_included, &effective_excluded, max_expanded)
-    else {
+    }) else {
         return RoutePlanResponse::failure(
             RoutePlanError::TooManyExpandedRoutes,
             canonical_included,
