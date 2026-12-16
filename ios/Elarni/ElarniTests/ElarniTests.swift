@@ -3553,6 +3553,14 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "user entries must stay first without duplicates")
     draft.addRussianSites()
     XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "re-applying the preset must be idempotent")
+
+    RoutingPresets.setLoaderForTest { throw RoutingPresets.Failure.invalidResponse }
+    defer { RoutingPresets.setLoaderForTest(nil) }
+    var failingDraft = RoutingDraft(object: ["DirectSites": ["domain:example.test"]])
+    XCTAssertThrowsError(try failingDraft.applyRussianSites()) { error in
+      XCTAssertEqual(error as? RoutingPresets.Failure, .invalidResponse)
+    }
+    XCTAssertEqual(failingDraft.lines("DirectSites"), ["domain:example.test"])
   }
 
   // A routing link that turns a profile on needs a selected server, and says so.

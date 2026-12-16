@@ -182,13 +182,20 @@ void main() {
       await tester.tap(find.byKey(const Key('routing-preset:Direct')));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Russian sites direct'));
-      await tester.pump();
-      // Still awaiting the in-flight routingPresets response.
+      await tester.pumpAndSettle();
+      // Still awaiting the in-flight routingPresets response: Save must stay disabled so it cannot omit the preset.
       expect(find.text('All .ru sites'), findsNothing);
+      final saveButton = find.widgetWithText(FilledButton, 'Validate and save');
+      expect(tester.widget<FilledButton>(saveButton).onPressed, isNull);
+      await tester.tap(saveButton, warnIfMissed: false);
+      await tester.pump();
+      expect(saved, isNull);
+      expect(find.byType(RoutingEditor), findsOneWidget);
       gate.complete();
       await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(saveButton).onPressed, isNotNull);
       expect(find.text('All .ru sites'), findsOneWidget);
-      await tester.tap(find.text('Validate and save'));
+      await tester.tap(saveButton);
       await tester.pumpAndSettle();
       final presets = RoutingPresetsData.fromMap(routingPresetsFixture);
       expect(

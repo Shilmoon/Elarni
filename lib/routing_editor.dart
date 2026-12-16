@@ -201,9 +201,30 @@ class _RoutingEditorState extends State<RoutingEditor> {
   }
 
   Future<void> _applyRussianSitesPreset() async {
-    final presets = await _resolvePresets();
-    if (presets == null || !mounted) return;
-    _addSites('DirectSites', presets.russianSites);
+    final cached = _presets ?? widget.explain.peekPresets();
+    if (cached != null) {
+      _presets = cached;
+      _addSites('DirectSites', cached.russianSites);
+      return;
+    }
+    var cancelled = false;
+    late final void Function({bool notify}) cancel;
+    void finish({bool notify = true}) {
+      if (_pendingAdds.remove(cancel) && notify && mounted) setState(() {});
+    }
+
+    cancel = ({bool notify = true}) {
+      cancelled = true;
+      finish(notify: notify);
+    };
+    setState(() => _pendingAdds.add(cancel));
+    try {
+      final presets = await _resolvePresets();
+      if (cancelled || presets == null || !mounted) return;
+      _addSites('DirectSites', presets.russianSites);
+    } finally {
+      finish();
+    }
   }
 
   @override

@@ -13,6 +13,8 @@ struct RoutingEditor: View {
   var inSheet = false
   /// Settings › DNS's Custom DNS: the DNS tab alone, for every server, saved into the settings.
   private var custom = false
+  /// True when opening a new profile or Custom DNS failed to load Rust defaults.
+  private let presetsLoadFailed: Bool
 
   @State private var draft: RoutingDraft
   @State private var baseline: [String: Any]
@@ -39,6 +41,7 @@ struct RoutingEditor: View {
     self.profile = profile
     self.backTitle = backTitle
     self.inSheet = inSheet
+    presetsLoadFailed = profile == nil && (try? RoutingPresets.load()) == nil
     let draft = RoutingDraft(profile)
     _draft = State(initialValue: draft)
     _baseline = State(initialValue: draft.composed())
@@ -51,6 +54,7 @@ struct RoutingEditor: View {
     backTitle = String(localized: "Settings")
     inSheet = true
     custom = true
+    presetsLoadFailed = fields == nil && (try? RoutingPresets.load()) == nil
     let draft = RoutingDraft(object: fields ?? RoutingDraft.newCustomDNS)
     _draft = State(initialValue: draft)
     _baseline = State(initialValue: draft.composed())
@@ -96,6 +100,9 @@ struct RoutingEditor: View {
       }
     }
     .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+    .onAppear {
+      if presetsLoadFailed { model.launch { throw IOSAppError.invalidSettings } }
+    }
     .navigationBarBackButtonHidden(inSheet || dirty)
     .interactiveDismissDisabled(inSheet && (dirty || model.busy))
     .toolbar {
@@ -287,7 +294,9 @@ struct RoutingEditor: View {
             Button("Move down", systemImage: "arrow.down") { draft.shift(action, by: 1) }.disabled(order.last == action)
             Button("Edit as text", systemImage: "text.alignleft") { asText = GroupSelection(action: action) }
             if action == .direct {
-              Button { draft.addRussianSites() } label: { Text("Russian sites direct"); Text(".ru, .рф, .su and these services' other domains") }
+              Button {
+                model.launch { try draft.applyRussianSites() }
+              } label: { Text("Russian sites direct"); Text(".ru, .рф, .su and these services' other domains") }
             }
           } label: {
             Image(systemName: "ellipsis.circle").imageScale(.large).frame(width: 36, height: 30).contentShape(Rectangle())
@@ -666,7 +675,7 @@ extension RoutingEditor {
   /// settings change. A refusal keeps the page open with the error and the working settings as they were.
   fileprivate func saveCustomDNS() {
     model.launch {
-      let allowed = RoutingDraft.customDNSFields
+      let allowed = try RoutingPresets.load().customDNSFields
       guard !allowed.isEmpty else { throw IOSAppError.invalidSettings }
       let fields = try draft.validated().filter { allowed.contains($0.key) }
       guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw IOSAppError.invalidSettings }

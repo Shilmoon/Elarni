@@ -327,7 +327,9 @@ internal sealed interface PresetsState {
     }
 
     var error by remember { mutableStateOf<String?>(null) }
+    var pendingPresets by remember { mutableStateOf(0) }
     fun save() {
+        if (pendingPresets > 0) return
         val current = RoutingDraft.decode(encoded)
         current.dnsProblem()?.let { problem ->
             error = when (problem) {
@@ -344,8 +346,8 @@ internal sealed interface PresetsState {
         activity.saveReviewed("saveRouting", obj("id" to id, "text" to text))
     }
     val latestSave by rememberUpdatedState(::save)
-    DisposableEffect(activity.interaction) {
-        activity.interaction.editorSave = { latestSave() }
+    DisposableEffect(activity.interaction, pendingPresets) {
+        activity.interaction.editorSave = if (pendingPresets == 0) { { latestSave() } } else null
         onDispose { activity.interaction.editorSave = null }
     }
     // Leaving with unsaved changes (Back, another tab) asks first.
@@ -372,10 +374,15 @@ internal sealed interface PresetsState {
                         if (loaded != null) {
                             update(RoutingDraft.decode(encoded).addRussianSites(loaded.russianSites))
                         } else {
+                            pendingPresets++
                             scope.launch {
-                                val fetched = withContext(Dispatchers.IO) { runCatching { RoutingPresets.load() }.getOrNull() }
-                                if (fetched != null) update(RoutingDraft.decode(encoded).addRussianSites(fetched.russianSites))
-                                else error = tr(R.string.could_not_load_try_again)
+                                try {
+                                    val fetched = withContext(Dispatchers.IO) { runCatching { RoutingPresets.load() }.getOrNull() }
+                                    if (fetched != null) update(RoutingDraft.decode(encoded).addRussianSites(fetched.russianSites))
+                                    else error = tr(R.string.could_not_load_try_again)
+                                } finally {
+                                    pendingPresets--
+                                }
                             }
                         }
                     },
@@ -438,7 +445,7 @@ internal sealed interface PresetsState {
             }
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
                 OutlinedButton({ update(RoutingDraft.load(baseline, RoutingDraft.decode(encoded))); showChanges = false }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
-                Button({ showChanges = false; save() }, enabled = !busy, modifier = Modifier.testTag("routing-changes-save"), colors = accentButtonColors()) { Text(tr(R.string.save)) }
+                Button({ showChanges = false; save() }, enabled = !busy && pendingPresets == 0, modifier = Modifier.testTag("routing-changes-save"), colors = accentButtonColors()) { Text(tr(R.string.save)) }
             }
         }
     }

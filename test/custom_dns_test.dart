@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -204,4 +206,68 @@ void main() {
     expect(find.text(l10n.routingChangeFailed), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+    'a late Custom DNS preset response does not replace a newer dirty editor',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final gate = Completer<void>();
+      final control = FakeTunnelControl()
+        ..explainHandler = editorDraftOverview
+        ..explainGate = ((op, _) =>
+            op == 'routingPresets' ? gate.future : Future<void>.value())
+        ..snapshot = fixtureSubscriptions
+        ..routingSnapshot = RoutingSnapshot(
+          profiles: [
+            RoutingProfile(
+              id: 'existing',
+              name: 'Existing profile',
+              source: 'local',
+              edited: false,
+              enabled: true,
+              geofileStatus: 'ready',
+              json: jsonEncode({
+                'Name': 'Existing profile',
+                'DirectSites': ['example.test'],
+                'RemoteDNSType': 'DoU',
+                'RemoteDNSIP': '1.1.1.1',
+                'DomesticDNSType': 'DoU',
+                'DomesticDNSIP': '1.1.1.1',
+              }),
+            ),
+          ],
+          assignments: const {'group': 'existing'},
+        );
+      await tester.pumpWidget(ElarniApp(tunnelControl: control));
+      await tester.pumpAndSettle();
+      await openRoutingOverview(tester);
+      // Trigger Custom DNS while routingPresets is gated.
+      await tester.tap(find.byKey(const Key('routing-dns-custom')));
+      await tester.pump();
+      expect(find.byType(RoutingEditor), findsNothing);
+      // Open the existing profile and make a dirty edit before the gate finishes.
+      await tester.tap(find.byKey(const Key('routing-edit-rules')));
+      await tester.pumpAndSettle();
+      expect(find.byType(RoutingEditor), findsOneWidget);
+      expect(find.text('Existing profile'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('routing-text:direct')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('routing-field:DirectSites')),
+        'example.test\nkept-custom-race.test',
+      );
+      await tester.pump();
+      // Releasing the earlier Custom DNS preset response must not replace the dirty editor.
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(RoutingEditor), findsOneWidget);
+      expect(find.text('Existing profile'), findsOneWidget);
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('routing-field:DirectSites')),
+      );
+      expect(field.controller!.text, 'example.test\nkept-custom-race.test');
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

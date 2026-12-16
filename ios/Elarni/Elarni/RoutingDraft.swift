@@ -26,9 +26,17 @@ struct RoutingPresets {
   private final class Cache: @unchecked Sendable {
     let lock = NSLock()
     var value: RoutingPresets?
+    var loader: (() throws -> [String: Any])?
   }
 
   private static let cache = Cache()
+
+  static func setLoaderForTest(_ loader: (() throws -> [String: Any])?) {
+    cache.lock.lock()
+    defer { cache.lock.unlock() }
+    cache.value = nil
+    cache.loader = loader
+  }
 
   private static func exactInt(_ value: Any?) -> Int? {
     guard let number = value as? NSNumber,
@@ -67,7 +75,8 @@ struct RoutingPresets {
     cache.lock.lock()
     defer { cache.lock.unlock() }
     if let cached = cache.value { return cached }
-    let decoded = try decode(RoutingDomainDecoder.request("routingPresets", payload: [:]))
+    let raw = try (cache.loader ?? { try RoutingDomainDecoder.request("routingPresets", payload: [:]) })()
+    let decoded = try decode(raw)
     cache.value = decoded
     return decoded
   }
@@ -224,6 +233,12 @@ struct RoutingDraft {
 
   /// Adds the preset after the group's own rules, each once.
   mutating func addRussianSites() { write("DirectSites", lines("DirectSites") + Self.russianSitesPreset) }
+
+  /// Loads the Rust preset and appends it after the group's own rules, throwing if presets cannot be loaded.
+  mutating func applyRussianSites() throws {
+    let sites = try RoutingPresets.load().russianSites
+    write("DirectSites", lines("DirectSites") + sites)
+  }
 
   /// The groups in the order the profile checks them, as its RouteOrder names them, else the decoder's default.
   static func order(_ profile: [String: Any]) -> [RuleAction] {
