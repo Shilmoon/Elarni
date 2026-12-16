@@ -3044,6 +3044,142 @@ void main() {
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'probe_busy')),
       );
     });
+
+    // R2 Finding 8 (verify): Replacement candidate returning ping_failed with
+    // diagnostics.code == 'probe_busy' during _recoverAllowed must NOT record
+    // candidateFailures or apply a 60s cooldown.
+    test('R2 #8 verify: recovery candidate hitting wrapped diagnostics probe_busy is not penalized', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var activeStartCount = 0;
+      var replacementProbeBusySeen = false;
+      var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '127.0.0.1',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        clock: () => now,
+        automationProbeSeconds: 1,
+        automationRetrySeconds: 1,
+        livenessTargets: const [],
+        transferTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                activeStartCount++;
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                if (payload['policyManifest'] is Map) {
+                  proc.installPolicy(
+                    catalogMap(payload['policyManifest']),
+                    sessionId: 'sess-r2-f8-rec-$activeStartCount',
+                  );
+                }
+                return {
+                  'session': 'sess-r2-f8-rec-$activeStartCount',
+                  'networkGeneration': 0,
+                  if (payload['policyManifest'] is Map) 'policy': proc.snapshot(),
+                };
+              case 'reserveProbeStart':
+                return {
+                  'permitId': 'p-rec-$activeStartCount',
+                  'session': payload['session'] ?? 'sess-r2-f8-rec-$activeStartCount',
+                  'networkGeneration': 0,
+                };
+              case 'releaseProbeStart':
+                return {'released': true};
+              case 'ping':
+                if (activeStartCount == 1) {
+                  // Primary fails health checks with timeout -> triggers _recoverAllowed for memA.
+                  throw PlatformException(
+                    code: 'ping_failed',
+                    details: {'diagnostics': {'code': 'timeout'}},
+                  );
+                }
+                // Replacement candidate memA encounters scheduler-busy diagnostic!
+                replacementProbeBusySeen = true;
+                throw PlatformException(
+                  code: 'ping_failed',
+                  details: {'diagnostics': {'code': 'probe_busy'}},
+                );
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      await proxy.request('configureAutomation', {
+        'schemaVersion': 1,
+        'enabled': true,
+        'policy': 'orderedFallback',
+        'subscriptionID': 'sub1',
+        'nodeIDs': ['primary', 'memA'],
+        'targets': [
+          {'id': 'h', 'url': 'https://health.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+        ],
+      });
+
+      final deadline = DateTime.now().add(const Duration(seconds: 6));
+      while (DateTime.now().isBefore(deadline) && !replacementProbeBusySeen) {
+        now = now.add(const Duration(seconds: 5));
+        await proxy.request('automationStatus');
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+      }
+      expect(replacementProbeBusySeen, isTrue, reason: 'Recovery must test replacement candidate memA');
+      // Wait for _recoverAllowed rollback to settle.
+      final settleDeadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(settleDeadline)) {
+        final st = await proxy.request('automationStatus');
+        if (st['status'] != 'replacing') break;
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      final status = await proxy.request('automationStatus');
+      expect(
+        catalogMap(status['candidateFailures']),
+        isEmpty,
+        reason: 'Recovery candidate hitting wrapped probe_busy must NOT be recorded in candidateFailures',
+      );
+    });
   });
 }
 

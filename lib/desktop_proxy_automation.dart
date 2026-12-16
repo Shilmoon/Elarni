@@ -794,7 +794,7 @@ extension _ProxyAutomation on DesktopProxy {
     }
     var qualifying = 0;
     var invalidTarget = false;
-    var schedulerInconclusive = false;
+    String? schedulerCode;
     final targets = catalogList(_automationConfig['targets']);
     final runtime = _connectedAt, path = _pathEpoch;
     // A server whose check passed before: when its requests are now refused,
@@ -866,11 +866,12 @@ extension _ProxyAutomation on DesktopProxy {
         // Nor does its failure count on the new path.
         _checkPath(path);
         if (error.code == 'cancelled') rethrow;
-        if (_ProxyProbes._isProbeSchedulerNonFailureError(error)) {
+        final nonFailureCode = _ProxyProbes._probeSchedulerNonFailureCode(error);
+        if (nonFailureCode != null) {
           // Scheduler refusal, cancellation, or network invalidation is
           // inconclusive — never server failure evidence, even after an earlier
           // target failed.
-          schedulerInconclusive = true;
+          schedulerCode = nonFailureCode;
           break;
         }
         final details = error.details is Map
@@ -895,10 +896,15 @@ extension _ProxyAutomation on DesktopProxy {
     }
     // Nor does a failure, which would count or postpone that check.
     _checkPath(path);
+    if (!invalidTarget && schedulerCode != null) {
+      throw PlatformException(
+        code: 'indeterminate',
+        message: desktopError('indeterminate').message,
+        details: {'schedulerCode': schedulerCode},
+      );
+    }
     final code = invalidTarget
         ? 'invalidTarget'
-        : schedulerInconclusive
-        ? 'indeterminate'
         // Switching servers needs both targets to fail, when there are two.
         : qualifying >=
               (_automationConfig['policy'] == 'fixed' || targets.length == 1
@@ -999,6 +1005,15 @@ extension _ProxyAutomation on DesktopProxy {
               'storage_unavailable',
             }.contains(code))
           return null;
+        if (error is PlatformException &&
+            (_ProxyProbes._isProbeSchedulerNonFailureError(error) ||
+                (error.details is Map &&
+                    (error.details as Map)['schedulerCode'] is String))) {
+          // Scheduler refusal, cancellation, or busy response is inconclusive:
+          // never penalize the recovery candidate with failure evidence or a
+          // 60 s cooldown.
+          return null;
+        }
         _automation.cooldown[node] = _now + 60;
         _candidateFailures[node] = code;
         return node = nextCandidate();
@@ -1563,10 +1578,11 @@ extension _ProxyAutomation on DesktopProxy {
         return;
       _automation.status = error.code;
       if ([
-        'invalidTarget',
-        'indeterminate',
-        'invalid_automation',
-      ].contains(error.code)) {
+            'invalidTarget',
+            'indeterminate',
+            'invalid_automation',
+          ].contains(error.code) ||
+          _ProxyProbes._isProbeSchedulerNonFailureError(error)) {
         _automation.healthAt = _now + 30;
       } else {
         _automation.scheduleRetry(_now);
