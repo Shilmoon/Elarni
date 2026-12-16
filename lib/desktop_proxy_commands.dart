@@ -1153,6 +1153,7 @@ extension _ProxyCommands on DesktopProxy {
                 excludedRoutes: _canonicalRoutes(settings.excludedRoutes),
               )
               .toMap();
+          _validateSettings(candidate);
         case 'updateInboundCredentials':
           final username = args['username'], password = args['password'];
           final controls = RegExp(r'[\x00-\x1f\x7f-\x9f]');

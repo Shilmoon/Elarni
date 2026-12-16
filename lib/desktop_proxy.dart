@@ -566,11 +566,15 @@ final class DesktopProxy {
             if (envelope['version'] != 1 || envelope['committed'] is! Map)
               throw const FormatException();
             pending = envelope['pending'];
+            final portableDefaults = DesktopProxy.portableDefaults(
+              _settingsPlanDomain,
+            );
             _catalog = DesktopCatalog(
               catalogMap(envelope['committed']),
               _native,
               _domainRequest,
               clock: _refreshClock,
+              portableDefaults: portableDefaults,
             )..validate();
           } on PlatformException {
             rethrow;
@@ -584,11 +588,15 @@ final class DesktopProxy {
           if (migrated || pending != null)
             await _save({'version': 1, 'committed': _catalog!.data});
         } else {
+          final portableDefaults = DesktopProxy.portableDefaults(
+            _settingsPlanDomain,
+          );
           _catalog = DesktopCatalog(
-            DesktopCatalog.empty(),
+            DesktopCatalog.empty(portableDefaults: portableDefaults),
             _native,
             _domainRequest,
             clock: _refreshClock,
+            portableDefaults: portableDefaults,
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
@@ -1033,6 +1041,17 @@ final class DesktopProxy {
     }
   }
 
+  /// Test-only fallback for `settingsPlan` when pure-Dart tests pass a
+  /// placeholder [domainPath] without [domainSync]. Always null in production.
+  static DomainRequest? testSettingsPlanFallback;
+
+  DomainRequest get _settingsPlanDomain =>
+      _domainSync == null &&
+          testSettingsPlanFallback != null &&
+          !File(domainPath).existsSync()
+      ? testSettingsPlanFallback!
+      : _domainRequest;
+
   /// Calls `settingsPlan` through [domain] and enforces `schemaVersion == 1`.
   static CatalogMap settingsPlanRequest(
     DomainRequest domain,
@@ -1044,6 +1063,37 @@ final class DesktopProxy {
       throw desktopError('native_unavailable');
     }
     return reply;
+  }
+
+  /// Portable settings defaults from Rust `settingsPlan(op: "defaults")`.
+  static CatalogMap portableDefaults(DomainRequest domain) =>
+      settingsPlanRequest(domain, const {'op': 'defaults'});
+
+  /// Migrates legacy saved probe modes (such as `activeProxy` -> `proxy`) via
+  /// Rust `settingsPlan`, returning [fallback] for absent or invalid values.
+  static String migrateProbeMode(
+    Object? raw,
+    DomainRequest domain, {
+    String? platform,
+    String fallback = 'tcp',
+  }) {
+    if (raw is! String) return fallback;
+    final reply = settingsPlanRequest(domain, {
+      'op': 'validate',
+      'platform':
+          platform ??
+          (Platform.isMacOS
+              ? 'macos'
+              : Platform.isLinux
+              ? 'linux'
+              : 'windows'),
+      'settings': {'probeMode': raw},
+      'hasCredentials': false,
+      'initialLoad': true,
+    });
+    if (reply['ok'] != true) return fallback;
+    final mode = catalogMap(reply['normalized'])['probeMode'];
+    return mode is String ? mode : fallback;
   }
 
   // Everything a compile takes besides the server's own config.
@@ -1059,7 +1109,7 @@ final class DesktopProxy {
     final plan = settingsPlanRequest(catalog.domain, {
       'op': 'runtime',
       'platform': platform ?? (Platform.isLinux ? 'linux' : 'windows'),
-      'settings': settings.toMap(),
+      'settings': settings.portableMap(),
       if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
     });
     return {

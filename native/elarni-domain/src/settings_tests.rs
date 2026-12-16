@@ -472,40 +472,17 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
-            "runtime: strips non-runtime UI and probe keys while preserving OS runtime keys on android",
+            "runtime: strips portable non-runtime preference and probe keys on android",
             json!({
                 "op": "runtime",
                 "platform": "android",
                 "settings": {
                     "schemaVersion": 1,
-                    "theme": "dark",
-                    "accent": "teal",
-                    "sort": "latency",
-                    "favoritesFirst": false,
-                    "expiryReminders": true,
                     "subscriptionAutoUpdateHours": 12,
-                    "onDemandEnabled": true,
-                    "disconnectOnSleep": true,
-                    "monitoringEnabled": true,
-                    "launchAtBoot": true,
                     "logLevel": "debug",
-                    "updateFeedURL": "https://example.test/releases.json",
-                    "autoUpdate": false,
-                    "allowExternalControl": true,
-                    "connectOnUntrustedWiFi": true,
                     "trustedWiFiNetworks": ["Home"],
                     "probeMode": "proxy",
-                    "probeTimeout": 7,
-                    "probeMethod": "HEAD",
-                    "probeVariant": "double",
-                    "probeURL": "https://example.test/204",
-                    "probeExpectedStatus": 204,
-                    "probeExpectedBody": "",
-                    "xrayTunEnabled": true,
-                    "bootstrapDNS": "1.1.1.1",
-                    "perAppMode": "bypass",
-                    "perAppProcesses": ["com.example.app"],
-                    "perAppTargets": {"com.example.app": "direct"}
+                    "socksPort": 10895
                 }
             }),
         ),
@@ -571,10 +548,10 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
                 "op": "runtime",
                 "platform": "macos",
                 "settings": {
-                    "protectOnFailure": true,
                     "profileDNSMode": "default",
                     "useDNSFromJSON": true,
-                    "xrayTunEnabled": true
+                    "logLevel": "debug",
+                    "trustedWiFiNetworks": ["Home"]
                 }
             }),
         ),
@@ -678,6 +655,15 @@ fn settings_plan_rejects_malformed_ffi_shapes_and_credentials() {
         // Non-object settings
         json!({"op": "validate", "platform": "windows", "settings": [], "hasCredentials": false}),
         json!({"op": "validate", "platform": "windows", "settings": null, "hasCredentials": false}),
+        // Platform-only / non-portable keys must stay in hosts and never cross into settingsPlan
+        json!({"op": "validate", "platform": "windows", "settings": {"blockWithoutVPN": true}, "hasCredentials": false}),
+        json!({"op": "validate", "platform": "windows", "settings": {"systemProxyEnabled": true}, "hasCredentials": false}),
+        json!({"op": "validate", "platform": "android", "settings": {"bootstrapDNS": "1.1.1.1"}, "hasCredentials": false}),
+        json!({"op": "validate", "platform": "android", "settings": {"perAppMode": "bypass"}, "hasCredentials": false}),
+        json!({"op": "validate", "platform": "macos", "settings": {"protectOnFailure": true}, "hasCredentials": false}),
+        json!({"op": "runtime", "platform": "ios", "settings": {"onDemandEnabled": true}}),
+        json!({"op": "runtime", "platform": "windows", "settings": {"perAppTargets": {"a.exe": "direct"}}}),
+        json!({"op": "runtime", "platform": "android", "settings": {"theme": "dark"}}),
         json!({"op": "validate", "platform": "windows", "settings": "{}", "hasCredentials": false}),
         json!({"op": "runtime", "platform": "windows", "settings": []}),
         json!({"op": "runtime", "platform": "windows", "settings": null}),

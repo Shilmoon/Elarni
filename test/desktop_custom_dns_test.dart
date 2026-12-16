@@ -28,6 +28,9 @@ void main() {
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
         if (op != 'settingsPlan') return {};
+        if (p['op'] == 'defaults') {
+          return {'schemaVersion': 1, ...const TunnelSettings().portableMap()};
+        }
         final settings = catalogMap(p['settings']);
         if (p['op'] == 'runtime') {
           final projected = copyCatalog(settings);

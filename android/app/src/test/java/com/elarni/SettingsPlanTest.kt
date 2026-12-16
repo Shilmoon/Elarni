@@ -114,11 +114,40 @@ class SettingsPlanTest {
     @Test fun runtimeAndRuntimePlanStripPreferencesKeepOsFieldsAndFollowPrecedence() {
         val cases = loadFixture().associateBy { it.name }
 
-        val stripCase = cases.getValue("runtime: strips non-runtime UI and probe keys while preserving OS runtime keys on android")
-        val projected = Settings.runtime(stripCase.payload.getJSONObject("settings")) { operation, payload ->
+        val stripCase = cases.getValue("runtime: strips portable non-runtime preference and probe keys on android")
+        val fullSettings = stripCase.payload.getJSONObject("settings").copy()
+            .put("theme", "dark")
+            .put("accent", "teal")
+            .put("sort", "latency")
+            .put("favoritesFirst", false)
+            .put("expiryReminders", true)
+            .put("onDemandEnabled", true)
+            .put("disconnectOnSleep", true)
+            .put("monitoringEnabled", true)
+            .put("launchAtBoot", true)
+            .put("updateFeedURL", "https://example.test/releases.json")
+            .put("autoUpdate", false)
+            .put("allowExternalControl", true)
+            .put("connectOnUntrustedWiFi", true)
+            .put("probeTimeout", 7)
+            .put("probeMethod", "HEAD")
+            .put("probeVariant", "double")
+            .put("probeURL", "https://example.test/204")
+            .put("probeExpectedStatus", 204)
+            .put("probeExpectedBody", "")
+            .put("xrayTunEnabled", true)
+            .put("bootstrapDNS", "1.1.1.1")
+            .put("perAppMode", "bypass")
+            .put("perAppProcesses", org.json.JSONArray(listOf("com.example.app")))
+            .put("perAppTargets", obj("com.example.app" to "direct"))
+        val projected = Settings.runtime(fullSettings) { operation, payload ->
             assertEquals("settingsPlan", operation)
             assertEquals("runtime", payload.getString("op"))
             assertEquals("android", payload.getString("platform"))
+            val sent = payload.getJSONObject("settings")
+            for (osKey in listOf("theme", "accent", "bootstrapDNS", "xrayTunEnabled", "perAppMode", "perAppTargets", "onDemandEnabled", "updateFeedURL")) {
+                assertFalse("OS-only key $osKey must not cross into settingsPlan", sent.has(osKey))
+            }
             stripCase.response
         }
         for (key in listOf("theme", "accent", "sort", "favoritesFirst", "expiryReminders", "subscriptionAutoUpdateHours",
@@ -127,9 +156,23 @@ class SettingsPlanTest {
             "probeTimeout", "probeMethod", "probeVariant", "probeURL", "probeExpectedStatus", "probeExpectedBody")) {
             assertFalse("preference key $key must be stripped", projected.has(key))
         }
+        assertEquals(10895, projected.getInt("socksPort"))
         assertTrue(projected.getBoolean("xrayTunEnabled"))
         assertEquals("1.1.1.1", projected.getString("bootstrapDNS"))
         assertEquals("bypass", projected.getString("perAppMode"))
+
+        // buildDefaults consumes injected portable defaults from Rust while preserving Android-only defaults.
+        val defaultsCase = cases.getValue("defaults: shared portable defaults")
+        val changedDefaults = defaultsCase.response.copy().put("socksPort", 10999).put("idleTimeoutSeconds", 900)
+        val built = Settings.buildDefaults(obj("theme" to "system", "xrayTunEnabled" to true, "bootstrapDNS" to "1.1.1.1")) { operation, payload ->
+            assertEquals("settingsPlan", operation)
+            assertEquals("defaults", payload.getString("op"))
+            changedDefaults
+        }
+        assertEquals(10999, built.getInt("socksPort"))
+        assertEquals(900, built.getInt("idleTimeoutSeconds"))
+        assertEquals("system", built.getString("theme"))
+        assertEquals("1.1.1.1", built.getString("bootstrapDNS"))
 
         val nodeCase = cases.getValue("runtime: nodeIpPreference overrides both profilePreferredIP and preferredIP")
         val plan = Settings.runtimePlan(

@@ -515,7 +515,7 @@ extension _ProxyCatalog on DesktopProxy {
       _checkGeneration(generation);
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
-      _validateSettings(candidate.settings);
+      _validateSettings(candidate);
       // Never tear down an active Kill Switch (TUN, kept guard, or System proxy
       // fail-closed block) during an automatic refresh with no replacement.
       final killSwitchActive =
@@ -578,7 +578,7 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       candidate.validate();
-      _validateSettings(candidate.settings);
+      _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
       final candidateSemantics = await _semantics(candidate);
       for (final MapEntry(key: id, value: node) in candidateSemantics.entries) {
@@ -928,26 +928,61 @@ extension _ProxyCatalog on DesktopProxy {
   }
 
   CatalogMap _settingsPlan(CatalogMap payload) =>
-      DesktopProxy.settingsPlanRequest(_domainRequest, payload);
+      DesktopProxy.settingsPlanRequest(_settingsPlanDomain, payload);
 
-  CatalogMap _runtimeSettings(TunnelSettings settings) => catalogMap(
-    _settingsPlan({
-      'op': 'runtime',
-      'platform': _linux ? 'linux' : 'windows',
-      'settings': settings.toMap(),
-    })['runtimeSettings'],
-  );
+  CatalogMap _runtimeSettings(TunnelSettings settings) {
+    final portable = catalogMap(
+      _settingsPlan({
+        'op': 'runtime',
+        'platform': _linux ? 'linux' : 'windows',
+        'settings': settings.portableMap(),
+      })['runtimeSettings'],
+    );
+    return <String, Object?>{
+      ...portable,
+      'enforceRoutes': settings.enforceRoutes,
+      'includeAllNetworks': settings.includeAllNetworks,
+      'protectOnFailure': settings.protectOnFailure,
+      'blockWithoutVPN': settings.blockWithoutVPN,
+      'resolveServer': settings.resolveServer,
+      'xrayTunEnabled': settings.xrayTunEnabled,
+      'systemProxyEnabled': settings.systemProxyEnabled,
+      'perAppMode': settings.perAppMode,
+      'perAppProcesses': settings.perAppProcesses,
+      'perAppTargets': settings.perAppTargets,
+      'recordDiagnostics': settings.recordDiagnostics,
+      'hideVPNIcon': settings.hideVPNIcon,
+      'answerInbound': settings.answerInbound,
+    };
+  }
 
-  void _validateSettings(TunnelSettings settings) {
+  void _validateSettings(DesktopCatalog candidate) {
+    final settings = candidate.settings;
     final reply = _settingsPlan({
       'op': 'validate',
       'platform': _linux ? 'linux' : 'windows',
-      'settings': settings.toMap(),
+      'settings': settings.portableMap(),
       'hasCredentials': settings.inboundCredentialsConfigured,
       'initialLoad': false,
     });
     if (reply['ok'] != true || settings.routeEnforcementError != null) {
       throw desktopError('invalid_settings');
+    }
+    final normalized = catalogMap(reply['normalized']);
+    final stored = catalogMap(candidate.data['settings']);
+    var normalizedChanged = false;
+    if (normalized['profileDNSMode'] case final String mode
+        when stored['profileDNSMode'] != mode) {
+      stored['profileDNSMode'] = mode;
+      normalizedChanged = true;
+    }
+    if (normalized['useDNSFromJSON'] case final bool useDns
+        when stored['useDNSFromJSON'] != useDns) {
+      stored['useDNSFromJSON'] = useDns;
+      normalizedChanged = true;
+    }
+    if (normalizedChanged) {
+      candidate.data['settings'] = stored;
     }
     final included = _canonicalRoutes(settings.includedRoutes);
     final excluded = _canonicalRoutes(settings.excludedRoutes);

@@ -22,44 +22,121 @@ CatalogMap? subscriptionDomain(String operation, CatalogMap payload) =>
 CatalogMap settingsPlanDomain(String operation, CatalogMap payload) =>
     subscriptionDomain(operation, payload) ?? const {};
 
-const _nonRuntimeSettingKeys = {
-  'theme',
-  'accent',
-  'sort',
-  'favoritesFirst',
-  'expiryReminders',
+const _portableSettingKeys = {
+  'schemaVersion',
+  'socksPort',
+  'httpPort',
+  'httpInboundEnabled',
+  'allowLAN',
+  'inboundAuthEnabled',
   'subscriptionAutoUpdateHours',
-  'onDemandEnabled',
-  'disconnectOnSleep',
-  'monitoringEnabled',
-  'launchAtBoot',
+  'preferredIP',
+  'profilePreferredIP',
+  'profileDNSMode',
+  'useDNSFromJSON',
+  'customDNS',
+  'probeMode',
+  'sniffingEnabled',
+  'fragmentationEnabled',
+  'fragmentPackets',
+  'fragmentLength',
+  'fragmentInterval',
+  'muxEnabled',
+  'tlsFingerprint',
+  'memoryLimitMB',
+  'idleTimeoutSeconds',
+  'tcpMaxConnections',
+  'udpMaxConnections',
   'logLevel',
-  'updateFeedURL',
-  'autoUpdate',
-  'allowExternalControl',
-  'connectOnUntrustedWiFi',
+  'includedRoutes',
+  'excludedRoutes',
   'trustedWiFiNetworks',
-  'protectOnFailure',
+};
+
+const _portableNonRuntimeKeys = {
+  'subscriptionAutoUpdateHours',
+  'logLevel',
+  'trustedWiFiNetworks',
+  'probeMode',
+};
+
+CatalogMap _portableDefaultsReply() => <String, Object?>{
+  'schemaVersion': 1,
+  'socksPort': 10890,
+  'httpPort': 10891,
+  'httpInboundEnabled': false,
+  'allowLAN': false,
+  'inboundAuthEnabled': false,
+  'subscriptionAutoUpdateHours': 4,
+  'preferredIP': 'ipv4',
+  'profilePreferredIP': 'inherit',
+  'profileDNSMode': 'inherit',
+  'useDNSFromJSON': true,
+  'sniffingEnabled': true,
+  'fragmentationEnabled': false,
+  'fragmentPackets': 'tlshello',
+  'fragmentLength': '100-200',
+  'fragmentInterval': '0-1',
+  'muxEnabled': false,
+  'tlsFingerprint': 'server',
+  'memoryLimitMB': 0,
+  'idleTimeoutSeconds': 1800,
+  'tcpMaxConnections': 2048,
+  'udpMaxConnections': 1024,
+  'logLevel': 'warning',
+  'includedRoutes': ['0.0.0.0/0', '::/0'],
+  'excludedRoutes': <String>[],
+  'trustedWiFiNetworks': <String>[],
 };
 
 CatalogMap _settingsPlan(CatalogMap request) {
+  if (request['op'] == 'defaults') {
+    return _portableDefaultsReply();
+  }
   final settings = request['settings'] is Map
       ? copyCatalog(catalogMap(request['settings']))
       : <String, Object?>{};
+  for (final key in settings.keys) {
+    if (!_portableSettingKeys.contains(key)) {
+      throw desktopError('invalid_settings');
+    }
+  }
   return switch (request['op']) {
-    'validate' => {
-      'schemaVersion': 1,
-      'ok': true,
-      'migratedMemoryLimit': false,
-      'normalized': settings,
-    },
+    'validate' => () {
+      final normalized = copyCatalog(settings);
+      if (normalized['probeMode'] case final raw?) {
+        if (raw == 'activeProxy') {
+          normalized['probeMode'] = 'proxy';
+        } else if (!const {'proxy', 'tcp', 'icmp'}.contains(raw)) {
+          return <String, Object?>{
+            'schemaVersion': 1,
+            'ok': false,
+            'error': 'invalid_settings',
+          };
+        }
+      }
+      final mode = normalized['profileDNSMode'] as String?;
+      if (mode != null) {
+        normalized['useDNSFromJSON'] = mode != 'default';
+      } else if (normalized['useDNSFromJSON'] == false) {
+        normalized['profileDNSMode'] = 'default';
+      } else {
+        normalized['profileDNSMode'] = 'inherit';
+        normalized['useDNSFromJSON'] = true;
+      }
+      return <String, Object?>{
+        'schemaVersion': 1,
+        'ok': true,
+        'migratedMemoryLimit': false,
+        'normalized': normalized,
+      };
+    }(),
     'runtime' => () {
       final mode = settings['profileDNSMode'] as String? ?? 'inherit';
       final projected = copyCatalog(settings)
         ..removeWhere(
           (key, _) =>
-              _nonRuntimeSettingKeys.contains(key) ||
-              key.startsWith('probe') ||
+              _portableNonRuntimeKeys.contains(key) ||
               (key == 'customDNS' && mode != 'custom'),
         );
       projected['useDNSFromJSON'] = mode != 'default';

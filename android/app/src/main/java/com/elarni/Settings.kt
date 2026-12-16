@@ -329,6 +329,23 @@ object Settings {
         SettingField("probeExpectedStatus", tr(R.string.expected_http_status), 204, "Server tests"),
         SettingField("probeExpectedBody", tr(R.string.expected_response_body), "", "Server tests"),
     )
+    private val portableKeys = setOf(
+        "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
+        "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
+        "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
+        "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
+        "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
+    )
+    private val localRuntimeKeys = setOf(
+        "xrayTunEnabled", "resolveServer", "bootstrapDNS", "recordDiagnostics",
+        "includeAllNetworks", "perAppMode", "perAppProcesses", "perAppTargets",
+    )
+    /** Extracts only the portable settings keys allowed to cross the Rust `settingsPlan` boundary. */
+    fun portablePayload(value: JSONObject): JSONObject = JSONObject().apply {
+        for (key in portableKeys) {
+            if (value.has(key) && !value.isNull(key)) put(key, value.get(key))
+        }
+    }
     /** Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`. */
     fun plan(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         val reply = domain("settingsPlan", payload)
@@ -337,16 +354,23 @@ object Settings {
     }
     fun portableDefaults(domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
         plan(obj("op" to "defaults"), domain)
+    /** Builds Android defaults by merging Rust's shared portable defaults over [localDefaults]. */
+    fun buildDefaults(localDefaults: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        localDefaults.copy().merge(portableDefaults(domain))
     fun runtimePlan(value: JSONObject, nodeIpPreference: String? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
-        val request = obj("op" to "runtime", "platform" to "android", "settings" to value)
+        val request = obj("op" to "runtime", "platform" to "android", "settings" to portablePayload(value))
         if (!nodeIpPreference.isNullOrEmpty()) request.put("nodeIpPreference", nodeIpPreference)
         return plan(request, domain)
     }
     fun runtime(value: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
-        runtimePlan(value, domain = domain).getJSONObject("runtimeSettings")
+        runtimePlan(value, domain = domain).getJSONObject("runtimeSettings").copy().apply {
+            for (key in localRuntimeKeys) {
+                if (value.has(key) && !value.isNull(key)) put(key, value.get(key))
+            }
+        }
     fun validatePortable(value: JSONObject, hasCredentials: Boolean, initialLoad: Boolean = false,
         domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
-        val reply = plan(obj("op" to "validate", "platform" to "android", "settings" to value,
+        val reply = plan(obj("op" to "validate", "platform" to "android", "settings" to portablePayload(value),
             "hasCredentials" to hasCredentials, "initialLoad" to initialLoad), domain)
         if (reply.opt("ok") != true) {
             val error = reply.string("error")
@@ -369,18 +393,17 @@ object Settings {
         "mode" to "default", "expectedStatus" to 200, "expectedBody" to "", "trace" to true)
     // [fields] reads every title from resources; the 2 s tick needs only these, which never change.
     private val initials by lazy { fields.map { it.key to it.initial } }
-    fun defaults() = JSONObject().apply {
-        put("schemaVersion", 1)
-        initials.forEach { (key, value) -> put(key, value) }
-        put("perAppMode", "off"); put("perAppProcesses", JSONArray()); put("perAppTargets", JSONObject())
-        put("includedRoutes", JSONArray(listOf("0.0.0.0/0", "::/0")))
-        put("excludedRoutes", JSONArray())
-        put("trustedWiFiNetworks", JSONArray())
-        // The core still reads the flag; [DnsChoice] derives it from profileDNSMode.
-        put("useDNSFromJSON", true)
+    fun defaults(domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val local = JSONObject().apply {
+            put("schemaVersion", 1)
+            initials.forEach { (key, value) -> put(key, value) }
+            put("perAppMode", "off"); put("perAppProcesses", JSONArray()); put("perAppTargets", JSONObject())
+            put("trustedWiFiNetworks", JSONArray())
+        }
+        return buildDefaults(local, domain)
     }
     fun normalize(raw: JSONObject, credentials: JSONObject?, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
-        val value = defaults().merge(raw)
+        val value = defaults(domain).merge(raw)
         val normalized = validatePortable(value, hasCredentials = credentials != null, domain = domain)
         value.merge(normalized)
         if (!normalized.has("customDNS")) value.remove("customDNS")

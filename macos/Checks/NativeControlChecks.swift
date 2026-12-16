@@ -187,12 +187,50 @@ struct NativeControlChecks {
       guard withCreds.connectionPlanMap["inboundCredentialRef"] as? String == "inbound.1" else {
         throw Failure(message: "macOS lost local inboundCredentialRef in connectionPlanMap")
       }
-      // Rust rejects credential keys if any caller attempts to send them.
+      // Rust rejects credential and OS-only keys if any caller attempts to send them.
       let credStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
         "op": "validate", "platform": "macos", "settings": ["inboundCredentialRef": "inbound.1"], "hasCredentials": true,
       ])
       guard credStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
         throw Failure(message: "settingsPlan did not reject inboundCredentialRef in settings")
+      }
+      let osKeyStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "runtime", "platform": "macos", "settings": ["protectOnFailure": true],
+      ])
+      guard osKeyStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject OS-only key in settings")
+      }
+      // Outgoing portable payload stays portable-only while connectionPlanMap preserves macOS runtime fields.
+      var fullMac = AppTunnelSettings.resolvedDefaults()
+      fullMac.xrayTunEnabled = true; fullMac.protectOnFailure = true; fullMac.hideVPNIcon = true
+      let outgoing = fullMac.portableSettingsPayload()
+      for osKey in ["xrayTunEnabled", "protectOnFailure", "hideVPNIcon", "onDemandEnabled", "perAppTargets", "inboundCredentialRef"] {
+        guard outgoing[osKey] == nil else {
+          throw Failure(message: "macOS portableSettingsPayload leaked OS-only key \(osKey)")
+        }
+      }
+      let plan = fullMac.connectionPlanMap
+      guard plan["xrayTunEnabled"] as? Bool == true, plan["hideVPNIcon"] as? Bool == true,
+            plan["protectOnFailure"] == nil else {
+        throw Failure(message: "macOS connectionPlanMap did not preserve local runtime fields cleanly")
+      }
+      // Changing a Rust default propagates through TunnelSettingsStore initialization and omitted-field loads.
+      defer { AppTunnelSettings.domainPlan = nil }
+      AppTunnelSettings.domainPlan = { payload in
+        var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
+        if payload["op"] as? String == "defaults" {
+          reply["socksPort"] = 10_999
+          reply["idleTimeoutSeconds"] = 900
+        }
+        return reply
+      }
+      let suiteName = "elarni.settings-defaults.\(UUID().uuidString)"
+      let freshDefaults = UserDefaults(suiteName: suiteName)!
+      defer { freshDefaults.removePersistentDomain(forName: suiteName) }
+      let freshStore = TunnelSettingsStore(defaults: freshDefaults)
+      guard freshStore.current.socksPort == 10_999, freshStore.current.idleTimeoutSeconds == 900,
+            freshStore.current.onDemandEnabled == false else {
+        throw Failure(message: "macOS TunnelSettingsStore did not consume injected Rust defaults")
       }
     }
     print("PASS macOS settings_plan.json golden fixture replay and AppTunnelSettings parity")

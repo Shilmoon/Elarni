@@ -735,11 +735,78 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(try localCreds.runtime().useDNSFromJSON, false)
     XCTAssertEqual(try localCreds.runtime().inboundCredentialRef, "inbound.1")
     XCTAssertEqual(localCreds.compilerRuntime["useDnsFromJson"] as? Bool, false)
-    // Rust rejects credential keys if any caller attempts to send them.
+    // Rust rejects credential and OS-only keys if any caller attempts to send them.
     let credStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
       "op": "validate", "platform": "ios", "settings": ["inboundCredentialRef": "inbound.1"], "hasCredentials": true,
     ])
     XCTAssertEqual(credStatus.status, ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT))
+    let osStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+      "op": "runtime", "platform": "ios", "settings": ["onDemandEnabled": true],
+    ])
+    XCTAssertEqual(osStatus.status, ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT))
+    // Outgoing portable payload excludes OS-only fields while runtime() merges iOS runtime fields back.
+    var fullIOS = IOSTunnelSettings.resolvedDefaults()
+    fullIOS.resolveServer = true; fullIOS.hideVPNIcon = true; fullIOS.recordDiagnostics = true
+    let outgoing = try fullIOS.portableSettingsPayload()
+    for osKey in ["onDemandEnabled", "connectOnUntrustedWiFi", "includeAllNetworks", "protectOnFailure", "hideVPNIcon", "resolveServer", "recordDiagnostics", "inboundCredentialRef"] {
+      XCTAssertNil(outgoing[osKey], "iOS portableSettingsPayload leaked OS-only key \(osKey)")
+    }
+    let projectedRuntime = try fullIOS.runtime()
+    XCTAssertEqual(projectedRuntime.resolveServer, true)
+    XCTAssertTrue(projectedRuntime.hideVPNIcon)
+    XCTAssertEqual(projectedRuntime.recordDiagnostics, true)
+  }
+
+  func testIOSPersistedZeroPaddedFragmentRangesUpgradeAndInjectedDefaultsAndProbeMigration() async throws {
+    let fixture = try makeStorageFixture(); defer { fixture.cleanup() }
+    _ = try await seedStorage(dir: fixture.dir, defaults: fixture.defaults)
+
+    // 1. Previously accepted >11-byte zero-padded fragment ranges canonicalize on initial load,
+    // while new saves with >11 bytes stay strictly rejected.
+    var legacy = IOSTunnelSettings()
+    legacy.fragmentationEnabled = true
+    legacy.fragmentPackets = "00001-000010"
+    legacy.fragmentLength = "000100-000200"
+    legacy.fragmentInterval = "000000-000001"
+    XCTAssertThrowsError(try legacy.validate(), "new saves must still enforce 11-byte limit")
+    try JSONEncoder().encode(legacy).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
+    var legacyPrefs = IOSPreferences(); legacyPrefs.probeMode = "activeProxy"
+    try JSONEncoder().encode(legacyPrefs).write(to: fixture.dir.appendingPathComponent("ios-preferences.json"))
+
+    let upgraded = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await upgraded.start()
+    XCTAssertTrue(upgraded.loaded)
+    XCTAssertNil(upgraded.storageFailure)
+    XCTAssertEqual(upgraded.settings.fragmentPackets, "1-10")
+    XCTAssertEqual(upgraded.settings.fragmentLength, "100-200")
+    XCTAssertEqual(upgraded.settings.fragmentInterval, "0-1")
+    XCTAssertEqual(upgraded.preferences.probeMode, "proxy")
+
+    // Genuinely invalid >11-byte fragment ranges still fail startup as storage_corrupt.
+    var badLegacy = IOSTunnelSettings()
+    badLegacy.fragmentLength = "00001-999999"
+    try JSONEncoder().encode(badLegacy).write(to: fixture.dir.appendingPathComponent("ios-settings.json"))
+    let corruptModel = IOSAppModel(storageDirectory: fixture.dir, userDefaults: fixture.defaults)
+    await corruptModel.start()
+    XCTAssertEqual(corruptModel.storageFailure?.code, "storage_corrupt")
+
+    // 2. Fresh iOS install consumes injected Rust settingsPlan defaults while preserving local onDemandEnabled: true.
+    let freshFixture = try makeStorageFixture(); defer { freshFixture.cleanup() }
+    defer { IOSTunnelSettings.domainPlan = nil }
+    IOSTunnelSettings.domainPlan = { payload in
+      var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
+      if payload["op"] as? String == "defaults" {
+        reply["socksPort"] = 10_999
+        reply["idleTimeoutSeconds"] = 900
+      }
+      return reply
+    }
+    let freshModel = IOSAppModel(storageDirectory: freshFixture.dir, userDefaults: freshFixture.defaults)
+    await freshModel.start()
+    XCTAssertTrue(freshModel.loaded)
+    XCTAssertEqual(freshModel.settings.socksPort, 10_999)
+    XCTAssertEqual(freshModel.settings.idleTimeoutSeconds, 900)
+    XCTAssertTrue(freshModel.settings.onDemandEnabled)
   }
 
   // Real HTTP through the in-process Xray SOCKS listener proves response

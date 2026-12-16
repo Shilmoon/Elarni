@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::compiler::validate_custom_dns;
+use crate::compiler::{valid_fragment_range, validate_custom_dns};
 use crate::model::{PreferredIp, ProfileDnsMode, RuntimeOptions, TlsFingerprint};
 
 const DEFAULT_SOCKS_PORT: u16 = 10_890;
@@ -26,26 +26,38 @@ const PROBE_MODES: &[&str] = &["proxy", "tcp", "icmp"];
 const FORBIDDEN_CREDENTIAL_KEYS: &[&str] =
     &["inboundCredentialRef", "inboundCredentials", "inboundAuth"];
 
-/// Non-runtime UI and preference keys stripped from `runtimeSettings`.
-/// Keys beginning with `"probe"` are also stripped.
-const NON_RUNTIME_KEYS: &[&str] = &[
-    "theme",
-    "accent",
-    "sort",
-    "favoritesFirst",
-    "expiryReminders",
+/// Exhaustive allowlist of portable settings keys accepted by `settingsPlan`.
+/// OS-only settings (per-app rules, kill-switch/On Demand flags, bootstrap DNS,
+/// update/UI preferences) must stay in each platform host.
+const PORTABLE_SETTINGS_KEYS: &[&str] = &[
+    "schemaVersion",
+    "socksPort",
+    "httpPort",
+    "httpInboundEnabled",
+    "allowLAN",
+    "inboundAuthEnabled",
     "subscriptionAutoUpdateHours",
-    "onDemandEnabled",
-    "disconnectOnSleep",
-    "monitoringEnabled",
-    "launchAtBoot",
+    "preferredIP",
+    "profilePreferredIP",
+    "profileDNSMode",
+    "useDNSFromJSON",
+    "customDNS",
+    "probeMode",
+    "sniffingEnabled",
+    "fragmentationEnabled",
+    "fragmentPackets",
+    "fragmentLength",
+    "fragmentInterval",
+    "muxEnabled",
+    "tlsFingerprint",
+    "memoryLimitMB",
+    "idleTimeoutSeconds",
+    "tcpMaxConnections",
+    "udpMaxConnections",
     "logLevel",
-    "updateFeedURL",
-    "autoUpdate",
-    "allowExternalControl",
-    "connectOnUntrustedWiFi",
+    "includedRoutes",
+    "excludedRoutes",
     "trustedWiFiNetworks",
-    "protectOnFailure",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -145,8 +157,10 @@ fn has_forbidden_credential_key(settings: &Map<String, Value>) -> bool {
         .any(|key| settings.contains_key(*key))
 }
 
-fn is_non_runtime_key(key: &str) -> bool {
-    NON_RUNTIME_KEYS.contains(&key) || key.starts_with("probe")
+fn has_non_portable_key(settings: &Map<String, Value>) -> bool {
+    settings
+        .keys()
+        .any(|key| !PORTABLE_SETTINGS_KEYS.contains(&key.as_str()))
 }
 
 fn opt_bool(map: &Map<String, Value>, key: &str, default: bool) -> Result<bool, &'static str> {
@@ -205,37 +219,6 @@ fn opt_string_vec(
     }
 }
 
-fn valid_fragment_range(value: &str, min: u32, max: u32) -> bool {
-    if value.len() > 11 {
-        return false;
-    }
-    let mut parts = value.split('-');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    let second = parts.next();
-    if parts.next().is_some() {
-        return false;
-    }
-    let parse = |part: &str| -> Option<u32> {
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        part.parse::<u64>().ok().and_then(|n| u32::try_from(n).ok())
-    };
-    let Some(low) = parse(first) else {
-        return false;
-    };
-    let high = match second {
-        Some(part) => match parse(part) {
-            Some(value) => value,
-            None => return false,
-        },
-        None => low,
-    };
-    low >= min && low <= high && high <= max
-}
-
 fn valid_trusted_wifi(networks: &[String]) -> bool {
     networks.len() <= 64
         && networks.iter().all(|name| {
@@ -287,6 +270,9 @@ pub fn defaults() -> Value {
 pub fn validate(req: &ValidateRequest) -> Result<Value, &'static str> {
     if has_forbidden_credential_key(&req.settings) {
         return Err("settings must not contain credentials");
+    }
+    if has_non_portable_key(&req.settings) {
+        return Err("settings must contain portable keys only");
     }
     Ok(match validate_inner(req) {
         Ok(reply) => reply,
@@ -530,6 +516,9 @@ pub fn runtime(req: &RuntimeRequest) -> Result<Value, &'static str> {
     if has_forbidden_credential_key(&req.settings) {
         return Err("settings must not contain credentials");
     }
+    if has_non_portable_key(&req.settings) {
+        return Err("settings must contain portable keys only");
+    }
     let defaults = RuntimeOptions::default();
     let s = &req.settings;
 
@@ -642,11 +631,6 @@ pub fn runtime(req: &RuntimeRequest) -> Result<Value, &'static str> {
     let effective_preferred_ip = profile_preferred_ip_override.unwrap_or(preferred_ip);
 
     let mut runtime_settings = Map::new();
-    for (key, value) in s {
-        if !is_non_runtime_key(key) && key != "customDNS" {
-            runtime_settings.insert(key.clone(), value.clone());
-        }
-    }
     runtime_settings.insert("schemaVersion".into(), json!(1));
     runtime_settings.insert("socksPort".into(), json!(socks_port));
     runtime_settings.insert("httpPort".into(), json!(http_port));

@@ -2,10 +2,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/subscription_domain.dart';
 
 typedef _FixtureCase = ({
   String name,
@@ -151,10 +153,38 @@ void main() {
       domainSync: (operation, payload) {
         expect(operation, 'settingsPlan');
         requests.add(copyCatalog(payload));
+        if (payload['op'] == 'defaults') {
+          return settingsPlanDomain(operation, payload);
+        }
         final settings = catalogMap(payload['settings']);
         expect(settings.containsKey('inboundCredentialRef'), isFalse);
         expect(settings.containsKey('inboundCredentials'), isFalse);
         expect(settings.containsKey('inboundAuth'), isFalse);
+        for (final osKey in const [
+          'blockWithoutVPN',
+          'systemProxyEnabled',
+          'xrayTunEnabled',
+          'perAppMode',
+          'perAppProcesses',
+          'perAppTargets',
+          'protectOnFailure',
+          'onDemandEnabled',
+          'connectOnUntrustedWiFi',
+          'disconnectOnSleep',
+          'monitoringEnabled',
+          'recordDiagnostics',
+          'hideVPNIcon',
+          'answerInbound',
+          'enforceRoutes',
+          'includeAllNetworks',
+          'resolveServer',
+        ]) {
+          expect(
+            settings.containsKey(osKey),
+            isFalse,
+            reason: 'OS-only key $osKey must not cross into settingsPlan',
+          );
+        }
         if (payload['op'] == 'validate') {
           if (settings['socksPort'] == settings['httpPort']) {
             return {
@@ -171,22 +201,22 @@ void main() {
               'error': 'invalid_settings',
             };
           }
+          final normalized = copyCatalog(settings);
+          final mode = normalized['profileDNSMode'] as String? ?? 'inherit';
+          normalized['useDNSFromJSON'] = mode != 'default';
           return {
             'schemaVersion': 1,
             'ok': true,
             'migratedMemoryLimit': false,
-            'normalized': settings,
+            'normalized': normalized,
           };
         }
         if (payload['op'] == 'runtime') {
           final projected = copyCatalog(settings)
             ..remove('subscriptionAutoUpdateHours')
-            ..remove('monitoringEnabled')
             ..remove('logLevel')
-            ..remove('onDemandEnabled')
-            ..remove('connectOnUntrustedWiFi')
             ..remove('trustedWiFiNetworks')
-            ..remove('disconnectOnSleep');
+            ..remove('probeMode');
           if (settings['profileDNSMode'] != 'custom') {
             projected.remove('customDNS');
           }
@@ -280,5 +310,121 @@ void main() {
         ),
       ),
     );
+    // Headless partial update setting only profileDNSMode: "default" applies
+    // Rust's normalized useDNSFromJSON: false before persisting and returning.
+    final partial = TunnelSettings.fromMap(
+      await proxy.request('updateTunnelSettings', {
+        'profileDNSMode': 'default',
+      }),
+    );
+    expect(partial.profileDNSMode, 'default');
+    expect(partial.useDNSFromJSON, isFalse);
+    final reread = await proxy.control.tunnelSettings();
+    expect(reread.profileDNSMode, 'default');
+    expect(reread.useDNSFromJSON, isFalse);
+  });
+
+  test('DesktopProxy consumes injected settingsPlan defaults on fresh install and omitted-field loads', () async {
+    CatalogMap? savedCatalog;
+    var revision = 0;
+    final defaultsCalls = <CatalogMap>[];
+    CatalogMap customDefaults(String op, CatalogMap payload) {
+      if (op == 'settingsPlan' && payload['op'] == 'defaults') {
+        defaultsCalls.add(copyCatalog(payload));
+        return {
+          ...settingsPlanDomain(op, payload),
+          'socksPort': 10999,
+          'idleTimeoutSeconds': 900,
+        };
+      }
+      return settingsPlanDomain(op, payload);
+    }
+
+    // Fresh install takes injected portable defaults while keeping local fresh-install auth & TUN choices.
+    final fresh = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      linux: false,
+      catalogIO: (method, payload) async => switch (method) {
+        'loadCatalog' => {'revision': '', 'catalog': null},
+        'saveCatalog' => () {
+          savedCatalog = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': '${++revision}'};
+        }(),
+        _ => {'revision': '$revision'},
+      },
+      platformIO: (_, _) async => {},
+      domainSync: customDefaults,
+      domainIO: (_, _) async => {},
+    );
+    addTearDown(fresh.dispose);
+    final freshSettings = await fresh.control.tunnelSettings();
+    expect(defaultsCalls, isNotEmpty);
+    expect(freshSettings.socksPort, 10999);
+    expect(freshSettings.idleTimeoutSeconds, 900);
+    expect(freshSettings.xrayTunEnabled, isTrue);
+    expect(freshSettings.inboundAuthEnabled, isTrue);
+    expect(savedCatalog, isNotNull);
+
+    // Persisted catalog with omitted portable fields falls back to injected Rust defaults.
+    final legacyCatalog = DesktopCatalog.empty();
+    final legacySettings = catalogMap(legacyCatalog['settings']);
+    legacySettings.remove('socksPort');
+    legacySettings.remove('idleTimeoutSeconds');
+    legacyCatalog['settings'] = legacySettings;
+    final loaded = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      linux: false,
+      catalogIO: (method, _) async => switch (method) {
+        'loadCatalog' => {
+          'revision': 'rev-1',
+          'catalog': {'version': 1, 'committed': copyCatalog(legacyCatalog)},
+        },
+        _ => {'revision': 'rev-1'},
+      },
+      platformIO: (_, _) async => {},
+      domainSync: customDefaults,
+      domainIO: (_, _) async => {},
+    );
+    addTearDown(loaded.dispose);
+    final loadedSettings = await loaded.control.tunnelSettings();
+    expect(loadedSettings.socksPort, 10999);
+    expect(loadedSettings.idleTimeoutSeconds, 900);
+  });
+
+  test('DesktopIntegration migrates legacy activeProxy probe mode through settingsPlan', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final seen = <CatalogMap>[];
+    String stored = jsonEncode({'version': 1, 'pingProtocol': 'activeProxy'});
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(DesktopIntegration.channel, (call) async {
+      if (call.method == 'getPreferences') return stored;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(DesktopIntegration.channel, null));
+
+    final integration = DesktopIntegration(
+      settingsDomain: (op, payload) {
+        expect(op, 'settingsPlan');
+        seen.add(copyCatalog(payload));
+        return settingsPlanDomain(op, payload);
+      },
+    );
+    await integration.load();
+    expect(integration.pingProtocol, 'proxy');
+    expect(
+      seen.any(
+        (req) =>
+            req['op'] == 'validate' &&
+            catalogMap(req['settings'])['probeMode'] == 'activeProxy',
+      ),
+      isTrue,
+    );
+
+    // Unreadable legacy probe mode falls back to desktop's default "tcp".
+    stored = jsonEncode({'version': 1, 'pingProtocol': 'bogusMode'});
+    await integration.load();
+    expect(integration.pingProtocol, 'tcp');
   });
 }

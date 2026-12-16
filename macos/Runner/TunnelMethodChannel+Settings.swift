@@ -323,7 +323,7 @@ struct AppTunnelSettings: Codable, Equatable {
     case is String where base == nil: break
     default: throw RunnerTunnelError.invalidSettings
     }
-    let merged = (base ?? Self.defaults).planMap.merging(arguments) { _, supplied in supplied }
+    let merged = (base ?? Self.resolvedDefaults()).planMap.merging(arguments) { _, supplied in supplied }
     guard let data = try? JSONSerialization.data(withJSONObject: merged),
           let value = try? JSONDecoder().decode(Self.self, from: data) else {
       throw RunnerTunnelError.invalidSettings
@@ -374,20 +374,69 @@ struct AppTunnelSettings: Codable, Equatable {
     return flag.boolValue
   }
 
+  /// Injectable test hook for `settingsPlan`; production defaults to live Rust FFI.
+  static var domainPlan: (([String: Any]) throws -> [String: Any])?
+
+  /// Portable settings keys allowed across the Rust `settingsPlan` boundary.
+  static let portableKeys: Set<String> = [
+    "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
+    "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
+    "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
+    "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
+    "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
+  ]
+
   /// Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`.
   static func settingsPlan(_ payload: [String: Any]) throws -> [String: Any] {
-    guard let reply = try? RoutingDomainDecoder.request("settingsPlan", payload: payload),
-          isSchemaV1(reply) else {
+    let reply: [String: Any]
+    if let hook = domainPlan {
+      reply = try hook(payload)
+    } else if let live = try? RoutingDomainDecoder.request("settingsPlan", payload: payload) {
+      reply = live
+    } else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    guard isSchemaV1(reply) else {
       throw RunnerTunnelError.invalidSettings
     }
     return reply
   }
 
-  /// Portable settings payload with credentials and `inboundCredentialRef` stripped locally.
-  private func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) -> [String: Any] {
-    var map = planMap
-    map.removeValue(forKey: "inboundCredentialRef")
-    map.removeValue(forKey: "perAppTargets")
+  /// Resolves portable defaults from Rust `settingsPlan(op: "defaults")`, keeping macOS-only defaults local.
+  static func resolvedDefaults() -> AppTunnelSettings {
+    var base = AppTunnelSettings()
+    guard let portable = try? settingsPlan(["op": "defaults"]) else { return base }
+    if let v = portable["socksPort"] as? Int { base.socksPort = v }
+    if let v = portable["httpPort"] as? Int { base.httpPort = v }
+    if let v = portable["httpInboundEnabled"] as? Bool { base.httpInboundEnabled = v }
+    if let v = portable["allowLAN"] as? Bool { base.allowLAN = v }
+    if let v = portable["inboundAuthEnabled"] as? Bool { base.inboundAuthEnabled = v }
+    if let v = portable["subscriptionAutoUpdateHours"] as? Int { base.subscriptionAutoUpdateHours = v }
+    if let v = portable["preferredIP"] as? String { base.preferredIP = v }
+    if let v = portable["profilePreferredIP"] as? String, v != "inherit" { base.profilePreferredIP = v }
+    if let v = portable["profileDNSMode"] as? String { base.profileDNSMode = v }
+    if let v = portable["useDNSFromJSON"] as? Bool { base.useDNSFromJSON = v }
+    if let v = portable["sniffingEnabled"] as? Bool { base.sniffingEnabled = v }
+    if let v = portable["fragmentationEnabled"] as? Bool { base.fragmentationEnabled = v }
+    if let v = portable["fragmentPackets"] as? String { base.fragmentPackets = v }
+    if let v = portable["fragmentLength"] as? String { base.fragmentLength = v }
+    if let v = portable["fragmentInterval"] as? String { base.fragmentInterval = v }
+    if let v = portable["muxEnabled"] as? Bool { base.muxEnabled = v }
+    if let v = portable["tlsFingerprint"] as? String, v != "server" { base.tlsFingerprint = v }
+    if let v = portable["memoryLimitMB"] as? Int { base.memoryLimitMB = v }
+    if let v = portable["idleTimeoutSeconds"] as? Int { base.idleTimeoutSeconds = v }
+    if let v = portable["tcpMaxConnections"] as? Int { base.tcpMaxConnections = v }
+    if let v = portable["udpMaxConnections"] as? Int { base.udpMaxConnections = v }
+    if let v = portable["logLevel"] as? String { base.logLevel = v }
+    if let v = portable["includedRoutes"] as? [String] { base.includedRoutes = v }
+    if let v = portable["excludedRoutes"] as? [String] { base.excludedRoutes = v }
+    if let v = portable["trustedWiFiNetworks"] as? [String] { base.trustedWiFiNetworks = v }
+    return base
+  }
+
+  /// Portable settings payload with credentials and OS-only fields stripped locally.
+  func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) -> [String: Any] {
+    var map = planMap.filter { Self.portableKeys.contains($0.key) }
     if let customDNS {
       if let fields = RoutingDomainDecoder.customDNSFields(customDNS) {
         map["customDNS"] = fields
@@ -596,7 +645,17 @@ struct AppTunnelSettings: Codable, Equatable {
     ]), var map = reply["runtimeSettings"] as? [String: Any] else {
       return [:]
     }
+    map["onDemandEnabled"] = onDemandEnabled
+    map["enforceRoutes"] = enforceRoutes
+    map["includeAllNetworks"] = includeAllNetworks
+    map["disconnectOnSleep"] = disconnectOnSleep
+    map["resolveServer"] = resolveServer
+    map["xrayTunEnabled"] = xrayTunEnabled
+    if let perAppMode { map["perAppMode"] = perAppMode }
+    if let perAppProcesses { map["perAppProcesses"] = perAppProcesses }
     map["monitoringEnabled"] = monitoringEnabled
+    map["recordDiagnostics"] = recordDiagnostics
+    map["hideVPNIcon"] = hideVPNIcon
     if let ref = inboundCredentialRef { map["inboundCredentialRef"] = ref }
     // Rust omits customDNS unless profileDNSMode == "custom"; TunnelRuntimeSettings decodes JSON text.
     if map["customDNS"] != nil { map["customDNS"] = customDNS }
@@ -722,7 +781,7 @@ final class TunnelSettingsStore {
        let saved = try? AppTunnelSettings(arguments: arguments) {
       current = saved
     } else {
-      current = .defaults
+      current = AppTunnelSettings.resolvedDefaults()
     }
     // The old 256 TCP / 128 UDP defaults refuse new flows under daily load.
     // Raise them once; a value the user picks afterwards is kept.
