@@ -380,4 +380,32 @@ class SharingEligibilityTest {
         assertEquals(0, calls)
         assertFalse(Catalog.sharingSourceSummary(obj("id" to "s", "name" to "S", "url" to "https://s.example/sub")).getBoolean("isLocal"))
     }
+
+    @Test fun shareServersNoticeShowsProviderDisabledForHiddenLocalImports() {
+        val hiddenNode = nodeFromSummary(obj(
+            "id" to "h1", "name" to "Hidden local", "format" to "xrayProfile",
+            "hideUrl" to true, "outboundCount" to 1, "protocol" to "vless",
+        ))
+        val hiddenGroup = obj("id" to "local-hidden", "name" to "Local", "nodes" to JSONArray(listOf(hiddenNode)))
+        val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(hiddenGroup))), domain = ::sharingEligibilityTestDomain)
+        val hiddenLinkable = catalog.linkableIds(hiddenGroup.objects("nodes"))
+        assertTrue(hiddenLinkable.isEmpty())
+        assertEquals(R.string.the_provider_disabled_sharing_for_this, shareServersNotice(hiddenGroup, hiddenLinkable))
+
+        val chainNode = nodeFromSummary(obj(
+            "id" to "c1", "name" to "Chain", "format" to "xrayProfile",
+            "hideUrl" to false, "outboundCount" to 2, "protocol" to JSONObject.NULL,
+        ))
+        val okNode = nodeFromSummary(obj(
+            "id" to "ok1", "name" to "OK", "format" to "xrayProfile",
+            "hideUrl" to false, "outboundCount" to 1, "protocol" to "vless",
+        ))
+        val multiGroup = obj("id" to "local-multi", "name" to "Local", "nodes" to JSONArray(listOf(okNode, chainNode)))
+        val multiLinkable = catalog.linkableIds(multiGroup.objects("nodes"))
+        assertEquals(setOf("ok1"), multiLinkable)
+        assertEquals(R.string.profiles_with_several_outbounds_are_shared, shareServersNotice(multiGroup, multiLinkable))
+
+        val okGroup = obj("id" to "local-ok", "name" to "Local", "nodes" to JSONArray(listOf(okNode)))
+        assertNull(shareServersNotice(okGroup, catalog.linkableIds(okGroup.objects("nodes"))))
+    }
 }

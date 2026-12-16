@@ -598,21 +598,25 @@ extension _ProxyCommands on DesktopProxy {
           ],
           'checkLinkable': true,
         });
-        if (eligibility['allowed'] != true) {
-          final reason = eligibility['reason']! as String;
-          if (reason == 'no_share_link') {
-            final name = eligibility['nodeName'] as String? ?? '';
-            // The window words this in its language, with the name it is given.
-            throw PlatformException(
-              code: 'no_share_link',
-              message: '$name has no share link. Share it from its own page.',
-              details: name,
-            );
-          }
-          throw desktopError(reason);
+        final refusedNodeId = eligibility['nodeId'] as String?;
+        final refusedReason = eligibility['reason'] as String?;
+        if (eligibility['allowed'] != true && refusedNodeId == null) {
+          throw desktopError(refusedReason!);
         }
         final links = <String>[];
         for (final node in nodes) {
+          if (refusedNodeId != null && node['id'] == refusedNodeId) {
+            if (refusedReason == 'no_share_link') {
+              final name = eligibility['nodeName'] as String? ?? '';
+              // The window words this in its language, with the name it is given.
+              throw PlatformException(
+                code: 'no_share_link',
+                message: '$name has no share link. Share it from its own page.',
+                details: name,
+              );
+            }
+            throw desktopError(refusedReason!);
+          }
           if (node['format'] == 'telegram') {
             links.add(catalogMap(node['config'])['url']! as String);
             continue;

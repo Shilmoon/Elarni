@@ -910,6 +910,17 @@ void main() {
               server('lossy', 'Lossy', ['vless']),
             ],
           },
+          // A mixed local group where a lossy single-outbound server precedes a multi-outbound server.
+          {
+            'id': 'mixed',
+            'name': 'Mixed profiles',
+            'status': 'ready',
+            'format': 'source',
+            'nodes': [
+              server('lossyFirst', 'Lossy', ['vless']),
+              server('chainSecond', 'Chain', ['socks', 'socks']),
+            ],
+          },
           // A hidden import keeps its own local group.
           {
             'id': 'hidden',
@@ -996,6 +1007,14 @@ void main() {
       await expectLater(
         proxy.control.shareLinks('local', ['lossy']),
         refused('no_share_link', 'Lossy'),
+      );
+      await expectLater(
+        proxy.control.shareLinks('mixed', ['lossyFirst', 'chainSecond']),
+        refused('no_share_link', 'Lossy'),
+      );
+      await expectLater(
+        proxy.control.shareLinks('local', ['chain', 'lossy']),
+        refused('no_share_link', 'Chain'),
       );
       await expectLater(
         proxy.control.shareLinks('hidden', ['secret']),
