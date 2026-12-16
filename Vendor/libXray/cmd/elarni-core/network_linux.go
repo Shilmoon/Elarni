@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -1182,13 +1181,7 @@ func linuxMarkControl(mark uint32) func(string, string, syscall.RawConn) error {
 }
 
 func decodeLinuxJSON(data []byte, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(target) != nil {
-		return errors.New("invalid_request")
-	}
-	var extra any
-	if decoder.Decode(&extra) != io.EOF {
+	if decodeStrictJSON(data, target) != nil {
 		return errors.New("invalid_request")
 	}
 	return nil

@@ -2223,17 +2223,53 @@ func TestLinuxFramingRejectsUnknownTrailingAndOversizedInput(t *testing.T) {
 		_ = binary.Write(&buffer, binary.LittleEndian, uint32(len(raw)))
 		buffer.WriteString(raw)
 		var reply linuxReply
-		if linuxReadFrame(&buffer, &reply) == nil {
-			t.Fatal("ambiguous privileged frame accepted")
+		if err := linuxReadFrame(&buffer, &reply); err == nil || err.Error() != "invalid_request" {
+			t.Fatalf("ambiguous privileged frame %q: got %v, want invalid_request", raw, err)
 		}
 	}
-	for _, length := range []uint32{0, maxMessage + 1} {
+	for _, length := range []uint32{0, maxMessage + 1, 0xffffffff} {
 		var buffer bytes.Buffer
 		_ = binary.Write(&buffer, binary.LittleEndian, length)
 		var reply linuxReply
-		if linuxReadFrame(&buffer, &reply) == nil {
-			t.Fatal("invalid frame size accepted")
+		if err := linuxReadFrame(&buffer, &reply); err == nil || err.Error() != "invalid_request" {
+			t.Fatalf("invalid frame size %#x: got %v, want invalid_request", length, err)
 		}
+	}
+	var eofReply linuxReply
+	if err := linuxReadFrame(bytes.NewReader(nil), &eofReply); !errors.Is(err, io.EOF) {
+		t.Fatalf("EOF header: got %v, want io.EOF", err)
+	}
+	var truncHeader bytes.Buffer
+	truncHeader.Write([]byte{1, 2})
+	if err := linuxReadFrame(&truncHeader, &eofReply); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated header: got %v, want io.ErrUnexpectedEOF", err)
+	}
+	var truncBody bytes.Buffer
+	_ = binary.Write(&truncBody, binary.LittleEndian, uint32(32))
+	truncBody.WriteString(`{"ready":t`)
+	if err := linuxReadFrame(&truncBody, &eofReply); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated body: got %v, want io.ErrUnexpectedEOF", err)
+	}
+	var oversizedDst bytes.Buffer
+	if err := linuxWriteFrame(&oversizedDst, linuxReply{vpnReplyBase: vpnReplyBase{Adapter: strings.Repeat("a", maxMessage)}}); err == nil || err.Error() != "invalid_request" || oversizedDst.Len() != 0 {
+		t.Fatalf("oversized write: err=%v written=%d", err, oversizedDst.Len())
+	}
+	// Reload failure reply keeps its error and leaves subsequent frames intact on the stream.
+	var stream bytes.Buffer
+	failedReload := linuxReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: "vpn_reload_failed"}}
+	followUp := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "rv000000000001"}, PID: 42}
+	if err := linuxWriteFrame(&stream, failedReload); err != nil {
+		t.Fatal(err)
+	}
+	if err := linuxWriteFrame(&stream, followUp); err != nil {
+		t.Fatal(err)
+	}
+	var gotReload, gotFollow linuxReply
+	if err := linuxReadFrame(&stream, &gotReload); err != nil || gotReload.Ready || gotReload.Error != "vpn_reload_failed" {
+		t.Fatalf("reload failure reply: %+v (%v)", gotReload, err)
+	}
+	if err := linuxReadFrame(&stream, &gotFollow); err != nil || !gotFollow.Ready || gotFollow.Adapter != "rv000000000001" || gotFollow.PID != 42 {
+		t.Fatalf("follow-up reply after reload failure: %+v (%v)", gotFollow, err)
 	}
 	var buffer bytes.Buffer
 	source := linuxCommand{Action: "start", assets: map[string][]byte{"geoip.dat": {1, 2, 3}, "geosite.dat": {4, 5}}}
@@ -2323,7 +2359,7 @@ func TestLinuxChildFixture(t *testing.T) {
 	if _, err := linuxReadCommand(os.Stdin); err != nil {
 		os.Exit(2)
 	}
-	if linuxWriteFrame(os.Stdout, linuxReply{Ready: true}) != nil {
+	if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}) != nil {
 		os.Exit(3)
 	}
 	_, err := linuxReadCommand(os.Stdin)

@@ -321,7 +321,7 @@ func linuxServiceBroker(ctx context.Context, input *os.File, output io.Writer, l
 	users, err := parseLinuxServiceUsers(list)
 	// The units on disk must still be the ones this broker was started from.
 	if err != nil || !trusted || peer.Uid == 0 || !slices.Contains(users, int(peer.Uid)) || !current(users) {
-		_ = linuxWriteFrame(output, linuxReply{Error: "vpn_service_denied"})
+		_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Error: "vpn_service_denied"}})
 		return 1
 	}
 	if linuxWriteFrame(output, linuxReply{Service: "ready"}) != nil {

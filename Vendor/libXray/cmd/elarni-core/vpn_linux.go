@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -29,7 +28,6 @@ import (
 	"github.com/vishvananda/netlink"
 	libdns "github.com/xtls/libxray/dns"
 	"github.com/xtls/libxray/geo"
-	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
@@ -39,20 +37,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type vpnRequest struct {
-	Config            string                    `json:"configJSON"`
-	AssetRevision     string                    `json:"assetRevision"`
-	MemoryLimitMB     int                       `json:"memoryLimitMB"`
-	StreamMetrics     bool                      `json:"streamMetrics"`
-	LogLevel          string                    `json:"logLevel"`
-	ReuseSession      bool                      `json:"reuseSession"`
-	TCPMaxConnections int                       `json:"tcpMaxConnections"`
-	UDPMaxConnections int                       `json:"udpMaxConnections"`
-	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
-	RecordDiagnostics bool                      `json:"recordDiagnostics"`
-	// The servers the core changes between by itself (failover.go); none without it.
-	Failover *xray.FailoverSpec `json:"failover,omitempty"`
-}
 type linuxCommand struct {
 	// start, stop and reload come from the broker; pause goes only from the supervisor to its
 	// worker, whose firewall keeper then stops, before the supervisor removes the firewall.
@@ -97,19 +81,8 @@ func prepareLinuxRecording(uid int) string {
 }
 
 type linuxReply struct {
-	Ready   bool                 `json:"ready"`
-	Error   string               `json:"error,omitempty"`
-	Adapter string               `json:"adapter,omitempty"`
-	PID     int                  `json:"helperPid,omitempty"`
-	Metrics *xray.RuntimeMetrics `json:"metrics,omitempty"`
-	Logs    []xray.LogEntry      `json:"logs,omitempty"`
-	// The connections view's entries that changed since the last frame.
-	Connections *xray.ConnectionsResult `json:"connections,omitempty"`
-	// The failover's status, when it changed.
-	Failover *xray.FailoverStatus `json:"failover,omitempty"`
-	Lost     bool                 `json:"lost,omitempty"` // the tunnel ended without a stop; its supervisor waits
-	// The worker's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
-	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
+	vpnReplyBase
+	PID int `json:"helperPid,omitempty"`
 	// "ready" is the VPN service's first frame on a connection it admitted (service_linux.go).
 	Service string `json:"service,omitempty"`
 }
@@ -134,34 +107,17 @@ var linuxBroker struct {
 }
 
 func linuxReadFrame(reader io.Reader, target any) error {
-	var length uint32
-	if err := binary.Read(reader, binary.LittleEndian, &length); err != nil {
-		return err
-	}
-	if length == 0 || length > maxMessage {
+	err := readIPCFrame(reader, target)
+	if errors.Is(err, errInvalidIPCFrame) {
 		return errors.New("invalid_request")
 	}
-	// Grows with the bytes that arrive, so a declared size alone reserves no memory.
-	data, err := io.ReadAll(io.LimitReader(reader, int64(length)))
-	if err != nil {
-		return err
-	}
-	if len(data) != int(length) {
-		return io.ErrUnexpectedEOF
-	}
-	return decodeLinuxJSON(data, target)
+	return err
 }
 func linuxWriteFrame(writer io.Writer, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil || len(data) > maxMessage {
+	err := writeIPCFrame(writer, value)
+	if errors.Is(err, errInvalidIPCFrame) {
 		return errors.New("invalid_request")
 	}
-	var buffer bytes.Buffer
-	if err := binary.Write(&buffer, binary.LittleEndian, uint32(len(data))); err != nil {
-		return err
-	}
-	buffer.Write(data)
-	_, err = io.Copy(writer, &buffer)
 	return err
 }
 func linuxReadCommand(reader io.Reader) (linuxCommand, error) {
@@ -204,20 +160,22 @@ func linuxWriteCommand(writer io.Writer, command linuxCommand) error {
 	return nil
 }
 func validLinuxRequest(request vpnRequest) error {
-	if err := validLinuxLimits(request); err != nil {
+	if err := validateVPNRequestLimits(request); err != nil {
 		return err
 	}
 	_, err := linuxTunnelConfig([]byte(request.Config), linuxNetwork{Name: "rvvalidate", DNSPort: 5353}, request.RoutePolicy)
 	return err
 }
 
-// validLinuxLimits checks what building the tunnel config does not.
-func validLinuxLimits(request vpnRequest) error {
-	if request.MemoryLimitMB < 0 || request.MemoryLimitMB > 4096 || request.TCPMaxConnections < 0 || request.TCPMaxConnections > 4096 || request.UDPMaxConnections < 0 || request.UDPMaxConnections > 4096 ||
-		request.LogLevel != "" && xray.SetLogLevel(request.LogLevel) != nil {
-		return errors.New("invalid_vpn_request")
+func readLinuxVPNRequest(payload json.RawMessage) (vpnRequest, error) {
+	request, err := decodeVPNRequest(payload)
+	if err != nil {
+		return request, err
 	}
-	return nil
+	if _, err := linuxTunnelConfig([]byte(request.Config), linuxNetwork{Name: "rvvalidate", DNSPort: 5353}, request.RoutePolicy); err != nil {
+		return request, err
+	}
+	return request, nil
 }
 
 func startLinuxChild(command *exec.Cmd, events func(linuxReply)) (*linuxChild, error) {
@@ -390,11 +348,8 @@ func chooseLinuxSupervisor(executable string, connect func(executable string) *n
 }
 
 func startVPN(payload json.RawMessage) (any, error) {
-	var request vpnRequest
-	if decodeLinuxJSON(payload, &request) != nil {
-		return nil, errors.New("invalid_vpn_request")
-	}
-	if err := validLinuxRequest(request); err != nil {
+	request, err := readLinuxVPNRequest(payload)
+	if err != nil {
 		return nil, err
 	}
 	root, err := linuxAssetRoot()
@@ -491,11 +446,8 @@ func startVPN(payload json.RawMessage) (any, error) {
 // reloadVPN hands the running tunnel another configuration. vpn_reload_restart says the tunnel
 // cannot take it as it runs; it then runs as before and the app restarts it.
 func reloadVPN(payload json.RawMessage) (any, error) {
-	var request vpnRequest
-	if decodeLinuxJSON(payload, &request) != nil {
-		return nil, errors.New("invalid_vpn_request")
-	}
-	if err := validLinuxRequest(request); err != nil {
+	request, err := readLinuxVPNRequest(payload)
+	if err != nil {
 		return nil, err
 	}
 	linuxBroker.Lock()
@@ -928,7 +880,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 				return 1
 			}
 			unlock()
-			if send(linuxReply{Lost: true}) != nil {
+			if send(linuxReply{vpnReplyBase: vpnReplyBase{Lost: true}}) != nil {
 				return 1
 			}
 		case command := <-commands:
@@ -948,7 +900,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 					}
 					unlock()
 				}
-				if send(linuxReply{Ready: true, PID: os.Getpid()}) != nil {
+				if send(linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}, PID: os.Getpid()}) != nil {
 					return 1
 				}
 				continue
@@ -956,9 +908,9 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			if command.Action == "reload" {
 				// Answered as a running tunnel when one runs: a refused reload changed nothing.
 				// Without one there is nothing to reload, and the app starts a tunnel.
-				reply := linuxReply{Error: reloadCode(xray.ErrRestartNeeded)}
+				reply := linuxReply{vpnReplyBase: vpnReplyBase{Error: reloadCode(xray.ErrRestartNeeded)}}
 				if worker != nil {
-					reply = linuxReply{Ready: true, Adapter: network.Name, PID: os.Getpid()}
+					reply = linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: network.Name}, PID: os.Getpid()}
 					if validLinuxRequest(command.Request) != nil {
 						reply.Error = reloadCode(nil)
 					} else if answer, err := worker.request(linuxCommand{Action: "reload", Request: command.Request, Network: network}, reloadWait); err != nil {
@@ -974,7 +926,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 				continue
 			}
 			if worker != nil || command.Action != "start" || validLinuxRequest(command.Request) != nil {
-				_ = send(linuxReply{Error: "invalid_vpn_request"})
+				_ = send(linuxReply{vpnReplyBase: vpnReplyBase{Error: "invalid_vpn_request"}})
 				return 1
 			}
 			// A kill switch kept from the last tunnel stays until this one has its own:
@@ -985,7 +937,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 			network, held = linuxNetwork{}, false
 			wantBlock := command.Request.RoutePolicy != nil && command.Request.RoutePolicy.BlockWithoutVPN
 			block = wantBlock
-			reply := linuxReply{Error: "vpn_start_failed"}
+			reply := linuxReply{vpnReplyBase: vpnReplyBase{Error: "vpn_start_failed"}}
 			var err error
 			if active == nil {
 				active, err = host.lock()
@@ -1025,7 +977,7 @@ func superviseLinuxTunnels(ctx context.Context, commands <-chan linuxCommand, cl
 					case err := <-started:
 						starting = false
 						if err == nil {
-							reply = linuxReply{Ready: true, Adapter: network.Name, PID: os.Getpid()}
+							reply = linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: network.Name}, PID: os.Getpid()}
 						}
 					}
 				}
@@ -1123,7 +1075,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 		}
 	}()
 	// The config is built for this network below, which checks it as well.
-	if validLinuxLimits(command.Request) != nil || installAssets(command.assets) != nil {
+	if validateVPNRequestLimits(command.Request) != nil || installAssets(command.assets) != nil {
 		return 1
 	}
 	filesystem.NewFileReader = func(string) (io.ReadCloser, error) { return nil, errors.New("file_access_denied") }
@@ -1211,7 +1163,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 	// The path generation last sent to the supervisor, which passes it on to the app.
 	var pathSent bool
 	var pathLast uint64
-	if linuxWriteFrame(output, linuxReply{Ready: true}) != nil {
+	if linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}) != nil {
 		return 1
 	}
 	// A listed app's connections opened before the tunnel are not routed per app. With KeepOlder
@@ -1261,7 +1213,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 				// The supervisor removes the firewall next, before it stops this worker: it stays
 				// removed. The answer says no tick puts it back any more.
 				firewall.paused = true
-				if linuxWriteFrame(output, linuxReply{Ready: true}) != nil {
+				if linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}) != nil {
 					return 1
 				}
 				continue
@@ -1269,7 +1221,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 			if next.Action != "reload" {
 				return 0
 			}
-			reply := linuxReply{Ready: true}
+			reply := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}
 			if err := reloadLinuxTunnel(&command, next); err != nil {
 				reply.Error = reloadCode(err)
 			} else {
@@ -1285,7 +1237,7 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 			// back; the lines that say why go out first.
 			lastLogs := func() {
 				if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
-					_ = linuxWriteFrame(output, linuxReply{Logs: logs})
+					_ = linuxWriteFrame(output, linuxReply{vpnReplyBase: vpnReplyBase{Logs: logs}})
 				}
 			}
 			if !xray.GetXrayState() {
