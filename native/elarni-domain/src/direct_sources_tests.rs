@@ -2901,4 +2901,35 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
         );
         assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
     }
+
+    // Verify-2 Perf (P1): 4,000 blackhole outbounds with a matching elarniPolicy marker must
+    // verify the blockTag once (O(N)) rather than rescanning outbounds per outbound (O(N^2)).
+    let mut many_outbounds = Vec::with_capacity(4_000);
+    many_outbounds
+        .push(json!({"tag": "elarni-policy-block", "protocol": "blackhole", "settings": {}}));
+    for i in 1..4_000 {
+        many_outbounds
+            .push(json!({"tag": format!("bh-{i}"), "protocol": "blackhole", "settings": {}}));
+    }
+    let big_prepared = json!({
+        "inbounds": [{"tag": "in"}],
+        "outbounds": many_outbounds,
+        "routing": {"rules": [{"domain": ["domain:a.example"], "outboundTag": "elarni-policy-block"}]},
+        "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+    });
+    let started = std::time::Instant::now();
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "config": big_prepared,
+            "isProfile": true,
+        }),
+        "",
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "4,000-outbound prepared config took {:?} (expected linear O(N), not O(N^2))",
+        elapsed
+    );
 }

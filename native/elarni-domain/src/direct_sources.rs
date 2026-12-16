@@ -431,9 +431,13 @@ fn effective_block_tag<'a>(
         .or_else(|| policy_marker_block_tag(config))
 }
 
-fn is_policy_reserved_tag(tag: &str, config: &Value, manifest: Option<&PolicyManifest>) -> bool {
+fn is_policy_reserved_tag(
+    tag: &str,
+    block_tag: Option<&str>,
+    manifest: Option<&PolicyManifest>,
+) -> bool {
     has_policy_prefix_fold(tag)
-        || policy_marker_block_tag(config) == Some(tag)
+        || block_tag == Some(tag)
         || manifest.is_some_and(|m| {
             m.block_tag == tag
                 || m.groups
@@ -542,14 +546,14 @@ fn is_reserved_elarni_helper_tag(tag: &str) -> bool {
 fn is_reserved_manual_group_tag(
     tag: &str,
     prefix: &str,
-    config: &Value,
+    detected_prefix: Option<&str>,
+    block_tag: Option<&str>,
     manifest: Option<&PolicyManifest>,
 ) -> bool {
-    is_policy_reserved_tag(tag, config, manifest)
+    is_policy_reserved_tag(tag, block_tag, manifest)
         || is_reserved_elarni_helper_tag(tag)
         || starts_with_ignore_ascii_case(tag, prefix)
-        || detected_generated_prefix(config)
-            .is_some_and(|detected| starts_with_ignore_ascii_case(tag, detected))
+        || detected_prefix.is_some_and(|detected| starts_with_ignore_ascii_case(tag, detected))
 }
 
 /// Validates and converts caller-supplied `manualGroups` specs for prepared-config analysis.
@@ -565,6 +569,8 @@ pub(crate) fn extract_manual_group_specs(
     if specs.len() > MAX_DIRECT_SOURCE_GROUPS {
         return Err("manualGroups exceeds limit");
     }
+    let block_tag = effective_block_tag(config, manifest);
+    let detected_prefix = detected_generated_prefix(config);
     let tags: BTreeSet<&str> = config["outbounds"]
         .as_array()
         .into_iter()
@@ -576,7 +582,13 @@ pub(crate) fn extract_manual_group_specs(
     for spec in specs {
         if spec.name.is_empty()
             || spec.name.chars().any(char::is_control)
-            || is_reserved_manual_group_tag(&spec.name, prefix, config, manifest)
+            || is_reserved_manual_group_tag(
+                &spec.name,
+                prefix,
+                detected_prefix,
+                block_tag,
+                manifest,
+            )
             || spec.options.is_empty()
             || spec.options.len() > MAX_DIRECT_SOURCE_GROUPS
             || !spec.options.iter().any(|o| o == &spec.selected)
@@ -584,7 +596,7 @@ pub(crate) fn extract_manual_group_specs(
             || spec.options.iter().any(|o| {
                 o.chars().any(char::is_control)
                     || !tags.contains(o.as_str())
-                    || is_reserved_manual_group_tag(o, prefix, config, manifest)
+                    || is_reserved_manual_group_tag(o, prefix, detected_prefix, block_tag, manifest)
             })
             || !names.insert(spec.name.as_str())
         {
@@ -642,7 +654,13 @@ pub(crate) fn profile_first_outbound_has_manual_direct_alternative(server: &Valu
         .filter_map(|o| Some((o["tag"].as_str()?, o)))
         .collect();
     let empty_failed = BTreeSet::new();
-    let ends = ends(&outbounds, &empty_failed, &manual, server, None);
+    let ends = ends(
+        &outbounds,
+        &empty_failed,
+        &manual,
+        effective_block_tag(server, None),
+        None,
+    );
     ends.mixed.contains(first_tag) || manual.has_direct_alt(first_tag, &ends, &empty_failed)
 }
 
@@ -1593,10 +1611,9 @@ fn ends<'a>(
     outbounds: &BTreeMap<&'a str, &'a Value>,
     failed_outbounds: &BTreeSet<String>,
     manual: &ManualAlternatives,
-    config: &Value,
+    block_tag: Option<&str>,
     manifest: Option<&PolicyManifest>,
 ) -> Ends<'a> {
-    let block_tag = effective_block_tag(config, manifest);
     // Each dialer's freedoms, and whether it is their socket dialer.
     let mut dialled: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
     let mut ready = Vec::new();
@@ -1646,12 +1663,12 @@ fn ends<'a>(
     let mut manual_parents: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
     for &group_tag in outbounds.keys() {
         if failed_outbounds.contains(group_tag)
-            || is_policy_reserved_tag(group_tag, config, manifest)
+            || is_policy_reserved_tag(group_tag, block_tag, manifest)
         {
             continue;
         }
         for alt in manual.alt_tags_in(group_tag, outbounds, failed_outbounds) {
-            if !is_policy_reserved_tag(alt, config, manifest) {
+            if !is_policy_reserved_tag(alt, block_tag, manifest) {
                 manual_parents.entry(alt).or_default().push(group_tag);
             }
         }
@@ -1661,14 +1678,14 @@ fn ends<'a>(
     let mut seen_direct_source: BTreeSet<&'a str> = BTreeSet::new();
     let mut direct_ready: Vec<&'a str> = Vec::new();
     for &tag in outbounds.keys() {
-        if failed_outbounds.contains(tag) || is_policy_reserved_tag(tag, config, manifest) {
+        if failed_outbounds.contains(tag) || is_policy_reserved_tag(tag, block_tag, manifest) {
             continue;
         }
         let has_manual_direct = manual.direct_alt_tags.contains(tag)
             || manual.group_alt_tags.get(tag).is_some_and(|alts| {
                 alts.iter().any(|alt| {
                     !failed_outbounds.contains(alt.as_str())
-                        && !is_policy_reserved_tag(alt, config, manifest)
+                        && !is_policy_reserved_tag(alt, block_tag, manifest)
                         && (primary.get(alt.as_str()) == Some(&None)
                             || mixed.contains(alt.as_str()))
                 })
@@ -1697,12 +1714,12 @@ fn ends<'a>(
     let max_reentry_pairs = MAX_WALK.saturating_mul(MAX_DIRECT_SOURCE_GROUPS);
     for &group_tag in outbounds.keys() {
         if failed_outbounds.contains(group_tag)
-            || is_policy_reserved_tag(group_tag, config, manifest)
+            || is_policy_reserved_tag(group_tag, block_tag, manifest)
         {
             continue;
         }
         for alt in manual.alt_tags_in(group_tag, outbounds, failed_outbounds) {
-            if is_policy_reserved_tag(alt, config, manifest) {
+            if is_policy_reserved_tag(alt, block_tag, manifest) {
                 continue;
             }
             if let Some(&Some(inbound)) = primary.get(alt)
@@ -1761,26 +1778,25 @@ struct TargetResolution<'a> {
 #[allow(clippy::too_many_arguments)]
 fn resolve_target<'a>(
     rule: &Rule<'a>,
-    config: &'a Value,
     balancers: &'a Value,
     outbounds: &BTreeMap<&'a str, &'a Value>,
     (first, watched): (Option<&'a str>, bool),
     view_set_name: Option<&'a str>,
+    block_tag: Option<&str>,
     context: &'a DirectSourcesContext<'a>,
     members: &mut BTreeMap<&'a str, TargetResolution<'a>>,
 ) -> TargetResolution<'a> {
-    let block_tag = effective_block_tag(config, context.policy_manifest);
     let with_manual_alts = |active: Vec<&'a str>, mut alternatives: Vec<&'a str>| {
         let mut idx = 0;
         while idx < active.len() {
             let candidate = active[idx];
-            if !is_policy_reserved_tag(candidate, config, context.policy_manifest) {
+            if !is_policy_reserved_tag(candidate, block_tag, context.policy_manifest) {
                 for alt in context.manual_alternatives.alt_tags_in(
                     candidate,
                     outbounds,
                     &context.failed_outbounds,
                 ) {
-                    if !is_policy_reserved_tag(alt, config, context.policy_manifest)
+                    if !is_policy_reserved_tag(alt, block_tag, context.policy_manifest)
                         && !alternatives.contains(&alt)
                     {
                         alternatives.push(alt);
@@ -1808,14 +1824,14 @@ fn resolve_target<'a>(
                 .into_iter()
                 .collect()
         };
-        let alternatives = if is_policy_reserved_tag(tag, config, context.policy_manifest) {
+        let alternatives = if is_policy_reserved_tag(tag, block_tag, context.policy_manifest) {
             Vec::new()
         } else {
             context
                 .manual_alternatives
                 .alt_tags_in(tag, outbounds, &context.failed_outbounds)
                 .into_iter()
-                .filter(|alt| !is_policy_reserved_tag(alt, config, context.policy_manifest))
+                .filter(|alt| !is_policy_reserved_tag(alt, block_tag, context.policy_manifest))
                 .collect()
         };
         return TargetResolution {
@@ -1937,10 +1953,9 @@ fn leads<'a>(
     ends: &Ends<'a>,
     manual: &ManualAlternatives,
     failed_outbounds: &BTreeSet<String>,
-    config: &Value,
+    block_tag: Option<&str>,
     manifest: Option<&PolicyManifest>,
 ) -> Vec<(Lead<'a>, Certainty)> {
-    let block_tag = effective_block_tag(config, manifest);
     let sure = |all: bool| [Certainty::Possible, Certainty::Certain][usize::from(all)];
     let all_active_direct = !resolved.active.is_empty()
         && resolved.active.iter().all(|tag| {
@@ -1963,7 +1978,7 @@ fn leads<'a>(
             Some(Some(next)) => push_reenter(next, sure(resolved.active.len() == 1)),
             None => {}
         }
-        let reserved = is_policy_reserved_tag(tag, config, manifest);
+        let reserved = is_policy_reserved_tag(tag, block_tag, manifest);
         if ends.mixed.contains(tag) || (!reserved && manual.direct_alt_tags.contains(tag)) {
             leads.push((Lead::Direct(tag), Certainty::Possible));
         }
@@ -1982,7 +1997,7 @@ fn leads<'a>(
             Some(Some(next)) => push_reenter(next, Certainty::Possible),
             None => {}
         }
-        let reserved = is_policy_reserved_tag(tag, config, manifest);
+        let reserved = is_policy_reserved_tag(tag, block_tag, manifest);
         if ends.mixed.contains(tag) || (!reserved && manual.direct_alt_tags.contains(tag)) {
             leads.push((Lead::Direct(tag), Certainty::Possible));
         }
@@ -2003,7 +2018,7 @@ fn leads<'a>(
 
 /// One routing of a config: its main one, or a failover rule set's.
 struct View<'a> {
-    config: &'a Value,
+    block_tag: Option<&'a str>,
     outbounds: BTreeMap<&'a str, &'a Value>,
     rules: Vec<Rule<'a>>,
     /// Where each of `rules` sends what it takes, each with whether it surely goes there.
@@ -2088,12 +2103,13 @@ impl<'a> View<'a> {
                 true
             })
             .collect();
-        // Read once: a walk meets the same rule and the same dialers many times.
+        // Read once: a walk meets the same rule, block tag, and dialers many times.
+        let block_tag = effective_block_tag(config, context.policy_manifest);
         let ends = ends(
             &outbounds,
             &context.failed_outbounds,
             &context.manual_alternatives,
-            config,
+            block_tag,
             context.policy_manifest,
         );
         let first = config["outbounds"][0]["tag"].as_str();
@@ -2105,11 +2121,11 @@ impl<'a> View<'a> {
                 let (balancers, failing) = (&routing["balancers"], (first, watched));
                 let resolved = resolve_target(
                     rule,
-                    config,
                     balancers,
                     &outbounds,
                     failing,
                     view_set_name,
+                    block_tag,
                     context,
                     &mut members,
                 );
@@ -2118,14 +2134,14 @@ impl<'a> View<'a> {
                     &ends,
                     &context.manual_alternatives,
                     &context.failed_outbounds,
-                    config,
+                    block_tag,
                     context.policy_manifest,
                 )
             })
             .collect();
         let sure = rules.iter().map(|rule| rule.sure(entries)).collect();
         let mut view = Self {
-            config,
+            block_tag,
             rules,
             leads,
             sure,
@@ -2446,7 +2462,7 @@ impl<'a> View<'a> {
                 named.extend(plain(address, port));
             }
         }
-        let block_tag = effective_block_tag(self.config, self.context.policy_manifest);
+        let block_tag = self.block_tag;
         for (tag, outbound) in &self.outbounds {
             if self.context.failed_outbounds.contains(*tag)
                 || block_tag == Some(*tag)
@@ -2462,7 +2478,7 @@ impl<'a> View<'a> {
                 continue;
             }
             let dialer_reserved = dialer.is_some_and(|dialer| {
-                is_policy_reserved_tag(dialer, self.config, self.context.policy_manifest)
+                is_policy_reserved_tag(dialer, block_tag, self.context.policy_manifest)
             });
             let end = match dialer {
                 Some(dialer) => self.ends.primary.get(dialer).copied(),
@@ -2506,7 +2522,7 @@ impl<'a> View<'a> {
                         &self.outbounds,
                         &self.context.failed_outbounds,
                     ) {
-                        if is_policy_reserved_tag(alt, self.config, self.context.policy_manifest) {
+                        if is_policy_reserved_tag(alt, block_tag, self.context.policy_manifest) {
                             continue;
                         }
                         if let Some(Some(entry)) = self.ends.primary.get(alt).copied() {
