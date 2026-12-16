@@ -4,12 +4,9 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -23,12 +20,6 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 )
-
-type catalogEnvelope struct {
-	Version  int             `json:"version"`
-	Revision string          `json:"revision"`
-	Catalog  json.RawMessage `json:"catalog"`
-}
 
 var catalogLease *os.File
 
@@ -215,29 +206,24 @@ func protectCatalog(data []byte, decrypt bool) ([]byte, error) {
 }
 
 func readCatalog(path string) (catalogEnvelope, error) {
-	var envelope catalogEnvelope
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return catalogEnvelope{Version: 1}, nil
 	}
 	if err != nil {
-		return envelope, errors.New("storage_unavailable")
+		return catalogEnvelope{}, errors.New("storage_unavailable")
 	}
 	defer file.Close()
-	encrypted, err := io.ReadAll(io.LimitReader(file, maxMessage+4097))
+	encrypted, err := readBoundedCatalog(file)
 	if err != nil {
-		return envelope, errors.New("storage_unavailable")
+		return catalogEnvelope{}, err
 	}
 	plain, err := protectCatalog(encrypted, true)
 	if err != nil {
-		return envelope, err
+		return catalogEnvelope{}, err
 	}
 	defer clear(plain)
-	if json.Unmarshal(plain, &envelope) != nil || envelope.Version != 1 || len(envelope.Revision) != 64 ||
-		!json.Valid(envelope.Catalog) || len(envelope.Catalog) == 0 || envelope.Catalog[0] != '{' {
-		return catalogEnvelope{}, errors.New("storage_corrupt")
-	}
-	return envelope, nil
+	return parseCatalogEnvelope(plain)
 }
 
 // The lock and revision comparison cover other app instances and sessions.
@@ -267,50 +253,17 @@ func catalogOperation(root, method string, payload json.RawMessage) (any, error)
 	if method == "loadCatalog" {
 		return current, nil
 	}
-	var incoming struct {
-		Revision string          `json:"revision"`
-		Catalog  json.RawMessage `json:"catalog"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&incoming) != nil || len(incoming.Catalog) > 12*1024*1024 ||
-		len(incoming.Catalog) == 0 || incoming.Catalog[0] != '{' || !json.Valid(incoming.Catalog) {
-		return nil, errors.New("invalid_catalog")
-	}
-	if incoming.Revision != current.Revision {
-		return nil, errors.New("storage_conflict")
-	}
-	var revision [32]byte
-	if _, err := rand.Read(revision[:]); err != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	current = catalogEnvelope{Version: 1, Revision: hex.EncodeToString(revision[:]), Catalog: incoming.Catalog}
-	plain, err := json.Marshal(current)
-	if err != nil {
-		return nil, errors.New("invalid_catalog")
-	}
-	defer clear(plain)
-	encrypted, err := protectCatalog(plain, false)
-	if err != nil {
-		return nil, err
-	}
-	file, err := os.CreateTemp(root, ".catalog-")
-	if err != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(encrypted)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	from, e1 := windows.UTF16PtrFromString(file.Name())
-	to, e2 := windows.UTF16PtrFromString(path)
-	if e1 != nil || e2 != nil || windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH) != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	return map[string]any{"revision": current.Revision}, nil
+	return saveCatalogLocked(root, current, payload,
+		func(plain []byte) ([]byte, error) { return protectCatalog(plain, false) },
+		func(tempPath string) error {
+			from, e1 := windows.UTF16PtrFromString(tempPath)
+			to, e2 := windows.UTF16PtrFromString(path)
+			if e1 != nil || e2 != nil {
+				return errors.New("storage_unavailable")
+			}
+			return windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		},
+	)
 }
 
 // setAsideCatalog moves a catalog that cannot be used to a new name in its

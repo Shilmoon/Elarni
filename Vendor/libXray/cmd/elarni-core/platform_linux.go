@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,12 +64,6 @@ func osReleaseVersion(path string) string {
 }
 
 var catalogLease *os.File
-
-type catalogEnvelope struct {
-	Version  int             `json:"version"`
-	Revision string          `json:"revision"`
-	Catalog  json.RawMessage `json:"catalog"`
-}
 
 func linuxCatalogRoot() (string, error) {
 	root := os.Getenv("XDG_DATA_HOME")
@@ -348,33 +341,33 @@ func protectLinuxCatalog(key, data []byte, decrypt bool) ([]byte, error) {
 // readCatalog also returns the key that decrypted it (nil when no catalog
 // exists), so a save never looks the key up again and cannot replace it.
 func readCatalog(path string) (catalogEnvelope, []byte, error) {
-	var envelope catalogEnvelope
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return catalogEnvelope{Version: 1}, nil, nil
 	}
 	if err != nil {
-		return envelope, nil, errors.New("storage_unavailable")
+		return catalogEnvelope{}, nil, errors.New("storage_unavailable")
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
-	encrypted, err := io.ReadAll(io.LimitReader(file, maxMessage+4097))
+	encrypted, err := readBoundedCatalog(file)
 	if err != nil {
-		return envelope, nil, errors.New("storage_unavailable")
+		return catalogEnvelope{}, nil, err
 	}
 	key, err := linuxCatalogKey(filepath.Dir(path), false)
 	if err != nil {
-		return envelope, nil, err
+		return catalogEnvelope{}, nil, err
 	}
 	plain, err := protectLinuxCatalog(key, encrypted, true)
 	if err != nil {
 		clear(key)
-		return envelope, nil, err
+		return catalogEnvelope{}, nil, err
 	}
 	defer clear(plain)
-	if json.Unmarshal(plain, &envelope) != nil || envelope.Version != 1 || len(envelope.Revision) != 64 || len(envelope.Catalog) == 0 || envelope.Catalog[0] != '{' || !json.Valid(envelope.Catalog) {
+	envelope, err := parseCatalogEnvelope(plain)
+	if err != nil {
 		clear(key)
-		return catalogEnvelope{}, nil, errors.New("storage_corrupt")
+		return catalogEnvelope{}, nil, err
 	}
 	return envelope, key, nil
 }
@@ -397,53 +390,24 @@ func catalogOperation(root, method string, payload json.RawMessage) (any, error)
 	if method == "loadCatalog" {
 		return current, nil
 	}
-	var incoming struct {
-		Revision string          `json:"revision"`
-		Catalog  json.RawMessage `json:"catalog"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&incoming) != nil || len(incoming.Catalog) == 0 || len(incoming.Catalog) > 12*1024*1024 || incoming.Catalog[0] != '{' || !json.Valid(incoming.Catalog) {
-		return nil, errors.New("invalid_catalog")
-	}
-	if incoming.Revision != current.Revision {
-		return nil, errors.New("storage_conflict")
-	}
-	var revision [32]byte
-	if _, err := rand.Read(revision[:]); err != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	current = catalogEnvelope{Version: 1, Revision: hex.EncodeToString(revision[:]), Catalog: incoming.Catalog}
-	plain, err := json.Marshal(current)
-	if err != nil {
-		return nil, errors.New("invalid_catalog")
-	}
-	defer clear(plain)
-	if key == nil {
-		// Only a first save, with no ciphertext to strand, may create a key.
-		if key, err = linuxCatalogKey(root, true); err != nil {
-			return nil, err
-		}
-	}
-	encrypted, err := protectLinuxCatalog(key, plain, false)
-	if err != nil {
-		return nil, err
-	}
-	file, err := os.CreateTemp(root, ".catalog-")
-	if err != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(encrypted)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil || os.Rename(file.Name(), path) != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	if syncLinuxDirectory(root) != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	return map[string]any{"revision": current.Revision}, nil
+	return saveCatalogLocked(root, current, payload,
+		func(plain []byte) ([]byte, error) {
+			if key == nil {
+				// Only a first save, with no ciphertext to strand, may create a key.
+				var keyErr error
+				if key, keyErr = linuxCatalogKey(root, true); keyErr != nil {
+					return nil, keyErr
+				}
+			}
+			return protectLinuxCatalog(key, plain, false)
+		},
+		func(tempPath string) error {
+			if err := os.Rename(tempPath, path); err != nil {
+				return err
+			}
+			return syncLinuxDirectory(root)
+		},
+	)
 }
 
 func syncLinuxDirectory(root string) error {
