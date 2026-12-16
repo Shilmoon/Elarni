@@ -324,8 +324,16 @@ extension _ProxyProbes on DesktopProxy {
       if (error is PlatformException &&
           (error.code == 'unsupported_ping_method' ||
               error.code == 'deadline' ||
-              _isProbeSchedulerNonFailure(error.code))) {
+              _isProbeSchedulerNonFailureError(error))) {
         _checkGeneration(generation, manualProbe);
+        final schedCode = _probeSchedulerNonFailureCode(error);
+        if (schedCode != null && schedCode != error.code) {
+          throw PlatformException(
+            code: schedCode,
+            message: desktopError(schedCode).message,
+            details: error.details,
+          );
+        }
         rethrow;
       }
       _checkGeneration(generation, manualProbe);
@@ -358,6 +366,28 @@ extension _ProxyProbes on DesktopProxy {
 
   static bool _isProbeSchedulerNonFailure(String code) =>
       _probeSchedulerNonFailureCodes.contains(code);
+
+  static String? _probeSchedulerNonFailureCode(PlatformException error) {
+    if (_isProbeSchedulerNonFailure(error.code)) return error.code;
+    final details = error.details;
+    if (details is Map) {
+      final detailCode = details['code'];
+      if (detailCode is String && _isProbeSchedulerNonFailure(detailCode)) {
+        return detailCode;
+      }
+      final diag = details['diagnostics'];
+      if (diag is Map) {
+        final diagCode = diag['code'];
+        if (diagCode is String && _isProbeSchedulerNonFailure(diagCode)) {
+          return diagCode;
+        }
+      }
+    }
+    return null;
+  }
+
+  static bool _isProbeSchedulerNonFailureError(PlatformException error) =>
+      _probeSchedulerNonFailureCode(error) != null;
 
   List<String> _normalizedExternalProbeKeys(
     DesktopCatalog catalog,

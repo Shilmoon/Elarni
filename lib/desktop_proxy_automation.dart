@@ -794,6 +794,7 @@ extension _ProxyAutomation on DesktopProxy {
     }
     var qualifying = 0;
     var invalidTarget = false;
+    var schedulerInconclusive = false;
     final targets = catalogList(_automationConfig['targets']);
     final runtime = _connectedAt, path = _pathEpoch;
     // A server whose check passed before: when its requests are now refused,
@@ -865,9 +866,11 @@ extension _ProxyAutomation on DesktopProxy {
         // Nor does its failure count on the new path.
         _checkPath(path);
         if (error.code == 'cancelled') rethrow;
-        if (_ProxyProbes._isProbeSchedulerNonFailure(error.code)) {
+        if (_ProxyProbes._isProbeSchedulerNonFailureError(error)) {
           // Scheduler refusal, cancellation, or network invalidation is
-          // inconclusive — never server failure evidence.
+          // inconclusive — never server failure evidence, even after an earlier
+          // target failed.
+          schedulerInconclusive = true;
           break;
         }
         final details = error.details is Map
@@ -894,6 +897,8 @@ extension _ProxyAutomation on DesktopProxy {
     _checkPath(path);
     final code = invalidTarget
         ? 'invalidTarget'
+        : schedulerInconclusive
+        ? 'indeterminate'
         // Switching servers needs both targets to fail, when there are two.
         : qualifying >=
               (_automationConfig['policy'] == 'fixed' || targets.length == 1
@@ -1041,7 +1046,6 @@ extension _ProxyAutomation on DesktopProxy {
     final path = _pathEpoch;
     var result = 'noTraffic';
     var schedulerInconclusive = false;
-    var endpointFailed = false;
     try {
       for (final target in _livenessTargets) {
         try {
@@ -1062,11 +1066,10 @@ extension _ProxyAutomation on DesktopProxy {
           break;
         } on PlatformException catch (error) {
           if (error.code == 'cancelled' ||
-              _ProxyProbes._isProbeSchedulerNonFailure(error.code)) {
+              _ProxyProbes._isProbeSchedulerNonFailureError(error)) {
             schedulerInconclusive = true;
             break;
           }
-          endpointFailed = true;
           // The next target may still answer.
         }
       }
@@ -1082,9 +1085,10 @@ extension _ProxyAutomation on DesktopProxy {
         _connectedAt != runtime ||
         path != _pathEpoch)
       return;
-    // Scheduler refusal, cancellation, or network invalidation is inconclusive:
-    // never count it as server failure evidence or trigger `noTraffic`.
-    if (result != 'ok' && schedulerInconclusive && !endpointFailed) {
+    // Scheduler refusal, cancellation, or network invalidation before a target
+    // answers makes the liveness round inconclusive — even if an earlier target
+    // failed — so never count it as failure evidence or trigger `noTraffic`.
+    if (result != 'ok' && schedulerInconclusive) {
       _livenessAt = _now;
       _livenessUplink = counter('uplinkBytes');
       _scheduleAutomation();
@@ -1129,6 +1133,9 @@ extension _ProxyAutomation on DesktopProxy {
         if (result['verdict'] == 'stalled') stalled = true;
       } on PlatformException catch (error) {
         if (error.code == 'cancelled') rethrow;
+        if (_ProxyProbes._isProbeSchedulerNonFailureError(error)) {
+          return 'inconclusive';
+        }
         // A check that could not run says nothing about a freeze.
       }
     }
@@ -1451,7 +1458,7 @@ extension _ProxyAutomation on DesktopProxy {
             // is inconclusive: never count it as failure or apply cooldown.
             if (error.code == 'deadline' ||
                 error.code == 'cancelled' ||
-                _ProxyProbes._isProbeSchedulerNonFailure(error.code)) {
+                _ProxyProbes._isProbeSchedulerNonFailureError(error)) {
               unmeasured ??= id;
               continue;
             }

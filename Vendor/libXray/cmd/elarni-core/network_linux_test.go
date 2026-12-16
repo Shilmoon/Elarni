@@ -2506,6 +2506,11 @@ func TestLinuxTunnelConfigPostTunDNSBudgetAndReservedTags(t *testing.T) {
 			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
 			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": "elarni-linux-dns"}}},
 		},
+		"reserved balancer Selector alternate case": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"Balancers": []any{map[string]any{"tag": "b1", "Selector": "elarni-linux-dns"}}},
+		},
 		"reserved balancer comma string selector": {
 			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
 			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},

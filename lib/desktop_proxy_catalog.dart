@@ -690,6 +690,14 @@ extension _ProxyCatalog on DesktopProxy {
     final previousState = _state;
     final wasConnected = previousState == 'connected';
     var checkpoint = false, runtimeChanged = false;
+    ({
+      String session,
+      int revision,
+      int groupSlot,
+      int newMemberSlot,
+      int? previousMemberSlot,
+      int appliedGeneration,
+    })? livePolicySwitch;
     try {
       before.checkExpectedRevision(expectedRevision);
       generation = await _interruptManualProbes();
@@ -998,14 +1006,6 @@ extension _ProxyCatalog on DesktopProxy {
       // selectPolicyMember IPC without reloading or restarting the tunnel,
       // reconcile ambiguous transport/timeout outcomes via requestId replay and
       // live snapshot reads, and compensate or restart on persistence failure.
-      ({
-        String session,
-        int revision,
-        int groupSlot,
-        int newMemberSlot,
-        int? previousMemberSlot,
-        int appliedGeneration,
-      })? livePolicySwitch;
       if (journalKind == 'selectPolicyMember' &&
           wasConnected &&
           !forceRestart &&
@@ -1229,50 +1229,14 @@ extension _ProxyCatalog on DesktopProxy {
         _runningPolicyRevision = candidate.revision;
         _runningSnapshotDiverged = false;
       }
-      try {
-        await _save({'version': 1, 'committed': candidate.data});
-      } on Object {
-        // If a live manual selection succeeded in the core before the catalog
-        // save failed, compensate back to the prior member ONLY if it is
-        // selectable and groupGeneration still matches; otherwise mark the
-        // runtime changed so rollback stops/restarts from `before` instead of
-        // silently clearing the pending journal while core stays on an
-        // unauthorized choice.
-        if (livePolicySwitch case final sw?) {
-          var compensated = false;
-          if (sw.previousMemberSlot != null) {
-            try {
-              final restored = await _selectPolicyMemberLive(
-                session: sw.session,
-                revision: sw.revision,
-                expectedGroupGeneration: sw.appliedGeneration,
-                requestId: desktopID(),
-                groupSlot: sw.groupSlot,
-                memberSlot: sw.previousMemberSlot!,
-              );
-              _policyGroupsSnapshot = restored;
-              final restoredGroup = catalogList(restored['groups'])
-                  .where((g) => (g['slot'] as num?)?.toInt() == sw.groupSlot)
-                  .firstOrNull;
-              final activeAfter = (restoredGroup?['active'] as num?)?.toInt();
-              compensated = activeAfter == sw.previousMemberSlot;
-            } on Object {
-              compensated = false;
-            }
-          }
-          if (!compensated) {
-            runtimeChanged = true;
-          }
-        }
-        rethrow;
-      }
+      await _save({'version': 1, 'committed': candidate.data});
       _checkGeneration(generation);
       _catalog = candidate;
-      // Invalidate any in-flight F3 repair completion from before this mutation
-      // so a removed or superseded member can never be resurrected, or sync a
-      // live manual selection into active F3 repair state.
+      // Invalidate any in-flight F3 repair lookup/preparation from before this
+      // mutation so a stale manifest copy (including one captured before a live
+      // manual selection) can never overwrite or reverse the committed choice.
+      _policyRepairToken++;
       if (livePolicySwitch == null) {
-        _policyRepairToken++;
         if (_policyRepair case final repair? when !restart && !runtimeChanged) {
           if (repair.revision != candidate.revision &&
               !_policyMembershipMatchesCatalog(repair, candidate)) {
@@ -1285,6 +1249,12 @@ extension _ProxyCatalog on DesktopProxy {
           livePolicySwitch.groupSlot,
           livePolicySwitch.newMemberSlot,
         );
+        // If an attempt was already mid-flight with the pre-switch manifest,
+        // its token is now stale and will drop cleanly; schedule an immediate
+        // fresh attempt with the updated manifest once it unwinds.
+        if (_policyRepairBusy) {
+          repair.nextRetryAt = _now;
+        }
       }
       if (!wasConnected) _runningSnapshotDiverged = false;
       // A failure stays reported until Connect, Disconnect or Repair: a dead
@@ -1314,6 +1284,37 @@ extension _ProxyCatalog on DesktopProxy {
       _listener?.call(notices.isEmpty ? null : notices.join('\n'));
       return _currentResult(result, candidate);
     } on Object catch (error) {
+      // If a live manual selection succeeded in the core before ANY failure or
+      // cancellation (including sleep invalidating generation during replay or
+      // a catalog save failure), compensate back to the prior member ONLY if it
+      // is selectable and groupGeneration still matches; otherwise mark the
+      // runtime changed so rollback stops the unauthorized live choice.
+      if (livePolicySwitch case final sw?) {
+        var compensated = false;
+        if (sw.previousMemberSlot != null) {
+          try {
+            final restored = await _selectPolicyMemberLive(
+              session: sw.session,
+              revision: sw.revision,
+              expectedGroupGeneration: sw.appliedGeneration,
+              requestId: desktopID(),
+              groupSlot: sw.groupSlot,
+              memberSlot: sw.previousMemberSlot!,
+            );
+            _policyGroupsSnapshot = restored;
+            final restoredGroup = catalogList(restored['groups'])
+                .where((g) => (g['slot'] as num?)?.toInt() == sw.groupSlot)
+                .firstOrNull;
+            final activeAfter = (restoredGroup?['active'] as num?)?.toInt();
+            compensated = activeAfter == sw.previousMemberSlot;
+          } on Object {
+            compensated = false;
+          }
+        }
+        if (!compensated) {
+          runtimeChanged = true;
+        }
+      }
       if (checkpoint) {
         try {
           // The restore below starts the old tunnel again; a cancelled change
@@ -1331,13 +1332,20 @@ extension _ProxyCatalog on DesktopProxy {
           if (runtimeChanged &&
               wasConnected &&
               generation == _generation &&
-              !_disposed)
+              !_disposed) {
             await _start(before, generation);
+          } else if (runtimeChanged &&
+              _process == null &&
+              _state == 'connected') {
+            _state = 'disconnected';
+            _listener?.call(null);
+          }
           if (runtimeChanged &&
               !wasConnected &&
               generation == _generation &&
-              !_disposed)
+              !_disposed) {
             _state = previousState;
+          }
         } on Object {
           // After a Stop, a newer operation may already own the runtime.
           if (generation == _generation) {

@@ -2661,6 +2661,389 @@ void main() {
         reason: 'Scheduler refusal/cancellation must not record candidate failure or cooldown',
       );
     });
+
+    // R2 Finding 1: Live manual selection committed while F3 prepareConfig is
+    // already in-flight must invalidate the stale F3 attempt and keep B active.
+    test('R2 #1: concurrent live manual selection during in-flight F3 preparation never reverts to A', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var memAResolved = false;
+      var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
+      var prepareCount = 0;
+      final repairPrepareEntered = Completer<void>();
+      final releaseStalePrepare = Completer<void>();
+      final startManifests = <CatalogMap>[];
+      _RuntimeFakeCore? liveCore;
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memAHost: 'unresolved-r2-f1.invalid',
+          memBHost: '127.0.0.1',
+          selectedMemberId: 'mA',
+        ),
+      };
+
+      final baseDomain = makeFakeDomain();
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        clock: () => now,
+        policyRepairBackoff: const Duration(milliseconds: 40),
+        hostLookup: (host) async {
+          if (host == 'unresolved-r2-f1.invalid') {
+            if (!memAResolved) throw const SocketException('NXDOMAIN');
+            return [InternetAddress('198.51.100.41')];
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: (op, payload) async {
+          if (op == 'prepareConfig') {
+            prepareCount++;
+            if (prepareCount == 2) {
+              // First F3 repair attempt (with pre-switch manifest selecting m-a):
+              // pause here while user live-switches to m-b!
+              if (!repairPrepareEntered.isCompleted) {
+                repairPrepareEntered.complete();
+              }
+              await releaseStalePrepare.future;
+            }
+          }
+          return baseDomain(op, payload);
+        },
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                final manifest = copyCatalog(catalogMap(payload['policyManifest']));
+                startManifests.add(manifest);
+                proc.installPolicy(manifest, sessionId: 'sess-r2-f1-${startManifests.length}');
+                liveCore = proc;
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'selectPolicyMember':
+                return proc.selectMember(payload);
+              case 'reloadRoutingWithPolicy':
+                // Force replacement startup to verify installed manifest selection.
+                throw PlatformException(code: 'vpn_reload_restart');
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        if (!releaseStalePrepare.isCompleted) releaseStalePrepare.complete();
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      expect(startManifests, hasLength(1));
+      expect(liveCore!.activeMember, isNull);
+
+      // DNS for member A becomes resolvable and F3 repair begins prepareConfig (selecting A).
+      memAResolved = true;
+      now = now.add(const Duration(seconds: 5));
+      await proxy.request('automationStatus');
+      await repairPrepareEntered.future.timeout(const Duration(seconds: 5));
+
+      // While F3 prepareConfig is paused with stale manifest (selected=0), user switches live to B.
+      await proxy.request('selectPolicyMember', {
+        'id': 'g1',
+        'memberId': 'mB',
+      });
+      expect(liveCore!.activeMember, 1);
+
+      // Resume the stale F3 prepareConfig: it must be discarded without reverting to A,
+      // and the subsequent fresh F3 attempt must keep B active with A newly available.
+      releaseStalePrepare.complete();
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline) && startManifests.length < 2) {
+        now = now.add(const Duration(seconds: 5));
+        await proxy.request('automationStatus');
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      expect(startManifests, hasLength(2));
+      final g0 = catalogList(startManifests.last['groups']).first;
+      expect(g0['selected'], 1, reason: 'Replacement session must keep saved live choice B');
+      expect(liveCore!.activeMember, 1);
+      final members = catalogList(g0['members']);
+      expect(members[0]['prepared'], isTrue, reason: 'Member A must still become prepared/available');
+      expect(members[1]['prepared'], isTrue);
+    });
+
+    // R2 Finding 3: Sleep invalidating generation during selectPolicyMember
+    // acknowledgement replay must compensate or stop unauthorized live choice.
+    test('R2 #3: sleep during selectPolicyMember replay compensates healthy A or stops core when A is blocked', () async {
+      // Subcase A: healthy A -> live switch to B times out -> replay succeeds while
+      // sleep invalidates generation -> compensation restores A on surviving core.
+      for (final blockedA in [false, true]) {
+        final ports = await allocPorts();
+        ServerSocket? listener;
+        var selectCalls = 0;
+        final replayEntered = Completer<void>();
+        final releaseReplay = Completer<void>();
+        final compensationCalled = <int>[];
+        _RuntimeFakeCore? liveCore;
+
+        var storedRevision = 1;
+        CatalogMap storedEnvelope = {
+          'version': 1,
+          'committed': buildPolicyCatalog(
+            socksPort: ports.socks,
+            httpPort: ports.http,
+            tun: false,
+            memAHost: blockedA ? 'blocked-r2-f3.invalid' : '127.0.0.1',
+            memBHost: '127.0.0.1',
+            selectedMemberId: 'mA',
+          ),
+        };
+
+        final proxy = DesktopProxy(
+          corePath: '/fake/core',
+          domainPath: '/fake/domain',
+          coreFailover: false,
+          replyTimeout: const Duration(milliseconds: 120),
+          hostLookup: (host) async {
+            if (host == 'blocked-r2-f3.invalid') throw const SocketException('NXDOMAIN');
+            return [InternetAddress('127.0.0.1')];
+          },
+          catalogIO: (method, payload) async {
+            if (method == 'loadCatalog') {
+              return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+            }
+            if (method == 'saveCatalog') {
+              storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+              storedRevision++;
+              return {'revision': '$storedRevision'};
+            }
+            return {'stale': false};
+          },
+          domainIO: makeFakeDomain(),
+          domainSync: fakeDomainSync,
+          startProcess: (_) async {
+            late _RuntimeFakeCore proc;
+            proc = _RuntimeFakeCore((method, payload) async {
+              switch (method) {
+                case 'policyCapabilities':
+                  return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+                case 'runXrayFromJson':
+                  await listener?.close();
+                  listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                  unawaited(proc.exitCode.then((_) => listener?.close()));
+                  proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f3-$blockedA');
+                  liveCore = proc;
+                  return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+                case 'selectPolicyMember':
+                  selectCalls++;
+                  if (selectCalls == 1) {
+                    // Apply B in core, then delay reply past replyTimeout.
+                    final ack = proc.selectMember(payload);
+                    await Future<void>.delayed(const Duration(milliseconds: 220));
+                    return ack;
+                  }
+                  if (selectCalls == 2) {
+                    // Identical-ID replay: pause while host enters sleep!
+                    if (!replayEntered.isCompleted) replayEntered.complete();
+                    await releaseReplay.future;
+                    return proc.selectMember(payload);
+                  }
+                  compensationCalled.add((payload['member']! as num).toInt());
+                  return proc.selectMember(payload);
+                default:
+                  return {};
+              }
+            }, keepAliveOn: const {'runXrayFromJson'});
+            return proc;
+          },
+        );
+        addTearDown(() async {
+          if (!releaseReplay.isCompleted) releaseReplay.complete();
+          await proxy.dispose();
+          await listener?.close();
+        });
+
+        await proxy.request('connect');
+        expect(liveCore!.activeMember, blockedA ? isNull : 0);
+
+        final selectFuture = proxy.request('selectPolicyMember', {
+          'id': 'g1',
+          'memberId': 'mB',
+        });
+        await replayEntered.future.timeout(const Duration(seconds: 5));
+        // Host enters sleep while identical-ID replay is in flight (core survives, generation bumps).
+        await proxy.handleSleep(true);
+        releaseReplay.complete();
+
+        await expectLater(
+          selectFuture,
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'cancelled')),
+        );
+        final committedGroups = catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']);
+        expect(committedGroups.first['selectedMemberId'], 'mA', reason: 'Catalog must keep A');
+        expect(storedEnvelope.containsKey('pending'), isFalse);
+
+        final afterState = await proxy.request('state');
+        if (!blockedA) {
+          expect(compensationCalled, [0], reason: 'Healthy A must be compensated back on surviving core');
+          expect(liveCore!.activeMember, 0, reason: 'Surviving core must be back on A, not B');
+          expect(afterState['state'], 'connected');
+        } else {
+          expect(afterState['state'], 'disconnected', reason: 'Uncompensable live B must be stopped');
+          await liveCore!.exitCode.timeout(const Duration(seconds: 2));
+        }
+      }
+    });
+
+    // R2 Finding 8: Mixed liveness outcomes (ping_failed then probe_cancelled)
+    // and ping_failed carrying diagnostics.code == 'probe_busy' must remain
+    // inconclusive across liveness, health, and candidate scoring.
+    test('R2 #8: mixed liveness cancellation and wrapped diagnostics probe_busy stay inconclusive', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var livenessCalls = 0;
+      var pingCalls = 0;
+      var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '127.0.0.1',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        clock: () => now,
+        automationProbeSeconds: 1,
+        livenessInterval: const Duration(milliseconds: 50),
+        livenessTargets: const [
+          {'id': 'live1', 'url': 'https://live1.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+          {'id': 'live2', 'url': 'https://live2.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+        ],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-r2-f8');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'reserveProbeStart':
+                livenessCalls++;
+                // Round 1 target 2: scheduler cancels after target 1 returned ping_failed!
+                if (livenessCalls == 2) {
+                  throw PlatformException(code: 'probe_cancelled');
+                }
+                return {'permitId': 'p-r2-f8-$livenessCalls', 'session': proc.sessionId, 'networkGeneration': 0};
+              case 'releaseProbeStart':
+                return {'released': true};
+              case 'ping':
+                pingCalls++;
+                if (pingCalls == 1) {
+                  // Target 1 fails normally with ping_failed.
+                  throw PlatformException(
+                    code: 'ping_failed',
+                    details: {'diagnostics': {'code': 'timeout'}},
+                  );
+                }
+                // Subsequent calls return Go's real wrapped diagnostics.code == 'probe_busy'!
+                throw PlatformException(
+                  code: 'ping_failed',
+                  details: {'diagnostics': {'code': 'probe_busy'}},
+                );
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      // Wait for round 1 (target 1 ping_failed + target 2 probe_cancelled) AND
+      // round 2 (wrapped diagnostics.code == 'probe_busy').
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline) && pingCalls < 2) {
+        now = now.add(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+      }
+      expect(pingCalls, greaterThanOrEqualTo(2));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final state = await proxy.request('state');
+      expect(state['state'], 'connected');
+      expect(
+        state['liveness'],
+        isNot('noTraffic'),
+        reason: 'Mixed ping_failed + probe_cancelled and wrapped probe_busy must stay inconclusive',
+      );
+      // Direct pingNode with wrapped diagnostics.code == 'probe_busy' must also surface probe_busy.
+      await expectLater(
+        proxy.request('pingNode', {
+          'nodeId': 'memA',
+          'protocol': 'proxy',
+          'url': 'https://check.test/204',
+          'method': 'GET',
+          'mode': 'default',
+          'timeout': 5,
+        }),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'probe_busy')),
+      );
+    });
   });
 }
 
@@ -2825,7 +3208,7 @@ final class _RuntimeFakeCore implements Process {
         if (!_output.isClosed) {
           _output.add(
             utf8.encode(
-              '${jsonEncode({if (id != null) 'id': id, 'success': false, 'error': error.code})}\n',
+              '${jsonEncode({if (id != null) 'id': id, 'success': false, 'error': error.code, if (error.details != null) 'data': error.details})}\n',
             ),
           );
         }
