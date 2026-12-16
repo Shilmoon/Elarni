@@ -3,6 +3,7 @@ package xdns
 import (
 	"fmt"
 	"io"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -13,9 +14,20 @@ import (
 
 // fakeResolver records the queries the client sends and hands it the answers a test injects.
 type fakeResolver struct {
-	addr    *net.UDPAddr
-	mu      sync.Mutex
-	sent    [][]byte
+	addr *net.UDPAddr
+	mu   sync.Mutex
+	sent [][]byte
+	// at has the time of each send; a send waits for gate, when there is one, or for Close, as for a socket,
+	// before the question takes its turn to leave
+	at   []time.Time
+	gate chan struct{}
+	// wrote has, by the clock now, when each question was sent, right after its turn to leave
+	wrote []time.Time
+	now   func() time.Time
+	// fail, when there is one, tells of each send, by its number, whether it fails, and whether the question
+	// takes its turn to leave before that
+	fail    func(n int) (err error, departed bool)
+	calls   int
 	answers chan []byte
 	closeCh chan struct{}
 	once    sync.Once
@@ -36,10 +48,42 @@ func (f *fakeResolver) Read(p []byte) (int, error) {
 	}
 }
 
-func (f *fakeResolver) Send(p []byte) {
+func (f *fakeResolver) Send(p []byte, _ time.Time, depart func() error) error {
+	f.mu.Lock()
+	n := f.calls
+	f.calls++
+	f.mu.Unlock()
+	if f.gate != nil {
+		select {
+		case <-f.gate:
+		case <-f.closeCh:
+		}
+	}
+	if f.fail != nil {
+		if err, departed := f.fail(n); err != nil {
+			if departed {
+				_ = depart()
+			}
+			return err
+		}
+	}
+	if err := depart(); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sent = append(f.sent, append([]byte(nil), p...))
+	f.at = append(f.at, time.Now())
+	if f.now != nil {
+		f.wrote = append(f.wrote, f.now())
+	}
+	return nil
+}
+
+func (f *fakeResolver) sends() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sent)
 }
 
 func (f *fakeResolver) Close() { f.once.Do(func() { close(f.closeCh) }) }
@@ -74,11 +118,41 @@ func (c *testClock) advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+// roomy are limits that refuse nothing a test of something else does, and delay nothing.
+func roomy() Limits {
+	return Limits{Rate: 1e6, Burst: 1 << 20, EndpointRate: 1e6, EndpointBurst: 1 << 20,
+		InFlight: 1 << 20, EndpointInFlight: 1 << 20, Clients: 1 << 10, MaxWait: time.Second}
+}
+
+// newTestClient is a client of the account over the resolvers, each its own endpoint.
+func newTestClient(a *account, domain *Domain, extraPoll int32, resolvers ...Resolver) *xdnsClient {
+	a.admit()
+	endpoints := make([]string, len(resolvers))
+	for i := range endpoints {
+		endpoints[i] = fmt.Sprint("test:", i)
+	}
+	return newClient(a, []*Domain{domain}, resolvers, endpoints, extraPoll)
+}
+
+// eventually waits for what another goroutine is to do.
+func eventually(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	for tries, deadline := 0, time.Now().Add(5*time.Second); !done(); tries++ {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+		if runtime.Gosched(); tries > 100 {
+			time.Sleep(100 * time.Microsecond)
+		}
+	}
+}
+
 // clientHarness is a client over fake resolvers with a clock the test moves; got holds, in order, every
 // packet the client delivers.
 type clientHarness struct {
 	t         *testing.T
 	c         *xdnsClient
+	acct      *account
 	domain    *Domain
 	resolvers []*fakeResolver
 	clock     *testClock
@@ -88,19 +162,25 @@ type clientHarness struct {
 
 func newClientHarness(t *testing.T, resolvers int, types ...uint16) *clientHarness {
 	t.Helper()
+	clock := &testClock{t: time.Unix(1_700_000_000, 0)}
+	return newHarnessOn(t, newAccount(roomy(), clock.now), clock, 0, resolvers, types...)
+}
+
+// newHarnessOn is a harness whose client is of the account a, which has the clock.
+func newHarnessOn(t *testing.T, a *account, clock *testClock, extraPoll int32, resolvers int, types ...uint16) *clientHarness {
+	t.Helper()
 	domain, err := NewDomain("t.example.com", 255, 63, types, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &clientHarness{t: t, domain: domain, clock: &testClock{t: time.Unix(1_700_000_000, 0)}, got: make(chan string, 16), readEnded: make(chan struct{})}
+	h := &clientHarness{t: t, acct: a, domain: domain, clock: clock, got: make(chan string, 16), readEnded: make(chan struct{})}
 	rs := make([]Resolver, resolvers)
 	for i := range rs {
-		f := &fakeResolver{addr: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53 + i}, answers: make(chan []byte), closeCh: make(chan struct{})}
+		f := &fakeResolver{addr: &net.UDPAddr{IP: net.IP{192, 0, 2, 53}, Port: 53 + i}, now: a.now, answers: make(chan []byte), closeCh: make(chan struct{})}
 		h.resolvers = append(h.resolvers, f)
 		rs[i] = f
 	}
-	h.c = newClient([]*Domain{domain}, rs, 0)
-	h.c.now = h.clock.now
+	h.c = newTestClient(a, domain, extraPoll, rs...)
 	go func() {
 		defer close(h.readEnded)
 		b := make([]byte, 4096)
@@ -123,29 +203,43 @@ func newClientHarness(t *testing.T, resolvers int, types ...uint16) *clientHarne
 	return h
 }
 
-// write sends payload through the client and returns the resolver that got its query, and the query.
-func (h *clientHarness) write(payload string) (int, dnsmessage.Message) {
+// write sends payload through the client, waits for the pacer to send its query, and returns the resolver
+// that got the query, and the query.
+func (h *clientHarness) write(payload string) (at int, query dnsmessage.Message) {
 	h.t.Helper()
+	sends := func() (n int) {
+		for _, f := range h.resolvers {
+			n += f.sends()
+		}
+		return n
+	}
+	before := sends()
 	if _, err := h.c.WriteTo([]byte(payload), nil); err != nil {
 		h.t.Fatal(err)
 	}
-	for i, f := range h.resolvers {
-		f.mu.Lock()
-		sent := f.sent
-		f.mu.Unlock()
-		for j := len(sent) - 1; j >= 0; j-- {
-			var msg dnsmessage.Message
-			if err := msg.Unpack(sent[j]); err != nil {
-				h.t.Fatal(err)
-			}
-			var data [255]byte
-			if n := h.domain.Decode(&data, msg.Questions[0].Name); n > 12 && data[8] == 3 && string(data[12:n]) == payload {
-				return i, msg
+	eventually(h.t, fmt.Sprintf("no resolver got the query of %q", payload), func() bool {
+		if sends() == before {
+			return false
+		}
+		for i, f := range h.resolvers {
+			f.mu.Lock()
+			sent := f.sent
+			f.mu.Unlock()
+			for j := len(sent) - 1; j >= 0; j-- {
+				var msg dnsmessage.Message
+				if err := msg.Unpack(sent[j]); err != nil {
+					h.t.Fatal(err)
+				}
+				var data [255]byte
+				if n := h.domain.Decode(&data, msg.Questions[0].Name); n > 12 && data[8] == 3 && string(data[12:n]) == payload {
+					at, query = i, msg
+					return true
+				}
 			}
 		}
-	}
-	h.t.Fatalf("no resolver got the query of %q", payload)
-	return 0, dnsmessage.Message{}
+		return false
+	})
+	return at, query
 }
 
 // answer builds the answer of the server to query, with payload as its one packet, and applies change to it.
@@ -411,17 +505,18 @@ func TestClientRejectsACNAMEAnswerThatExpandsPastItsBuffer(t *testing.T) {
 func TestPendingTableKeepsAQuestionWhileOthersComeAndGo(t *testing.T) {
 	var table pendingTable
 	now := time.Unix(1_700_000_000, 0)
-	waiting := table.add(1, now)
+	waiting, _ := table.add(1, now)
 	for n := range 5 * maxPending {
 		key := uint64(n) + 2
-		if id := table.add(key, now); !table.take(id, key, now) {
+		id, dropped := table.add(key, now)
+		if ok, gone := table.take(id, key, now); !ok || !gone || dropped != 0 {
 			t.Fatalf("question %d did not wait for its answer", n)
 		}
 	}
 	if len(table.m) != 1 || cap(table.ring) != 2*maxPending {
 		t.Fatalf("%d questions waiting in a ring of %d, want 1 in %d", len(table.m), cap(table.ring), 2*maxPending)
 	}
-	if !table.take(waiting, 1, now) {
+	if ok, _ := table.take(waiting, 1, now); !ok {
 		t.Fatal("the question that waited is gone")
 	}
 }

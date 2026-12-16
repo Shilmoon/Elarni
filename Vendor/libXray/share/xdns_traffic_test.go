@@ -22,6 +22,7 @@ import (
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -52,6 +53,14 @@ type xdnsFixture struct {
 
 func newXDNSFixture(t *testing.T) *xdnsFixture {
 	t.Helper()
+	// A closed mKCP connection keeps its XDNS client until its close states end, up to 8 s, so the clients
+	// of the tests before still hold places in the account of the process. The tests get room for them, at
+	// the default limits on questions.
+	limits := xdns.DefaultLimits(false)
+	limits.Clients = 64
+	if err := xdns.SetLimits(limits); err != nil {
+		t.Fatal(err)
+	}
 	serverTLS, _ := trafficTLS(t)
 	certificate := serverTLS["tlsSettings"].(map[string]any)["certificates"].([]any)[0].(map[string]any)["certificate"].([]string)
 	f := &xdnsFixture{t: t, certificate: certificate, serverTLS: serverTLS, domain: xdnsFixtureDomain,

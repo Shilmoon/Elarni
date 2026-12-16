@@ -3,6 +3,8 @@ package xdns
 import (
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
@@ -56,12 +58,17 @@ func (r *UDPResolver) closed() bool {
 }
 
 // socket returns the socket and the address it sends to. Without a socket it starts a redial, if none runs,
-// and waits for it or for Close: it returns nil after Close and after a dial that failed (Elarni).
-func (r *UDPResolver) socket() (net.PacketConn, *net.UDPAddr) {
+// and waits for it, for Close or for deadline: it returns an error after Close, at the deadline and after a
+// dial that failed (Elarni).
+func (r *UDPResolver) socket(deadline time.Time) (net.PacketConn, *net.UDPAddr, error) {
 	r.mu.Lock()
-	if r.conn != nil || r.closed() {
+	if r.closed() {
+		r.mu.Unlock()
+		return nil, nil, io.ErrClosedPipe
+	}
+	if r.conn != nil {
 		defer r.mu.Unlock()
-		return r.conn, r.udpAddr
+		return r.conn, r.udpAddr, nil
 	}
 	if r.dialing == nil {
 		r.dialing = make(chan struct{})
@@ -69,14 +76,21 @@ func (r *UDPResolver) socket() (net.PacketConn, *net.UDPAddr) {
 	}
 	dialing := r.dialing
 	r.mu.Unlock()
+	expired, stop := expiry(deadline)
+	defer stop()
 	select {
 	case <-r.closeCh:
-		return nil, nil
+		return nil, nil, io.ErrClosedPipe
+	case <-expired:
+		return nil, nil, errSendDeadline
 	case <-dialing:
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.conn, r.udpAddr
+	if r.conn == nil {
+		return nil, nil, errNoSocket
+	}
+	return r.conn, r.udpAddr, nil
 }
 
 // redial dials a socket in place of a dead one. Close does not wait for it (Elarni).
@@ -155,10 +169,36 @@ func (r *UDPResolver) Read(p []byte) (n int, err error) {
 	return 0, io.ErrClosedPipe
 }
 
-func (r *UDPResolver) Send(p []byte) {
-	if conn, udpAddr := r.socket(); conn != nil {
-		_, _ = conn.WriteTo(p, udpAddr)
+// Send has the query take its turn to leave when the socket is there, after a redial too, so that the write
+// is what keeps the rate, and writes it by deadline or not at all. A write still under way at deadline, on a
+// socket whose write deadline does nothing as that of a dialerProxy stream, ends as the socket is closed;
+// the next query redials (Elarni).
+func (r *UDPResolver) Send(p []byte, deadline time.Time, depart func() error) error {
+	conn, udpAddr, err := r.socket(deadline)
+	if err != nil {
+		return err
 	}
+	if err := leave(deadline, depart); err != nil {
+		return err
+	}
+	_ = conn.SetWriteDeadline(deadline)
+	if deadline.IsZero() {
+		_, err = conn.WriteTo(p, udpAddr)
+		return err
+	}
+	// 0 while the write is under way, 1 once it has ended, 2 once deadline has cut it off
+	var state atomic.Int32
+	cutOff := time.AfterFunc(time.Until(deadline), func() {
+		if state.CompareAndSwap(0, 2) {
+			_ = conn.Close()
+		}
+	})
+	defer cutOff.Stop()
+	_, err = conn.WriteTo(p, udpAddr)
+	if !state.CompareAndSwap(0, 1) && err != nil {
+		return errSendDeadline
+	}
+	return err
 }
 
 func (r *UDPResolver) Close() {

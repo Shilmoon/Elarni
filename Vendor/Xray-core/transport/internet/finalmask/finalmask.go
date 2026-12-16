@@ -2,6 +2,7 @@ package finalmask
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"slices"
 
@@ -10,6 +11,11 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )
+
+// ErrBackpressure is what a mask returns from a write it refuses because it has no credit to send it now:
+// nothing was sent, and the same write may pass later. mKCP takes the segment of such a write as not yet
+// sent (Elarni).
+var ErrBackpressure = goerrors.New("finalmask: no send credit")
 
 type Dialer struct {
 	DialTCP func(net.Destination) (net.Conn, error)

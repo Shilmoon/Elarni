@@ -51,18 +51,41 @@ type xdnsClient struct {
 	pending []pendingTable
 	seed    maphash.Seed
 	now     func() time.Time
+	// acct gives every question its turn. endpoints has, for each resolver, the name it has there (Elarni)
+	acct      *account
+	endpoints []string
+	// queue has, from qhead, the questions that wait for the pacer, in the order they were admitted, under
+	// mu. wake tells the pacer that there are new ones (Elarni)
+	queue []question
+	qhead int
+	wake  chan struct{}
 
 	readCh  chan packet
 	poolCh  chan struct{}
 	closeCh chan struct{}
-	// done is closed when the receive and poll loops have ended (Elarni)
+	// done is closed when the receive and poll loops, the pacer and the expiry loop have ended (Elarni)
 	done      chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 	mu        sync.Mutex
 }
 
+// question is a DNS question that is admitted and waits to leave: data[:n] is what its name encodes.
+type question struct {
+	ticket
+	domain *Domain
+	qtype  uint16
+	n      uint8
+	data   [255]byte
+}
+
 func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
+	return newClientOn(process, c, dialer)
+}
+
+// newClientOn makes a client of the account a. It takes the place of a client there before it opens a
+// socket; a client that fails to start returns it, as Close does (Elarni).
+func newClientOn(a *account, c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
 	if len(c.Domains) == 0 {
 		return nil, errors.New("empty domains")
 	}
@@ -87,23 +110,31 @@ func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
 		}
 		domains = append(domains, domain)
 	}
+	if !a.admit() {
+		return nil, errTooManyClients
+	}
 	resolvers := make([]Resolver, 0, len(c.Resolvers))
+	endpoints := make([]string, 0, len(c.Resolvers))
 	for i := range c.Resolvers {
 		resolver, err := NewResolver(c.Resolvers[i], dialer)
 		if err != nil {
 			for _, resolver := range resolvers {
 				resolver.Close()
 			}
+			a.dismiss()
 			return nil, err
 		}
 		resolvers = append(resolvers, resolver)
+		// clients of the same resolver share its rate and its cap
+		endpoints = append(endpoints, c.Resolvers[i].Type+":"+c.Resolvers[i].Addr)
 	}
-	client := newClient(domains, resolvers, c.ExtraPoll)
+	client := newClient(a, domains, resolvers, endpoints, c.ExtraPoll)
 	client.dialer = dialer
 	return client, nil
 }
 
-func newClient(domains []*Domain, resolvers []Resolver, extraPoll int32) *xdnsClient {
+// newClient starts a client that has a place in the account a, and returns the place when it is closed.
+func newClient(a *account, domains []*Domain, resolvers []Resolver, endpoints []string, extraPoll int32) *xdnsClient {
 	client := &xdnsClient{
 		clientID:  NewClientID(),
 		domains:   domains,
@@ -113,7 +144,10 @@ func newClient(domains []*Domain, resolvers []Resolver, extraPoll int32) *xdnsCl
 		resolverSends: make([]atomic.Uint32, len(resolvers)),
 		pending:       make([]pendingTable, len(resolvers)),
 		seed:          maphash.MakeSeed(),
-		now:           time.Now,
+		now:           a.now,
+		acct:          a,
+		endpoints:     endpoints,
+		wake:          make(chan struct{}, 1),
 
 		readCh:  make(chan packet),
 		poolCh:  make(chan struct{}, pollLimit),
@@ -133,106 +167,212 @@ func (c *xdnsClient) closed() bool {
 	}
 }
 
-func (c *xdnsClient) send(p []byte) {
+// enqueue has the account admit the questions of one packet, or of one poll when p is empty, and queues them
+// for the pacer. It waits for nothing: without credit for all of them it queues none and returns
+// finalmask.ErrBackpressure (Elarni).
+func (c *xdnsClient) enqueue(p []byte, cl class) error {
 	domain := c.domains[mrand.Intn(len(c.domains))]
 	qtype := domain.types[mrand.Intn(len(domain.types))]
-
-	var buf [512]byte
-	var data [255]byte
-
-	send := func(p []byte) {
-		msg := dnsmessage.Message{
-			Header: dnsmessage.Header{
-				RecursionDesired: true,
-			},
-			Questions: []dnsmessage.Question{
-				{
-					Name:  domain.Encode(p),
-					Type:  dnsmessage.Type(qtype),
-					Class: dnsmessage.ClassINET,
-				},
-			},
+	single, frag := domain.cap-12, domain.cap-15
+	n := 1
+	if len(p) > single {
+		if len(p) > 255*frag {
+			errors.LogError(context.Background(), "err size ", len(p))
+			return nil
 		}
-		if domain.edns0 > 0 {
-			msg.Additionals = []dnsmessage.Resource{
-				{
-					Header: dnsmessage.ResourceHeader{
-						Name:  dnsmessage.MustNewName("."),
-						Type:  dnsmessage.TypeOPT,
-						Class: dnsmessage.Class(domain.edns0),
-						TTL:   0,
-					},
-					Body: &dnsmessage.OPTResource{},
-				},
-			}
-		}
-
-		index := c.resolverIndex.Load()
-		cur := c.resolverSends[index].Add(1)
-		i := index
-		for {
-			i++
-			if i == uint32(len(c.resolvers)) {
-				i = 0
-			}
-			if i == index {
-				break
-			}
-			if cur > c.resolverSends[i].Load() {
-				break
-			}
-		}
-		c.resolverIndex.Store(i)
-		// the question waits in the table of the resolver that gets it before it is sent, under an ID that
-		// no other question waiting there has (Elarni)
-		msg.Header.ID = c.pending[index].add(questionKey(c.seed, &msg.Questions[0]), c.now())
-		c.resolvers[index].Send(common.Must2(msg.AppendPack(buf[:0])))
+		n = (len(p) + frag - 1) / frag
 	}
 
-	if len(p) == 0 {
-		copy(data[:], c.clientID[:])
-		data[0] |= TypeMap[qtype]
-		data[8] = 8
-		common.Must2(rand.Read(data[9:17]))
-		send(data[:17])
-		return
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed() {
+		return io.ErrClosedPipe
 	}
-
-	if len(p) <= domain.cap-12 {
-		copy(data[:], c.clientID[:])
-		data[0] |= TypeMap[qtype]
-		data[8] = 3
-		common.Must2(rand.Read(data[9:12]))
-		copy(data[12:], p)
-		send(data[:12+len(p)])
-		return
+	tickets, ok := c.acct.reserve(c, n, cl)
+	if !ok {
+		return finalmask.ErrBackpressure
 	}
-
-	if len(p) <= 255*(domain.cap-15) {
-		copy(data[:], c.clientID[:])
-		data[0] |= TypeMap[qtype]
-		data[8] = 3 | 0xC0
-		common.Must2(rand.Read(data[9:12]))
-
-		fragID := byte(c.fragID.Add(1))
-		fragN := len(p) / (domain.cap - 15)
-		if len(p)%(domain.cap-15) > 0 {
-			fragN++
-		}
-
-		for i := range fragN {
-			data[12] = fragID
-			data[13] = byte(i)
-			data[14] = byte(fragN)
-			size := min(len(p), domain.cap-15)
-			copy(data[15:], p[:size])
-			send(data[:15+size])
+	if c.qhead > 0 && len(c.queue)+n > cap(c.queue) {
+		c.queue = c.queue[:copy(c.queue, c.queue[c.qhead:])]
+		c.qhead = 0
+	}
+	q := question{ticket: tickets[0], domain: domain, qtype: qtype}
+	copy(q.data[:], c.clientID[:])
+	q.data[0] |= TypeMap[qtype]
+	switch {
+	case len(p) == 0:
+		q.data[8] = 8
+		common.Must2(rand.Read(q.data[9:17]))
+		q.n = 17
+		c.queue = append(c.queue, q)
+	case n == 1:
+		q.data[8] = 3
+		common.Must2(rand.Read(q.data[9:12]))
+		q.n = uint8(12 + copy(q.data[12:], p))
+		c.queue = append(c.queue, q)
+	default:
+		q.data[8] = 3 | 0xC0
+		common.Must2(rand.Read(q.data[9:12]))
+		q.data[12] = byte(c.fragID.Add(1))
+		q.data[14] = byte(n)
+		for i := range n {
+			q.ticket = tickets[i]
+			q.data[13] = byte(i)
+			size := copy(q.data[15:15+frag], p)
+			q.n = uint8(15 + size)
+			c.queue = append(c.queue, q)
 			p = p[size:]
 		}
+	}
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// next takes the question at the head of the queue, if there is one.
+func (c *xdnsClient) next(q *question) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.qhead == len(c.queue) {
+		return false
+	}
+	*q = c.queue[c.qhead]
+	if c.qhead++; c.qhead == len(c.queue) {
+		c.queue, c.qhead = c.queue[:0], 0
+	}
+	return true
+}
+
+// pace sends the queued questions in their order, each when the account lets it leave (Elarni).
+func (c *xdnsClient) pace() {
+	defer c.wg.Done()
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	var q question
+	for !c.closed() {
+		if c.next(&q) {
+			c.dispatch(&q, timer)
+			continue
+		}
+		select {
+		case <-c.closeCh:
+		case <-c.wake:
+		}
+	}
+}
+
+// expire returns the credits of the questions that got no answer within pendingTTL, and of the queued ones
+// that were admitted that long ago. It calls no resolver, so a resolver that holds the pacer up does not hold
+// it (Elarni).
+func (c *xdnsClient) expire() {
+	defer c.wg.Done()
+	ticker := time.NewTicker(c.acct.sweepEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closeCh:
+			return
+		case <-ticker.C:
+		}
+		now := c.now()
+		for i := range c.pending {
+			c.acct.release(c.endpoints[i], c.pending[i].sweep(now))
+		}
+		c.mu.Lock()
+		live := c.queue[:c.qhead]
+		for _, q := range c.queue[c.qhead:] {
+			if now.Before(q.admitted.Add(pendingTTL)) {
+				live = append(live, q)
+				continue
+			}
+			c.acct.unqueue(c.endpoints[q.resolver], 1)
+			c.acct.release(c.endpoints[q.resolver], 1)
+		}
+		c.queue = live
+		c.mu.Unlock()
+	}
+}
+
+// dispatch sends a question to its resolver, unless it was admitted pendingTTL ago: such a question is never
+// sent. The resolver has the question take its turn to leave right before it sends it, and its write is under
+// way until Send returns. The credit of the question is with the table of the resolver from here on, until its
+// answer, its expiry or Close, or until the resolver tells that it did not send it.
+func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
+	table, endpoint, deadline := &c.pending[q.resolver], c.endpoints[q.resolver], q.admitted.Add(pendingTTL)
+	if !c.now().Before(deadline) {
+		c.acct.unqueue(endpoint, 1)
+		c.acct.release(endpoint, 1)
 		return
 	}
-
-	errors.LogError(context.Background(), "err size ", len(p))
+	msg := dnsmessage.Message{
+		Header: dnsmessage.Header{
+			RecursionDesired: true,
+		},
+		Questions: []dnsmessage.Question{
+			{
+				Name:  q.domain.Encode(q.data[:q.n]),
+				Type:  dnsmessage.Type(q.qtype),
+				Class: dnsmessage.ClassINET,
+			},
+		},
+	}
+	if q.domain.edns0 > 0 {
+		msg.Additionals = []dnsmessage.Resource{
+			{
+				Header: dnsmessage.ResourceHeader{
+					Name:  dnsmessage.MustNewName("."),
+					Type:  dnsmessage.TypeOPT,
+					Class: dnsmessage.Class(q.domain.edns0),
+					TTL:   0,
+				},
+				Body: &dnsmessage.OPTResource{},
+			},
+		}
+	}
+	// the question waits in the table of the resolver that gets it before it is sent, under an ID that
+	// no other question waiting there has (Elarni)
+	key := questionKey(c.seed, &msg.Questions[0])
+	id, dropped := table.add(key, c.now())
+	msg.Header.ID = id
+	c.acct.release(endpoint, dropped)
+	// depart waits, under no lock, for the turn of the question to leave, for its deadline or for Close. The
+	// resolver may call it on a goroutine of its own, before Send returns
+	departed := false
+	depart := func() error {
+		for {
+			now := c.now()
+			if !now.Before(deadline) {
+				return errSendDeadline
+			}
+			wait := c.acct.depart(endpoint)
+			if wait == 0 {
+				departed = true
+				return nil
+			}
+			timer.Reset(min(wait, deadline.Sub(now)))
+			select {
+			case <-c.closeCh:
+				return io.ErrClosedPipe
+			case <-c.wake:
+			case <-timer.C:
+			}
+		}
+	}
+	var buf [512]byte
+	err := c.resolvers[q.resolver].Send(common.Must2(msg.AppendPack(buf[:0])), deadline, depart)
+	// the write of a question that took its turn has ended: the next turns are counted from now, and a turn is
+	// used up whether the question left or not
+	if departed {
+		c.acct.wrote(endpoint)
+	} else {
+		c.acct.unqueue(endpoint, 1)
+	}
+	// a question that did not leave gets no answer: its credit goes back now, unless it has expired meanwhile
+	if err != nil && table.remove(id, key) {
+		c.acct.release(endpoint, 1)
+	}
 }
 
 // read takes what resolver i received. Only the answer to a question that was sent to this resolver and
@@ -248,7 +388,11 @@ func (c *xdnsClient) read(buf []byte, i int) bool {
 	if err != nil || len(questions) != 1 || questions[0].Class != dnsmessage.ClassINET {
 		return false
 	}
-	if !c.pending[i].take(header.ID, questionKey(c.seed, &questions[0]), c.now()) {
+	ok, gone := c.pending[i].take(header.ID, questionKey(c.seed, &questions[0]), c.now())
+	if gone {
+		c.acct.release(c.endpoints[i], 1)
+	}
+	if !ok {
 		return false
 	}
 	if header.Truncated || header.RCode != dnsmessage.RCodeSuccess {
@@ -325,10 +469,25 @@ func (c *xdnsClient) run() {
 		go c.recv(i)
 	}
 
-	c.wg.Add(1)
+	c.wg.Add(3)
 	go c.poll()
+	go c.pace()
+	go c.expire()
 
 	c.wg.Wait()
+	// nothing reserves, sends or receives now: the credits of the questions never sent and of those without
+	// an answer go back, and the place of the client (Elarni)
+	c.mu.Lock()
+	for _, q := range c.queue[c.qhead:] {
+		c.acct.unqueue(c.endpoints[q.resolver], 1)
+		c.acct.release(c.endpoints[q.resolver], 1)
+	}
+	c.queue, c.qhead = nil, 0
+	c.mu.Unlock()
+	for i := range c.pending {
+		c.acct.release(c.endpoints[i], c.pending[i].drain())
+	}
+	c.acct.dismiss()
 	close(c.readCh)
 	close(c.poolCh)
 	close(c.done)
@@ -383,9 +542,9 @@ func (c *xdnsClient) poll() {
 			return
 		}
 		ticker.Reset(delay)
-		c.send(nil)
-		for range c.extraPoll {
-			c.send(nil)
+		// a poll without credit is left out; the next tick asks again (Elarni)
+		for range 1 + c.extraPoll {
+			_ = c.enqueue(nil, poll)
 		}
 	}
 }
@@ -398,9 +557,9 @@ func (c *xdnsClient) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	return 0, nil, io.ErrClosedPipe
 }
 
+// WriteTo queues the questions of a packet for the pacer and returns: it waits neither for credit nor for a
+// resolver. Without credit it returns finalmask.ErrBackpressure and nothing of the packet is sent (Elarni).
 func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed() {
 		return 0, io.ErrClosedPipe
 	}
@@ -408,19 +567,24 @@ func (c *xdnsClient) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 		errors.LogError(context.Background(), "err size ", len(p))
 		return 0, errors.New("err size")
 	}
-	c.send(p)
-	for range c.extraPoll {
-		c.send(nil)
+	// the third byte of an mKCP segment is its command, and 1 is data
+	cl := control
+	if len(p) >= 3 && p[2] == 1 {
+		cl = data
 	}
-	// a send that Close has ended sent nothing (Elarni)
-	if c.closed() {
-		return 0, io.ErrClosedPipe
+	if err := c.enqueue(p, cl); err != nil {
+		return 0, err
+	}
+	// an extra poll without credit is left out
+	for range c.extraPoll {
+		_ = c.enqueue(nil, poll)
 	}
 	return len(p), nil
 }
 
-// Close ends the resolvers and returns when the receive and poll loops have ended. It does not take mu,
-// which WriteTo holds across a send that a busy resolver blocks until it is closed (Elarni).
+// Close ends the resolvers and returns when the receive and poll loops and the pacer have ended and every
+// credit of the client is back in its account. It does not take mu; a send that a busy resolver blocks
+// ends with the resolver (Elarni).
 func (c *xdnsClient) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closeCh)
