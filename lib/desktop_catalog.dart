@@ -2863,13 +2863,32 @@ final class DesktopCatalog {
     );
   }
 
+  static String _boundedCopyName(String rawBase, {int maxBytes = 128}) {
+    const suffix = ' copy';
+    const maxBaseBytes = 128 - 5;
+    final budget = maxBytes > 5 ? maxBytes - 5 : maxBaseBytes;
+    final trimmed = rawBase.trim();
+    if (trimmed.isEmpty) return 'Routing profile$suffix';
+    final sb = StringBuffer();
+    var used = 0;
+    for (final rune in trimmed.runes) {
+      final ch = String.fromCharCode(rune);
+      final n = utf8.encode(ch).length;
+      if (used + n > budget) break;
+      sb.write(ch);
+      used += n;
+    }
+    final prefix = sb.toString().trimRight();
+    return prefix.isEmpty ? 'Routing profile$suffix' : '$prefix$suffix';
+  }
+
   /// Duplicates [id] into a new local routing profile. When the profile has a
   /// local policy, custom rule IDs are minted fresh, shared group IDs remain
   /// shared, and tracked rule bindings are cloned to the new IDs.
   CatalogMap duplicateRoute(String id) {
     final old = route(id);
     final copyId = desktopID();
-    final copyName = '${old['name']} copy';
+    final copyName = _boundedCopyName('${old['name'] ?? ''}');
     final profile = {...copyCatalog(catalogMap(old['profile'])), 'Name': copyName};
     CatalogMap? duplicatedPolicy;
     final customRuleIdRemap = <String, String>{};

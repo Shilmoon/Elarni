@@ -5609,6 +5609,39 @@ void main() {
         catalogList(catalogMap(dup['routeModel'])['rules']).single['action'],
         'block',
       );
+
+      // Duplicating 124-byte and 128-byte (ASCII & multibyte UTF-8) policy route names
+      // bounds the copy Name to <= 128 UTF-8 bytes so Rust mergeManagedRouting accepts it.
+      for (final longName in ['a' * 124, 'b' * 128, '😀' * 32]) {
+        final boundedRaw = copyCatalog(raw);
+        final firstRoute = catalogMap((boundedRaw['profiles']! as List)[0]);
+        firstRoute['name'] = longName;
+        firstRoute['profile'] = {
+          ...catalogMap(firstRoute['profile']),
+          'Name': longName,
+        };
+        (boundedRaw['profiles']! as List)[0] = firstRoute;
+        final boundedCatalog = DesktopCatalog(
+          boundedRaw,
+          (_, _) async => {},
+          policyDomainHarness(
+            override: (op, payload) {
+              if (op == 'mergeManagedRouting') {
+                final name = catalogMap(payload['profile'])['Name']! as String;
+                if (name.isEmpty || utf8.encode(name).length > 128) {
+                  throw desktopError('invalid_managed_routing');
+                }
+              }
+              return const {};
+            },
+          ),
+        );
+        final longDup = boundedCatalog.duplicateRoute('r1');
+        final dupName = longDup['name']! as String;
+        expect(dupName, endsWith(' copy'));
+        expect(utf8.encode(dupName).length, inInclusiveRange(1, 128));
+        expect(catalogMap(longDup['profile'])['Name'], dupName);
+      }
     });
 
     test('policyBudget excludes targets behind verified empty managed lists while counting missing ones', () {
