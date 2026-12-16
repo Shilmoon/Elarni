@@ -30,6 +30,8 @@ object PolicyRouting {
     const val MAX_POLICY_MATCHER_BYTES = 512
     const val MAX_ROUTING_TARGETS = 100_000
     const val MAX_MANAGED_SOURCES = 125
+    const val MAX_FINAL_CONFIG_BYTES = 8 * 1024 * 1024
+    const val MAX_TOTAL_OUTBOUNDS = 1024
 
     /** Release checkpoint gate for automatic Clash group import (F7). Kept disabled (0) until PR 36. */
     const val RELEASE_GROUP_IMPORT_CAPABILITY = 0
@@ -82,10 +84,29 @@ object PolicyRouting {
         val dns: Int = 0,
         val clashGroupImport: Int = 0,
     ) {
+        fun supportsActivation(requireReload: Boolean = false): Boolean =
+            manifest >= ROUTING_POLICY_VERSION && selection >= 1 && dns >= 1 && (!requireReload || reload >= 1)
+
         fun toJson() = obj(
             "manifest" to manifest, "selection" to selection, "reload" to reload,
             "dns" to dns, "clashGroupImport" to clashGroupImport,
         )
+    }
+
+    fun isPolicyActive(route: JSONObject?): Boolean = route != null && route.has("policy") && !route.isNull("policy")
+
+    /** Recursively copies JSON values while omitting explicit `null` object properties for strict Rust `some_non_null` contracts. */
+    fun stripNullFields(value: Any?): Any? = when (value) {
+        null, JSONObject.NULL -> null
+        is JSONObject -> JSONObject().apply {
+            value.keys().forEach { k ->
+                if (!value.isNull(k)) stripNullFields(value.get(k))?.let { put(k, it) }
+            }
+        }
+        is JSONArray -> JSONArray().apply {
+            for (i in 0 until value.length()) put(stripNullFields(value.get(i)) ?: JSONObject.NULL)
+        }
+        else -> value
     }
 
     val HOST_CAPABILITIES = PolicyCapabilities(
@@ -1123,6 +1144,89 @@ object PolicyRouting {
     // Policy resolution (`resolveRoutingPolicy`, Plan §§3.2, 3.5)
     // -----------------------------------------------------------------------
 
+    data class PolicySlotMap(
+        val revision: Long,
+        val serverSlots: List<Pair<String, String>>,
+        val groupIds: List<String>,
+        val groupMemberIds: List<List<String>>,
+        val groupMemberServers: List<List<Pair<String, String>>>,
+    ) {
+        fun groupSlot(groupId: String): Int = groupIds.indexOf(groupId)
+        fun memberSlot(groupSlot: Int, memberId: String): Int =
+            groupMemberIds.getOrNull(groupSlot)?.indexOf(memberId) ?: -1
+        fun memberId(groupSlot: Int, memberSlot: Int): String? =
+            groupMemberIds.getOrNull(groupSlot)?.getOrNull(memberSlot)
+        fun serverFor(groupSlot: Int, memberSlot: Int): Pair<String, String>? =
+            groupMemberServers.getOrNull(groupSlot)?.getOrNull(memberSlot)
+    }
+
+    /** Shared deterministic slot allocator across primary and backup policy routes compiled into one `compileProfile` closure. */
+    class PolicySlotInterner(private val catalog: Catalog, val revision: Long = catalog.revision) {
+        private val groupsById = catalog.policyGroups.associateBy { it.string("id") }
+        private val nodesByRef = catalogNodeIndex(catalog)
+        val serverSlots = mutableListOf<Pair<String, String>>()
+        private val serverIndex = LinkedHashMap<Pair<String, String>, Int>()
+        val groupSlots = mutableListOf<String>()
+        private val groupIndex = LinkedHashMap<String, Int>()
+
+        fun internServer(ref: Pair<String, String>): Int = serverIndex.getOrPut(ref) { serverSlots.size.also { serverSlots.add(ref) } }
+
+        fun internGroup(gid: String): Int = groupIndex.getOrPut(gid) {
+            groupSlots.size.also {
+                groupSlots.add(gid)
+                groupsById[gid]?.objects("members")?.forEach { m ->
+                    val s = m.getJSONObject("server")
+                    internServer(s.getString("subscriptionId") to s.getString("nodeId"))
+                }
+            }
+        }
+
+        fun resolveTarget(target: JSONObject): JSONObject = when (val kind = target.getString("kind")) {
+            "block", "direct", "proxy" -> obj("kind" to kind)
+            "server" -> target.getJSONObject("server").let {
+                obj("kind" to "server", "slot" to internServer(it.getString("subscriptionId") to it.getString("nodeId")))
+            }
+            "group" -> obj("kind" to "group", "slot" to internGroup(target.getString("groupId")))
+            "unavailable" -> obj("kind" to "unavailable", "reason" to target.getString("reason"))
+            else -> throw AppFailure(ERR_POLICY_INVALID)
+        }
+
+        fun buildPolicyRouting(): Triple<JSONObject, PolicySlotMap, JSONArray> {
+            val runtimeServers = JSONArray(); val depEntries = JSONArray()
+            serverSlots.forEachIndexed { slot, ref ->
+                val (node, _) = nodesByRef[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
+                val pref = node.string("ipPreference").ifEmpty { catalog.data.mapObject("settings").string("profilePreferredIP", "inherit") }
+                runtimeServers.put(obj("slot" to slot, "server" to node.getJSONObject("config")).apply {
+                    if (pref in setOf("automatic", "ipv4", "ipv6")) put("preferredIp", pref)
+                })
+                depEntries.put(obj("sub" to ref.first, "node" to ref.second, "rev" to node.string("configurationRevision", ref.second), "ip" to pref))
+            }
+            val runtimeGroups = JSONArray()
+            val groupMemberIds = ArrayList<List<String>>(groupSlots.size)
+            val groupMemberServers = ArrayList<List<Pair<String, String>>>(groupSlots.size)
+            groupSlots.forEachIndexed { slot, gid ->
+                val group = groupsById[gid] ?: throw AppFailure(ERR_REFERENCE_MISSING)
+                val members = group.objects("members")
+                val mIds = members.map { it.string("id") }
+                val mServers = members.map { m -> m.getJSONObject("server").let { it.getString("subscriptionId") to it.getString("nodeId") } }
+                groupMemberIds.add(mIds)
+                groupMemberServers.add(mServers)
+                val memberSlots = JSONArray(mServers.map { serverIndex.getValue(it) })
+                val entry = obj("slot" to slot, "strategy" to group.getString("strategy"), "members" to memberSlots)
+                group.string("selectedMemberId").takeIf(String::isNotEmpty)?.let { sel ->
+                    mIds.indexOf(sel).takeIf { it >= 0 }?.let { entry.put("selected", it) }
+                }
+                runtimeGroups.put(entry)
+            }
+            val policyRouting = obj(
+                "version" to ROUTING_POLICY_VERSION, "revision" to revision, "budgetClass" to DEVICE_CLASS,
+                "servers" to runtimeServers, "groups" to runtimeGroups,
+            )
+            val slotMap = PolicySlotMap(revision, serverSlots.toList(), groupSlots.toList(), groupMemberIds, groupMemberServers)
+            return Triple(policyRouting, slotMap, depEntries)
+        }
+    }
+
     data class ResolvedPolicyRoute(
         val routeModelV2: JSONObject,
         val policyRouting: JSONObject,
@@ -1130,87 +1234,97 @@ object PolicyRouting {
         val groupSlots: List<String>,
         val missingManagedSources: List<String>,
         val dependencyDigest: String,
+        val slotMap: PolicySlotMap,
     )
 
-    fun resolveRoutingPolicy(catalog: Catalog, route: JSONObject): ResolvedPolicyRoute {
+    fun resolveRoutingPolicy(
+        catalog: Catalog,
+        route: JSONObject,
+        interner: PolicySlotInterner? = null,
+        revisionOverride: Long? = null,
+    ): ResolvedPolicyRoute {
         val profile = route.getJSONObject("profile")
         val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(profile)
         validateRoutingPolicy(catalog, profile, policy, ValidationMode.TRUSTED_REPAIR)
         val lists = route.mapObject("lists"); val legacyModel = route.mapObject("routeModel")
         val groupsById = catalog.policyGroups.associateBy { it.string("id") }
-        val nodesByRef = catalogNodeIndex(catalog)
-        val serverSlots = mutableListOf<Pair<String, String>>(); val serverIndex = LinkedHashMap<Pair<String, String>, Int>()
-        val groupSlots = mutableListOf<String>(); val groupIndex = LinkedHashMap<String, Int>()
-        fun internServer(ref: Pair<String, String>): Int = serverIndex.getOrPut(ref) { serverSlots.size.also { serverSlots.add(ref) } }
-        fun internGroup(gid: String): Int = groupIndex.getOrPut(gid) {
-            groupSlots.size.also {
-                groupSlots.add(gid)
-                groupsById[gid]?.objects("members")?.forEach { m ->
-                    val s = m.getJSONObject("server"); internServer(s.getString("subscriptionId") to s.getString("nodeId"))
-                }
-            }
-        }
-        fun resolveTarget(target: JSONObject): JSONObject = when (val kind = target.getString("kind")) {
-            "block", "direct", "proxy" -> obj("kind" to kind)
-            "server" -> target.getJSONObject("server").let { obj("kind" to "server", "slot" to internServer(it.getString("subscriptionId") to it.getString("nodeId"))) }
-            "group" -> obj("kind" to "group", "slot" to internGroup(target.getString("groupId")))
-            "unavailable" -> obj("kind" to "unavailable", "reason" to target.getString("reason"))
-            else -> throw AppFailure(ERR_POLICY_INVALID)
-        }
+        val slots = interner ?: PolicySlotInterner(catalog, revisionOverride ?: catalog.revision)
         val effectiveRules = JSONArray(); val missingManaged = mutableListOf<String>()
-        val builtinByAction = legacyModel.objects("rules").groupBy { it.string("action") }
+        // `mergeManagedRouting` emits 0..3 base profile builtin rules first, then appends one rule per
+        // non-DNS managed source with non-empty `lists[sid]`. Strip those trailing managed rules so builtin
+        // rules are never duplicated or assigned colliding `origin.index` values.
+        val nonEmptyManagedRoutingCount = profile.objects("ManagedSources").count { src ->
+            src.string("destination") != "dns" && (lists.optJSONArray(src.string("id"))?.length() ?: 0) > 0
+        }
+        val legacyRules = legacyModel.objects("rules")
+        val baseLegacyRules = if (nonEmptyManagedRoutingCount > 0 && legacyRules.size >= nonEmptyManagedRoutingCount) {
+            legacyRules.dropLast(nonEmptyManagedRoutingCount)
+        } else legacyRules
+        val builtinByAction = baseLegacyRules.groupBy { it.string("action") }
         policy.objects("rules").forEachIndexed { idx, rule ->
             when (rule.getString("kind")) {
                 "builtin" -> {
                     val action = rule.getString("action")
-                    builtinByAction[action].orEmpty().forEachIndexed { bi, legacy ->
-                        val d = legacy.optJSONArray("domains") ?: JSONArray(); val ip = legacy.optJSONArray("ips") ?: JSONArray()
-                        if (d.length() > 0 || ip.length() > 0) effectiveRules.put(obj("id" to "builtin-$action-$bi",
-                            "target" to obj("kind" to action), "domains" to d, "ips" to ip, "origin" to obj("kind" to "builtin", "action" to action, "index" to idx)))
+                    val domains = JSONArray(); val ips = JSONArray()
+                    builtinByAction[action].orEmpty().forEach { legacy ->
+                        legacy.optJSONArray("domains")?.let { arr -> for (i in 0 until arr.length()) domains.put(arr.get(i)) }
+                        legacy.optJSONArray("ips")?.let { arr -> for (i in 0 until arr.length()) ips.put(arr.get(i)) }
+                    }
+                    if (domains.length() > 0 || ips.length() > 0) {
+                        effectiveRules.put(obj(
+                            "id" to "builtin:$action",
+                            "target" to obj("kind" to action),
+                            "domains" to domains,
+                            "ips" to ips,
+                            "origin" to obj("kind" to "builtin", "action" to action, "index" to idx),
+                        ))
                     }
                 }
-                "custom" -> effectiveRules.put(obj("id" to rule.getString("id"), "target" to resolveTarget(rule.getJSONObject("target")),
-                    "domains" to (rule.optJSONArray("domains") ?: JSONArray()), "ips" to (rule.optJSONArray("ips") ?: JSONArray()),
-                    "origin" to obj("kind" to "custom", "index" to idx)))
+                "custom" -> effectiveRules.put(obj(
+                    "id" to rule.getString("id"),
+                    "target" to slots.resolveTarget(rule.getJSONObject("target")),
+                    "domains" to (rule.optJSONArray("domains") ?: JSONArray()),
+                    "ips" to (rule.optJSONArray("ips") ?: JSONArray()),
+                    "origin" to obj("kind" to "custom", "index" to idx),
+                ))
                 "managed" -> {
                     val sid = rule.getString("sourceId")
                     if (!lists.has(sid)) {
-                        resolveTarget(rule.getJSONObject("target"))
                         missingManaged.add(sid)
                     } else (lists.optJSONArray(sid) ?: JSONArray()).takeIf { it.length() > 0 }?.let { d ->
-                        val t = resolveTarget(rule.getJSONObject("target"))
-                        effectiveRules.put(obj("id" to "managed-$sid", "target" to t, "domains" to d, "ips" to JSONArray(),
-                            "origin" to obj("kind" to "managed", "sourceId" to sid, "index" to idx)))
+                        val t = slots.resolveTarget(rule.getJSONObject("target"))
+                        effectiveRules.put(obj(
+                            "id" to "managed:$sid",
+                            "target" to t,
+                            "domains" to d,
+                            "ips" to JSONArray(),
+                            "origin" to obj("kind" to "managed", "sourceId" to sid, "index" to idx),
+                        ))
                     }
                 }
             }
         }
-        val routeModelV2 = obj("version" to ROUTE_MODEL_V2_VERSION, "rules" to effectiveRules,
+        val routeModelV2 = obj(
+            "version" to ROUTE_MODEL_V2_VERSION,
+            "rules" to effectiveRules,
             "fallbackAction" to if (profile.string("GlobalProxy", "true") == "false") "direct" else "proxy",
-            "domainStrategy" to profile.string("DomainStrategy", "IPIfNonMatch")).apply {
-            listOf("dnsServers", "dnsPolicy", "staticHosts", "fakeDns").forEach { k -> if (legacyModel.has(k) && !legacyModel.isNull(k)) put(k, legacyModel.get(k)) }
+            "domainStrategy" to profile.string("DomainStrategy", "IPIfNonMatch"),
+        ).apply {
+            listOf("dnsServers", "dnsPolicy", "staticHosts", "fakeDns").forEach { k ->
+                if (legacyModel.has(k) && !legacyModel.isNull(k)) {
+                    stripNullFields(legacyModel.get(k))?.let { put(k, it) }
+                }
+            }
         }
-        val runtimeServers = JSONArray(); val depEntries = JSONArray()
-        serverSlots.forEachIndexed { slot, ref ->
-            val (node, _) = nodesByRef[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-            val pref = node.string("ipPreference").ifEmpty { catalog.data.mapObject("settings").string("profilePreferredIP", "inherit") }
-            runtimeServers.put(obj("slot" to slot, "server" to node.getJSONObject("config")).apply { if (pref in setOf("automatic", "ipv4", "ipv6")) put("preferredIp", pref) })
-            depEntries.put(obj("sub" to ref.first, "node" to ref.second, "rev" to node.string("configurationRevision", ref.second), "ip" to pref))
-        }
-        val runtimeGroups = JSONArray()
-        groupSlots.forEachIndexed { slot, gid ->
-            val group = groupsById[gid] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-            val members = group.objects("members")
-            val memberSlots = JSONArray(members.map { m -> m.getJSONObject("server").let { serverIndex.getValue(it.getString("subscriptionId") to it.getString("nodeId")) } })
-            val entry = obj("slot" to slot, "strategy" to group.getString("strategy"), "members" to memberSlots)
-            group.string("selectedMemberId").takeIf(String::isNotEmpty)?.let { sel -> members.indexOfFirst { it.string("id") == sel }.takeIf { it >= 0 }?.let { entry.put("selected", it) } }
-            runtimeGroups.put(entry)
-        }
-        val policyRouting = obj("version" to ROUTING_POLICY_VERSION, "revision" to catalog.revision, "budgetClass" to DEVICE_CLASS,
-            "servers" to runtimeServers, "groups" to runtimeGroups)
-        val depDigest = sha256Hex(Catalog.canonical(obj("policy" to policy, "groups" to JSONArray(groupSlots.map { groupsById.getValue(it) }),
-            "servers" to depEntries, "listRevisions" to route.mapObject("listRevisions"), "assetRevision" to route.string("assetRevision"))).toByteArray(Charsets.UTF_8))
-        return ResolvedPolicyRoute(routeModelV2, policyRouting, serverSlots, groupSlots, missingManaged, depDigest)
+        val (policyRouting, slotMap, depEntries) = slots.buildPolicyRouting()
+        val depDigest = sha256Hex(Catalog.canonical(obj(
+            "policy" to policy,
+            "groups" to JSONArray(slots.groupSlots.map { groupsById.getValue(it) }),
+            "servers" to depEntries,
+            "listRevisions" to route.mapObject("listRevisions"),
+            "assetRevision" to route.string("assetRevision"),
+        )).toByteArray(Charsets.UTF_8))
+        return ResolvedPolicyRoute(routeModelV2, policyRouting, slots.serverSlots.toList(), slots.groupSlots.toList(), missingManaged, depDigest, slotMap)
     }
 
     // -----------------------------------------------------------------------

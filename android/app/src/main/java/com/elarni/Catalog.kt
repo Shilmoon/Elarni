@@ -718,34 +718,108 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         feed.optJSONObject("warning")?.let { throw ResourceReview(this, routeID, url, it, kind) }
         return feed
     }
-    fun compile(id: String, context: Context? = null, vpn: Boolean = settings.getBoolean("xrayTunEnabled"), inboundAuth: JSONObject? = null): JSONObject =
-        compileNode(node(id), routeFor(id), settings, context, vpn, inboundAuth)
-    private fun compileNode(node: JSONObject, route: JSONObject?, setting: JSONObject, context: Context?, vpn: Boolean, inboundAuth: JSONObject? = null): JSONObject {
+    /** Compiled tunnel output pairing the Android-tuned Xray config + exact UTF-8 bytes with optional failover and PolicyManifest v1. */
+    data class CompiledTunnel(
+        val config: JSONObject,
+        val configUtf8: String,
+        val failover: JSONObject?,
+        val policyManifest: JSONObject? = null,
+        val slotMap: PolicyRouting.PolicySlotMap? = null,
+    )
+
+    fun compile(
+        id: String,
+        context: Context? = null,
+        vpn: Boolean = settings.getBoolean("xrayTunEnabled"),
+        inboundAuth: JSONObject? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject = compileNode(node(id), routeFor(id), settings, context, vpn, inboundAuth, domain)
+
+    private fun compileNode(
+        node: JSONObject,
+        route: JSONObject?,
+        setting: JSONObject,
+        context: Context?,
+        vpn: Boolean,
+        inboundAuth: JSONObject? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
         if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
-        return compiled(compileRequest(node, route, setting, context, vpn, inboundAuth).put("profile", node.getJSONObject("config")))
+        val (request, policyActive, _) = buildCompileRequest(node, route, setting, context, vpn, inboundAuth, emptyList(), requireManagedLists = false)
+        return compiled(request.put("profile", node.getJSONObject("config")), policyActive, domain)
     }
-    /** The compile request of [node] without its profile: of the server it holds only the IP preference. */
-    private fun compileRequest(node: JSONObject, route: JSONObject?, setting: JSONObject, context: Context?, vpn: Boolean, inboundAuth: JSONObject?): JSONObject {
+
+    /** Builds the `compileProfile` request of [node] without its profile: emits `routesV2` + `runtime.policyRouting` + `policyVersion: 1` when policy-active. */
+    private fun buildCompileRequest(
+        node: JSONObject,
+        route: JSONObject?,
+        setting: JSONObject,
+        context: Context?,
+        vpn: Boolean,
+        inboundAuth: JSONObject?,
+        backups: List<String>,
+        requireManagedLists: Boolean,
+        revisionOverride: Long? = null,
+        allowPolicy: Boolean = true,
+    ): Triple<JSONObject, Boolean, PolicyRouting.PolicySlotMap?> {
         val preference = node.string("ipPreference", setting.string("profilePreferredIP", "inherit"))
         val perApp = context != null && setting.getString("perAppMode") != "off"
         // An uninstalled app has no UID. Its package name never matches one, so the rest of the list still applies.
         fun process(name: String) = context?.takeIf { perApp }?.let { runCatching { it.packageManager.getApplicationInfo(name, 0).uid.toString() }.getOrNull() } ?: name
+        val runtimePreferred = node.string("ipPreference").takeIf { it in setOf("automatic", "ipv4", "ipv6") } ?: setting.getString("preferredIP")
         val runtime = obj("httpInboundEnabled" to setting.getBoolean("httpInboundEnabled"), "httpPort" to setting.getInt("httpPort"),
             "allowLan" to setting.getBoolean("allowLAN"), "fragmentationEnabled" to setting.getBoolean("fragmentationEnabled"),
             "fragmentPackets" to setting.getString("fragmentPackets"), "fragmentLength" to setting.getString("fragmentLength"), "fragmentInterval" to setting.getString("fragmentInterval"),
-            "muxEnabled" to setting.getBoolean("muxEnabled"), "tlsFingerprint" to setting.getString("tlsFingerprint"), "preferredIp" to node.string("ipPreference", setting.getString("preferredIP")),
+            "muxEnabled" to setting.getBoolean("muxEnabled"), "tlsFingerprint" to setting.getString("tlsFingerprint"), "preferredIp" to runtimePreferred,
             "connectionIdleSeconds" to setting.getInt("idleTimeoutSeconds"), "sniffingEnabled" to setting.getBoolean("sniffingEnabled"),
             "useDnsFromJson" to setting.getBoolean("useDNSFromJSON"), "profileDnsMode" to setting.getString("profileDNSMode"),
             "perAppMode" to setting.getString("perAppMode"), "perAppProcesses" to JSONArray(setting.strings("perAppProcesses").map(::process)))
         // Validating every server leaves targets out: one deleted server must fail its app's connect, not every catalog change.
         if (perApp) runtime.put("perAppTargets", perAppTargets(setting, ::process))
-        if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let { runtime.put("customDns", it) }
-        (if (setting.getBoolean("inboundAuthEnabled")) data.getJSONObject("inboundCredentials") else inboundAuth)?.let { runtime.put("inboundAuth", it) }
+        if (setting.optString("profileDNSMode") == "custom") setting.optJSONObject("customDNS")?.let {
+            PolicyRouting.stripNullFields(it)?.let { clean -> runtime.put("customDns", clean) }
+        }
+        (if (setting.getBoolean("inboundAuthEnabled")) data.getJSONObject("inboundCredentials") else inboundAuth)?.let {
+            PolicyRouting.stripNullFields(it)?.let { clean -> runtime.put("inboundAuth", clean) }
+        }
+        val runs = if (backups.isNotEmpty()) coreRunnable() else emptyMap()
+        val policyActive = allowPolicy && (PolicyRouting.isPolicyActive(route) || backups.any { PolicyRouting.isPolicyActive(runs[it]?.second) })
         val request = obj("socksPort" to setting.getInt("socksPort"), "packetBackend" to if (vpn) "xrayTun" else "nativeTun2Proxy", "tunMtu" to ElarniVpnService.MTU, "runtime" to runtime)
-        route?.let { request.put("routes", it.getJSONObject("routeModel")) }
-        if (preference != "inherit") request.put("preferredIp", preference)
-        return request
+        var slotMap: PolicyRouting.PolicySlotMap? = null
+        if (policyActive) {
+            val interner = PolicyRouting.PolicySlotInterner(this, revisionOverride ?: revision)
+            if (route != null) {
+                if (PolicyRouting.isPolicyActive(route)) {
+                    val resolved = PolicyRouting.resolveRoutingPolicy(this, route, interner)
+                    if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
+                    request.put("routesV2", resolved.routeModelV2)
+                } else {
+                    PolicyRouting.stripNullFields(route.getJSONObject("routeModel"))?.let { request.put("routes", it) }
+                }
+            }
+            if (backups.isNotEmpty()) {
+                val candidates = Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups, policyMode = true) { backupRoute ->
+                    val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner)
+                    if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
+                    resolved.routeModelV2
+                }
+                runtime.put("failoverCandidates", JSONArray(candidates))
+            }
+            val (policyRouting, builtSlots, _) = interner.buildPolicyRouting()
+            slotMap = builtSlots
+            runtime.put("policyRouting", policyRouting)
+            request.put("policyVersion", PolicyRouting.ROUTING_POLICY_VERSION)
+            request.put("policyGroupImportVersion", PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY)
+        } else {
+            route?.let { request.put("routes", it.getJSONObject("routeModel")) }
+            if (backups.isNotEmpty()) {
+                runtime.put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups)))
+            }
+        }
+        if (preference in setOf("automatic", "ipv4", "ipv6")) request.put("preferredIp", preference)
+        return Triple(request, policyActive, slotMap)
     }
+
     /** The servers a core runs, each with the routing profile that is on for it ([Automation.coreRunnable]). */
     private fun coreRunnable() = once("coreRunnable") { Automation.coreRunnable(sources, routes, assignments) }
     /** The servers the tunnel's core may move to by itself when the selected one stops answering ([Automation.coreBackups]). */
@@ -768,18 +842,69 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     fun assetSelectors(id: String) = Automation.assetSelectors(sources, routes, assignments, id, policyGroups)
     /** Whether the reduced files of routing profile [id] were made for other lists ([Automation.assetsStale]). */
     fun assetsStale(id: String) = Automation.assetsStale(sources, routes, assignments, id, policyGroups)
+    /** [compile] for the tunnel of server [id] whose core may move to [backups], returning the full [CompiledTunnel]
+     *  including exact `configUtf8`, validated `policyManifest` (with recomputed digest over final Android-tuned bytes),
+     *  and [PolicyRouting.PolicySlotMap] when policy-active. */
+    fun compileTunnelWithPolicy(
+        id: String,
+        backups: List<String>,
+        context: Context?,
+        inboundAuth: JSONObject? = null,
+        revisionOverride: Long? = null,
+        allowPolicy: Boolean = true,
+        settingsOverride: JSONObject? = null,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): CompiledTunnel {
+        val node = node(id)
+        if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
+        val setting = settingsOverride ?: settings
+        val (request, policyActive, slotMap) = buildCompileRequest(
+            node, routeFor(id), setting, context, setting.getBoolean("xrayTunEnabled"),
+            inboundAuth, backups, requireManagedLists = true, revisionOverride = revisionOverride, allowPolicy = allowPolicy,
+        )
+        request.put("profile", node.getJSONObject("config"))
+        val reply = domain("compileProfile", request)
+        val manifest = if (policyActive) requirePolicyCompileManifest(reply) else null
+        val config = tunnelConfig(reply)
+        val configUtf8 = config.toString()
+        if (manifest != null) {
+            enforceFinalAndroidBudget(config, configUtf8)
+            manifest.put("configDigest", PolicyRouting.sha256Hex(configUtf8.toByteArray(Charsets.UTF_8)))
+        }
+        return CompiledTunnel(config, configUtf8, reply.optJSONObject("failover"), manifest, slotMap)
+    }
+
     /** [compile] for the tunnel of server [id] whose core may move to [backups], each given as the tunnel its own start would
      *  compile ([Automation.coreCandidates]): its config, and the compiler's "failover", which names the outbounds of the
      *  ones it kept ([Automation.corePlan]); null without any. */
-    fun compileTunnel(id: String, backups: List<String>, context: Context?, inboundAuth: JSONObject? = null): Pair<JSONObject, JSONObject?> {
-        val node = node(id)
-        if (node.string("format") != "xrayProfile") throw AppFailure("unsupported_profile")
-        val request = compileRequest(node, routeFor(id), settings, context, settings.getBoolean("xrayTunEnabled"), inboundAuth).put("profile", node.getJSONObject("config"))
-        if (backups.isNotEmpty()) request.getJSONObject("runtime").put("failoverCandidates", JSONArray(Automation.coreCandidates(sources, routes, assignments, settings, id, backups)))
-        val reply = Native.domain("compileProfile", request)
-        return tunnelConfig(reply) to reply.optJSONObject("failover")
+    fun compileTunnel(id: String, backups: List<String>, context: Context?, inboundAuth: JSONObject? = null): Pair<JSONObject, JSONObject?> =
+        compileTunnelWithPolicy(id, backups, context, inboundAuth).let { it.config to it.failover }
+
+    private fun requirePolicyCompileManifest(reply: JSONObject): JSONObject {
+        if (reply.optInt("policyVersion", -1) != PolicyRouting.ROUTING_POLICY_VERSION) {
+            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        }
+        val manifest = reply.optJSONObject("policyManifest")?.copy() ?: throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+        if (manifest.optInt("version", -1) != PolicyRouting.ROUTING_POLICY_VERSION) {
+            throw AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED)
+        }
+        return manifest
     }
-    private fun compiled(request: JSONObject) = tunnelConfig(Native.domain("compileProfile", request))
+
+    private fun enforceFinalAndroidBudget(config: JSONObject, configUtf8: String) {
+        if (configUtf8.toByteArray(Charsets.UTF_8).size > PolicyRouting.MAX_FINAL_CONFIG_BYTES ||
+            config.objects("outbounds").size > PolicyRouting.MAX_TOTAL_OUTBOUNDS) {
+            throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
+        }
+    }
+
+    private fun compiled(request: JSONObject, policyActive: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val reply = domain("compileProfile", request)
+        if (policyActive) requirePolicyCompileManifest(reply)
+        val config = tunnelConfig(reply)
+        if (policyActive) enforceFinalAndroidBudget(config, config.toString())
+        return config
+    }
     private fun tunnelConfig(reply: JSONObject): JSONObject {
         val config = JSONObject(reply.getString("configUtf8"))
         config.put("log", obj("loglevel" to "none"))
@@ -829,7 +954,7 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         val assigned = assignments
         val allRoutes = routes
         // Servers with one route and one IP preference differ only in their profile.
-        val shared = HashMap<String, Pair<JSONObject, String>>()
+        val shared = HashMap<String, Triple<JSONObject, Boolean, String>>()
         sources.forEach { source ->
             if (only != null && source.string("id") != only) return@forEach
             valid()
@@ -837,13 +962,14 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val route = allRoutes.firstOrNull { it.string("id") == routeId && it.optBoolean("enabled", true) }
             (source.objects("nodes") + if (hidden) source.objects("hiddenNodes") else emptyList()).forEach { node ->
                 if (node.getString("format") != "xrayProfile" || ids != null && node.string("id") !in ids) return@forEach
-                val (request, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
-                    compileRequest(node, route, setting, null, vpn, null).let { it to sha256(it.toString()) }
+                val (request, policyActive, context) = shared.getOrPut(route?.string("id").orEmpty() + "\n" + node.string("ipPreference")) {
+                    val (req, active, _) = buildCompileRequest(node, route, setting, null, vpn, null, emptyList(), requireManagedLists = false)
+                    Triple(req, active, sha256(req.toString()))
                 }
                 val profile = node.getJSONObject("config")
                 val key = sha256(context + profile.toString())
                 if (synchronized(validated) { validated[key] } != null) return@forEach
-                try { compiled(request.put("profile", profile)) }
+                try { compiled(request.put("profile", profile), policyActive) }
                 catch (error: AppFailure) { if (refused == null || error.code != "unsupported_profile") throw error; refused.add(node); return@forEach }
                 synchronized(validated) { validated[key] = true }
             }

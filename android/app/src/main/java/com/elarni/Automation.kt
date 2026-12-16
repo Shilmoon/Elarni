@@ -402,13 +402,37 @@ class Automation(saved: JSONObject) {
          *  when both take them from the same links, its own preparation found the ones it needs, and each list its rules name
          *  is in both profiles' files or in neither: the held files keep its lists ([assetSelectors]), with an empty one for a
          *  list the link's file lacked, where a rule matches nothing and a negated one everything. */
-        fun coreCandidates(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, selected: String, backups: List<String>): List<JSONObject> =
-            coreMembers(sources, routes, assignments, settings, selected, backups).map { (node, route, preference, same) ->
+        fun coreCandidates(
+            sources: List<JSONObject>,
+            routes: List<JSONObject>,
+            assignments: JSONObject,
+            settings: JSONObject,
+            selected: String,
+            backups: List<String>,
+            policyMode: Boolean = false,
+            resolvePolicyRoute: ((JSONObject) -> JSONObject)? = null,
+        ): List<JSONObject> {
+            val ownRouteId = coreRunnable(sources, routes, assignments)[selected]?.second?.string("id")
+            return coreMembers(sources, routes, assignments, settings, selected, backups).map { (node, route, preference, same) ->
                 obj("server" to node.opt("config"), "sameGeofiles" to same).apply {
-                    route?.let { put("routes", it.opt("routeModel")) }
+                    if (policyMode) {
+                        val routeId = route?.string("id")
+                        when {
+                            routeId == ownRouteId -> put("sameRoutes", true)
+                            route != null && PolicyRouting.isPolicyActive(route) -> {
+                                val resolved = resolvePolicyRoute?.invoke(route)
+                                    ?: throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                                put("routesV2", resolved)
+                            }
+                            route != null -> PolicyRouting.stripNullFields(route.opt("routeModel"))?.let { put("routes", it) }
+                        }
+                    } else {
+                        route?.let { put("routes", it.opt("routeModel")) }
+                    }
                     preference?.let { put("preferredIp", it) }
                 }
             }
+        }
         private data class CoreMember(val node: JSONObject, val route: JSONObject?, val preference: String?, val sameGeofiles: Boolean)
         /** The SHA-256 digests of the original downloaded geofiles for each link configured on [route] (`geoip`, `geosite`);
          *  null when any configured link has no recorded digest. */
@@ -883,5 +907,218 @@ class DeadCore {
     fun checked(server: String, ok: Boolean): Boolean {
         if (ok) { failures = 0; passed = server; return false }
         return ++failures >= 2 && passed == server
+    }
+}
+
+/**
+ * F3 background retry backoff for failed non-primary endpoint preparation (Plan §2.4 F3).
+ *
+ * Runs independently of network loss (`checkMove`) so policy group members, fixed policy servers,
+ * and backup endpoints whose DNS lookup failed at startup recover automatically on a stable network
+ * using exponential backoff (30 s doubling to 5 min), with coalesced host lookups and strict
+ * cancellation/invalidation on network move, Doze, session stop/restart, or membership removal.
+ */
+class EndpointRecoveryBackoff(
+    private val initialDelaySeconds: Double = INITIAL_DELAY_SECONDS,
+    private val maxDelaySeconds: Double = MAX_DELAY_SECONDS,
+) {
+    data class Target(
+        val path: String,
+        val host: String,
+        val ownerTag: String,
+        val memberKey: String,
+        val retryable: Boolean = true,
+    )
+
+    data class Attempt(
+        val token: Long,
+        val sessionId: String,
+        val networkGeneration: Long,
+        val hosts: List<String>,
+        val targets: List<Target>,
+    )
+
+    private var epoch: Long = 0L
+    private var sessionId: String = ""
+    private var networkGeneration: Long = -1L
+    private var inDoze: Boolean = false
+    private var online: Boolean = true
+    private var attempts: Int = 0
+    private var inFlightToken: Long? = null
+    private val pendingTargets = LinkedHashMap<String, Target>()
+
+    /** Next scheduled retry in [Automation.clock] seconds; null while idle, offline, or in Doze. */
+    var nextRetryAt: Double? = null
+        private set
+
+    val activeSessionId: String get() = sessionId
+    val pendingPaths: Set<String> get() = pendingTargets.keys.toSet()
+    val hasPending: Boolean get() = pendingTargets.isNotEmpty()
+    val inFlight: Boolean get() = inFlightToken != null
+
+    private fun delayFor(attemptIndex: Int): Double {
+        val factor = 1L shl attemptIndex.coerceIn(0, 10)
+        return minOf(initialDelaySeconds * factor.toDouble(), maxDelaySeconds)
+    }
+
+    /** Arms recovery for a started policy/tunnel session with its initially failed retryable endpoints. */
+    fun arm(
+        sessionId: String,
+        networkGeneration: Long,
+        failedTargets: List<Target>,
+        now: Double,
+        online: Boolean = true,
+        doze: Boolean = false,
+    ) {
+        epoch++
+        this.sessionId = sessionId
+        this.networkGeneration = networkGeneration
+        this.online = online
+        this.inDoze = doze
+        this.inFlightToken = null
+        pendingTargets.clear()
+        failedTargets.filter { it.retryable && it.host.isNotEmpty() }.forEach { pendingTargets[it.path] = it }
+        if (pendingTargets.isEmpty()) {
+            attempts = 0
+            nextRetryAt = null
+        } else {
+            attempts = 1
+            nextRetryAt = if (online && !doze) now + delayFor(0) else null
+        }
+    }
+
+    /** Updates membership after a live reload; removes obsolete members and invalidates stale in-flight lookups. */
+    fun updateMembership(
+        sessionId: String,
+        activeMemberKeys: Set<String>,
+        failedTargets: List<Target>,
+        now: Double,
+        online: Boolean = this.online,
+    ) {
+        if (sessionId != this.sessionId || sessionId.isEmpty()) {
+            clear()
+            return
+        }
+        val removed = pendingTargets.values.any { it.memberKey !in activeMemberKeys }
+        val nextMap = LinkedHashMap<String, Target>()
+        failedTargets.filter { it.retryable && it.host.isNotEmpty() && it.memberKey in activeMemberKeys }
+            .forEach { nextMap[it.path] = it }
+        val changed = removed || nextMap.keys != pendingTargets.keys || nextMap != pendingTargets
+        if (!changed) return
+        epoch++
+        inFlightToken = null
+        pendingTargets.clear()
+        pendingTargets.putAll(nextMap)
+        this.online = online
+        if (pendingTargets.isEmpty()) {
+            attempts = 0
+            nextRetryAt = null
+        } else {
+            attempts = 1
+            nextRetryAt = if (online && !inDoze) now + delayFor(0) else null
+        }
+    }
+
+    /** Cancels in-flight retries on network change and schedules an immediate retry when online. */
+    fun onNetworkChanged(newNetworkGeneration: Long, now: Double, online: Boolean) {
+        val moved = newNetworkGeneration != networkGeneration
+        val onlineChanged = online != this.online
+        if (!moved && !onlineChanged) return
+        networkGeneration = newNetworkGeneration
+        this.online = online
+        if (moved || !online) {
+            epoch++
+            inFlightToken = null
+        }
+        if (pendingTargets.isEmpty() || !online || inDoze) {
+            nextRetryAt = null
+        } else {
+            attempts = 0
+            nextRetryAt = now
+        }
+    }
+
+    /** Cancels in-flight retries on Doze entry and schedules an immediate retry when leaving Doze. */
+    fun onDozeChanged(idle: Boolean, now: Double, online: Boolean = this.online) {
+        this.online = online
+        if (idle == inDoze) return
+        inDoze = idle
+        if (idle) {
+            epoch++
+            inFlightToken = null
+            nextRetryAt = null
+        } else if (pendingTargets.isNotEmpty() && online) {
+            attempts = 0
+            nextRetryAt = now
+        }
+    }
+
+    /** Clears all pending state and invalidates any in-flight work on session stop or restart. */
+    fun clear() {
+        epoch++
+        sessionId = ""
+        networkGeneration = -1L
+        inFlightToken = null
+        attempts = 0
+        nextRetryAt = null
+        pendingTargets.clear()
+    }
+
+    /** Whether a background retry wave should start now. */
+    fun due(now: Double, online: Boolean = this.online): Boolean =
+        sessionId.isNotEmpty() && online && !inDoze && inFlightToken == null &&
+            pendingTargets.isNotEmpty() && nextRetryAt != null && now >= nextRetryAt!!
+
+    /** Starts one coalesced background retry wave; null when not due. */
+    fun begin(now: Double, online: Boolean = this.online): Attempt? {
+        if (!due(now, online)) return null
+        val token = epoch
+        inFlightToken = token
+        val snapshot = pendingTargets.values.toList()
+        val coalescedHosts = snapshot.map { it.host }.distinct()
+        return Attempt(token, sessionId, networkGeneration, coalescedHosts, snapshot)
+    }
+
+    /** Whether [attempt] is still valid (not superseded by stop, network move, Doze, or membership edit). */
+    fun isCurrent(attempt: Attempt): Boolean =
+        inFlightToken == attempt.token &&
+            epoch == attempt.token &&
+            sessionId == attempt.sessionId &&
+            networkGeneration == attempt.networkGeneration &&
+            !inDoze
+
+    /**
+     * Completes [attempt]. Returns false without mutating state when [attempt] was invalidated by
+     * session stop/restart, network move, Doze, or membership removal. Never resurrects removed targets.
+     */
+    fun complete(
+        attempt: Attempt,
+        stillFailed: List<Target>,
+        now: Double,
+        online: Boolean = this.online,
+    ): Boolean {
+        if (!isCurrent(attempt)) return false
+        inFlightToken = null
+        this.online = online
+        val allowedPaths = pendingTargets.keys
+        val remaining = LinkedHashMap<String, Target>()
+        stillFailed.filter { it.retryable && it.path in allowedPaths && it.host.isNotEmpty() }
+            .forEach { remaining[it.path] = it }
+        pendingTargets.clear()
+        pendingTargets.putAll(remaining)
+        if (pendingTargets.isEmpty()) {
+            attempts = 0
+            nextRetryAt = null
+        } else {
+            val delay = delayFor(attempts)
+            attempts++
+            nextRetryAt = if (online && !inDoze) now + delay else null
+        }
+        return true
+    }
+
+    companion object {
+        const val INITIAL_DELAY_SECONDS = 30.0
+        const val MAX_DELAY_SECONDS = 300.0
     }
 }

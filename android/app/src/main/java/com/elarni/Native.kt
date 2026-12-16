@@ -71,30 +71,54 @@ object Native {
             else "invalid_input")
     }
 
-    // A download failure keeps its class, so the app can say whose fault it is.
-    private val passedThrough = setOf("hwid_required", "hwid_limit", "invalid_target", "fetch_cancelled", "invalid_backup", "invalid_backup_password", "probe_cancelled", "probe_busy",
-        "fetch_failed", "dns_failed", "provider_unreachable", "provider_error", "rate_limited", "subscription_denied", "subscription_unavailable", "recording_empty",
-        "input_too_large", "unencrypted_server", "encrypted_feed", "invalid_assets", "assets_unavailable", "invalid_geodata", "missing_geodata")
+    // A download, policy, reload, or probe-scheduler failure keeps its bounded class code.
+    private val passedThrough = setOf(
+        "hwid_required", "hwid_limit", "invalid_target", "fetch_cancelled", "invalid_backup", "invalid_backup_password",
+        "probe_cancelled", "probe_busy", "probe_queue_timeout", "probe_rate_limited", "probe_network_changed",
+        "probe_scheduler_closed", "probe_permit_invalid", "probe_permit_expired", "probe_invalid",
+        "fetch_failed", "dns_failed", "provider_unreachable", "provider_error", "rate_limited", "subscription_denied",
+        "subscription_unavailable", "recording_empty", "input_too_large", "unencrypted_server", "encrypted_feed",
+        "invalid_assets", "assets_unavailable", "invalid_geodata", "missing_geodata",
+        "policy_invalid", "policy_manifest_required", "policy_manifest_oversized", "policy_install_failed",
+        "policy_session_changed", "policy_revision_conflict", "policy_strategy_unsupported", "policy_member_unavailable",
+        "policy_runtime_unsupported", "policy_budget_exceeded", "policy_group_in_use", "policy_reference_missing",
+        "policy_assets_missing", "policy_fallback_running", "restart_needed", "xray_config_invalid", "xray_reload_failed",
+        "socket_protection_denied",
+    )
+
+    internal fun canonicalErrorCode(raw: String): String {
+        val trimmed = raw.trim()
+        return when {
+            trimmed.contains("policy_manifest_unsupported_version") -> PolicyRouting.ERR_RUNTIME_UNSUPPORTED
+            trimmed.contains("policy_manifest_required") -> "policy_manifest_required"
+            trimmed.contains("policy_manifest_oversized") -> "policy_manifest_oversized"
+            else -> trimmed.substringBefore(':').trim()
+        }
+    }
+
+    internal fun mapNativeFailure(method: String, rawError: String, data: JSONObject? = null): AppFailure {
+        val normalized = canonicalErrorCode(rawError)
+        val code = if (normalized == "canceled") {
+            if (method == "ping") "probe_cancelled" else "fetch_cancelled"
+        } else normalized
+        if (code == "missing_geodata") {
+            val missing = data?.strings("missing").orEmpty()
+            if (missing.isNotEmpty()) return AppFailure("missing_geodata:" + missing.joinToString(","))
+        }
+        return AppFailure(if (code in passedThrough) code else when (method) {
+            "importClientProfiles", "normalizeClientInput" -> "unsupported_profile"
+            "runXrayFromJson" -> "connection_failed"
+            "ping" -> "ping_failed"
+            "openCatalogBackup", "sealCatalogBackup", "validateCatalogBackup" -> "invalid_backup"
+            "diagnostics" -> "recording_failed"
+            else -> "operation_failed"
+        })
+    }
 
     internal fun decode(method: String, raw: String): JSONObject {
         val response = JSONObject(raw)
         if (!response.optBoolean("success")) {
-            // A cancelled server test returns the transport code "canceled"; a cancelled asset preparation maps to fetch_cancelled.
-            val code = response.string("error").let {
-                if (it == "canceled") if (method == "ping") "probe_cancelled" else "fetch_cancelled" else it
-            }
-            if (code == "missing_geodata") {
-                val missing = response.optJSONObject("data")?.strings("missing").orEmpty()
-                if (missing.isNotEmpty()) throw AppFailure("missing_geodata:" + missing.joinToString(","))
-            }
-            throw AppFailure(if (code in passedThrough) code else when(method) {
-                "importClientProfiles", "normalizeClientInput" -> "unsupported_profile"
-                "runXrayFromJson" -> "connection_failed"
-                "ping" -> "ping_failed"
-                "openCatalogBackup", "sealCatalogBackup", "validateCatalogBackup" -> "invalid_backup"
-                "diagnostics" -> "recording_failed"
-                else -> "operation_failed"
-            })
+            throw mapNativeFailure(method, response.string("error"), response.optJSONObject("data"))
         }
         return response.optJSONObject("data") ?: JSONObject()
     }
@@ -107,6 +131,39 @@ object Native {
 
     fun call(method: String, payload: JSONObject = JSONObject()): JSONObject =
         decode(method, LibXray.invoke(obj("apiVersion" to 1, "method" to method, "payload" to payload).toString()))
+
+    fun activeCoreSessionId(): String = LibXray.activeCoreSessionID()
+
+    fun socketPathGeneration(): Long = LibXray.socketPathGeneration()
+
+    fun policyCapabilities(): JSONObject = call("policyCapabilities")
+
+    fun readPolicyGroups(): JSONObject = call("readPolicyGroups")
+
+    fun selectPolicyMember(request: JSONObject): JSONObject = call("selectPolicyMember", request)
+
+    fun reloadRouting(configUtf8: String) {
+        try { LibXray.reloadRouting(configUtf8) }
+        catch (error: Exception) { throw mapNativeFailure("reloadRouting", error.message.orEmpty()) }
+    }
+
+    fun reloadRoutingWithPolicy(configUtf8: String, manifest: JSONObject, session: String, expectedRevision: Long): JSONObject =
+        call("reloadRoutingWithPolicy", obj(
+            "configJSON" to configUtf8,
+            "policyManifest" to manifest,
+            "session" to session,
+            "expectedRevision" to expectedRevision,
+        ))
+
+    fun checkPolicyGroup(session: String, expectedRevision: Long, groupSlot: Int): JSONObject = try {
+        JSONObject(LibXray.checkPolicyGroup(session, expectedRevision, groupSlot.toLong()))
+    } catch (error: Exception) {
+        throw mapNativeFailure("checkPolicyGroup", error.message.orEmpty())
+    }
+
+    fun reserveProbeStart(request: JSONObject): JSONObject = call("reserveProbeStart", request)
+
+    fun releaseProbeStart(request: JSONObject): JSONObject = call("releaseProbeStart", request)
 
     fun cancellable(method: String, payload: JSONObject): JSONObject {
         val kind = if (method == "ping") "Probe" else "Fetch"

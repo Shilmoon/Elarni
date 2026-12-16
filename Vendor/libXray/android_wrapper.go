@@ -3,7 +3,9 @@
 package libXray
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"syscall"
 
@@ -135,6 +137,100 @@ func SetCoreListener(listener CoreListener) {
 		return
 	}
 	xray.SetCoreListener(listener.OnCoreChanged)
+}
+
+// PolicyListener -> implemented by the app to hear that installed policy group state changed
+// independently of CoreListener / global Recovery.
+type PolicyListener interface {
+	OnPolicyChanged()
+}
+
+// SetPolicyListener -> tells the app when installed policy group state changed (xray.SetPolicyListener).
+// Pass nil to unregister.
+func SetPolicyListener(listener PolicyListener) {
+	if listener == nil {
+		xray.SetPolicyListener(nil)
+		return
+	}
+	xray.SetPolicyListener(listener.OnPolicyChanged)
+}
+
+// ActiveCoreSessionID returns the running core's session identifier, or empty when stopped.
+func ActiveCoreSessionID() string { return xray.ActiveCoreSessionID() }
+
+// SocketPathGeneration returns the monotonic physical network path generation counter.
+func SocketPathGeneration() int64 { return int64(xinternet.PathGeneration()) }
+
+// ReloadRouting reloads routing rules and outbounds for a legacy non-policy session.
+// Policy-managed sessions and configs with policy markers fail closed.
+func ReloadRouting(configJSON string) error { return xray.ReloadRouting(configJSON) }
+
+// ReloadRoutingWithPolicy atomically reloads routing rules, outbounds, and the paired
+// PolicyManifest for the active policy session, returning the updated PolicyGroupsSnapshot JSON.
+func ReloadRoutingWithPolicy(configJSON, manifestJSON, session string, expectedRevision int64) (string, error) {
+	if expectedRevision < 0 {
+		return "", fmt.Errorf("%w: expectedRevision must be non-negative", xray.ErrPolicyInvalid)
+	}
+	if len(manifestJSON) > xray.MaxPolicyManifestBytes {
+		return "", fmt.Errorf("%w: %w: manifest exceeds %d bytes", xray.ErrPolicyInvalid, xray.ErrPolicyManifestOversized, xray.MaxPolicyManifestBytes)
+	}
+	snap, err := xray.ReloadRoutingWithPolicy(configJSON, json.RawMessage(manifestJSON), session, uint64(expectedRevision))
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(&snap)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// CheckPolicyGroup requests a coalesced check of one installed fallback or url-test
+// policy group for the expected session and revision. No caller-supplied URL is accepted.
+func CheckPolicyGroup(session string, expectedRevision int64, groupSlot int) (string, error) {
+	if session == "" {
+		return "", fmt.Errorf("%w: invalid session", xray.ErrPolicyInvalid)
+	}
+	if expectedRevision < 0 {
+		return "", fmt.Errorf("%w: expectedRevision must be non-negative", xray.ErrPolicyInvalid)
+	}
+	snap, err := xray.ReadPolicyGroups()
+	if err != nil {
+		return "", err
+	}
+	if snap.Session != session {
+		return "", fmt.Errorf("%w: active policy session does not match", xray.ErrPolicySessionChanged)
+	}
+	if snap.Revision != uint64(expectedRevision) {
+		return "", fmt.Errorf("%w: manifest revision mismatch", xray.ErrPolicyRevisionConflict)
+	}
+	if groupSlot < 0 || groupSlot >= len(snap.Groups) {
+		return "", fmt.Errorf("%w: group slot %d out of bounds", xray.ErrPolicyInvalid, groupSlot)
+	}
+	switch snap.Groups[groupSlot].Strategy {
+	case xray.PolicyStrategyFallback:
+		if err := xray.CheckPolicyFallbackGroup(groupSlot); err != nil {
+			return "", err
+		}
+	case xray.PolicyStrategyURLTest:
+		if err := xray.CheckPolicyLatencyGroup(groupSlot); err != nil {
+			return "", err
+		}
+	default:
+		return "", fmt.Errorf("%w: group %d strategy %s does not support live checks", xray.ErrPolicyStrategyUnsupported, groupSlot, snap.Groups[groupSlot].Strategy)
+	}
+	updated, err := xray.ReadPolicyGroups()
+	if err != nil {
+		return "", err
+	}
+	if updated.Session != session {
+		return "", fmt.Errorf("%w: active policy session does not match", xray.ErrPolicySessionChanged)
+	}
+	raw, err := json.Marshal(&updated)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // SocketPathChanged reports that the default network moved: new sockets now

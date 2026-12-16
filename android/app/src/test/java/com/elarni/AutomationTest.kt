@@ -1144,4 +1144,106 @@ class AutomationTest {
         }
         assertTrue("Primary DNS matcher failure must propagate", threw)
     }
+
+    @Test fun endpointRecoveryBackoffScheduleCoalescingDozeNetworkMoveAndMembershipInvalidation() {
+        val backoff = EndpointRecoveryBackoff()
+        val m1 = EndpointRecoveryBackoff.Target("/outbounds/2/address", "shared.example", "elarni-policy-m1", "g:g1:m1", retryable = true)
+        val m2 = EndpointRecoveryBackoff.Target("/outbounds/3/address", "shared.example", "elarni-policy-m2", "g:g1:m2", retryable = true)
+        val blocked = EndpointRecoveryBackoff.Target("/outbounds/4/address", "blocked.example", "elarni-policy-m3", "g:g1:m3", retryable = false)
+
+        // Arm at t = 100 on a stable network: blocked target ignored; first retry due at +30 s.
+        backoff.arm("sess-1", networkGeneration = 7L, failedTargets = listOf(m1, m2, blocked), now = 100.0, online = true, doze = false)
+        assertEquals(setOf(m1.path, m2.path), backoff.pendingPaths)
+        assertEquals(130.0, backoff.nextRetryAt!!, 0.0)
+        assertFalse(backoff.due(129.9, online = true))
+        assertTrue(backoff.due(130.0, online = true))
+
+        // Quiet background tickWait wakes up specifically at nextRetryAt on a stable network (independent of network loss).
+        val quietWait = Repository.tickWait(
+            Repository.TickView(inFront = false, running = true, connection = "connected", due = listOf(backoff.nextRetryAt)),
+            time = 120.0,
+            start = 120.0,
+        )
+        assertEquals(10.0, quietWait, 0.01)
+
+        // Coalesces identical hostnames across multiple failed members into one host lookup and doubles delay to 300 s cap.
+        var t = 130.0
+        for (expectedNextDelay in listOf(60.0, 120.0, 240.0, 300.0, 300.0)) {
+            val attempt = backoff.begin(t, online = true)!!
+            assertEquals("Identical hosts must coalesce", listOf("shared.example"), attempt.hosts)
+            assertTrue(backoff.complete(attempt, listOf(m1, m2), now = t, online = true))
+            assertEquals(t + expectedNextDelay, backoff.nextRetryAt!!, 0.0)
+            t += expectedNextDelay
+        }
+
+        // Entering Doze cancels in-flight attempt and pauses timer; leaving Doze schedules immediate retry.
+        val preDoze = backoff.begin(t, online = true)!!
+        backoff.onDozeChanged(idle = true, now = t + 1.0, online = true)
+        assertNull("Doze pauses F3 retries", backoff.nextRetryAt)
+        assertFalse("Stale pre-Doze completion must be rejected", backoff.complete(preDoze, emptyList(), now = t + 2.0, online = true))
+        backoff.onDozeChanged(idle = false, now = t + 10.0, online = true)
+        assertEquals("Leaving Doze triggers immediate retry", t + 10.0, backoff.nextRetryAt!!, 0.0)
+
+        // Network move invalidates in-flight attempt and triggers immediate retry on the new path.
+        val oldPathAttempt = backoff.begin(t + 10.0, online = true)!!
+        backoff.onNetworkChanged(newNetworkGeneration = 8L, now = t + 11.0, online = true)
+        assertFalse("Obsolete network completion must be rejected", backoff.complete(oldPathAttempt, emptyList(), now = t + 12.0, online = true))
+        assertEquals(t + 11.0, backoff.nextRetryAt!!, 0.0)
+
+        // Membership removal drops removed member and rejects stale completions attempting resurrection.
+        val beforeEdit = backoff.begin(t + 11.0, online = true)!!
+        backoff.updateMembership("sess-1", activeMemberKeys = setOf("g:g1:m1"), failedTargets = listOf(m1), now = t + 12.0, online = true)
+        assertEquals(setOf(m1.path), backoff.pendingPaths)
+        assertFalse("Stale completion before membership edit must not apply", backoff.complete(beforeEdit, listOf(m1, m2), now = t + 13.0, online = true))
+        val afterEdit = backoff.begin(t + 42.0, online = true)!!
+        assertTrue(backoff.complete(afterEdit, listOf(m1, m2), now = t + 42.0, online = true))
+        assertEquals("Removed member m2 must never be resurrected", setOf(m1.path), backoff.pendingPaths)
+
+        // Full recovery clears pending state; session stop clears and invalidates in-flight work.
+        val finalAttempt = backoff.begin(t + 102.0, online = true)!!
+        assertTrue(backoff.complete(finalAttempt, emptyList(), now = t + 102.0, online = true))
+        assertFalse(backoff.hasPending)
+        assertNull(backoff.nextRetryAt)
+        backoff.arm("sess-2", 9L, listOf(m1), now = 500.0)
+        val stoppedAttempt = backoff.begin(530.0, online = true)!!
+        backoff.clear()
+        assertFalse("Completion after session stop must be rejected", backoff.complete(stoppedAttempt, emptyList(), now = 531.0, online = true))
+    }
+
+    @Test fun coreCandidatesPolicyModeUsesSameRoutesOrRoutesV2WithoutExplicitNulls() {
+        val nodeA = obj("id" to "a", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val nodeB = obj("id" to "b", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val nodeC = obj("id" to "c", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless")))))
+        val route1 = obj("id" to "r1", "enabled" to true, "geofileStatus" to "ready",
+            "profile" to obj("RouteOrder" to "block-proxy-direct"),
+            "policy" to obj("version" to 1, "rules" to JSONArray()),
+            "routeModel" to obj("rules" to JSONArray()))
+        val route2 = obj("id" to "r2", "enabled" to true, "geofileStatus" to "ready",
+            "profile" to obj("RouteOrder" to "block-proxy-direct"),
+            "policy" to obj("version" to 1, "rules" to JSONArray()),
+            "routeModel" to obj("rules" to JSONArray()))
+        val sources = listOf(
+            obj("id" to "s1", "nodes" to JSONArray(listOf(nodeA, nodeB))),
+            obj("id" to "s2", "nodes" to JSONArray(listOf(nodeC))),
+        )
+        val candidates = Automation.coreCandidates(
+            sources = sources,
+            routes = listOf(route1, route2),
+            assignments = obj("s1" to "r1", "s2" to "r2"),
+            settings = obj("profilePreferredIP" to "inherit"),
+            selected = "a",
+            backups = listOf("b", "c"),
+            policyMode = true,
+            resolvePolicyRoute = { r -> obj("version" to 2, "rules" to JSONArray(), "fallbackAction" to "proxy", "domainStrategy" to "AsIs", "tagMarker" to r.getString("id")) },
+        )
+        assertEquals(2, candidates.size)
+        // Backup b shares primary's route r1 -> sameRoutes: true, neither routes nor routesV2.
+        assertTrue(candidates[0].optBoolean("sameRoutes"))
+        assertFalse(candidates[0].has("routes"))
+        assertFalse(candidates[0].has("routesV2"))
+        // Backup c has distinct policy route r2 -> routesV2, not routes or sameRoutes.
+        assertFalse(candidates[1].optBoolean("sameRoutes"))
+        assertFalse(candidates[1].has("routes"))
+        assertEquals("r2", candidates[1].getJSONObject("routesV2").getString("tagMarker"))
+    }
 }

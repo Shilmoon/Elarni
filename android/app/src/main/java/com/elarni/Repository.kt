@@ -96,6 +96,8 @@ data class AppState(
     val runningCatalogRevision: Long = 0L,
     /** Latest committed catalog v2 revision waiting for the next connect/repair. */
     val pendingCatalogRevision: Long = 0L,
+    /** Tag- and secret-free runtime status of installed policy groups for the active core session. */
+    val policyGroupsSnapshot: JSONObject? = null,
 ) {
     /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]. */
     val trafficState get() = if (liveness != "noTraffic" && stalled) "stalled" else liveness
@@ -477,7 +479,8 @@ class Repository(private val app: ElarniApplication) {
             connection: String,
             trafficState: String?,
             privateDnsHost: String?,
-        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost).joinToString("\u0000")
+            policySequence: Long = -1L,
+        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost, policySequence).joinToString("\u0000")
 
         /** Runs a routing profile's managed domain list refresh (when [hasManaged] and not yet completed) followed by geofile
          *  refresh. Returns a [RoutingRefreshPause] if either step requires approval so resuming continues cleanly. */
@@ -678,7 +681,8 @@ class Repository(private val app: ElarniApplication) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
         val signature = publishSignature(loading, edits, approval?.warning, automation.status, automation.whitelist,
-            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost)
+            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost,
+            mutable.value.policyGroupsSnapshot?.optLong("policySequence", -1L) ?: -1L)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
@@ -717,7 +721,8 @@ class Repository(private val app: ElarniApplication) {
             mutable.update {
                 val base = if (keepsUnresolvedNotice(value)) it else clearedPerAppTargetUnresolved(it)
                 base.copy(connection = value, liveness = base.liveness.takeIf { kept }, noTrafficSince = base.noTrafficSince.takeIf { kept }, rate = base.rate.takeIf { kept },
-                    stalled = base.stalled && kept, usingPreviousConfig = base.usingPreviousConfig && value == "connected")
+                    stalled = base.stalled && kept, usingPreviousConfig = base.usingPreviousConfig && value == "connected",
+                    policyGroupsSnapshot = if (value == "connected") engine.policyGroupsSnapshot?.copy() else null)
             }
         }
         publish()
@@ -733,6 +738,19 @@ class Repository(private val app: ElarniApplication) {
      *  changed, the app or the screen came on. It decides nothing itself: the tick reads everything again. Safe from any
      *  thread. */
     fun wake() { tickWakes.trySend(Unit); trafficWakes.trySend(Unit) }
+    /** Notified by Go's independent `PolicyListener`: refreshes `policyGroupsSnapshot` off the UI thread without
+     *  touching global Recovery (`followCore` / `selectedNodeId` / `livenessCheck`). */
+    fun policyChanged() {
+        scope.launch {
+            ready.await()
+            mutex.withLock {
+                if (!engine.running || !engine.isPolicySession) return@withLock
+                val snap = runCatching { engine.readPolicyGroups() }.getOrNull() ?: return@withLock
+                mutable.update { it.copy(policyGroupsSnapshot = snap.copy()) }
+                publish()
+            }
+        }
+    }
     /** Waits until the next [tick] is due (at most [maxWaitMs] ms) or [wake] ends the wait. */
     suspend fun awaitTick(maxWaitMs: Long = Long.MAX_VALUE) {
         val wait = tickWaitMs(tickPause, maxWaitMs)
@@ -752,7 +770,8 @@ class Repository(private val app: ElarniApplication) {
             else -> listOf(
                 if (failover && wantsRecovery() && !automation.sleeping) automation.healthAt ?: time else null,
                 if (livenessCheck.at == null || !failover) livenessCheck.at?.plus(Automation.livenessInterval) ?: time else null,
-                if (TransferCheck.targets.length() > 0 && !coreSelects) transfer.dueAt else null)
+                if (TransferCheck.targets.length() > 0 && !coreSelects) transfer.dueAt else null,
+                engine.nextEndpointRecoveryAt())
         }
         return tickWait(TickView(inFront, engine.running, state.connection, pending = waiting != null || moveCheck != null || wakeResuming,
             troubled = state.liveness == "noTraffic" || state.stalled || transfer.busy || automation.failures > 0 || automation.retryAt != null,
@@ -1065,7 +1084,7 @@ class Repository(private val app: ElarniApplication) {
             if (route.string("assetRevision").isEmpty() || value.assetsStale(route.getString("id"))) { assets.prepare(value, route.getString("id")); edits++ }
         }
         check(generation)
-        engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }) { check(generation) }
+        engine.start(value, keepTunnel, answers, decided = { decision?.check(); beforeStop() }, networkGeneration = watch.generation) { check(generation) }
         resetSleepClock(running = true)
         if (engine.service?.splitsApps == true) clearError("per_app_lockdown_on")
         if (engine.perAppTargetUnresolved) reportPerAppTargetUnresolved()
@@ -1133,6 +1152,9 @@ class Repository(private val app: ElarniApplication) {
         // with the core already down: paused for sleep, or failed and waiting for recovery. A later selection connects nothing.
         val intentEnds = refresh && !preserveLive && before.selected.isNotEmpty() && candidate.selected.isEmpty()
         if (intentEnds) candidate.data.put("connectionIntent", false)
+        val canTryLiveReload = runtimeChanged && candidate.selected.isNotEmpty() && decision == null &&
+            before.selected == candidate.selected && runtimeSettings(before) == runtimeSettings(candidate) &&
+            coreInputs(before) == coreInputs(candidate) && !coreLeft() && heldAssets(before) == heldAssets(candidate)
         val stageJournal = runtimeChanged || kind != PolicyRouting.TransactionKind.MUTATION || candidate.isV2 || before.isV2
         var started = false
         commitStagedTransaction(
@@ -1141,6 +1163,15 @@ class Repository(private val app: ElarniApplication) {
             stage = { persist(before, candidate, kind, sourceId) },
             applyRuntime = {
                 if (candidate.selected.isEmpty()) { state("connecting"); engine.stop(); candidate.data.put("connectionIntent", false) }
+                else if (canTryLiveReload) {
+                    val reloaded = try {
+                        engine.reloadRouting(candidate) { check(generation) }
+                        true
+                    } catch (error: AppFailure) {
+                        if (error.code == "restart_needed") false else throw error
+                    }
+                    if (!reloaded) { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp); started = true }
+                }
                 else if (decision != null) { start(candidate, generation, requireListedApp = requireListedApp, decision = decision, beforeStop = { state("connecting") }); started = true }
                 else { state("connecting"); start(candidate, generation, requireListedApp = requireListedApp); started = true }
             },
@@ -1317,6 +1348,70 @@ class Repository(private val app: ElarniApplication) {
             "deviceID" -> return obj("deviceId" to catalog.deviceID(id))
             "shareLinks" -> return catalog.shareLinks(args.strings("ids"))
             "policyCapabilities" -> return PolicyRouting.queryCapabilities().toJson()
+            "readPolicyGroups" -> {
+                val snap = engine.readPolicyGroups()
+                mutable.update { it.copy(policyGroupsSnapshot = snap.copy()) }
+                return snap
+            }
+            "checkPolicyGroup" -> {
+                if (args.has("url") || args.has("target")) throw AppFailure("invalid_input")
+                val groupId = args.string("groupId").ifEmpty { id }
+                if (groupId.isEmpty()) throw AppFailure("invalid_input")
+                val expectedSession = args.string("session").takeIf(String::isNotEmpty)
+                val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
+                val snap = engine.checkPolicyGroup(groupId, expectedSession, expectedRev)
+                mutable.update { it.copy(policyGroupsSnapshot = snap.copy()) }
+                return snap
+            }
+            "readConnections" -> return engine.readConnections(args.optLong("epoch", 0L), args.optLong("after", 0L))
+            "selectPolicyMember" -> {
+                val groupId = args.string("groupId").ifEmpty { id }
+                val memberId = args.string("memberId")
+                if (groupId.isEmpty() || memberId.isEmpty()) throw AppFailure("invalid_input")
+                val existingGroup = catalog.policyGroup(groupId)
+                if (existingGroup.string("strategy") != "select") throw AppFailure(PolicyRouting.ERR_STRATEGY_UNSUPPORTED)
+                if (existingGroup.objects("members").none { it.string("id") == memberId }) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
+                val previousMemberId = existingGroup.string("selectedMemberId")
+                if (engine.running && engine.isPolicySession) {
+                    val requestId = args.string("requestId").ifEmpty { newId() }
+                    val expectedSession = args.string("session").takeIf(String::isNotEmpty)
+                    val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
+                    val expectedGen = if (args.has("expectedGroupGeneration") && !args.isNull("expectedGroupGeneration")) args.getLong("expectedGroupGeneration") else null
+                    // Live selection switches the core's balancer directly without recreating VPN TUN or restarting Xray.
+                    val snap = engine.selectPolicyMember(groupId, memberId, requestId, expectedSession, expectedRev, expectedGen)
+                    val nextCatalog = catalog.copy()
+                    nextCatalog.ensureV2()
+                    nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
+                    nextCatalog.data.put("revision", maxOf(catalog.revision + 1L, nextCatalog.revision))
+                    nextCatalog.validate()
+                    try {
+                        persist(nextCatalog)
+                    } catch (persistErr: Exception) {
+                        // Generation-guarded compensation if catalog persistence fails; never clobbers a newer selection.
+                        if (previousMemberId.isNotEmpty() && previousMemberId != memberId) {
+                            val newGen = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.optLong("generation", -1L)?.takeIf { it >= 0L }
+                            runCatching {
+                                engine.selectPolicyMember(groupId, previousMemberId, newId(), snap.string("session"), snap.optLong("revision"), newGen)
+                            }
+                        }
+                        throw persistErr
+                    }
+                    catalog = nextCatalog; revision++
+                    val health = PolicyRouting.summarizePolicyHealth(nextCatalog)
+                    mutable.update { it.copy(
+                        policyGroupsSnapshot = snap.copy(),
+                        policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
+                        runningCatalogRevision = nextCatalog.revision,
+                        pendingCatalogRevision = nextCatalog.revision,
+                    ) }
+                    publish()
+                    return obj("snapshot" to snap, "persisted" to true)
+                }
+                val candidate = catalog.copy()
+                candidate.ensureV2()
+                candidate.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
+                return apply(candidate, generation)
+            }
             "routingPolicyImpact" -> return PolicyRouting.routingPolicyImpact(catalog, args.getJSONObject("mutation"), uid = ::appUid)
             "exportRouting" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = true)
             "exportRoutingProfile" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = false)
@@ -1780,6 +1875,7 @@ class Repository(private val app: ElarniApplication) {
         // Stalls, liveness failures and checks still running on the old path of the core's sockets say nothing about this
         // one; a standby network that came or went leaves them.
         followPath()
+        engine.onEndpointRecoveryNetworkChanged(watch.generation, Automation.clock(), available)
         moveCheck?.let { moved(it, physical) }
         // A start waiting for the network tries now rather than after its delay.
         if (waiting != null && available) startRetry.networkAvailable(Automation.clock())
@@ -2008,12 +2104,33 @@ class Repository(private val app: ElarniApplication) {
         ready.await()
         var notifyPath = false
         mutex.withLock {
+            if (engine.running) {
+                engine.onEndpointRecoveryDozeChanged(idle, Automation.clock(), automation.online)
+            }
             if (catalog.settings.optBoolean("disconnectOnSleep") || !engine.running) return@withLock
             notifyPath = synchronized(sleepClock) {
                 if (idle) { sleepClock.noteDozeEnter(atMs); false } else sleepClock.noteDozeExit(atMs)
             }
         }
         if (notifyPath) LibXray.socketPathChanged()
+    }
+    /** Runs one non-blocking F3 background endpoint recovery lookup wave on a stable network (independent of network loss). */
+    private fun triggerEndpointRecovery(time: Double, generation: Long) {
+        val attempt = engine.beginEndpointRecovery(time, automation.online) ?: return
+        val lookups = engine.lookUp(attempt.hosts)
+        scope.launch {
+            val answers = lookups.await()
+            mutex.withLock {
+                if (generation != epoch.get() || stopRequested.get() || !engine.running) return@withLock
+                val outcome = runCatching {
+                    engine.finishEndpointRecovery(attempt, answers, Automation.clock(), automation.online) { check(generation) }
+                }.getOrDefault(Engine.RecoveryOutcome.STALE)
+                if (outcome == Engine.RecoveryOutcome.RECOVERED) {
+                    mutable.update { it.copy(policyGroupsSnapshot = engine.policyGroupsSnapshot?.copy()) }
+                    publish()
+                }
+            }
+        }
     }
     suspend fun boot() {
         ready.await()
@@ -2116,6 +2233,9 @@ class Repository(private val app: ElarniApplication) {
                 // About 100 KB, so none starts in a tick that probed.
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
                     transferCheck(time, start = !probed && automation.online && !coreSelects)
+                // F3 stable-network recovery for failed policy/backup endpoints (runs independently of network loss).
+                if (engine.running && mutable.value.connection == "connected" && automation.online && !automation.sleeping)
+                    triggerEndpointRecovery(time, generation)
             }
             val recovery = wantsRecovery()
             if (shouldTickRecovery(automation.intent, automation.sleeping, recovery, mutable.value.connection, wakeResuming)) {
