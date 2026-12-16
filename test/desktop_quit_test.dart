@@ -19,6 +19,7 @@ import 'package:elarni/main.dart'
 import 'package:elarni/system_proxy.dart';
 
 import 'support/routing_explain_fixture.dart';
+import 'support/subscription_domain.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -496,7 +497,22 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
-        domainSync: RoutePlanFixture.shared.domain,
+        domainSync: (operation, payload) {
+          if (operation == 'routePlan') {
+            return RoutePlanFixture.shared.domain(operation, payload);
+          }
+          if (operation == 'perAppRouting') {
+            return {
+              'schemaVersion': 1,
+              'ok': true,
+              'ownPortRules': const <String>[],
+              'cleanedMode': payload['mode'],
+              'cleanedProcesses': payload['processes'],
+              'cleanedTargets': payload['targets'],
+            };
+          }
+          return settingsPlanDomain(operation, payload);
+        },
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {'configUtf8': jsonEncode(compiledConfig)};
@@ -1084,6 +1100,22 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
+        domainSync: (operation, payload) {
+          if (operation == 'settingsPlan') {
+            return settingsPlanDomain(operation, payload);
+          }
+          if (operation == 'perAppRouting') {
+            return {
+              'schemaVersion': 1,
+              'ok': true,
+              'ownPortRules': const <String>[],
+              'cleanedMode': payload['mode'],
+              'cleanedProcesses': payload['processes'],
+              'cleanedTargets': payload['targets'],
+            };
+          }
+          throw StateError('unexpected sync domain op: $operation');
+        },
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {

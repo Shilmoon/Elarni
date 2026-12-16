@@ -899,7 +899,22 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                     TextButton({ if (loadProfile(profile)) closeTools() }, enabled = !busy) { Text(tr(R.string.load_into_draft)) }
                     TextButton({ activity.pick("perApp") }, enabled = !busy, modifier = Modifier.testTag("per-app-load-file")) { Text(tr(R.string.load_from_file)) }
                 }
-                TextButton({ activity.save(Settings.perAppExport(mode, packages, JSONObject(targets.filterKeys { it in packages })), "elarni-android-apps.json") }, enabled = !busy) { Text(tr(R.string.export_draft_profile)) }
+                TextButton({
+                    when (val result = PerAppList.exportDraft(mode, packages, targets, activity.packageName)) {
+                        is PerAppList.DraftExport.Ready -> {
+                            error = null
+                            activity.save(result.json, "elarni-android-apps.json")
+                        }
+                        is PerAppList.DraftExport.Refused -> {
+                            error = when (val problem = result.problem) {
+                                is PerAppList.NotAPackage -> tr(R.string.not_an_android_package_name, problem.entry.let { if (it.length > 80) it.take(80) + "…" else it })
+                                PerAppList.OwnApp -> tr(R.string.elarni_itself_cannot_be_listed, activity.packageName)
+                                PerAppList.TooMany -> tr(R.string.up_to_256_apps_can_be_listed)
+                                null -> tr(if (result.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
+                            }
+                        }
+                    }
+                }, enabled = !busy) { Text(tr(R.string.export_draft_profile)) }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }

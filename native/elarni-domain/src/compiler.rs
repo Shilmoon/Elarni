@@ -610,35 +610,39 @@ pub(crate) fn apply_tls_fingerprint(outbound: &mut Value, runtime: &RuntimeOptio
     }
 }
 
+/// Validates an ASCII single number or `low-high` fragmentation range within `min..=max`
+/// and at most 11 bytes (`"65535-65535"`). Shared by `compiler.rs` and `settings.rs`.
+pub(crate) fn valid_fragment_range(value: &str, min: u16, max: u16) -> bool {
+    if value.len() > 11 {
+        return false;
+    }
+    let parts: Vec<_> = value.split('-').collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match (
+        parts[0].parse::<u16>(),
+        parts[parts.len() - 1].parse::<u16>(),
+    ) {
+        (Ok(low), Ok(high)) => low >= min && low <= high && high <= max,
+        _ => false,
+    }
+}
+
 pub(crate) fn apply_outbound_runtime(
     proxy_outbound: &mut Value,
     runtime: &RuntimeOptions,
     fragment_tag: &str,
 ) -> Result<Option<Value>, CompileError> {
-    fn range(value: &str, min: u16, max: u16) -> bool {
-        if value.len() > 11 {
-            return false;
-        }
-        let parts: Vec<_> = value.split('-').collect();
-        if parts.is_empty()
-            || parts.len() > 2
-            || parts
-                .iter()
-                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        match (
-            parts[0].parse::<u16>(),
-            parts[parts.len() - 1].parse::<u16>(),
-        ) {
-            (Ok(low), Ok(high)) => low >= min && low <= high && high <= max,
-            _ => false,
-        }
-    }
-    if (runtime.fragment_packets != "tlshello" && !range(&runtime.fragment_packets, 1, 65535))
-        || !range(&runtime.fragment_length, 1, 65535)
-        || !range(&runtime.fragment_interval, 0, 1000)
+    if (runtime.fragment_packets != "tlshello"
+        && !valid_fragment_range(&runtime.fragment_packets, 1, 65535))
+        || !valid_fragment_range(&runtime.fragment_length, 1, 65535)
+        || !valid_fragment_range(&runtime.fragment_interval, 0, 1000)
     {
         return Err(CompileError::InvalidFragmentation);
     }
@@ -1404,39 +1408,21 @@ pub(crate) fn block_tun_own_subnets(
 
 /// A per-app proxy target: SOCKS5 or HTTP on this device, without credentials.
 fn per_app_proxy_outbound(text: &str, config: &Value) -> Result<Value, CompileError> {
-    let url = url::Url::parse(text).map_err(|_| CompileError::InvalidRoute)?;
-    let protocol = match url.scheme() {
-        "socks" | "socks5" => "socks",
-        "http" => "http",
-        _ => return Err(CompileError::InvalidRoute),
-    };
-    // socks:// hosts are opaque to the URL parser, so it never reads them as IPs.
-    let host = match url.host_str().map(|host| host.trim_matches(['[', ']'])) {
-        Some(host) if host.eq_ignore_ascii_case("localhost") => "127.0.0.1".to_owned(),
-        Some(host) => host
-            .parse::<IpAddr>()
-            .ok()
-            .filter(IpAddr::is_loopback)
-            .ok_or(CompileError::InvalidRoute)?
-            .to_string(),
-        None => return Err(CompileError::InvalidRoute),
-    };
-    let port = url
-        .port_or_known_default()
-        .filter(|port| *port != 0)
-        .ok_or(CompileError::InvalidRoute)?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-        // One of this config's own listeners would loop.
-        || config["inbounds"].as_array().into_iter().flatten()
-            .any(|inbound| inbound["port"].as_u64() == Some(u64::from(port)))
+    let parsed =
+        crate::per_app::parse_per_app_proxy(text).map_err(|_| CompileError::InvalidRoute)?;
+    // One of this config's own listeners would loop.
+    if config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|inbound| inbound["port"].as_u64() == Some(u64::from(parsed.port)))
     {
         return Err(CompileError::InvalidRoute);
     }
-    Ok(json!({"protocol": protocol, "settings": {"servers": [{"address": host, "port": port}]}}))
+    Ok(json!({
+        "protocol": parsed.protocol,
+        "settings": {"servers": [{"address": parsed.host, "port": parsed.port}]}
+    }))
 }
 
 /// A per-app server target: a node's outbound, or its profile's first one.
@@ -1588,19 +1574,11 @@ pub(crate) fn apply_per_app_routing_on(
     windows: bool,
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
-    if runtime.per_app_processes.len() > 256
-        || runtime.per_app_processes.iter().any(|name| {
-            name.is_empty()
-                || name.len() > 1024
-                || name.trim() != name
-                || name.chars().any(char::is_control)
-                // "children:" wraps one rule of a program.
-                || name.strip_prefix("children:").is_some_and(|inner| {
-                    inner.is_empty() || inner == "-1" || inner.starts_with("children:")
-                })
-                // "exact:" names a path.
-                || name.strip_prefix("children:").unwrap_or(name) == "exact:"
-        })
+    if runtime.per_app_processes.len() > crate::per_app::MAX_PER_APP_RULES
+        || runtime
+            .per_app_processes
+            .iter()
+            .any(|name| !crate::per_app::valid_per_app_process(name))
     {
         return Err(CompileError::InvalidRoute);
     }

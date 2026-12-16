@@ -65,31 +65,53 @@ object PerAppList {
     /** The longest profile [profile] reads, in UTF-8 bytes, as on desktop. An export of [LIMIT] apps of 1024 bytes, each
      *  with a target, passes 512 KB. */
     const val PROFILE_BYTES = 2 * 1024 * 1024
-    private val packageName = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
     sealed interface Problem
     data class NotAPackage(val entry: String) : Problem
     /** Elarni routes none of its own traffic by app: the VPN always leaves it out. */
     data object OwnApp : Problem
     data object TooMany : Problem
-    /** Why [packages] cannot be the list: its first entry that is no package name or is [self], else more than [LIMIT] entries; null when it can. */
-    fun problem(packages: List<String>, self: String): Problem? {
-        packages.firstOrNull { it == self || it.toByteArray().size > 1024 || !packageName.matches(it) }?.let { return if (it == self) OwnApp else NotAPackage(it) }
-        return if (packages.size > LIMIT) TooMany else null
+    private fun domainCall(domain: (String, JSONObject) -> JSONObject, payload: JSONObject): JSONObject {
+        val reply = domain("perAppRouting", payload)
+        if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_per_app")
+        return reply
     }
-    /**
-     * A stored list as normalization keeps it, before [problem] checks it: each package once, where it was first listed,
-     * and without [self], whose target goes with it. A package listed twice gave the editor two rows with one key. A list
-     * of Elarni alone, which earlier versions stored, leaves an active mode with no app: per-app routing turns off rather
-     * than the settings, and with them every server, failing to load.
-     */
-    fun clean(settings: JSONObject, self: String) {
-        val listed = settings.strings("perAppProcesses")
-        val kept = listed.distinct().filter { it != self }
-        settings.put("perAppProcesses", JSONArray(kept))
-        if (kept.isEmpty() && listed.isNotEmpty() && settings.opt("perAppMode") in listOf("bypass", "proxyOnly")) settings.put("perAppMode", "off")
-        (settings.opt("perAppTargets") as? JSONObject)?.let { targets ->
-            settings.put("perAppTargets", JSONObject().apply { targets.keys().forEach { if (it != self) put(it, targets.get(it)) } })
+    /** Why [packages] cannot be the list: its first entry that is no package name or is [self], else more than [LIMIT] entries; null when it can. */
+    fun problem(packages: List<String>, self: String, domain: (String, JSONObject) -> JSONObject = Native::domain): Problem? {
+        val reply = domainCall(domain, obj(
+            "op" to "validateSettings",
+            "platform" to "android",
+            "mode" to "off",
+            "processes" to JSONArray(packages),
+            "targets" to JSONObject(),
+            "xrayTunEnabled" to true,
+            "selfPackage" to self,
+            "clean" to false,
+        ))
+        if (reply.optBoolean("ok")) return null
+        return when (reply.optString("cause")) {
+            "ownApp" -> OwnApp
+            "count" -> TooMany
+            else -> NotAPackage(reply.optString("rule"))
         }
+    }
+    /** Outcome of preparing a draft profile for export without throwing from UI handlers. */
+    sealed interface DraftExport {
+        data class Ready(val json: String) : DraftExport
+        data class Refused(val problem: Problem?, val code: String?) : DraftExport
+    }
+    /** Validates and encodes a draft profile for export; never throws [AppFailure] to callers. */
+    fun exportDraft(
+        mode: String,
+        packages: List<String>,
+        targets: Map<String, String>,
+        self: String,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): DraftExport = try {
+        problem(packages, self, domain)?.let { return DraftExport.Refused(it, null) }
+        val filtered = JSONObject(targets.filterKeys { it in packages })
+        DraftExport.Ready(encodeProfile(mode, packages, filtered, allowEmpty = true, domain = domain))
+    } catch (failure: AppFailure) {
+        DraftExport.Refused(null, failure.code)
     }
     /** Whether the app's [name] or [packageName] holds the search [query]; spaces around it do not count. */
     fun matches(name: String, packageName: String, query: String) = query.trim().let { name.contains(it, true) || packageName.contains(it, true) }
@@ -141,18 +163,23 @@ object PerAppList {
     enum class ProxyProblem { Scheme, NotOnDevice, NoPort, NotOnlyAddress, OwnPort }
     /** Why [text] cannot be an app's proxy target beside [settings]' listeners, or null. The core takes SOCKS5 or HTTP on this
      *  device without a login, on a port that is not Elarni's own SOCKS or HTTP listener's. */
-    fun proxyProblem(text: String, settings: JSONObject, loopback: (String) -> Boolean): ProxyProblem? {
-        val uri = runCatching { java.net.URI(text.trim()) }.getOrNull()
-        val scheme = uri?.scheme?.lowercase()
-        if (uri == null || scheme !in setOf("socks", "socks5", "http")) return ProxyProblem.Scheme
-        val host = uri.host?.lowercase()?.removeSurrounding("[", "]")
-        if (host != "localhost" && !(host != null && loopback(host))) return ProxyProblem.NotOnDevice
-        // HTTP defaults to port 80; SOCKS has no default.
-        val port = if (uri.port == -1 && scheme == "http") 80 else uri.port
-        if (port !in 1..65535) return ProxyProblem.NoPort
-        if (uri.rawUserInfo != null || uri.rawPath !in setOf("", "/") || uri.rawQuery != null || uri.rawFragment != null) return ProxyProblem.NotOnlyAddress
-        if (port == settings.getInt("socksPort") || settings.getBoolean("httpInboundEnabled") && port == settings.getInt("httpPort")) return ProxyProblem.OwnPort
-        return null
+    fun proxyProblem(text: String, settings: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): ProxyProblem? {
+        val reply = domainCall(domain, obj(
+            "op" to "validateProxy",
+            "text" to text,
+            "socksPort" to settings.getInt("socksPort"),
+            "httpPort" to settings.getInt("httpPort"),
+            "httpInboundEnabled" to settings.getBoolean("httpInboundEnabled"),
+        ))
+        if (reply.optBoolean("ok")) return null
+        return when (reply.optString("problem")) {
+            "scheme" -> ProxyProblem.Scheme
+            "notLocal" -> ProxyProblem.NotOnDevice
+            "noPort" -> ProxyProblem.NoPort
+            "extra" -> ProxyProblem.NotOnlyAddress
+            "ownPort" -> ProxyProblem.OwnPort
+            else -> ProxyProblem.Scheme
+        }
     }
     /** A proxy target's host and port, as the editor and Recent connections show it. */
     fun proxyAddress(text: String) = runCatching { java.net.URI(text).rawAuthority }.getOrNull() ?: text
@@ -163,41 +190,36 @@ object PerAppList {
      * is not listed or of a bad form. A state the user reaches from the app says what it is, after any of those: more than
      * [LIMIT] apps, an active mode with System VPN off or with no app, an app's proxy on one of Elarni's own ports.
      */
-    fun refusal(settings: JSONObject, self: String, loopback: (String) -> Boolean): String? {
-        if (settings.opt("perAppMode") !is String) return "invalid_per_app"
+    fun refusal(settings: JSONObject, self: String, domain: (String, JSONObject) -> JSONObject = Native::domain): String? {
+        val mode = settings.opt("perAppMode") as? String ?: return "invalid_per_app"
         val input = settings.optJSONArray("perAppProcesses") ?: return "invalid_per_app"
         if ((0 until input.length()).any { input.get(it) !is String }) return "invalid_per_app"
-        // A stored list that repeats a package or names Elarni opens cleaned, and the next save stores it so.
-        clean(settings, self)
-        // Read after cleaning, which turns the mode off for a list of Elarni alone.
-        val mode = settings.getString("perAppMode")
-        val apps = settings.strings("perAppProcesses")
-        val problem = problem(apps, self)
-        if (mode !in listOf("off", "bypass", "proxyOnly") || problem != null && problem != TooMany) return "invalid_per_app"
-        // A listed app's own target: direct, routing, block, node:<server ID> or proxy:<URL>. Apps without one take the mode's.
         val targets = settings.opt("perAppTargets") as? JSONObject ?: return "invalid_per_app"
-        var ownPort = false
-        for (app in targets.keys()) {
-            val target = targets.get(app)
-            val valid = app in apps && when {
-                target == "direct" || target == "routing" || target == "block" -> true
-                target !is String -> false
-                target.startsWith("node:") -> target.length in 6..133
-                target.startsWith("proxy:") -> when (proxyProblem(target.substring(6), settings, loopback)) {
-                    null -> true
-                    ProxyProblem.OwnPort -> { ownPort = true; true }
-                    else -> false
-                }
-                else -> false
-            }
-            if (!valid) return "invalid_per_app"
-        }
-        return when {
-            problem == TooMany -> "per_app_too_many"
-            mode != "off" && !settings.getBoolean("xrayTunEnabled") -> "per_app_needs_vpn"
-            mode != "off" && apps.isEmpty() -> "per_app_needs_app"
-            ownPort -> "per_app_proxy_own_port"
-            else -> null
+        if (targets.keys().asSequence().any { targets.opt(it) !is String }) return "invalid_per_app"
+        val reply = domainCall(domain, obj(
+            "op" to "validateSettings",
+            "platform" to "android",
+            "mode" to mode,
+            "processes" to input,
+            "targets" to targets,
+            "xrayTunEnabled" to settings.getBoolean("xrayTunEnabled"),
+            "socksPort" to settings.getInt("socksPort"),
+            "httpPort" to settings.getInt("httpPort"),
+            "httpInboundEnabled" to settings.getBoolean("httpInboundEnabled"),
+            "selfPackage" to self,
+            "clean" to true,
+        ))
+        // A stored list that repeats a package or names Elarni opens cleaned, and the next save stores it so.
+        settings.put("perAppProcesses", reply.optJSONArray("cleanedProcesses") ?: JSONArray())
+        (reply.opt("cleanedMode") as? String)?.takeIf { it.isNotEmpty() }?.let { settings.put("perAppMode", it) }
+        settings.put("perAppTargets", reply.optJSONObject("cleanedTargets") ?: JSONObject())
+        if (reply.optBoolean("ok")) return null
+        return when (reply.optString("cause")) {
+            "count" -> "per_app_too_many"
+            "needsVpn" -> "per_app_needs_vpn"
+            "empty", "needsApp" -> "per_app_needs_app"
+            "ownPort" -> "per_app_proxy_own_port"
+            else -> "invalid_per_app"
         }
     }
     /**
@@ -205,21 +227,49 @@ object PerAppList {
      * will check them. Throws per_app_proxy_own_port when a target uses one of those ports and invalid_per_app for any other
      * refusal. System VPN off refuses no load: the profile goes into the editor's draft, whose Save says so.
      */
-    fun profile(text: String, settings: JSONObject, self: String, loopback: (String) -> Boolean): JSONObject {
+    fun profile(text: String, settings: JSONObject, self: String, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         if (text.toByteArray().size > PROFILE_BYTES) throw AppFailure("input_too_large")
-        val value = runCatching { JSONObject(text) }.getOrNull() ?: throw AppFailure("invalid_per_app")
-        val version = value.opt("version"); val targets = value.opt("targets")
-        if (value.length() != (if (version == 2) 6 else 5) || value.opt("format") != "elarni-per-app" || version !in listOf(1, 2) ||
-            value.opt("platform") != "android" || value.opt("mode") !is String || value.opt("processes") !is JSONArray ||
-            version == 2 && (targets !is JSONObject || targets.keys().asSequence().any { targets.opt(it).let { target -> target !is String || target.startsWith("node:") } })) throw AppFailure("invalid_per_app")
-        val loaded = JSONObject().put("perAppMode", value.get("mode")).put("perAppProcesses", value.get("processes")).put("perAppTargets", targets ?: JSONObject())
-            .put("xrayTunEnabled", true).put("socksPort", settings.getInt("socksPort")).put("httpPort", settings.getInt("httpPort"))
-            .put("httpInboundEnabled", settings.getBoolean("httpInboundEnabled"))
-        when (val code = refusal(loaded, self, loopback)) {
-            null -> return value
-            "per_app_proxy_own_port" -> throw AppFailure(code)
-            else -> throw AppFailure("invalid_per_app")
+        val reply = domainCall(domain, obj(
+            "op" to "decodeProfile",
+            "platform" to "android",
+            "text" to text,
+            "socksPort" to settings.getInt("socksPort"),
+            "httpPort" to settings.getInt("httpPort"),
+            "httpInboundEnabled" to settings.getBoolean("httpInboundEnabled"),
+            "selfPackage" to self,
+            "clean" to true,
+        ))
+        if (!reply.optBoolean("ok")) {
+            when (reply.optString("cause")) {
+                "tooLarge" -> throw AppFailure("input_too_large")
+                "ownPort" -> throw AppFailure("per_app_proxy_own_port")
+                else -> throw AppFailure("invalid_per_app")
+            }
         }
+        val version = reply.optInt("version", 1)
+        val decoded = obj(
+            "format" to "elarni-per-app",
+            "version" to version,
+            "platform" to reply.getString("platform"),
+            "mode" to reply.getString("mode"),
+            "processes" to reply.getJSONArray("processes"),
+        )
+        if (version == 2) decoded.put("targets", reply.optJSONObject("targets") ?: JSONObject())
+        return decoded
+    }
+    /** Encodes an Android per-app profile via Rust `perAppRouting`, stripping device-local `node:*` targets. */
+    fun encodeProfile(mode: String, processes: List<String>, targets: JSONObject, allowEmpty: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain): String {
+        val reply = domainCall(domain, obj(
+            "op" to "encodeProfile",
+            "platform" to "android",
+            "mode" to mode,
+            "processes" to JSONArray(processes),
+            "targets" to targets,
+            "allowEmpty" to allowEmpty,
+        ))
+        if (!reply.optBoolean("ok")) throw AppFailure("invalid_per_app")
+        return reply.getString("text")
     }
 
     /** A server an app's target can name, with its subscription's name and its protocol and address ([Catalog.endpoint]). */
@@ -363,14 +413,57 @@ object Settings {
         SettingField("probeExpectedStatus", tr(R.string.expected_http_status), 204, "Server tests"),
         SettingField("probeExpectedBody", tr(R.string.expected_response_body), "", "Server tests"),
     )
-    // The running core does not read these, so changing one keeps every connection.
-    private val preferenceKeys = setOf("theme", "accent", "sort", "favoritesFirst", "expiryReminders", "subscriptionAutoUpdateHours",
-        "onDemandEnabled", "disconnectOnSleep", "monitoringEnabled", "launchAtBoot", "logLevel", "updateFeedURL", "autoUpdate", "allowExternalControl",
-        "connectOnUntrustedWiFi", "trustedWiFiNetworks") + fields.filter { it.section == "Server tests" }.map { it.key }
-    fun runtime(value: JSONObject) = value.copy().apply {
-        preferenceKeys.forEach(::remove)
-        // A Custom DNS draft changes the tunnel only while it is chosen.
-        if (optString("profileDNSMode") != "custom") remove("customDNS")
+    private val portableKeys = setOf(
+        "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
+        "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
+        "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
+        "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
+        "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
+    )
+    private val localRuntimeKeys = setOf(
+        "xrayTunEnabled", "resolveServer", "bootstrapDNS", "recordDiagnostics",
+        "includeAllNetworks", "perAppMode", "perAppProcesses", "perAppTargets",
+    )
+    /** Extracts only the portable settings keys allowed to cross the Rust `settingsPlan` boundary. */
+    fun portablePayload(value: JSONObject): JSONObject = JSONObject().apply {
+        for (key in portableKeys) {
+            if (value.has(key)) put(key, value.get(key))
+        }
+    }
+    /** Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`. */
+    fun plan(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val reply = domain("settingsPlan", payload)
+        if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
+        return reply
+    }
+    fun portableDefaults(domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        plan(obj("op" to "defaults"), domain)
+    /** Builds Android defaults by merging Rust's shared portable defaults over [localDefaults]. */
+    fun buildDefaults(localDefaults: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        localDefaults.copy().merge(portableDefaults(domain))
+    fun runtimePlan(value: JSONObject, nodeIpPreference: String? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val request = obj("op" to "runtime", "platform" to "android", "settings" to portablePayload(value))
+        if (!nodeIpPreference.isNullOrEmpty()) request.put("nodeIpPreference", nodeIpPreference)
+        return plan(request, domain)
+    }
+    fun runtime(value: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        runtimePlan(value, domain = domain).getJSONObject("runtimeSettings").copy().apply {
+            for (key in localRuntimeKeys) {
+                if (value.has(key) && !value.isNull(key)) put(key, value.get(key))
+            }
+        }
+    fun validatePortable(value: JSONObject, hasCredentials: Boolean, initialLoad: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val reply = plan(obj("op" to "validate", "platform" to "android", "settings" to portablePayload(value),
+            "hasCredentials" to hasCredentials, "initialLoad" to initialLoad), domain)
+        if (reply.opt("ok") != true) {
+            val error = reply.string("error")
+            throw AppFailure(when (error) {
+                "inbound_credentials_required", "invalid_trusted_wifi" -> error
+                else -> "invalid_settings"
+            })
+        }
+        return reply.getJSONObject("normalized")
     }
     fun probeArgs(value: JSONObject, ids: List<String>) = obj("ids" to JSONArray(ids),
         "protocol" to value.string("probeMode", "proxy"), "timeout" to value.optInt("probeTimeout", 5),
@@ -384,70 +477,45 @@ object Settings {
         "mode" to "default", "expectedStatus" to 200, "expectedBody" to "", "trace" to true)
     // [fields] reads every title from resources; the 2 s tick needs only these, which never change.
     private val initials by lazy { fields.map { it.key to it.initial } }
-    fun defaults() = JSONObject().apply {
-        put("schemaVersion", 1)
-        initials.forEach { (key, value) -> put(key, value) }
-        put("perAppMode", "off"); put("perAppProcesses", JSONArray()); put("perAppTargets", JSONObject())
-        put("includedRoutes", JSONArray(listOf("0.0.0.0/0", "::/0")))
-        put("excludedRoutes", JSONArray())
-        put("trustedWiFiNetworks", JSONArray())
-        // The core still reads the flag; [DnsChoice] derives it from profileDNSMode.
-        put("useDNSFromJSON", true)
+    fun defaults(domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val local = JSONObject().apply {
+            put("schemaVersion", 1)
+            initials.forEach { (key, value) -> put(key, value) }
+            put("perAppMode", "off"); put("perAppProcesses", JSONArray()); put("perAppTargets", JSONObject())
+            put("trustedWiFiNetworks", JSONArray())
+        }
+        return buildDefaults(local, domain)
     }
-    fun normalize(
-        raw: JSONObject,
-        credentials: JSONObject?,
-        domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): JSONObject {
-        val value = defaults().merge(raw)
-        if (value.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
-        ProbeSettings.normalizeMode(value)
+    fun normalize(raw: JSONObject, credentials: JSONObject?, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val value = defaults(domain).merge(raw)
+        val normalized = validatePortable(value, hasCredentials = credentials != null, domain = domain)
+        value.merge(normalized)
+        if (!normalized.has("customDNS")) value.remove("customDNS")
         fields.forEach { field ->
             val item = value.get(field.key)
             if (field.initial is Boolean && item !is Boolean || field.initial is Int && item !is Int ||
                 field.initial is String && item !is String || field.choices.isNotEmpty() && item !in field.choices) throw AppFailure("invalid_settings")
         }
-        DnsChoice.derive(value)
-        // Custom DNS is saved only as the tunnel reads it, so a refused draft leaves the working settings as they are.
-        when (val custom = value.opt("customDNS")) {
-            null, JSONObject.NULL -> value.remove("customDNS")
-            is JSONObject -> value.put("customDNS", runCatching { domain("customDns", obj("customDns" to custom)).getJSONObject("customDns") }
-                .getOrElse { throw AppFailure("invalid_settings") })
-            else -> throw AppFailure("invalid_settings")
-        }
         fun range(key: String, lower: Int, upper: Int) {
             if (value.getInt(key) !in lower..upper) throw AppFailure("invalid_settings")
         }
-        range("socksPort", 1, 65535); range("httpPort", 1, 65535)
-        range("subscriptionAutoUpdateHours", 1, 168); range("idleTimeoutSeconds", 30, 3600)
-        range("tcpMaxConnections", 1, 4096); range("udpMaxConnections", 1, 4096)
-        ProbeSettings.validate(value)
-        if (value.getInt("socksPort") == value.getInt("httpPort") || (value.getInt("memoryLimitMB") != 0 && value.getInt("memoryLimitMB") !in 40..4096)) throw AppFailure("invalid_settings")
-        if (value.getBoolean("allowLAN") && !value.getBoolean("inboundAuthEnabled") || value.getBoolean("inboundAuthEnabled") && credentials == null) throw AppFailure("inbound_credentials_required")
-        fun validRange(text: String, min: Int, max: Int): Boolean {
-            if (!Regex("^[0-9]{1,5}(-[0-9]{1,5})?$").matches(text)) return false
-            val parts = text.split('-').map(String::toInt)
-            return parts.first() >= min && parts.first() <= parts.last() && parts.last() <= max
-        }
-        if (value.getString("fragmentPackets") != "tlshello" && !validRange(value.getString("fragmentPackets"), 1, 65535) ||
-            !validRange(value.getString("fragmentLength"), 1, 65535) || !validRange(value.getString("fragmentInterval"), 0, 1000)) throw AppFailure("invalid_settings")
+        range("probeTimeout", 1, 15); range("probeExpectedStatus", 200, 299)
+        val probeURL = value.getString("probeURL")
+        val probeURI = runCatching { java.net.URI(probeURL) }.getOrNull()
+        if (Catalog.safeURL(probeURL) == null || probeURL.toByteArray().size > 4096 || probeURL.any { it.code <= 32 || it.code == 127 } ||
+            probeURI == null || probeURI.port != -1 && probeURI.port !in 1..65535 || value.getString("probeExpectedBody").toByteArray().size > 4096 ||
+            value.getString("probeMethod") == "HEAD" && value.getString("probeExpectedBody").isNotEmpty()) throw AppFailure("invalid_settings")
         numericAddress(value.getString("bootstrapDNS"))
         value.getString("updateFeedURL").let { if (it.isNotEmpty() && !UpdateCheck.isHttps(it)) throw AppFailure("invalid_update_feed") }
-        // Up to 64 names of 1-32 bytes without control characters, as Wi-Fi allows.
-        val trusted = value.optJSONArray("trustedWiFiNetworks") ?: throw AppFailure("invalid_trusted_wifi")
-        if (trusted.length() > 64 || (0 until trusted.length()).any { index -> (trusted.get(index) as? String)
-                ?.let { it.isEmpty() || it.toByteArray().size > 32 || it.any { char -> char.code < 32 || char.code == 127 } } ?: true }) throw AppFailure("invalid_trusted_wifi")
         val (included, excluded) = RoutePlan.canonicalize(value, domain = domain)
         value.put("includedRoutes", JSONArray(included))
         value.put("excludedRoutes", JSONArray(excluded))
         // The per-app part, with the code that says what is wrong with it.
-        PerAppList.refusal(value, ElarniApplication.instance.packageName, ::loopback)?.let { throw AppFailure(it) }
+        PerAppList.refusal(value, ElarniApplication.instance.packageName)?.let { throw AppFailure(it) }
         return value
     }
-    /** Whether a numeric [host] is this device; a name is not looked up. */
-    private fun loopback(host: String) = runCatching { InetAddresses.parseNumericAddress(host).isLoopbackAddress }.getOrDefault(false)
     /** Why a per-app proxy target is refused, in words, or null ([PerAppList.proxyProblem]). */
-    fun perAppProxyError(text: String, settings: JSONObject): String? = when (PerAppList.proxyProblem(text, settings, ::loopback)) {
+    fun perAppProxyError(text: String, settings: JSONObject): String? = when (PerAppList.proxyProblem(text, settings)) {
         null -> null
         PerAppList.ProxyProblem.Scheme -> tr(R.string.use_a_socks5_or_http_address)
         PerAppList.ProxyProblem.NotOnDevice -> tr(R.string.use_a_proxy_on_this_device)
@@ -456,14 +524,10 @@ object Settings {
         PerAppList.ProxyProblem.OwnPort -> tr(R.string.that_is_elarni_s_own_proxy)
     }
     /** A per-app profile, checked as loaded into [settings] ([PerAppList.profile]). */
-    fun perAppProfile(text: String, settings: JSONObject): JSONObject = PerAppList.profile(text, settings, ElarniApplication.instance.packageName, ::loopback)
+    fun perAppProfile(text: String, settings: JSONObject): JSONObject = PerAppList.profile(text, settings, ElarniApplication.instance.packageName)
     /** A per-app profile. Server targets name servers of this device's catalog, so they stay out. */
-    fun perAppExport(mode: String, processes: List<String>, targets: JSONObject): String {
-        val shared = JSONObject().apply { targets.keys().forEach { if (!targets.getString(it).startsWith("node:")) put(it, targets.getString(it)) } }
-        // Without targets the profile keeps the format older versions read.
-        return obj("format" to "elarni-per-app", "version" to if (shared.length() == 0) 1 else 2, "platform" to "android", "mode" to mode, "processes" to JSONArray(processes))
-            .apply { if (shared.length() > 0) put("targets", shared) }.toString(2)
-    }
+    fun perAppExport(mode: String, processes: List<String>, targets: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): String =
+        PerAppList.encodeProfile(mode, processes, targets, allowEmpty = true, domain = domain)
     fun numericAddress(text: String): InetAddress {
         if (text.isBlank() || !Regex("^[0-9a-fA-F:.]+$").matches(text)) throw AppFailure("invalid_settings")
         // Hex-only names such as abc.de pass the filter; getByName would resolve them instead of failing.

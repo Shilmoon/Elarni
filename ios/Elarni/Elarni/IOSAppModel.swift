@@ -322,7 +322,8 @@ final class IOSAppModel {
   private func loadValidatedSettings() throws -> IOSTunnelSettings? {
     var saved = try read(IOSTunnelSettings.self, name: "ios-settings.json")
     saved?.normalizeLegacyPersistedRoutes()
-    let candidate = saved ?? IOSTunnelSettings()
+    var candidate = saved ?? IOSTunnelSettings.resolvedDefaults()
+    if saved != nil { candidate.canonicalizeLegacyFragmentRanges() }
     // A saved list without an effective route or with legacy mapped IPv6 routes still opens;
     // Save and connect refuse it until corrected.
     do { try candidate.validate(requireEffectiveRoutes: false, allowLegacyRoutes: saved != nil) }
@@ -332,7 +333,7 @@ final class IOSAppModel {
       }
       throw error
     }
-    return saved
+    return saved == nil ? nil : candidate
   }
 
   private func initialize() async {
@@ -347,13 +348,12 @@ final class IOSAppModel {
         Self.excludeFromBackup(subdir)
       }
       preferences = try read(IOSPreferences.self, name: "ios-preferences.json") ?? IOSPreferences()
-      // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
-      if preferences.probeMode == "activeProxy" { preferences.probeMode = "proxy" }
+      preferences.probeMode = IOSTunnelSettings.migrateProbeMode(preferences.probeMode)
       let savedEpisode = try read(AutomationPolicy.Episode.self, name: "ios-recovery.json")
         .flatMap { $0.schemaVersion == 1 && (0...6).contains($0.attempts) ? $0 : nil }
       recovery = AutomationPolicy(savedEpisode: savedEpisode)
       let savedSettings = try loadValidatedSettings()
-      settings = savedSettings ?? IOSTunnelSettings()
+      settings = savedSettings ?? IOSTunnelSettings.resolvedDefaults()
       // The old 256 TCP / 128 UDP defaults refuse new flows, DNS queries first, under daily load.
       // Raise them once; a value the user picks afterwards is kept.
       if !defaults.bool(forKey: "ElarniSessionLimitsMigrated") {

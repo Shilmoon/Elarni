@@ -221,13 +221,22 @@ class Repository(private val app: ElarniApplication) {
             })
             return published to warning
         }
-        internal fun annotateRefresh(result: JSONObject, before: Catalog, after: Catalog, uid: (String) -> Int? = { null }): JSONObject = result.apply {
+        internal fun annotateRefresh(
+            result: JSONObject,
+            before: Catalog,
+            after: Catalog,
+            uid: (String) -> Int? = { null },
+            domain: (JSONObject) -> JSONObject = { Native.domain("perAppTargetEligibility", it) },
+        ): JSONObject = result.apply {
             if (after.replacedSelection(before.selected)) put("selectedServerReplaced", true)
             val beforeSettings = before.data.mapObject("settings"); val afterSettings = after.data.mapObject("settings")
             val dangling = Catalog.danglingTargets(beforeSettings, before.targetServers, uid)
-            val chained = Catalog.chainedTargets(beforeSettings, before.nodes, uid)
+            val afterChained = Catalog.chainedTargets(afterSettings, after.nodes, uid, domain)
             Catalog.danglingTargets(afterSettings, after.targetServers, uid).filter { it !in dangling }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsLeft", JSONArray(it)) }
-            Catalog.chainedTargets(afterSettings, after.nodes, uid).filter { it !in chained }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsChained", JSONArray(it)) }
+            if (afterChained.isNotEmpty()) {
+                val beforeChained = Catalog.chainedTargets(beforeSettings, before.nodes, uid, domain)
+                afterChained.filter { it !in beforeChained }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsChained", JSONArray(it)) }
+            }
         }
         internal fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
             val chained = LinkedHashSet<String>()
@@ -1067,7 +1076,7 @@ class Repository(private val app: ElarniApplication) {
      *  already gone or chained before is not named again. */
     private fun replacing(refresh: () -> JSONObject): JSONObject {
         val before = catalog
-        return annotateRefresh(refresh(), before, catalog) { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+        return annotateRefresh(refresh(), before, catalog, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
     }
     private fun canonicalRouting(value: Catalog) = Catalog.canonical(obj("settings" to Settings.runtime(value.settings), "routes" to JSONArray(value.routes.map { obj("id" to it.string("id"), "enabled" to it.optBoolean("enabled", true), "model" to it.mapObject("routeModel"), "assets" to it.string("assetRevision")) }), "assignments" to value.assignments))
     /** [unless] is asked once the command has the lock: a command that waited for it does not start after its Cancel.
@@ -1363,7 +1372,7 @@ class Repository(private val app: ElarniApplication) {
                 candidate.data.put("settings", Settings.normalize(saved.copy().merge(args.getJSONObject("settings")), candidate.data.optJSONObject("inboundCredentials")))
                 // A server target chosen now names a shown, unchained server. One a refresh took or chained meanwhile blocks no other save.
                 Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_missing", apps = it) }
-                Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes) { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+                Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
                     .takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_chained", apps = it) }
                 candidate.ensureControlKey()
             }

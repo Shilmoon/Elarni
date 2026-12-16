@@ -10191,6 +10191,48 @@ for line in sys.stdin:
     );
   });
 
+  test('perAppTargetEligibility replays the shared golden fixture against live FFI', () {
+    final library = ElarniDomainFfi.openLibrary(domainPath);
+    addTearDown(library.dispose);
+    CatalogMap liveDomain(String operation, CatalogMap payload) => library.request({
+      'schemaVersion': 1,
+      'operation': operation,
+      'payload': payload,
+    });
+    final fixture = catalogMap(
+      jsonDecode(
+        File(
+          'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
+        ).readAsStringSync(),
+      ),
+    );
+    final cases = catalogList(fixture['cases']);
+    expect(cases.length, greaterThanOrEqualTo(14));
+    for (final entry in cases) {
+      final name = entry['name']! as String;
+      final payload = catalogMap(entry['payload']);
+      final expected = catalogMap(entry['response']);
+      final actual = DesktopCatalog.perAppTargetEligibility(
+        servers: catalogMap(payload['servers']),
+        rules: catalogList(payload['rules']),
+        domain: liveDomain,
+      );
+      expect(actual.chained, expected['chained'], reason: name);
+      expect(actual.missing, expected['missing'], reason: name);
+      expect(actual.chainedServers, expected['chainedServers'], reason: name);
+    }
+    expect(
+      () => liveDomain('perAppTargetEligibility', {
+        'servers': <String, Object?>{},
+        'rules': const <Object?>[],
+        'unknown': true,
+      }),
+      throwsA(
+        isA<ElarniDomainFailure>().having((e) => e.status, 'status', 1),
+      ),
+    );
+  });
+
   // A pasted list is as lenient as a download: a server the compiler refuses
   // is left out and counted, and the servers already there stay.
   test('a local import leaves out a server the compiler refuses', () async {
@@ -13402,15 +13444,16 @@ child.stdin.close(); child.wait(timeout=10)
         onTimeout: () => fail('No scheduled refresh started'),
       );
       // The user never started this refresh, so it must not reject their Save.
+      final appDir = Platform.isLinux
+          ? '/opt/discord/'
+          : r'C:\Users\Friend\AppData\Local\Discord\';
       final saving = backend.control.updateTunnelSettings(
         (await backend.control.tunnelSettings()).copyWith(
-          perAppProcesses: [r'C:\Users\Friend\AppData\Local\Discord\'],
+          perAppProcesses: [appDir],
         ),
       );
       release.complete();
-      expect((await saving).perAppProcesses, [
-        r'C:\Users\Friend\AppData\Local\Discord\',
-      ]);
+      expect((await saving).perAppProcesses, [appDir]);
     } finally {
       if (!release.isCompleted) release.complete();
       await feed.close(force: true);

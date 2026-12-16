@@ -715,10 +715,96 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             };
             (ELARNI_STATUS_OK, json!(crate::cidr::plan_routes(&payload)))
         }
+        "perAppTargetEligibility" => {
+            let valid_objects = envelope.payload.as_object().is_some_and(|map| {
+                map.get("rules")
+                    .and_then(Value::as_array)
+                    .is_some_and(|rules| rules.iter().all(Value::is_object))
+            });
+            let Some(payload) = valid_objects
+                .then(|| {
+                    serde_json::from_value::<crate::profile::PerAppTargetEligibilityRequest>(
+                        envelope.payload,
+                    )
+                    .ok()
+                })
+                .flatten()
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid per-app target eligibility payload"}),
+                );
+            };
+            (
+                ELARNI_STATUS_OK,
+                json!(crate::profile::per_app_target_eligibility(&payload)),
+            )
+        }
+        "perAppRouting" => per_app_routing_request(envelope.payload),
+        "settingsPlan" => settings_plan(envelope.payload),
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
         ),
+    }
+}
+
+fn settings_plan(payload: Value) -> (ElarniStatus, Value) {
+    let invalid = || {
+        (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid settings plan payload"}),
+        )
+    };
+    let Some(obj) = payload.as_object() else {
+        return invalid();
+    };
+    let Some(op) = obj.get("op").and_then(Value::as_str) else {
+        return invalid();
+    };
+    match op {
+        "defaults" => {
+            if serde_json::from_value::<crate::settings::DefaultsRequest>(payload).is_err() {
+                return invalid();
+            }
+            (ELARNI_STATUS_OK, crate::settings::defaults())
+        }
+        "validate" => {
+            if !obj.get("platform").is_some_and(Value::is_string)
+                || !obj.get("settings").is_some_and(Value::is_object)
+                || !obj.get("hasCredentials").is_some_and(Value::is_boolean)
+                || !obj.get("initialLoad").is_none_or(Value::is_boolean)
+            {
+                return invalid();
+            }
+            let Ok(request) = serde_json::from_value::<crate::settings::ValidateRequest>(payload)
+            else {
+                return invalid();
+            };
+            match crate::settings::validate(&request) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+            }
+        }
+        "runtime" => {
+            if !obj.get("platform").is_some_and(Value::is_string)
+                || !obj.get("settings").is_some_and(Value::is_object)
+                || !obj
+                    .get("nodeIpPreference")
+                    .is_none_or(|value| value.is_null() || value.is_string())
+            {
+                return invalid();
+            }
+            let Ok(request) = serde_json::from_value::<crate::settings::RuntimeRequest>(payload)
+            else {
+                return invalid();
+            };
+            match crate::settings::runtime(&request) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+            }
+        }
+        _ => invalid(),
     }
 }
 
@@ -989,5 +1075,40 @@ fn version_folder_rule_request(payload: Value) -> (ElarniStatus, Value) {
             )
         }
         _ => invalid_version_folder_payload(),
+    }
+}
+
+/// `perAppRouting`: strict shape guards reject positional arrays, externally-tagged enum objects,
+/// and non-object map fields before typed deserialization.
+fn per_app_routing_request(payload: Value) -> (ElarniStatus, Value) {
+    let invalid = || {
+        (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid per-app routing payload"}),
+        )
+    };
+    let Some(fields) = payload.as_object() else {
+        return invalid();
+    };
+    let Some(op) = fields.get("op").and_then(Value::as_str).map(str::to_owned) else {
+        return invalid();
+    };
+    for key in ["platform", "mode"] {
+        if let Some(value) = fields.get(key)
+            && !value.is_string()
+        {
+            return invalid();
+        }
+    }
+    for key in ["targets", "nodeIdMap", "identityFallback"] {
+        if let Some(value) = fields.get(key)
+            && !value.is_object()
+        {
+            return invalid();
+        }
+    }
+    match crate::per_app::per_app_routing(&op, payload) {
+        Ok(response) => (ELARNI_STATUS_OK, response),
+        Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
     }
 }

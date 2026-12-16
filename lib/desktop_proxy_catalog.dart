@@ -605,7 +605,7 @@ extension _ProxyCatalog on DesktopProxy {
       _checkGeneration(generation);
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
-      _validateSettings(candidate.settings);
+      _validateSettings(candidate);
       // Never tear down an active Kill Switch (TUN, kept guard, or System proxy
       // fail-closed block) during an automatic refresh with no replacement.
       final killSwitchActive =
@@ -668,7 +668,7 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       candidate.validate();
-      _validateSettings(candidate.settings);
+      _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
       final candidateSemantics = await _semantics(candidate);
       for (final MapEntry(key: id, value: node) in candidateSemantics.entries) {
@@ -741,7 +741,10 @@ extension _ProxyCatalog on DesktopProxy {
       if (restart && candidate.selected != null) {
         try {
           final targets = candidate.perAppTargets(candidate.settings);
-          final chained = DesktopCatalog.chainedPerAppTargets(targets);
+          final chained = DesktopCatalog.chainedPerAppTargets(
+            targets,
+            domain: candidate.domain,
+          );
           if (chained.isNotEmpty) {
             throw desktopError('per_app_target_chained', missing: chained);
           }
@@ -988,7 +991,12 @@ extension _ProxyCatalog on DesktopProxy {
                 'nodeIds': missing.toList(),
               }),
             )
-          : await DesktopProxy._digestsOff(domainPath, catalog.data, missing);
+          : await DesktopProxy._digestsOff(
+              domainPath,
+              catalog.data,
+              missing,
+              portableDefaults: catalog.portableDefaults,
+            );
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
         (_compiledMemo[node.shared] ??= {})[node.key] = _Compiled(digest, pass);
@@ -1017,89 +1025,98 @@ extension _ProxyCatalog on DesktopProxy {
         await _compile(candidate, candidate.node(candidate.selected!));
   }
 
-  CatalogMap _runtimeSettings(TunnelSettings settings) => settings.toMap()
-    ..remove('subscriptionAutoUpdateHours')
-    ..remove('monitoringEnabled')
-    ..remove('logLevel')
-    ..remove('onDemandEnabled')
-    ..remove('connectOnUntrustedWiFi')
-    ..remove('trustedWiFiNetworks')
-    ..remove('disconnectOnSleep')
-    // A Custom DNS draft changes the tunnel only while it is chosen.
-    ..removeWhere(
-      (key, _) => key == 'customDNS' && settings.profileDNSMode != 'custom',
-    );
+  CatalogMap _settingsPlan(CatalogMap payload) =>
+      DesktopProxy.settingsPlanRequest(_settingsPlanDomain, payload);
 
-  void _validateSettings(TunnelSettings settings) {
-    if (!settings.validFragmentation) throw desktopError('invalid_settings');
-    if (settings.schemaVersion != 1 ||
-        settings.subscriptionAutoUpdateHours < 1 ||
-        settings.subscriptionAutoUpdateHours > 168 ||
-        settings.socksPort < 1 ||
-        settings.socksPort > 65535 ||
-        settings.httpPort < 1 ||
-        settings.httpPort > 65535 ||
-        settings.httpPort == settings.socksPort ||
-        settings.allowLAN && !settings.inboundAuthEnabled ||
-        settings.inboundAuthEnabled && !settings.inboundCredentialsConfigured ||
-        (settings.memoryLimitMB != 0 && settings.memoryLimitMB < 40) ||
-        settings.memoryLimitMB > 4096 ||
-        settings.idleTimeoutSeconds < 30 ||
-        settings.idleTimeoutSeconds > 3600 ||
-        settings.tcpMaxConnections < 1 ||
-        settings.tcpMaxConnections > 4096 ||
-        settings.udpMaxConnections < 1 ||
-        settings.udpMaxConnections > 4096 ||
-        settings.includedRoutes.isEmpty ||
-        settings.includedRoutes.length > 64 ||
-        settings.excludedRoutes.length > 64 ||
-        settings.routeEnforcementError != null ||
-        !{'ipv4', 'ipv6', 'automatic'}.contains(settings.preferredIP) ||
-        !TunnelSettings.logLevels.contains(settings.logLevel) ||
-        !TunnelSettings.tlsFingerprints.contains(settings.tlsFingerprint) ||
-        !{
-          'inherit',
-          'ipv4',
-          'ipv6',
-          'automatic',
-        }.contains(settings.profilePreferredIP) ||
-        !{
-          'inherit',
-          'default',
-          'routing',
-          'custom',
-        }.contains(settings.profileDNSMode) ||
-        !settings.validTrustedWiFi)
+  CatalogMap _runtimeSettings(TunnelSettings settings) {
+    final portable = catalogMap(
+      _settingsPlan({
+        'op': 'runtime',
+        'platform': _linux ? 'linux' : 'windows',
+        'settings': settings.portableMap(),
+      })['runtimeSettings'],
+    );
+    return <String, Object?>{
+      ...portable,
+      'enforceRoutes': settings.enforceRoutes,
+      'includeAllNetworks': settings.includeAllNetworks,
+      'protectOnFailure': settings.protectOnFailure,
+      'blockWithoutVPN': settings.blockWithoutVPN,
+      'resolveServer': settings.resolveServer,
+      'xrayTunEnabled': settings.xrayTunEnabled,
+      'systemProxyEnabled': settings.systemProxyEnabled,
+      'perAppMode': settings.perAppMode,
+      'perAppProcesses': settings.perAppProcesses,
+      'perAppTargets': settings.perAppTargets,
+      'recordDiagnostics': settings.recordDiagnostics,
+      'hideVPNIcon': settings.hideVPNIcon,
+      'answerInbound': settings.answerInbound,
+    };
+  }
+
+  void _validateSettings(DesktopCatalog candidate) {
+    final settings = candidate.settings;
+    final reply = _settingsPlan({
+      'op': 'validate',
+      'platform': _linux ? 'linux' : 'windows',
+      'settings': settings.portableMap(),
+      'hasCredentials': settings.inboundCredentialsConfigured,
+      'initialLoad': false,
+    });
+    if (reply['ok'] != true || settings.routeEnforcementError != null) {
       throw desktopError('invalid_settings');
-    // Custom DNS is saved only as the tunnel reads it, so a refused draft
-    // leaves the working settings as they are.
-    if (settings.customDNS case final custom?) {
+    }
+    final normalized = catalogMap(reply['normalized']);
+    final stored = catalogMap(candidate.data['settings']);
+    var normalizedChanged = false;
+    if (normalized['profileDNSMode'] case final String mode
+        when stored['profileDNSMode'] != mode) {
+      stored['profileDNSMode'] = mode;
+      normalizedChanged = true;
+    }
+    if (normalized['useDNSFromJSON'] case final bool useDns
+        when stored['useDNSFromJSON'] != useDns) {
+      stored['useDNSFromJSON'] = useDns;
+      normalizedChanged = true;
+    }
+    if (normalizedChanged) {
+      candidate.data['settings'] = stored;
+    }
+    _planSettingsRoutes(settings);
+    if (settings.perAppMode != 'off' ||
+        settings.perAppProcesses.isNotEmpty ||
+        settings.perAppTargets.isNotEmpty) {
+      final CatalogMap reply;
       try {
-        _domainRequest('customDns', {'customDns': custom});
+        reply = _domainRequest('perAppRouting', {
+          'op': 'validateSettings',
+          'platform': _linux ? 'linux' : 'windows',
+          'mode': settings.perAppMode,
+          'processes': settings.perAppProcesses,
+          'targets': settings.perAppTargets,
+          'xrayTunEnabled': settings.xrayTunEnabled,
+          'socksPort': settings.socksPort,
+          'httpPort': settings.httpPort,
+          'httpInboundEnabled': settings.httpInboundEnabled,
+        });
       } on PlatformException catch (error) {
         if (error.code == 'native_unavailable') rethrow;
         throw desktopError('invalid_settings');
       }
-    }
-    _planSettingsRoutes(settings);
-    if (settings.perAppError case final error?) {
-      if (error.cause == 'ownPort') {
-        final seen = <String>{};
-        final rules = [
-          for (final rule in settings.perAppProcesses)
-            if (seen.add(rule))
-              if (settings.perAppTargets[rule] case final target?
-                  when target.startsWith('proxy:') &&
-                      TunnelSettings.perAppProxyError(
-                            target.substring(6),
-                            settings,
-                          ) ==
-                          'ownPort')
-                rule,
-        ];
-        throw desktopError('per_app_proxy_own_port', missing: rules);
+      final version = reply['schemaVersion'];
+      if (version is! int || version != 1) {
+        throw desktopError('invalid_settings');
       }
-      throw desktopError('invalid_settings');
+      if (reply['ok'] != true) {
+        if (reply['cause'] == 'ownPort') {
+          final rules = [
+            for (final rule in reply['ownPortRules'] as List? ?? const [])
+              if (rule is String) rule,
+          ];
+          throw desktopError('per_app_proxy_own_port', missing: rules);
+        }
+        throw desktopError('invalid_settings');
+      }
     }
   }
 
@@ -1168,6 +1185,7 @@ extension _ProxyCatalog on DesktopProxy {
       domainPath,
       catalog.data,
       node['id']! as String,
+      portableDefaults: catalog.portableDefaults,
     );
   }
 
@@ -1191,6 +1209,7 @@ extension _ProxyCatalog on DesktopProxy {
             catalog.data,
             node['id']! as String,
             backups,
+            portableDefaults: catalog.portableDefaults,
           );
     return (raw: reply['configUtf8']! as String, failover: reply['failover']);
   }

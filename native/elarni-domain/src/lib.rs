@@ -8,12 +8,14 @@ pub mod ffi;
 pub mod geodata;
 pub mod model;
 pub mod parser;
+mod per_app;
 pub mod profile;
 pub mod recovery;
 pub mod routing;
 pub mod routing_explain;
 mod rule_sets;
 pub mod server_location;
+pub mod settings;
 mod strict_json;
 pub mod subscription;
 mod xdns_policy;
@@ -68,3 +70,12 @@ mod xdns_endpoints_tests;
 
 #[cfg(test)]
 mod recovery_tests;
+
+#[cfg(test)]
+mod per_app_target_eligibility_tests;
+
+#[cfg(test)]
+mod per_app_tests;
+
+#[cfg(test)]
+mod settings_tests;

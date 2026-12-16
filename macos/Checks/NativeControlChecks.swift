@@ -149,6 +149,156 @@ struct NativeControlChecks {
       }
     }
     print("PASS Custom DNS is kept as a draft and reaches the compiler only while chosen")
+    // Replay the shared settings_plan.json golden fixture against live Rust settingsPlan and AppTunnelSettings.
+    do {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
+      let fixtureData = try Data(contentsOf: fixtureURL)
+      guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+            fixture["schemaVersion"] as? Int == 1,
+            let cases = fixture["cases"] as? [[String: Any]], cases.count >= 50 else {
+        throw Failure(message: "settings_plan.json missing or invalid")
+      }
+      for entry in cases {
+        guard let name = entry["name"] as? String,
+              let payload = entry["payload"] as? [String: Any],
+              let expected = entry["response"] as? [String: Any] else {
+          throw Failure(message: "malformed case in settings_plan.json")
+        }
+        let actual = try AppTunnelSettings.settingsPlan(payload)
+        let actualBytes = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+        let expectedBytes = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+        guard actualBytes == expectedBytes else {
+          throw Failure(message: "settingsPlan mismatch for \(name)")
+        }
+      }
+      // macOS equal-port rule depends on httpInboundEnabled; credentials stay local; default DNS derives useDNSFromJSON false.
+      let equalOff = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": false], base: .defaults)
+      guard equalOff.socksPort == 10_890, equalOff.httpPort == 10_890 else { throw Failure(message: "macOS equal ports off failed") }
+      do {
+        _ = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": true], base: .defaults)
+        throw Failure(message: "macOS accepted equal ports with httpInboundEnabled true")
+      } catch RunnerTunnelError.invalidSettings {}
+      let defaultDNS = try AppTunnelSettings(arguments: ["profileDNSMode": "default"], base: .defaults)
+      guard !defaultDNS.useDNSFromJSON, defaultDNS.compilerRuntime["useDnsFromJson"] as? Bool == false else {
+        throw Failure(message: "macOS default DNS did not derive useDNSFromJSON false")
+      }
+      var withCreds = AppTunnelSettings.defaults
+      withCreds.inboundAuthEnabled = true; withCreds.allowLAN = true; withCreds.inboundCredentialRef = "inbound.1"
+      try withCreds.validate()
+      guard withCreds.connectionPlanMap["inboundCredentialRef"] as? String == "inbound.1" else {
+        throw Failure(message: "macOS lost local inboundCredentialRef in connectionPlanMap")
+      }
+      // Rust rejects credential and OS-only keys if any caller attempts to send them.
+      let credStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "validate", "platform": "macos", "settings": ["inboundCredentialRef": "inbound.1"], "hasCredentials": true,
+      ])
+      guard credStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject inboundCredentialRef in settings")
+      }
+      let osKeyStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "runtime", "platform": "macos", "settings": ["protectOnFailure": true],
+      ])
+      guard osKeyStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject OS-only key in settings")
+      }
+      // Outgoing portable payload stays portable-only while connectionPlanMap preserves macOS runtime fields.
+      var fullMac = AppTunnelSettings.resolvedDefaults()
+      fullMac.xrayTunEnabled = true; fullMac.protectOnFailure = true; fullMac.hideVPNIcon = true
+      let outgoing = fullMac.portableSettingsPayload()
+      for osKey in ["xrayTunEnabled", "protectOnFailure", "hideVPNIcon", "onDemandEnabled", "perAppTargets", "inboundCredentialRef"] {
+        guard outgoing[osKey] == nil else {
+          throw Failure(message: "macOS portableSettingsPayload leaked OS-only key \(osKey)")
+        }
+      }
+      let plan = fullMac.connectionPlanMap
+      guard plan["xrayTunEnabled"] as? Bool == true, plan["hideVPNIcon"] as? Bool == true,
+            plan["protectOnFailure"] == nil,
+            plan["onDemandEnabled"] == nil,
+            plan["disconnectOnSleep"] == nil else {
+        throw Failure(message: "macOS connectionPlanMap did not preserve local runtime fields cleanly")
+      }
+      // Regression: legacy saved record with useDNSFromJSON: false and no profileDNSMode must stay default/false
+      // through load, runtime projection, compilerRuntime, and subsequent unrelated updates.
+      do {
+        let legacySuite = "elarni.settings-legacy-dns.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyJSON = try JSONSerialization.data(withJSONObject: ["useDNSFromJSON": false])
+        legacyDefaults.set(legacyJSON, forKey: "ElarniTunnelSettingsV1")
+        let legacyStore = TunnelSettingsStore(defaults: legacyDefaults)
+        guard legacyStore.current.useDNSFromJSON == false,
+              legacyStore.current.profileDNSMode == "default",
+              legacyStore.current.connectionPlanMap["profileDNSMode"] as? String == "default",
+              legacyStore.current.connectionPlanMap["useDNSFromJSON"] as? Bool == false,
+              legacyStore.current.compilerRuntime["profileDnsMode"] as? String == "default" else {
+          throw Failure(message: "macOS legacy useDNSFromJSON:false regressed to profile DNS")
+        }
+        let edited = try AppTunnelSettings(arguments: ["socksPort": 10_895], base: legacyStore.current)
+        guard edited.socksPort == 10_895,
+              edited.useDNSFromJSON == false,
+              edited.profileDNSMode == "default",
+              edited.connectionPlanMap["profileDNSMode"] as? String == "default" else {
+          throw Failure(message: "macOS unrelated update reversed legacy DNS opt-out")
+        }
+      }
+      // Regression: near-60KiB saved macOS settings (128 per-app block targets with 226-227 byte paths + UUID ref)
+      // must load cleanly without exceeding maxSettingsPayloadBytes or falling back to defaults.
+      do {
+        let nearSuite = "elarni.settings-near-limit.\(UUID().uuidString)"
+        let nearDefaults = UserDefaults(suiteName: nearSuite)!
+        defer { nearDefaults.removePersistentDomain(forName: nearSuite) }
+        var near = AppTunnelSettings.resolvedDefaults()
+        near.xrayTunEnabled = true
+        near.perAppMode = "bypass"
+        near.inboundAuthEnabled = true
+        let credRef = "inbound." + UUID().uuidString.lowercased()
+        near.inboundCredentialRef = credRef
+        let processes = (0..<128).map { i -> String in
+          let prefix = String(format: "/Applications/NearLimitApp-%03d-", i)
+          let suffix = ".app"
+          let targetLen = (i < 104) ? 228 : 227
+          return prefix + String(repeating: "a", count: max(1, targetLen - prefix.count - suffix.count)) + suffix
+        }
+        near.perAppProcesses = processes
+        near.perAppTargets = Dictionary(uniqueKeysWithValues: processes.map { ($0, "block") })
+        var sizedCheck = near.connectionPlanMap
+        sizedCheck["perAppTargets"] = near.perAppTargets
+        let sizedBytes = (try JSONSerialization.data(withJSONObject: sizedCheck, options: [.sortedKeys])).count
+        guard sizedBytes > AppTunnelSettings.maxSettingsPayloadBytes - 50,
+              sizedBytes <= AppTunnelSettings.maxSettingsPayloadBytes else {
+          throw Failure(message: "near-limit fixture size \(sizedBytes) not within 50 bytes of \(AppTunnelSettings.maxSettingsPayloadBytes)")
+        }
+        try near.validate()
+        nearDefaults.set(try JSONEncoder().encode(near), forKey: "ElarniTunnelSettingsV1")
+        let nearStore = TunnelSettingsStore(defaults: nearDefaults)
+        guard nearStore.current.perAppMode == "bypass",
+              nearStore.current.perAppTargets.count == 128,
+              nearStore.current.inboundCredentialRef == credRef else {
+          throw Failure(message: "near-limit saved macOS settings fell back to defaults on load")
+        }
+      }
+      // Changing a Rust default propagates through TunnelSettingsStore initialization and omitted-field loads.
+      defer { AppTunnelSettings.domainPlan = nil }
+      AppTunnelSettings.domainPlan = { payload in
+        var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
+        if payload["op"] as? String == "defaults" {
+          reply["socksPort"] = 10_999
+          reply["idleTimeoutSeconds"] = 900
+        }
+        return reply
+      }
+      let suiteName = "elarni.settings-defaults.\(UUID().uuidString)"
+      let freshDefaults = UserDefaults(suiteName: suiteName)!
+      defer { freshDefaults.removePersistentDomain(forName: suiteName) }
+      let freshStore = TunnelSettingsStore(defaults: freshDefaults)
+      guard freshStore.current.socksPort == 10_999, freshStore.current.idleTimeoutSeconds == 900,
+            freshStore.current.onDemandEnabled == false else {
+        throw Failure(message: "macOS TunnelSettingsStore did not consume injected Rust defaults")
+      }
+    }
+    print("PASS macOS settings_plan.json golden fixture replay and AppTunnelSettings parity")
     // Regression: non-byte-aligned CIDR prefixes (e.g. 172.16.0.0/12, fc00::/7) previously trapped
     // in masked() because `0xff << (8 - remaining)` overflowed UInt8.
     let maskedRoutes = try AppTunnelSettings(arguments: [
@@ -516,6 +666,7 @@ struct NativeControlChecks {
     await record("diagnosticLogSyntheticParityCheck") { try diagnosticLogSyntheticParityCheck() }
     await record("updateAndURLChecksFixtureCheck") { try await updateAndURLChecksFixtureCheck(defaults: defaults) }
     await record("desktopTrayAndExpiryContractCheck") { try await desktopTrayAndExpiryContractCheck() }
+    await record("perAppRoutingFixtureCheck") { try await perAppRoutingFixtureCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -536,7 +687,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("49 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("50 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   private final class StallingProbeFramer: NWProtocolFramerImplementation {
@@ -917,6 +1068,152 @@ struct NativeControlChecks {
       throw Failure(message: "RoutingDeepLinkInbox did not accept links after draining")
     }
     print("PASS RoutingDeepLinkInbox enforces 4 MiB UTF-8 byte and 16-link queue bounds")
+  }
+
+  // Replays the shared perAppRouting golden fixture against live libelarni_domain.a and verifies
+  // AppTunnelSettings validation, schemaVersion == 1 checks, target deletion and remapping.
+  static func perAppRoutingFixtureCheck() async throws {
+    let fixtureURL = URL(fileURLWithPath: "native/elarni-domain/tests/fixtures/per_app_routing.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let root = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let cases = root["cases"] as? [[String: Any]], !cases.isEmpty else {
+      throw Failure(message: "per_app_routing.json missing cases")
+    }
+    func canonical(_ value: [String: Any]) throws -> String {
+      let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+      return String(decoding: data, as: UTF8.self)
+    }
+    var seenOps = Set<String>()
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let operation = entry["operation"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any],
+            let op = payload["op"] as? String else {
+        throw Failure(message: "malformed per_app_routing.json case")
+      }
+      seenOps.insert(op)
+      let actual = try RoutingDomainDecoder.request(operation, payload: payload)
+      try AppTunnelSettings.validatePerAppSchemaVersion(actual)
+      guard try canonical(actual) == canonical(expected) else {
+        throw Failure(message: "perAppRouting fixture mismatch for \(name): expected \(try canonical(expected)), got \(try canonical(actual))")
+      }
+    }
+    let expectedOps: Set<String> = ["validateProxy", "validateSettings", "encodeProfile", "decodeProfile", "deleteTargets", "remapTargets"]
+    guard seenOps == expectedOps else {
+      throw Failure(message: "perAppRouting fixture ops mismatch: \(seenOps)")
+    }
+
+    // Strict schemaVersion == 1 validation rejects missing, wrong, float, string and boolean values.
+    try AppTunnelSettings.validatePerAppSchemaVersion(["schemaVersion": 1])
+    let badReplies: [[String: Any]] = [
+      [:],
+      ["schemaVersion": 0],
+      ["schemaVersion": 2],
+      ["schemaVersion": "1"],
+      ["schemaVersion": true],
+      ["schemaVersion": 1.5],
+    ]
+    for bad in badReplies {
+      do {
+        try AppTunnelSettings.validatePerAppSchemaVersion(bad)
+        throw Failure(message: "validatePerAppSchemaVersion accepted \(bad)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+
+    // AppTunnelSettings.validate delegates to Rust perAppRouting for macOS platform rules and ownPort.
+    var validSettings = AppTunnelSettings.defaults
+    validSettings.xrayTunEnabled = true
+    validSettings.perAppMode = "bypass"
+    validSettings.perAppProcesses = ["/Applications/Example.app/", "/usr/bin/curl"]
+    validSettings.perAppTargets = ["/Applications/Example.app/": "proxy:socks5://127.0.0.1:1080", "/usr/bin/curl": "direct"]
+    try validSettings.validate(requireEffectiveRoutes: false)
+
+    for foreignRule in ["flatpak:org.mozilla.firefox", "service:BITS", #"C:\Apps\Browser.exe"#] {
+      var badSettings = AppTunnelSettings.defaults
+      badSettings.xrayTunEnabled = true
+      badSettings.perAppMode = "bypass"
+      badSettings.perAppProcesses = [foreignRule]
+      do {
+        try badSettings.validate(requireEffectiveRoutes: false)
+        throw Failure(message: "macOS AppTunnelSettings.validate accepted foreign rule \(foreignRule)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+
+    // Legacy inactive foreign rules saved under perAppMode == "off" migrate cleanly on store load
+    // without resetting unrelated settings (custom listener port, failure protection), while new
+    // edits using the same rule stay strictly rejected.
+    let suiteName = "elarni.check.per-app-migration.\(UUID().uuidString)"
+    guard let migrationDefaults = UserDefaults(suiteName: suiteName) else {
+      throw Failure(message: "could not create migration UserDefaults suite")
+    }
+    defer { migrationDefaults.removePersistentDomain(forName: suiteName) }
+    var legacyPayload = AppTunnelSettings.defaults.planMap
+    legacyPayload["socksPort"] = 10_999
+    legacyPayload["protectOnFailure"] = true
+    legacyPayload["perAppMode"] = "off"
+    legacyPayload["perAppProcesses"] = ["service:BITS", "/Applications/Example.app/"]
+    legacyPayload["perAppTargets"] = ["service:BITS": "block", "/Applications/Example.app/": "direct"]
+    migrationDefaults.set(try JSONSerialization.data(withJSONObject: legacyPayload), forKey: "ElarniTunnelSettingsV1")
+    let migratedStore = TunnelSettingsStore(defaults: migrationDefaults)
+    guard migratedStore.current.socksPort == 10_999,
+          migratedStore.current.protectOnFailure == true,
+          migratedStore.current.perAppMode == "off",
+          migratedStore.current.perAppProcesses == ["/Applications/Example.app/"],
+          migratedStore.current.perAppTargets == ["/Applications/Example.app/": "direct"] else {
+      throw Failure(message: "legacy per-app migration lost unrelated settings: \(migratedStore.current)")
+    }
+    do {
+      _ = try AppTunnelSettings(
+        arguments: ["perAppMode": "off", "perAppProcesses": ["service:BITS"], "perAppTargets": [:]],
+        base: migratedStore.current
+      )
+      throw Failure(message: "new edit accepted foreign service:BITS rule")
+    } catch RunnerTunnelError.invalidSettings {}
+
+    var ownPortSettings = AppTunnelSettings.defaults
+    ownPortSettings.xrayTunEnabled = true
+    ownPortSettings.httpInboundEnabled = true
+    ownPortSettings.perAppMode = "bypass"
+    ownPortSettings.perAppProcesses = ["/Applications/Z.app/", "/Applications/A.app/", "/Applications/Z.app/"]
+    ownPortSettings.perAppTargets = [
+      "/Applications/A.app/": "proxy:http://127.0.0.1:\(ownPortSettings.httpPort)",
+      "/Applications/Z.app/": "proxy:socks5://127.0.0.1:\(ownPortSettings.socksPort)",
+    ]
+    do {
+      try ownPortSettings.validate(requireEffectiveRoutes: false)
+      throw Failure(message: "macOS AppTunnelSettings.validate accepted own-port proxies")
+    } catch RunnerTunnelError.perAppProxyOwnPort(let rules) {
+      guard rules == ["/Applications/Z.app/", "/Applications/A.app/"] else {
+        throw Failure(message: "own-port rule order mismatch: \(rules)")
+      }
+    }
+
+    // deleteTargets and remapTargets rewrite deleted/missing node:* targets to "routing", never dropping keys.
+    var targetSettings = AppTunnelSettings.defaults
+    targetSettings.perAppProcesses = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/"]
+    targetSettings.perAppTargets = [
+      "/Applications/A.app/": "node:old-1",
+      "/Applications/B.app/": "node:old-2",
+      "/Applications/C.app/": "block",
+    ]
+    let deleted = targetSettings.routingPerAppServersInstead(["old-1"])
+    guard deleted.perAppTargets == [
+      "/Applications/A.app/": "routing",
+      "/Applications/B.app/": "node:old-2",
+      "/Applications/C.app/": "block",
+    ] else {
+      throw Failure(message: "routingPerAppServersInstead mismatch: \(deleted.perAppTargets)")
+    }
+    let remapped = targetSettings.remappingPerAppServers(["old-1": "new-1"])
+    guard remapped.perAppTargets == [
+      "/Applications/A.app/": "node:new-1",
+      "/Applications/B.app/": "routing",
+      "/Applications/C.app/": "block",
+    ] else {
+      throw Failure(message: "remappingPerAppServers mismatch: \(remapped.perAppTargets)")
+    }
+    print("PASS perAppRouting golden fixture (\(cases.count) cases) and macOS AppTunnelSettings parity checks passed")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
@@ -5912,10 +6209,15 @@ struct NativeControlChecks {
         "xhttpSettings": ["extra": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]]],
       ]),
     ] {
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      let candidate = try withStream(stream)
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
       _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
-      guard !TunnelMethodChannel.outboundDialsThrough(try withStream(stream)) else {
-        throw Failure(message: "\(label) was flagged as chained")
+      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
+        servers: ["candidate": candidate],
+        rules: [(id: apps[0], serverID: "candidate")]
+      )
+      guard eligibility.chained.isEmpty else {
+        throw Failure(message: "\(label) was flagged as chained: \(eligibility.chained)")
       }
     }
     // echSockopt and downloadSettings.tlsSettings.echSockopt (even with penetrate: true) are chained.
@@ -5924,8 +6226,72 @@ struct NativeControlChecks {
       ["network": "xhttp", "sockopt": ["penetrate": true],
        "xhttpSettings": ["extra": ["downloadSettings": ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]]]]],
     ] {
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      let candidate = try withStream(stream)
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
       if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
+      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
+        servers: ["candidate": candidate],
+        rules: [(id: apps[0], serverID: "candidate")]
+      )
+      guard eligibility.chained == [apps[0]] else {
+        throw Failure(message: "live perAppTargetEligibility did not flag chained stream: \(eligibility)")
+      }
+    }
+    // Replay the full Rust-pinned golden fixture against live RoutingDomainDecoder.perAppTargetEligibility.
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/per_app_target_eligibility.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let fixtureRoot = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let fixtureCases = fixtureRoot["cases"] as? [[String: Any]],
+          fixtureCases.count >= 14 else {
+      throw Failure(message: "invalid per_app_target_eligibility.json fixture at \(fixtureURL.path)")
+    }
+    for entry in fixtureCases {
+      guard let name = entry["name"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let servers = payload["servers"] as? [String: Any],
+            let rawRules = payload["rules"] as? [[String: Any]],
+            let expected = entry["response"] as? [String: Any] else {
+        throw Failure(message: "malformed fixture case in per_app_target_eligibility.json")
+      }
+      let expectedDecoded = try RoutingDomainDecoder.decodePerAppTargetEligibility(expected)
+      let rules = try rawRules.map { rule -> (id: String, serverID: String) in
+        guard let id = rule["id"] as? String, let serverID = rule["serverId"] as? String else {
+          throw Failure(message: "malformed rule in fixture case \(name)")
+        }
+        return (id: id, serverID: serverID)
+      }
+      let actual = try RoutingDomainDecoder.perAppTargetEligibility(servers: servers, rules: rules)
+      guard actual == expectedDecoded else {
+        throw Failure(message: "fixture mismatch in \(name): got \(actual), expected \(expectedDecoded)")
+      }
+      let rawReply = try RoutingDomainDecoder.request("perAppTargetEligibility", payload: payload)
+      let rawDecoded = try RoutingDomainDecoder.decodePerAppTargetEligibility(rawReply)
+      guard rawDecoded == expectedDecoded else {
+        throw Failure(message: "raw FFI mismatch in \(name): got \(rawDecoded), expected \(expectedDecoded)")
+      }
+    }
+    // Reject bad schemaVersion and invalid FFI payloads.
+    for badResponse in [
+      ["chained": [], "missing": [], "chainedServers": []] as [String: Any],
+      ["schemaVersion": 2, "chained": [], "missing": [], "chainedServers": []],
+      ["schemaVersion": true, "chained": [], "missing": [], "chainedServers": []],
+      ["schemaVersion": 1, "chained": [1], "missing": [], "chainedServers": []],
+    ] {
+      if (try? RoutingDomainDecoder.decodePerAppTargetEligibility(badResponse)) != nil {
+        throw Failure(message: "decodePerAppTargetEligibility accepted malformed response: \(badResponse)")
+      }
+    }
+    let badStatus = try RoutingDomainDecoder.requestStatus("perAppTargetEligibility", payload: [
+      "servers": [:],
+      "rules": [],
+      "unknownField": true,
+    ])
+    guard badStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+      throw Failure(message: "unknown field returned status \(badStatus.status), expected INVALID_ARGUMENT")
     }
     // Non-string dialerProxy is left to the compiler as unsupported_profile, not per_app_target_chained.
     let nonString = try withStream(["sockopt": ["dialerProxy": 1]])

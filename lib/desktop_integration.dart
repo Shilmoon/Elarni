@@ -1,8 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show File, Platform;
 import 'package:flutter/foundation.dart' show kReleaseMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'desktop_catalog.dart';
+import 'desktop_proxy.dart';
+import 'domain_ffi.dart';
 import 'elarni_palette.dart';
 import 'tunnel_channel.dart';
 import 'update_check.dart';
@@ -32,6 +36,42 @@ enum UpdateStage { none, downloading, ready, installing, installed, failed }
 // Only desktop preferences, reminder date and opaque catalog IDs live here. Profiles stay in the
 // platform's encrypted catalog; desktop controls call the existing tunnel owner.
 final class DesktopIntegration extends ChangeNotifier {
+  /// Test-only override for Rust `settingsPlan` calls in pure-Dart widget tests
+  /// where the native domain library is not compiled. Production uses Rust FFI.
+  static DomainRequest? defaultSettingsDomain;
+  static ElarniDomainFfi? _nativeSettingsFfi;
+
+  DesktopIntegration({DomainRequest? settingsDomain})
+    : _settingsDomain = settingsDomain;
+
+  final DomainRequest? _settingsDomain;
+
+  static CatalogMap _nativeSettingsRequest(
+    String operation,
+    CatalogMap payload,
+  ) {
+    final ffi = _nativeSettingsFfi ??= Platform.isMacOS
+        ? ElarniDomainFfi.openProcess()
+        : Platform.isLinux
+        ? ElarniDomainFfi.openLibrary(
+            File(Platform.resolvedExecutable).parent.uri
+                .resolve('lib/libelarni_domain.so')
+                .toFilePath(),
+          )
+        : Platform.isWindows
+        ? ElarniDomainFfi.openLibrary(
+            File(Platform.resolvedExecutable).parent.uri
+                .resolve('elarni_domain.dll')
+                .toFilePath(),
+          )
+        : ElarniDomainFfi.openProcess();
+    return ffi.request({
+      'schemaVersion': 1,
+      'operation': operation,
+      'payload': payload,
+    });
+  }
+
   static const channel = MethodChannel('com.elarni/desktop');
   /// Shared update check cadence: daily after a successful read, hourly after a failed read or cut download.
   static const updateCheckInterval = Duration(hours: 24);
@@ -345,11 +385,18 @@ final class DesktopIntegration extends ChangeNotifier {
         final String stored when stored.length <= maxPingText => stored,
         _ => fallback,
       };
-      // "Current rules / active tunnel" is no longer a choice: it tested the
-      // selected server as Proxy does, and no other server.
-      pingProtocol = value['pingProtocol'] == 'activeProxy'
-          ? 'proxy'
-          : choice('pingProtocol', pingProtocols, 'tcp');
+      // Route legacy saved probe modes (such as "activeProxy" -> "proxy")
+      // through shared Rust settingsPlan, keeping desktop's "tcp" fallback.
+      final domain =
+          _settingsDomain ?? defaultSettingsDomain ?? _nativeSettingsRequest;
+      final migratedProtocol = DesktopProxy.migrateProbeMode(
+        value['pingProtocol'],
+        domain,
+        fallback: 'tcp',
+      );
+      pingProtocol = pingProtocols.contains(migratedProtocol)
+          ? migratedProtocol
+          : 'tcp';
       pingMethod = choice('pingMethod', pingMethods, 'GET');
       pingMode = choice('pingMode', pingModes, 'default');
       pingTimeout = choice('pingTimeout', pingTimeouts, 7);

@@ -139,68 +139,59 @@ extension TunnelMethodChannel {
       return (settings.perAppProcesses ?? []).filter { rules.contains($0) && named.insert($0).inserted }
     }
     guard missing.isEmpty else { throw RunnerTunnelError.perAppTargetMissing(named(missing)) }
-    var chained: Set<String> = []
+    var loadedServers: [String: Any] = [:]
+    var failedNodes: Set<String> = []
+    var eligibilityRules: [(id: String, serverID: String)] = []
     for (rule, node) in servers {
-      guard let config = try? catalog.outbound(nodeID: node) else { continue }
-      if Self.outboundDialsThrough(config) { chained.insert(rule) }
+      if failedNodes.contains(node) { continue }
+      if loadedServers[node] == nil {
+        guard let config = try? catalog.outbound(nodeID: node) else {
+          failedNodes.insert(node)
+          continue
+        }
+        loadedServers[node] = config
+      }
+      eligibilityRules.append((id: rule, serverID: node))
     }
+    let chained = Set(
+      try RoutingDomainDecoder.perAppTargetEligibility(
+        servers: loadedServers,
+        rules: eligibilityRules
+      ).chained
+    )
     guard chained.isEmpty else { throw RunnerTunnelError.perAppTargetChained(named(chained)) }
     map["perAppTargets"] = targets
     return map
-  }
-
-  /// Whether `config`'s first outbound dials through another server, matching
-  /// `native/elarni-domain/src/compiler.rs`. Empty `""` and `null` are unchained;
-  /// non-null non-string values return `false` so the compiler rejects them as `unsupported_profile`.
-  static func outboundDialsThrough(_ config: [String: Any]) -> Bool {
-    let outbound = config["outbounds"] == nil ? config : (config["outbounds"] as? [Any])?.first as? [String: Any]
-    guard let stream = outbound?["streamSettings"] as? [String: Any] else { return false }
-    func dialer(_ sockopt: Any?) -> Any? { (sockopt as? [String: Any])?["dialerProxy"] }
-    func invalid(_ value: Any?) -> Bool {
-      guard let value else { return false }
-      return !(value is NSNull) && !(value is String)
-    }
-    func chained(_ value: Any?) -> Bool { (value as? String)?.isEmpty == false }
-    let sockopt = stream["sockopt"] as? [String: Any]
-    let mainDialer = dialer(sockopt)
-    let echDialer = dialer((stream["tlsSettings"] as? [String: Any])?["echSockopt"])
-    let download = downloadSettings(stream)
-    let downloadDialer = dialer(download?["sockopt"])
-    let downloadEchDialer = dialer((download?["tlsSettings"] as? [String: Any])?["echSockopt"])
-    if invalid(mainDialer) || invalid(echDialer) || invalid(downloadDialer) || invalid(downloadEchDialer) {
-      return false
-    }
-    if chained(mainDialer) || chained(echDialer) { return true }
-    let penetrate = (sockopt?["penetrate"] as? NSNumber)
-      .map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } == true
-    return (!penetrate && chained(downloadDialer)) || chained(downloadEchDialer)
-  }
-
-  private static func downloadSettings(_ stream: [String: Any]) -> [String: Any]? {
-    let rawMethod = stream["method"].flatMap { $0 is NSNull ? nil : $0 }
-    let rawNetwork = rawMethod ?? stream["network"]
-    let network = (rawNetwork as? String)?.lowercased() ?? "raw"
-    guard network == "xhttp" || network == "splithttp" else { return nil }
-    let key = stream["xhttpSettings"] is [String: Any] ? "xhttpSettings" : "splithttpSettings"
-    guard let transport = stream[key] as? [String: Any] else { return nil }
-    let rawExtra = transport["extra"].flatMap { $0 is NSNull ? nil : $0 }
-    let container = rawExtra != nil ? (rawExtra as? [String: Any]) : transport
-    return container?["downloadSettings"] as? [String: Any]
   }
 
   /// Per-app server targets whose server is missing or dials through another server.
   func perAppBrokenTargets(store: SubscriptionStore) -> (missing: Set<String>, chained: Set<String>) {
     let settings = settingsStore.current
     guard (settings.perAppMode ?? "off") != "off", !settings.perAppTargets.isEmpty else { return ([], []) }
-    var missing: Set<String> = [], chained: Set<String> = []
+    var missing: Set<String> = []
+    var loadedServers: [String: Any] = [:]
+    var failedNodes: Set<String> = []
+    var eligibilityRules: [(id: String, serverID: String)] = []
     for (rule, target) in settings.perAppTargets where target.hasPrefix("node:") {
       let node = String(target.dropFirst(5))
       do { _ = try store.outboundRef(nodeID: node) }
       catch SubscriptionError.notFound { missing.insert(rule); continue }
       catch { continue }
-      if let config = try? store.outbound(nodeID: node), Self.outboundDialsThrough(config) { chained.insert(rule) }
+      if failedNodes.contains(node) { continue }
+      if loadedServers[node] == nil {
+        guard let config = try? store.outbound(nodeID: node) else {
+          failedNodes.insert(node)
+          continue
+        }
+        loadedServers[node] = config
+      }
+      eligibilityRules.append((id: rule, serverID: node))
     }
-    return (missing, chained)
+    let chained = (try? RoutingDomainDecoder.perAppTargetEligibility(
+      servers: loadedServers,
+      rules: eligibilityRules
+    ).chained) ?? []
+    return (missing, Set(chained))
   }
 
   @MainActor
@@ -325,13 +316,25 @@ struct AppTunnelSettings: Codable, Equatable {
     // load (no base) reads the stored text.
     switch arguments["customDNS"] {
     case let fields as [String: Any]:
-      guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw RunnerTunnelError.invalidSettings }
+      guard JSONSerialization.isValidJSONObject(fields),
+            let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]),
+            let text = String(data: data, encoding: .utf8) else {
+        throw RunnerTunnelError.invalidSettings
+      }
       arguments["customDNS"] = text
     case .none, is NSNull: break
     case is String where base == nil: break
     default: throw RunnerTunnelError.invalidSettings
     }
-    let merged = (base ?? Self.defaults).planMap.merging(arguments) { _, supplied in supplied }
+    var defaultsMap = (base ?? Self.resolvedDefaults()).planMap
+    if base == nil,
+       arguments["profileDNSMode"] == nil || arguments["profileDNSMode"] is NSNull,
+       let legacyDNS = arguments["useDNSFromJSON"] as? NSNumber,
+       CFGetTypeID(legacyDNS) == CFBooleanGetTypeID(),
+       !legacyDNS.boolValue {
+      defaultsMap.removeValue(forKey: "profileDNSMode")
+    }
+    let merged = defaultsMap.merging(arguments) { _, supplied in supplied }
     guard let data = try? JSONSerialization.data(withJSONObject: merged),
           var value = try? JSONDecoder().decode(Self.self, from: data) else {
       throw RunnerTunnelError.invalidSettings
@@ -361,14 +364,34 @@ struct AppTunnelSettings: Codable, Equatable {
       throw RunnerTunnelError.invalidSettings
     }
     self = value
-    // Migrate the former 40–50 MiB-only setting: it forces continuous GC on desktop workloads, and
-    // the extension runs plans saved with it unlimited. A new choice in that range is refused below.
-    if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
+    // Migrate inactive legacy per-app rules (e.g. Windows `service:BITS` saved under `perAppMode == "off"`
+    // before platform rule validation tightened) without resetting unrelated settings or changing active routing.
+    if base == nil, (perAppMode ?? "off") == "off", let existing = perAppProcesses, !existing.isEmpty {
+      let kept = existing.filter { rule in
+        guard let reply = try? Self.perAppDomainRequest([
+          "op": "validateSettings",
+          "platform": "macos",
+          "mode": "off",
+          "processes": [rule],
+          "targets": [:],
+          "xrayTunEnabled": xrayTunEnabled,
+          "socksPort": socksPort,
+          "httpPort": httpPort,
+          "httpInboundEnabled": httpInboundEnabled,
+        ]) else { return true }
+        return (reply["ok"] as? Bool) == true
+      }
+      if kept.count != existing.count {
+        let keptSet = Set(kept)
+        perAppProcesses = kept
+        perAppTargets = perAppTargets.filter { keptSet.contains($0.key) }
+      }
+    }
     if !legacyUnsupported {
       includedRoutes = routePlan.canonicalIncluded
       excludedRoutes = routePlan.canonicalExcluded
     }
-    try validate(requireEffectiveRoutes: base != nil, allowLegacyRoutes: legacyUnsupported)
+    try validateAndMigrate(initialLoad: base == nil, requireEffectiveRoutes: base != nil, allowLegacyRoutes: legacyUnsupported)
   }
 
   var routesIPv6: Bool {
@@ -406,49 +429,159 @@ struct AppTunnelSettings: Codable, Equatable {
     return result
   }
 
-  func validate(requireEffectiveRoutes: Bool = true, allowLegacyRoutes: Bool = false) throws {
-    func range(_ value: String, _ min: Int, _ max: Int) -> Bool {
-      let parts = value.split(separator: "-", omittingEmptySubsequences: false)
-      guard value.utf8.count <= 11, (1...2).contains(parts.count),
-            parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }),
-            let low = Int(parts[0]), let high = Int(parts[parts.count - 1]) else { return false }
-      return low >= min && low <= high && high <= max
+  private static func isSchemaV1(_ reply: [String: Any]) -> Bool {
+    guard let version = reply["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID() else { return false }
+    return version.intValue == 1 && Double(version.intValue) == version.doubleValue
+  }
+
+  private static func isBoolTrue(_ value: Any?) -> Bool {
+    guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+    return flag.boolValue
+  }
+
+  /// Injectable test hook for `settingsPlan`; production defaults to live Rust FFI.
+  static var domainPlan: (([String: Any]) throws -> [String: Any])?
+
+  /// Portable settings keys allowed across the Rust `settingsPlan` boundary.
+  static let portableKeys: Set<String> = [
+    "schemaVersion", "socksPort", "httpPort", "httpInboundEnabled", "allowLAN", "inboundAuthEnabled",
+    "subscriptionAutoUpdateHours", "preferredIP", "profilePreferredIP", "profileDNSMode", "useDNSFromJSON",
+    "customDNS", "probeMode", "sniffingEnabled", "fragmentationEnabled", "fragmentPackets", "fragmentLength",
+    "fragmentInterval", "muxEnabled", "tlsFingerprint", "memoryLimitMB", "idleTimeoutSeconds",
+    "tcpMaxConnections", "udpMaxConnections", "logLevel", "includedRoutes", "excludedRoutes", "trustedWiFiNetworks",
+  ]
+
+  /// Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`.
+  static func settingsPlan(_ payload: [String: Any]) throws -> [String: Any] {
+    let reply: [String: Any]
+    if let hook = domainPlan {
+      reply = try hook(payload)
+    } else if let live = try? RoutingDomainDecoder.request("settingsPlan", payload: payload) {
+      reply = live
+    } else {
+      throw RunnerTunnelError.invalidSettings
     }
-    guard schemaVersion == 1,
-          (1...168).contains(subscriptionAutoUpdateHours),
-          ["off", "bypass", "proxyOnly"].contains(perAppMode ?? "off"),
-          (perAppMode ?? "off") == "off" || (xrayTunEnabled && !(perAppProcesses ?? []).isEmpty),
-          (perAppProcesses ?? []).count <= 256,
-          (perAppProcesses ?? []).allSatisfy({ !$0.isEmpty && $0.utf8.count <= 1024 &&
-            $0 == $0.trimmingCharacters(in: .whitespacesAndNewlines) &&
-            $0.rangeOfCharacter(from: .controlCharacters) == nil }),
-          fragmentPackets == nil || fragmentPackets == "tlshello" || range(fragmentPackets!, 1, 65535),
-          range(fragmentLength ?? "100-200", 1, 65535), range(fragmentInterval ?? "0-1", 0, 1000),
-          (1...65_535).contains(socksPort), (1...65_535).contains(httpPort),
-          ["none", "error", "warning", "info", "debug"].contains(logLevel),
-          !httpInboundEnabled || socksPort != httpPort,
-          !inboundAuthEnabled || inboundCredentialRef != nil,
-          !allowLAN || inboundAuthEnabled,
-          ["ipv4", "ipv6", "automatic"].contains(preferredIP),
-          profilePreferredIP == nil || ["ipv4", "ipv6", "automatic"].contains(profilePreferredIP!),
-          profileDNSMode == nil || ["inherit", "routing", "default", "custom"].contains(profileDNSMode!),
-          tlsFingerprint == nil || ["server", "chrome", "firefox", "safari", "random", "randomized"].contains(tlsFingerprint!),
-          (memoryLimitMB == 0 || (51...4096).contains(memoryLimitMB)),
-          (30...3_600).contains(idleTimeoutSeconds),
-          (1...4_096).contains(tcpMaxConnections),
-          (1...4_096).contains(udpMaxConnections),
-          (1...64).contains(includedRoutes.count),
-          excludedRoutes.count <= 64,
-          trustedWiFiNetworks.count <= 64,
-          trustedWiFiNetworks.allSatisfy({ (1...32).contains($0.utf8.count) &&
-            $0.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) }),
-          Set(includedRoutes).count == includedRoutes.count,
-          Set(excludedRoutes).count == excludedRoutes.count,
-          perAppTargets.allSatisfy({ process, target in
-            (perAppProcesses ?? []).contains(process) && (["direct", "routing", "block"].contains(target) ||
-              target.hasPrefix("node:") && (6...133).contains(target.count) ||
-              target.hasPrefix("proxy:") && proxyPort(String(target.dropFirst(6))) != nil)
-          }) else {
+    guard isSchemaV1(reply) else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    return reply
+  }
+
+  /// Resolves portable defaults from Rust `settingsPlan(op: "defaults")`, keeping macOS-only defaults local.
+  static func resolvedDefaults() -> AppTunnelSettings {
+    var base = AppTunnelSettings()
+    guard let portable = try? settingsPlan(["op": "defaults"]) else { return base }
+    if let v = portable["socksPort"] as? Int { base.socksPort = v }
+    if let v = portable["httpPort"] as? Int { base.httpPort = v }
+    if let v = portable["httpInboundEnabled"] as? Bool { base.httpInboundEnabled = v }
+    if let v = portable["allowLAN"] as? Bool { base.allowLAN = v }
+    if let v = portable["inboundAuthEnabled"] as? Bool { base.inboundAuthEnabled = v }
+    if let v = portable["subscriptionAutoUpdateHours"] as? Int { base.subscriptionAutoUpdateHours = v }
+    if let v = portable["preferredIP"] as? String { base.preferredIP = v }
+    if let v = portable["profilePreferredIP"] as? String, v != "inherit" { base.profilePreferredIP = v }
+    if let v = portable["profileDNSMode"] as? String { base.profileDNSMode = v }
+    if let v = portable["useDNSFromJSON"] as? Bool { base.useDNSFromJSON = v }
+    if let v = portable["sniffingEnabled"] as? Bool { base.sniffingEnabled = v }
+    if let v = portable["fragmentationEnabled"] as? Bool { base.fragmentationEnabled = v }
+    if let v = portable["fragmentPackets"] as? String { base.fragmentPackets = v }
+    if let v = portable["fragmentLength"] as? String { base.fragmentLength = v }
+    if let v = portable["fragmentInterval"] as? String { base.fragmentInterval = v }
+    if let v = portable["muxEnabled"] as? Bool { base.muxEnabled = v }
+    if let v = portable["tlsFingerprint"] as? String, v != "server" { base.tlsFingerprint = v }
+    if let v = portable["memoryLimitMB"] as? Int { base.memoryLimitMB = v }
+    if let v = portable["idleTimeoutSeconds"] as? Int { base.idleTimeoutSeconds = v }
+    if let v = portable["tcpMaxConnections"] as? Int { base.tcpMaxConnections = v }
+    if let v = portable["udpMaxConnections"] as? Int { base.udpMaxConnections = v }
+    if let v = portable["logLevel"] as? String { base.logLevel = v }
+    if let v = portable["includedRoutes"] as? [String] { base.includedRoutes = v }
+    if let v = portable["excludedRoutes"] as? [String] { base.excludedRoutes = v }
+    if let v = portable["trustedWiFiNetworks"] as? [String] { base.trustedWiFiNetworks = v }
+    return base
+  }
+
+  /// Portable settings payload with credentials and OS-only fields stripped locally.
+  func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) -> [String: Any] {
+    var map = planMap.filter { Self.portableKeys.contains($0.key) }
+    if let customDNS {
+      if let fields = RoutingDomainDecoder.customDNSFields(customDNS) {
+        map["customDNS"] = fields
+      } else if allowInvalidCustomDNS {
+        map["customDNS"] = customDNS
+      } else {
+        map.removeValue(forKey: "customDNS")
+      }
+    }
+    return map
+  }
+
+  private mutating func validateAndMigrate(
+    initialLoad: Bool,
+    requireEffectiveRoutes: Bool,
+    allowLegacyRoutes: Bool = false
+  ) throws {
+    let reply = try Self.settingsPlan([
+      "op": "validate",
+      "platform": "macos",
+      "settings": portableSettingsPayload(allowInvalidCustomDNS: true),
+      "hasCredentials": inboundCredentialRef != nil,
+      "initialLoad": initialLoad,
+    ])
+    guard Self.isBoolTrue(reply["ok"]),
+          let normalized = reply["normalized"] as? [String: Any] else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    if initialLoad, Self.isBoolTrue(reply["migratedMemoryLimit"]),
+       let migrated = normalized["memoryLimitMB"] as? Int {
+      memoryLimitMB = migrated
+    }
+    if let derived = normalized["useDNSFromJSON"] as? NSNumber,
+       CFGetTypeID(derived) == CFBooleanGetTypeID() {
+      useDNSFromJSON = derived.boolValue
+    }
+    if initialLoad, profileDNSMode == nil, !useDNSFromJSON,
+       let mode = normalized["profileDNSMode"] as? String {
+      profileDNSMode = mode
+    }
+    if normalized["profilePreferredIP"] == nil {
+      profilePreferredIP = nil
+    }
+    try validateLocal(requireEffectiveRoutes: requireEffectiveRoutes, allowLegacyRoutes: allowLegacyRoutes)
+  }
+
+  func validate(requireEffectiveRoutes: Bool = true, allowLegacyRoutes: Bool = false) throws {
+    let reply = try Self.settingsPlan([
+      "op": "validate",
+      "platform": "macos",
+      "settings": portableSettingsPayload(allowInvalidCustomDNS: true),
+      "hasCredentials": inboundCredentialRef != nil,
+      "initialLoad": false,
+    ])
+    guard Self.isBoolTrue(reply["ok"]) else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    try validateLocal(requireEffectiveRoutes: requireEffectiveRoutes, allowLegacyRoutes: allowLegacyRoutes)
+  }
+
+  private func validateLocal(requireEffectiveRoutes: Bool, allowLegacyRoutes: Bool = false) throws {
+    guard Set(includedRoutes).count == includedRoutes.count,
+          Set(excludedRoutes).count == excludedRoutes.count else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    let perAppReply = try Self.perAppDomainRequest([
+      "op": "validateSettings",
+      "platform": "macos",
+      "mode": perAppMode ?? "off",
+      "processes": perAppProcesses ?? [],
+      "targets": perAppTargets,
+      "xrayTunEnabled": xrayTunEnabled,
+      "socksPort": socksPort,
+      "httpPort": httpPort,
+      "httpInboundEnabled": httpInboundEnabled,
+    ])
+    let perAppOK = (perAppReply["ok"] as? Bool) == true
+    let perAppCause = perAppReply["cause"] as? String
+    if !perAppOK && perAppCause != "ownPort" {
       throw RunnerTunnelError.invalidSettings
     }
     guard let routePlan = Self.routePlan(
@@ -480,42 +613,57 @@ struct AppTunnelSettings: Codable, Equatable {
     if (perAppMode ?? "off") != "off", !perAppTargets.isEmpty {
       sizedSettings["perAppTargets"] = perAppTargets
     }
-    guard let encodedSettings = try? JSONSerialization.data(withJSONObject: sizedSettings, options: [.sortedKeys]),
+    guard !sizedSettings.isEmpty,
+          let encodedSettings = try? JSONSerialization.data(withJSONObject: sizedSettings, options: [.sortedKeys]),
           encodedSettings.count <= Self.maxSettingsPayloadBytes else {
       throw RunnerTunnelError.invalidSettings
     }
-    var seen: Set<String> = []
-    let ownPortRules = (perAppProcesses ?? []).filter { process in
-      guard seen.insert(process).inserted,
-            let target = perAppTargets[process], target.hasPrefix("proxy:"),
-            let port = proxyPort(String(target.dropFirst(6))) else { return false }
-      return port == socksPort || (httpInboundEnabled && port == httpPort)
+    if !perAppOK {
+      guard let ownPortRules = perAppReply["ownPortRules"] as? [String], !ownPortRules.isEmpty else {
+        throw RunnerTunnelError.invalidSettings
+      }
+      throw RunnerTunnelError.perAppProxyOwnPort(ownPortRules)
     }
-    guard ownPortRules.isEmpty else { throw RunnerTunnelError.perAppProxyOwnPort(ownPortRules) }
   }
 
-  /// A per-app proxy's port when it is SOCKS5 or HTTP on this Mac without a login, else nil.
-  private func proxyPort(_ text: String) -> Int? {
-    guard let url = URLComponents(string: text), let scheme = url.scheme?.lowercased(),
-          ["socks", "socks5", "http"].contains(scheme),
-          let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
-          host.lowercased() == "localhost" || IPv4Address(host)?.isLoopback == true || IPv6Address(host)?.isLoopback == true,
-          // HTTP defaults to port 80; SOCKS has no default.
-          let port = url.port ?? (scheme == "http" ? 80 : nil), (1...65_535).contains(port),
-          url.user == nil, url.password == nil, url.query == nil, url.fragment == nil, ["", "/"].contains(url.path)
-    else { return nil }
-    return port
+  /// Validates that a `perAppRouting` reply carries integer `schemaVersion == 1`.
+  static func validatePerAppSchemaVersion(_ reply: [String: Any]) throws {
+    guard let version = reply["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.intValue == 1,
+          version.doubleValue == 1.0 else {
+      throw RunnerTunnelError.invalidSettings
+    }
+  }
+
+  static func perAppDomainRequest(_ payload: [String: Any]) throws -> [String: Any] {
+    let reply: [String: Any]
+    do {
+      reply = try RoutingDomainDecoder.request("perAppRouting", payload: payload)
+    } catch {
+      throw RunnerTunnelError.invalidSettings
+    }
+    try validatePerAppSchemaVersion(reply)
+    return reply
   }
 
   /// These settings after a restore renumbered servers ([nodeIDs] from the old IDs to the new ones). A
   /// server target that did not come back follows the routing rules, as after a delete: with no target,
   /// Bypass would send its app around the VPN.
   func remappingPerAppServers(_ nodeIDs: [String: String]) -> AppTunnelSettings {
-    var result = self
-    result.perAppTargets = perAppTargets.mapValues { target in
-      guard target.hasPrefix("node:") else { return target }
-      return nodeIDs[String(target.dropFirst(5))].map { "node:" + $0 } ?? "routing"
+    guard !perAppTargets.isEmpty else { return self }
+    var payload: [String: Any] = [
+      "op": "remapTargets",
+      "targets": perAppTargets,
+      "nodeIdMap": nodeIDs,
+    ]
+    if let processes = perAppProcesses { payload["processes"] = processes }
+    guard let reply = try? Self.perAppDomainRequest(payload),
+          let updated = reply["targets"] as? [String: String] else {
+      preconditionFailure("perAppRouting remapTargets returned an invalid response")
     }
+    var result = self
+    result.perAppTargets = updated
     return result
   }
 
@@ -523,11 +671,18 @@ struct AppTunnelSettings: Codable, Equatable {
   /// the routing rules instead of pointing at a server that is no longer available.
   func routingPerAppServersInstead(_ nodeIDs: Set<String>) -> AppTunnelSettings {
     guard !nodeIDs.isEmpty, !perAppTargets.isEmpty else { return self }
-    var result = self
-    result.perAppTargets = perAppTargets.mapValues { target in
-      guard target.hasPrefix("node:"), nodeIDs.contains(String(target.dropFirst(5))) else { return target }
-      return "routing"
+    var payload: [String: Any] = [
+      "op": "deleteTargets",
+      "targets": perAppTargets,
+      "deletedNodeIds": Array(nodeIDs),
+    ]
+    if let processes = perAppProcesses { payload["processes"] = processes }
+    guard let reply = try? Self.perAppDomainRequest(payload),
+          let updated = reply["targets"] as? [String: String] else {
+      preconditionFailure("perAppRouting deleteTargets returned an invalid response")
     }
+    var result = self
+    result.perAppTargets = updated
     return result
   }
 
@@ -599,17 +754,23 @@ struct AppTunnelSettings: Codable, Equatable {
   }
 
   var connectionPlanMap: [String: Any] {
-    var map = planMap
-    map.removeValue(forKey: "subscriptionAutoUpdateHours")
-    map.removeValue(forKey: "logLevel")
-    // On Demand rules, not the provider, carry the Wi-Fi rule.
-    map.removeValue(forKey: "connectOnUntrustedWiFi")
-    map.removeValue(forKey: "trustedWiFiNetworks")
-    map.removeValue(forKey: "protectOnFailure")
-    // The channel adds them with each server's keychain entry.
-    map.removeValue(forKey: "perAppTargets")
-    // A Custom DNS draft changes the tunnel only while it is chosen.
-    if profileDNSMode != "custom" { map.removeValue(forKey: "customDNS") }
+    guard let reply = try? Self.settingsPlan([
+      "op": "runtime", "platform": "macos", "settings": portableSettingsPayload(),
+    ]), var map = reply["runtimeSettings"] as? [String: Any] else {
+      return [:]
+    }
+    map["enforceRoutes"] = enforceRoutes
+    map["includeAllNetworks"] = includeAllNetworks
+    map["resolveServer"] = resolveServer
+    map["xrayTunEnabled"] = xrayTunEnabled
+    if let perAppMode { map["perAppMode"] = perAppMode }
+    if let perAppProcesses { map["perAppProcesses"] = perAppProcesses }
+    map["monitoringEnabled"] = monitoringEnabled
+    map["recordDiagnostics"] = recordDiagnostics
+    map["hideVPNIcon"] = hideVPNIcon
+    if let ref = inboundCredentialRef { map["inboundCredentialRef"] = ref }
+    // Rust omits customDNS unless profileDNSMode == "custom"; TunnelRuntimeSettings decodes JSON text.
+    if map["customDNS"] != nil { map["customDNS"] = customDNS }
     return map
   }
 
@@ -618,27 +779,13 @@ struct AppTunnelSettings: Codable, Equatable {
   }
 
   var compilerRuntime: [String: Any] {
-    var runtime: [String: Any] = [
-      "fragmentationEnabled": fragmentationEnabled,
-      "fragmentPackets": fragmentPackets ?? "tlshello",
-      "fragmentLength": fragmentLength ?? "100-200",
-      "fragmentInterval": fragmentInterval ?? "0-1",
-      "muxEnabled": muxEnabled,
-      "tlsFingerprint": tlsFingerprint ?? "server",
-      "preferredIp": preferredIP,
-      "connectionIdleSeconds": idleTimeoutSeconds,
-      "sniffingEnabled": sniffingEnabled,
-      "httpInboundEnabled": httpInboundEnabled,
-      "httpPort": httpPort,
-      "allowLan": allowLAN,
-      "useDnsFromJson": useDNSFromJSON,
-      "profileDnsMode": profileDNSMode ?? "inherit",
-      "perAppMode": perAppMode ?? "off",
-      "perAppProcesses": perAppProcesses ?? [],
-    ]
-    if profileDNSMode == "custom", let custom = RoutingDomainDecoder.customDNSFields(customDNS) {
-      runtime["customDns"] = custom
+    guard let reply = try? Self.settingsPlan([
+      "op": "runtime", "platform": "macos", "settings": portableSettingsPayload(),
+    ]), var runtime = reply["compilerRuntime"] as? [String: Any] else {
+      return [:]
     }
+    runtime["perAppMode"] = perAppMode ?? "off"
+    runtime["perAppProcesses"] = perAppProcesses ?? []
     return runtime
   }
 
@@ -800,7 +947,7 @@ final class TunnelSettingsStore {
        let saved = try? AppTunnelSettings(arguments: arguments) {
       current = saved
     } else {
-      current = .defaults
+      current = AppTunnelSettings.resolvedDefaults()
     }
     // The old 256 TCP / 128 UDP defaults refuse new flows under daily load.
     // Raise them once; a value the user picks afterwards is kept.

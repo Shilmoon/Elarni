@@ -1706,6 +1706,69 @@ pub(crate) fn has_invalid_dialer_proxy(outbound: &Value) -> bool {
     false
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PerAppTargetEligibilityRequest {
+    pub(crate) servers: BTreeMap<String, Value>,
+    pub(crate) rules: Vec<PerAppTargetRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PerAppTargetRule {
+    pub(crate) id: String,
+    pub(crate) server_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PerAppTargetEligibilityResponse {
+    pub(crate) schema_version: u32,
+    pub(crate) chained: Vec<String>,
+    pub(crate) missing: Vec<String>,
+    pub(crate) chained_servers: Vec<String>,
+}
+
+fn per_app_server_is_chained(server: &Value) -> bool {
+    let Some(object) = server.as_object() else {
+        return false;
+    };
+    let outbound = match object.get("outbounds") {
+        Some(outbounds) => match outbounds.as_array().and_then(|items| items.first()) {
+            Some(first) if first.is_object() => first,
+            _ => return false,
+        },
+        None => server,
+    };
+    !has_invalid_dialer_proxy(outbound) && !outbound_dependency_paths(outbound).is_empty()
+}
+
+pub(crate) fn per_app_target_eligibility(
+    request: &PerAppTargetEligibilityRequest,
+) -> PerAppTargetEligibilityResponse {
+    let mut chained_server_set = BTreeSet::new();
+    for (server_id, server) in &request.servers {
+        if per_app_server_is_chained(server) {
+            chained_server_set.insert(server_id.as_str());
+        }
+    }
+    let mut chained = Vec::new();
+    let mut missing = Vec::new();
+    for rule in &request.rules {
+        if !request.servers.contains_key(&rule.server_id) {
+            missing.push(rule.id.clone());
+        } else if chained_server_set.contains(rule.server_id.as_str()) {
+            chained.push(rule.id.clone());
+        }
+    }
+    PerAppTargetEligibilityResponse {
+        schema_version: 1,
+        chained,
+        missing,
+        chained_servers: chained_server_set.into_iter().map(str::to_owned).collect(),
+    }
+}
+
 pub(crate) fn outbound_dependencies(outbound: &Value) -> Vec<&str> {
     let mut result = Vec::new();
     if let Some(tag) = nonempty_tag(outbound.pointer("/streamSettings/sockopt/dialerProxy")) {

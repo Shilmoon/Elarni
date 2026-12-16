@@ -183,6 +183,9 @@ class CheckChangedSelection(unittest.TestCase):
         for path in (
             'native/elarni-domain/tests/fixtures/recovery_decisions.json',
             'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
+            'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
+            'native/elarni-domain/tests/fixtures/per_app_routing.json',
+            'native/elarni-domain/tests/fixtures/settings_plan.json',
         ):
             self.write(path, '{}\n')
             self.assertEqual(
@@ -445,6 +448,7 @@ class CIJobSelection(unittest.TestCase):
                      'native/elarni-domain/tests/fixtures/recovery_decisions.json',
                      'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
                      'native/shared/version_folder.h', 'native/elarni-domain/tests/fixtures/version_folder_cases.json',
+                     'native/elarni-domain/tests/fixtures/settings_plan.json',
                      'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
             self.assertEqual(self.jobs(path), self.ALL, path)
 
