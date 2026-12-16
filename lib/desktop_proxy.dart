@@ -401,10 +401,12 @@ final class DesktopProxy {
 
   Future<void> handleLinks(List<String> values) {
     // A stop link must reach the command owner while a connect link is pending.
+    var classified = false;
     ConnectionAction? action;
     if (values.length == 1) {
       try {
         action = _classifyLinkAction(values.single);
+        classified = true;
       } on Object {
         action = null;
       }
@@ -412,12 +414,19 @@ final class DesktopProxy {
     final generation = _linkStopGeneration;
     if (action == ConnectionAction.disconnect ||
         action == ConnectionAction.toggle && _automation.intent) {
-      return _handleLinks(values, generation);
+      return _handleLinks(values, generation, classified, action);
     }
-    return _links = _links.then((_) => _handleLinks(values, generation));
+    return _links = _links.then(
+      (_) => _handleLinks(values, generation, classified, action),
+    );
   }
 
-  Future<void> _handleLinks(List<String> values, int generation) async {
+  Future<void> _handleLinks(
+    List<String> values,
+    int generation, [
+    bool preclassified = false,
+    ConnectionAction? preclassifiedAction,
+  ]) async {
     String? failure;
     for (final value in values.take(16)) {
       final scheme = Uri.tryParse(value)?.scheme.toLowerCase();
@@ -444,7 +453,9 @@ final class DesktopProxy {
       try {
         if (utf8.encode(value).length > 4 * 1024 * 1024)
           throw desktopError('import_too_large');
-        final action = _classifyLinkAction(value);
+        final action = preclassified
+            ? preclassifiedAction
+            : _classifyLinkAction(value);
         if (action != null) {
           if (action == ConnectionAction.status) continue;
           final stop =

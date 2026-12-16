@@ -144,10 +144,14 @@ void main() {
   // The window words the code in its language.
   test('a client link that cannot be imported is reported by code', () async {
     final notices = <String?>[];
+    var classifyCalls = 0;
     final proxy = DesktopProxy(
       corePath: 'unused-core',
       domainPath: 'unused-domain',
-      domainSync: nonCommandDomain,
+      domainSync: (operation, payload) {
+        classifyCalls++;
+        return nonCommandDomain(operation, payload);
+      },
       catalogIO: (_, _) async => throw PlatformException(code: 'storage_busy'),
       platformIO: (_, _) async => {},
       confirmLink: (_) async => true,
@@ -158,6 +162,7 @@ void main() {
       'vless://00000000-0000-4000-8000-000000000001@127.0.0.1:443#Fixture',
     ]);
     expect(notices, ['links_failed']);
+    expect(classifyCalls, 1);
   });
 
   // Both ShadowQUIC schemes the system hands over are offered for import, as
