@@ -2,12 +2,13 @@
 //! (`Vendor/libXray/share/xdns_policy.go`) that makes the same checks in the same order, so the
 //! first failure gives Go's category and detail. `Vendor/libXray/share/testdata/xdns_cases.json`
 //! holds both to the same answers. Nothing in production calls it: `validate_finalmask` refuses
-//! every XDNS mask.
+//! every XDNS mask. `carries` and `resolvers` read an outbound for `profile_endpoints`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::Value;
 
+use crate::compiler::CompileError;
 use crate::profile::{selector_matches, validate_provider_policy_profile};
 use crate::strict_json::{self, Json, Members, StrictJsonError, go_float64, json_key, member};
 
@@ -172,18 +173,19 @@ fn carrier(outbound: &Members) -> bool {
     mask_type(object(folded(stream, "finalmask")))
 }
 
-fn mask_type(mask: &Members) -> bool {
-    // Go's strings.EqualFold: beside ASCII case, only the long s folds to a letter of "xdns".
-    let is_xdns = |kind: &str| {
-        let fold = |c: char| {
-            if c == '\u{17f}' {
-                's'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        };
-        kind.chars().map(fold).eq("xdns".chars())
+/// Go's strings.EqualFold: beside ASCII case, only the long s folds to a letter of "xdns".
+fn is_xdns(kind: &str) -> bool {
+    let fold = |c: char| {
+        if c == '\u{17f}' {
+            's'
+        } else {
+            c.to_ascii_lowercase()
+        }
     };
+    kind.chars().map(fold).eq("xdns".chars())
+}
+
+fn mask_type(mask: &Members) -> bool {
     folded(mask, "udp")
         .and_then(Json::as_array)
         .is_some_and(|udp| {
@@ -192,6 +194,70 @@ fn mask_type(mask: &Members) -> bool {
                 kind.is_some_and(is_xdns)
             })
         })
+}
+
+/// The members of `value` under a key in any case: a read value keeps every spelling.
+fn spellings<'a>(value: &'a Value, want: &'a str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+    let members = value.as_object().into_iter().flatten();
+    members.filter(move |(key, _)| json_key(key) == want)
+}
+
+fn is_xdns_entry(entry: &Value) -> bool {
+    spellings(entry, "type").any(|(_, kind)| kind.as_str().is_some_and(is_xdns))
+}
+
+/// `carrier`, of an outbound as `profile_endpoints` holds it.
+pub(crate) fn carries(outbound: &Value) -> bool {
+    spellings(outbound, "streamsettings")
+        .flat_map(|(_, stream)| spellings(stream, "finalmask"))
+        .flat_map(|(_, mask)| spellings(mask, "udp"))
+        .filter_map(|(_, udp)| udp.as_array())
+        .flatten()
+        .any(is_xdns_entry)
+}
+
+/// The addresses the XDNS masks of an outbound send to, each with its path under the outbound,
+/// in the provider's order. An error where a resolver is not a `resolver_addr`, where the masks
+/// name none (Xray starts no XDNS client without one), or where a key on the way has another
+/// spelling: Xray reads keys in any case, and a path names one.
+pub(crate) fn resolvers(outbound: &Value) -> Result<Vec<(String, IpAddr)>, CompileError> {
+    const UNREADABLE: CompileError = CompileError::InvalidOutbound;
+    fn sole<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>, CompileError> {
+        let folded = json_key(key);
+        let mut found = spellings(value, &folded).map(|(spelling, _)| spelling == key);
+        match (found.next(), found.next()) {
+            (None, _) => Ok(None),
+            (Some(true), None) => Ok(value.get(key)),
+            _ => Err(UNREADABLE),
+        }
+    }
+    fn list(value: Option<&Value>) -> Result<&Vec<Value>, CompileError> {
+        value.and_then(Value::as_array).ok_or(UNREADABLE)
+    }
+    let stream = sole(outbound, "streamSettings")?.ok_or(UNREADABLE)?;
+    let mask = sole(stream, "finalmask")?.ok_or(UNREADABLE)?;
+    let mut found = Vec::new();
+    for (u, entry) in list(sole(mask, "udp")?)?.iter().enumerate() {
+        if !is_xdns_entry(entry) {
+            continue;
+        }
+        let settings = sole(entry, "settings")?.ok_or(UNREADABLE)?;
+        for (j, resolver) in list(sole(settings, "resolvers")?)?.iter().enumerate() {
+            let Some(addrs) = sole(resolver, "addrs")? else {
+                continue;
+            };
+            for (k, addr) in list(Some(addrs))?.iter().enumerate() {
+                let addr = addr.as_str().and_then(resolver_addr).ok_or(UNREADABLE)?;
+                let path =
+                    format!("/streamSettings/finalmask/udp/{u}/settings/resolvers/{j}/addrs/{k}");
+                found.push((path, addr));
+            }
+        }
+    }
+    if found.is_empty() {
+        return Err(UNREADABLE);
+    }
+    Ok(found)
 }
 
 /// An XDNS mask in a FinalMask anywhere under `value`.

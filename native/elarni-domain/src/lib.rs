@@ -57,3 +57,6 @@ mod dns_lookups_tests;
 
 #[cfg(test)]
 mod xdns_policy_tests;
+
+#[cfg(test)]
+mod xdns_endpoints_tests;

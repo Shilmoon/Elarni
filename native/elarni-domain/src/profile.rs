@@ -26,7 +26,14 @@ pub struct ProfileEndpoint {
     pub supports_tcp_probe: bool,
     pub addresses: Vec<String>,
     pub domain_strategy: String,
+    /// `XDNS_RESOLVER` for an address an XDNS outbound sends its questions to: one of several
+    /// the outbound can do without, written as it stays. None for the server an outbound dials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
+
+/// The `ProfileEndpoint::role` of an XDNS resolver.
+pub(crate) const XDNS_RESOLVER: &str = "xdnsResolver";
 
 pub struct CompiledProfile {
     pub config: Vec<u8>,
@@ -1797,6 +1804,26 @@ fn profile_endpoints_internal<'a>(
             .filter(|value| value.is_object())
             .map(|_| format!("{base}/streamSettings"));
         let settings = &outbound["settings"];
+        if crate::xdns_policy::carries(outbound) {
+            // XDNS sends to its resolvers from sockets of its own, set up as the outbound's are.
+            // The server's address is logical: nothing looks it up or dials it.
+            let strategy = endpoint_strategy(outbound, outbound.get("streamSettings"));
+            for (path, address) in crate::xdns_policy::resolvers(outbound)? {
+                endpoints.push(ProfileEndpoint {
+                    host: address.to_string(),
+                    port: 53,
+                    address_path: format!("{base}{path}"),
+                    stream_path: None,
+                    endpoint_string: true,
+                    physical: true,
+                    supports_tcp_probe: false,
+                    addresses: vec![address.to_string()],
+                    domain_strategy: strategy.unwrap_or("AsIs").to_owned(),
+                    role: Some(XDNS_RESOLVER.to_owned()),
+                });
+            }
+            continue;
+        }
         if freedom_redirect {
             let redirect = redirect.unwrap();
             if redirect.starts_with(':') {
@@ -1828,6 +1855,7 @@ fn profile_endpoints_internal<'a>(
                 supports_tcp_probe: false,
                 addresses: Vec::new(),
                 domain_strategy: String::new(),
+                role: None,
             });
         } else if matches!(
             outbound["protocol"].as_str(),
@@ -1871,6 +1899,7 @@ fn profile_endpoints_internal<'a>(
                     supports_tcp_probe: false,
                     addresses: Vec::new(),
                     domain_strategy: String::new(),
+                    role: None,
                 });
             }
         } else {
@@ -1950,7 +1979,8 @@ fn profile_endpoints_internal<'a>(
             (tag.as_str(), joined)
         })
         .collect();
-    for endpoint in &mut endpoints {
+    // A resolver is complete as read: a literal address that no host entry or stream describes.
+    for endpoint in endpoints.iter_mut().filter(|e| e.role.is_none()) {
         let index = endpoint
             .address_path
             .split('/')
@@ -2118,7 +2148,8 @@ fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<Str
         .map_or(&[][..], Vec::as_slice);
     let mut lanes = BTreeSet::new();
     for endpoint in endpoints {
-        if !endpoint.physical {
+        // A probe dials a server; an XDNS resolver is none.
+        if !endpoint.physical || endpoint.role.is_some() {
             continue;
         }
         let Some(host) = normalize_probe_lane(&endpoint.host) else {
@@ -2213,9 +2244,10 @@ fn pin_selected_config(
     only: Option<&BTreeSet<String>>,
 ) -> Result<Value, CompileError> {
     migrate_removed_keys(&mut config)?;
+    // An XDNS resolver stays as the provider wrote it: an address already, with no TLS name.
     for endpoint in profile_endpoints(&config)?
         .into_iter()
-        .filter(|endpoint| endpoint.physical)
+        .filter(|endpoint| endpoint.physical && endpoint.role.is_none())
     {
         let protocol = endpoint
             .address_path
@@ -2346,23 +2378,53 @@ pub fn prepare_config(
     migrate_removed_keys(&mut config)?;
     let endpoints = profile_endpoints(&config)?;
     let mut failed = BTreeSet::new();
-    for endpoint in endpoints.iter().filter(|endpoint| {
-        endpoint.physical
-            && (unavailable.contains(&endpoint.host)
-                || unavailable.contains(&endpoint.address_path))
-    }) {
+    let down = |endpoint: &ProfileEndpoint| {
+        unavailable.contains(&endpoint.host) || unavailable.contains(&endpoint.address_path)
+    };
+    let mut left_out = Vec::new();
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| endpoint.physical && down(endpoint))
+    {
         let index = endpoint
             .address_path
             .split('/')
             .nth(2)
             .and_then(|value| value.parse::<usize>().ok())
             .ok_or(CompileError::InvalidOutbound)?;
+        // The resolvers of an XDNS outbound are alternatives: it fails when none is left.
+        let base = format!("/outbounds/{index}/");
+        if endpoint.role.is_some()
+            && endpoints.iter().any(|other| {
+                other.role.is_some() && other.address_path.starts_with(&base) && !down(other)
+            })
+        {
+            left_out.push(endpoint.address_path.as_str());
+            continue;
+        }
         failed.insert(
             config["outbounds"][index]["tag"]
                 .as_str()
                 .ok_or(CompileError::InvalidOutbound)?
                 .to_owned(),
         );
+    }
+    // The last first, so that the paths of the ones before it stay good. A resolver object left
+    // with no address goes with its last one.
+    for path in left_out.into_iter().rev() {
+        let mut take = |path: &str| {
+            let (list, at) = path.rsplit_once('/')?;
+            let list = config.pointer_mut(list)?.as_array_mut()?;
+            let at = at.parse::<usize>().ok().filter(|at| *at < list.len())?;
+            list.remove(at);
+            Some(list.is_empty())
+        };
+        if take(path).ok_or(CompileError::InvalidOutbound)? {
+            let resolver = path.rsplit_once("/addrs/").map(|(resolver, _)| resolver);
+            resolver
+                .and_then(&mut take)
+                .ok_or(CompileError::InvalidOutbound)?;
+        }
     }
     let outbounds = config["outbounds"]
         .as_array_mut()
@@ -2589,6 +2651,7 @@ fn append_endpoint(
         supports_tcp_probe: false,
         addresses: Vec::new(),
         domain_strategy: String::new(),
+        role: None,
     });
     Ok(())
 }
