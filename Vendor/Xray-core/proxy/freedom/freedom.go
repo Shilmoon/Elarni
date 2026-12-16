@@ -398,6 +398,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 		rawConn, err := dialer.Dial(ctx, dialDest)
 		if err != nil {
+			if dns.IsTerminalContextError(err) {
+				return err
+			}
 			// A TUN flow keeps its IPv6 destination under route-only sniffing; on a
 			// host without IPv6 the app already has a connection, so retry the
 			// sniffed domain over IPv4 instead of resetting it, when the domain is a

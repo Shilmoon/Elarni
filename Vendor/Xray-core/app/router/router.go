@@ -74,8 +74,9 @@ type Route struct {
 	outboundGroupTags []string
 	outboundTag       string
 	ruleTag           string
-	// Elarni: the rule that took this decision has a process condition.
+	// Elarni: the rule that took this decision has a process or domain condition.
 	matchedProcess bool
+	matchedDomain  bool
 	// Elarni: the balancer tag of the matched rule ("" for static tag rules), the managed policy
 	// group and pinned generation when resolved through a policy balancer, and the snapshot's
 	// F5 routeGeneration.
@@ -197,6 +198,7 @@ func (r *Router) matchRoute(ctx routing.Context, currentRules bool) (routing.Rou
 		outboundTag:     tag,
 		ruleTag:         rule.RuleTag,
 		matchedProcess:  rule.matchesProcess,
+		matchedDomain:   rule.matchesDomain,
 		balancerTag:     rule.BalancingTag(),
 		policyGroup:     policyGroup,
 		groupGeneration: groupGen,
@@ -603,6 +605,13 @@ func (r *Route) GetRuleTag() string {
 // (Elarni): only such a rule tells the route of one program from that of every other.
 func (r *Route) MatchedProcess() bool {
 	return r.matchedProcess
+}
+
+// MatchedDomain reports whether the rule that took this decision matched a domain condition
+// (Elarni): distinguishes domain-pinned fixed exits from generic catch-all rules without synthetic
+// baseline probes.
+func (r *Route) MatchedDomain() bool {
+	return r.matchedDomain
 }
 
 // BalancerTag implements routing.PolicyRoute.

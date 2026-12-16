@@ -593,4 +593,74 @@ func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
 			t.Fatal("stalled QUIC lookup did not return promptly after drain grace")
 		}
 	})
+
+	t.Run("transport_retire_cancels_stalled_handshake_and_unblocks_new_queries", func(t *testing.T) {
+		u, err := url.Parse(rawURL)
+		common.Must(err)
+		ns, err := NewQUICNameServer(u, false, false, 0, nil)
+		common.Must(err)
+		t.Cleanup(func() { _ = ns.Close() })
+
+		q1Done := make(chan error, 1)
+		go func() {
+			_, _, qerr := ns.QueryIP(context.Background(), "silent1.test", dns.IPOption{IPv4Enable: true})
+			q1Done <- qerr
+		}()
+
+		var oldDialing chan struct{}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			ns.RLock()
+			oldDialing = ns.dialing
+			ns.RUnlock()
+			if oldDialing != nil {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if oldDialing == nil {
+			t.Fatal("QUICNameServer never started initial handshake")
+		}
+
+		start := time.Now()
+		ns.retire(20 * time.Millisecond)
+
+		// Previous dialing channel must be closed immediately so new queries never wait on it.
+		select {
+		case <-oldDialing:
+		case <-time.After(100 * time.Millisecond):
+			t.Fatal("old dialing channel remained open after retire()")
+		}
+
+		// A new query after retire starts a fresh-generation handshake instead of waiting on q1.
+		q2Ctx, q2Cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer q2Cancel()
+		q2Done := make(chan error, 1)
+		go func() {
+			_, _, qerr := ns.QueryIP(q2Ctx, "silent2.test", dns.IPOption{IPv4Enable: true})
+			q2Done <- qerr
+		}()
+
+		// q1's retired handshake must terminate promptly after the 20 ms grace (well below 500 ms).
+		select {
+		case qerr := <-q1Done:
+			if qerr == nil {
+				t.Fatal("retired stalled QUIC query unexpectedly succeeded")
+			}
+			if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+				t.Fatalf("retired QUIC handshake took %v after retire(20ms), want < 400ms", elapsed)
+			}
+		case <-time.After(450 * time.Millisecond):
+			t.Fatal("retired QUIC handshake still pending >450ms after retire(20ms)")
+		}
+
+		select {
+		case qerr := <-q2Done:
+			if qerr == nil {
+				t.Fatal("q2 against silent peer unexpectedly succeeded")
+			}
+		case <-time.After(500 * time.Millisecond):
+			t.Fatal("new-generation QUIC query did not exit promptly on its own deadline")
+		}
+	})
 }

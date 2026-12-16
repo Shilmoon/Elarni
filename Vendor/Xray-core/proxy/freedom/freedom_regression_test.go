@@ -194,3 +194,73 @@ func TestFreedomFragmentAndRandomBytesGuardBadBounds(t *testing.T) {
 	_ = io.Discard
 	_ = buf.Discard
 }
+
+type terminalOnceDNS struct {
+	dns.Client
+	firstErr error
+	calls    atomic.Int32
+}
+
+func (s *terminalOnceDNS) LookupIPContext(_ context.Context, _ string, _ dns.IPOption) ([]net.IP, uint32, error) {
+	if s.calls.Add(1) == 1 {
+		return nil, 0, s.firstErr
+	}
+	return nil, 0, nil
+}
+
+func (s *terminalOnceDNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	return s.LookupIPContext(context.Background(), domain, option)
+}
+
+func TestFreedomDoesNotRetryTerminalDNSContextErrors(t *testing.T) {
+	blockPrivate := &FinalRule{
+		action:   RuleAction_Block,
+		network:  allNetworks,
+		ip:       geodata.GetPrivateIPMatcher(),
+		delay:    &Range{Min: 0, Max: 0},
+		logLevel: log.Severity_Debug.Enum(),
+	}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		strategy internet.DomainStrategy
+	}{
+		{"limit_exceeded_use_ip4", dns.ErrContextLimitExceeded, internet.DomainStrategy_USE_IP4},
+		{"stale_context_use_ip4", dns.ErrStaleContext, internet.DomainStrategy_USE_IP4},
+		{"limit_exceeded_use_ip", dns.ErrContextLimitExceeded, internet.DomainStrategy_USE_IP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubDNS := &terminalOnceDNS{firstErr: tc.err}
+			h := &Handler{
+				config:          &Config{},
+				resolveStrategy: tc.strategy,
+				finalRules:      []*FinalRule{blockPrivate},
+			}
+			ctx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
+				return stubDNS, nil
+			})
+			ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{
+				{Target: net.TCPDestination(net.DomainAddress("site.test"), 80)},
+			})
+			inR, inW := pipe.New()
+			_ = inW.Close()
+			outR, outW := pipe.New()
+			defer outR.Interrupt()
+
+			dialer := &stubDialer{}
+			err := h.Process(ctx, &transport.Link{Reader: inR, Writer: outW}, dialer)
+			if err == nil {
+				t.Fatalf("Process unexpectedly succeeded on terminal DNS error %v", tc.err)
+			}
+			if !dns.IsTerminalContextError(err) {
+				t.Fatalf("Process error = %v, want terminal DNS context error %v", err, tc.err)
+			}
+			if got := stubDNS.calls.Load(); got != 1 {
+				t.Fatalf("DNS lookup count = %d, want 1 (retry must stop immediately)", got)
+			}
+			if got := dialer.dialed.Load(); got != 0 {
+				t.Fatalf("dialer count = %d, want 0 (must not fall back to system dial)", got)
+			}
+		})
+	}
+}

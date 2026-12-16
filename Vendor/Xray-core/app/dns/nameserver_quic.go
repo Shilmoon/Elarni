@@ -35,6 +35,8 @@ type QUICNameServer struct {
 	clientIP        net.IP
 	ctx             context.Context
 	cancel          context.CancelFunc
+	dialCtx         context.Context
+	dialCancel      context.CancelFunc
 	dialing         chan struct{}
 	epoch           uint64
 	retired         retired
@@ -53,6 +55,7 @@ func NewQUICNameServer(url *url.URL, disableCache bool, serveStale bool, serveEx
 	}
 	dest := net.UDPDestination(net.ParseAddress(url.Hostname()), port)
 	srvCtx, srvCancel := context.WithCancel(context.Background())
+	dialCtx, dialCancel := context.WithCancel(srvCtx)
 
 	s := &QUICNameServer{
 		cacheController: NewCacheController(url.String(), disableCache, serveStale, serveExpiredTTL),
@@ -60,6 +63,8 @@ func NewQUICNameServer(url *url.URL, disableCache bool, serveStale bool, serveEx
 		clientIP:        clientIP,
 		ctx:             srvCtx,
 		cancel:          srvCancel,
+		dialCtx:         dialCtx,
+		dialCancel:      dialCancel,
 	}
 
 	errors.LogInfo(context.Background(), "DNS: created Local DNS-over-QUIC client for ", url.String())
@@ -71,15 +76,40 @@ func (s *QUICNameServer) Name() string {
 	return s.cacheController.name
 }
 
-// retire moves new QUIC queries to a fresh connection and closes the old one after grace.
+// retire moves new QUIC queries to a fresh connection and retires any active connection and
+// in-flight handshake from the previous generation after grace.
 func (s *QUICNameServer) retire(grace time.Duration) {
 	s.Lock()
 	s.epoch++
 	old := s.connection
 	s.connection = nil
+	oldDialing := s.dialing
+	s.dialing = nil
+	oldDialCancel := s.dialCancel
+	if !s.closed {
+		s.dialCtx, s.dialCancel = context.WithCancel(s.ctx)
+	} else {
+		s.dialCancel = nil
+	}
 	s.Unlock()
-	if old != nil {
-		s.retired.after(grace, func() { _ = old.CloseWithError(0, "") })
+	if oldDialing != nil {
+		close(oldDialing)
+	}
+	if old == nil && oldDialing == nil {
+		if oldDialCancel != nil {
+			oldDialCancel()
+		}
+		return
+	}
+	if old != nil || oldDialCancel != nil {
+		s.retired.after(grace, func() {
+			if oldDialCancel != nil {
+				oldDialCancel()
+			}
+			if old != nil {
+				_ = old.CloseWithError(0, "")
+			}
+		})
 	}
 }
 
@@ -94,8 +124,18 @@ func (s *QUICNameServer) Close() error {
 	s.epoch++
 	old := s.connection
 	s.connection = nil
+	oldDialing := s.dialing
+	s.dialing = nil
 	cancel := s.cancel
+	dialCancel := s.dialCancel
+	s.dialCancel = nil
 	s.Unlock()
+	if oldDialing != nil {
+		close(oldDialing)
+	}
+	if dialCancel != nil {
+		dialCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -305,17 +345,17 @@ func (s *QUICNameServer) getConnection(ctx context.Context) (*quic.Conn, error) 
 		}
 		done := make(chan struct{})
 		s.dialing = done
-		srvCtx := s.ctx
+		dialCtx := s.dialCtx
 		myEpoch := s.epoch
 		s.Unlock()
 
-		conn, err := s.dialConnection(ctx, srvCtx)
+		conn, err := s.dialConnection(ctx, dialCtx)
 
 		s.Lock()
 		if s.dialing == done {
 			s.dialing = nil
+			close(done)
 		}
-		close(done)
 		if err != nil {
 			s.Unlock()
 			return nil, err

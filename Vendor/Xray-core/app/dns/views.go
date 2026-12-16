@@ -236,7 +236,7 @@ func (s *DNS) lookupIPContext(ctx context.Context, domain string, option dns.IPO
 	if ctx != nil && ctx.Value(ownLinkKey{}) != nil {
 		return s.lookupIP(domain, option, record)
 	}
-	key, ok := dnsContextKeyFromLookup(ctx)
+	key, ok := s.dnsContextKeyFromLookup(ctx)
 	if !ok {
 		return s.lookupIP(domain, option, record)
 	}
@@ -254,7 +254,29 @@ func (s *DNS) lookupIPContext(ctx context.Context, domain string, option dns.IPO
 	return s.lookupIPWith(lookupCtx, clients, domain, option, record)
 }
 
-func dnsContextKeyFromLookup(ctx context.Context) (routing.DNSContextKey, bool) {
+func (s *DNS) handlerIncarnation(tag string) uint64 {
+	if tag == "" {
+		return 0
+	}
+	root := s
+	if root.parent != nil {
+		root = root.parent
+	}
+	root.Lock()
+	ohm := root.ohm
+	root.Unlock()
+	if ohm == nil {
+		return 0
+	}
+	if provider, ok := ohm.(interface{ TagIncarnation(string) (uint64, bool) }); ok {
+		if inc, present := provider.TagIncarnation(tag); present {
+			return inc
+		}
+	}
+	return 0
+}
+
+func (s *DNS) dnsContextKeyFromLookup(ctx context.Context) (routing.DNSContextKey, bool) {
 	if key, ok := routing.DNSContextFromContext(ctx); ok {
 		return key, true
 	}
@@ -300,20 +322,17 @@ func dnsContextKeyFromLookup(ctx context.Context) (routing.DNSContextKey, bool) 
 				return routing.DNSContextKey{}, false
 			}
 			var ruleSet string
-			var gen uint64
 			if pp != nil {
 				ruleSet = pp.RuleSet()
-				gen = pp.RouteGeneration()
 			} else if p != nil {
 				ruleSet = p.RuleSet()
-				gen = p.Move()
 			}
 			return routing.DNSContextKey{
 				View:              ruleSet,
 				RuleSet:           ruleSet,
 				Owner:             owner,
 				Member:            selectedTag,
-				OwnerGeneration:   gen,
+				OwnerGeneration:   s.handlerIncarnation(selectedTag),
 				NetworkGeneration: internet.PathGeneration(),
 			}, true
 		case routing.FlowOwnerDirect:

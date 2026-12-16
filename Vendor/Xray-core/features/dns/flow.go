@@ -4,7 +4,6 @@ import (
 	"context"
 	goerrors "errors"
 
-	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )
 
@@ -12,13 +11,18 @@ import (
 // rule_sets.go), and a flow keeps the one it began with: every name looked up for it, when it
 // is routed and later, when its outbound dials, is asked there.
 
+type terminalContextError string
+
+func (e terminalContextError) Error() string     { return string(e) }
+func (e terminalContextError) RetryFutile() bool { return true }
+
 // ErrContextLimitExceeded is returned when the active F5 DNS context cap is exhausted; callers
 // must fail closed and never reuse another owner's context.
-var ErrContextLimitExceeded = errors.New("dns context limit exceeded")
+var ErrContextLimitExceeded error = terminalContextError("dns context limit exceeded")
 
 // ErrStaleContext is returned when a lookup arrives with an F5 DNS context generation already
 // superseded by a newer active context in the same owner slot.
-var ErrStaleContext = errors.New("stale dns context")
+var ErrStaleContext error = terminalContextError("stale dns context")
 
 // IsTerminalContextError reports whether err is a fail-closed F5 DNS context error that callers
 // must propagate immediately without falling through to system DNS or fallback retries.

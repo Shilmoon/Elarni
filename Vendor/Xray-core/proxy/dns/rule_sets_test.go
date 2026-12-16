@@ -14,6 +14,8 @@ import (
 
 	appdns "github.com/xtls/xray-core/app/dns"
 	"github.com/xtls/xray-core/app/dns/fakedns"
+	"github.com/xtls/xray-core/app/proxyman"
+	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -2057,5 +2059,130 @@ func TestF5ProxyDNSDepartedRecoveryViewFreesUpstreamCapacityAtCapOne(t *testing.
 	if fwdDialer.closedCount("exit-a") != 2 || fwdDialer.open.Load() != 2 {
 		t.Fatalf("departed backup upstreams did not close cleanly: closed=%d open=%d, want 2 and 2",
 			fwdDialer.closedCount("exit-a"), fwdDialer.open.Load())
+	}
+}
+
+// Regressions for Round 2 Findings #1 and #2:
+//  1. An unrelated IP rule `1.1.1.1/32 -> exit-b` must NOT cause `domain:fixed.test -> exit-b` to
+//     lose its FlowOwnerFixed egress pinning or fall back to exit-default.
+//  2. With the real outbound.Manager, advancing routeGeneration past exit-b's TagIncarnation via
+//     unrelated G1 switches must NOT produce conflicting OwnerGenerations between dial-time
+//     LookupForIPContext and proxy/dns A queries (zero ErrStaleContext / SERVFAIL).
+func TestF5FixedExitIgnoresUnrelatedIPRuleAndSharesIncarnationGeneration(t *testing.T) {
+	defaultDest := net.UDPDestination(net.ParseAddress("192.0.2.53"), 53)
+	mgr, err := proxyman_outbound.New(context.Background(), &proxyman.OutboundConfig{})
+	common.Must(err)
+	for _, tag := range []string{"exit-default", "exit-a", "exit-b", "elarni-block"} {
+		common.Must(mgr.AddHandler(context.Background(), f5ProxyStubHandler{tag: tag}))
+	}
+	incB, ok := mgr.TagIncarnation("exit-b")
+	if !ok || incB == 0 {
+		t.Fatalf("TagIncarnation(exit-b) = (%d, %v), want >0", incB, ok)
+	}
+
+	dohDisp := newF5ProxyDoHDispatcher()
+	instance, err := core.New(&core.Config{})
+	common.Must(err)
+	common.Must(instance.AddFeature(dohDisp))
+	common.Must(instance.AddFeature(mgr))
+	rootDNS, err := appdns.New(context.WithValue(context.Background(), core.XrayKey(1), instance), &appdns.Config{
+		QueryStrategy: appdns.QueryStrategy_USE_IP,
+		Tag:           "dns-own",
+		NameServer: []*appdns.NameServer{{
+			Address: &net.Endpoint{
+				Network: net.Network_TCP,
+				Address: net.NewIPOrDomain(net.DomainAddress("h2c://192.0.2.53:443/dns-query")),
+				Port:    443,
+			},
+		}},
+	})
+	common.Must(err)
+	common.Must(rootDNS.Start())
+	t.Cleanup(func() { _ = rootDNS.Close() })
+
+	r := new(router.Router)
+	common.Must(r.Init(context.Background(), &router.Config{
+		DomainStrategy: router.Config_AsIs,
+		BalancingRule:  []*router.BalancingRule{{Tag: "g1", OutboundSelector: []string{"exit-a", "exit-b"}}},
+		Rule: []*router.RoutingRule{
+			{
+				Ip:        common.Must2(geodata.ParseIPRules([]string{"1.1.1.1/32"})),
+				TargetTag: &router.RoutingRule_Tag{Tag: "exit-b"},
+			},
+			{
+				Domain:    []*geodata.DomainRule{common.Must2(geodata.ParseDomainRule("domain:g1.test", geodata.Domain_Domain))},
+				TargetTag: &router.RoutingRule_BalancingTag{BalancingTag: "g1"},
+			},
+			{
+				Domain:    []*geodata.DomainRule{common.Must2(geodata.ParseDomainRule("domain:fixed.test", geodata.Domain_Domain))},
+				TargetTag: &router.RoutingRule_Tag{Tag: "exit-b"},
+			},
+		},
+	}, rootDNS, mgr, nil))
+	common.Must2(r.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 1,
+		BlockTag: "elarni-block",
+		Groups:   []router.PolicyGroupConfig{{Balancer: "g1", Member: "exit-a", Members: []string{"exit-a", "exit-b"}}},
+	}))
+
+	// Advance routeGeneration well past exit-b's TagIncarnation via unrelated G1 switches.
+	for i := 0; i < 4; i++ {
+		member := "exit-b"
+		if i%2 == 1 {
+			member = "exit-a"
+		}
+		common.Must2(r.SelectPolicyGroup("g1", member))
+	}
+	if r.RouteGeneration() <= incB {
+		t.Fatalf("RouteGeneration = %d, expected > TagIncarnation(exit-b) = %d", r.RouteGeneration(), incB)
+	}
+
+	h := &Handler{
+		client:   rootDNS,
+		router:   r,
+		handlers: mgr,
+		pinner:   r,
+		timeout:  time.Minute,
+	}
+
+	// 1. Perform a fixed-exit dial-time LookupForIPContext for exit-b.
+	dialBaseCtx := internet.ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
+		return rootDNS, mgr
+	})
+	fixedDialCtx := r.Pin(dialBaseCtx)
+	fixedDialCtx = routing.ContextWithFlowOwner(fixedDialCtx, routing.FlowOwnerKey{Role: routing.FlowOwnerFixed})
+	fixedDialCtx = session.ContextWithOutbounds(fixedDialCtx, []*session.Outbound{{Tag: "exit-b"}})
+	ips, err := internet.LookupForIPContext(fixedDialCtx, "fixed.test", internet.DomainStrategy_USE_IP4, nil)
+	if err != nil || len(ips) != 1 || ips[0].String() != "10.2.0.2" {
+		t.Fatalf("fixed dial-time LookupForIPContext = %v (%v), want 10.2.0.2", ips, err)
+	}
+
+	// 2. Immediately follow with a proxy/dns A query for fixed.test (with unrelated 1.1.1.1/32 -> exit-b present).
+	// Must share the exact TagIncarnation generation, return 10.2.0.2 (never ErrStaleContext/SERVFAIL),
+	// and never dial exit-default.
+	fwdDialer := newF5ForwardDialer()
+	reader, writer := pipe.New(pipe.WithoutSizeLimit())
+	replies := make(capturedWrites, 16)
+	baseCtx := session.ContextWithOutbounds(context.Background(), []*session.Outbound{{Target: defaultDest}})
+	baseCtx = session.ContextWithInbound(baseCtx, &session.Inbound{Tag: "tun"})
+	done := make(chan error, 1)
+	go func() {
+		done <- h.Process(r.Pin(baseCtx), &transport.Link{Reader: reader, Writer: replies}, fwdDialer)
+	}()
+	t.Cleanup(func() {
+		_ = writer.Close()
+		<-done
+	})
+
+	key, useCtx := h.dnsContextFor(r.Repin(baseCtx), "tun", "fixed.test.")
+	if !useCtx || key.Owner.Role != routing.FlowOwnerFixed || key.Member != "exit-b" || key.OwnerGeneration != incB {
+		t.Fatalf("fixed.test dnsContextFor = (%+v, %v), want FlowOwnerFixed member=exit-b gen=%d", key, useCtx, incB)
+	}
+	if msg := askDomain(t, writer, replies, 1, "fixed.test.", dnsmessage.TypeA); msg.RCode != dnsmessage.RCodeSuccess ||
+		len(msg.Answers) != 1 || net.IP(msg.Answers[0].Body.(*dnsmessage.AResource).A[:]).String() != "10.2.0.2" {
+		t.Fatalf("proxy/dns fixed.test A = rcode %v answers %v, want 10.2.0.2", msg.RCode, msg.Answers)
+	}
+	if dohDisp.dialCount("exit-default") != 0 {
+		t.Fatalf("fixed.test leaked dials to exit-default: %d", dohDisp.dialCount("exit-default"))
 	}
 }

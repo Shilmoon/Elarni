@@ -36,6 +36,10 @@ func (r *retryer) On(method func() error) error {
 		if err == nil {
 			return nil
 		}
+		var terminal interface{ RetryFutile() bool }
+		if goerrors.As(err, &terminal) && terminal.RetryFutile() {
+			return err
+		}
 		numErrors := len(accumulatedError)
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 			accumulatedError = append(accumulatedError, err)
@@ -55,6 +59,10 @@ func (r *retryer) OnContext(ctx context.Context, method func() error) error {
 		err := method()
 		if err == nil {
 			return nil
+		}
+		var terminal interface{ RetryFutile() bool }
+		if goerrors.As(err, &terminal) && terminal.RetryFutile() {
+			return err
 		}
 		numErrors := len(accumulatedError)
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
@@ -84,9 +92,13 @@ func Again(err error) error {
 	return again{err}
 }
 
-// futile reports whether repeating the attempt cannot help: it timed out (each try
-// already waited its full budget) or the port refused the connection.
+// futile reports whether repeating the attempt cannot help: a terminal fail-closed error,
+// a timeout (each try already waited its full budget), or a refused port.
 func futile(err error) bool {
+	var terminal interface{ RetryFutile() bool }
+	if goerrors.As(err, &terminal) && terminal.RetryFutile() {
+		return true
+	}
 	if goerrors.As(err, new(again)) {
 		return false
 	}

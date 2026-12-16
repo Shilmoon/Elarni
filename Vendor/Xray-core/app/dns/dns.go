@@ -18,7 +18,9 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/utils"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 )
 
@@ -45,6 +47,7 @@ type DNS struct {
 	views   map[string]*DNS
 	parent  *DNS
 	pool    *contextPool
+	ohm     outbound.Manager
 	started bool
 	closed  bool
 }
@@ -222,6 +225,13 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		pool:                   newContextPool(),
 	}
 	server.ctx = context.WithValue(ctx, ownLinkKey{}, server)
+	if core.FromContext(ctx) != nil {
+		_ = core.RequireFeatures(ctx, func(ohm outbound.Manager) {
+			server.Lock()
+			server.ohm = ohm
+			server.Unlock()
+		})
+	}
 	return server, nil
 }
 

@@ -203,63 +203,6 @@ func (h *Handler) matchDomainRoute(pinned any, inboundTag, domain string) (routi
 	return nil, nil
 }
 
-func (h *Handler) matchBaselineRoute(pinned any, inboundTag string) (tag string, isBalancer bool) {
-	if h.router == nil {
-		return "", false
-	}
-	ob := &session.Outbound{Target: net.TCPDestination(net.ParseAddress("1.1.1.1"), 443)}
-	content := &session.Content{SkipDNSResolve: true}
-	curTag := inboundTag
-	for range 8 {
-		rctx := &routing_session.Context{
-			Inbound:  &session.Inbound{Tag: curTag},
-			Outbound: ob,
-			Content:  content,
-			Pinned:   pinned,
-		}
-		var route routing.Route
-		var err error
-		if matcher, ok := h.router.(interface {
-			MatchPinnedRoute(routing.Context) (routing.Route, error)
-		}); ok {
-			route, err = matcher.MatchPinnedRoute(rctx)
-		} else if matcher, ok := h.router.(interface {
-			MatchRoute(routing.Context) (routing.Route, error)
-		}); ok {
-			route, err = matcher.MatchRoute(rctx)
-		} else {
-			route, err = h.router.PickRoute(rctx)
-		}
-		if err != nil {
-			if h.handlers != nil {
-				if def := h.handlers.GetDefaultHandler(); def != nil {
-					return def.Tag(), false
-				}
-			}
-			return "", false
-		}
-		if pr, ok := route.(routing.PolicyRoute); ok && pr != nil && (pr.BalancerTag() != "" || pr.PolicyGroup() != "") {
-			isBalancer = true
-		}
-		outTag := route.GetOutboundTag()
-		if h.handlers == nil {
-			return outTag, isBalancer
-		}
-		handler := h.handlers.GetHandler(outTag)
-		if handler == nil {
-			return outTag, isBalancer
-		}
-		if holder, ok := handler.(interface{ GetOutbound() proxy.Outbound }); ok {
-			if next, ok := holder.GetOutbound().(interface{ InboundTag() string }); ok {
-				curTag = next.InboundTag()
-				continue
-			}
-		}
-		return handler.Tag(), isBalancer
-	}
-	return "", false
-}
-
 // dnsContextFor derives the compact comparable F5 routing.DNSContextKey for one DNS query
 // without ever keying by the full routing.Pinned snapshot pointer. useContext reports whether
 // internal DNS lookups should run through LookupIPContext.
@@ -312,8 +255,19 @@ func (h *Handler) dnsContextFor(now context.Context, inboundTag, domain string) 
 					key.Member = outTag
 					key.OwnerGeneration = 0
 				} else {
-					baseTag, baseBalancer := h.matchBaselineRoute(pinned, inboundTag)
-					if baseBalancer || outTag != baseTag {
+					matchedDomain := false
+					if md, ok := route.(interface{ MatchedDomain() bool }); ok && md.MatchedDomain() {
+						matchedDomain = true
+					}
+					defaultTag := ""
+					if h.handlers != nil {
+						if def := h.handlers.GetDefaultHandler(); def != nil {
+							defaultTag = def.Tag()
+						}
+					}
+					isFixed := strings.HasPrefix(route.GetRuleTag(), "elarni-policy-fixed-") ||
+						(matchedDomain && (recoveryBalancer != "" || (defaultTag != "" && outTag != defaultTag)))
+					if isFixed {
 						key.Owner = routing.FlowOwnerKey{Role: routing.FlowOwnerFixed}
 						key.Member = outTag
 						key.OwnerGeneration = h.handlerIncarnation(outTag)
