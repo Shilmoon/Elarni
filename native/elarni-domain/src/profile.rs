@@ -1305,9 +1305,11 @@ fn compile_tunnel_internal(
         outbound_index: usize,
         server_index: usize,
         pre_runtime_hash: u64,
+        input_bytes: usize,
         dns_view: OutboundDnsView,
         hosts: Vec<(String, Vec<String>)>,
     }
+    let required_input_bytes = used_input_bytes;
     let mut pending_recovery: Vec<PendingRecoveryServer> = Vec::new();
     if led {
         let initial_endpoints = profile_endpoints(&json!({
@@ -1324,17 +1326,17 @@ fn compile_tunnel_internal(
             if pending_recovery.len() == FAILOVER_SERVERS {
                 break;
             }
-            let staged_input_bytes = match policy_limits {
+            let server_input_bytes = match policy_limits {
                 Some(limits) => match crate::compiler::stage_optional_policy_input_bytes(
-                    used_input_bytes,
+                    required_input_bytes,
                     &server.0,
                     None,
                     &limits,
                 ) {
-                    Ok(staged) => staged,
+                    Ok(staged) => staged.saturating_sub(required_input_bytes),
                     Err(_) => continue,
                 },
-                None => used_input_bytes,
+                None => 0,
             };
             let Some((outbound, hosts)) = failover_outbound(&server.0, &profile_own_rules) else {
                 continue;
@@ -1369,13 +1371,13 @@ fn compile_tunnel_internal(
             }
             let pre_runtime_hash = crate::outbound_registry::sanitized_outbound_hash(&outbound);
             let outbound_index = outbounds.len();
-            used_input_bytes = staged_input_bytes;
             known.push(identity);
             outbounds.push(outbound);
             pending_recovery.push(PendingRecoveryServer {
                 outbound_index,
                 server_index: index,
                 pre_runtime_hash,
+                input_bytes: server_input_bytes,
                 dns_view: backup_dns_view,
                 hosts,
             });
@@ -1425,8 +1427,16 @@ fn compile_tunnel_internal(
             .map_err(|_| CompileError::InvalidOutbound)?;
     }
     if !pending_recovery.is_empty() {
+        let max_input_bytes = policy_limits
+            .and_then(|limits| limits.input_bytes)
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        let mut admitted_pending: Vec<PendingRecoveryServer> =
+            Vec::with_capacity(pending_recovery.len());
+        let mut admitted_effectives: Vec<crate::outbound_registry::EffectiveOutboundConfig> =
+            Vec::with_capacity(pending_recovery.len());
         let mut recovery_requests = Vec::with_capacity(pending_recovery.len());
-        for pending in &pending_recovery {
+        let mut dropped_outbound_indices: Vec<usize> = Vec::new();
+        for pending in pending_recovery {
             let backup_bootstrap: BTreeMap<String, Vec<String>> =
                 pending.hosts.iter().cloned().collect();
             let backup_effective = crate::outbound_registry::EffectiveOutboundConfig::new(
@@ -1436,10 +1446,27 @@ fn compile_tunnel_internal(
                 backup_bootstrap,
             )
             .map_err(|_| CompileError::InvalidOutbound)?;
+            // Runtime transforms (for example `runtime.tls_fingerprint`) can collapse distinct
+            // backups onto identical effective configs. Drop duplicates before committing optional
+            // input bytes or reconciling so discarded duplicates consume zero budget.
+            if admitted_effectives.contains(&backup_effective) {
+                dropped_outbound_indices.push(pending.outbound_index);
+                continue;
+            }
+            if let Some(limit) = max_input_bytes {
+                let Some(next_used) = used_input_bytes
+                    .checked_add(pending.input_bytes)
+                    .filter(|&total| total <= limit)
+                else {
+                    dropped_outbound_indices.push(pending.outbound_index);
+                    continue;
+                };
+                used_input_bytes = next_used;
+            }
             recovery_requests.push(
                 crate::outbound_registry::PlacementRequest::new(
                     crate::outbound_registry::OwnershipDomain::Recovery,
-                    backup_effective,
+                    backup_effective.clone(),
                     crate::outbound_registry::LogicalOwner::RecoveryMember {
                         server_index: Some(pending.server_index),
                         candidate_index: None,
@@ -1449,38 +1476,49 @@ fn compile_tunnel_internal(
                 )
                 .with_naming_hash(pending.pre_runtime_hash),
             );
+            admitted_effectives.push(backup_effective);
+            admitted_pending.push(pending);
         }
-        let recovery_tags = registry
-            .reconcile_retained_step(&recovery_requests, retained, &mut restart_reasons)
-            .map_err(|_| CompileError::InvalidOutbound)?;
-        let mut seen_recovery_tags: BTreeSet<String> = BTreeSet::new();
-        let mut duplicate_outbound_indices: Vec<usize> = Vec::new();
-        for (pending, tag) in pending_recovery.into_iter().zip(recovery_tags) {
-            if !seen_recovery_tags.insert(tag.clone()) {
-                // Runtime transforms (for example `runtime.tls_fingerprint`) made this backup's
-                // effective configuration identical to an earlier admitted Recovery member.
-                // Materialize one outbound and one failover member for the deduplicated tag.
-                duplicate_outbound_indices.push(pending.outbound_index);
-                continue;
+        if !recovery_requests.is_empty() {
+            let recovery_tags = registry
+                .reconcile_retained_step(&recovery_requests, retained, &mut restart_reasons)
+                .map_err(|_| CompileError::InvalidOutbound)?;
+            let mut seen_recovery_tags: BTreeSet<String> = BTreeSet::new();
+            for (pending, tag) in admitted_pending.into_iter().zip(recovery_tags) {
+                if !seen_recovery_tags.insert(tag.clone()) {
+                    dropped_outbound_indices.push(pending.outbound_index);
+                    continue;
+                }
+                if !pending.hosts.is_empty() {
+                    let hosts = pending
+                        .hosts
+                        .into_iter()
+                        .map(|(name, addresses)| (name, json!(addresses)));
+                    failover_hosts.insert(tag.clone(), Value::Object(hosts.collect()));
+                }
+                outbounds[pending.outbound_index]["tag"] = json!(tag);
+                failover_members.push(ProfileFailoverMember {
+                    tag,
+                    server: Some(pending.server_index),
+                    candidate: None,
+                    set: None,
+                });
             }
-            if !pending.hosts.is_empty() {
-                let hosts = pending
-                    .hosts
-                    .into_iter()
-                    .map(|(name, addresses)| (name, json!(addresses)));
-                failover_hosts.insert(tag.clone(), Value::Object(hosts.collect()));
-            }
-            outbounds[pending.outbound_index]["tag"] = json!(tag);
-            failover_members.push(ProfileFailoverMember {
-                tag,
-                server: Some(pending.server_index),
-                candidate: None,
-                set: None,
+        }
+        if !dropped_outbound_indices.is_empty() {
+            let dropped_fragments: BTreeSet<String> = dropped_outbound_indices
+                .iter()
+                .map(|index| format!("{prefix}fragment-{index}"))
+                .collect();
+            fragments.retain(|frag| {
+                frag["tag"]
+                    .as_str()
+                    .is_none_or(|tag| !dropped_fragments.contains(tag))
             });
-        }
-        duplicate_outbound_indices.sort_unstable();
-        for index in duplicate_outbound_indices.into_iter().rev() {
-            outbounds.remove(index);
+            dropped_outbound_indices.sort_unstable();
+            for index in dropped_outbound_indices.into_iter().rev() {
+                outbounds.remove(index);
+            }
         }
     }
     let proxy_tag = format!("{prefix}proxy");

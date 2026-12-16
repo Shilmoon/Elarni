@@ -9898,5 +9898,81 @@ mod policy_fixed_server_tests {
         let failover_4 = compiled_4.failover.as_ref().expect("failover");
         assert_eq!(failover_4.members.len(), 2);
         assert_eq!(failover_4.members[1].candidate, Some(1));
+
+        // 5) Mixed `failoverServers` + `failoverCandidates` under `tlsFingerprint: "firefox"`:
+        // two ~350 KiB `failoverServers` differing only in initial TLS fingerprint collapse to one
+        // effective Recovery member (~350 KiB committed, 0 bytes charged for the discarded
+        // duplicate), leaving room inside iOS's 768 KiB input budget for a ~350 KiB candidate.
+        let make_fp_backup = |tag: &str, fp: Option<&str>| -> Value {
+            let mut tls = json!({"serverName": "collapsed-backup.tx.test"});
+            if let Some(fp) = fp {
+                tls["fingerprint"] = json!(fp);
+            }
+            json!({
+                "tag": tag,
+                "protocol": "vless",
+                "settings": {
+                    "address": "collapsed-backup.tx.test",
+                    "port": 443,
+                    "id": "00000000-0000-4000-8000-000000000055",
+                    "encryption": "none"
+                },
+                "streamSettings": {
+                    "network": "ws",
+                    "security": "tls",
+                    "tlsSettings": tls,
+                    "wsSettings": {"path": format!("/{}", "b".repeat(350_000))}
+                }
+            })
+        };
+        let mut rt_mixed = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(
+                0,
+                vless_node(
+                    "fixed",
+                    "fixed.tx.test",
+                    "00000000-0000-4000-8000-000000000002",
+                    None,
+                ),
+                None,
+                BTreeMap::new(),
+            )],
+        );
+        rt_mixed.tls_fingerprint = serde_json::from_value(json!("firefox")).unwrap();
+        rt_mixed.failover_servers = vec![
+            crate::model::FailoverServer(make_fp_backup("fs-a", None)),
+            crate::model::FailoverServer(make_fp_backup("fs-b", Some("chrome"))),
+        ];
+        rt_mixed.failover_candidates = vec![make_ws_cand(40, 350_000, true)];
+        let compiled_5 = compile_profile_v2(
+            json!({"outbounds": [vless_node(
+                "primary",
+                "primary.tx.test",
+                "00000000-0000-4000-8000-000000000001",
+                None,
+            )]}),
+            &routes_v2,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_mixed,
+            None,
+        )
+        .expect("collapsed duplicate failoverServer must not starve subsequent failoverCandidate");
+        assert!(
+            compiled_5.left_out.is_empty(),
+            "350 KiB candidate must fit once collapsed duplicate backup is not double-charged: {:?}",
+            compiled_5.left_out
+        );
+        let failover_5 = compiled_5.failover.as_ref().expect("mixed failover");
+        assert_eq!(
+            failover_5.members.len(),
+            3,
+            "expected primary + 1 deduplicated failoverServer + 1 failoverCandidate: {:?}",
+            failover_5.members
+        );
+        assert_eq!(failover_5.members[1].server, Some(0));
+        assert_eq!(failover_5.members[2].candidate, Some(0));
     }
 }
