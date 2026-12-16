@@ -1840,3 +1840,553 @@ func TestFailoverSilenceReapSparesPolicyGroupsDirectAndIdlePerAppSharingServer(t
 		}
 	}
 }
+
+// buildEightSameSNIFailoverFixture starts a real Xray core with primary plus 8 candidates
+// (c1..c8) sharing one SNI behind distinct loopback listeners, where c1..c7 refuse immediately
+// and only c8 answers immediately (Plan §5 line 1031).
+func buildEightSameSNIFailoverFixture(t *testing.T) (members []string, memberKeys map[string][]string, c8 *failoverServer) {
+	t.Helper()
+	primary := newFailoverServer(t, "primary")
+	primary.refuse()
+	outbounds := []any{
+		map[string]any{"tag": "primary", "protocol": "freedom", "settings": map[string]any{"redirect": primary.address}},
+	}
+	members = []string{"primary"}
+	memberKeys = map[string][]string{"primary": {"primary-distinct.example"}}
+	for i := 1; i <= 8; i++ {
+		tag := fmt.Sprintf("c%d", i)
+		srv := newFailoverServer(t, tag)
+		if i < 8 {
+			srv.refuse()
+		} else {
+			c8 = srv
+		}
+		outbounds = append(outbounds, map[string]any{
+			"tag": tag, "protocol": "freedom", "settings": map[string]any{"redirect": srv.address},
+		})
+		members = append(members, tag)
+		memberKeys[tag] = []string{fmt.Sprintf("cand-%d.example", i), "shared-sni.example"}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"log":       map[string]any{"loglevel": "none"},
+		"outbounds": outbounds,
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary"}}},
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+	return members, memberKeys, c8
+}
+
+// Plan §5 line 1031: synthetic idle lane with 8 candidates behind one SNI, immediate failures
+// for 1..7, 1 dial per candidate, no hedge or transfer, only 8th succeeds -> 7 × 500 ms gaps ->
+// 8th actual dial start at EXACTLY 3.5 s on injected fake clock.
+func TestFailoverRecoveryTimingEightSameSNICandidatesFakeClock(t *testing.T) {
+	members, memberKeys, _ := buildEightSameSNIFailoverFixture(t)
+
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-8sni-fake",
+		MaxGlobalConcurrency: 8,
+		MaxPerKeyConcurrency: 2,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+	defer sched.Stop()
+
+	type dialRecord struct {
+		tag       string
+		at        time.Duration
+		queueWait time.Duration
+	}
+	var (
+		mu      sync.Mutex
+		records []dialRecord
+	)
+	timings := defaultFailoverTimings
+	timings.idle = time.Hour
+	timings.transferDelay = time.Hour
+	timings.scheduler = sched
+	timings.memberKeys = memberKeys
+	timings.onDialStart = func(tag string, admittedAt time.Time, queueWait time.Duration) {
+		mu.Lock()
+		records = append(records, dialRecord{tag: tag, at: admittedAt.Sub(baseTime), queueWait: queueWait})
+		mu.Unlock()
+	}
+
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  members,
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	// Detach background run loop so we drive round() directly and deterministically.
+	coreServerMu.Lock()
+	f := coreFailover
+	coreFailover = nil
+	coreServerMu.Unlock()
+	f.cancel()
+	<-f.done
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.round(context.Background(), "dial", time.Time{})
+	}()
+
+	for i := 1; i <= 7; i++ {
+		wantCount := i
+		waitCondition(t, 2*time.Second, fmt.Sprintf("candidate %d queued", i+1), func() bool {
+			mu.Lock()
+			n := len(records)
+			mu.Unlock()
+			return n == wantCount && sched.Stats().Queued == 1
+		})
+		clock.Advance(DefaultProbeKeySpacing)
+	}
+	<-done
+
+	if f.active != 8 || f.switches != 1 || f.exhausted {
+		t.Fatalf("expected failover to select c8: active=%d switches=%d exhausted=%v", f.active, f.switches, f.exhausted)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(records) != 8 {
+		t.Fatalf("recorded %d dial starts, want 8: %+v", len(records), records)
+	}
+	for i, rec := range records {
+		wantTag := fmt.Sprintf("c%d", i+1)
+		wantAt := time.Duration(i) * DefaultProbeKeySpacing
+		if rec.tag != wantTag || rec.at != wantAt {
+			t.Fatalf("record[%d] = %+v, want tag=%s at=%v", i, rec, wantTag, wantAt)
+		}
+		if i > 0 && rec.queueWait != DefaultProbeKeySpacing {
+			t.Fatalf("record[%d] queueWait = %v, want %v", i, rec.queueWait, DefaultProbeKeySpacing)
+		}
+	}
+	if records[7].at != 3500*time.Millisecond {
+		t.Fatalf("8th actual dial start = %v, want 3.5s", records[7].at)
+	}
+}
+
+// Plan §5 line 1031: real wall-clock loopback timing gate with 8 same-SNI candidates ->
+// 7 × 500 ms gaps (8th start >= 3.5 s) and <= 4 s total from first admission to selection.
+func TestFailoverRecoveryTimingEightSameSNICandidatesLoopback(t *testing.T) {
+	members, memberKeys, _ := buildEightSameSNIFailoverFixture(t)
+
+	var (
+		mu         sync.Mutex
+		dialStarts []time.Time
+		queueWaits []time.Duration
+	)
+	timings := defaultFailoverTimings
+	timings.idle = time.Hour
+	timings.transferDelay = time.Hour
+	timings.memberKeys = memberKeys
+	timings.onDialStart = func(_ string, admittedAt time.Time, queueWait time.Duration) {
+		mu.Lock()
+		dialStarts = append(dialStarts, admittedAt)
+		queueWaits = append(queueWaits, queueWait)
+		mu.Unlock()
+	}
+
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  members,
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	coreServerMu.Lock()
+	f := coreFailover
+	coreFailover = nil
+	coreServerMu.Unlock()
+	f.cancel()
+	<-f.done
+
+	f.round(context.Background(), "dial", time.Time{})
+	selectedAt := time.Now()
+
+	if f.active != 8 || f.switches != 1 || f.exhausted {
+		t.Fatalf("expected failover to select c8: active=%d switches=%d exhausted=%v", f.active, f.switches, f.exhausted)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(dialStarts) != 8 {
+		t.Fatalf("expected 8 dial starts, got %d", len(dialStarts))
+	}
+	eighthStart := dialStarts[7].Sub(dialStarts[0])
+	totalElapsed := selectedAt.Sub(dialStarts[0])
+	t.Logf("8-SNI loopback recovery timing: 8th_start=%v total_first_admission_to_select=%v queue_waits=%v",
+		eighthStart, totalElapsed, queueWaits)
+	for i := 1; i < len(dialStarts); i++ {
+		if gap := dialStarts[i].Sub(dialStarts[i-1]); gap < DefaultProbeKeySpacing {
+			t.Fatalf("gap %d->%d was %v, below 500ms floor", i, i+1, gap)
+		}
+	}
+	if eighthStart < 3500*time.Millisecond {
+		t.Fatalf("8th start %v was below 3.5s spacing floor", eighthStart)
+	}
+	if totalElapsed > 4*time.Second {
+		t.Fatalf("total elapsed from first admission to selection = %v, exceeded 4s idle loopback ceiling", totalElapsed)
+	}
+}
+
+// Multi-page retries and hedge requests through failover MUST still enforce 500 ms spacing
+// across intersecting keys.
+func TestFailoverMultiPageRetriesAndHedgesRespect500msSpacing(t *testing.T) {
+	slowSrv := newFailoverServer(t, "a")
+	bSrv := newFailoverServer(t, "b")
+
+	// Custom loopback server for "a": /drop closes immediately, /slow stalls until closed, /ok answers 200.
+	releaseSlow := make(chan struct{})
+	t.Cleanup(func() { close(releaseSlow) })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				switch req.URL.Path {
+				case "/drop":
+					return
+				case "/slow":
+					<-releaseSlow
+					return
+				default:
+					_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
+				}
+			}(c)
+		}
+	}()
+	_ = slowSrv
+
+	raw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"outbounds": []any{
+			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": ln.Addr().String()}},
+			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": bSrv.address}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+		},
+	})
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-hedge",
+		MaxGlobalConcurrency: 8,
+		MaxPerKeyConcurrency: 2,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+	defer sched.Stop()
+
+	var (
+		mu     sync.Mutex
+		starts []time.Duration
+	)
+	timings := defaultFailoverTimings
+	timings.hedge = 200 * time.Millisecond // shorter than 500ms spacing: scheduler MUST still enforce 500ms!
+	timings.scheduler = sched
+	timings.memberKeys = map[string][]string{"a": {"hedge-sni.example"}, "b": {"b.example"}}
+	timings.onDialStart = func(_ string, admittedAt time.Time, _ time.Duration) {
+		mu.Lock()
+		starts = append(starts, admittedAt.Sub(baseTime))
+		mu.Unlock()
+	}
+
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"a", "b"},
+		Targets: []FailoverTarget{
+			{URL: "http://probe.test/drop"}, // fails immediately at t=0 -> retry queued for t=500ms
+			{URL: "http://probe.test/slow"}, // admitted at t=500ms -> hedge fires at t=700ms -> queued until t=1000ms
+			{URL: "http://probe.test/ok"},   // admitted at t=1000ms -> succeeds!
+		},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	coreServerMu.Lock()
+	f := coreFailover
+	coreFailover = nil
+	coreServerMu.Unlock()
+	f.cancel()
+	<-f.done
+
+	done := make(chan ProbeOutcome, 1)
+	go func() {
+		done <- f.probe(context.Background(), f.members[0], ProbePriorityOutage)
+	}()
+
+	// Page 1 (/drop) starts at 0 and fails; Page 2 (/slow) queues for 500ms.
+	waitCondition(t, 2*time.Second, "retry page 2 queued", func() bool {
+		mu.Lock()
+		n := len(starts)
+		mu.Unlock()
+		return n == 1 && sched.Stats().Queued == 1
+	})
+	clock.Advance(500 * time.Millisecond)
+
+	// Page 2 (/slow) admitted at 500ms; hedge timer arms for 200ms -> at 700ms Page 3 (/ok) queues.
+	waitCondition(t, 2*time.Second, "page 2 admitted", func() bool {
+		mu.Lock()
+		n := len(starts)
+		mu.Unlock()
+		return n == 2
+	})
+	clock.Advance(200 * time.Millisecond)
+	waitCondition(t, 2*time.Second, "hedge page 3 queued", func() bool {
+		return sched.Stats().Queued == 1
+	})
+	// At t=999ms Page 3 must still wait (only 499ms since Page 2 started at 500ms).
+	clock.Advance(299 * time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	mu.Lock()
+	if len(starts) != 2 {
+		t.Fatalf("hedge page 3 started before 500ms spacing: starts=%v", starts)
+	}
+	mu.Unlock()
+
+	// At t=1000ms Page 3 starts and succeeds!
+	clock.Advance(1 * time.Millisecond)
+	outcome := <-done
+	if outcome != ProbeOutcomeSuccess {
+		t.Fatalf("multi-page retry+hedge probe outcome = %q, want success", outcome)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []time.Duration{0, 500 * time.Millisecond, 1000 * time.Millisecond}
+	if len(starts) != len(want) {
+		t.Fatalf("starts = %v, want %v", starts, want)
+	}
+	for i := range want {
+		if starts[i] != want[i] {
+			t.Fatalf("starts[%d] = %v, want %v (all=%v)", i, starts[i], want[i], starts)
+		}
+	}
+}
+
+// A queue timeout from ProbeScheduler MUST never mark a failover server down or trigger a switch.
+func TestFailoverQueueTimeoutNeverMarksServerFailed(t *testing.T) {
+	c := newFailoverCore(t)
+
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-qt",
+		MaxGlobalConcurrency: 2,
+		MaxPerKeyConcurrency: 1,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+	defer sched.Stop()
+
+	// Hold candidate b's key busy for 5s so failover's 200ms queue wait times out.
+	ttl := int64(5000)
+	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
+		Session: "sess-qt", NetworkGeneration: 0, Keys: []string{"busy-b.example"}, TTLMs: &ttl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	timings := defaultFailoverTimings
+	timings.scheduler = sched
+	timings.maxQueueWait = 200 * time.Millisecond
+	timings.memberKeys = map[string][]string{"a": {"busy-b.example"}, "b": {"busy-b.example"}}
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"a", "b"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	coreServerMu.Lock()
+	f := coreFailover
+	coreFailover = nil
+	coreServerMu.Unlock()
+	f.cancel()
+	<-f.done
+
+	// Active check hits queue timeout -> must return ProbeOutcomeQueueTimeout and NOT bump checks or fail member.
+	checkDone := make(chan ProbeOutcome, 1)
+	go func() {
+		checkDone <- f.check(context.Background(), ProbePriorityOutage)
+	}()
+	waitCondition(t, 2*time.Second, "check queued", func() bool { return sched.Stats().Queued == 1 })
+	clock.Advance(200 * time.Millisecond)
+	if got := <-checkDone; got != ProbeOutcomeQueueTimeout || got.IsFailureEvidence() {
+		t.Fatalf("check outcome = %q, want non-failure ProbeOutcomeQueueTimeout", got)
+	}
+	if f.checks != 0 || !f.members[0].failedAt.IsZero() {
+		t.Fatalf("queue timeout corrupted active member state: checks=%d failedAt=%v", f.checks, f.members[0].failedAt)
+	}
+
+	// Round candidate b hits queue timeout -> b MUST NOT be marked failed!
+	roundDone := make(chan struct{})
+	go func() {
+		defer close(roundDone)
+		f.round(context.Background(), "dial", time.Time{})
+	}()
+	waitCondition(t, 2*time.Second, "round candidate b queued", func() bool { return sched.Stats().Queued == 1 })
+	clock.Advance(200 * time.Millisecond)
+	<-roundDone
+	if !f.members[1].failedAt.IsZero() || f.members[1].reason != "" {
+		t.Fatalf("queue timeout falsely marked candidate b failed: %+v", f.members[1])
+	}
+	if f.active != 0 || f.switches != 0 {
+		t.Fatalf("queue timeout unexpectedly switched active server: active=%d switches=%d", f.active, f.switches)
+	}
+	_ = c
+}
+
+// A failover candidate waiting > 3 s in the scheduler queue MUST still receive its full 3 s
+// network timeout after admission so a slow last responder succeeds and is selected.
+func TestFailoverQueueWaitExceedingProbeTimeoutPreservesFullNetworkTimeout(t *testing.T) {
+	aSrv := newFailoverServer(t, "a")
+	aSrv.refuse()
+
+	acceptedB := make(chan struct{}, 1)
+	releaseB := make(chan struct{})
+	lnB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lnB.Close() })
+	go func() {
+		for {
+			conn, err := lnB.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err != nil {
+					return
+				}
+				select {
+				case acceptedB <- struct{}{}:
+				default:
+				}
+				<-releaseB
+				_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb"))
+			}(conn)
+		}
+	}()
+
+	raw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"outbounds": []any{
+			map[string]any{"tag": "a", "protocol": "freedom", "settings": map[string]any{"redirect": aSrv.address}},
+			map[string]any{"tag": "b", "protocol": "freedom", "settings": map[string]any{"redirect": lnB.Addr().String()}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+		},
+	})
+	if err := RunXrayFromJSON(string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = StopXray() })
+
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-slow-last",
+		MaxGlobalConcurrency: 2,
+		MaxPerKeyConcurrency: 1,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		DefaultMaxQueueWait:  15 * time.Second,
+		Clock:                clock,
+	})
+	defer sched.Stop()
+
+	// Hold b's key busy for 3.5 s (> 3 s network timeout).
+	ttl := int64(3500)
+	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
+		Session: "sess-slow-last", NetworkGeneration: 0, Keys: []string{"slow-last.example"}, TTLMs: &ttl,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotQueueWait time.Duration
+	timings := defaultFailoverTimings
+	timings.probe = 3 * time.Second
+	timings.scheduler = sched
+	timings.memberKeys = map[string][]string{"a": {"a-only.example"}, "b": {"slow-last.example"}}
+	timings.onDialStart = func(tag string, _ time.Time, queueWait time.Duration) {
+		if tag == "b" {
+			gotQueueWait = queueWait
+		}
+	}
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"a", "b"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, timings); err != nil {
+		t.Fatal(err)
+	}
+	coreServerMu.Lock()
+	f := coreFailover
+	coreFailover = nil
+	coreServerMu.Unlock()
+	f.cancel()
+	<-f.done
+
+	roundDone := make(chan struct{})
+	go func() {
+		defer close(roundDone)
+		f.round(context.Background(), "dial", time.Time{})
+	}()
+
+	waitCondition(t, 2*time.Second, "candidate b queued behind 3.5s reservation", func() bool { return sched.Stats().Queued == 1 })
+	// Advance 3.5 s: permit expires and candidate b is admitted.
+	clock.Advance(3500 * time.Millisecond)
+	select {
+	case <-acceptedB:
+	case <-time.After(2 * time.Second):
+		t.Fatal("candidate b never dialed after admission")
+	}
+	// Advance 2.5 s post-admission (6.0 s total since enqueue, < 3.0 s network timeout since admission).
+	clock.Advance(2500 * time.Millisecond)
+	close(releaseB)
+	<-roundDone
+
+	if gotQueueWait != 3500*time.Millisecond {
+		t.Fatalf("candidate b queueWait = %v, want 3.5s", gotQueueWait)
+	}
+	if f.active != 1 || f.switches != 1 || f.exhausted {
+		t.Fatalf("slow last responder after 3.5s queue wait should have succeeded: active=%d switches=%d exhausted=%v",
+			f.active, f.switches, f.exhausted)
+	}
+}

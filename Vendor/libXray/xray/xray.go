@@ -18,12 +18,16 @@ import (
 	"github.com/xtls/xray-core/core"
 	featurestats "github.com/xtls/xray-core/features/stats"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 var (
-	coreServerMu sync.Mutex
-	coreServer   *core.Instance
-	memoryLimit  atomic.Int64
+	coreServerMu       sync.Mutex
+	coreServer         *core.Instance
+	coreSessionID      string
+	coreProbeScheduler *ProbeScheduler
+	coreProbePathUnsub func()
+	memoryLimit        atomic.Int64
 )
 
 var ErrAlreadyRunning = errors.New("xray is already running")
@@ -201,7 +205,22 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 	if err != nil {
 		return err
 	}
+	sessionID := ""
+	if policy != nil {
+		sessionID = policy.SessionID()
+	} else {
+		sessionID = newRandomSessionID()
+	}
+	scheduler := NewProbeScheduler(DefaultProbeSchedulerOptions(sessionID, internet.PathGeneration()))
+	scheduler.UpdateConfigDescriptors(configJSON)
+	if policy != nil {
+		policy.scheduler = scheduler
+	}
+	pathUnsub := internet.OnSocketPathChange(func() {
+		scheduler.SyncNetworkGeneration(internet.PathGeneration())
+	})
 	coreServer, coreRuleSets, corePolicy = server, sets, policy
+	coreSessionID, coreProbeScheduler, coreProbePathUnsub = sessionID, scheduler, pathUnsub
 	// A tun that is gone ends the core for the apps: they are told rather than left to ask.
 	server.OnInboundFailure(coreChanged)
 	runningConfig = configJSON
@@ -210,6 +229,29 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 
 	debug.FreeOSMemory()
 	return nil
+}
+
+// ActiveCoreSessionID returns the active running core's session ID, or "" when stopped.
+func ActiveCoreSessionID() string {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() {
+		return ""
+	}
+	return coreSessionID
+}
+
+// ActiveProbeScheduler returns the running core's shared ProbeScheduler, or nil when stopped.
+func ActiveProbeScheduler() *ProbeScheduler {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() {
+		return nil
+	}
+	if coreProbeScheduler != nil && runningConfig != "" {
+		coreProbeScheduler.UpdateConfigDescriptors(runningConfig)
+	}
+	return coreProbeScheduler
 }
 
 // Get Xray State
@@ -228,7 +270,14 @@ func StopXray() error {
 		// The selector's loop takes no lock of this file, so it is waited for here.
 		selector := coreFailover
 		coreFailover = nil
+		scheduler := coreProbeScheduler
+		pathUnsub := coreProbePathUnsub
+		coreProbeScheduler, coreProbePathUnsub, coreSessionID = nil, nil, ""
+		if pathUnsub != nil {
+			pathUnsub()
+		}
 		selector.stop()
+		scheduler.Stop()
 		err := coreServer.Close()
 		// What the core held is given back now: a change of server that is a restart builds the next
 		// core in this process, and on the iPhone the two together were the peak of the change. The

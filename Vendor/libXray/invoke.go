@@ -334,6 +334,10 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		return invokeSelectPolicyMember(request.Payload)
 	case LibXrayMethodReloadRoutingWithPolicy:
 		return invokeReloadRoutingWithPolicy(request.Payload)
+	case LibXrayMethodReserveProbeStart:
+		return invokeReserveProbeStart(request.Payload)
+	case LibXrayMethodReleaseProbeStart:
+		return invokeReleaseProbeStart(request.Payload)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}
@@ -696,7 +700,9 @@ func isStrictPolicyMethod(method LibXrayMethod) bool {
 	case LibXrayMethodPolicyCapabilities,
 		LibXrayMethodReadPolicyGroups,
 		LibXrayMethodSelectPolicyMember,
-		LibXrayMethodReloadRoutingWithPolicy:
+		LibXrayMethodReloadRoutingWithPolicy,
+		LibXrayMethodReserveProbeStart,
+		LibXrayMethodReleaseProbeStart:
 		return true
 	default:
 		return false
@@ -716,6 +722,10 @@ func decodeInvokeMethodSpan(valSlice []byte) (LibXrayMethod, bool) {
 		return LibXrayMethodSelectPolicyMember, true
 	case bytes.Equal(valSlice, []byte(`"reloadRoutingWithPolicy"`)):
 		return LibXrayMethodReloadRoutingWithPolicy, true
+	case bytes.Equal(valSlice, []byte(`"reserveProbeStart"`)):
+		return LibXrayMethodReserveProbeStart, true
+	case bytes.Equal(valSlice, []byte(`"releaseProbeStart"`)):
+		return LibXrayMethodReleaseProbeStart, true
 	case bytes.Equal(valSlice, []byte(`"runXrayFromJson"`)):
 		return LibXrayMethodRunXrayFromJson, true
 	case bytes.IndexByte(valSlice, '\\') >= 0:
@@ -1422,6 +1432,30 @@ func invokeReloadRoutingWithPolicy(payload json.RawMessage) string {
 		return encodeInvokeResponse(nil, err)
 	}
 	return encodeInvokeResponse(&snap, nil)
+}
+
+func invokeReserveProbeStart(payload json.RawMessage) string {
+	req, err := xray.DecodeProbeReserveRequest(payload)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	res, err := xray.ReserveProbeStart(context.Background(), req)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	return encodeInvokeResponse(&res, nil)
+}
+
+func invokeReleaseProbeStart(payload json.RawMessage) string {
+	req, err := xray.DecodeProbeReleaseRequest(payload)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	res, err := xray.ReleaseProbeStart(req)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	return encodeInvokeResponse(&res, nil)
 }
 
 // decodeReloadRoutingWithPolicyPayload strictly decodes reloadRoutingWithPolicy's closed payload

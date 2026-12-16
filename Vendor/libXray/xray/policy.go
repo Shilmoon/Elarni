@@ -2,6 +2,7 @@ package xray
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -11,16 +12,24 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net"
+	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 	"unicode"
 
+	"github.com/xtls/libxray/nodep"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/xray-core/app/dispatcher"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/flightrecorder"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
@@ -272,6 +281,7 @@ type PolicySession struct {
 	revisionOrder    []uint64
 	replay           *policyReplayCache
 	manualChoices    map[string]string
+	scheduler        *ProbeScheduler
 }
 
 // corePolicy holds the running core's installed PolicySession under coreServerMu.
@@ -390,6 +400,14 @@ func (s *PolicySession) SessionID() string {
 	return s.sessionID
 }
 
+// ProbeScheduler returns the core-owned ProbeScheduler bound to this policy session, or nil.
+func (s *PolicySession) ProbeScheduler() *ProbeScheduler {
+	if s == nil {
+		return nil
+	}
+	return s.scheduler
+}
+
 func (s *PolicySession) Revision() uint64 {
 	if s == nil {
 		return 0
@@ -505,6 +523,9 @@ func (s *PolicySession) revisionMap(revision uint64) (*policyRevisionMap, bool) 
 func (s *PolicySession) inheritRevisionHistory(prev *PolicySession) {
 	if s == nil {
 		return
+	}
+	if prev != nil && s.scheduler == nil {
+		s.scheduler = prev.scheduler
 	}
 	current := buildPolicyRevisionMap(s.manifest)
 	if prev == nil || len(prev.revisions) == 0 {
@@ -2218,6 +2239,167 @@ func isValidPolicyOwnedTag(tag string) bool {
 
 func hasPolicyPrefixFold(tag string) bool {
 	return len(tag) >= len(policyManagedPrefix) && strings.EqualFold(tag[:len(policyManagedPrefix)], policyManagedPrefix)
+}
+
+// PolicyMemberProbeRequest configures a single core-owned probe of a prepared policy group
+// member through the session's shared ProbeScheduler (internal hook for fallback and url-test).
+type PolicyMemberProbeRequest struct {
+	GroupSlot      int
+	MemberSlot     int
+	TargetURL      string
+	ProbeType      ProbeType
+	Priority       ProbePriority
+	NetworkTimeout time.Duration
+	MaxQueueWait   time.Duration
+	TransferLimits nodep.TransferLimits
+	DNSView        string
+	BypassCache    bool
+	BypassCoalesce bool
+}
+
+// ProbePolicyMember schedules an ordinary probe or 96,000-byte stall-confirmation transfer check
+// for an installed prepared policy group member through the core's shared ProbeScheduler.
+// It performs no strategy selection or ranking; callers evaluate the returned ProbeResult.
+func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (ProbeResult, error) {
+	if req.ProbeType == "" {
+		req.ProbeType = ProbeTypeOrdinary
+	}
+	if req.ProbeType != ProbeTypeOrdinary && req.ProbeType != ProbeTypeTransfer {
+		return ProbeResult{}, fmt.Errorf("%w: unsupported probe type %q", ErrPolicyInvalid, req.ProbeType)
+	}
+	parsedURL, err := url.Parse(req.TargetURL)
+	if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Hostname() == "" {
+		return ProbeResult{}, fmt.Errorf("%w: invalid probe target URL", ErrPolicyInvalid)
+	}
+
+	coreServerMu.Lock()
+	server := coreServer
+	pol := corePolicy
+	sched := coreProbeScheduler
+	cfg := runningConfig
+	if server == nil || !server.IsHealthy() || pol == nil || sched == nil {
+		coreServerMu.Unlock()
+		return ProbeResult{}, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
+	}
+	if req.GroupSlot < 0 || req.GroupSlot >= len(pol.manifest.Groups) {
+		coreServerMu.Unlock()
+		return ProbeResult{}, fmt.Errorf("%w: group slot %d out of bounds", ErrPolicyInvalid, req.GroupSlot)
+	}
+	group := pol.manifest.Groups[req.GroupSlot]
+	if req.MemberSlot < 0 || req.MemberSlot >= len(group.Members) {
+		coreServerMu.Unlock()
+		return ProbeResult{}, fmt.Errorf("%w: member slot %d out of bounds for group %d", ErrPolicyInvalid, req.MemberSlot, req.GroupSlot)
+	}
+	member := group.Members[req.MemberSlot]
+	routes, routed := server.GetFeature(routing.RouterType()).(*router.Router)
+	manager, managed := server.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if !routed || routes == nil || !managed || manager == nil {
+		coreServerMu.Unlock()
+		return ProbeResult{}, fmt.Errorf("%w: policy router unavailable", ErrPolicySessionChanged)
+	}
+	if !member.Prepared || !isUsablePolicyMemberHandler(manager.GetHandler(member.Tag)) {
+		coreServerMu.Unlock()
+		return ProbeResult{}, fmt.Errorf("%w: group %d member %d is unavailable", ErrPolicyMemberUnavailable, req.GroupSlot, req.MemberSlot)
+	}
+	coreServerMu.Unlock()
+
+	if cfg != "" {
+		sched.UpdateConfigDescriptors(cfg)
+	}
+	desc, _ := sched.OutboundDescriptor(member.Tag)
+	keys := desc.Keys
+	if len(keys) == 0 {
+		keys = []string{"outbound:" + strings.ToLower(member.Tag)}
+	}
+	limits := req.TransferLimits
+	if limits.Pass <= 0 || limits.Total <= 0 || limits.Idle <= 0 {
+		limits = nodep.DefaultTransferLimits
+	}
+	netTimeout := req.NetworkTimeout
+	if netTimeout <= 0 {
+		if req.ProbeType == ProbeTypeTransfer {
+			netTimeout = DefaultProbeNetworkTimeout + limits.Total
+		} else {
+			netTimeout = DefaultProbeNetworkTimeout
+		}
+	}
+	headerTimeout := req.NetworkTimeout
+	if headerTimeout <= 0 {
+		headerTimeout = DefaultProbeNetworkTimeout
+	}
+
+	probeReq := ProbeRequest{
+		Keys:           keys,
+		Priority:       req.Priority,
+		NetworkTimeout: netTimeout,
+		MaxQueueWait:   req.MaxQueueWait,
+		Compat: ProbeCompatibility{
+			EffectiveServerIdentity: desc.EffectiveServerIdentity,
+			DNSView:                 req.DNSView,
+			Transport:               desc.Transport,
+			ProbeTarget:             req.TargetURL,
+			ProbeType:               req.ProbeType,
+		},
+		BypassCache:    req.BypassCache,
+		BypassCoalesce: req.BypassCoalesce,
+	}
+
+	owner := proxyman.PolicyGroupHealthOwner(group.Balancer)
+	dialClient := func(check context.Context, heard *atomic.Bool) *http.Client {
+		return &http.Client{
+			Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(dialParent context.Context, network, address string) (net.Conn, error) {
+				destination, err := xnet.ParseDestination(network + ":" + address)
+				if err != nil {
+					return nil, err
+				}
+				dialCtx, dialCancel := context.WithCancel(check)
+				stopTransport := context.AfterFunc(dialParent, dialCancel)
+				defer stopTransport()
+				dialCtx = session.ContextWithContent(dialCtx, &session.Content{SkipDNSResolve: true})
+				dialCtx = session.SetForcedOutboundTagToContext(dialCtx, member.Tag)
+				dialCtx = routing.ContextWithFlowOwner(dialCtx, owner)
+				connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), server, destination)
+				if err != nil {
+					dialCancel()
+					return nil, err
+				}
+				return &checkConnection{Conn: connection, heard: heard, cancel: dialCancel,
+					release: context.AfterFunc(check, func() {
+						dialCancel()
+						_ = connection.Close()
+					})}, nil
+			}},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+
+	res := sched.Run(ctx, probeReq, func(dialCtx context.Context, _ ProbeAdmission) ProbeRunResult {
+		if req.ProbeType == ProbeTypeTransfer {
+			tr := nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil), req.TargetURL, headerTimeout, limits)
+			switch tr.Verdict {
+			case nodep.TransferOK:
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
+			case nodep.TransferStalled:
+				return ProbeRunResult{Outcome: ProbeOutcomeStalled, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes}
+			default:
+				return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes, Err: tr.Err}
+			}
+		}
+		var heard atomic.Bool
+		httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
+		if err != nil {
+			return ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
+		}
+		resp, err := dialClient(dialCtx, &heard).Do(httpReq)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil || heard.Load() {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		}
+		return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+	})
+	return res, nil
 }
 
 func hasPolicySelectorFold(selector string) bool {

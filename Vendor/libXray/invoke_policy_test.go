@@ -10,9 +10,11 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/xtls/libxray/xray"
+	"github.com/xtls/xray-core/transport/internet"
 )
 
 func invokePolicyCallRaw(t *testing.T, raw string) (invokeResponse, json.RawMessage) {
@@ -525,6 +527,8 @@ func TestInvokePublicBoundaryZeroCopyOversizedManifestAndStrictOuterEnvelope(t *
 		LibXrayMethodReadPolicyGroups,
 		LibXrayMethodSelectPolicyMember,
 		LibXrayMethodReloadRoutingWithPolicy,
+		LibXrayMethodReserveProbeStart,
+		LibXrayMethodReleaseProbeStart,
 	} {
 		var resp invokeResponse
 		if err := json.Unmarshal([]byte(InvokeRequest(LibXrayInvokeRequest{APIVersion: 0, Method: method})), &resp); err != nil {
@@ -545,5 +549,171 @@ func TestInvokePublicBoundaryZeroCopyOversizedManifestAndStrictOuterEnvelope(t *
 	}
 	if resp, _ := invokePolicyCallRaw(t, `{"method":"runXrayFromJson","payload":{"configJSON":"{\"log\":{\"loglevel\":\"none\"},\"outbounds\":[{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}"}}`); !resp.Success {
 		t.Fatalf("legacy runXrayFromJson with omitted apiVersion failed: %+v", resp)
+	}
+}
+
+func TestInvokeReserveAndReleaseProbeStart(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	// 1. Stopped core rejects reserveProbeStart and releaseProbeStart with policy_session_changed.
+	if resp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session": "missing-session", "networkGeneration": 0, "keys": []string{"probe.example"},
+	}); resp.Success || !strings.Contains(resp.Err, "policy_session_changed") {
+		t.Fatalf("reserveProbeStart while stopped = %+v, want policy_session_changed", resp)
+	}
+	if resp, _ := invokePolicyCall(t, "releaseProbeStart", map[string]any{
+		"session": "missing-session", "permitId": "0123456789abcdef",
+	}); resp.Success || !strings.Contains(resp.Err, "policy_session_changed") {
+		t.Fatalf("releaseProbeStart while stopped = %+v, want policy_session_changed", resp)
+	}
+
+	// Start a policy core via Invoke.
+	cfg, manifest := makeInvokePolicyFixture(20, nil, nil)
+	if startResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     cfg,
+		"policyManifest": json.RawMessage(manifest),
+	}); !startResp.Success {
+		t.Fatalf("runXrayFromJson failed: %+v", startResp)
+	}
+	_, readData := invokePolicyCall(t, "readPolicyGroups", map[string]any{})
+	var snap xray.PolicyGroupsSnapshot
+	if err := json.Unmarshal(readData, &snap); err != nil {
+		t.Fatal(err)
+	}
+	netGen := internet.PathGeneration()
+
+	// 2. Strict envelope and closed payload rejections (unknown keys, bad apiVersion, URLs, ports, bounds).
+	tooManyKeys := make([]string, 17)
+	for i := range tooManyKeys {
+		tooManyKeys[i] = fmt.Sprintf("k%d.example", i)
+	}
+	tooManyRaw, _ := json.Marshal(tooManyKeys)
+	badCalls := map[string]string{
+		"reserve omitted apiVersion": fmt.Sprintf(`{"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"]}}`, snap.Session, netGen),
+		"reserve bad apiVersion":     fmt.Sprintf(`{"apiVersion":2,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"]}}`, snap.Session, netGen),
+		"reserve unknown outer key":  fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","extra":1,"payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"]}}`, snap.Session, netGen),
+		"reserve unknown field":      fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"],"url":"https://evil.example"}}`, snap.Session, netGen),
+		"reserve duplicate field":    fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"session":%q,"networkGeneration":%d,"keys":["a.example"]}}`, snap.Session, snap.Session, netGen),
+		"reserve folded key":         fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"Session":%q,"networkGeneration":%d,"keys":["a.example"]}}`, snap.Session, netGen),
+		"reserve empty keys":         fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":[]}}`, snap.Session, netGen),
+		"reserve too many keys":      fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":%s}}`, snap.Session, netGen, tooManyRaw),
+		"reserve URL key":            fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["https://example.com/probe"]}}`, snap.Session, netGen),
+		"reserve port key":           fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["example.com:443"]}}`, snap.Session, netGen),
+		"reserve bad priority":       fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"],"priority":"critical"}}`, snap.Session, netGen),
+		"reserve zero ttl":           fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"],"ttlMs":0}}`, snap.Session, netGen),
+		"reserve negative ttl":       fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"],"ttlMs":-100}}`, snap.Session, netGen),
+		"reserve huge ttl":           fmt.Sprintf(`{"apiVersion":1,"method":"reserveProbeStart","payload":{"session":%q,"networkGeneration":%d,"keys":["a.example"],"ttlMs":999999}}`, snap.Session, netGen),
+		"release omitted apiVersion": fmt.Sprintf(`{"method":"releaseProbeStart","payload":{"session":%q,"permitId":"abc"}}`, snap.Session),
+		"release unknown field":      fmt.Sprintf(`{"apiVersion":1,"method":"releaseProbeStart","payload":{"session":%q,"permitId":"abc","extra":true}}`, snap.Session),
+		"release empty permitId":     fmt.Sprintf(`{"apiVersion":1,"method":"releaseProbeStart","payload":{"session":%q,"permitId":""}}`, snap.Session),
+	}
+	for name, raw := range badCalls {
+		t.Run(name, func(t *testing.T) {
+			resp, _ := invokePolicyCallRaw(t, raw)
+			if resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+				t.Fatalf("%s = %+v, want policy_invalid", name, resp)
+			}
+		})
+	}
+
+	// 3. Session mismatch & stale networkGeneration rejections.
+	if resp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session": "wrong-session", "networkGeneration": netGen, "keys": []string{"a.example"},
+	}); resp.Success || !strings.Contains(resp.Err, "policy_session_changed") {
+		t.Fatalf("wrong session = %+v, want policy_session_changed", resp)
+	}
+	if resp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session": snap.Session, "networkGeneration": netGen + 7, "keys": []string{"a.example"},
+	}); resp.Success || !strings.Contains(resp.Err, "probe_network_changed") {
+		t.Fatalf("stale netGen = %+v, want probe_network_changed", resp)
+	}
+
+	// 4. Valid reserveProbeStart caps oversized TTL (90s -> 30s) and never echoes raw keys/secrets.
+	resResp, resData := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session":           snap.Session,
+		"networkGeneration": netGen,
+		"keys":              []string{"Secret-Host.Example.", "203.0.113.7"},
+		"priority":          "outage",
+		"ttlMs":             90_000,
+	})
+	if !resResp.Success {
+		t.Fatalf("reserveProbeStart failed: %+v", resResp)
+	}
+	for _, forbidden := range []string{"secret-host", "203.0.113.7", "secret-user", "elarni-policy-"} {
+		if strings.Contains(strings.ToLower(string(resData)), forbidden) {
+			t.Fatalf("reserveProbeStart response leaked %q: %s", forbidden, resData)
+		}
+	}
+	var permit xray.ProbeReserveResponse
+	if err := json.Unmarshal(resData, &permit); err != nil {
+		t.Fatal(err)
+	}
+	if permit.PermitID == "" || permit.Session != snap.Session || permit.NetworkGeneration != netGen ||
+		permit.TTLMs != xray.MaxExternalReservationTTL.Milliseconds() {
+		t.Fatalf("unexpected permit response: %+v", permit)
+	}
+
+	// 5. Intersecting key (IPv4-mapped IPv6 of 203.0.113.7) with maxQueueWaitMs=0 fails immediately
+	// with probe_queue_timeout (500ms spacing active), then succeeds after waiting >= 500ms.
+	if immResp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session":           snap.Session,
+		"networkGeneration": netGen,
+		"keys":              []string{"other.example", "::ffff:203.0.113.7"},
+		"maxQueueWaitMs":    0,
+	}); immResp.Success || !strings.Contains(immResp.Err, "probe_queue_timeout") {
+		t.Fatalf("overlapping zero-wait reserve = %+v, want probe_queue_timeout", immResp)
+	}
+
+	waitStart := time.Now()
+	waitResp, waitData := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session":           snap.Session,
+		"networkGeneration": netGen,
+		"keys":              []string{"other.example", "::ffff:203.0.113.7"},
+		"maxQueueWaitMs":    2000,
+		"ttlMs":             5000,
+	})
+	elapsed := time.Since(waitStart)
+	if !waitResp.Success {
+		t.Fatalf("overlapping queued reserve failed: %+v", waitResp)
+	}
+	if elapsed < 400*time.Millisecond {
+		t.Fatalf("overlapping reserve bypassed 500ms spacing: elapsed=%v", elapsed)
+	}
+	var permit2 xray.ProbeReserveResponse
+	if err := json.Unmarshal(waitData, &permit2); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. Release is idempotent: first returns released=true, second returns released=false.
+	rel1Resp, rel1Data := invokePolicyCall(t, "releaseProbeStart", map[string]any{
+		"session": snap.Session, "permitId": permit.PermitID,
+	})
+	var rel1 xray.ProbeReleaseResponse
+	if !rel1Resp.Success || json.Unmarshal(rel1Data, &rel1) != nil || !rel1.Released {
+		t.Fatalf("first releaseProbeStart = (%+v, %s), want released=true", rel1Resp, rel1Data)
+	}
+	rel2Resp, rel2Data := invokePolicyCall(t, "releaseProbeStart", map[string]any{
+		"session": snap.Session, "permitId": permit.PermitID,
+	})
+	var rel2 xray.ProbeReleaseResponse
+	if !rel2Resp.Success || json.Unmarshal(rel2Data, &rel2) != nil || rel2.Released {
+		t.Fatalf("duplicate releaseProbeStart = (%+v, %s), want released=false", rel2Resp, rel2Data)
+	}
+
+	// 7. socketPathChanged invalidates active permits and advances network generation.
+	if spResp, _ := invokePolicyCall(t, "socketPathChanged", map[string]any{}); !spResp.Success {
+		t.Fatalf("socketPathChanged failed: %+v", spResp)
+	}
+	relAfterNetResp, relAfterNetData := invokePolicyCall(t, "releaseProbeStart", map[string]any{
+		"session": snap.Session, "permitId": permit2.PermitID,
+	})
+	var relAfterNet xray.ProbeReleaseResponse
+	if !relAfterNetResp.Success || json.Unmarshal(relAfterNetData, &relAfterNet) != nil || relAfterNet.Released {
+		t.Fatalf("releaseProbeStart after socketPathChanged = (%+v, %s), want released=false", relAfterNetResp, relAfterNetData)
+	}
+	if staleResp, _ := invokePolicyCall(t, "reserveProbeStart", map[string]any{
+		"session": snap.Session, "networkGeneration": netGen, "keys": []string{"fresh.example"},
+	}); staleResp.Success || !strings.Contains(staleResp.Err, "probe_network_changed") {
+		t.Fatalf("reserveProbeStart with old generation after socketPathChanged = %+v, want probe_network_changed", staleResp)
 	}
 }

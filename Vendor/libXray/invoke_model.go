@@ -51,6 +51,8 @@ const (
 	LibXrayMethodReadPolicyGroups            LibXrayMethod = "readPolicyGroups"
 	LibXrayMethodSelectPolicyMember          LibXrayMethod = "selectPolicyMember"
 	LibXrayMethodReloadRoutingWithPolicy     LibXrayMethod = "reloadRoutingWithPolicy"
+	LibXrayMethodReserveProbeStart           LibXrayMethod = "reserveProbeStart"
+	LibXrayMethodReleaseProbeStart           LibXrayMethod = "releaseProbeStart"
 )
 
 type LibXrayInvokeRequest struct {
