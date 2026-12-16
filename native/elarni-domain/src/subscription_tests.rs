@@ -633,3 +633,148 @@ fn v1_merge_omits_policy_metadata_and_policy_v1_reports_qualities_and_ambiguity(
     );
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
 }
+
+fn call_raw(raw_json: &str) -> (ElarniStatus, Value) {
+    let handle = elarni_handle_new();
+    let mut output = ElarniBuffer::default();
+    unsafe {
+        let status = elarni_request(handle, raw_json.as_ptr(), raw_json.len(), &mut output);
+        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        (status, serde_json::from_slice(&reply).unwrap())
+    }
+}
+
+#[test]
+fn policy_v1_merge_enforces_strict_closed_json_and_tracks_static_group_digests() {
+    use crate::catalog::{node_identity_digest, stable_node_identity_digest};
+
+    // Strict raw-JSON rejections when policyVersion is requested: outer positional array,
+    // positional payload/nested structs, duplicate keys in config/groupOverrides, explicit nulls.
+    for bad_raw in [
+        r#"[1,"subscriptionMerge",{"policyVersion":1,"imported":[],"now":1.0}]"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":[[],[],{"count":0,"kinds":[]},null,{},false,1.0,1]}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"previous":[["p1","xrayProfile",{},"",false,null,null,{}]],"imported":[],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"imported":[["xrayProfile",{},"",false]],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"imported":[],"importSkipped":[0,[]],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"imported":[],"automation":[false,[],[]],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"imported":[],"selected":null,"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"previous":[{"id":"p1","format":"xrayProfile","config":{},"feedIndex":null}],"imported":[],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"previous":[{"id":"p1","format":"xrayProfile","config":{},"lastSuccessAt":null}],"imported":[],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"previous":[{"id":"p1","format":"xrayProfile","config":{"outbounds":[{"tag":"a","tag":"b"}]}}],"imported":[],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"imported":[{"format":"xrayProfile","config":{"a":1,"a":2}}],"now":1.0}}"#,
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"policyVersion":1,"previous":[{"id":"p1","format":"xrayProfile","config":{},"groupOverrides":{"auto":"a","auto":"b"}}],"imported":[],"now":1.0}}"#,
+    ] {
+        let (status, reply) = call_raw(bad_raw);
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected strict reject: {bad_raw} -> {reply}"
+        );
+    }
+
+    // Legacy v1 merge without policyVersion still accepts explicit nulls on optional fields.
+    let (status, legacy) = call_raw(
+        r#"{"schemaVersion":1,"operation":"subscriptionMerge","payload":{"previous":[{"id":"p1","format":"xrayProfile","config":{},"feedIndex":null,"lastSuccessAt":null}],"imported":[],"selected":null,"now":1.0}}"#,
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{legacy}");
+    assert!(legacy.get("policyVersion").is_none());
+
+    // Selection-only static group switch changes both reported policy digests.
+    let fixture: Value = serde_json::from_str(MERGE).unwrap();
+    let (group_a, group_b) = (
+        &fixture["configs"]["group_a"],
+        &fixture["configs"]["group_b"],
+    );
+    let (status, reply) = call(
+        "subscriptionMerge",
+        json!({
+            "policyVersion": 1,
+            "previous": [{"id": "g", "format": "xrayProfile", "config": group_a, "name": "Auto"}],
+            "imported": [{"format": "xrayProfile", "config": group_b, "name": "Auto"}],
+            "now": fixture["now"],
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["nodes"][0]["previousId"], "g");
+    assert_eq!(reply["nodes"][0]["matchQuality"], "exact");
+    assert_eq!(reply["nodes"][0]["unchanged"], false);
+    assert_ne!(
+        reply["nodes"][0]["identityDigest"],
+        node_identity_digest(group_a)
+    );
+    assert_ne!(
+        reply["nodes"][0]["stableIdentityDigest"],
+        stable_node_identity_digest(group_a)
+    );
+    assert_eq!(
+        reply["nodes"][0]["identityDigest"],
+        node_identity_digest(group_b)
+    );
+}
+
+#[test]
+fn merge_types_redact_private_data_in_debug_output() {
+    use crate::subscription::{MergeRequest, merge};
+
+    let secret_cfg = json!({
+        "outbounds": [{
+            "tag": "proxy",
+            "protocol": "trojan",
+            "settings": {"servers": [{"address": "SENTINEL_HOST.example", "port": 443, "password": "SENTINEL_PASSWORD"}]}
+        }]
+    });
+    let req: MergeRequest = serde_json::from_value(json!({
+        "policyVersion": 1,
+        "previous": [{
+            "id": "SENTINEL_PREV_ID",
+            "format": "xrayProfile",
+            "config": secret_cfg,
+            "name": "SENTINEL_NODE_NAME",
+            "groupOverrides": {"SENTINEL_GRP_KEY": "SENTINEL_GRP_VAL"}
+        }],
+        "imported": [{
+            "format": "xrayProfile",
+            "config": secret_cfg,
+            "name": "SENTINEL_IMPORT_NAME"
+        }],
+        "selected": "SENTINEL_SELECTED_ID",
+        "automation": {
+            "enabled": true,
+            "nodeIDs": ["SENTINEL_AUTO_ID", "SENTINEL_ELSEWHERE_ID"],
+            "eligibleElsewhere": ["SENTINEL_ELSEWHERE_ID"]
+        },
+        "now": 100.0
+    }))
+    .unwrap();
+    let reply = merge(req.clone()).unwrap();
+    let digest = reply.nodes[0].identity_digest.clone().unwrap();
+    let stable_digest = reply.nodes[0].stable_identity_digest.clone().unwrap();
+
+    // Also trigger Candidate::Elsewhere by removing the selected previous node.
+    let mut replace_req = req.clone();
+    replace_req.selected = Some("SENTINEL_PREV_ID".into());
+    replace_req.imported = vec![];
+    let replace_reply = merge(replace_req).unwrap();
+
+    let dump = format!(
+        "{req:?} {:?} {:?} {:?} {reply:?} {:?} {replace_reply:?} {:?}",
+        req.previous, req.imported, req.automation, reply.nodes, replace_reply.selection.candidates
+    );
+    for sentinel in [
+        "SENTINEL_HOST",
+        "SENTINEL_PASSWORD",
+        "SENTINEL_PREV_ID",
+        "SENTINEL_NODE_NAME",
+        "SENTINEL_GRP_KEY",
+        "SENTINEL_GRP_VAL",
+        "SENTINEL_IMPORT_NAME",
+        "SENTINEL_SELECTED_ID",
+        "SENTINEL_AUTO_ID",
+        "SENTINEL_ELSEWHERE_ID",
+        digest.as_str(),
+        stable_digest.as_str(),
+    ] {
+        assert!(!dump.contains(sentinel), "Debug leaked {sentinel}: {dump}");
+    }
+}

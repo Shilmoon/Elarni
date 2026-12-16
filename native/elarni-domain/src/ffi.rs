@@ -71,16 +71,29 @@ struct RequestEnvelope {
     payload: Value,
 }
 
-/// Typed envelope deserialized directly from raw JSON bytes so closed policy operations reject
-/// duplicate keys anywhere in the payload (which `serde_json::Value` would otherwise collapse).
+/// Typed envelope deserialized directly from raw JSON bytes as a JSON object only (rejecting
+/// positional arrays and duplicate keys anywhere in the envelope or payload).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct TypedRequestEnvelope<P> {
+struct RawTypedRequestEnvelope<P> {
     #[allow(dead_code)]
     schema_version: u32,
     #[allow(dead_code)]
     operation: String,
     payload: P,
+}
+
+struct TypedRequestEnvelope<P> {
+    payload: P,
+}
+
+impl<'de, P: Deserialize<'de>> Deserialize<'de> for TypedRequestEnvelope<P> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawTypedRequestEnvelope<P> = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self {
+            payload: raw.payload,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -329,11 +342,13 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
         }
         "subscriptionMerge" => {
-            let parsed = if envelope.payload.get("policyVersion").is_some() {
-                serde_json::from_slice::<TypedRequestEnvelope<crate::subscription::MergeRequest>>(
-                    request,
-                )
-                .map(|typed| typed.payload)
+            let parsed = if !envelope.payload.is_object() {
+                None
+            } else if envelope.payload.get("policyVersion").is_some() {
+                serde_json::from_slice::<
+                    TypedRequestEnvelope<crate::subscription::StrictMergeRequest>,
+                >(request)
+                .map(|typed| typed.payload.0)
                 .ok()
             } else {
                 serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload).ok()

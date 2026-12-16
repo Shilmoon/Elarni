@@ -53,14 +53,43 @@ pub fn stable_node_identity(config: Value) -> Value {
     config
 }
 
-/// Secret-free lowercase hex SHA-256 digest of canonical [`node_identity`].
-pub fn node_identity_digest(config: &Value) -> String {
-    sha256_hex(node_identity(config.clone()).to_string().as_bytes())
+/// Effective server identity for policy digests: like [`node_identity`], but preserves static
+/// `elarniGroups[].selected` choices so a selection-only endpoint/credential switch changes both
+/// policy identity digests while legacy [`node_identity`] / [`stable_node_identity`] keep their
+/// exact pairing semantics for `subscription::merge`.
+fn effective_node_identity(config: Value) -> Value {
+    let mut config = identity(config);
+    if config.get("protocol").is_some() {
+        config = json!({"outbounds": [config]});
+    }
+    if config.as_object().is_some_and(|root| root.len() == 1)
+        && let Some(members) = config.get_mut("outbounds").and_then(Value::as_array_mut)
+        && members.len() == 1
+        && let Some(member) = members[0].as_object_mut()
+    {
+        for field in ["tag", "name", "remarks"] {
+            member.remove(field);
+        }
+    }
+    config
 }
 
-/// Secret-free lowercase hex SHA-256 digest of canonical [`stable_node_identity`].
+/// Secret-free lowercase hex SHA-256 digest of canonical effective server identity (including
+/// static `elarniGroups[].selected` choices).
+pub fn node_identity_digest(config: &Value) -> String {
+    sha256_hex(
+        effective_node_identity(config.clone())
+            .to_string()
+            .as_bytes(),
+    )
+}
+
+/// Secret-free lowercase hex SHA-256 digest of canonical effective stable server identity
+/// (excluding rotated REALITY fields, while still incorporating static `elarniGroups[].selected`).
 pub fn stable_node_identity_digest(config: &Value) -> String {
-    sha256_hex(stable_node_identity(config.clone()).to_string().as_bytes())
+    let mut effective = effective_node_identity(config.clone());
+    forget_rotated_reality(&mut effective);
+    sha256_hex(effective.to_string().as_bytes())
 }
 
 /// Whether `digest` is a valid 64-character lowercase hexadecimal SHA-256 digest.
@@ -603,5 +632,58 @@ mod tests {
         assert!(!is_valid_identity_digest("short"));
         assert!(!is_valid_identity_digest(&d_base.to_uppercase()));
         assert!(!is_valid_identity_digest(&format!("{}z", &d_base[..63])));
+    }
+
+    #[test]
+    fn policy_identity_digests_incorporate_static_group_selections_while_preserving_legacy_identity()
+     {
+        let grouped = |remarks: &str, selected: &str, short_id: &str| {
+            json!({
+                "remarks": remarks,
+                "elarniGroups": [{"name": "auto", "type": "select", "options": ["a", "b"], "selected": selected}],
+                "outbounds": [
+                    {"tag": "auto", "protocol": "blackhole"},
+                    {"tag": "a", "protocol": "vless",
+                     "settings": {"vnext": [{"address": "a.example.invalid", "port": 443, "users": [{"id": "u-a", "encryption": "none"}]}]},
+                     "streamSettings": {"network": "tcp", "security": "reality",
+                         "realitySettings": {"serverName": "s1.example", "publicKey": "pk-a", "shortId": short_id, "fingerprint": "chrome"}}},
+                    {"tag": "b", "protocol": "vless",
+                     "settings": {"vnext": [{"address": "b.example.invalid", "port": 443, "users": [{"id": "u-b", "encryption": "none"}]}]},
+                     "streamSettings": {"network": "tcp", "security": "tls"}}
+                ]
+            })
+        };
+        let sel_a = grouped("Auto", "a", "0a1b");
+        let sel_a_renamed = grouped("Auto Renamed", "a", "0a1b");
+        let sel_a_rotated = grouped("Auto", "a", "c2d3");
+        let sel_b = grouped("Auto", "b", "0a1b");
+
+        // Legacy pairing identities still strip elarniGroups[].selected.
+        assert_eq!(node_identity(sel_a.clone()), node_identity(sel_b.clone()));
+        assert_eq!(
+            stable_node_identity(sel_a.clone()),
+            stable_node_identity(sel_b.clone())
+        );
+
+        // Policy identity digests incorporate static group selections so selection-only endpoint
+        // switches alter both exact and stable digests.
+        assert_ne!(node_identity_digest(&sel_a), node_identity_digest(&sel_b));
+        assert_ne!(
+            stable_node_identity_digest(&sel_a),
+            stable_node_identity_digest(&sel_b)
+        );
+        // Remarks still do not affect digests; REALITY rotation with unchanged selection keeps stable digest.
+        assert_eq!(
+            node_identity_digest(&sel_a),
+            node_identity_digest(&sel_a_renamed)
+        );
+        assert_ne!(
+            node_identity_digest(&sel_a),
+            node_identity_digest(&sel_a_rotated)
+        );
+        assert_eq!(
+            stable_node_identity_digest(&sel_a),
+            stable_node_identity_digest(&sel_a_rotated)
+        );
     }
 }

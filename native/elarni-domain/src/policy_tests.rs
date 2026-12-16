@@ -3625,6 +3625,8 @@ mod policy_references_tests {
         // positional arrays, and non-string enums.
         let z = "0".repeat(64);
         for bad_raw in [
+            r#"[1,"routingPolicyImpact",{"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}]"#.to_owned(),
+            r#"[1,"reconcileRoutingPolicy",{"policyVersion":1,"revision":1}]"#.to_owned(),
             r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}}"#.to_owned(),
             r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1,"extra":true},"mutation":{"kind":"removeSubscription","subscriptionId":"s1"}}}"#.to_owned(),
             r#"{"schemaVersion":1,"operation":"routingPolicyImpact","payload":{"policyVersion":1,"catalog":{"revision":1},"mutation":{"kind":"removeSubscription","subscriptionId":"s1","groupId":null}}}"#.to_owned(),
@@ -3725,5 +3727,967 @@ mod policy_references_tests {
         ] {
             assert!(!dump.contains(s), "Debug leaked {s}: {dump}");
         }
+    }
+
+    #[test]
+    fn pending_identity_change_never_auto_restores_across_all_binding_types() {
+        let orig = vless("orig.example", "u-orig", "aa", "orig.example");
+        let swapped = ws("evil.example", "u-evil");
+        let spare = vless("spare.example", "u-spare", "bb", "spare.example");
+
+        let make_initial = || {
+            (
+                vec![ReconcileProfileEntry {
+                    id: "p1".into(),
+                    policy: policy_with([
+                        custom("r-fix", &["domain:f.example"], &[], srv_t("s1", "n1")),
+                        managed_rule("m-list", srv_t("s1", "n1")),
+                    ]),
+                }],
+                vec![
+                    fb(
+                        "g-auto",
+                        "Auto",
+                        vec![mem("ma1", "s1", "n1"), mem("ma2", "s1", "n-sp")],
+                    ),
+                    sel_grp(
+                        "g-sel",
+                        "Manual",
+                        vec![mem("ms1", "s1", "n1"), mem("ms2", "s1", "n-sp")],
+                        "ms1",
+                    ),
+                ],
+                vec![
+                    r_bind(cust_loc("p1", "r-fix"), "s1", "n1", &orig, Some("Orig")),
+                    r_bind(mng_loc("p1", "m-list"), "s1", "n1", &orig, Some("Orig")),
+                    m_bind(
+                        mem_loc("g-auto", "ma1"),
+                        "s1",
+                        "n1",
+                        &orig,
+                        Some("Orig"),
+                        false,
+                        0,
+                    ),
+                    m_bind(
+                        mem_loc("g-auto", "ma2"),
+                        "s1",
+                        "n-sp",
+                        &spare,
+                        Some("Spare"),
+                        false,
+                        1,
+                    ),
+                    m_bind(
+                        mem_loc("g-sel", "ms1"),
+                        "s1",
+                        "n1",
+                        &orig,
+                        Some("Orig"),
+                        true,
+                        0,
+                    ),
+                    m_bind(
+                        mem_loc("g-sel", "ms2"),
+                        "s1",
+                        "n-sp",
+                        &spare,
+                        Some("Spare"),
+                        false,
+                        1,
+                    ),
+                ],
+            )
+        };
+
+        let assert_all_still_pending =
+            |rep: &ReconcileReply, expected_cand: ServerRef, expected_cfg: &Value| {
+                assert_eq!(rep.pending_identity_changes, 4);
+                assert_eq!(
+                    rep.profiles[0].policy.rules[3].target(),
+                    Some(&PolicyTarget::Unavailable {
+                        reason: UnavailableReason::IdentityChanged
+                    })
+                );
+                assert_eq!(
+                    rep.profiles[0].policy.rules[4].target(),
+                    Some(&PolicyTarget::Unavailable {
+                        reason: UnavailableReason::IdentityChanged
+                    })
+                );
+                // Automatic group keeps only spare; manual select stays blocked with selectedMemberId == None.
+                assert_eq!(rep.policy_groups[0].members.len(), 1);
+                assert_eq!(rep.policy_groups[0].members[0].id, "ma2");
+                assert_eq!(rep.policy_groups[1].members.len(), 1);
+                assert_eq!(rep.policy_groups[1].selected_member_id, None);
+                assert_eq!(
+                    rep.policy_groups[1].blocked_reason,
+                    Some(UnavailableReason::IdentityChanged)
+                );
+                for loc in [
+                    cust_loc("p1", "r-fix"),
+                    mng_loc("p1", "m-list"),
+                    mem_loc("g-auto", "ma1"),
+                    mem_loc("g-sel", "ms1"),
+                ] {
+                    let b = find_b(rep, &loc);
+                    assert_eq!(b.evidence.identity_digest, node_identity_digest(&orig));
+                    let p = b
+                        .pending
+                        .as_ref()
+                        .expect("pending must remain until explicit confirmation");
+                    assert_eq!(p.candidate_server, expected_cand);
+                    assert_eq!(
+                        p.candidate_identity_digest,
+                        node_identity_digest(expected_cfg)
+                    );
+                }
+            };
+
+        // (a) Duplicate feed entry triggers AmbiguousMatch, then duplicate disappears back to unique.
+        let (profs, grps, binds) = make_initial();
+        let dup_r1 = reconcile_routing_policy(&rec_req(
+            10,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &orig,
+                    Some("Orig"),
+                    false,
+                    NodeEligibility::Eligible,
+                    Some(NodeMergeEvidence {
+                        previous_node_id: Some("n1".into()),
+                        match_quality: MergeMatchQuality::Exact,
+                        ambiguous: true,
+                        unchanged: true,
+                    }),
+                ),
+                node(
+                    "s1",
+                    "n1-dup",
+                    &orig,
+                    Some("Orig Dup"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n-sp",
+                    &spare,
+                    Some("Spare"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            profs,
+            grps,
+            binds,
+        ))
+        .unwrap();
+        assert_all_still_pending(&dup_r1, srv("s1", "n1"), &orig);
+
+        let dup_r2 = reconcile_routing_policy(&rec_req(
+            11,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &orig,
+                    Some("Orig"),
+                    false,
+                    NodeEligibility::Eligible,
+                    Some(NodeMergeEvidence {
+                        previous_node_id: Some("n1".into()),
+                        match_quality: MergeMatchQuality::Exact,
+                        ambiguous: false,
+                        unchanged: true,
+                    }),
+                ),
+                node(
+                    "s1",
+                    "n-sp",
+                    &spare,
+                    Some("Spare"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            dup_r1.profiles,
+            dup_r1.policy_groups,
+            dup_r1.bindings,
+        ))
+        .unwrap();
+        assert_all_still_pending(&dup_r2, srv("s1", "n1"), &orig);
+
+        // (b) Credentials change then revert back to original under same ID.
+        let (profs, grps, binds) = make_initial();
+        let rev_r1 = reconcile_routing_policy(&rec_req(
+            20,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &swapped,
+                    Some("Orig"),
+                    false,
+                    NodeEligibility::Eligible,
+                    Some(NodeMergeEvidence {
+                        previous_node_id: Some("n1".into()),
+                        match_quality: MergeMatchQuality::UniqueName,
+                        ambiguous: false,
+                        unchanged: false,
+                    }),
+                ),
+                node(
+                    "s1",
+                    "n-sp",
+                    &spare,
+                    Some("Spare"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            profs,
+            grps,
+            binds,
+        ))
+        .unwrap();
+        assert_all_still_pending(&rev_r1, srv("s1", "n1"), &swapped);
+
+        let rev_r2 = reconcile_routing_policy(&rec_req(
+            21,
+            vec![
+                node(
+                    "s1",
+                    "n1",
+                    &orig,
+                    Some("Orig"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "n-sp",
+                    &spare,
+                    Some("Spare"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            rev_r1.profiles.clone(),
+            rev_r1.policy_groups.clone(),
+            rev_r1.bindings.clone(),
+        ))
+        .unwrap();
+        assert_all_still_pending(&rev_r2, srv("s1", "n1"), &orig);
+
+        // (c) Original identity reappears under a NEW ID while previous candidate disappears.
+        let new_id_nodes = vec![
+            node(
+                "s1",
+                "n1-reborn",
+                &orig,
+                Some("Orig Reborn"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            ),
+            node(
+                "s1",
+                "n-sp",
+                &spare,
+                Some("Spare"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            ),
+        ];
+        let rev_r3 = reconcile_routing_policy(&rec_req(
+            22,
+            new_id_nodes.clone(),
+            rev_r1.profiles,
+            rev_r1.policy_groups,
+            rev_r1.bindings,
+        ))
+        .unwrap();
+        assert_all_still_pending(&rev_r3, srv("s1", "n1-reborn"), &orig);
+
+        // Explicit confirmation resolves all 4 bindings cleanly.
+        let mut conf_req = rec_req(
+            22,
+            new_id_nodes,
+            rev_r3.profiles,
+            rev_r3.policy_groups,
+            rev_r3.bindings,
+        );
+        conf_req.confirmations = [
+            cust_loc("p1", "r-fix"),
+            mng_loc("p1", "m-list"),
+            mem_loc("g-auto", "ma1"),
+            mem_loc("g-sel", "ms1"),
+        ]
+        .into_iter()
+        .map(|loc| {
+            confirm(
+                loc,
+                22,
+                srv("s1", "n1-reborn"),
+                &orig,
+                ConfirmationDecision::AcceptCandidate,
+            )
+        })
+        .collect();
+        let resolved = reconcile_routing_policy(&conf_req).unwrap();
+        assert_eq!(resolved.pending_identity_changes, 0);
+        assert_eq!(
+            resolved.profiles[0].policy.rules[3].target(),
+            Some(&srv_t("s1", "n1-reborn"))
+        );
+        assert_eq!(
+            resolved.profiles[0].policy.rules[4].target(),
+            Some(&srv_t("s1", "n1-reborn"))
+        );
+        assert_eq!(resolved.policy_groups[0].members.len(), 2);
+        assert_eq!(resolved.policy_groups[0].members[0].id, "ma1");
+        assert_eq!(
+            resolved.policy_groups[1].selected_member_id.as_deref(),
+            Some("ms1")
+        );
+        assert_eq!(resolved.policy_groups[1].blocked_reason, None);
+    }
+
+    #[test]
+    fn pending_candidate_tracked_across_id_changes_and_unavailable_eligibility_errors() {
+        let orig = vless("a.example", "u-a", "aa", "a.example");
+        let cand_b = ws("b.example", "u-b");
+        let cand_c = ws("c.example", "u-c");
+        let fallback_srv = vless("ok.example", "u-ok", "cc", "ok.example");
+        let loc = cust_loc("p1", "r1");
+
+        // Refresh 1: original n-a weak-matches n-b (previousNodeId: n-a).
+        let r1 = reconcile_routing_policy(&rec_req(
+            10,
+            vec![
+                node(
+                    "s1",
+                    "n-b",
+                    &cand_b,
+                    Some("Office"),
+                    false,
+                    NodeEligibility::Eligible,
+                    Some(NodeMergeEvidence {
+                        previous_node_id: Some("n-a".into()),
+                        match_quality: MergeMatchQuality::UniqueName,
+                        ambiguous: false,
+                        unchanged: false,
+                    }),
+                ),
+                node(
+                    "s1",
+                    "n-ok",
+                    &fallback_srv,
+                    Some("OK"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            vec![ReconcileProfileEntry {
+                id: "p1".into(),
+                policy: policy_with([custom("r1", &["domain:o.example"], &[], srv_t("s1", "n-a"))]),
+            }],
+            vec![],
+            vec![r_bind(loc.clone(), "s1", "n-a", &orig, Some("Office"))],
+        ))
+        .unwrap();
+        assert_eq!(
+            find_b(&r1, &loc).pending.as_ref().unwrap().candidate_server,
+            srv("s1", "n-b")
+        );
+
+        // Refresh 2: feed pairs n-b -> n-c (previousNodeId: n-b) while n-a is long gone!
+        let r2_nodes = vec![
+            node(
+                "s1",
+                "n-c",
+                &cand_c,
+                Some("Office"),
+                false,
+                NodeEligibility::Eligible,
+                Some(NodeMergeEvidence {
+                    previous_node_id: Some("n-b".into()),
+                    match_quality: MergeMatchQuality::UniqueName,
+                    ambiguous: false,
+                    unchanged: false,
+                }),
+            ),
+            node(
+                "s1",
+                "n-ok",
+                &fallback_srv,
+                Some("OK"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            ),
+        ];
+        let r2 = reconcile_routing_policy(&rec_req(
+            11,
+            r2_nodes.clone(),
+            r1.profiles.clone(),
+            vec![],
+            r1.bindings.clone(),
+        ))
+        .unwrap();
+        let p2 = find_b(&r2, &loc)
+            .pending
+            .as_ref()
+            .expect("pending candidate must track n-b -> n-c");
+        assert_eq!(p2.candidate_server, srv("s1", "n-c"));
+        assert_eq!(p2.candidate_identity_digest, node_identity_digest(&cand_c));
+        assert_eq!(find_b(&r2, &loc).evidence.server, srv("s1", "n-a"));
+
+        // Confirming n-c succeeds; stale confirm for n-b is rejected.
+        let mut stale_b = rec_req(
+            11,
+            r2_nodes.clone(),
+            r2.profiles.clone(),
+            vec![],
+            r2.bindings.clone(),
+        );
+        stale_b.confirmations = vec![confirm(
+            loc.clone(),
+            11,
+            srv("s1", "n-b"),
+            &cand_b,
+            ConfirmationDecision::AcceptCandidate,
+        )];
+        err_code(
+            reconcile_routing_policy(&stale_b),
+            PolicyErrorCode::PolicyIdentityChanged,
+        );
+
+        let mut accept_c = rec_req(11, r2_nodes, r2.profiles, vec![], r2.bindings);
+        accept_c.confirmations = vec![confirm(
+            loc.clone(),
+            11,
+            srv("s1", "n-c"),
+            &cand_c,
+            ConfirmationDecision::AcceptCandidate,
+        )];
+        let accepted = reconcile_routing_policy(&accept_c).unwrap();
+        assert_eq!(accepted.pending_identity_changes, 0);
+        assert_eq!(
+            accepted.profiles[0].policy.rules[3].target(),
+            Some(&srv_t("s1", "n-c"))
+        );
+
+        // Unavailable pending candidate (missing, hidden, chained, ambiguous) preserves pending
+        // and surfaces exact eligibility errors on AcceptCandidate instead of policy_identity_changed.
+        for (nodes, expected_target_reason, expected_confirm_err) in [
+            (
+                vec![node(
+                    "s1",
+                    "n-ok",
+                    &fallback_srv,
+                    Some("OK"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                )],
+                UnavailableReason::Missing,
+                PolicyErrorCode::PolicyReferenceMissing,
+            ),
+            (
+                vec![
+                    node(
+                        "s1",
+                        "n-b",
+                        &cand_b,
+                        Some("Office"),
+                        true,
+                        NodeEligibility::Eligible,
+                        None,
+                    ),
+                    node(
+                        "s1",
+                        "n-ok",
+                        &fallback_srv,
+                        Some("OK"),
+                        false,
+                        NodeEligibility::Eligible,
+                        None,
+                    ),
+                ],
+                UnavailableReason::Missing,
+                PolicyErrorCode::PolicyReferenceMissing,
+            ),
+            (
+                vec![
+                    node(
+                        "s1",
+                        "n-b",
+                        &cand_b,
+                        Some("Office"),
+                        false,
+                        NodeEligibility::Chained,
+                        None,
+                    ),
+                    node(
+                        "s1",
+                        "n-ok",
+                        &fallback_srv,
+                        Some("OK"),
+                        false,
+                        NodeEligibility::Eligible,
+                        None,
+                    ),
+                ],
+                UnavailableReason::UnsupportedChain,
+                PolicyErrorCode::PolicyTargetChained,
+            ),
+            (
+                vec![
+                    node(
+                        "s1",
+                        "n-b",
+                        &cand_b,
+                        Some("Office"),
+                        false,
+                        NodeEligibility::Ambiguous,
+                        None,
+                    ),
+                    node(
+                        "s1",
+                        "n-ok",
+                        &fallback_srv,
+                        Some("OK"),
+                        false,
+                        NodeEligibility::Eligible,
+                        None,
+                    ),
+                ],
+                UnavailableReason::IdentityChanged,
+                PolicyErrorCode::PolicyTargetAmbiguous,
+            ),
+        ] {
+            let unavail = reconcile_routing_policy(&rec_req(
+                12,
+                nodes.clone(),
+                r1.profiles.clone(),
+                vec![],
+                r1.bindings.clone(),
+            ))
+            .unwrap();
+            assert_eq!(
+                unavail.profiles[0].policy.rules[3].target(),
+                Some(&PolicyTarget::Unavailable {
+                    reason: expected_target_reason
+                })
+            );
+            assert_eq!(unavail.pending_identity_changes, 1);
+            assert_eq!(
+                find_b(&unavail, &loc)
+                    .pending
+                    .as_ref()
+                    .unwrap()
+                    .candidate_server,
+                srv("s1", "n-b")
+            );
+
+            let mut accept_req = rec_req(
+                12,
+                nodes.clone(),
+                unavail.profiles.clone(),
+                vec![],
+                unavail.bindings.clone(),
+            );
+            accept_req.confirmations = vec![confirm(
+                loc.clone(),
+                12,
+                srv("s1", "n-b"),
+                &cand_b,
+                ConfirmationDecision::AcceptCandidate,
+            )];
+            err_code(reconcile_routing_policy(&accept_req), expected_confirm_err);
+
+            // ReplaceWith an eligible server still resolves the pending binding cleanly.
+            let mut replace_req = rec_req(12, nodes, unavail.profiles, vec![], unavail.bindings);
+            replace_req.confirmations = vec![confirm(
+                loc.clone(),
+                12,
+                srv("s1", "n-b"),
+                &cand_b,
+                ConfirmationDecision::ReplaceWith {
+                    server: srv("s1", "n-ok"),
+                },
+            )];
+            let replaced = reconcile_routing_policy(&replace_req).unwrap();
+            assert_eq!(replaced.pending_identity_changes, 0);
+            assert_eq!(
+                replaced.profiles[0].policy.rules[3].target(),
+                Some(&srv_t("s1", "n-ok"))
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_static_group_selection_change_triggers_identity_changed() {
+        let grouped = |selected: &str| {
+            json!({
+                "elarniGroups": [{"name": "auto", "type": "select", "options": ["a", "b"], "selected": selected}],
+                "outbounds": [
+                    {"tag": "auto", "protocol": "blackhole"},
+                    {"tag": "a", "protocol": "vless", "settings": {"vnext": [{"address": "a.example", "port": 443, "users": [{"id": "u-a", "encryption": "none"}]}]}},
+                    {"tag": "b", "protocol": "vless", "settings": {"vnext": [{"address": "b.example", "port": 443, "users": [{"id": "u-b", "encryption": "none"}]}]}}
+                ]
+            })
+        };
+        let (sel_a, sel_b) = (grouped("a"), grouped("b"));
+        let loc = cust_loc("p1", "r1");
+        let rep = reconcile_routing_policy(&rec_req(
+            5,
+            vec![node(
+                "s1",
+                "n1",
+                &sel_b,
+                Some("Auto"),
+                false,
+                NodeEligibility::Eligible,
+                Some(NodeMergeEvidence {
+                    previous_node_id: Some("n1".into()),
+                    match_quality: MergeMatchQuality::Exact,
+                    ambiguous: false,
+                    unchanged: false,
+                }),
+            )],
+            vec![ReconcileProfileEntry {
+                id: "p1".into(),
+                policy: policy_with([custom("r1", &["domain:g.example"], &[], srv_t("s1", "n1"))]),
+            }],
+            vec![],
+            vec![r_bind(loc.clone(), "s1", "n1", &sel_a, Some("Auto"))],
+        ))
+        .unwrap();
+        assert_eq!(rep.pending_identity_changes, 1);
+        assert_eq!(
+            rep.profiles[0].policy.rules[3].target(),
+            Some(&PolicyTarget::Unavailable {
+                reason: UnavailableReason::IdentityChanged
+            })
+        );
+        assert_eq!(
+            find_b(&rep, &loc)
+                .pending
+                .as_ref()
+                .unwrap()
+                .candidate_identity_digest,
+            node_identity_digest(&sel_b)
+        );
+    }
+
+    #[test]
+    fn reconcile_fallback_partial_recovery_and_confirmation_preserve_member_priority() {
+        let (ca, cb, cc, cb_new) = (
+            vless("a.example", "u-a", "aa", "a.example"),
+            vless("b.example", "u-b", "bb", "b.example"),
+            vless("c.example", "u-c", "cc", "c.example"),
+            ws("b2.example", "u-b2"),
+        );
+        let group = fb(
+            "g-fb",
+            "Ordered",
+            vec![
+                mem("ma", "s1", "na"),
+                mem("mb", "s1", "nb"),
+                mem("mc", "s1", "nc"),
+            ],
+        );
+        let bindings = vec![
+            m_bind(mem_loc("g-fb", "ma"), "s1", "na", &ca, Some("A"), false, 0),
+            m_bind(mem_loc("g-fb", "mb"), "s1", "nb", &cb, Some("B"), false, 1),
+            m_bind(mem_loc("g-fb", "mc"), "s1", "nc", &cc, Some("C"), false, 2),
+        ];
+        fn ids(rep: &ReconcileReply) -> Vec<&str> {
+            rep.policy_groups[0]
+                .members
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect()
+        }
+
+        // 1. Lose A & B -> leaves [C].
+        let r1 = reconcile_routing_policy(&rec_req(
+            1,
+            vec![node(
+                "s1",
+                "nc",
+                &cc,
+                Some("C"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            )],
+            vec![],
+            vec![group.clone()],
+            bindings.clone(),
+        ))
+        .unwrap();
+        assert_eq!(ids(&r1), ["mc"]);
+
+        // 2. Restore B while A stays missing -> MUST be [B, C] (NOT [C, B]!).
+        let r2 = reconcile_routing_policy(&rec_req(
+            2,
+            vec![
+                node(
+                    "s1",
+                    "nb",
+                    &cb,
+                    Some("B"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "nc",
+                    &cc,
+                    Some("C"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            vec![],
+            r1.policy_groups,
+            r1.bindings,
+        ))
+        .unwrap();
+        assert_eq!(ids(&r2), ["mb", "mc"]);
+
+        // 3. Restore A -> MUST be [A, B, C].
+        let r3 = reconcile_routing_policy(&rec_req(
+            3,
+            vec![
+                node(
+                    "s1",
+                    "na",
+                    &ca,
+                    Some("A"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "nb",
+                    &cb,
+                    Some("B"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "nc",
+                    &cc,
+                    Some("C"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            vec![],
+            r2.policy_groups,
+            r2.bindings,
+        ))
+        .unwrap();
+        assert_eq!(ids(&r3), ["ma", "mb", "mc"]);
+
+        // 4. Restoration via explicit IdentityConfirmation also preserves [B, C] then [A, B, C].
+        let c1_nodes = vec![
+            node(
+                "s1",
+                "nb",
+                &cb_new,
+                Some("B"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            ),
+            node(
+                "s1",
+                "nc",
+                &cc,
+                Some("C"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            ),
+        ];
+        let c1 = reconcile_routing_policy(&rec_req(
+            10,
+            c1_nodes.clone(),
+            vec![],
+            vec![group],
+            bindings,
+        ))
+        .unwrap();
+        assert_eq!(ids(&c1), ["mc"]);
+
+        let mut conf_b = rec_req(10, c1_nodes, vec![], c1.policy_groups, c1.bindings);
+        conf_b.confirmations = vec![confirm(
+            mem_loc("g-fb", "mb"),
+            10,
+            srv("s1", "nb"),
+            &cb_new,
+            ConfirmationDecision::AcceptCandidate,
+        )];
+        let c2 = reconcile_routing_policy(&conf_b).unwrap();
+        assert_eq!(ids(&c2), ["mb", "mc"]);
+
+        let c3 = reconcile_routing_policy(&rec_req(
+            11,
+            vec![
+                node(
+                    "s1",
+                    "na",
+                    &ca,
+                    Some("A"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "nb",
+                    &cb_new,
+                    Some("B"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+                node(
+                    "s1",
+                    "nc",
+                    &cc,
+                    Some("C"),
+                    false,
+                    NodeEligibility::Eligible,
+                    None,
+                ),
+            ],
+            vec![],
+            c2.policy_groups,
+            c2.bindings,
+        ))
+        .unwrap();
+        assert_eq!(ids(&c3), ["ma", "mb", "mc"]);
+    }
+
+    #[test]
+    fn reconcile_superseded_manual_selection_cannot_reclaim_select_group() {
+        let (ca, cb) = (
+            vless("a.example", "u-a", "aa", "a.example"),
+            vless("b.example", "u-b", "bb", "b.example"),
+        );
+        let group = sel_grp(
+            "g-sel",
+            "Manual",
+            vec![mem("ma", "s1", "na"), mem("mb", "s1", "nb")],
+            "ma",
+        );
+        let bindings = vec![
+            m_bind(mem_loc("g-sel", "ma"), "s1", "na", &ca, Some("A"), true, 0),
+            m_bind(mem_loc("g-sel", "mb"), "s1", "nb", &cb, Some("B"), false, 1),
+        ];
+
+        // 1. A disappears -> group blocks with Missing, absent A retains wasSelected: true.
+        let r1 = reconcile_routing_policy(&rec_req(
+            1,
+            vec![node(
+                "s1",
+                "nb",
+                &cb,
+                Some("B"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            )],
+            vec![],
+            vec![group],
+            bindings,
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                r1.policy_groups[0].selected_member_id.as_deref(),
+                r1.policy_groups[0].blocked_reason
+            ),
+            (None, Some(UnavailableReason::Missing))
+        );
+        assert!(find_b(&r1, &mem_loc("g-sel", "ma")).was_selected);
+
+        // 2. User explicitly selects B (without mutating absent A's stale wasSelected: true!).
+        let mut selected_b_groups = r1.policy_groups.clone();
+        selected_b_groups[0].selected_member_id = Some("mb".into());
+        selected_b_groups[0].blocked_reason = None;
+
+        // 3a. B disappears in the SAME refresh that A returns -> A MUST NOT reclaim selection!
+        let r2_swap = reconcile_routing_policy(&rec_req(
+            2,
+            vec![node(
+                "s1",
+                "na",
+                &ca,
+                Some("A"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            )],
+            vec![],
+            selected_b_groups.clone(),
+            r1.bindings.clone(),
+        ))
+        .unwrap();
+        assert_eq!(r2_swap.policy_groups[0].members.len(), 1);
+        assert_eq!(r2_swap.policy_groups[0].members[0].id, "ma");
+        assert_eq!(r2_swap.policy_groups[0].selected_member_id, None);
+        assert_eq!(
+            r2_swap.policy_groups[0].blocked_reason,
+            Some(UnavailableReason::Missing)
+        );
+        assert!(!find_b(&r2_swap, &mem_loc("g-sel", "ma")).was_selected);
+        assert!(find_b(&r2_swap, &mem_loc("g-sel", "mb")).was_selected);
+
+        // 3b. Even on an intermediate refresh where B stays healthy, A's stale wasSelected is retired.
+        let r2_keep = reconcile_routing_policy(&rec_req(
+            2,
+            vec![node(
+                "s1",
+                "nb",
+                &cb,
+                Some("B"),
+                false,
+                NodeEligibility::Eligible,
+                None,
+            )],
+            vec![],
+            selected_b_groups,
+            r1.bindings,
+        ))
+        .unwrap();
+        assert_eq!(
+            r2_keep.policy_groups[0].selected_member_id.as_deref(),
+            Some("mb")
+        );
+        assert!(!find_b(&r2_keep, &mem_loc("g-sel", "ma")).was_selected);
     }
 }

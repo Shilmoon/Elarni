@@ -2,6 +2,7 @@
 //! (`schedule`) and which stored server each fetched one continues (`merge`). Time, the jitter
 //! draw and new IDs come from the caller, so the same input always gives the same answer.
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
@@ -223,7 +224,7 @@ fn next_refresh(state: &ScheduleState, interval: f64, now: f64) -> f64 {
     state.next_refresh_at.unwrap_or(now)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviousNode {
     pub id: String,
@@ -243,7 +244,19 @@ pub struct PreviousNode {
     pub group_overrides: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl fmt::Debug for PreviousNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PreviousNode([REDACTED], hidden={}, has_feed_index={}, overrides={})",
+            self.hidden,
+            self.feed_index.is_some(),
+            self.group_overrides.len()
+        )
+    }
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedNode {
     pub format: String,
@@ -255,6 +268,12 @@ pub struct ImportedNode {
     pub refused: bool,
 }
 
+impl fmt::Debug for ImportedNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ImportedNode([REDACTED], refused={})", self.refused)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Skipped {
@@ -264,7 +283,7 @@ pub struct Skipped {
     pub kinds: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Automation {
     #[serde(default)]
@@ -275,6 +294,18 @@ pub struct Automation {
     /// The listed servers of other subscriptions that recovery may use now.
     #[serde(default)]
     pub eligible_elsewhere: Vec<String>,
+}
+
+impl fmt::Debug for Automation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Automation(enabled={}, node_ids={}, elsewhere={})",
+            self.enabled,
+            self.node_ids.len(),
+            self.eligible_elsewhere.len()
+        )
+    }
 }
 
 /// Match quality reported per accepted node when `policyVersion: 1` is requested (Plan §2.4).
@@ -310,7 +341,7 @@ impl<'de> Deserialize<'de> for MergeMatchQuality {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeRequest {
     #[serde(default)]
@@ -331,7 +362,205 @@ pub struct MergeRequest {
     pub policy_version: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+impl fmt::Debug for MergeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MergeRequest(previous={}, imported={}, has_selected={}, explicit={}, policy_version={:?})",
+            self.previous.len(),
+            self.imported.len(),
+            self.selected.is_some(),
+            self.explicit_import,
+            self.policy_version
+        )
+    }
+}
+
+/// Strict closed-JSON decoder for opt-in `policyVersion` `subscriptionMerge` payloads:
+/// rejects positional arrays on every struct/map, rejects explicit `null` on optional fields,
+/// and rejects duplicate keys anywhere inside `config` or `groupOverrides`.
+pub(crate) struct StrictMergeRequest(pub(crate) MergeRequest);
+
+struct UniqueJsonValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = UniqueJsonValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(Value::Bool(v)))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| UniqueJsonValue(Value::Number(n)))
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(Value::String(v)))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(Value::Null))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<UniqueJsonValue>()? {
+                    items.push(item.0);
+                }
+                Ok(UniqueJsonValue(Value::Array(items)))
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut obj = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, UniqueJsonValue>()? {
+                    if obj.insert(k, v.0).is_some() {
+                        return Err(de::Error::custom("duplicate object key"));
+                    }
+                }
+                Ok(UniqueJsonValue(Value::Object(obj)))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictPreviousNode {
+    id: String,
+    #[serde(default)]
+    format: String,
+    config: UniqueJsonValue,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    hidden: bool,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    feed_index: Option<i64>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    last_success_at: Option<f64>,
+    #[serde(default, deserialize_with = "crate::policy::deserialize_unique_map")]
+    group_overrides: BTreeMap<String, String>,
+}
+
+struct StrictPreviousNode(PreviousNode);
+
+impl<'de> Deserialize<'de> for StrictPreviousNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawStrictPreviousNode = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self(PreviousNode {
+            id: raw.id,
+            format: raw.format,
+            config: raw.config.0,
+            name: raw.name,
+            hidden: raw.hidden,
+            feed_index: raw.feed_index,
+            last_success_at: raw.last_success_at,
+            group_overrides: raw.group_overrides,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictImportedNode {
+    format: String,
+    config: UniqueJsonValue,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    refused: bool,
+}
+
+struct StrictImportedNode(ImportedNode);
+
+impl<'de> Deserialize<'de> for StrictImportedNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawStrictImportedNode = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self(ImportedNode {
+            format: raw.format,
+            config: raw.config.0,
+            name: raw.name,
+            refused: raw.refused,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct StrictSkipped(Skipped);
+
+impl<'de> Deserialize<'de> for StrictSkipped {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(crate::policy::deserialize_object(deserializer)?))
+    }
+}
+
+#[derive(Default)]
+struct StrictAutomation(Automation);
+
+impl<'de> Deserialize<'de> for StrictAutomation {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self(crate::policy::deserialize_object(deserializer)?))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictMergeRequest {
+    #[serde(default)]
+    previous: Vec<StrictPreviousNode>,
+    imported: Vec<StrictImportedNode>,
+    #[serde(default)]
+    import_skipped: StrictSkipped,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    selected: Option<String>,
+    #[serde(default)]
+    automation: StrictAutomation,
+    #[serde(default)]
+    explicit_import: bool,
+    now: f64,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_version: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for StrictMergeRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawStrictMergeRequest = crate::policy::deserialize_object(deserializer)?;
+        Ok(Self(MergeRequest {
+            previous: raw.previous.into_iter().map(|n| n.0).collect(),
+            imported: raw.imported.into_iter().map(|n| n.0).collect(),
+            import_skipped: raw.import_skipped.0,
+            selected: raw.selected,
+            automation: raw.automation.0,
+            explicit_import: raw.explicit_import,
+            now: raw.now,
+            policy_version: raw.policy_version,
+        }))
+    }
+}
+
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MergedNode {
     pub position: usize,
@@ -348,19 +577,45 @@ pub struct MergedNode {
     /// True when multiple old or multiple new nodes share the same exact or stable identity key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ambiguous: Option<bool>,
-    /// Secret-free SHA-256 hex digest of post-merge canonical `node_identity`.
+    /// Secret-free SHA-256 hex digest of post-merge effective canonical identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity_digest: Option<String>,
-    /// Secret-free SHA-256 hex digest of post-merge canonical `stable_node_identity`.
+    /// Secret-free SHA-256 hex digest of post-merge effective canonical stable identity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stable_identity_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash)]
+impl fmt::Debug for MergedNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MergedNode(pos={}, has_prev={}, unchanged={}, hidden={}, has_config={}, quality={:?}, ambiguous={:?}, has_digest={})",
+            self.position,
+            self.previous_id.is_some(),
+            self.unchanged,
+            self.hidden,
+            self.config.is_some(),
+            self.match_quality,
+            self.ambiguous,
+            self.identity_digest.is_some()
+        )
+    }
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq, Hash)]
 #[serde(untagged)]
 pub enum Candidate {
     Elsewhere { id: String },
     Here { position: usize },
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Elsewhere { .. } => f.write_str("Candidate::Elsewhere([REDACTED])"),
+            Self::Here { position } => write!(f, "Candidate::Here({position})"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -372,7 +627,7 @@ pub struct Selection {
     pub candidates: Vec<Candidate>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeReply {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,6 +635,20 @@ pub struct MergeReply {
     pub nodes: Vec<MergedNode>,
     pub selection: Selection,
     pub skipped: Skipped,
+}
+
+impl fmt::Debug for MergeReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MergeReply(policy_version={:?}, nodes={}, selection={}, candidates={}, skipped={})",
+            self.policy_version,
+            self.nodes.len(),
+            self.selection.action,
+            self.selection.candidates.len(),
+            self.skipped.count
+        )
+    }
 }
 
 /// Apple stored a bare outbound without a format, or as "xrayOutbound"; it is an Xray profile.
