@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
-	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -199,7 +198,10 @@ func runningCoreScheduledClient(check context.Context, server *core.Instance, ti
 			if dialObs != nil {
 				dialCtx = session.ContextWithProbeDialObserver(dialCtx, dialObs)
 			}
-			connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), server, destination)
+			// Run through the running core's routing the way app traffic goes so passive health
+			// still observes a dead active server, while DialObserver enforces single-attempt
+			// dial semantics and 500 ms actual-dial-start spacing on coreProbeScheduler.
+			connection, err := core.Dial(dialCtx, server, destination)
 			if err != nil {
 				dialCancel()
 				return nil, err

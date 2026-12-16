@@ -60,7 +60,7 @@ func (r *retryer) OnContext(ctx context.Context, method func() error) error {
 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 			accumulatedError = append(accumulatedError, err)
 		}
-		if attempt >= r.totalAttempt || session.IsProbe(ctx) || ctx.Err() != nil || futile(err) {
+		if attempt >= r.totalAttempt || session.IsProbe(ctx) || session.ProbeDialObserverFromContext(ctx) != nil || ctx.Err() != nil || futile(err) {
 			break
 		}
 		timer := time.NewTimer(time.Duration(r.nextDelay()) * time.Millisecond)
