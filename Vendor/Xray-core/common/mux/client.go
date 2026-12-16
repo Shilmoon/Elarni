@@ -122,9 +122,9 @@ func (p *IncrementalWorkerPicker) cleanup() {
 	p.workers = activeWorkers
 }
 
-func (p *IncrementalWorkerPicker) findAvailable() int {
+func (p *IncrementalWorkerPicker) findAvailable(owner routing.FlowOwnerKey) int {
 	for idx, w := range p.workers {
-		if !w.IsFull() {
+		if !w.IsFull() && !w.probe && w.owner == owner {
 			return idx
 		}
 	}
@@ -133,10 +133,25 @@ func (p *IncrementalWorkerPicker) findAvailable() int {
 }
 
 func (p *IncrementalWorkerPicker) pickInternal(flow context.Context) (*ClientWorker, bool, error) {
+	isProbe := session.IsProbe(flow)
+	owner, _ := routing.FlowOwnerFromContext(flow)
+
+	// Elarni: probes use a dedicated, unpooled Mux worker carrying both logical owner and probe
+	// identity so probe traffic never shares a carrier with application flows or mutates passive
+	// health pools.
+	if isProbe {
+		if factory, ok := p.Factory.(*DialingWorkerFactory); ok {
+			worker, err := factory.CreateFor(flow)
+			return worker, false, err
+		}
+		worker, err := p.Factory.Create()
+		return worker, false, err
+	}
+
 	p.access.Lock()
 	defer p.access.Unlock()
 
-	idx := p.findAvailable()
+	idx := p.findAvailable(owner)
 	if idx >= 0 {
 		n := len(p.workers)
 		if n > 1 && idx != n-1 {
@@ -215,7 +230,11 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 	if err != nil {
 		return nil, err
 	}
+	owner, hasOwner := routing.FlowOwnerFromContext(flow)
+	isProbe := session.IsProbe(flow)
 	c.dialed = true // Elarni: a network change retires it, the picker dials its replacement
+	c.owner = owner
+	c.probe = isProbe
 
 	go func(p proxy.Outbound, d internet.Dialer, c common.Closable) {
 		outbounds := []*session.Outbound{{
@@ -225,6 +244,12 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 		if pinned := routing.PinnedFromContext(flow); pinned != nil {
 			ctx = routing.ContextWithPinned(ctx, pinned)
 		}
+		if hasOwner {
+			ctx = routing.ContextWithFlowOwner(ctx, owner)
+		}
+		if isProbe {
+			ctx = session.ContextWithProbe(ctx)
+		}
 		if client := dns.FlowClient(flow, nil); client != nil {
 			ctx = dns.ContextWithFlowClient(ctx, client)
 		}
@@ -232,6 +257,16 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 			ctx = internet.ContextWithSystemDialerFeatures(ctx, features)
 		}
 		ctx, cancel := context.WithCancel(ctx)
+		var stopProbe func() bool
+		if isProbe {
+			stopProbe = context.AfterFunc(flow, cancel)
+		}
+		defer func() {
+			if stopProbe != nil {
+				stopProbe()
+			}
+			cancel()
+		}()
 
 		defer common.Close(downlinkWriter)
 		if errP := p.Process(ctx, &transport.Link{Reader: uplinkReader, Writer: downlinkWriter}, d); errP != nil {
@@ -241,7 +276,6 @@ func (f *DialingWorkerFactory) CreateFor(flow context.Context) (*ClientWorker, e
 			}
 		}
 		common.Must(c.Close())
-		cancel()
 	}(f.Proxy, f.Dialer, c.done)
 
 	return c, nil
@@ -259,8 +293,11 @@ type ClientWorker struct {
 	timer          *time.Ticker
 	strategy       ClientStrategy
 	// Elarni: opened by DialingWorkerFactory, so a network change may retire it. A reverse portal's
-	// worker is not: its picker cannot open another.
+	// worker is not: its picker cannot open another. owner and probe partition worker reuse so
+	// incompatible owners and probes never share a carrier.
 	dialed bool
+	owner  routing.FlowOwnerKey
+	probe  bool
 }
 
 var (

@@ -30,6 +30,10 @@ func TestRedactLogKeepsTheMessageAndHidesKeysHostsAndAddresses(t *testing.T) {
 			"dial tcp: Попытка установить соединение была безуспешной, т.к. от другого компьютера не получен отклик."},
 		{"app/dispatcher: Hit route rule: [elarni-rule-media-0] so taking detour [elarni-policy-client-a] for [tcp:media.example.com:443]",
 			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]] for [tcp:[host]:443]"},
+		{"app/dispatcher: Hit route rule: [outer_ElArNi-RuLe-sentinel-media] so taking detour [elarni-policy-client:privateLabel] for [tcp:media.example.com:443]",
+			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]] for [tcp:[host]:443]"},
+		{"failed detour elarni-policy-client/secret@label and prefix:elarni-rule-x+1=2#frag,tail",
+			"failed detour [policy] and [policy]"},
 	} {
 		if got := redactLog(item.input); got != item.want {
 			t.Errorf("redactLog(%q)\n got %q\nwant %q", item.input, got, item.want)

@@ -556,25 +556,49 @@ func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
 		t.Fatal("G1 owner-scoped close affected another owner's connection")
 	}
 
-	// Recovery stalls and closes only Recovery, sparing Per-App and G2.
+	// Recovery stalls and closes only Recovery, sparing Per-App, G2, and unowned (unknown) flows.
+	unknownConn, unknownFar := watchAs(routing.FlowOwnerKey{}, false)
 	recConn.WriteCounter.Add(16)
 	perAppConn.WriteCounter.Add(16)
 	g2Conn.WriteCounter.Add(16)
+	unknownConn.WriteCounter.Add(16)
 	time.Sleep(15 * time.Millisecond)
 	if closed := health.CloseStalledOlderThanForOwner(recOwner, time.Now(), 5*time.Millisecond, false); closed != 1 {
 		t.Fatalf("CloseStalledOlderThanForOwner(Recovery) = %d, want 1", closed)
 	}
-	if !ended(recFar) || ended(perAppFar) || ended(g2Far) {
-		t.Fatal("Recovery owner-scoped close affected Per-App or G2")
+	if !ended(recFar) || ended(perAppFar) || ended(g2Far) || ended(unknownFar) {
+		t.Fatal("Recovery owner-scoped close affected Per-App, G2, or FlowOwnerUnknown")
+	}
+	if recOwner.Matches(routing.FlowOwnerKey{}) || RecoveryHealthOwner("").Matches(routing.FlowOwnerKey{}) {
+		t.Fatal("Recovery owner filter must never match FlowOwnerUnknown")
 	}
 
-	// Probe tagged with Recovery updates Recovery's Heard and DialFailures only, never Used or G2.
+	// Active probes (both failed dials and successful reads) MUST NOT mutate passive per-owner
+	// observations (ViewOwner: DialFailures, FailedAt, Heard, Used, Left), while leaving legacy
+	// handler-wide View behavior intact.
+	fresh := &Health{}
+	recProbeCtx := ContextWithProbe(routing.ContextWithFlowOwner(context.Background(), recOwner))
+	fresh.dialEndedCtx(recProbeCtx, fresh.dialBeganCtx(recProbeCtx, true), true, false)
+	if v := fresh.ViewOwner(recOwner, time.Time{}); v.DialFailures != 0 || !v.FailedAt.IsZero() || !v.Heard.IsZero() || !v.Used.IsZero() || !v.Left.IsZero() {
+		t.Fatalf("failed active probe mutated passive ViewOwner on fresh health: %+v", v)
+	}
+	if gv := fresh.View(time.Time{}); gv.DialFailures != 1 {
+		t.Fatalf("legacy global View DialFailures = %d, want 1", gv.DialFailures)
+	}
+
+	// On health where Recovery already recorded a passive given-up wait (Left) from app traffic,
+	// a successful Recovery probe read and dial must NOT update ViewOwner.Heard or clear Left.
+	beforeProbe := health.ViewOwner(recOwner, time.Time{})
+	if beforeProbe.Left.IsZero() || !beforeProbe.Heard.IsZero() {
+		t.Fatalf("expected passive Left and zero Heard before probe, got %+v", beforeProbe)
+	}
 	probeConn, _ := watchAs(recOwner, true)
 	probeConn.ReadCounter.Add(8)
-	recProbeCtx := ContextWithProbe(routing.ContextWithFlowOwner(context.Background(), recOwner))
+	health.dialEndedCtx(recProbeCtx, health.dialBeganCtx(recProbeCtx, true), true, true)
 	health.dialEndedCtx(recProbeCtx, health.dialBeganCtx(recProbeCtx, true), true, false)
-	if v := health.ViewOwner(recOwner, time.Time{}); v.Heard.IsZero() || !v.Used.IsZero() || v.DialFailures != 1 {
-		t.Fatalf("Recovery ViewOwner after probe = %+v", v)
+	afterProbe := health.ViewOwner(recOwner, time.Time{})
+	if !afterProbe.Heard.IsZero() || !afterProbe.Used.IsZero() || afterProbe.DialFailures != 0 || afterProbe.Left != beforeProbe.Left || afterProbe.LeftFor != beforeProbe.LeftFor {
+		t.Fatalf("active probe mutated passive Recovery ViewOwner: before=%+v after=%+v", beforeProbe, afterProbe)
 	}
 	if v := health.ViewOwner(g2Owner, time.Time{}); !v.Heard.IsZero() || v.DialFailures != 0 {
 		t.Fatalf("G2 ViewOwner leaked Recovery probe: %+v", v)

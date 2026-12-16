@@ -126,7 +126,6 @@ func (r *recentConnections) record(id uint32, link *routing_session.Context, des
 }
 
 func applyRecentOwnership(entry *RecentConnection, ownership routing.FlowOwnership) {
-	entry.RuleSet = ownership.RuleSet
 	entry.FlowRole = ownership.Role
 	entry.PolicyGroup = ownership.PolicyGroup
 	entry.PolicyGroupGeneration = ownership.GroupGeneration
@@ -137,10 +136,12 @@ func applyRecentOwnership(entry *RecentConnection, ownership routing.FlowOwnersh
 	}
 	if ownership.HasPolicies || ownership.PolicyGroup != "" || ownership.ManifestRevision != 0 {
 		entry.HasPolicySession = true
+		entry.RuleSet = ownership.RuleSet
 		entry.PolicyRevision = ownership.ManifestRevision
 		entry.PolicyRouteGeneration = ownership.RouteGeneration
 	} else {
 		entry.HasPolicySession = false
+		entry.RuleSet = ""
 		entry.PolicyRevision = 0
 		entry.PolicyRouteGeneration = 0
 	}

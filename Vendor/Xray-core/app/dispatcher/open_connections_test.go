@@ -1151,3 +1151,233 @@ func TestLogicalFlowOwnershipAndOwnerScopedReaping(t *testing.T) {
 		t.Fatal("G1 and G2 sharing an outbound tag must not report SameOwner")
 	}
 }
+
+// Elarni: an owner-scoped reap that races an already-routed dispatch (paused before open-connection
+// registration) or a loopback re-entry (paused before terminal-owner publication) must prevent the
+// revoked dispatch from reaching its outbound while letting newer generations and other owners run.
+func TestConcurrentOwnerReapCatchesInFlightAndLoopbackDispatches(t *testing.T) {
+	setup := func(t *testing.T) *openFixture {
+		t.Helper()
+		f := newOpenFixture(t)
+		for _, tag := range []string{"elarni-policy-client-a", "elarni-policy-client-b"} {
+			f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+		}
+		f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+		cfg := &router.Config{
+			BalancingRule: []*router.BalancingRule{
+				{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}},
+				{Tag: "elarni-policy-g2", OutboundSelector: []string{"none"}},
+			},
+			Rule: []*router.RoutingRule{
+				fromPort("elarni-per-app-listed-2", 52002, "elarni-apps-0"),
+				fromPortBalancer("r-g1-loop", 52002, "elarni-policy-g1"),
+				fromPortBalancer("r-g1", 52001, "elarni-policy-g1"),
+				fromPortBalancer("r-g2", 52003, "elarni-policy-g2"),
+			},
+		}
+		common.Must(f.router.ReloadRules(cfg, false))
+		common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
+			Revision: 42,
+			BlockTag: "elarni-block",
+			Groups: []router.PolicyGroupConfig{
+				{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
+				{Balancer: "elarni-policy-g2", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a"}},
+			},
+		}))
+		return f
+	}
+
+	t.Run("normal_dispatch_paused_before_registration", func(t *testing.T) {
+		f := setup(t)
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		hook := func(o routing.FlowOwnership) {
+			if o.PolicyGroup == "elarni-policy-g1" && o.SelectedTag == "elarni-policy-client-a" && o.GroupGeneration == 1 {
+				close(paused)
+				<-release
+			}
+		}
+		beforeTrackOpen.Store(&hook)
+		t.Cleanup(func() { beforeTrackOpen.Store(nil) })
+
+		inFlight := f.dispatch("elarni-tun", 52001)
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dispatch never reached beforeTrackOpen hook")
+		}
+
+		// Switch G1 A -> B (gen 2) and reap gen 1 on A while the gen-1 flow is paused.
+		common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-b"))
+		if n := f.d.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-a", 1); n != 0 {
+			t.Fatalf("reap before registration returned %d, want 0", n)
+		}
+		close(release)
+
+		select {
+		case <-inFlight.returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("revoked in-flight dispatch did not abort")
+		}
+		select {
+		case leaked := <-f.opened:
+			t.Fatalf("revoked gen-1 dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))
+		default:
+		}
+		if n := f.tracked(); n != 0 {
+			t.Fatalf("tracked = %d after revoked dispatch aborted, want 0", n)
+		}
+
+		// Subsequent gen-2 G1 flow and G2 flow on client-a proceed normally.
+		g1Gen2 := f.open(t, "elarni-tun", 52001)
+		g2Flow := f.open(t, "elarni-tun", 52003)
+		g1Tag := session.OutboundsFromContext(g1Gen2.outbound.ctx)[0].Tag
+		g2Tag := session.OutboundsFromContext(g2Flow.outbound.ctx)[0].Tag
+		if g1Tag != "elarni-policy-client-b" || g2Tag != "elarni-policy-client-a" {
+			t.Fatalf("post-reap dispatches = (%q, %q)", g1Tag, g2Tag)
+		}
+	})
+
+	t.Run("loopback_reentry_paused_before_terminal_owner_publication", func(t *testing.T) {
+		f := setup(t)
+		paused := make(chan struct{})
+		release := make(chan struct{})
+		hook := func(o routing.FlowOwnership) {
+			if o.PolicyGroup == "elarni-policy-g1" && o.SelectedTag == "elarni-policy-client-a" && o.GroupGeneration == 1 {
+				close(paused)
+				<-release
+			}
+		}
+		beforePublishTerminal.Store(&hook)
+		t.Cleanup(func() { beforePublishTerminal.Store(nil) })
+
+		inFlight := f.dispatch("elarni-tun", 52002)
+		select {
+		case <-paused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("loopback re-entry never reached beforePublishTerminal hook")
+		}
+
+		// Switch G1 A -> B (gen 2) and reap gen 1 on A before loopback publishes terminal owner.
+		common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-b"))
+		if n := f.d.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-a", 1); n != 0 {
+			t.Fatalf("reap before loopback terminal publication returned %d, want 0", n)
+		}
+		close(release)
+
+		select {
+		case <-inFlight.returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("revoked loopback dispatch did not abort")
+		}
+		select {
+		case leaked := <-f.opened:
+			t.Fatalf("revoked loopback gen-1 dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))
+		default:
+		}
+		if n := f.tracked(); n != 0 {
+			t.Fatalf("tracked = %d after revoked loopback dispatch aborted, want 0", n)
+		}
+	})
+}
+
+// Elarni: EvaluateFlowDecision must evaluate both rules and selections coherently from the pinned
+// snapshot (revision N) even after revision N+1 has been installed with different rules.
+func TestEvaluateFlowDecisionUsesCoherentPinnedRevisionAcrossReload(t *testing.T) {
+	f := newOpenFixture(t)
+	for _, tag := range []string{"elarni-policy-client-a", "elarni-policy-client-b"} {
+		f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+	}
+	rev42Rules := &router.Config{
+		BalancingRule: []*router.BalancingRule{{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}}},
+		Rule:          []*router.RoutingRule{fromPortBalancer("r-g1", 53001, "elarni-policy-g1")},
+	}
+	common.Must(f.router.ReloadRules(rev42Rules, false))
+	common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 42,
+		BlockTag: "elarni-block",
+		Groups: []router.PolicyGroupConfig{
+			{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-b", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
+		},
+	}))
+	// Switch G1 to client-a (generation 2), then pin revision 42.
+	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-a"))
+	pinned42, gen42 := f.d.InUseRoute(context.Background())
+
+	// Reload revision 43 changing port 53001 from policy group G1 to Direct.
+	rev43Rules := &router.Config{
+		BalancingRule: []*router.BalancingRule{{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}}},
+		Rule:          []*router.RoutingRule{fromPort("direct-53001", 53001, "elarni-direct")},
+	}
+	common.Must(f.router.ReloadRuleSetsWithPolicy(rev43Rules, nil, &router.PolicyConfig{
+		Revision: 43,
+		BlockTag: "elarni-block",
+		Groups: []router.PolicyGroupConfig{
+			{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
+		},
+	}))
+	pinned43, gen43 := f.d.InUseRoute(context.Background())
+	if gen43 <= gen42 {
+		t.Fatalf("routeGeneration did not advance across reload: %d -> %d", gen42, gen43)
+	}
+
+	link := &routing_session.Context{Inbound: &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, 53001)}}
+	got42, ok := f.d.EvaluateFlowDecision(pinned42, link, openTarget, openTarget)
+	if !ok {
+		t.Fatal("EvaluateFlowDecision(pinned42) returned ok=false")
+	}
+	if got42.ManifestRevision != 42 || got42.RouteGeneration != gen42 || got42.Role != routing.FlowOwnerPolicyGroup ||
+		got42.PolicyGroup != "elarni-policy-g1" || got42.SelectedTag != "elarni-policy-client-a" || got42.GroupGeneration != 2 {
+		t.Fatalf("EvaluateFlowDecision(pinned42) mixed revisions: got %+v, want rev=42 gen=%d G1/client-a/groupGen=2", got42, gen42)
+	}
+
+	got43, ok := f.d.EvaluateFlowDecision(pinned43, link, openTarget, openTarget)
+	if !ok {
+		t.Fatal("EvaluateFlowDecision(pinned43) returned ok=false")
+	}
+	if got43.ManifestRevision != 43 || got43.RouteGeneration != gen43 || got43.Role != routing.FlowOwnerDirect || got43.SelectedTag != "elarni-direct" {
+		t.Fatalf("EvaluateFlowDecision(pinned43) unexpected: got %+v, want rev=43 gen=%d Direct/elarni-direct", got43, gen43)
+	}
+}
+
+// Elarni: Direct traffic is classified as FlowOwnerDirect rather than FlowOwnerFixed so closing
+// FlowOwnerFixed never closes live Direct flows and vice versa.
+func TestDirectAndFixedFlowOwnersAreSeparate(t *testing.T) {
+	f := newOpenFixture(t)
+	f.handlers.handlers["fixed-proxy"] = &openHandler{tag: "fixed-proxy", opened: f.opened}
+	f.rules(t,
+		fromPort("r-direct", 54001, "elarni-direct"),
+		fromPort("r-fixed", 54002, "fixed-proxy"),
+	)
+	directFlow := f.open(t, "elarni-tun", 54001)
+	fixedFlow := f.open(t, "elarni-tun", 54002)
+
+	snap := f.d.OpenConnectionsSnapshot()
+	var sawDirect, sawFixed bool
+	for _, o := range snap {
+		if o.SelectedTag == "elarni-direct" && o.Role == routing.FlowOwnerDirect {
+			sawDirect = true
+		}
+		if o.SelectedTag == "fixed-proxy" && o.Role == routing.FlowOwnerFixed {
+			sawFixed = true
+		}
+	}
+	if !sawDirect || !sawFixed {
+		t.Fatalf("unexpected Direct/Fixed ownership roles: %+v", snap)
+	}
+
+	// Closing FlowOwnerFixed must close ONLY fixed-proxy and spare the live Direct flow.
+	if n := f.d.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerFixed}); n != 1 {
+		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerFixed) = %d, want 1", n)
+	}
+	fixedFlow.endedAndGone(t, "fixed flow")
+	if directFlow.ended() {
+		t.Fatal("ClosePolicyOwnerConnections(FlowOwnerFixed) unexpectedly closed Direct flow")
+	}
+
+	// Closing FlowOwnerDirect closes ONLY the Direct flow.
+	if n := f.d.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerDirect}); n != 1 {
+		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerDirect) = %d, want 1", n)
+	}
+	directFlow.endedAndGone(t, "direct flow")
+}

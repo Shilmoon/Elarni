@@ -39,9 +39,7 @@ func ReadConnections(epoch int64, after uint64) (ConnectionsResult, error) {
 	apps := map[int]string{}
 	for i := range entries {
 		entry := &entries[i]
-		if pol != nil {
-			pol.resolveConnectionSlots(entry)
-		}
+		sanitizeConnectionEntry(pol, entry)
 		if entry.Owner != "found" || entry.PID <= 0 {
 			continue
 		}

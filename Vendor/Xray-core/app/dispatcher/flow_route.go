@@ -120,7 +120,7 @@ func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *rout
 			ruleTag = route.GetRuleTag()
 			isPickRoute = 2
 		}
-		return buildFlowOwnership(ctx, route, ruleTag, handler.Tag(), isPickRoute), true
+		return buildFlowOwnership(ctx, route, ruleTag, handler, isPickRoute), true
 	}
 	return routing.FlowOwnership{}, false
 }
@@ -147,13 +147,21 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 	return true
 }
 
-// routeHandlerOf is the route and outbound routedDispatch gives a decision: the default one when
-// no rule takes it, none when the rule's outbound does not exist.
+// pinnedRouteMatcher is a router that evaluates a flow's pinned snapshot coherently (both pinned
+// rules and pinned selections from the same atomic snapshot) without firing rule webhooks.
+type pinnedRouteMatcher interface {
+	MatchPinnedRoute(routing.Context) (routing.Route, error)
+}
+
+// routeHandlerOf is the route and outbound routedDispatch gives a decision from link's pinned
+// snapshot: the default one when no rule takes it, none when the rule's outbound does not exist.
 func (d *DefaultDispatcher) routeHandlerOf(link *routing_session.Context) (routing.Route, outbound.Handler) {
 	if d.router != nil {
 		var route routing.Route
 		var err error
-		if matcher, can := d.router.(routeMatcher); can {
+		if matcher, can := d.router.(pinnedRouteMatcher); can {
+			route, err = matcher.MatchPinnedRoute(link)
+		} else if matcher, can := d.router.(routeMatcher); can {
 			route, err = matcher.MatchRoute(link)
 		} else {
 			route, err = d.router.PickRoute(link)

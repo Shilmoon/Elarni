@@ -40,11 +40,32 @@ type openConnection struct {
 	perApp bool
 	// Immutable dispatch-time logical ownership of the first decision and, after loopback
 	// re-entry, of the terminal decision (atomic pointer so readers see one coherent struct).
-	owner      routing.FlowOwnership
-	finalOwner atomic.Pointer[routing.FlowOwnership]
-	end        func()
-	ended      bool // under DefaultDispatcher.rerouting
+	owner            routing.FlowOwnership
+	finalOwner       atomic.Pointer[routing.FlowOwnership]
+	pinnedGeneration uint64
+	pinnedReapSeq    uint64
+	end              func()
+	ended            bool // under DefaultDispatcher.rerouting
 }
+
+const maxOwnerRevocations = 1024
+
+// ownerRevocation records one owner-scoped, tag-scoped, or shutdown reaping barrier so dispatches
+// that had already pinned/routed before the reap cannot slip past it during registration or
+// loopback terminal-owner publication.
+type ownerRevocation struct {
+	seq    uint64
+	filter routing.FlowOwnerFilter
+	tag    string
+	all    bool
+}
+
+// Elarni: test hooks fired right before open-connection registration and loopback terminal-owner
+// publication to test concurrent reaping deterministically. Nil outside tests.
+var (
+	beforeTrackOpen       atomic.Pointer[func(routing.FlowOwnership)]
+	beforePublishTerminal atomic.Pointer[func(routing.FlowOwnership)]
+)
 
 func (c *openConnection) effectiveOwnership() routing.FlowOwnership {
 	if final := c.finalOwner.Load(); final != nil {
@@ -71,16 +92,30 @@ type routeMatcher interface {
 }
 
 // dispatchTracked hands a connection that the router routed to its outbound, and keeps it until
-// its link ends. generation is d.generation as it was before the router was asked; perApp says a
-// per-app rule took the decision; ownership is the immutable dispatch-time logical owner.
-func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation uint64, perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
+// its link ends. generation and reapSeq are captured before the router snapshot is pinned; perApp
+// says a per-app rule took the decision; ownership is the immutable dispatch-time logical owner.
+func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation, reapSeq uint64, perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
 	if kept, _ := ctx.Value(openKey{}).(*openConnection); kept != nil {
+		if hook := beforePublishTerminal.Load(); hook != nil {
+			(*hook)(ownership)
+		}
 		tag := handler.Tag()
 		kept.final.Store(&tag)
 		finalOwner := ownership
 		kept.finalOwner.Store(&finalOwner)
+		if d.reapSeq.Load() != kept.pinnedReapSeq || d.generation.Load() != kept.pinnedGeneration {
+			if d.revoked(kept, ownership, kept.pinnedReapSeq) {
+				common.Interrupt(link.Reader)
+				common.Interrupt(link.Writer)
+				errors.LogInfo(ctx, "owner-scoped revocation ended a loopback connection before it opened")
+				return
+			}
+		}
 		handler.Dispatch(ctx, link)
 		return
+	}
+	if hook := beforeTrackOpen.Load(); hook != nil {
+		(*hook)(ownership)
 	}
 	// The outbound returns once its context ends (task.Run), and cutting the link stops the
 	// inbound's side of a pipe. The link's ends are taken now: the outbound wraps them as it goes.
@@ -90,11 +125,19 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	// may keep that parent far longer than the connection, and its values hold the core.
 	ctx, cancel := context.WithCancel(ctx)
 	reader, writer := link.Reader, link.Writer
-	open := &openConnection{link: firstDecision(decision), outbound: handler.Tag(), perApp: perApp, owner: ownership, end: func() {
-		cancel()
-		common.Interrupt(reader)
-		common.Interrupt(writer)
-	}}
+	open := &openConnection{
+		link:             firstDecision(decision),
+		outbound:         handler.Tag(),
+		perApp:           perApp,
+		owner:            ownership,
+		pinnedGeneration: generation,
+		pinnedReapSeq:    reapSeq,
+		end: func() {
+			cancel()
+			common.Interrupt(reader)
+			common.Interrupt(writer)
+		},
+	}
 	ctx = context.WithValue(ctx, openKey{}, open)
 	d.open.Lock()
 	if d.open.entries == nil {
@@ -108,10 +151,21 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		delete(d.open.entries, open)
 		d.open.Unlock()
 	}
+	// An owner-scoped or shutdown reap that ran after pinning and before registration did not see
+	// this connection in d.open; check its recorded revocation barrier atomically before dialing.
+	if d.reapSeq.Load() != reapSeq && d.revoked(open, ownership, reapSeq) {
+		remove()
+		common.Interrupt(reader)
+		common.Interrupt(writer)
+		errors.LogInfo(ctx, "owner-scoped revocation ended a connection before it opened")
+		return
+	}
 	// A change of the rules that came in after the decision, and checked the list before this
 	// connection was in it, did not see it: it is checked here as that change would have.
 	if d.generation.Load() != generation && d.recheck(open) {
 		remove()
+		common.Interrupt(reader)
+		common.Interrupt(writer)
 		errors.LogInfo(ctx, "the routing change ended a connection that per-app rules now route elsewhere before it opened")
 		return
 	}
@@ -219,6 +273,7 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 func (d *DefaultDispatcher) CloseConnectionsThrough(tag string) int {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
+	d.recordRevocationLocked(ownerRevocation{tag: tag})
 	ended := 0
 	for _, connection := range d.open.list() {
 		through := connection.outbound
@@ -273,6 +328,7 @@ func (d *DefaultDispatcher) ClosePolicyOwnerConnections(filter routing.FlowOwner
 	}
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
+	d.recordRevocationLocked(ownerRevocation{filter: filter})
 	ended := 0
 	for _, connection := range d.open.list() {
 		if connection.ended || !filter.Matches(connection.effectiveOwnership()) {
@@ -303,12 +359,71 @@ func (d *DefaultDispatcher) OpenConnectionsSnapshot() []routing.FlowOwnership {
 func (d *DefaultDispatcher) endOpenConnections() {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
+	d.recordRevocationLocked(ownerRevocation{all: true})
 	for _, connection := range d.open.list() {
 		if !connection.ended {
 			connection.ended = true
 			connection.end()
 		}
 	}
+}
+
+func (d *DefaultDispatcher) resetRevocations() {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	d.revocations = nil
+	d.revocationBaseSeq = d.reapSeq.Load()
+}
+
+// recordRevocationLocked records a reaping barrier and advances d.reapSeq BEFORE d.open.list() is
+// scanned so any dispatch that pinned before this reap is guaranteed to see d.reapSeq != reapSeq.
+func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
+	seq := d.reapSeq.Add(1)
+	rev.seq = seq
+	if len(d.revocations) >= maxOwnerRevocations {
+		d.revocationBaseSeq = d.revocations[0].seq
+		copy(d.revocations, d.revocations[1:])
+		d.revocations[len(d.revocations)-1] = rev
+		return
+	}
+	d.revocations = append(d.revocations, rev)
+}
+
+func (d *DefaultDispatcher) matchesRevocationLocked(ownership routing.FlowOwnership, sinceSeq uint64) bool {
+	if sinceSeq < d.revocationBaseSeq {
+		return true
+	}
+	for _, rev := range d.revocations {
+		if rev.seq <= sinceSeq {
+			continue
+		}
+		if rev.all {
+			return true
+		}
+		if rev.tag != "" && ownership.SelectedTag == rev.tag {
+			return true
+		}
+		if !rev.filter.IsZero() && rev.filter.Matches(ownership) {
+			return true
+		}
+	}
+	return false
+}
+
+// revoked checks under d.rerouting whether connection was already ended or matches any owner/tag
+// revocation recorded after sinceSeq.
+func (d *DefaultDispatcher) revoked(connection *openConnection, ownership routing.FlowOwnership, sinceSeq uint64) bool {
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	if connection.ended {
+		return true
+	}
+	if d.matchesRevocationLocked(ownership, sinceSeq) {
+		connection.ended = true
+		connection.end()
+		return true
+	}
+	return false
 }
 
 // list copies the open connections, so that they are checked without the lock.

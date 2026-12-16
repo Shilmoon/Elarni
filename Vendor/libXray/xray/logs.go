@@ -174,7 +174,7 @@ var (
 	logWideHost  = regexp.MustCompile(`(?:[\pL\pN](?:[\pL\pN-]{0,61}[\pL\pN])?\.)+\pL[\pL\pN-]{0,61}[\pL\pN]`)
 	logToken     = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}={0,2}`)
 	logHex       = regexp.MustCompile(`\b[0-9A-Fa-f]{16,}\b`)
-	logPolicyTag = regexp.MustCompile(`(?i)\belarni-(?:policy|rule)-[A-Za-z0-9._-]+`)
+	logPolicyTag = regexp.MustCompile(`(?i)[^\s\[\]"'<>]*elarni-(?:policy|rule)-[^\s\[\]"'<>]+`)
 	logUserPath  = regexp.MustCompile(`(?i)([\\/](?:users|home)[\\/])[^\\/\s"']+`)
 	// File names in core errors, not hosts. Real top-level domains such as .so or .app stay redacted.
 	logFileSuffixes = map[string]bool{"dat": true, "json": true, "go": true, "db": true, "txt": true, "yaml": true,
@@ -184,6 +184,7 @@ var (
 func redactLog(text string) string {
 	text = logURL.ReplaceAllString(text, "$1://[redacted]")
 	text = logCredentials.ReplaceAllString(text, "[credentials]@")
+	text = logPolicyTag.ReplaceAllString(text, "[policy]")
 	text = logUUID.ReplaceAllString(text, "[id]")
 	text = logIPv6.ReplaceAllStringFunc(text, func(match string) string {
 		address := strings.TrimRight(strings.Trim(match, "[]"), ".:")
@@ -212,7 +213,6 @@ func redactLog(text string) string {
 		return "[host]"
 	})
 	text = logUserPath.ReplaceAllString(text, "$1[user]")
-	text = logPolicyTag.ReplaceAllString(text, "[policy]")
 	text = logToken.ReplaceAllStringFunc(text, func(match string) string {
 		if strings.ContainsAny(match, "0123456789") && strings.ToLower(match) != match && strings.ToUpper(match) != match {
 			return "[key]"

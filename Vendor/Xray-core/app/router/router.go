@@ -157,6 +157,14 @@ func (r *Router) MatchRoute(ctx routing.Context) (routing.Route, error) {
 	return route, err
 }
 
+// MatchPinnedRoute is the route PickRoute gives ctx from ctx's pinned snapshot (evaluating both
+// pinned rules and pinned selections coherently from the same atomic snapshot), without telling
+// the rule's webhook (Elarni: app/dispatcher/flow_route.go).
+func (r *Router) MatchPinnedRoute(ctx routing.Context) (routing.Route, error) {
+	route, _, err := r.matchRoute(ctx, false)
+	return route, err
+}
+
 // matchRoute picks the rule and the outbound of ctx; the rule is nil for a routing script's
 // decision. When currentRules is false (PickRoute), pinned snapshots evaluate their own immutable
 // rules slice so concurrent reloads cannot combine new rules with old selections.

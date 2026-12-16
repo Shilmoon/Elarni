@@ -21,6 +21,7 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/routing"
 )
 
 // An opened-before test starts copies of the test binary, other programs, which hold a
@@ -1041,4 +1042,16 @@ func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) 
 			t.Fatalf("%s was unexpectedly closed by G1 stalled-connection reap", name)
 		}
 	}
+
+	// Direct (freedom) traffic is classified as FlowOwnerDirect, never FlowOwnerFixed.
+	if closed := ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerFixed}); closed != 0 {
+		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerFixed) closed %d connections, want 0 (must spare Direct)", closed)
+	}
+	if !directFlow.echoes() {
+		t.Fatal("Direct flow was unexpectedly closed by FlowOwnerFixed reap")
+	}
+	if closed := ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerDirect}); closed != 1 {
+		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerDirect) = %d, want 1", closed)
+	}
+	directFlow.ended()
 }

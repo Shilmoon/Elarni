@@ -59,16 +59,17 @@ func TestPolicyRecordingAndLogsRedactSensitiveSentinels(t *testing.T) {
 	exitB := startTestHTTPConnectExit(t, "exit-b")
 	socksPort := freeTCPPort(t)
 
-	// Embed distinct high-entropy sentinels across domain, IP, raw policy/rule tags, UUID,
-	// URL/token, and proxy credentials; NONE may appear in flightrecorder output, logs, or policy JSON.
+	// Embed distinct high-entropy sentinels across domain, IP, embedded mixed-case rule tags,
+	// punctuated policy outbound tags, UUID, URL/token, and proxy credentials; NONE may appear in
+	// flightrecorder output, logs, policy status JSON, or (for tags/secrets) readConnections JSON.
 	const (
 		sentinelDomain   = "secret-media-sentinel.invalid"
 		sentinelProvider = "sentinel-provider.invalid"
 		sentinelIP       = "198.51.100.77"
-		sentinelBalancer = "elarni-policy-media-sentinel"
-		sentinelTagA     = "elarni-policy-client-sentinel-alpha"
-		sentinelTagB     = "elarni-policy-client-sentinel-beta"
-		sentinelRule     = "elarni-rule-sentinel-media"
+		sentinelBalancer = "elarni-policy-media:sentinelGroup"
+		sentinelTagA     = "elarni-policy-client:privateLabel/alpha@1"
+		sentinelTagB     = "elarni-policy-client:privateLabel/beta@2"
+		sentinelRule     = "outer_ElArNi-RuLe-sentinel-media"
 		sentinelUUID     = "9f8e7d6c-5b4a-4321-89ab-cdef01234567"
 		sentinelToken    = "SecretTokenSentinel987654321"
 		sentinelUser     = "sentineluser"
@@ -180,6 +181,15 @@ func TestPolicyRecordingAndLogsRedactSensitiveSentinels(t *testing.T) {
 		t.Fatalf("post-reload policy dial = (%q, %v), want exit-b", body, err)
 	}
 
+	respConns, connsRaw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": 0, "after": 0})
+	if !respConns.Success {
+		t.Fatalf("readConnections failed: %+v", respConns)
+	}
+	var conns xray.ConnectionsResult
+	if err := json.Unmarshal(connsRaw, &conns); err != nil || len(conns.Connections) < 4 {
+		t.Fatalf("unexpected readConnections during sentinel test: len=%d err=%v raw=%s", len(conns.Connections), err, connsRaw)
+	}
+
 	if resp, _ := invokePolicyCall(t, "diagnostics", map[string]any{"action": "mark"}); !resp.Success {
 		t.Fatalf("diagnostics mark failed: %+v", resp)
 	}
@@ -228,21 +238,31 @@ func TestPolicyRecordingAndLogsRedactSensitiveSentinels(t *testing.T) {
 		logText.WriteByte('\n')
 	}
 
-	sentinels := []string{
-		sentinelDomain, sentinelProvider, sentinelIP,
+	tagAndSecretSentinels := []string{
 		sentinelBalancer, sentinelTagA, sentinelTagB, sentinelRule,
+		"outer_ElArNi", "ElArNi-RuLe", "privateLabel", "sentinelGroup", "sentinel-media",
+		"elarni-policy-", "elarni-rule-",
 		sentinelUUID, sentinelToken, sentinelUser, sentinelPass,
 	}
+	allSentinels := append([]string{sentinelDomain, sentinelProvider, sentinelIP}, tagAndSecretSentinels...)
 	surfaces := map[string]string{
 		"flightrecorder_zip": recorded,
 		"read_logs":          logText.String(),
 		"read_policy_groups": string(groupsRaw),
 	}
 	for surface, text := range surfaces {
-		for _, sentinel := range sentinels {
+		for _, sentinel := range allSentinels {
 			if strings.Contains(text, sentinel) {
 				t.Errorf("%s leaked sentinel %q", surface, sentinel)
 			}
+		}
+	}
+	// Private ReadConnections intentionally exposes the routed destination host for the local
+	// Connections view, but MUST never leak raw internal policy/rule tags, labels, or secrets.
+	connsJSON := string(connsRaw)
+	for _, sentinel := range tagAndSecretSentinels {
+		if strings.Contains(connsJSON, sentinel) {
+			t.Errorf("read_connections leaked sentinel %q in %s", sentinel, connsJSON)
 		}
 	}
 }

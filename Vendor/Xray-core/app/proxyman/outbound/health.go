@@ -361,30 +361,36 @@ func (h *Health) dialEndedCtx(ctx context.Context, dial uint64, said, connected 
 	entry := h.dialing[dial] // zero for a probe's
 	delete(h.dialing, dial)
 	began := entry.began
-	owner := entry.owner
-	if dial == 0 {
-		owner, _ = routing.FlowOwnerFromContext(ctx)
+	// Active probes never mutate passive per-owner health observations (ViewOwner).
+	var os *ownerHealth
+	if dial != 0 && !session.IsProbe(ctx) {
+		os = h.ownerStateLocked(entry.owner)
 	}
-	os := h.ownerStateLocked(owner)
 	switch {
 	case !said:
 		if began != 0 {
 			h.left(began)
-			os.left(began)
+			if os != nil {
+				os.left(began)
+			}
 		}
 	case connected:
 		h.failures, h.failedAt = 0, 0
-		os.failures, os.failedAt = 0, 0
+		if os != nil {
+			os.failures, os.failedAt = 0, 0
+		}
 	default:
 		now := healthNow()
 		if h.failures == 0 {
 			h.failedAt = now
 		}
 		h.failures++
-		if os.failures == 0 {
-			os.failedAt = now
+		if os != nil {
+			if os.failures == 0 {
+				os.failedAt = now
+			}
+			os.failures++
 		}
-		os.failures++
 	}
 }
 
@@ -395,7 +401,10 @@ func (h *Health) dialEndedCtx(ctx context.Context, dial uint64, said, connected 
 func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, probe bool) stat.Connection {
 	owner, _ := routing.FlowOwnerFromContext(ctx)
 	h.mu.Lock()
-	os := h.ownerStateLocked(owner)
+	var os *ownerHealth
+	if !probe {
+		os = h.ownerStateLocked(owner)
+	}
 	state := &watched{health: h, owner: owner, ownerState: os, connection: connection, probe: probe}
 	state.heard.Store(healthNow())
 	if !probe {
@@ -481,13 +490,13 @@ func (c heardCounter) Add(bytes int64) int64 {
 		if health.gaveUp.Load() != nil {
 			health.gaveUp.Store(nil)
 		}
-		if os := c.connection.ownerState; os != nil {
-			os.heard.Store(now)
-			if !c.connection.probe {
+		if !c.connection.probe {
+			if os := c.connection.ownerState; os != nil {
+				os.heard.Store(now)
 				os.used.Store(now)
-			}
-			if os.gaveUp.Load() != nil {
-				os.gaveUp.Store(nil)
+				if os.gaveUp.Load() != nil {
+					os.gaveUp.Store(nil)
+				}
 			}
 		}
 	}

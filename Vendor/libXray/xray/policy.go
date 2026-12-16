@@ -226,16 +226,19 @@ type policyRevisionMap struct {
 	blockTag         string
 	groupByBalancer  map[string]int
 	memberByGroupTag map[policyGroupMemberKey]int
+	memberTags       map[string]struct{}
 	ruleByTag        map[string]policyRuleSlotEntry
 }
 
 func buildPolicyRevisionMap(manifest PolicyManifest) *policyRevisionMap {
 	groupByBalancer := make(map[string]int, len(manifest.Groups))
 	memberByGroupTag := make(map[policyGroupMemberKey]int)
+	memberTags := make(map[string]struct{})
 	for _, g := range manifest.Groups {
 		groupByBalancer[g.Balancer] = g.Slot
 		for _, m := range g.Members {
 			memberByGroupTag[policyGroupMemberKey{group: g.Slot, tag: m.Tag}] = m.Slot
+			memberTags[m.Tag] = struct{}{}
 		}
 	}
 	ruleByTag := make(map[string]policyRuleSlotEntry, len(manifest.Rules))
@@ -249,6 +252,7 @@ func buildPolicyRevisionMap(manifest PolicyManifest) *policyRevisionMap {
 		blockTag:         manifest.BlockTag,
 		groupByBalancer:  groupByBalancer,
 		memberByGroupTag: memberByGroupTag,
+		memberTags:       memberTags,
 		ruleByTag:        ruleByTag,
 	}
 }
@@ -525,18 +529,19 @@ func (s *PolicySession) inheritRevisionHistory(prev *PolicySession) {
 }
 
 // resolveConnectionSlots populates session-local policy slots on entry strictly from the immutable
-// manifest revision map pinned at dispatch time (never from today's live active selection).
-func (s *PolicySession) resolveConnectionSlots(entry *dispatcher.RecentConnection) {
-	if s == nil || entry == nil || entry.PolicyGroup == "" {
-		return
+// manifest revision map pinned at dispatch time (never from today's live active selection), and
+// returns the matched revision map when found.
+func (s *PolicySession) resolveConnectionSlots(entry *dispatcher.RecentConnection) *policyRevisionMap {
+	if s == nil || entry == nil {
+		return nil
 	}
 	revMap, ok := s.revisionMap(entry.PolicyRevision)
-	if !ok {
-		return
+	if !ok || entry.PolicyGroup == "" {
+		return revMap
 	}
 	groupSlot, ok := revMap.groupByBalancer[entry.PolicyGroup]
 	if !ok {
-		return
+		return revMap
 	}
 	g := groupSlot
 	entry.PolicyGroupSlot = &g
@@ -548,16 +553,97 @@ func (s *PolicySession) resolveConnectionSlots(entry *dispatcher.RecentConnectio
 		if ruleEntry, found := revMap.ruleByTag[entry.PolicyRuleTag]; found && ruleEntry.group == groupSlot {
 			r := ruleEntry.slot
 			entry.PolicyRuleSlot = &r
-			return
+			return revMap
 		}
 	}
 	for i := len(entry.Rules) - 1; i >= 0; i-- {
 		if ruleEntry, found := revMap.ruleByTag[entry.Rules[i]]; found && ruleEntry.group == groupSlot {
 			r := ruleEntry.slot
 			entry.PolicyRuleSlot = &r
-			return
+			return revMap
 		}
 	}
+	return revMap
+}
+
+// sanitizeConnectionEntry resolves immutable policy slots (when a PolicySession is active) and
+// strips raw internal policy/rule tags from user-visible Outbound and Rules fields so ReadConnections
+// exposes session-local slots without leaking internal tag names or sentinel labels.
+func sanitizeConnectionEntry(pol *PolicySession, entry *dispatcher.RecentConnection) {
+	if entry == nil {
+		return
+	}
+	if pol == nil {
+		// Preserve exact legacy non-policy output shape, while still defending against any
+		// internal policy tag prefixes if they ever appear.
+		entry.RuleSet = ""
+		entry.PolicyRevision = 0
+		entry.PolicyRouteGeneration = 0
+		entry.PolicyGroupGeneration = 0
+		entry.PolicyGroupSlot = nil
+		entry.PolicyMemberSlot = nil
+		entry.PolicyRuleSlot = nil
+		if isInternalPolicyTag(entry.Outbound) {
+			entry.Outbound = ""
+		}
+		if len(entry.Rules) > 0 {
+			entry.Rules = filterPublicRuleTags(entry.Rules, "", nil, nil)
+		}
+		return
+	}
+	revMap := pol.resolveConnectionSlots(entry)
+	isPolicyOutbound := entry.PolicyGroup != "" ||
+		isInternalPolicyTag(entry.Outbound) ||
+		pol.OwnsOutbound(entry.Outbound)
+	if !isPolicyOutbound && revMap != nil {
+		if entry.Outbound == revMap.blockTag {
+			isPolicyOutbound = true
+		} else if _, ok := revMap.memberTags[entry.Outbound]; ok {
+			isPolicyOutbound = true
+		}
+	}
+	if isPolicyOutbound {
+		entry.Outbound = ""
+	}
+	if len(entry.Rules) > 0 {
+		entry.Rules = filterPublicRuleTags(entry.Rules, entry.PolicyRuleTag, revMap, pol)
+	}
+}
+
+func isInternalPolicyTag(tag string) bool {
+	return tag != "" && strings.Contains(strings.ToLower(tag), policyManagedPrefix)
+}
+
+func isInternalRuleTag(tag string) bool {
+	if tag == "" {
+		return false
+	}
+	lower := strings.ToLower(tag)
+	return strings.Contains(lower, policyManagedPrefix) || strings.Contains(lower, "elarni-rule-")
+}
+
+func filterPublicRuleTags(rules []string, policyRuleTag string, revMap *policyRevisionMap, pol *PolicySession) []string {
+	var kept []string
+	for _, r := range rules {
+		if isInternalRuleTag(r) {
+			continue
+		}
+		if policyRuleTag != "" && r == policyRuleTag {
+			continue
+		}
+		if revMap != nil {
+			if _, ok := revMap.ruleByTag[r]; ok {
+				continue
+			}
+		}
+		if pol != nil {
+			if _, ok := pol.ruleSlotByTag[r]; ok {
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
+	return kept
 }
 
 func (g PolicyGroup) clone() PolicyGroup {

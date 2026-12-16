@@ -411,10 +411,14 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 		t.Fatalf("g1 rev 43 = (%q, %v), want exit-a", body, err)
 	}
 
-	// Read full history and verify immutable dispatch-time attribution, no internal balancer tag
-	// leakage, probe exclusion, loopback merge, and rev 42 vs rev 43 rule-slot preservation!
+	// Read full history and verify immutable dispatch-time attribution, ZERO raw internal
+	// policy/rule/client/balancer tags in JSON, probe exclusion, loopback merge, and rev 42 vs
+	// rev 43 rule-slot preservation!
 	hist, rawJSON := readConns(0, 0)
-	for _, forbidden := range []string{"elarni-policy-g1", "elarni-policy-g2", "probe-excluded.test"} {
+	for _, forbidden := range []string{
+		"elarni-policy-g1", "elarni-policy-g2", "elarni-policy-client-a", "elarni-policy-client-b",
+		"elarni-policy-block", `"r-g1"`, `"r-g2"`, "probe-excluded.test",
+	} {
 		if strings.Contains(rawJSON, forbidden) {
 			t.Fatalf("readConnections JSON leaked %q:\n%s", forbidden, rawJSON)
 		}
@@ -429,40 +433,43 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 		}
 	}
 	// Row 0: g1.test at rev 42 gen 1 -> group 0, member 0, rule 0 (immutable despite switches & reload!).
+	// Raw policy outbound & rule tags are sanitized from user-visible fields.
 	r0 := hist.Connections[0]
-	if r0.Host != "g1.test" || r0.Outbound != "elarni-policy-client-a" || r0.PolicyRevision != 42 || r0.PolicyGroupGeneration != 1 {
+	if r0.Host != "g1.test" || r0.Outbound != "" || len(r0.Rules) != 0 || r0.Kind != "proxy" || r0.PolicyRevision != 42 || r0.PolicyGroupGeneration != 1 {
 		t.Fatalf("row 0 unexpected: %+v", r0)
 	}
 	checkSlot("row0.group", r0.PolicyGroupSlot, 0)
 	checkSlot("row0.member", r0.PolicyMemberSlot, 0)
 	checkSlot("row0.rule", r0.PolicyRuleSlot, 0)
 
-	// Row 1: looped-g1.test merged into one entry with both rules and final G1 ownership.
+	// Row 1: looped-g1.test merged into one entry preserving public per-app rule tag while
+	// stripping internal policy rule/outbound tags and resolving final G1 slots.
 	r1 := hist.Connections[1]
-	if r1.Host != "looped-g1.test" || r1.Outbound != "elarni-policy-client-a" || len(r1.Rules) != 2 || r1.Rules[0] != "elarni-per-app-listed-0" || r1.Rules[1] != "r-g1" {
+	if r1.Host != "looped-g1.test" || r1.Outbound != "" || len(r1.Rules) != 1 || r1.Rules[0] != "elarni-per-app-listed-0" {
 		t.Fatalf("row 1 loopback merge unexpected: %+v", r1)
 	}
 	checkSlot("row1.group", r1.PolicyGroupSlot, 0)
 	checkSlot("row1.member", r1.PolicyMemberSlot, 0)
 	checkSlot("row1.rule", r1.PolicyRuleSlot, 0)
 
-	// Row 2: blocked G2 -> group 1, rule 1, member nil, kind block.
+	// Row 2: blocked G2 -> group 1, rule 1, member nil, kind block, raw tags stripped.
 	r2 := hist.Connections[2]
-	if r2.Host != "g2.test" || r2.Kind != "block" || r2.PolicyRevision != 42 || r2.PolicyMemberSlot != nil {
+	if r2.Host != "g2.test" || r2.Outbound != "" || len(r2.Rules) != 0 || r2.Kind != "block" || r2.PolicyRevision != 42 || r2.PolicyMemberSlot != nil {
 		t.Fatalf("row 2 blocked G2 unexpected: %+v", r2)
 	}
 	checkSlot("row2.group", r2.PolicyGroupSlot, 1)
 	checkSlot("row2.rule", r2.PolicyRuleSlot, 1)
 
-	// Row 3: direct.test -> records active session revision, with no policy group/member/rule slots.
+	// Row 3: direct.test -> records active session revision, keeps non-policy outbound "direct",
+	// and has no policy group/member/rule slots.
 	r3 := hist.Connections[3]
-	if r3.Host != "direct.test" || r3.Kind != "direct" || r3.PolicyRevision != 42 || r3.PolicyGroupSlot != nil || r3.PolicyMemberSlot != nil || r3.PolicyRuleSlot != nil || r3.PolicyGroupGeneration != 0 {
+	if r3.Host != "direct.test" || r3.Outbound != "direct" || r3.Kind != "direct" || r3.PolicyRevision != 42 || r3.PolicyGroupSlot != nil || r3.PolicyMemberSlot != nil || r3.PolicyRuleSlot != nil || r3.PolicyGroupGeneration != 0 {
 		t.Fatalf("row 3 direct unexpected: %+v", r3)
 	}
 
 	// Row 4: g1.test at rev 42 gen 2 -> member 1, rule 0.
 	r4 := hist.Connections[4]
-	if r4.PolicyRevision != 42 || r4.PolicyGroupGeneration != 2 || r4.Outbound != "elarni-policy-client-b" {
+	if r4.PolicyRevision != 42 || r4.PolicyGroupGeneration != 2 || r4.Outbound != "" || len(r4.Rules) != 0 {
 		t.Fatalf("row 4 gen 2 unexpected: %+v", r4)
 	}
 	checkSlot("row4.member", r4.PolicyMemberSlot, 1)
@@ -470,7 +477,7 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 
 	// Row 5: g1.test at rev 42 gen 3 -> member 0, rule 0.
 	r5 := hist.Connections[5]
-	if r5.PolicyRevision != 42 || r5.PolicyGroupGeneration != 3 || r5.Outbound != "elarni-policy-client-a" {
+	if r5.PolicyRevision != 42 || r5.PolicyGroupGeneration != 3 || r5.Outbound != "" || len(r5.Rules) != 0 {
 		t.Fatalf("row 5 gen 3 unexpected: %+v", r5)
 	}
 	checkSlot("row5.member", r5.PolicyMemberSlot, 0)
@@ -478,7 +485,7 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 
 	// Row 6: g1.test after rev 43 reload -> policyRevision 43 and swapped policyRuleSlot == 1!
 	r6 := hist.Connections[6]
-	if r6.PolicyRevision != 43 || r6.Outbound != "elarni-policy-client-a" {
+	if r6.PolicyRevision != 43 || r6.Outbound != "" || len(r6.Rules) != 0 {
 		t.Fatalf("row 6 rev 43 unexpected: %+v", r6)
 	}
 	checkSlot("row6.group", r6.PolicyGroupSlot, 0)
@@ -522,5 +529,78 @@ func TestReadConnectionsImmutablePolicyHistoryReloadProbesAndRingWrap(t *testing
 	}
 	if resync, _ := readConns(wrapped.Epoch-1, wrapped.Seq); len(resync.Connections) != 500 || resync.Epoch != wrapped.Epoch {
 		t.Fatalf("epoch-mismatch resync returned %d entries (epoch=%d)", len(resync.Connections), resync.Epoch)
+	}
+}
+
+// Legacy non-policy sessions (including multi-rule-set Recovery sessions with elarniRuleSets) must
+// preserve the exact v1 readConnections wire shape without emitting ruleSet or policy fields.
+func TestReadConnectionsLegacyMultiRuleSetPreservesWireShape(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	exitA := startTestHTTPConnectExit(t, "legacy-a")
+	exitB := startTestHTTPConnectExit(t, "legacy-b")
+	socksPort := freeTCPPort(t)
+
+	cfg := map[string]any{
+		"log":    map[string]any{"loglevel": "none"},
+		"dns":    map[string]any{},
+		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
+		"inbounds": []any{
+			map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA}},
+			map[string]any{"tag": "b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:a"}}},
+			"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+		},
+		"elarniRuleSets": map[string]any{
+			"sets": []any{
+				map[string]any{
+					"name":    "other",
+					"members": []string{"b"},
+					"routing": map[string]any{
+						"domainStrategy": "AsIs",
+						"balancers":      []any{map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:b"}}},
+						"rules":          []any{map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"}},
+					},
+				},
+			},
+			"start": map[string]any{"balancer": "elarni-failover", "member": "b", "set": "other"},
+		},
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{"configJSON": string(cfgBytes)}); !resp.Success {
+		t.Fatalf("legacy multi-rule-set runXrayFromJson failed: %+v", resp)
+	}
+	if body, err := dialSOCKSHTTP(socksPort, "legacy.test", 3*time.Second); err != nil || body != "legacy-b" {
+		t.Fatalf("legacy multi-rule-set dial = (%q, %v), want legacy-b", body, err)
+	}
+
+	resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": 0, "after": 0})
+	if !resp.Success {
+		t.Fatalf("readConnections failed: %+v", resp)
+	}
+	rawJSON := string(raw)
+	for _, forbidden := range []string{
+		`"ruleSet"`, `"policyRevision"`, `"policyGroupSlot"`, `"policyMemberSlot"`,
+		`"policyRuleSlot"`, `"policyGroupGeneration"`, `"policyRouteGeneration"`,
+	} {
+		if strings.Contains(rawJSON, forbidden) {
+			t.Fatalf("legacy non-policy readConnections unexpectedly emitted %s:\n%s", forbidden, rawJSON)
+		}
+	}
+	var out xray.ConnectionsResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Connections) != 1 || out.Connections[0].Outbound != "b" || out.Connections[0].RuleSet != "" {
+		t.Fatalf("unexpected legacy connection entry: %+v", out.Connections)
 	}
 }

@@ -83,6 +83,7 @@ const (
 	FlowOwnerRecovery
 	FlowOwnerPolicyGroup
 	FlowOwnerPerApp
+	FlowOwnerDirect
 	FlowOwnerFixed
 )
 
@@ -95,6 +96,8 @@ func (r FlowOwnerRole) String() string {
 		return "policy_group"
 	case FlowOwnerPerApp:
 		return "per_app"
+	case FlowOwnerDirect:
+		return "direct"
 	case FlowOwnerFixed:
 		return "fixed"
 	default:
@@ -116,14 +119,10 @@ func (k FlowOwnerKey) IsZero() bool {
 }
 
 // Matches reports whether actual belongs to the logical owner described by k. An empty k matches
-// any owner. A Recovery filter also matches unowned carriers (FlowOwnerUnknown, e.g. shared Mux
-// carriers on F1-reserved Recovery outbounds) while strictly excluding Per-App, PolicyGroup, Fixed,
-// and other Recovery balancers.
+// any owner. A non-empty role filter strictly requires actual.Role == k.Role so unknown/unowned
+// flows are never misclassified as Recovery or any other owner.
 func (k FlowOwnerKey) Matches(actual FlowOwnerKey) bool {
 	if k.IsZero() {
-		return true
-	}
-	if k.Role == FlowOwnerRecovery && actual.IsZero() {
 		return true
 	}
 	if k.Role != FlowOwnerUnknown && actual.Role != k.Role {
@@ -162,6 +161,8 @@ func (o FlowOwnership) OwnerKey() FlowOwnerKey {
 		return FlowOwnerKey{Role: FlowOwnerRecovery, Balancer: o.Balancer}
 	case FlowOwnerPerApp:
 		return FlowOwnerKey{Role: FlowOwnerPerApp}
+	case FlowOwnerDirect:
+		return FlowOwnerKey{Role: FlowOwnerDirect}
 	case FlowOwnerFixed:
 		return FlowOwnerKey{Role: FlowOwnerFixed}
 	default:
