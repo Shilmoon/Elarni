@@ -110,7 +110,7 @@ class CatalogScheduleTest {
                     val hasApproval = payload.getBoolean("hasApprovalRequired")
                     val preserve = payload.getBoolean("preserveExistingApproval")
                     if (hasApproval && !failed) {
-                        assertEquals(name, response.getDouble("nextRefreshAt"), domain("managedRefreshSchedule", payload).getDouble("nextRefreshAt"), 0.0)
+                        // Rust-only contract case: host full refresh with outstanding approval records failure.
                         continue
                     }
                     val route = obj(
@@ -135,7 +135,8 @@ class CatalogScheduleTest {
         }
         for (entry in fixtureCases) {
             val p = entry.getJSONObject("payload"); val op = p.getString("op")
-            val covered = op == "clockCheck" || op == "managedOutcome" || (op == "retryDelay" && p.optString("mode") == "cap") || (op == "approvalWait" && p.has("interval"))
+            val hostManagedOutcome = op == "managedOutcome" && !(p.getBoolean("hasApprovalRequired") && !p.getBoolean("failed"))
+            val covered = op == "clockCheck" || hostManagedOutcome || (op == "retryDelay" && p.optString("mode") == "cap") || (op == "approvalWait" && p.has("interval"))
             if (covered) assertTrue("Missed fixture case: ${entry.getString("name")}", canonicalKey(p) in hits)
         }
         assertFalse("Fixture must not be empty", hits.isEmpty())

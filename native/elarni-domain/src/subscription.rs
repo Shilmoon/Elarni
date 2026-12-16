@@ -862,13 +862,11 @@ pub enum AppleFailureKind {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppleScheduleState {
     pub next_refresh_at: f64,
-    #[serde(default)]
     pub retry_index: u32,
     #[serde(default)]
     pub retry_at: Option<f64>,
     #[serde(default)]
     pub error_category: Option<String>,
-    #[serde(default)]
     pub paused: bool,
 }
 
@@ -908,13 +906,10 @@ pub enum ManagedScheduleRequest {
         #[serde(default = "default_managed_interval")]
         interval: f64,
         failed: bool,
-        #[serde(default)]
         previous_failures: u32,
         #[serde(default)]
         existing_next_at: Option<f64>,
-        #[serde(default)]
         has_approval_required: bool,
-        #[serde(default)]
         preserve_existing_approval: bool,
     },
     #[serde(rename_all = "camelCase")]

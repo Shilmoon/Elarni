@@ -680,13 +680,19 @@ fn managed_refresh_schedule_rejects_invalid_positional_and_non_finite_payloads()
         json!({"op": "clockCheck", "now": "NaN", "longest": 100.0}),
         json!({"op": "interval", "seconds": 100.0}),
         json!({"op": "approvalWait", "now": 100.0, "interval": -1.0}),
-        json!({"op": "managedOutcome", "now": 100.0, "interval": -1.0, "failed": true}),
-        json!({"op": "appleStep", "action": {"due": null}, "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0}),
-        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": {"approval": null}}),
-        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0, "failureKind": "other"}),
-        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0, "category": "refresh"}),
-        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "extra": 1}, "now": 100.0, "interval": 3600.0}),
-        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": -10.0}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": -1.0, "failed": true, "previousFailures": 0, "hasApprovalRequired": false, "preserveExistingApproval": false}),
+        // Missing required scheduling state fields must never silently default.
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "hasApprovalRequired": false, "preserveExistingApproval": false}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "previousFailures": 3, "existingNextAt": 110.0, "preserveExistingApproval": true}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "previousFailures": 3, "existingNextAt": 110.0, "hasApprovalRequired": true}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": "other"}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 3}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": "other"}),
+        json!({"op": "appleStep", "action": {"due": null}, "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": {"approval": null}}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "failureKind": "other"}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh"}),
+        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false, "extra": 1}, "now": 100.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": -10.0}),
     ] {
         let (status, reply) = call("managedRefreshSchedule", payload.clone());
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
