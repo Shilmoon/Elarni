@@ -7735,7 +7735,8 @@ mod pr06_policy_budget_tests {
             true,
         );
 
-        // Required finalOutbounds overflow fails closed.
+        // Required finalOutbounds overflow fails closed across count-only helpers,
+        // materialized helpers, and materialized policy servers with the device ceiling (32 on iOS).
         let mut req_ob = PolicyBudgetRequest::new(DeviceClass::Ios, true);
         req_ob.base_outbounds = Some(u64::MAX);
         req_ob.helpers.push(BudgetHelper {
@@ -7744,6 +7745,57 @@ mod pr06_policy_budget_tests {
             ..BudgetHelper::default()
         });
         assert_rejected(&req_ob, BudgetDimension::FinalOutbounds, None, 32, true);
+
+        let mut req_ob_mat_helper = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_ob_mat_helper.base_outbounds = Some(u64::MAX);
+        req_ob_mat_helper.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            payload: Some(BudgetPayload::from_json(json!({"tag": "dns-h1"}))),
+            ..BudgetHelper::default()
+        });
+        assert_rejected(
+            &req_ob_mat_helper,
+            BudgetDimension::FinalOutbounds,
+            None,
+            32,
+            true,
+        );
+        // Verify identical device ceiling via live FFI too.
+        let (ffi_status, ffi_reply) = ffi_budget(json!({
+            "policyVersion": 1,
+            "deviceClass": "ios",
+            "policyActive": true,
+            "baseOutbounds": u64::MAX,
+            "helpers": [{
+                "kind": "dns",
+                "payload": {"kind": "json", "value": {"tag": "dns-h1"}}
+            }]
+        }));
+        assert_eq!(ffi_status, ELARNI_STATUS_OK);
+        assert_eq!(ffi_reply["admitted"], false);
+        assert_eq!(ffi_reply["code"], "policy_budget_exceeded");
+        assert_eq!(ffi_reply["rejected"]["dimension"], "finalOutbounds");
+        assert_eq!(ffi_reply["rejected"]["allowed"], 32);
+        assert_eq!(ffi_reply["rejected"]["overflow"], true);
+
+        let mut req_ob_mat_server = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_ob_mat_server.base_outbounds = Some(u64::MAX);
+        req_ob_mat_server
+            .policy_servers
+            .push(PolicyServerBudgetItem {
+                server: srv("s1", "n1"),
+                config: None,
+                physical_endpoints: 1,
+                outbounds: None,
+                compiled_outbound: Some(BudgetPayload::from_json(json!({"tag": "srv-1"}))),
+            });
+        assert_rejected(
+            &req_ob_mat_server,
+            BudgetDimension::FinalOutbounds,
+            None,
+            32,
+            true,
+        );
 
         // Required additionalPhysicalEndpoints overflow fails closed.
         let mut req_ep = PolicyBudgetRequest::new(DeviceClass::Cli, true);
@@ -8209,13 +8261,13 @@ mod pr06_policy_budget_tests {
             })
         );
 
-        // Nested JSON string (`JsonString` payload, e.g., an Xray JSON config embedded in a string):
-        // 600 KiB of `"` + `\` has raw len 614_400 (< 768 KiB) yet serializes as a JSON string to
-        // 1_228_802 bytes (> 768 KiB iOS inputBytes and > 1 MiB finalConfigBytes)!
-        let nested_quotes = "\"\\".repeat(300 * 1024);
-        assert_eq!(nested_quotes.len(), 600 * 1024);
+        // Nested JSON string (`JsonString` payload, e.g., an Xray JSON config object embedded as a
+        // string): ~600 KiB valid JSON object containing `\"` and `\\` has raw len < 768 KiB yet
+        // serializes as a JSON string to > 1 MiB (> 768 KiB iOS inputBytes)!
+        let nested_quotes = json!({"pad": "\"\\".repeat(150 * 1024)}).to_string();
         assert!(nested_quotes.len() < 768 * 1024);
-        let expected_escaped_len = (nested_quotes.len() * 2 + 2) as u64;
+        let expected_escaped_len = serde_json::to_vec(&nested_quotes).unwrap().len() as u64;
+        assert!(expected_escaped_len > 768 * 1024);
         assert_eq!(
             serialized_json_len(&nested_quotes).unwrap(),
             expected_escaped_len
@@ -9735,5 +9787,205 @@ mod pr06_policy_budget_tests {
                 allowed: 12,
             })
         );
+    }
+
+    #[test]
+    fn r2_opaque_config_state_rejects_ambiguous_zero_outbound_and_preserves_assembled_presence() {
+        // Direction A: An opaque MeasuredBytes baseConfig with 0 outbounds cannot prove whether
+        // `"outbounds"` already exists (+0) or must be created (+15 bytes). Adding a helper or
+        // optional Recovery outbound incrementally MUST fail closed as InvalidField("baseConfig")
+        // instead of undercounting by 15 bytes.
+        let dns_ob = json!({"tag": "dns", "protocol": "dns"});
+        assert_eq!(serde_json::to_vec(&dns_ob).unwrap().len(), 30);
+
+        let mut req_helper = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_helper.base_config = Some(BudgetPayload::measured(1_048_532));
+        req_helper.base_outbounds = Some(0);
+        req_helper.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            payload: Some(BudgetPayload::from_json(dns_ob.clone())),
+            ..Default::default()
+        });
+        assert_eq!(
+            evaluate_policy_budget(&req_helper),
+            Err(PolicyError::InvalidField("baseConfig"))
+        );
+
+        let (ffi_status, ffi_reply) = ffi_budget(json!({
+            "policyVersion": 1,
+            "deviceClass": "ios",
+            "policyActive": true,
+            "baseConfig": {"kind": "measuredBytes", "bytes": 1_048_532},
+            "baseOutbounds": 0,
+            "helpers": [{
+                "kind": "dns",
+                "payload": {"kind": "json", "value": dns_ob}
+            }]
+        }));
+        assert_eq!(ffi_status, ELARNI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(ffi_reply["code"], "policy_invalid");
+
+        // Same ambiguous opaque 0-outbound base fails closed for an optional Recovery candidate too.
+        let mut req_rec = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_rec.base_config = Some(BudgetPayload::measured(1_048_532));
+        req_rec.base_outbounds = Some(0);
+        req_rec
+            .recovery_candidates
+            .push(RecoveryCandidateBudgetInput {
+                id: Some("rec-0".into()),
+                outbound_payload: Some(BudgetPayload::from_json(dns_ob.clone())),
+                ..Default::default()
+            });
+        assert_eq!(
+            evaluate_policy_budget(&req_rec),
+            Err(PolicyError::InvalidField("baseConfig"))
+        );
+
+        // Direction B: An opaque `assembledConfig` with >= 1 outbound MUST preserve
+        // `has_outbounds_key = Some(true)` so a subsequent candidate inserting a 20-byte outbound
+        // charges only `1 + 20 = 21` bytes (not `34` bytes from creating `"outbounds":[...]`).
+        let ob_20 = json!({"tag": "bbbb", "x": 1});
+        assert_eq!(serde_json::to_vec(&ob_20).unwrap().len(), 20);
+        let mut req_assembled = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_assembled.base_outbounds = Some(0);
+        // Set candidate 0's opaque assembled size so candidate 1 fits at +21 bytes (exact cap)
+        // and would be wrongly excluded if it charged +34 bytes!
+        let cap = DeviceClass::Ios.policy_limits().final_config_bytes; // 1_048_576
+        req_assembled.recovery_candidates = vec![
+            RecoveryCandidateBudgetInput {
+                id: Some("c0".into()),
+                outbounds: Some(1),
+                assembled_config: Some(BudgetPayload::measured(cap - 21)),
+                ..Default::default()
+            },
+            RecoveryCandidateBudgetInput {
+                id: Some("c1".into()),
+                outbound_payload: Some(BudgetPayload::from_json(ob_20)),
+                ..Default::default()
+            },
+        ];
+        let resp = evaluate_policy_budget(&req_assembled).expect("valid assembled transition");
+        assert!(resp.admitted);
+        assert_eq!(resp.admitted_recovery_candidates, vec![0, 1]);
+        assert!(resp.left_out.is_empty());
+        assert_eq!(resp.counts.final_outbounds, 2);
+        assert_eq!(resp.counts.final_config_bytes, cap);
+
+        // And an opaque `assembledConfig` with 0 outbounds followed by an incremental outbound
+        // fails closed as InvalidField("assembledConfig") instead of panicking or undercounting.
+        let mut req_assembled_zero = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_assembled_zero.base_outbounds = Some(0);
+        req_assembled_zero.recovery_candidates = vec![
+            RecoveryCandidateBudgetInput {
+                id: Some("c0".into()),
+                outbounds: Some(0),
+                assembled_config: Some(BudgetPayload::measured(100)),
+                ..Default::default()
+            },
+            RecoveryCandidateBudgetInput {
+                id: Some("c1".into()),
+                outbound_payload: Some(BudgetPayload::from_json(dns_ob)),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            evaluate_policy_budget(&req_assembled_zero),
+            Err(PolicyError::InvalidField("assembledConfig"))
+        );
+    }
+
+    #[test]
+    fn r2_json_string_config_inputs_require_strict_json_objects() {
+        for bad_text in [
+            "[]",
+            "null",
+            "123",
+            "\"hello\"",
+            "{\"a\":1,\"a\":2}",
+            "{bad",
+        ] {
+            // 1. primaryConfig (Rust + FFI)
+            let mut req_primary = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+            req_primary.primary_config = Some(BudgetInput::owned(BudgetPayload::from_json_string(
+                bad_text,
+            )));
+            assert_eq!(
+                evaluate_policy_budget(&req_primary),
+                Err(PolicyError::InvalidField("payload")),
+                "primaryConfig accepted {bad_text}"
+            );
+
+            let (st_p, rep_p) = ffi_budget(json!({
+                "policyVersion": 1,
+                "deviceClass": "ios",
+                "policyActive": true,
+                "primaryConfig": {"payload": {"kind": "jsonString", "text": bad_text}}
+            }));
+            assert_eq!(st_p, ELARNI_STATUS_INVALID_ARGUMENT);
+            assert_eq!(rep_p["code"], "policy_invalid");
+
+            // 2. extraConfigs (Rust + FFI)
+            let mut req_extra = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+            req_extra
+                .extra_configs
+                .push(BudgetInput::owned(BudgetPayload::from_json_string(
+                    bad_text,
+                )));
+            assert_eq!(
+                evaluate_policy_budget(&req_extra),
+                Err(PolicyError::InvalidField("payload")),
+                "extraConfigs accepted {bad_text}"
+            );
+
+            let (st_e, rep_e) = ffi_budget(json!({
+                "policyVersion": 1,
+                "deviceClass": "ios",
+                "policyActive": true,
+                "extraConfigs": [{"payload": {"kind": "jsonString", "text": bad_text}}]
+            }));
+            assert_eq!(st_e, ELARNI_STATUS_INVALID_ARGUMENT);
+            assert_eq!(rep_e["code"], "policy_invalid");
+
+            // 3. Recovery configInput (Rust + FFI)
+            let mut req_rec = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+            req_rec
+                .recovery_candidates
+                .push(RecoveryCandidateBudgetInput {
+                    id: Some("c0".into()),
+                    config_input: Some(BudgetInput::owned(BudgetPayload::from_json_string(
+                        bad_text,
+                    ))),
+                    ..Default::default()
+                });
+            assert_eq!(
+                evaluate_policy_budget(&req_rec),
+                Err(PolicyError::InvalidField("payload")),
+                "recovery configInput accepted {bad_text}"
+            );
+
+            let (st_r, rep_r) = ffi_budget(json!({
+                "policyVersion": 1,
+                "deviceClass": "ios",
+                "policyActive": true,
+                "recoveryCandidates": [{
+                    "id": "c0",
+                    "configInput": {"payload": {"kind": "jsonString", "text": bad_text}}
+                }]
+            }));
+            assert_eq!(st_r, ELARNI_STATUS_INVALID_ARGUMENT);
+            assert_eq!(rep_r["code"], "policy_invalid");
+        }
+
+        // Valid JSON object encoded as JsonString still succeeds and charges exact escaped bytes.
+        let escaped_obj = r#"{"k":"a\"b\\c"}"#;
+        let expected_escaped_bytes = serde_json::to_vec(escaped_obj).unwrap().len() as u64;
+        assert!(expected_escaped_bytes > escaped_obj.len() as u64);
+        let mut ok_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        ok_req.primary_config = Some(BudgetInput::owned(BudgetPayload::from_json_string(
+            escaped_obj,
+        )));
+        let resp = evaluate_policy_budget(&ok_req).expect("valid JsonString object");
+        assert!(resp.admitted);
+        assert_eq!(resp.counts.input_bytes, expected_escaped_bytes);
     }
 }

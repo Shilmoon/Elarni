@@ -1642,17 +1642,39 @@ pub fn preflight_from_resolved_route_model_v2(
 /// Tracks the exact serialized JSON container state of an assembled Xray configuration so
 /// outbound, helper section, and `elarniRuleSets.sets` insertions account for every comma,
 /// colon, escaped key, and container wrapper byte.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct ConfigStructureState {
     has_root_keys: bool,
-    has_outbounds_key: bool,
+    /// `Some(true)` = confirmed `"outbounds"` array present; `Some(false)` = confirmed absent;
+    /// `None` = opaque config with 0 outbounds where `"outbounds"` key presence cannot be known.
+    has_outbounds_key: Option<bool>,
     outbounds_count: u64,
-    has_rule_sets_key: bool,
+    /// `Some(...)` = confirmed `"elarniRuleSets"` presence; `None` = opaque config (unknown).
+    has_rule_sets_key: Option<bool>,
     rule_sets_count: u64,
-    top_level_keys: BTreeSet<String>,
+    /// `Some(...)` = confirmed top-level keys; `None` = opaque config (unknown).
+    top_level_keys: Option<BTreeSet<String>>,
+    /// Field name blamed if an ambiguous incremental mutation is attempted on an opaque config.
+    opaque_field: &'static str,
 }
 
 impl ConfigStructureState {
+    fn from_empty_base(outbounds_count: u64) -> Self {
+        let mut top_level_keys = BTreeSet::new();
+        if outbounds_count > 0 {
+            top_level_keys.insert("outbounds".to_owned());
+        }
+        Self {
+            has_root_keys: outbounds_count > 0,
+            has_outbounds_key: Some(outbounds_count > 0),
+            outbounds_count,
+            has_rule_sets_key: Some(false),
+            rule_sets_count: 0,
+            top_level_keys: Some(top_level_keys),
+            opaque_field: "baseConfig",
+        }
+    }
+
     fn from_config_object(
         map: &Map<String, Value>,
         field: &'static str,
@@ -1687,24 +1709,30 @@ impl ConfigStructureState {
         };
         Ok(Self {
             has_root_keys: !map.is_empty(),
-            has_outbounds_key,
+            has_outbounds_key: Some(has_outbounds_key),
             outbounds_count,
-            has_rule_sets_key,
+            has_rule_sets_key: Some(has_rule_sets_key),
             rule_sets_count,
-            top_level_keys,
+            top_level_keys: Some(top_level_keys),
+            opaque_field: field,
         })
     }
 
-    fn assumed_opaque_config(outbounds_count: u64) -> Self {
-        let mut top_level_keys = BTreeSet::new();
-        top_level_keys.insert("outbounds".to_owned());
+    fn from_opaque_config(field: &'static str, outbounds_count: u64) -> Self {
         Self {
             has_root_keys: true,
-            has_outbounds_key: true,
+            // An opaque config with >= 1 outbound definitely contains `"outbounds":[...]`;
+            // with 0 outbounds we cannot know whether `"outbounds":[]` is present or absent.
+            has_outbounds_key: if outbounds_count > 0 {
+                Some(true)
+            } else {
+                None
+            },
             outbounds_count,
-            has_rule_sets_key: false,
+            has_rule_sets_key: None,
             rule_sets_count: 0,
-            top_level_keys,
+            top_level_keys: None,
+            opaque_field: field,
         }
     }
 
@@ -1715,7 +1743,13 @@ impl ConfigStructureState {
         added_outbounds: u64,
         is_array_payload: bool,
         allowed: u64,
+        max_outbounds: u64,
     ) -> Result<u64, BudgetError> {
+        let Some(has_outbounds_key) = self.has_outbounds_key else {
+            return Err(BudgetError::Policy(PolicyError::InvalidField(
+                self.opaque_field,
+            )));
+        };
         let dim = BudgetDimension::FinalConfigBytes;
         let root_open = if current_bytes == 0 && !self.has_root_keys {
             EMPTY_OBJECT_BYTES
@@ -1724,7 +1758,7 @@ impl ConfigStructureState {
         };
         let delta = if is_array_payload {
             let inner = payload_bytes.saturating_sub(2);
-            if self.has_outbounds_key {
+            if has_outbounds_key {
                 let sep = u64::from(self.outbounds_count > 0);
                 let overhead = checked_add_budget(root_open, sep, dim, allowed)?;
                 checked_add_budget(overhead, inner, dim, allowed)?
@@ -1738,7 +1772,7 @@ impl ConfigStructureState {
                 )?;
                 checked_add_budget(overhead, payload_bytes, dim, allowed)?
             }
-        } else if self.has_outbounds_key {
+        } else if has_outbounds_key {
             let commas = if self.outbounds_count > 0 {
                 added_outbounds
             } else {
@@ -1763,11 +1797,13 @@ impl ConfigStructureState {
             self.outbounds_count,
             added_outbounds,
             BudgetDimension::FinalOutbounds,
-            u64::MAX,
+            max_outbounds,
         )?;
         self.has_root_keys = true;
-        self.has_outbounds_key = true;
-        self.top_level_keys.insert("outbounds".to_owned());
+        self.has_outbounds_key = Some(true);
+        if let Some(keys) = self.top_level_keys.as_mut() {
+            keys.insert("outbounds".to_owned());
+        }
         Ok(next_bytes)
     }
 
@@ -1777,13 +1813,18 @@ impl ConfigStructureState {
         rs_bytes: u64,
         allowed: u64,
     ) -> Result<u64, BudgetError> {
+        let Some(has_rule_sets_key) = self.has_rule_sets_key else {
+            return Err(BudgetError::Policy(PolicyError::InvalidField(
+                self.opaque_field,
+            )));
+        };
         let dim = BudgetDimension::FinalConfigBytes;
         let root_open = if current_bytes == 0 && !self.has_root_keys {
             EMPTY_OBJECT_BYTES
         } else {
             0
         };
-        let overhead = if self.has_rule_sets_key {
+        let overhead = if has_rule_sets_key {
             checked_add_budget(root_open, u64::from(self.rule_sets_count > 0), dim, allowed)?
         } else {
             checked_add_budget(
@@ -1802,9 +1843,10 @@ impl ConfigStructureState {
             u64::MAX,
         )?;
         self.has_root_keys = true;
-        self.has_rule_sets_key = true;
-        self.top_level_keys
-            .insert(crate::rule_sets::RULE_SETS_KEY.to_owned());
+        self.has_rule_sets_key = Some(true);
+        if let Some(keys) = self.top_level_keys.as_mut() {
+            keys.insert(crate::rule_sets::RULE_SETS_KEY.to_owned());
+        }
         Ok(next_bytes)
     }
 
@@ -1815,11 +1857,16 @@ impl ConfigStructureState {
         section_bytes: u64,
         allowed: u64,
     ) -> Result<u64, BudgetError> {
+        let Some(top_level_keys) = self.top_level_keys.as_mut() else {
+            return Err(BudgetError::Policy(PolicyError::InvalidField(
+                self.opaque_field,
+            )));
+        };
         if section_key.is_empty()
             || section_key.len() > MAX_POLICY_MATCHER_BYTES
             || section_key == "outbounds"
             || section_key == crate::rule_sets::RULE_SETS_KEY
-            || self.top_level_keys.contains(section_key)
+            || top_level_keys.contains(section_key)
         {
             return Err(BudgetError::Policy(PolicyError::InvalidField("sectionKey")));
         }
@@ -1840,7 +1887,7 @@ impl ConfigStructureState {
         let delta = checked_add_budget(prefix, section_bytes, dim, allowed)?;
         let next_bytes = checked_add_budget(current_bytes, delta, dim, allowed)?;
         self.has_root_keys = true;
-        self.top_level_keys.insert(section_key.to_owned());
+        top_level_keys.insert(section_key.to_owned());
         Ok(next_bytes)
     }
 
@@ -1876,6 +1923,12 @@ fn measure_input_item(
             Ok((bytes, Some(digest)))
         }
         BudgetPayload::JsonString { text } => {
+            if require_json_object {
+                let parsed = parse_json_string_strict(text, "payload")?;
+                if !parsed.is_object() {
+                    return Err(PolicyError::InvalidField("payload"));
+                }
+            }
             let (bytes, digest) =
                 serialized_json_len_and_digest(text, b'S', BudgetDimension::InputBytes, input_cap)
                     .map_err(budget_to_policy_for_validation)?;
@@ -1972,7 +2025,7 @@ fn inspect_config_payload(
             Ok((
                 *bytes,
                 count,
-                ConfigStructureState::assumed_opaque_config(count),
+                ConfigStructureState::from_opaque_config(config_field, count),
             ))
         }
     }
@@ -2267,10 +2320,7 @@ pub fn evaluate_policy_budget(
         )?,
         None => {
             let base_ob = request.base_outbounds.unwrap_or(0);
-            let state = ConfigStructureState {
-                outbounds_count: base_ob,
-                ..ConfigStructureState::default()
-            };
+            let state = ConfigStructureState::from_empty_base(base_ob);
             (0, base_ob, state)
         }
     };
@@ -2289,6 +2339,7 @@ pub fn evaluate_policy_budget(
                 ob_count,
                 is_array,
                 limits.final_config_bytes,
+                limits.final_outbounds,
             ) {
                 Ok(next) => final_config_bytes = next,
                 Err(BudgetError::Policy(err)) => return Err(err),
@@ -2364,6 +2415,7 @@ pub fn evaluate_policy_budget(
                     ob_count,
                     is_array,
                     limits.final_config_bytes,
+                    limits.final_outbounds,
                 ) {
                     Ok(next) => final_config_bytes = next,
                     Err(BudgetError::Policy(err)) => return Err(err),
@@ -2504,6 +2556,14 @@ pub fn evaluate_policy_budget(
                 outbound_delta: cand.outbounds.unwrap_or(0),
             }
         };
+        if let CandidateConfigPlan::Incremental { outbound_part, .. } = &config_plan {
+            if outbound_part.is_some() && next_config_state.has_outbounds_key.is_none() {
+                return Err(PolicyError::InvalidField(next_config_state.opaque_field));
+            }
+            if rule_set_bytes.is_some() && next_config_state.has_rule_sets_key.is_none() {
+                return Err(PolicyError::InvalidField(next_config_state.opaque_field));
+            }
+        }
 
         // Transactional candidate input verification & charging against `next_storage`:
         // structural/digest conflicts against required or previously admitted inputs fail closed
@@ -2675,7 +2735,10 @@ pub fn evaluate_policy_budget(
                     )
                     .map_err(|e| e.to_violation().unwrap())?;
                     next_counts.final_config_bytes = bytes;
-                    next_config_state.outbounds_count = next_counts.final_outbounds;
+                    next_config_state = ConfigStructureState::from_opaque_config(
+                        "assembledConfig",
+                        next_counts.final_outbounds,
+                    );
                 }
                 CandidateConfigPlan::Incremental {
                     outbound_part,
@@ -2696,6 +2759,7 @@ pub fn evaluate_policy_budget(
                                 ob_count,
                                 is_array,
                                 limits.final_config_bytes,
+                                limits.final_outbounds,
                             )
                             .map_err(|e| e.to_violation().unwrap())?;
                     }
