@@ -532,4 +532,44 @@ class RepositoryTest {
             }
         }
     }
+
+    @Test fun refreshPolicyLossesPreserveLiveTunnelAndF7RefusalsWriteZeroFailureRecords() {
+        // Live VPN tunnel stays intact when a refresh introduces policy losses, without even probing compileBlocked.
+        assertTrue(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = true, hasSelection = false, policyLosses = true) {
+            error("policyLosses must preserve live tunnel immediately")
+        })
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = true, refresh = false, hasSelection = true, policyLosses = true) { false })
+        assertFalse(Repository.keepsTunnelOnRefresh(wasRunning = false, refresh = true, hasSelection = true, policyLosses = true) { false })
+
+        // annotateRefresh reports policyLosses and policyRepair counts when a refresh introduces unavailable/pending targets.
+        val healthyPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("example.com")),
+                "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "s1", "nodeId" to "n1"))),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        val degradedPolicy = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("example.com")),
+                "target" to obj("kind" to "unavailable", "reason" to "missing")),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        val before = Catalog(obj("version" to 2, "revision" to 1L, "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to healthyPolicy)))))
+        val after = Catalog(obj("version" to 2, "revision" to 2L, "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to degradedPolicy)))))
+        val annotated = Repository.annotateRefresh(obj("saved" to true), before, after)
+        assertTrue(annotated.optBoolean("policyLosses"))
+        assertEquals(1, annotated.getJSONObject("policyRepair").getInt("unavailableRules"))
+        // Subsequent refresh with no NEW losses does not flag policyLosses again.
+        assertFalse(Repository.annotateRefresh(obj("saved" to true), after, after).optBoolean("policyLosses"))
+
+        // F7 refusals must NOT trigger recordingFailure writes; ordinary network failures still record retries.
+        val f7Error = AppFailure("unsupported_profile", PolicyRouting.PolicyGroupImportRefusedException("automatic_group_disabled:url-test"))
+        assertFalse(Repository.shouldRecordRefreshFailure(f7Error, f7Error.code))
+        assertFalse(Repository.shouldRecordRefreshFailure(AppFailure(PolicyRouting.ERR_STRATEGY_UNSUPPORTED), PolicyRouting.ERR_STRATEGY_UNSUPPORTED))
+        assertFalse(Repository.shouldRecordRefreshFailure(AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED), PolicyRouting.ERR_RUNTIME_UNSUPPORTED))
+        assertFalse(Repository.shouldRecordRefreshFailure(AppFailure("fetch_cancelled"), "fetch_cancelled"))
+        assertTrue(Repository.shouldRecordRefreshFailure(AppFailure("fetch_failed"), "fetch_failed"))
+    }
 }

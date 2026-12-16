@@ -244,10 +244,40 @@ class Automation(saved: JSONObject) {
         }
         /** The links a routing profile takes its geofiles from; a server without a profile that is on has none. */
         fun geofileLinks(route: JSONObject?) = listOf("Geoipurl", "Geositeurl").map { route?.mapObject("profile")?.string(it).orEmpty() }
+        /** Visible `xrayProfile` servers referenced directly by [route]'s local policy or via reachable [policyGroups] across all subscriptions. */
+        fun policyReferencedServers(route: JSONObject, sources: List<JSONObject>, policyGroups: List<JSONObject>): List<JSONObject> {
+            val policy = route.optJSONObject("policy") ?: return emptyList()
+            val groupsById = policyGroups.associateBy { it.string("id") }
+            val refs = LinkedHashSet<Pair<String, String>>()
+            policy.objects("rules").forEach { rule ->
+                val target = rule.optJSONObject("target") ?: return@forEach
+                when (target.string("kind")) {
+                    "server" -> target.optJSONObject("server")?.let { s ->
+                        val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                        if (sid.isNotEmpty() && nid.isNotEmpty()) refs.add(sid to nid)
+                    }
+                    "group" -> groupsById[target.string("groupId")]?.objects("members")?.forEach { m ->
+                        m.optJSONObject("server")?.let { s ->
+                            val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                            if (sid.isNotEmpty() && nid.isNotEmpty()) refs.add(sid to nid)
+                        }
+                    }
+                }
+            }
+            if (refs.isEmpty()) return emptyList()
+            val byRef = HashMap<Pair<String, String>, JSONObject>()
+            sources.forEach { source ->
+                val sid = source.string("id")
+                source.objects("nodes").forEach { node ->
+                    if (node.string("format") == "xrayProfile") byRef[sid to node.string("id")] = node
+                }
+            }
+            return refs.mapNotNull(byRef::get)
+        }
         /** The lists of the geofiles that a routing profile ([route]) and the [servers] under it name, as their rules write
-         *  them: first the ones its Proxy rules and its servers need, then the ones Direct and Block rules and domestic DNS
+         *  them: first the ones its Proxy/policy rules and its servers need, then the ones Direct and Block rules and domestic DNS
          *  domains name, which the files may lack and the core then reads as empty ones. */
-        fun geodataNames(route: JSONObject, servers: List<JSONObject>): Pair<Set<String>, Set<String>> {
+        fun geodataNames(route: JSONObject, servers: List<JSONObject>, extraPolicyServers: List<JSONObject> = emptyList()): Pair<Set<String>, Set<String>> {
             val needed = mutableSetOf<String>(); val skipped = mutableSetOf<String>()
             fun collect(value: Any?, into: MutableSet<String> = needed) {
                 when (value) {
@@ -273,8 +303,21 @@ class Automation(saved: JSONObject) {
                     else -> collect(model.get(key))
                 }
             }
-            // The servers' own configurations; compiling them would also add this route's rules, Direct and Block ones included.
+            // Custom policy rules targeting servers/groups/proxy/unavailable (and any negated selector) require their geodata lists.
+            route.optJSONObject("policy")?.objects("rules")?.forEach { rule ->
+                if (rule.string("kind") != "custom") return@forEach
+                val targetKind = rule.optJSONObject("target")?.string("kind").orEmpty()
+                val allowSkip = targetKind in setOf("direct", "block")
+                for (key in listOf("domains", "ips")) {
+                    rule.strings(key).forEach { sel ->
+                        val negated = sel.startsWith("!") || sel.substringAfter(':', "").startsWith("!")
+                        collect(sel, if (allowSkip && !negated) skipped else needed)
+                    }
+                }
+            }
+            // The servers' own configurations (and cross-source policy target servers); compiling them would also add this route's rules.
             servers.forEach { collect(it.opt("config")) }
+            extraPolicyServers.forEach { collect(it.opt("config")) }
             return needed to skipped
         }
         /** The list of a geofile that a rule's [selector] names, as the files' preparation reports one it left empty
@@ -296,15 +339,18 @@ class Automation(saved: JSONObject) {
          *  in the files. None of them is needed here, and each is asked for by its name alone: the preparation refuses files
          *  that lack a list a rule negates, and this profile's must not fail for another's rule. The profile whose rule it is
          *  fails its own, and its servers then do not stand in. */
-        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Pair<Set<String>, Set<String>> {
+        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
+            policyGroups: List<JSONObject> = emptyList()): Pair<Set<String>, Set<String>> {
             val route = routes.first { it.string("id") == id }
             val enabled = route.optBoolean("enabled", true)
             // A profile that is off is nobody's: its servers run without it.
-            val (needed, skipped) = geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList())
+            val (needed, skipped) = geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList(),
+                if (enabled) policyReferencedServers(route, sources, policyGroups) else emptyList())
             val optional = skipped.toMutableSet()
             if (enabled) routes.forEach { other ->
                 if (!other.optBoolean("enabled", true) || other.string("id") == id || geofileLinks(other) != geofileLinks(route)) return@forEach
-                val (theirs, missing) = geodataNames(other, serversUnder(sources, assignments, other.string("id")))
+                val (theirs, missing) = geodataNames(other, serversUnder(sources, assignments, other.string("id")),
+                    policyReferencedServers(other, sources, policyGroups))
                 (theirs + missing).forEach { optional.add(geodataList(it) ?: it) }
             }
             return needed to optional
@@ -316,11 +362,16 @@ class Automation(saved: JSONObject) {
         /** Whether the reduced files routing profile [id] has were made for other lists than it is reduced to now
          *  ([assetSelectors]): another profile over the same links came, went or names other lists. A start reduces them
          *  again, from the download it has. Files from before the lists were kept with them were made for the profile's own. */
-        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Boolean {
+        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
+            policyGroups: List<JSONObject> = emptyList()): Boolean {
             val route = routes.first { it.string("id") == id }
             if (geofileLinks(route).all(String::isEmpty)) return false
-            val made = route.string("assetLists").ifEmpty { assetLists(geodataNames(route, if (route.optBoolean("enabled", true)) serversUnder(sources, assignments, id) else emptyList())) }
-            return made != assetLists(assetSelectors(sources, routes, assignments, id))
+            val enabled = route.optBoolean("enabled", true)
+            val made = route.string("assetLists").ifEmpty {
+                assetLists(geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList(),
+                    if (enabled) policyReferencedServers(route, sources, policyGroups) else emptyList()))
+            }
+            return made != assetLists(assetSelectors(sources, routes, assignments, id, policyGroups))
         }
         /** The most those servers may weigh together, as the compiler's request writes them ([coreCandidates]). A routing
          *  profile with managed lists is megabytes, and the request writes it again for each server under it; the compiler
@@ -415,13 +466,37 @@ class Automation(saved: JSONObject) {
          *  its rules read the lists of the files the core holds. A tunnel whose catalog gives another value starts again. A
          *  config a refresh brought does not change it ([coreServersChanged] says when one does); empty for a server that is
          *  gone, which that also says. */
-        fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>): String {
+        fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>,
+            policyGroups: List<JSONObject> = emptyList()): String {
             val members = try { coreMembers(sources, routes, assignments, settings, started, running) } catch (_: AppFailure) { return "" }
             // A route model may be megabytes: each is written once, whichever of the servers run under it.
             val models = JSONObject()
-            members.forEach { member -> member.route?.let { models.put(it.string("id"), it.opt("routeModel")) } }
-            return Catalog.canonical(obj("routes" to models, "servers" to JSONArray(running.zip(members).map { (id, member) ->
-                obj("id" to id, "route" to member.route?.string("id").orEmpty(), "preferredIp" to member.preference.orEmpty(), "sameGeofiles" to member.sameGeofiles) })))
+            val policies = JSONObject(); val listRevs = JSONObject(); val policyTargets = JSONObject()
+            val referencedGroupIds = LinkedHashSet<String>()
+            members.forEach { member ->
+                member.route?.let { route ->
+                    val rid = route.string("id")
+                    models.put(rid, route.opt("routeModel"))
+                    route.optJSONObject("listRevisions")?.takeIf { it.length() > 0 }?.let { listRevs.put(rid, it) }
+                    route.optJSONObject("policy")?.let { pol ->
+                        policies.put(rid, pol)
+                        pol.objects("rules").forEach { r ->
+                            r.optJSONObject("target")?.takeIf { it.string("kind") == "group" }?.let { referencedGroupIds.add(it.string("groupId")) }
+                        }
+                        policyReferencedServers(route, sources, policyGroups).forEach { srv ->
+                            val sid = srv.string("id")
+                            policyTargets.put(sid, obj("rev" to srv.string("configurationRevision", sid), "ip" to srv.string("ipPreference")))
+                        }
+                    }
+                }
+            }
+            val payload = obj("routes" to models, "servers" to JSONArray(running.zip(members).map { (id, member) ->
+                obj("id" to id, "route" to member.route?.string("id").orEmpty(), "preferredIp" to member.preference.orEmpty(), "sameGeofiles" to member.sameGeofiles) }))
+            if (policies.length() > 0) payload.put("policies", policies)
+            if (listRevs.length() > 0) payload.put("listRevisions", listRevs)
+            if (referencedGroupIds.isNotEmpty()) payload.put("policyGroups", JSONArray(policyGroups.filter { it.string("id") in referencedGroupIds }))
+            if (policyTargets.length() > 0) payload.put("policyTargets", policyTargets)
+            return Catalog.canonical(payload)
         }
         /** Whether a tunnel whose core changes between the servers [running] ([CorePlan.nodes]) starts again under [config]
          *  with [selected] in use: the core keeps the servers it was started with, so one that recovery may no longer use, that
