@@ -77,6 +77,7 @@ func Invoke(requestJSON string) (response string) {
 		return encodeInvokeResponse(nil, err)
 	}
 	if isStrictPolicyMethod(request.Method) ||
+		request.Method == LibXrayMethodImportClientProfiles ||
 		(request.Method == LibXrayMethodRunXrayFromJson && payloadHasPolicyManifestKey(request.Payload)) {
 		return encodeInvokeResponse(nil, errInvalidPolicyEnvelope)
 	}
@@ -919,6 +920,8 @@ func decodeInvokeMethodSpan(valSlice []byte) (LibXrayMethod, bool) {
 		return LibXrayMethodReleaseProbeStart, true
 	case bytes.Equal(valSlice, []byte(`"runXrayFromJson"`)):
 		return LibXrayMethodRunXrayFromJson, true
+	case bytes.Equal(valSlice, []byte(`"importClientProfiles"`)):
+		return LibXrayMethodImportClientProfiles, true
 	case bytes.IndexByte(valSlice, '\\') >= 0:
 		var s string
 		if err := json.Unmarshal(valSlice, &s); err != nil {
@@ -1009,12 +1012,14 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 	var (
 		seenAPIVersion, seenMethod, seenPayload bool
 		hasExactAPIVersion, apiVersionIsOne     bool
+		apiVersionSpan                          []byte
 		hasExactMethod                          bool
 		method                                  LibXrayMethod
 		payloadSlice                            json.RawMessage
 		sawPolicyMethod                         bool
 		sawRunXray                              bool
 		sawPolicyManifest                       bool
+		sawImportClientProfiles                 bool
 		strictErr                               error
 	)
 	recordStrict := func(err error) {
@@ -1025,6 +1030,9 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 	syntaxFail := func() (LibXrayInvokeRequest, bool, error) {
 		if sawPolicyMethod || (sawRunXray && sawPolicyManifest) {
 			return LibXrayInvokeRequest{}, true, errInvalidPolicyEnvelope
+		}
+		if sawImportClientProfiles {
+			return LibXrayInvokeRequest{}, true, errors.New("invalid client import payload")
 		}
 		return LibXrayInvokeRequest{}, false, nil
 	}
@@ -1108,6 +1116,7 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 		case "apiversion":
 			if key == "apiVersion" {
 				hasExactAPIVersion = true
+				apiVersionSpan = valSlice
 				apiVersionIsOne = bytes.Equal(valSlice, []byte("1"))
 			}
 		case "method":
@@ -1116,6 +1125,8 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 					sawPolicyMethod = true
 				} else if m == LibXrayMethodRunXrayFromJson {
 					sawRunXray = true
+				} else if m == LibXrayMethodImportClientProfiles {
+					sawImportClientProfiles = true
 				}
 				if key == "method" {
 					hasExactMethod = true
@@ -1148,8 +1159,29 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 		return syntaxFail()
 	}
 
-	if !sawPolicyMethod && !(sawRunXray && sawPolicyManifest) {
+	if !sawPolicyMethod && !(sawRunXray && sawPolicyManifest) && !sawImportClientProfiles {
 		return LibXrayInvokeRequest{}, false, nil
+	}
+	if sawImportClientProfiles && !sawPolicyMethod && !(sawRunXray && sawPolicyManifest) {
+		if strictErr != nil || !hasExactMethod {
+			return LibXrayInvokeRequest{}, true, errors.New("invalid client import payload")
+		}
+		apiVersion := 0
+		if hasExactAPIVersion {
+			v, ok := parseStrictIntToken(string(apiVersionSpan))
+			if !ok {
+				return LibXrayInvokeRequest{}, true, errors.New("invalid client import payload")
+			}
+			if v != 0 && v != 1 {
+				return LibXrayInvokeRequest{}, true, errors.New("unsupported apiVersion")
+			}
+			apiVersion = int(v)
+		}
+		return LibXrayInvokeRequest{
+			APIVersion: apiVersion,
+			Method:     method,
+			Payload:    payloadSlice,
+		}, true, nil
 	}
 	if strictErr != nil {
 		return LibXrayInvokeRequest{}, true, strictErr

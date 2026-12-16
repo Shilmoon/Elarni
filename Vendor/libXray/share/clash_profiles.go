@@ -98,10 +98,13 @@ func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*Cli
 	var skipped skippedMembers
 	dropped := map[string]bool{}
 	for _, node := range source.Proxies {
-		var rawFields map[string]any
-		_ = node.Decode(&rawFields)
-		if rawName, _ := rawFields["name"].(string); isReservedClashTag(rawName) {
-			return nil, fmt.Errorf("reserved Clash proxy name %q", rawName)
+		var rawMeta struct {
+			Name string `yaml:"name"`
+			Type string `yaml:"type"`
+		}
+		_ = node.Decode(&rawMeta)
+		if isReservedClashTag(rawMeta.Name) {
+			return nil, fmt.Errorf("reserved Clash proxy name")
 		}
 		outbound, err := clashClientOutbound(node)
 		if err == nil {
@@ -112,11 +115,9 @@ func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*Cli
 			}
 		}
 		if err != nil {
-			name, _ := rawFields["name"].(string)
-			kind, _ := rawFields["type"].(string)
-			skipped.add(name, kind, "clash", err)
-			if name != "" {
-				dropped[name] = true
+			skipped.add(rawMeta.Name, rawMeta.Type, "clash", err)
+			if rawMeta.Name != "" {
+				dropped[rawMeta.Name] = true
 			}
 			continue
 		}
@@ -182,6 +183,15 @@ func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*Cli
 		return nil, err
 	}
 	prePruneResolvesDirect := resolveClashSelectDirectTargets(sourceGroups, groupByName)
+	hasExplicitGlobal := slices.ContainsFunc(sourceGroups, func(group clashGroup) bool { return group.Name == "GLOBAL" })
+	prePruneGlobalDirect := false
+	if global {
+		if hasExplicitGlobal {
+			prePruneGlobalDirect = prePruneResolvesDirect["GLOBAL"]
+		} else if len(sourceGroups) > 0 {
+			prePruneGlobalDirect = prePruneResolvesDirect[sourceGroups[0].Name]
+		}
+	}
 
 	groups := pruneClashGroups(sourceGroups, dropped, names)
 	groupOptions := make(map[string][]string, len(groups))
@@ -220,27 +230,38 @@ func importClashProfilesWithOptions(text string, opts ClientImportOptions) (*Cli
 		}
 	}
 	globalGroup := "GLOBAL"
-	if global && !slices.ContainsFunc(groups, func(group clashGroup) bool { return group.Name == globalGroup }) {
-		// A file without a GLOBAL group gets the one mihomo builds: every proxy, every group and DIRECT.
-		// mihomo's starts on DIRECT, which a client that cannot store a choice before the import would
-		// keep; this one starts on the file's first group, or on its first proxy when it has none.
-		for names[globalGroup] {
-			globalGroup += "_" // a proxy by that name
+	if global {
+		if hasExplicitGlobal {
+			// An explicit GLOBAL group emptied by pruning must fail instead of synthesizing a
+			// replacement that could silently route catch-all traffic to DIRECT or another group.
+			if !slices.ContainsFunc(groups, func(group clashGroup) bool { return group.Name == globalGroup }) {
+				return nil, fmt.Errorf("Clash GLOBAL group refers to skipped proxies")
+			}
+		} else {
+			// A file without a GLOBAL group gets the one mihomo builds: every proxy, every group and DIRECT.
+			// mihomo's starts on DIRECT, which a client that cannot store a choice before the import would
+			// keep; this one starts on the file's first group, or on its first proxy when it has none.
+			for names[globalGroup] {
+				globalGroup += "_" // a proxy by that name
+			}
+			options := make([]string, 0, len(groups)+len(outbounds)+1)
+			for _, group := range groups {
+				options = append(options, group.Name)
+			}
+			for _, outbound := range outbounds[:len(outbounds)-len(groups)] {
+				options = append(options, outbound["tag"].(string))
+			}
+			options = append(options, "DIRECT")
+			if len(options) > maxClashGroupOptions {
+				return nil, fmt.Errorf("invalid Clash group")
+			}
+			if (options[0] == "DIRECT" || postResolvesDirect[options[0]]) && !prePruneGlobalDirect {
+				return nil, fmt.Errorf("Clash group pruning cannot fall back to DIRECT")
+			}
+			groups = append([]clashGroup{{Name: globalGroup, Type: "select", Options: options, Selected: options[0]}}, groups...)
+			names[globalGroup] = true
+			outbounds = append(outbounds, map[string]any{"tag": globalGroup, "protocol": "blackhole", "settings": map[string]any{}})
 		}
-		options := make([]string, 0, len(groups)+len(outbounds)+1)
-		for _, group := range groups {
-			options = append(options, group.Name)
-		}
-		for _, outbound := range outbounds[:len(outbounds)-len(groups)] {
-			options = append(options, outbound["tag"].(string))
-		}
-		options = append(options, "DIRECT")
-		if len(options) > maxClashGroupOptions {
-			return nil, fmt.Errorf("invalid Clash group")
-		}
-		groups = append([]clashGroup{{Name: globalGroup, Type: "select", Options: options, Selected: options[0]}}, groups...)
-		names[globalGroup] = true
-		outbounds = append(outbounds, map[string]any{"tag": globalGroup, "protocol": "blackhole", "settings": map[string]any{}})
 	}
 	outbounds = append(outbounds, map[string]any{"tag": "DIRECT", "protocol": "freedom", "settings": map[string]any{}},
 		map[string]any{"tag": "REJECT", "protocol": "blackhole", "settings": map[string]any{}},
@@ -383,6 +404,21 @@ func parseStrictClashYAMLInt(node *yaml.Node) (int, bool) {
 	return int(val), true
 }
 
+// decodeClashYAMLScalarString decodes a non-null YAML scalar (including unquoted numbers,
+// timestamps, and booleans like 123, 2025-01-01, true) to its string representation as yaml.v3
+// does for Go string struct fields, while rejecting sequences, mappings, and explicit nulls.
+func decodeClashYAMLScalarString(node *yaml.Node) (string, bool) {
+	node = derefClashYAMLNode(node)
+	if node == nil || node.Kind != yaml.ScalarNode || node.Tag == "!!null" {
+		return "", false
+	}
+	var s string
+	if err := node.Decode(&s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
 func parseClashProxyGroups(node yaml.Node, opts ClientImportOptions) ([]clashGroup, bool, error) {
 	seq := derefClashYAMLNode(&node)
 	if seq == nil || (seq.Kind == yaml.ScalarNode && seq.Tag == "!!null") {
@@ -410,19 +446,20 @@ func parseClashProxyGroups(node yaml.Node, opts ClientImportOptions) ([]clashGro
 			}
 			if opts.PolicyGroupImportVersion == PolicyGroupImportDisabled {
 				if key != "name" && key != "type" && key != "proxies" && key != "selected" {
-					return nil, false, fmt.Errorf("unsupported Clash group field %s", key)
+					return nil, false, fmt.Errorf("unsupported Clash group field")
 				}
 			} else {
 				switch key {
 				case "name", "type", "proxies", "selected", "interval", "tolerance", "url":
 				default:
-					return nil, false, fmt.Errorf("unsupported Clash group field %s", key)
+					return nil, false, fmt.Errorf("unsupported Clash group field")
 				}
 			}
 			fields[key] = derefClashYAMLNode(entry.Content[i+1])
 		}
 		nameNode, ok := fields["name"]
-		if !ok || nameNode == nil || nameNode.Kind != yaml.ScalarNode || nameNode.Tag != "!!str" || nameNode.Value == "" {
+		name, nameOK := decodeClashYAMLScalarString(nameNode)
+		if !ok || !nameOK || name == "" {
 			return nil, false, fmt.Errorf("invalid Clash group")
 		}
 		typeNode, ok := fields["type"]
@@ -436,36 +473,41 @@ func parseClashProxyGroups(node yaml.Node, opts ClientImportOptions) ([]clashGro
 		}
 		options := make([]string, 0, len(proxiesNode.Content))
 		for _, item := range proxiesNode.Content {
-			opt := derefClashYAMLNode(item)
-			if opt == nil || opt.Kind != yaml.ScalarNode || opt.Tag != "!!str" || opt.Value == "" {
+			opt, optOK := decodeClashYAMLScalarString(item)
+			if !optOK || opt == "" {
 				return nil, false, fmt.Errorf("invalid Clash group")
 			}
-			options = append(options, opt.Value)
+			options = append(options, opt)
 		}
 		group := clashGroup{
-			Name:    nameNode.Value,
+			Name:    name,
 			Type:    typeNode.Value,
 			Options: options,
 		}
 		if opts.PolicyGroupImportVersion == PolicyGroupImportDisabled {
 			if group.Type != "select" {
-				return nil, false, fmt.Errorf("unsupported Clash group type %s", group.Type)
+				return nil, false, fmt.Errorf("unsupported Clash group type")
 			}
 		} else {
 			switch group.Type {
 			case "select", "fallback", "url-test":
 			default:
-				return nil, false, fmt.Errorf("unsupported Clash group type %s", group.Type)
+				return nil, false, fmt.Errorf("unsupported Clash group type")
 			}
 		}
 		if selectedNode, hasSelected := fields["selected"]; hasSelected {
 			if group.Type != "select" {
 				return nil, false, fmt.Errorf("Clash automatic group does not support selected")
 			}
-			if selectedNode == nil || selectedNode.Kind != yaml.ScalarNode || selectedNode.Tag != "!!str" {
-				return nil, false, fmt.Errorf("invalid Clash group")
+			if selectedNode != nil && selectedNode.Kind == yaml.ScalarNode && selectedNode.Tag == "!!null" {
+				group.Selected = ""
+			} else {
+				sel, selOK := decodeClashYAMLScalarString(selectedNode)
+				if !selOK {
+					return nil, false, fmt.Errorf("invalid Clash group")
+				}
+				group.Selected = sel
 			}
-			group.Selected = selectedNode.Value
 		}
 		if intervalNode, hasInterval := fields["interval"]; hasInterval {
 			if group.Type == "select" {

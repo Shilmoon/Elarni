@@ -522,12 +522,13 @@ func importClientProfilesWithOptions(text string, opts ClientImportOptions) (*Cl
 			if name == "" {
 				_ = json.Unmarshal(root["name"], &name)
 			}
+			hasPolicyGroupInput := rawJSONMentionsElarniGroupsOrCapabilities(raw)
 			if _, ok := root["protocol"]; ok {
 				raw, _ = json.Marshal(map[string]any{"outbounds": []json.RawMessage{raw}})
 			}
 			notice, err := checkClientProfileWithOptions(raw, opts)
 			if err != nil {
-				if errors.Is(err, ErrInvalidElarniGroups) || errors.Is(err, ErrUnsupportedPolicyGroupImport) {
+				if errors.Is(err, ErrInvalidElarniGroups) || errors.Is(err, ErrUnsupportedPolicyGroupImport) || hasPolicyGroupInput {
 					return nil, err
 				}
 				unencrypted := errors.Is(err, ErrUnencryptedServer)
@@ -700,6 +701,9 @@ func validateImportClientPolicyWithOptions(raw []byte, opts ClientImportOptions)
 	}
 	value, err := DecodeStrictJSONNumbers(raw)
 	if err != nil {
+		if rawJSONMentionsElarniGroupsOrCapabilities(raw) {
+			return fmt.Errorf("%w: %v", ErrInvalidElarniGroups, err)
+		}
 		return err
 	}
 	return validateClientPolicy(value, "", clientPolicyOptions{

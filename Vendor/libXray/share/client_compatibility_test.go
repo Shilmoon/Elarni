@@ -1819,3 +1819,80 @@ func TestClashAliasAmplificationDepthAndRawJSONElarniGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestRawJSONElarniGroupsRound1PartialBypassAndReservedTagParity(t *testing.T) {
+	v0 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportDisabled}
+	v1 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1}
+	socks := func(tag string, extra string) string {
+		return `{"tag":"` + tag + `","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}` + extra + `}`
+	}
+	validProfile := `{"outbounds":[` + socks("one", "") + `]}`
+
+	// Finding 2A: malformed or disallowed automatic-group profile inside a JSON array must fail
+	// the entire import (never return partial success with 1 profile + 1 skipped member).
+	badArrayMembers := map[string]string{
+		"duplicate type key auto then select": `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","type":"select","options":["one"],"selected":"one"}]}`,
+		"auto group with routing script":      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"script":"return 1"}}`,
+		"dup type plus routing script":        `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","type":"select","options":["one"],"selected":"one"}],"routing":{"script":"return 1"}}`,
+		"bare outbound with forged cap":       `{"protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]},"policyGroupImportVersion":1}`,
+		"auto group with miscased Tag":        `{"outbounds":[` + socks("one", "") + `,{"Tag":"extra","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+	}
+	for name, badMember := range badArrayMembers {
+		arrayInput := "[" + validProfile + "," + badMember + "]"
+		for _, opts := range []ClientImportOptions{v0, v1} {
+			if res, err := ImportClientProfilesWithOptions(arrayInput, opts); err == nil {
+				t.Errorf("JSON array with %q (v=%d) partially succeeded: %d profiles, %d skipped", name, opts.PolicyGroupImportVersion, len(res.Profiles), res.SkippedCount)
+			}
+		}
+	}
+	// Ordinary broken member without elarniGroups still skips cleanly in an array.
+	if res, err := ImportClientProfiles("[" + validProfile + `,{"outbounds":[{"tag":"bad","protocol":"snell","settings":{}}]}]`); err != nil || len(res.Profiles) != 1 || res.SkippedCount != 1 {
+		t.Fatalf("ordinary JSON array skip regressed: %+v %v", res, err)
+	}
+
+	// Finding 5: reserved tags (elarni-policy-* case-folded and elarni-exact:* case-folded) across
+	// EVERY outbound (including unreferenced additional outbounds and empty elarniGroups) and
+	// canonical key casing parity with Rust.
+	parityRejected := map[string]string{
+		"extra outbound elarni-exact:x":       `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarni-exact:x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound ELARNI-EXACT:x":       `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"ELARNI-EXACT:x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound elarni-policy-x":      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarni-policy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound ELARNI-POLICY-x":      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"ELARNI-POLICY-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"extra outbound unicode dotted-I tag": `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}},{"tag":"elarn\u0130-pol\u0130cy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"empty elarniGroups elarni-exact:x":   `{"outbounds":[` + socks("one", "") + `,{"tag":"elarni-exact:x","protocol":"blackhole","settings":{}}],"elarniGroups":[]}`,
+		"empty elarniGroups elarni-policy-x":  `{"outbounds":[` + socks("one", "") + `,{"tag":"elarni-policy-x","protocol":"blackhole","settings":{}}],"elarniGroups":[]}`,
+		"miscased outbound Tag":               `{"outbounds":[` + socks("one", "") + `,{"Tag":"extra","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"miscased outbound Protocol":          `{"outbounds":[` + socks("one", "") + `,{"tag":"A","Protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"miscased Outbounds":                  `{"Outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"duplicate folded outbound tag/Tag":   `{"outbounds":[` + socks("one", "") + `,{"tag":"extra","Tag":"extra2","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"duplicate folded group type/Type":    `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","Type":"select","options":["one"]}]}`,
+	}
+	for name, raw := range parityRejected {
+		if _, err := ImportClientProfilesWithOptions(raw, v1); err == nil {
+			t.Errorf("parity case %q unexpectedly accepted in Go", name)
+		}
+	}
+
+	// Finding 5: raw JSON elarniGroups errors must not echo untrusted raw group type/field values.
+	for name, tc := range map[string]struct {
+		raw      string
+		sentinel string
+	}{
+		"unknown raw type": {
+			raw:      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"secret-raw-type-xyz","options":["one"]}]}`,
+			sentinel: "secret-raw-type-xyz",
+		},
+		"unknown raw field": {
+			raw:      `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"secret-raw-field-xyz":1}]}`,
+			sentinel: "secret-raw-field-xyz",
+		},
+	} {
+		_, err := ImportClientProfilesWithOptions(tc.raw, v1)
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded", name)
+		}
+		if strings.Contains(err.Error(), tc.sentinel) {
+			t.Errorf("%s echoed untrusted value %q in error: %v", name, tc.sentinel, err)
+		}
+	}
+}

@@ -1659,3 +1659,43 @@ rules:
 		}
 	}
 }
+
+func TestInvokeImportClientProfilesRejectsDuplicateAndAmbiguousOuterEnvelope(t *testing.T) {
+	const clashAutoWithURL = "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: AUTO, type: url-test, proxies: [one], url: \"https://custom.probe.invalid/204\", interval: 300}\nrules:\n  - MATCH,AUTO\n"
+	textJSON, err := json.Marshal(clashAutoWithURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowPayload := `{"text":` + string(textJSON) + `,"policyGroupImportVersion":0,"allowBuiltinProbeSubstitution":false}`
+	highPayload := `{"text":` + string(textJSON) + `,"policyGroupImportVersion":1,"allowBuiltinProbeSubstitution":true}`
+
+	// Finding 3A: duplicate/case-folded/ambiguous outer envelope keys on importClientProfiles must be rejected.
+	for name, raw := range map[string]string{
+		"duplicate payload":        `{"apiVersion":1,"method":"importClientProfiles","payload":` + lowPayload + `,"payload":` + highPayload + `}`,
+		"case-folded Payload":      `{"apiVersion":1,"method":"importClientProfiles","payload":` + lowPayload + `,"Payload":` + highPayload + `}`,
+		"escaped method dup":       `{"apiVersion":1,"method":"\u0069mportClientProfiles","payload":` + lowPayload + `,"Payload":` + highPayload + `}`,
+		"duplicate method":         `{"apiVersion":1,"method":"getFreePorts","method":"importClientProfiles","payload":` + highPayload + `}`,
+		"case-folded Method":       `{"apiVersion":1,"Method":"importClientProfiles","payload":` + highPayload + `}`,
+		"duplicate apiVersion":     `{"apiVersion":1,"apiVersion":1,"method":"importClientProfiles","payload":` + highPayload + `}`,
+		"unknown outer key":        `{"apiVersion":1,"method":"importClientProfiles","extra":true,"payload":` + highPayload + `}`,
+		"trailing envelope tokens": `{"apiVersion":1,"method":"importClientProfiles","payload":` + highPayload + `} {}`,
+		"non-int apiVersion":       `{"apiVersion":1.0,"method":"importClientProfiles","payload":` + highPayload + `}`,
+	} {
+		resp, _ := invokePolicyCallRaw(t, raw)
+		if resp.Success {
+			t.Fatalf("outer envelope case %q unexpectedly succeeded: %+v", name, resp)
+		}
+	}
+
+	// Positive controls: omitted apiVersion and apiVersion=1 still work; apiVersion=2 reports unsupported apiVersion.
+	validText := `{"text":"socks://127.0.0.1:1080"}`
+	if resp, _ := invokePolicyCallRaw(t, `{"method":"importClientProfiles","payload":`+validText+`}`); !resp.Success {
+		t.Fatalf("importClientProfiles without apiVersion failed: %+v", resp)
+	}
+	if resp, _ := invokePolicyCallRaw(t, `{"apiVersion":1,"method":"importClientProfiles","payload":`+validText+`}`); !resp.Success {
+		t.Fatalf("importClientProfiles with apiVersion=1 failed: %+v", resp)
+	}
+	if resp, _ := invokePolicyCallRaw(t, `{"apiVersion":2,"method":"importClientProfiles","payload":`+validText+`}`); resp.Success || !strings.Contains(resp.Err, "unsupported apiVersion") {
+		t.Fatalf("importClientProfiles with apiVersion=2 = %+v, want unsupported apiVersion", resp)
+	}
+}

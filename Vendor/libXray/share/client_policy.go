@@ -79,20 +79,93 @@ func ValidateClientFileAccessWithPolicy(raw []byte) error {
 
 const (
 	maxJSONNestingDepth     = 128
+	maxJSONRawScanDepth     = 10_000
 	reservedPolicyTagPrefix = "elarni-policy-"
 	exactSelectorPrefix     = "elarni-exact:"
 )
 
 func isReservedPolicyTag(tag string) bool {
-	return len(tag) >= len(reservedPolicyTagPrefix) && strings.EqualFold(tag[:len(reservedPolicyTagPrefix)], reservedPolicyTagPrefix)
+	return strings.HasPrefix(jsonKey(tag), reservedPolicyTagPrefix)
 }
 
 func isExactSelectorTag(tag string) bool {
-	return len(tag) >= len(exactSelectorPrefix) && strings.EqualFold(tag[:len(exactSelectorPrefix)], exactSelectorPrefix)
+	return strings.HasPrefix(jsonKey(tag), exactSelectorPrefix)
 }
 
 func isReservedClashTag(tag string) bool {
 	return isReservedPolicyTag(tag) || isExactSelectorTag(tag)
+}
+
+// rawJSONMentionsElarniGroupsOrCapabilities scans raw JSON tokens (tolerating duplicate keys)
+// to report whether any non-headers, non-top-level-inbounds object key folds to elarniGroups or
+// an internal capability field.
+func rawJSONMentionsElarniGroupsOrCapabilities(raw []byte) bool {
+	type frame struct {
+		isObject  bool
+		expectKey bool
+		ignored   bool
+		nextIgn   bool
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	stack := make([]frame, 0, 16)
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		inIgnored := len(stack) > 0 && stack[len(stack)-1].ignored
+		if delim, ok := tok.(json.Delim); ok {
+			switch delim {
+			case '{', '[':
+				if len(stack) >= maxJSONRawScanDepth {
+					return false
+				}
+				childIgnored := inIgnored
+				if len(stack) > 0 {
+					top := &stack[len(stack)-1]
+					if top.isObject && !top.expectKey {
+						childIgnored = childIgnored || top.nextIgn
+						top.nextIgn = false
+						top.expectKey = true
+					}
+				}
+				stack = append(stack, frame{
+					isObject:  delim == '{',
+					expectKey: delim == '{',
+					ignored:   childIgnored,
+				})
+			case '}', ']':
+				if len(stack) == 0 {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		if len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.isObject {
+				if top.expectKey {
+					key, ok := tok.(string)
+					if !ok {
+						return false
+					}
+					folded := jsonKey(key)
+					if !top.ignored {
+						switch folded {
+						case "elarnigroups", "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport":
+							return true
+						}
+					}
+					top.nextIgn = folded == "headers" || (len(stack) == 1 && folded == "inbounds")
+					top.expectKey = false
+				} else {
+					top.nextIgn = false
+					top.expectKey = true
+				}
+			}
+		}
+	}
 }
 
 func selectorItemHasReservedPolicyTag(selector string) bool {
@@ -769,6 +842,19 @@ func validateObservatorySection(section map[string]any, isBurst bool, outbounds 
 func validateClientPolicy(value any, field string, opts clientPolicyOptions) error {
 	switch item := value.(type) {
 	case map[string]any:
+		if !opts.nested {
+			// Run F7 capability and elarniGroups checks before unrelated policy checks so map
+			// iteration order or secondary errors (such as routing.script) cannot mask a
+			// disallowed/malformed automatic group and allow partial array replacement.
+			if err := validateNoForgedCapabilitiesOrNestedGroups(item, "", false, opts.ignoreTopLevelInbounds); err != nil {
+				return err
+			}
+			if rawGroups, hasGroups := item["elarniGroups"]; hasGroups {
+				if err := validateElarniGroups(rawGroups, item, opts.policyGroupImportVersion); err != nil {
+					return err
+				}
+			}
+		}
 		seen := map[string]bool{}
 		for key, child := range item {
 			folded := jsonKey(key)
@@ -793,7 +879,7 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			case "elarnipolicymanifest", "policymanifest", "elarnipolicygroups", "elarnipolicyrouting":
 				return fmt.Errorf("internal policy field %q is not allowed", key)
 			case "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport":
-				return fmt.Errorf("%w: internal capability field %q is not allowed", ErrInvalidElarniGroups, key)
+				return fmt.Errorf("%w: internal capability field is not allowed", ErrInvalidElarniGroups)
 			case "elarnigroups":
 				if opts.nested || key != "elarniGroups" {
 					return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
@@ -807,8 +893,8 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 					return fmt.Errorf("internal field %q is not allowed", key)
 				}
 			case "tag", "ruletag", "outboundtag", "balancertag", "fallbacktag", "dialerproxy":
-				if !opts.allowInternalPolicyMarker && isReservedPolicyTag(text) {
-					return fmt.Errorf("reserved policy tag %q is not allowed", text)
+				if !opts.allowInternalPolicyMarker && isReservedClashTag(text) {
+					return fmt.Errorf("reserved policy tag is not allowed")
 				}
 			case "inboundtag":
 				if !opts.allowInternalPolicyMarker && stringListHasReservedPolicyTag(child) {
@@ -970,11 +1056,6 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 					return err
 				}
 			}
-			if rawGroups, hasGroups := item["elarniGroups"]; hasGroups {
-				if err := validateElarniGroups(rawGroups, item, outbounds, opts.policyGroupImportVersion); err != nil {
-					return err
-				}
-			}
 		}
 	case []any:
 		for _, child := range item {
@@ -1114,20 +1195,196 @@ func selectorMatchesAnyTag(rawSelector any, targets map[string]bool) bool {
 	return false
 }
 
+// Mirrors Rust compiler::CHECKED_KEYS so raw JSON elarniGroups profiles enforce identical
+// canonical key casing across Go and Rust outside arbitrary headers/hosts maps.
+var elarniGroupsCanonicalKeys = map[string]string{
+	"address":             "address",
+	"alpn":                "alpn",
+	"balancertag":         "balancerTag",
+	"balancers":           "balancers",
+	"burstobservatory":    "burstObservatory",
+	"connectivity":        "connectivity",
+	"customsockopt":       "customSockopt",
+	"dest":                "dest",
+	"destination":         "destination",
+	"dialerproxy":         "dialerProxy",
+	"dns":                 "dns",
+	"domainstrategy":      "domainStrategy",
+	"downloadsettings":    "downloadSettings",
+	"echconfiglist":       "echConfigList",
+	"echsockopt":          "echSockopt",
+	"endpoint":            "endpoint",
+	"extra":               "extra",
+	"fallbacktag":         "fallbackTag",
+	"finalmask":           "finalmask",
+	"flow":                "flow",
+	"grpcsettings":        "grpcSettings",
+	"headers":             "headers",
+	"hosts":               "hosts",
+	"httpmethod":          "httpMethod",
+	"httpupgradesettings": "httpupgradeSettings",
+	"inboundtag":          "inboundTag",
+	"inbounds":            "inbounds",
+	"interface":           "interface",
+	"interval":            "interval",
+	"ip":                  "ip",
+	"method":              "method",
+	"mux":                 "mux",
+	"network":             "network",
+	"nokerneltun":         "noKernelTun",
+	"observatory":         "observatory",
+	"outboundtag":         "outboundTag",
+	"outbounds":           "outbounds",
+	"peers":               "peers",
+	"penetrate":           "penetrate",
+	"pingconfig":          "pingConfig",
+	"port":                "port",
+	"ports":               "ports",
+	"probeinterval":       "probeInterval",
+	"probeurl":            "probeURL",
+	"protocol":            "protocol",
+	"proxysettings":       "proxySettings",
+	"quicparams":          "quicParams",
+	"realitysettings":     "realitySettings",
+	"redirect":            "redirect",
+	"reverse":             "reverse",
+	"routing":             "routing",
+	"ruletag":             "ruleTag",
+	"rules":               "rules",
+	"sampling":            "sampling",
+	"script":              "script",
+	"security":            "security",
+	"selector":            "selector",
+	"sendthrough":         "sendThrough",
+	"servername":          "serverName",
+	"servernames":         "serverNames",
+	"servers":             "servers",
+	"settings":            "settings",
+	"skipfallback":        "skipFallback",
+	"sockopt":             "sockopt",
+	"splithttpsettings":   "splithttpSettings",
+	"streamsettings":      "streamSettings",
+	"subjectselector":     "subjectSelector",
+	"systemlookup":        "systemLookup",
+	"tag":                 "tag",
+	"target":              "target",
+	"targetstrategy":      "targetStrategy",
+	"tcp":                 "tcp",
+	"timeout":             "timeout",
+	"tlssettings":         "tlsSettings",
+	"tproxy":              "tproxy",
+	"transportlayer":      "transportLayer",
+	"type":                "type",
+	"udp":                 "udp",
+	"udphop":              "udpHop",
+	"usesystemhosts":      "useSystemHosts",
+	"users":               "users",
+	"vnext":               "vnext",
+	"wssettings":          "wsSettings",
+	"xdrivesettings":      "xdriveSettings",
+	"xhttpsettings":       "xhttpSettings",
+}
+
+func validateNoForgedCapabilitiesOrNestedGroups(value any, field string, nested bool, ignoreTopLevelInbounds bool) error {
+	switch item := value.(type) {
+	case map[string]any:
+		if field == "headers" {
+			return nil
+		}
+		for key, child := range item {
+			if !nested && (key == "remarks" || key == "name") {
+				continue
+			}
+			folded := jsonKey(key)
+			if !nested && ignoreTopLevelInbounds && folded == "inbounds" {
+				continue
+			}
+			switch folded {
+			case "policygroupimportversion", "allowbuiltinprobesubstitution", "clashgroupimport":
+				return fmt.Errorf("%w: internal capability field is not allowed", ErrInvalidElarniGroups)
+			case "elarnigroups":
+				if nested || key != "elarniGroups" {
+					return fmt.Errorf("%w: invalid elarniGroups placement or casing", ErrInvalidElarniGroups)
+				}
+			}
+			nextField := ""
+			if folded == "headers" {
+				nextField = "headers"
+			}
+			if err := validateNoForgedCapabilitiesOrNestedGroups(child, nextField, true, false); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range item {
+			if err := validateNoForgedCapabilitiesOrNestedGroups(child, field, true, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateCanonicalElarniGroupProfileKeys(value any, inArbitrary bool) error {
+	switch item := value.(type) {
+	case map[string]any:
+		seen := make(map[string]bool, len(item))
+		for key, child := range item {
+			folded := jsonKey(key)
+			if seen[folded] || (!isASCII(key) && isASCII(folded)) {
+				return fmt.Errorf("%w: ambiguous profile key", ErrInvalidElarniGroups)
+			}
+			seen[folded] = true
+			if !inArbitrary {
+				if canonical, checked := elarniGroupsCanonicalKeys[folded]; checked && key != canonical {
+					return fmt.Errorf("%w: miscased profile key", ErrInvalidElarniGroups)
+				}
+			}
+			childArbitrary := inArbitrary || folded == "headers" || folded == "hosts"
+			if err := validateCanonicalElarniGroupProfileKeys(child, childArbitrary); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range item {
+			if err := validateCanonicalElarniGroupProfileKeys(child, inArbitrary); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // validateElarniGroups gates and validates provider-local elarniGroups DTOs consistently across
 // raw JSON imports, Clash YAML imports, and startup/restore checks (Plan §3.7 F7).
-func validateElarniGroups(rawGroups any, root map[string]any, outbounds []any, policyGroupImportVersion int) error {
+func validateElarniGroups(rawGroups any, root map[string]any, policyGroupImportVersion int) error {
 	if policyGroupImportVersion != PolicyGroupImportDisabled && policyGroupImportVersion != PolicyGroupImportV1 {
 		return fmt.Errorf("%w: %d", ErrUnsupportedPolicyGroupImport, policyGroupImportVersion)
+	}
+	if err := validateCanonicalElarniGroupProfileKeys(root, false); err != nil {
+		return err
 	}
 	groups, ok := rawGroups.([]any)
 	if !ok || len(groups) > maxClashGroups {
 		return fmt.Errorf("%w: invalid elarniGroups array", ErrInvalidElarniGroups)
 	}
+	rawOutbounds, hasOutbounds := root["outbounds"]
 	if len(groups) == 0 {
+		if hasOutbounds {
+			if outbounds, ok := rawOutbounds.([]any); ok {
+				for _, rawOb := range outbounds {
+					if ob, ok := rawOb.(map[string]any); ok {
+						if tag, ok := ob["tag"].(string); ok && isReservedClashTag(tag) {
+							return fmt.Errorf("%w: reserved outbound tag", ErrInvalidElarniGroups)
+						}
+					}
+				}
+			}
+		}
 		return nil
 	}
-	if len(outbounds) == 0 || len(outbounds) > maxClashGroups {
+	outbounds, ok := rawOutbounds.([]any)
+	if !ok || len(outbounds) == 0 || len(outbounds) > maxClashGroups {
 		return fmt.Errorf("%w: invalid outbounds for elarniGroups", ErrInvalidElarniGroups)
 	}
 	outboundByTag := make(map[string]map[string]any, len(outbounds))
@@ -1137,14 +1394,14 @@ func validateElarniGroups(rawGroups any, root map[string]any, outbounds []any, p
 		if !ok {
 			return fmt.Errorf("%w: invalid outbound object", ErrInvalidElarniGroups)
 		}
-		tag, ok := foldedString(ob, "tag")
-		if !ok || tag == "" || len(tag) > 256 || strings.IndexFunc(tag, unicode.IsControl) >= 0 {
+		tag, ok := ob["tag"].(string)
+		if !ok || tag == "" || len(tag) > 256 || strings.IndexFunc(tag, unicode.IsControl) >= 0 || isReservedClashTag(tag) {
 			return fmt.Errorf("%w: outbound missing valid tag", ErrInvalidElarniGroups)
 		}
 		if _, dup := outboundByTag[tag]; dup {
 			return fmt.Errorf("%w: duplicate outbound tag", ErrInvalidElarniGroups)
 		}
-		proto, ok := foldedString(ob, "protocol")
+		proto, ok := ob["protocol"].(string)
 		if !ok || proto == "" {
 			return fmt.Errorf("%w: outbound missing protocol", ErrInvalidElarniGroups)
 		}
@@ -1164,7 +1421,7 @@ func validateElarniGroups(rawGroups any, root map[string]any, outbounds []any, p
 			switch key {
 			case "name", "type", "options", "selected", "intervalSeconds", "toleranceMs":
 			default:
-				return fmt.Errorf("%w: unsupported elarniGroups field %q", ErrInvalidElarniGroups, key)
+				return fmt.Errorf("%w: unsupported elarniGroups field", ErrInvalidElarniGroups)
 			}
 		}
 		name, ok := obj["name"].(string)
@@ -1185,11 +1442,11 @@ func validateElarniGroups(rawGroups any, root map[string]any, outbounds []any, p
 		case "select":
 		case "fallback", "url-test":
 			if policyGroupImportVersion != PolicyGroupImportV1 {
-				return fmt.Errorf("%w: unsupported Clash group type %s", ErrInvalidElarniGroups, kind)
+				return fmt.Errorf("%w: unsupported Clash group type", ErrInvalidElarniGroups)
 			}
 			autoGroups[name] = true
 		default:
-			return fmt.Errorf("%w: unsupported Clash group type %s", ErrInvalidElarniGroups, kind)
+			return fmt.Errorf("%w: unsupported Clash group type", ErrInvalidElarniGroups)
 		}
 		rawOpts, ok := obj["options"].([]any)
 		if !ok || len(rawOpts) == 0 || len(rawOpts) > maxClashGroupOptions {

@@ -2778,11 +2778,8 @@ pub struct ImportedPolicyGroup {
 }
 
 fn is_reserved_clash_tag(tag: &str) -> bool {
-    tag.get(..14)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("elarni-policy-"))
-        || tag
-            .get(..13)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("elarni-exact:"))
+    let folded = crate::policy_manifest::fold_key(tag);
+    folded.starts_with("elarni-policy-") || folded.starts_with("elarni-exact:")
 }
 
 fn is_forged_capability_key(folded: &str) -> bool {
@@ -2792,13 +2789,47 @@ fn is_forged_capability_key(folded: &str) -> bool {
     )
 }
 
+/// Reports whether a decoded config JSON value contains any non-headers, non-top-level-inbounds
+/// object key that folds to `elarniGroups` or an internal F7 capability field.
+pub(crate) fn config_mentions_elarni_groups_or_capabilities(value: &Value) -> bool {
+    fn walk(value: &Value, field: &str, nested: bool) -> bool {
+        match value {
+            Value::Object(object) => {
+                if field == "headers" {
+                    return false;
+                }
+                for (key, child) in object {
+                    if !nested && (key == "remarks" || key == "name") {
+                        continue;
+                    }
+                    let folded = crate::policy_manifest::fold_key(key);
+                    if !nested && folded == "inbounds" {
+                        continue;
+                    }
+                    if folded == "elarnigroups" || is_forged_capability_key(&folded) {
+                        return true;
+                    }
+                    let next_field = if folded == "headers" { "headers" } else { "" };
+                    if walk(child, next_field, true) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Value::Array(items) => items.iter().any(|item| walk(item, field, true)),
+            _ => false,
+        }
+    }
+    walk(value, "", false)
+}
+
 fn folded_object_value<'a>(
     object: &'a serde_json::Map<String, Value>,
     want: &str,
 ) -> Option<&'a Value> {
     object
         .iter()
-        .find(|(key, _)| fold_key(key) == want)
+        .find(|(key, _)| crate::policy_manifest::fold_key(key) == want)
         .map(|(_, value)| value)
 }
 
@@ -2949,9 +2980,19 @@ pub fn validate_elarni_groups(
         return Err(CompileError::InvalidOutbound);
     }
     if groups.is_empty() {
+        if let Some(outbounds) = root.get("outbounds").and_then(Value::as_array) {
+            for outbound in outbounds {
+                if let Some(tag) = outbound.get("tag").and_then(Value::as_str)
+                    && is_reserved_clash_tag(tag)
+                {
+                    return Err(CompileError::InvalidOutbound);
+                }
+            }
+        }
         return Ok(Vec::new());
     }
-    let outbounds = folded_object_value(root, "outbounds")
+    let outbounds = root
+        .get("outbounds")
         .and_then(Value::as_array)
         .filter(|items| !items.is_empty() && items.len() <= 1024)
         .ok_or(CompileError::InvalidOutbound)?;
@@ -2959,11 +3000,18 @@ pub fn validate_elarni_groups(
     let mut outbound_proto: BTreeMap<&str, String> = BTreeMap::new();
     for outbound in outbounds {
         let obj = outbound.as_object().ok_or(CompileError::InvalidOutbound)?;
-        let tag = folded_object_value(obj, "tag")
+        let tag = obj
+            .get("tag")
             .and_then(Value::as_str)
-            .filter(|t| !t.is_empty() && t.len() <= 256 && !t.chars().any(char::is_control))
+            .filter(|t| {
+                !t.is_empty()
+                    && t.len() <= 256
+                    && !t.chars().any(char::is_control)
+                    && !is_reserved_clash_tag(t)
+            })
             .ok_or(CompileError::InvalidOutbound)?;
-        let proto = folded_object_value(obj, "protocol")
+        let proto = obj
+            .get("protocol")
             .and_then(Value::as_str)
             .filter(|p| !p.is_empty())
             .ok_or(CompileError::InvalidOutbound)?;
@@ -3161,30 +3209,28 @@ pub fn validate_elarni_groups(
                 return Err(CompileError::InvalidOutbound);
             }
         }
-        if let Some(routing) = folded_object_value(root, "routing").and_then(Value::as_object)
-            && let Some(balancers) =
-                folded_object_value(routing, "balancers").and_then(Value::as_array)
+        if let Some(routing) = root.get("routing").and_then(Value::as_object)
+            && let Some(balancers) = routing.get("balancers").and_then(Value::as_array)
         {
             for balancer in balancers {
                 let Some(bal_obj) = balancer.as_object() else {
                     continue;
                 };
-                if let Some(fb) =
-                    folded_object_value(bal_obj, "fallbacktag").and_then(Value::as_str)
+                if let Some(fb) = bal_obj.get("fallbackTag").and_then(Value::as_str)
                     && auto_groups.contains(fb)
                 {
                     return Err(CompileError::InvalidOutbound);
                 }
-                if let Some(sel) = folded_object_value(bal_obj, "selector")
+                if let Some(sel) = bal_obj.get("selector")
                     && selector_matches_any_tag(sel, &auto_groups)
                 {
                     return Err(CompileError::InvalidOutbound);
                 }
             }
         }
-        for section_key in ["observatory", "burstobservatory"] {
-            if let Some(section) = folded_object_value(root, section_key).and_then(Value::as_object)
-                && let Some(sel) = folded_object_value(section, "subjectselector")
+        for section_key in ["observatory", "burstObservatory"] {
+            if let Some(section) = root.get(section_key).and_then(Value::as_object)
+                && let Some(sel) = section.get("subjectSelector")
                 && selector_matches_any_tag(sel, &auto_groups)
             {
                 return Err(CompileError::InvalidOutbound);

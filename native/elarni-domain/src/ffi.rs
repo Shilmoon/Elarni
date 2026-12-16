@@ -459,7 +459,11 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 .map(|typed| typed.payload.0)
                 .ok()
             } else {
-                serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload).ok()
+                serde_json::from_slice::<TypedRequestEnvelope<crate::subscription::MergeRequest>>(
+                    request,
+                )
+                .map(|typed| typed.payload)
+                .ok()
             };
             let Some(payload) = parsed else {
                 return (
@@ -1472,6 +1476,19 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
 
 fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfileResult {
     if !payload_requests_policy_compilation(&payload) {
+        if payload
+            .get("profile")
+            .is_some_and(crate::profile::config_mentions_elarni_groups_or_capabilities)
+            && serde_json::from_slice::<TypedRequestEnvelope<crate::policy::UniqueJsonValue>>(
+                raw_request,
+            )
+            .is_err()
+        {
+            return Err((
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"error": "invalid profile compile payload"}),
+            ));
+        }
         return compiled_profile(payload).map(|(result, candidates)| (result, candidates, None));
     }
     probe_policy_compile_request(raw_request)?;

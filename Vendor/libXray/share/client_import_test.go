@@ -1432,3 +1432,173 @@ rules:
 		}
 	}
 }
+
+func TestClashRound1FindingsGlobalPruningScalarNamesAndStaticErrors(t *testing.T) {
+	v0 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportDisabled}
+	v1 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1}
+
+	const withSkipped = `proxies:
+  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: Bad, type: snell, server: 127.0.0.1, port: 1080}
+`
+	// Finding 1: mode: global pruning must never silently introduce DIRECT (explicit or implicit GLOBAL).
+	globalRejected := map[string]struct {
+		yaml string
+		opts ClientImportOptions
+	}{
+		"explicit fallback GLOBAL emptied": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: fallback, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v1,
+		},
+		"explicit url-test GLOBAL emptied": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: url-test, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v1,
+		},
+		"explicit select GLOBAL emptied v0": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+		"implicit GLOBAL shifted to DIRECT via emptied fallback": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: A, type: fallback, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v1,
+		},
+		"implicit GLOBAL shifted to DIRECT via emptied select v0": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: A, type: select, proxies: [Bad]}
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+		"explicit GLOBAL pruned into DIRECT": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [Bad, DIRECT, one]}
+`,
+			opts: v1,
+		},
+	}
+	for name, tc := range globalRejected {
+		if _, err := ImportClientProfilesWithOptions(tc.yaml, tc.opts); err == nil {
+			t.Errorf("mode: global pruning case %q unexpectedly imported", name)
+		}
+	}
+	// Explicit manual DIRECT on GLOBAL or already-first implicit GLOBAL group stays allowed.
+	for name, tc := range map[string]struct {
+		yaml string
+		opts ClientImportOptions
+	}{
+		"explicit GLOBAL DIRECT": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: GLOBAL, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+		"implicit GLOBAL already first DIRECT": {
+			yaml: "mode: global\n" + withSkipped + `proxy-groups:
+  - {name: D, type: select, proxies: [DIRECT, one]}
+`,
+			opts: v0,
+		},
+	} {
+		if _, err := ImportClientProfilesWithOptions(tc.yaml, tc.opts); err != nil {
+			t.Errorf("valid mode: global case %q failed: %v", name, err)
+		}
+	}
+
+	// Finding 4: unquoted YAML scalar names (123, 2025-01-01, true) stay accepted in manual select
+	// groups at capability 0 and 1, while automatic numeric fields remain strict integers.
+	scalarSelectYAML := `proxies:
+  - {name: 123, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: 2025-01-02, type: socks5, server: 127.0.0.1, port: 1081}
+  - {name: true, type: socks5, server: 127.0.0.1, port: 1082}
+  - {name: 999, type: snell, server: 127.0.0.1, port: 1083}
+proxy-groups:
+  - {name: 2025-01-01, type: select, proxies: [999, 123, 2025-01-02, true], selected: 2025-01-02}
+  - {name: false, type: select, proxies: [2025-01-02, true], selected: true}
+  - {name: 456, type: select, proxies: [123, true], selected: null}
+rules:
+  - MATCH,456
+`
+	for _, opts := range []ClientImportOptions{v0, v1} {
+		res, err := ImportClientProfilesWithOptions(scalarSelectYAML, opts)
+		if err != nil {
+			t.Fatalf("unquoted scalar select YAML failed (v=%d): %v", opts.PolicyGroupImportVersion, err)
+		}
+		var parsed struct {
+			Groups []struct {
+				Name     string   `json:"name"`
+				Options  []string `json:"options"`
+				Selected string   `json:"selected"`
+			} `json:"elarniGroups"`
+		}
+		if err := json.Unmarshal(res.Profiles[0].Config, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed.Groups) != 3 ||
+			parsed.Groups[0].Name != "2025-01-01" || parsed.Groups[0].Selected != "2025-01-02" ||
+			!slices.Equal(parsed.Groups[0].Options, []string{"123", "2025-01-02", "true"}) ||
+			parsed.Groups[1].Name != "false" || parsed.Groups[1].Selected != "true" ||
+			parsed.Groups[2].Name != "456" || parsed.Groups[2].Selected != "123" {
+			t.Fatalf("unexpected decoded scalar groups (v=%d): %+v", opts.PolicyGroupImportVersion, parsed.Groups)
+		}
+	}
+	// Strict integer enforcement for automatic fields remains intact.
+	for name, badField := range map[string]string{
+		"bool interval":    "interval: true",
+		"bool tolerance":   "tolerance: true",
+		"string tolerance": `tolerance: "50"`,
+	} {
+		yamlText := "proxies:\n  - {name: 123, type: socks5, server: 127.0.0.1, port: 1080}\n" +
+			"proxy-groups:\n  - {name: 456, type: url-test, proxies: [123], " + badField + "}\n"
+		if _, err := ImportClientProfilesWithOptions(yamlText, v1); err == nil {
+			t.Errorf("automatic group with %s unexpectedly accepted", name)
+		}
+	}
+
+	// Finding 5: Go error strings must not echo untrusted raw group type/field/name values.
+	for name, tc := range map[string]struct {
+		yaml     string
+		opts     ClientImportOptions
+		sentinel string
+	}{
+		"unknown group type v0": {
+			yaml:     "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: secret-sentinel-type-v0, proxies: [one]}\n",
+			opts:     v0,
+			sentinel: "secret-sentinel-type-v0",
+		},
+		"unknown group type v1": {
+			yaml:     "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: secret-sentinel-type-v1, proxies: [one]}\n",
+			opts:     v1,
+			sentinel: "secret-sentinel-type-v1",
+		},
+		"unknown group field": {
+			yaml:     "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: url-test, proxies: [one], secret-sentinel-field: 1}\n",
+			opts:     v1,
+			sentinel: "secret-sentinel-field",
+		},
+		"reserved proxy name": {
+			yaml:     "proxies:\n  - {name: elarni-policy-secret-xyz, type: socks5, server: 127.0.0.1, port: 1080}\n",
+			opts:     v1,
+			sentinel: "elarni-policy-secret-xyz",
+		},
+	} {
+		_, err := ImportClientProfilesWithOptions(tc.yaml, tc.opts)
+		if err == nil {
+			t.Fatalf("%s unexpectedly succeeded", name)
+		}
+		if strings.Contains(err.Error(), tc.sentinel) {
+			t.Errorf("%s echoed untrusted value %q in error: %v", name, tc.sentinel, err)
+		}
+	}
+}

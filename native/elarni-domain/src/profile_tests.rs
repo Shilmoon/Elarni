@@ -13522,4 +13522,254 @@ mod endpoint_ownership_readiness_tests {
         }));
         assert_eq!(st_ok, crate::ffi::ELARNI_STATUS_OK, "{reply_ok}");
     }
+
+    #[test]
+    fn pr24_round1_refused_bypass_duplicate_keys_and_reserved_tag_parity() {
+        use super::node;
+        use crate::profile::validate_elarni_groups;
+
+        let ffi_raw = |raw: &str| -> (u32, Value) {
+            let bytes = raw.as_bytes();
+            let handle = crate::ffi::elarni_handle_new();
+            let mut out = crate::ffi::ElarniBuffer::default();
+            let status = unsafe {
+                crate::ffi::elarni_request(handle, bytes.as_ptr(), bytes.len(), &mut out)
+            };
+            let reply: Value = if !out.data.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(out.data, out.len) };
+                serde_json::from_slice(slice).unwrap()
+            } else {
+                Value::Null
+            };
+            unsafe {
+                crate::ffi::elarni_buffer_free(out);
+                crate::ffi::elarni_handle_free(handle);
+            }
+            (status, reply)
+        };
+        let ffi_merge_val = |payload: Value| -> (u32, Value) {
+            let req =
+                json!({"schemaVersion": 1, "operation": "subscriptionMerge", "payload": payload});
+            ffi_raw(&serde_json::to_string(&req).unwrap())
+        };
+
+        let valid_plain = json!({"outbounds": [node("one", "one.example.com")]});
+        let valid_auto = json!({
+            "outbounds": [
+                node("one", "one.example.com"),
+                {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "AUTO", "type": "url-test", "options": ["one"], "intervalSeconds": 300}
+            ]
+        });
+        let malformed_auto = json!({
+            "outbounds": [
+                node("one", "one.example.com"),
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}},
+                {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "AUTO", "type": "url-test", "options": ["one", "DIRECT"], "intervalSeconds": 300}
+            ]
+        });
+
+        // Finding 2B: refused: true automatic-group profile must fail the whole merge (both ordinary
+        // and strict policyVersion=1), never succeeding with 1 accepted node.
+        for policy_ver in [None, Some(1u32)] {
+            let mut payload = json!({
+                "previous": [],
+                "imported": [
+                    {"format": "xrayProfile", "config": valid_plain.clone(), "name": "Good"},
+                    {"format": "xrayProfile", "config": valid_auto.clone(), "name": "Auto", "refused": true}
+                ],
+                "now": 100.0
+            });
+            if let Some(pv) = policy_ver {
+                payload["policyVersion"] = json!(pv);
+            }
+            let (st, reply) = ffi_merge_val(payload);
+            assert_eq!(
+                st,
+                crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT,
+                "refused auto at v0 (policyVersion={policy_ver:?}) bypassed merge: {reply}"
+            );
+
+            let mut malformed_payload = json!({
+                "policyGroupImportVersion": 1,
+                "previous": [],
+                "imported": [
+                    {"format": "xrayProfile", "config": valid_plain.clone(), "name": "Good"},
+                    {"format": "xrayProfile", "config": malformed_auto.clone(), "name": "BadAuto", "refused": true}
+                ],
+                "now": 100.0
+            });
+            if let Some(pv) = policy_ver {
+                malformed_payload["policyVersion"] = json!(pv);
+            }
+            let (st_bad, reply_bad) = ffi_merge_val(malformed_payload);
+            assert_eq!(
+                st_bad,
+                crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT,
+                "refused malformed auto at v1 (policyVersion={policy_ver:?}) bypassed merge: {reply_bad}"
+            );
+        }
+        // Telegram-formatted node smuggling elarniGroups (refused or accepted) fails whole merge.
+        let (st_tg, reply_tg) = ffi_merge_val(json!({
+            "previous": [],
+            "imported": [
+                {"format": "xrayProfile", "config": valid_plain.clone(), "name": "Good"},
+                {"format": "telegram", "config": valid_auto.clone(), "name": "Smuggle", "refused": true}
+            ],
+            "now": 100.0
+        }));
+        assert_eq!(
+            st_tg,
+            crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT,
+            "{reply_tg}"
+        );
+        // Ordinary refused node without elarniGroups (even with a compiler-rejected field like script)
+        // continues to be skipped cleanly.
+        let (st_refused_ok, reply_refused_ok) = ffi_merge_val(json!({
+            "previous": [],
+            "imported": [
+                {"format": "xrayProfile", "config": valid_plain.clone(), "name": "Good"},
+                {"format": "xrayProfile", "config": {"outbounds": [node("two", "two.example.com")], "routing": {"script": "return 1"}}, "name": "Refused", "refused": true}
+            ],
+            "selected": null,
+            "now": 100.0
+        }));
+        assert_eq!(
+            st_refused_ok,
+            crate::ffi::ELARNI_STATUS_OK,
+            "{reply_refused_ok}"
+        );
+        assert_eq!(reply_refused_ok["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(reply_refused_ok["skipped"]["count"], json!(1));
+
+        // Finding 3B: ordinary AND strict subscriptionMerge reject duplicate/case-folded keys from raw bytes.
+        let valid_auto_str = serde_json::to_string(&valid_auto).unwrap();
+        let dup_type_cfg = r#"{"outbounds":[{"tag":"one","protocol":"vless","settings":{"vnext":[{"address":"one.example.com","port":443,"users":[{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}]}]}},{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","type":"select","options":["one"],"selected":"one"}]}"#;
+        let folded_type_cfg = r#"{"outbounds":[{"tag":"one","protocol":"vless","settings":{"vnext":[{"address":"one.example.com","port":443,"users":[{"id":"11111111-1111-4111-8111-111111111111","encryption":"none"}]}]}},{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","Type":"select","options":["one"],"selected":"one"}]}"#;
+        let dup_requests = [
+            (
+                "ordinary dup policyGroupImportVersion",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyGroupImportVersion":0,"policyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{valid_auto_str},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "ordinary miscased PolicyGroupImportVersion",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"PolicyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{valid_auto_str},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "ordinary dup elarniGroups type",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"previous":[],"imported":[{{"format":"xrayProfile","config":{dup_type_cfg},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "ordinary folded elarniGroups Type",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"previous":[],"imported":[{{"format":"xrayProfile","config":{folded_type_cfg},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "ordinary dup outer payload",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyGroupImportVersion":0,"previous":[],"imported":[],"now":100.0}},"payload":{{"policyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{valid_auto_str},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "ordinary case-folded outer Payload",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyGroupImportVersion":0,"previous":[],"imported":[],"now":100.0}},"Payload":{{"policyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{valid_auto_str},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "strict dup policyGroupImportVersion",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyVersion":1,"policyGroupImportVersion":0,"policyGroupImportVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{valid_auto_str},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "strict dup elarniGroups type",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"subscriptionMerge","payload":{{"policyVersion":1,"previous":[],"imported":[{{"format":"xrayProfile","config":{dup_type_cfg},"name":"Auto"}}],"now":100.0}}}}"#
+                ),
+            ),
+            (
+                "ordinary compileProfile dup elarniGroups type",
+                format!(
+                    r#"{{"schemaVersion":1,"operation":"compileProfile","payload":{{"profile":{dup_type_cfg},"socksPort":1080,"tunMtu":1500}}}}"#
+                ),
+            ),
+        ];
+        for (name, raw) in dup_requests {
+            let (st, reply) = ffi_raw(&raw);
+            assert_eq!(
+                st,
+                crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT,
+                "duplicate-key case {name} unexpectedly succeeded: {reply}"
+            );
+        }
+
+        // Finding 5: identical reserved outbound tags (elarni-policy-* and elarni-exact:* case-folded)
+        // across every outbound (including unreferenced additional outbounds and empty elarniGroups)
+        // and canonical key casing parity with Go.
+        let parity_rejected: &[(&str, Value)] = &[
+            (
+                "extra outbound elarni-exact:x",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}, {"tag": "elarni-exact:x", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "extra outbound ELARNI-EXACT:x",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}, {"tag": "ELARNI-EXACT:x", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "extra outbound elarni-policy-x",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}, {"tag": "elarni-policy-x", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "extra outbound ELARNI-POLICY-x",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}, {"tag": "ELARNI-POLICY-x", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "extra outbound unicode dotted-I tag",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}, {"tag": "elarn\u{0130}-pol\u{0130}cy-x", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "empty elarniGroups elarni-exact:x",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "elarni-exact:x", "protocol": "blackhole"}], "elarniGroups": []}),
+            ),
+            (
+                "empty elarniGroups elarni-policy-x",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "elarni-policy-x", "protocol": "blackhole"}], "elarniGroups": []}),
+            ),
+            (
+                "miscased outbound Tag",
+                json!({"outbounds": [node("one", "a.test"), {"Tag": "extra", "protocol": "blackhole"}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "miscased outbound Protocol",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "Protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "miscased Outbounds",
+                json!({"Outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "duplicate folded outbound tag/Tag",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "extra", "Tag": "extra2", "protocol": "blackhole"}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+        ];
+        for (name, bad) in parity_rejected {
+            assert!(
+                validate_elarni_groups(bad, 1).is_err(),
+                "parity case {name} unexpectedly passed validate_elarni_groups"
+            );
+        }
+    }
 }
