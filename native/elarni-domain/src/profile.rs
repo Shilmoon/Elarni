@@ -39,34 +39,17 @@ pub struct CompiledProfile {
     pub left_out: Vec<FailoverLeftOut>,
     /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
     pub(crate) prefix: String,
-    /// Effective IP preference compiled for the primary outbound.
-    pub(crate) preferred_ip: PreferredIp,
+    /// Exact compiled ownership snapshot for F4 retained-name reconciliation.
+    pub(crate) retained: Vec<crate::outbound_registry::RetainedOutbound>,
 }
 
 impl CompiledProfile {
-    /// Extracts the in-memory retained-outbound snapshot from this compiled profile for F4
+    /// Returns the in-memory retained-outbound snapshot captured from this compiled profile for F4
     /// retained-name reconciliation on a subsequent compile.
     pub fn retained_outbounds(
         &self,
     ) -> Result<Vec<crate::outbound_registry::RetainedOutbound>, CompileError> {
-        let config: Value =
-            serde_json::from_slice(&self.config).map_err(|_| CompileError::InvalidOutbound)?;
-        let recovery_tags: Vec<String> = self
-            .failover
-            .as_ref()
-            .into_iter()
-            .flat_map(|failover| failover.members.iter().skip(1))
-            .map(|member| member.tag.clone())
-            .collect();
-        let registry =
-            crate::outbound_registry::OutboundRegistry::from_compiled_config_with_options(
-                &config,
-                &self.prefix,
-                self.preferred_ip,
-                &recovery_tags,
-            )
-            .map_err(|_| CompileError::InvalidOutbound)?;
-        Ok(registry.retained_snapshot())
+        Ok(self.retained.clone())
     }
 }
 
@@ -913,7 +896,7 @@ pub fn compile_profile_with_retained(
             failover,
             left_out,
             prefix,
-            preferred_ip: preferred_ip.unwrap_or(PreferredIp::Automatic),
+            retained: next_retained.clone(),
         },
         retained: next_retained,
         reconciliation,
@@ -1274,7 +1257,16 @@ pub(crate) fn compile_tunnel_with_retained(
         let recovery_tags = registry
             .reconcile_retained_step(&recovery_requests, retained, &mut restart_reasons)
             .map_err(|_| CompileError::InvalidOutbound)?;
+        let mut seen_recovery_tags: BTreeSet<String> = BTreeSet::new();
+        let mut duplicate_outbound_indices: Vec<usize> = Vec::new();
         for (pending, tag) in pending_recovery.into_iter().zip(recovery_tags) {
+            if !seen_recovery_tags.insert(tag.clone()) {
+                // Runtime transforms (for example `runtime.tls_fingerprint`) made this backup's
+                // effective configuration identical to an earlier admitted Recovery member.
+                // Materialize one outbound and one failover member for the deduplicated tag.
+                duplicate_outbound_indices.push(pending.outbound_index);
+                continue;
+            }
             if !pending.hosts.is_empty() {
                 let hosts = pending
                     .hosts
@@ -1289,6 +1281,10 @@ pub(crate) fn compile_tunnel_with_retained(
                 candidate: None,
                 set: None,
             });
+        }
+        duplicate_outbound_indices.sort_unstable();
+        for index in duplicate_outbound_indices.into_iter().rev() {
+            outbounds.remove(index);
         }
     }
     let proxy_tag = format!("{prefix}proxy");

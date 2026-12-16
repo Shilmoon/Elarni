@@ -7726,3 +7726,253 @@ fn compile_tunnel_registry_records_physical_endpoints_and_dns_view_for_freedom_c
             .contains_key("chained.example.com")
     );
 }
+
+#[test]
+fn failover_servers_and_candidates_deduplicate_runtime_fingerprint_override_without_duplicate_tags()
+{
+    use crate::profile::compile_profile_with_retained;
+    use std::collections::BTreeSet;
+
+    let primary = node("proxy", "primary.example.com");
+    let backup_no_fp = json!({
+        "tag": "backup-a",
+        "protocol": "vless",
+        "settings": {
+            "vnext": [{
+                "address": "backup.example.com",
+                "port": 443,
+                "users": [{
+                    "id": "00000000-0000-4000-8000-000000000077",
+                    "encryption": "none"
+                }]
+            }]
+        },
+        "streamSettings": {
+            "network": "tcp",
+            "security": "tls",
+            "tlsSettings": {
+                "serverName": "backup.example.com"
+            }
+        }
+    });
+    let mut backup_chrome = backup_no_fp.clone();
+    backup_chrome["tag"] = json!("backup-b");
+    backup_chrome["streamSettings"]["tlsSettings"]["fingerprint"] = json!("chrome");
+
+    let routes: RouteModel = serde_json::from_value(json!({
+        "rules": [],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    }))
+    .unwrap();
+
+    // Case A: `failoverServers` collapse onto one effective outbound under runtime fingerprint override.
+    let runtime_servers: RuntimeOptions = serde_json::from_value(json!({
+        "tlsFingerprint": "firefox",
+        "failoverServers": [backup_no_fp, backup_chrome]
+    }))
+    .unwrap();
+    let compiled_servers = compile_profile_with_retained(
+        json!({"outbounds": [primary.clone()]}),
+        Some(&routes),
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime_servers,
+        None,
+        &[],
+    )
+    .unwrap();
+    let cfg_servers: Value = serde_json::from_slice(&compiled_servers.profile.config).unwrap();
+    let outbound_tags: Vec<&str> = cfg_servers["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["tag"].as_str())
+        .collect();
+    let unique_outbound_tags: BTreeSet<&str> = outbound_tags.iter().copied().collect();
+    assert_eq!(
+        outbound_tags.len(),
+        unique_outbound_tags.len(),
+        "serialized outbounds must have unique tags: {outbound_tags:?}"
+    );
+    let failover = compiled_servers
+        .profile
+        .failover
+        .as_ref()
+        .expect("failover");
+    let member_tags: Vec<&str> = failover.members.iter().map(|m| m.tag.as_str()).collect();
+    let unique_member_tags: BTreeSet<&str> = member_tags.iter().copied().collect();
+    assert_eq!(
+        member_tags.len(),
+        unique_member_tags.len(),
+        "failover members must have unique tags: {member_tags:?}"
+    );
+    assert_eq!(
+        failover.members.len(),
+        2,
+        "primary + one deduplicated Recovery member expected, got: {:?}",
+        failover.members
+    );
+
+    // Case B: `failoverCandidates` collapsing under runtime fingerprint override reject the duplicate
+    // as `sameServer` instead of emitting duplicate outbound or member tags.
+    let runtime_candidates: RuntimeOptions = serde_json::from_value(json!({
+        "tlsFingerprint": "firefox",
+        "failoverCandidates": [
+            {"server": backup_no_fp, "sameRoutes": true},
+            {"server": backup_chrome, "sameRoutes": true}
+        ]
+    }))
+    .unwrap();
+    let compiled_candidates = compile_profile_with_retained(
+        json!({"outbounds": [primary]}),
+        Some(&routes),
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime_candidates,
+        None,
+        &[],
+    )
+    .unwrap();
+    let cfg_candidates: Value =
+        serde_json::from_slice(&compiled_candidates.profile.config).unwrap();
+    let cand_outbound_tags: Vec<&str> = cfg_candidates["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["tag"].as_str())
+        .collect();
+    let unique_cand_outbound_tags: BTreeSet<&str> = cand_outbound_tags.iter().copied().collect();
+    assert_eq!(
+        cand_outbound_tags.len(),
+        unique_cand_outbound_tags.len(),
+        "candidate serialized outbounds must have unique tags: {cand_outbound_tags:?}"
+    );
+    let cand_failover = compiled_candidates
+        .profile
+        .failover
+        .as_ref()
+        .expect("candidate failover");
+    assert_eq!(cand_failover.members.len(), 2);
+    assert!(
+        compiled_candidates
+            .profile
+            .left_out
+            .iter()
+            .any(|item| item.candidate == 1 && item.reason == "sameServer"),
+        "collapsed second candidate must be reported as sameServer: {:?}",
+        compiled_candidates.profile.left_out
+    );
+}
+
+#[test]
+fn retained_snapshots_preserve_asymmetric_candidate_ip_and_rule_set_dns_across_recompile() {
+    use crate::profile::compile_profile_with_retained;
+
+    let primary = json!({
+        "outbounds": [node("proxy", "primary.example.com")],
+        "dns": {"hosts": {"primary.example.com": "192.0.2.10"}}
+    });
+    let candidate_server = json!({
+        "outbounds": [node("backup", "backup-v6.example.com")],
+        "dns": {"hosts": {"backup-v6.example.com": "2001:db8::99"}}
+    });
+    let own_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [{"action": "direct", "domains": ["full:one.test"], "ips": []}],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    }))
+    .unwrap();
+    let candidate_routes = json!({
+        "rules": [{"action": "direct", "domains": ["full:two.test"], "ips": []}],
+        "dnsServers": ["8.8.8.8"],
+        "fallbackAction": "proxy"
+    });
+    let runtime: RuntimeOptions = serde_json::from_value(json!({
+        "failoverCandidates": [{
+            "server": candidate_server,
+            "routes": candidate_routes,
+            "preferredIp": "ipv6"
+        }]
+    }))
+    .unwrap();
+
+    let first = compile_profile_with_retained(
+        primary.clone(),
+        Some(&own_routes),
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime,
+        Some(PreferredIp::Ipv4),
+        &[],
+    )
+    .unwrap();
+    let first_cfg: Value = serde_json::from_slice(&first.profile.config).unwrap();
+    assert!(
+        first_cfg.get(crate::profile::FAILOVER_HOSTS_KEY).is_none(),
+        "candidate bootstrap must live exclusively in its rule set DNS, not elarniFailoverHosts"
+    );
+    let first_failover = first.profile.failover.as_ref().expect("failover");
+    assert_eq!(first_failover.members.len(), 2);
+    let first_backup_tag = first_failover.members[1].tag.clone();
+    assert!(
+        first_failover.members[1].set.is_some(),
+        "asymmetric candidate must have its own rule set"
+    );
+
+    let recovery_tags = vec![first_backup_tag.clone()];
+    let reconstructed_from_json =
+        crate::outbound_registry::OutboundRegistry::from_compiled_config_with_options(
+            &first_cfg,
+            &first.profile.prefix,
+            PreferredIp::Ipv4,
+            &recovery_tags,
+        )
+        .unwrap()
+        .retained_snapshot();
+
+    let snapshot_sources = [
+        ("reconciled.retained", first.retained.clone()),
+        (
+            "profile.retained_outbounds()",
+            first.profile.retained_outbounds().unwrap(),
+        ),
+        ("from_compiled_config_with_options", reconstructed_from_json),
+    ];
+    for (label, retained_snapshot) in snapshot_sources {
+        let second = compile_profile_with_retained(
+            primary.clone(),
+            Some(&own_routes),
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            Some(PreferredIp::Ipv4),
+            &retained_snapshot,
+        )
+        .unwrap();
+        let second_failover = second.profile.failover.as_ref().expect("second failover");
+        assert_eq!(
+            second_failover.members[1].tag, first_backup_tag,
+            "{label}: unchanged asymmetric candidate must retain its exact tag"
+        );
+        assert!(
+            !second.reconciliation.requires_restart,
+            "{label}: unchanged asymmetric candidate must not require restart: {:?}",
+            second.reconciliation.restart_reasons
+        );
+        assert!(
+            second.reconciliation.restart_reasons.is_empty(),
+            "{label}: unexpected restart reasons: {:?}",
+            second.reconciliation.restart_reasons
+        );
+        assert!(
+            second.reconciliation.retired_tags.is_empty(),
+            "{label}: unexpected retired tags: {:?}",
+            second.reconciliation.retired_tags
+        );
+    }
+}

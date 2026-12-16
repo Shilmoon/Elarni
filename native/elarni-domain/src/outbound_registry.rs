@@ -1386,7 +1386,7 @@ impl OutboundRegistry {
                 outbound["protocol"].as_str(),
                 Some("freedom" | "blackhole" | "dns" | "loopback")
             );
-            let (domain, owner, eff_ip) = if is_recovery {
+            let (domain, owner, mut eff_ip) = if is_recovery {
                 (
                     OwnershipDomain::Recovery,
                     LogicalOwner::RecoveryMember {
@@ -1443,35 +1443,62 @@ impl OutboundRegistry {
             };
             let mut bootstrap_hosts = BTreeMap::new();
             let mut entry_dns_view = dns_view;
-            if is_recovery
-                && let Some(own_hosts_obj) = config
+            if is_recovery {
+                let matched_rule_set = config
+                    .get(crate::rule_sets::RULE_SETS_KEY)
+                    .and_then(|section| section.get("sets"))
+                    .and_then(Value::as_array)
+                    .and_then(|sets| {
+                        sets.iter().find(|set| {
+                            set.get("members")
+                                .and_then(Value::as_array)
+                                .is_some_and(|members| {
+                                    members.iter().any(|member| member.as_str() == Some(tag))
+                                })
+                        })
+                    });
+                if let Some(rule_set) = matched_rule_set {
+                    eff_ip = infer_rule_set_preferred_ip(rule_set, outbounds, eff_ip);
+                    entry_dns_view = crate::profile::outbound_dns_view(
+                        &all_endpoints,
+                        idx,
+                        &rule_set["dns"]["hosts"],
+                    );
+                    bootstrap_hosts = crate::profile::own_hosts(&all_endpoints, idx)
+                        .into_iter()
+                        .collect();
+                } else if let Some(own_hosts_obj) = config
                     .get(crate::profile::FAILOVER_HOSTS_KEY)
                     .and_then(|map| map.get(tag))
                     .and_then(Value::as_object)
-            {
-                let mut merged = config["dns"]["hosts"]
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
-                for (name, val) in own_hosts_obj {
-                    let addrs: Vec<String> = match val {
-                        Value::Array(items) => items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect(),
-                        Value::String(s) => vec![s.clone()],
-                        _ => Vec::new(),
-                    };
-                    if !addrs.is_empty() {
-                        bootstrap_hosts.insert(name.clone(), addrs);
+                {
+                    let mut merged = config["dns"]["hosts"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default();
+                    for (name, val) in own_hosts_obj {
+                        let addrs: Vec<String> = match val {
+                            Value::Array(items) => items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect(),
+                            Value::String(s) => vec![s.clone()],
+                            _ => Vec::new(),
+                        };
+                        if !addrs.is_empty() {
+                            bootstrap_hosts.insert(name.clone(), addrs);
+                        }
+                        if !merged.keys().any(|key| host_key(key) == host_key(name)) {
+                            merged.insert(name.clone(), val.clone());
+                        }
                     }
-                    if !merged.keys().any(|key| host_key(key) == host_key(name)) {
-                        merged.insert(name.clone(), val.clone());
-                    }
+                    entry_dns_view = crate::profile::outbound_dns_view(
+                        &all_endpoints,
+                        idx,
+                        &Value::Object(merged),
+                    );
                 }
-                entry_dns_view =
-                    crate::profile::outbound_dns_view(&all_endpoints, idx, &Value::Object(merged));
             }
             let effective = EffectiveOutboundConfig::new(
                 outbound.clone(),
@@ -2532,7 +2559,6 @@ impl OutboundRegistry {
         // client domains with different close/health semantics).
         if let Some(existing_idx) = self.entries.iter().position(|entry| {
             entry.domain == domain
-                && entry.sanitized_hash == sanitized_hash
                 && entry.effective == effective
                 && !blocked_tags.contains(&entry.tag)
         }) {
@@ -2775,5 +2801,84 @@ pub(crate) fn classify_helper_kind(
         Some("blackhole") => HelperOwnerKind::Block,
         Some("dns") => HelperOwnerKind::Dns,
         _ => HelperOwnerKind::Other,
+    }
+}
+
+fn infer_rule_set_preferred_ip(
+    rule_set: &Value,
+    outbounds: &[Value],
+    fallback: PreferredIp,
+) -> PreferredIp {
+    let referenced_tags: BTreeSet<&str> = rule_set
+        .pointer("/routing/rules")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|rule| rule.get("outboundTag").and_then(Value::as_str))
+        .collect();
+    for outbound in outbounds {
+        if outbound["protocol"] != "freedom" {
+            continue;
+        }
+        let Some(tag) = outbound["tag"].as_str() else {
+            continue;
+        };
+        if !referenced_tags.contains(tag) {
+            continue;
+        }
+        let strategy = outbound
+            .get("targetStrategy")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                outbound
+                    .pointer("/settings/domainStrategy")
+                    .and_then(Value::as_str)
+            });
+        match strategy {
+            Some("ForceIPv4") => return PreferredIp::Ipv4,
+            Some("ForceIPv6") => return PreferredIp::Ipv6,
+            Some("AsIs") => return PreferredIp::Automatic,
+            _ => {}
+        }
+    }
+    match rule_set
+        .pointer("/dns/queryStrategy")
+        .and_then(Value::as_str)
+    {
+        Some("UseIPv4") => PreferredIp::Ipv4,
+        Some("UseIPv6") => PreferredIp::Ipv6,
+        Some("UseIP") => {
+            if let Some(dns_overrides) = rule_set.get("dnsOutbounds").and_then(Value::as_object)
+                && !dns_overrides.is_empty()
+            {
+                let checks_v6 = dns_overrides.values().any(|settings| {
+                    settings.get("checkIPv6").and_then(Value::as_bool) == Some(true)
+                });
+                return if checks_v6 {
+                    PreferredIp::Automatic
+                } else {
+                    PreferredIp::Ipv6
+                };
+            }
+            for outbound in outbounds {
+                if outbound["protocol"] == "dns"
+                    && outbound["tag"]
+                        .as_str()
+                        .is_some_and(|tag| referenced_tags.contains(tag))
+                {
+                    return if outbound
+                        .pointer("/settings/checkIPv6")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        PreferredIp::Automatic
+                    } else {
+                        PreferredIp::Ipv6
+                    };
+                }
+            }
+            PreferredIp::Automatic
+        }
+        _ => fallback,
     }
 }

@@ -333,6 +333,17 @@ impl Combined {
             .into_iter()
             .next()
             .ok_or("invalid")?;
+        if placed
+            .outbounds
+            .iter()
+            .any(|existing| existing["tag"].as_str() == Some(tag.as_str()))
+            || next
+                .failover
+                .as_ref()
+                .is_some_and(|failover| failover.members.iter().any(|m| m.tag == tag))
+        {
+            return Err("sameServer");
+        }
         member["tag"] = json!(tag);
         placed.outbounds.push(member);
         let Placed {
