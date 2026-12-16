@@ -45,6 +45,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 - macOS: "Start hidden in the menu bar" under "Launch app at login" starts Elarni at login with only its menu bar item, as Windows and Linux start in the tray (and out of the Dock with Hide from the Dock on); the menu bar item, the Dock or opening Elarni again shows the window, and a start by the user, or one with the menu bar icon off, always shows it.
 - Windows and Linux: the Trusted Wi-Fi networks editor shows the network this computer has joined ("Connected now") and whether it is trusted, with a Trust button that adds it to the list.
 - Linux: **Connect without administrator approval** (Settings > Connection, with systemd) lets an administrator approve once so this account connects System-wide VPN without a password, as on Windows.
+- For contributors: XDNS fixtures (`Vendor/libXray/share/xdns_traffic_test.go`) pin what the unchanged DNS tunnel transport does before the app accepts it: TCP and UDP through a loopback authority with verified TLS, no bytes with a wrong TLS name, UUID or a silent resolver, and an opt-in run through lab recursive resolvers. `scripts/check-server-cores` also runs the XDNS client against the upstream server cores. Imports still refuse XDNS profiles.
 
 ### Fixed
 
