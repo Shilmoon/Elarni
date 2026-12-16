@@ -9,6 +9,8 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/subscription_domain.dart';
+
 // An OS setting that is either the user's own or a port Elarni pointed it at.
 final class _FakeOS implements SystemProxy {
   ProxySettings current = {'user': 'pac'};
@@ -1059,6 +1061,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        domainSync: settingsPlanDomain,
       );
       addTearDown(proxy.dispose);
 
@@ -1302,7 +1305,7 @@ void main() {
               'cleanedTargets': payload['targets'],
             };
           }
-          throw StateError('unexpected sync domain op: $operation');
+          return settingsPlanDomain(operation, payload);
         },
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel') {
@@ -1527,6 +1530,9 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (operation, payload) {
+          if (operation == 'settingsPlan') {
+            return settingsPlanDomain(operation, payload);
+          }
           if (operation == 'perAppRouting') {
             return {
               'schemaVersion': 1,

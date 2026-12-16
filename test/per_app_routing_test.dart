@@ -14,6 +14,7 @@ import 'package:elarni/per_app_routing.dart';
 import 'package:elarni/strings.dart' show lookupAppLocalizations;
 import 'package:elarni/tunnel_channel.dart';
 import 'support/field_finder.dart';
+import 'support/subscription_domain.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -6013,6 +6014,7 @@ void main() {
             },
             platformIO: (_, _) async => {},
             domainSync: (op, req) {
+              if (op == 'settingsPlan') return settingsPlanDomain(op, req);
               if (op == 'perAppRouting') {
                 expect(req['op'], 'validateSettings', reason: name);
                 expect(req['platform'], platform, reason: name);
@@ -6350,7 +6352,9 @@ void main() {
             'catalog': {'version': 1, 'committed': DesktopCatalog.empty()},
           },
           platformIO: (_, _) async => {},
-          domainSync: badDomain,
+          domainSync: (op, req) => op == 'settingsPlan'
+              ? settingsPlanDomain(op, req)
+              : badDomain(op, req),
         );
         addTearDown(proxy.dispose);
         await expectLater(

@@ -39,6 +39,8 @@ final class ElarniDomainFfi {
   static ElarniDomainFfi openLibrary(String path) =>
       _open(DynamicLibrary.open(path));
 
+  static ElarniDomainFfi openProcess() => _open(DynamicLibrary.process());
+
   static ElarniDomainFfi _open(DynamicLibrary library) {
     final bindings = ElarniNativeBindings(library);
     if (bindings.elarni_abi_version() != supportedAbi ||

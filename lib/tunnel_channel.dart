@@ -1737,6 +1737,41 @@ final class TunnelSettings {
     'excludedRoutes': excludedRoutes,
   };
 
+  /// Portable settings subset sent to Rust `settingsPlan`; platform-only fields
+  /// (`xrayTunEnabled`, `systemProxyEnabled`, `blockWithoutVPN`, `perApp*`, etc.)
+  /// stay in the desktop host.
+  Map<String, Object?> portableMap() => <String, Object?>{
+    'schemaVersion': schemaVersion,
+    'socksPort': socksPort,
+    'httpPort': httpPort,
+    'httpInboundEnabled': httpInboundEnabled,
+    'allowLAN': allowLAN,
+    'inboundAuthEnabled': inboundAuthEnabled,
+    'subscriptionAutoUpdateHours': subscriptionAutoUpdateHours,
+    'preferredIP': preferredIP,
+    'profilePreferredIP': profilePreferredIP == 'inherit'
+        ? null
+        : profilePreferredIP,
+    'profileDNSMode': profileDNSMode,
+    'useDNSFromJSON': useDNSFromJSON,
+    if (customDNS != null) 'customDNS': customDNS,
+    'sniffingEnabled': sniffingEnabled,
+    'fragmentationEnabled': fragmentationEnabled,
+    'fragmentPackets': fragmentPackets,
+    'fragmentLength': fragmentLength,
+    'fragmentInterval': fragmentInterval,
+    'muxEnabled': muxEnabled,
+    'tlsFingerprint': tlsFingerprint,
+    'memoryLimitMB': memoryLimitMB,
+    'idleTimeoutSeconds': idleTimeoutSeconds,
+    'tcpMaxConnections': tcpMaxConnections,
+    'udpMaxConnections': udpMaxConnections,
+    'logLevel': logLevel,
+    'includedRoutes': includedRoutes,
+    'excludedRoutes': excludedRoutes,
+    'trustedWiFiNetworks': trustedWiFiNetworks,
+  };
+
   TunnelSettings copyWith({
     bool? fragmentationEnabled,
     String? fragmentPackets,

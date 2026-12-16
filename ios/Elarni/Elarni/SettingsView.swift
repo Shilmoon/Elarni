@@ -364,9 +364,9 @@ struct ConnectionEditor: View {
         next.enforceRoutes = false
       }
     case .advanced:
-      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validFragmentPackets(value.fragmentPackets) { take(\.fragmentPackets) }
-      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentLength, low: 1, high: 65535) { take(\.fragmentLength) }
-      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validRange(value.fragmentInterval, low: 0, high: 1000) { take(\.fragmentInterval) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validFragmentField("fragmentPackets", value.fragmentPackets) { take(\.fragmentPackets) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validFragmentField("fragmentLength", value.fragmentLength) { take(\.fragmentLength) }
+      if !saving || next.fragmentationEnabled || IOSTunnelSettings.validFragmentField("fragmentInterval", value.fragmentInterval) { take(\.fragmentInterval) }
       take(\.tlsFingerprint)
       take(\.idleTimeoutSeconds); take(\.tcpMaxConnections); take(\.udpMaxConnections)
     }

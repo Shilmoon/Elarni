@@ -18,6 +18,8 @@ import 'package:elarni/main.dart'
         showWindowForQuit;
 import 'package:elarni/system_proxy.dart';
 
+import 'support/subscription_domain.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
@@ -505,7 +507,7 @@ void main() {
               'cleanedTargets': payload['targets'],
             };
           }
-          throw StateError('unexpected sync domain op: $operation');
+          return settingsPlanDomain(operation, payload);
         },
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
@@ -1095,6 +1097,9 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (operation, payload) {
+          if (operation == 'settingsPlan') {
+            return settingsPlanDomain(operation, payload);
+          }
           if (operation == 'perAppRouting') {
             return {
               'schemaVersion': 1,

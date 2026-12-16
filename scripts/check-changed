@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Run only the checks that the working tree's changes can affect, in parallel.
+
+Passing checks print one line; failing checks print the tail of their output.
+Each check still writes its own .build/check-results report.
+"""
+import argparse
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+root = Path(__file__).resolve().parent.parent
+python = sys.executable
+COMMANDS = {
+    'go': ['sh', 'scripts/check-tests', 'go'],
+    'rust': ['sh', 'scripts/check-tests', 'rust'],
+    'flutter': ['sh', 'scripts/check-tests', 'flutter'],
+    'swift': ['sh', 'scripts/check-tests', 'swift'],
+    # Compiles the iPhone app, its extensions and its tests; scripts/check-ios <simulator> runs them.
+    'ios': ['sh', 'scripts/check-ios', '--build'],
+    'windows': [python, 'scripts/check-windows'],
+    'scripts': [python, 'scripts/check_report.py', '--', python, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', '*_test.py'],
+    'lint': ['sh', 'scripts/check-tests', 'lint'],
+    'race': ['sh', 'scripts/check-tests', 'race'],
+}
+QUIET = ('.md', '.txt', '.gitignore', '.gitattributes')
+PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
+PACKAGED_ROOT_NOTICES = ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES')
+
+
+def is_quiet(path):
+    """True only for non-build documentation/ignore files that need no local check."""
+    if path == 'CMakeLists.txt' or path.endswith('/CMakeLists.txt'):
+        return False
+    if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
+        return False
+    if path in PACKAGED_LINUX_DOCS or path in PACKAGED_ROOT_NOTICES:
+        return False
+    return (path.endswith(QUIET) or path.startswith('docs/')
+            or path.startswith('.') and not path.startswith('.github/'))
+# Go's timing tests (TestRealtimeFlowSkipsDownloadQueues) miss their bounds while other suites load the CPU,
+# so go (about 30 s) runs alone before the rest start.
+ALONE_FIRST = 'go'
+# Under a memory cap these do not fit together: the Flutter tests' processes (about 2 GB), the Go race tests with their
+# linker (about 2 GB) and the desktop flow's shards as they start (six alive, about 0.8 GB each) filled the Linux
+# container's 8 GB, and the kernel killed a race test ("signal: killed"). The Rust tests and clippy, which start with
+# them, can outlast both (rustc and its linker after a Cargo.lock or toolchain change), and the shards would start
+# beside their builds. There the desktop flow starts once the other four have ended; with ROOMY or more, or no cap,
+# they all run together.
+AFTER = {'windows': ('flutter', 'race', 'rust', 'lint')}
+ROOMY = 12 << 30
+
+
+def memory_cap():
+    """The memory limit of this process's cgroup in bytes; None without one."""
+    try:
+        text = Path(os.environ.get('ELARNI_MEMORY_MAX_FILE', '/sys/fs/cgroup/memory.max')).read_text().strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def changed(base):
+    def git(*args):
+        output = subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True).stdout
+        return [path for path in output.decode().split('\0') if path]
+    return sorted(set(git('diff', '--name-only', '--no-renames', '-z', base)) |
+                  set(git('ls-files', '--others', '--exclude-standard', '-z')))
+
+
+def select(paths):
+    selected, unmapped = set(), []
+    for path in paths:
+        hits = set()
+        if path.startswith(('Vendor/Xray-core/', 'Vendor/libXray/', 'Vendor/quic-go/', 'Vendor/sagernet-quic-go/', 'Vendor/wireguard-go/')) or path in ('go.work', 'go.work.sum'):
+            hits |= {'go', 'windows', 'swift', 'ios'}
+        if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
+            hits |= {'rust', 'swift', 'ios'}
+            # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
+            if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
+                hits.add('go')
+            if path.startswith('native/elarni-domain/tests/fixtures/'):
+                hits.add('flutter')
+            if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
+                hits.add('windows')
+        if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
+            hits |= {'flutter', 'windows'}
+        if path.startswith('test/'):
+            # The desktop flow also picks the windows_*.png codes from its file dialog.
+            desktop = path.startswith('test/windows_proxy') or path.startswith('test/windows_') and path.endswith('.png')
+            if desktop:
+                hits |= {'flutter', 'windows'}
+            elif path.endswith('.dart'):
+                hits.add('flutter')
+        # The iPhone app links the macOS sources (ios/Elarni/*/Shared); the macOS suites compile nothing of ios/.
+        # test/l10n_test.dart validates Apple localization catalogs and MainMenu strings/XIB.
+        if path.startswith('macos/'):
+            hits |= {'swift', 'ios'}
+            if path.endswith(('.xcstrings', '.strings', '.xib')):
+                hits.add('flutter')
+        if path.startswith('ios/'):
+            hits.add('ios')
+            if path.endswith(('.xcstrings', '.strings')):
+                hits.add('flutter')
+        if path == 'scripts/check-tests':
+            hits |= {'go', 'rust', 'flutter', 'swift'}
+        elif path == 'scripts/check-windows':
+            hits.add('windows')
+        elif path.startswith(('scripts/', 'design/')):
+            # scripts/palette_test.py checks the files generated from design/palette.json.
+            hits.add('scripts')
+        # CI runs the desktop flow off macOS and the Swift checks only on macOS.
+        hits -= {'windows'} if sys.platform == 'darwin' else {'swift', 'ios'}
+        if hits:
+            selected |= hits
+        elif not is_quiet(path):
+            unmapped.append(path)
+    # CI's static checks (rustfmt, clippy, gofmt) run only on Linux.
+    if sys.platform.startswith('linux') and selected & {'go', 'rust'}:
+        selected.add('lint')
+    return sorted(selected), unmapped
+
+
+# The jobs of .github/workflows/checks.yml, and the ones a change inside a platform's own folder needs. Its own build
+# is not all: the Flutter suite reads the Android, iPhone and macOS translations (test/l10n_test.dart), the script
+# tests name files of each folder in the source package, the iPhone app links macOS sources, and both the Linux and
+# macOS builds install license files from windows/. Any other code runs every job.
+CI_JOBS = ('linux', 'windows', 'macos', 'macos-release', 'apple')
+PLATFORM_JOBS = {'android/': {'linux'}, 'ios/': {'macos', 'apple'}, 'macos/': {'macos', 'macos-release', 'apple'},
+                 'windows/': {'linux', 'windows'}, 'linux/': {'linux'}}
+
+
+def ci_jobs(paths, every):
+    jobs = set()
+    for path in paths:
+        if path in PACKAGED_LINUX_DOCS:
+            jobs |= set(CI_JOBS) if every else {'linux'}
+            continue
+        if path in PACKAGED_ROOT_NOTICES:
+            # Bundled into Linux/Android packages, Windows packages, macOS app, and iOS app (via symlinks).
+            jobs |= set(CI_JOBS) if every else {'linux', 'windows', 'macos-release', 'apple'}
+            continue
+        # Documentation, as the workflow has always told it from code.
+        if path.endswith('.md') or path.startswith('docs/'):
+            continue
+        if path.startswith('windows/') and path.endswith('_LICENSE.txt'):
+            jobs |= set(CI_JOBS) if every else {'linux', 'windows', 'macos-release'}
+            continue
+        own = next((needed for folder, needed in PLATFORM_JOBS.items() if path.startswith(folder)), None)
+        jobs |= set(CI_JOBS) if every or own is None else own
+    return [job for job in CI_JOBS if job in jobs]
+
+
+def everything():
+    # Every check CI runs on this OS; the static and race checks run only on Linux.
+    names = set(COMMANDS) - ({'windows'} if sys.platform == 'darwin' else {'swift', 'ios'})
+    return sorted(names if sys.platform.startswith('linux') else names - {'lint', 'race'})
+
+
+def tail(text, lines=80):
+    return '\n'.join(text.rstrip().splitlines()[-lines:])
+
+
+def main():
+    # A legacy console code page cannot encode every character a check prints;
+    # crashing here would orphan the checks still running.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors='replace')
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--base', default='HEAD', help='compare against this commit (default: HEAD)')
+    parser.add_argument('--all', action='store_true', help='run every check CI runs on this OS, changed or not')
+    parser.add_argument('--dry-run', action='store_true', help='print the selected checks without running them')
+    parser.add_argument('--ci-jobs', action='store_true',
+                        help='print the jobs of the checks workflow that the changed paths on standard input need; '
+                             'with --all, every job unless the paths are documentation')
+    arguments = parser.parse_args()
+    if arguments.ci_jobs:
+        print(*ci_jobs(sys.stdin.read().splitlines(), arguments.all))
+        return 0
+    selected, unmapped = (everything(), []) if arguments.all else select(changed(arguments.base))
+    if unmapped:
+        print('No local check covers: ' + ', '.join(unmapped), file=sys.stderr)
+    if arguments.dry_run:
+        print(*selected)
+        return 0
+    if not selected:
+        print('UNCHECKED: only CI covers these changes' if unmapped else 'Nothing to check.')
+        return 1 if unmapped else 0
+    # One slot for the whole run: the checks below run side by side inside it. Imported here: CI picks its jobs
+    # with --ci-jobs from a checkout that holds only this file.
+    import check_slots
+    with check_slots.held('check-changed ' + ' '.join(selected)):
+        return run(selected, unmapped)
+
+
+def _terminate_pending(pending):
+    if not pending:
+        return
+    for process, _log, _began in pending.values():
+        if process.poll() is not None:
+            continue
+        if os.name == 'nt':
+            try:
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+            except OSError:
+                process.terminate()
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 5.0
+    for process, log, _began in pending.values():
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            if os.name == 'nt':
+                process.kill()
+            else:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait()
+        finally:
+            log.close()
+    pending.clear()
+
+
+def run(selected, unmapped):
+    environment = dict(os.environ, ELARNI_FLUTTER_REPORTER='failures-only', CARGO_TERM_QUIET='true')
+    environment.pop('ELARNI_CHECK_REPORT', None)
+    started = time.monotonic()
+    cap = memory_cap()
+    after = AFTER if cap is not None and cap < ROOMY else {}
+    waiting, pending = list(selected), {}
+    failed = []
+    interrupted_signal = None
+
+    def handle_signal(number, _frame):
+        nonlocal interrupted_signal
+        interrupted_signal = number
+        raise KeyboardInterrupt
+
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if os.name == 'nt':
+        signals.append(signal.SIGBREAK)
+    handlers = {number: signal.signal(number, handle_signal) for number in signals}
+    try:
+        while waiting or pending:
+            for name in list(waiting):
+                if any(other in waiting or other in pending for other in after.get(name, ())):
+                    continue
+                if name == ALONE_FIRST or (ALONE_FIRST not in waiting and ALONE_FIRST not in pending):
+                    waiting.remove(name)
+                    log = tempfile.TemporaryFile()
+                    pending[name] = (
+                        subprocess.Popen(
+                            COMMANDS[name], cwd=root, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                            start_new_session=os.name != 'nt',
+                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0,
+                        ),
+                        log, time.monotonic(),
+                    )
+            for name, (process, log, began) in list(pending.items()):
+                code = process.poll()
+                if code is None:
+                    continue
+                del pending[name]
+                try:
+                    log.seek(0)
+                    output = log.read().decode(errors='replace')
+                finally:
+                    log.close()
+                report = next((line.split(': ', 1)[1] for line in output.splitlines() if line.startswith('Check report: ')), '')
+                print(f"{'PASS' if code == 0 else 'FAIL'} {name} {time.monotonic() - began:.0f}s {report}".rstrip(), flush=True)
+                # A check that passed only on its retry says so on a FLAKY line.
+                for line in output.splitlines():
+                    if line.startswith('FLAKY '):
+                        print(line, flush=True)
+                if code:
+                    failed.append(name)
+                    print(tail(output), flush=True)
+            time.sleep(.2)
+    except KeyboardInterrupt:
+        return 128 + (interrupted_signal or signal.SIGINT)
+    finally:
+        _terminate_pending(pending)
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+    print(f"{'FAILED: ' + ' '.join(failed) if failed else 'All passed'} in {time.monotonic() - started:.0f}s")
+    if unmapped:
+        print('UNCHECKED: only CI covers ' + ', '.join(unmapped))
+    return 1 if failed or unmapped else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

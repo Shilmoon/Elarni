@@ -823,6 +823,7 @@ extension _ProxyCommands on DesktopProxy {
                       domainPath,
                       candidate.data,
                       unchecked,
+                      portableDefaults: candidate.portableDefaults,
                     );
             } on PlatformException catch (error) {
               if (error.code != 'unsupported_profile') rethrow;
@@ -830,6 +831,7 @@ extension _ProxyCommands on DesktopProxy {
                 domainPath,
                 candidate.data,
                 {for (final node in nodes) node['id']! as String},
+                portableDefaults: candidate.portableDefaults,
               );
               if (refused.isEmpty) rethrow;
             }
@@ -938,6 +940,7 @@ extension _ProxyCommands on DesktopProxy {
                   domainPath,
                   candidate.data,
                   unchecked,
+                  portableDefaults: candidate.portableDefaults,
                 );
                 if (refused.isNotEmpty &&
                     !candidate.dropRefused(local.id, refused, added: added))
@@ -952,6 +955,7 @@ extension _ProxyCommands on DesktopProxy {
                 domainPath,
                 candidate.data,
                 added,
+                portableDefaults: candidate.portableDefaults,
               );
               if (!candidate.dropRefused(local.id, refused, added: added))
                 rethrow;
@@ -1154,6 +1158,7 @@ extension _ProxyCommands on DesktopProxy {
                 excludedRoutes: _canonicalRoutes(settings.excludedRoutes),
               )
               .toMap();
+          _validateSettings(candidate);
         case 'updateInboundCredentials':
           final username = args['username'], password = args['password'];
           final controls = RegExp(r'[\x00-\x1f\x7f-\x9f]');

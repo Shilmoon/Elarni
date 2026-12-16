@@ -610,35 +610,39 @@ pub(crate) fn apply_tls_fingerprint(outbound: &mut Value, runtime: &RuntimeOptio
     }
 }
 
+/// Validates an ASCII single number or `low-high` fragmentation range within `min..=max`
+/// and at most 11 bytes (`"65535-65535"`). Shared by `compiler.rs` and `settings.rs`.
+pub(crate) fn valid_fragment_range(value: &str, min: u16, max: u16) -> bool {
+    if value.len() > 11 {
+        return false;
+    }
+    let parts: Vec<_> = value.split('-').collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match (
+        parts[0].parse::<u16>(),
+        parts[parts.len() - 1].parse::<u16>(),
+    ) {
+        (Ok(low), Ok(high)) => low >= min && low <= high && high <= max,
+        _ => false,
+    }
+}
+
 pub(crate) fn apply_outbound_runtime(
     proxy_outbound: &mut Value,
     runtime: &RuntimeOptions,
     fragment_tag: &str,
 ) -> Result<Option<Value>, CompileError> {
-    fn range(value: &str, min: u16, max: u16) -> bool {
-        if value.len() > 11 {
-            return false;
-        }
-        let parts: Vec<_> = value.split('-').collect();
-        if parts.is_empty()
-            || parts.len() > 2
-            || parts
-                .iter()
-                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        match (
-            parts[0].parse::<u16>(),
-            parts[parts.len() - 1].parse::<u16>(),
-        ) {
-            (Ok(low), Ok(high)) => low >= min && low <= high && high <= max,
-            _ => false,
-        }
-    }
-    if (runtime.fragment_packets != "tlshello" && !range(&runtime.fragment_packets, 1, 65535))
-        || !range(&runtime.fragment_length, 1, 65535)
-        || !range(&runtime.fragment_interval, 0, 1000)
+    if (runtime.fragment_packets != "tlshello"
+        && !valid_fragment_range(&runtime.fragment_packets, 1, 65535))
+        || !valid_fragment_range(&runtime.fragment_length, 1, 65535)
+        || !valid_fragment_range(&runtime.fragment_interval, 0, 1000)
     {
         return Err(CompileError::InvalidFragmentation);
     }

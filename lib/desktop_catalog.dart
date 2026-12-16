@@ -163,33 +163,45 @@ final class DesktopCatalog {
     this.native,
     this.domain, {
     DateTime Function()? clock,
-  }) : clock = clock ?? DateTime.now;
+    CatalogMap? portableDefaults,
+  }) : clock = clock ?? DateTime.now,
+       _portableDefaults = portableDefaults;
   final CatalogMap data;
   final DesktopRequest native;
   final DomainRequest domain;
   // Tests move the refresh schedule's clock instead of waiting for it.
   final DateTime Function() clock;
-  static CatalogMap empty() => {
-    'version': 1,
-    'installationID': desktopID(),
-    'selectedNodeId': null,
-    // Other local apps must not reach the listeners without a login (v2rayNG #5457).
-    'settings': const TunnelSettings(
-      xrayTunEnabled: true,
-      memoryLimitMB: 0,
-      inboundAuthEnabled: true,
-    ).toMap(),
-    'inboundCredentials': {
-      'username': desktopID().substring(0, 32),
-      'password': desktopID().substring(0, 32),
-    },
-    'sessionLimitsMigrated': true,
-    'subscriptions': <Object?>[],
-    'profiles': <Object?>[],
-    'assignments': <String, Object?>{},
-  };
-  DesktopCatalog copy() =>
-      DesktopCatalog(copyCatalog(data), native, domain, clock: clock);
+  final CatalogMap? _portableDefaults;
+  CatalogMap? get portableDefaults => _portableDefaults;
+  static CatalogMap empty({CatalogMap? portableDefaults}) {
+    final defaults = TunnelSettings.fromMap({
+      ...?portableDefaults,
+      'xrayTunEnabled': true,
+      // Other local apps must not reach the listeners without a login (v2rayNG #5457).
+      'inboundAuthEnabled': true,
+    });
+    return {
+      'version': 1,
+      'installationID': desktopID(),
+      'selectedNodeId': null,
+      'settings': defaults.toMap(),
+      'inboundCredentials': {
+        'username': desktopID().substring(0, 32),
+        'password': desktopID().substring(0, 32),
+      },
+      'sessionLimitsMigrated': true,
+      'subscriptions': <Object?>[],
+      'profiles': <Object?>[],
+      'assignments': <String, Object?>{},
+    };
+  }
+  DesktopCatalog copy() => DesktopCatalog(
+    copyCatalog(data),
+    native,
+    domain,
+    clock: clock,
+    portableDefaults: _portableDefaults,
+  );
 
   /// What a compile of one server reads: that server alone in its
   /// subscription, the routing profile assigned to it, and this catalog's
@@ -219,6 +231,7 @@ final class DesktopCatalog {
           native,
           domain,
           clock: clock,
+          portableDefaults: _portableDefaults,
         );
       }
     }
@@ -718,10 +731,19 @@ final class DesktopCatalog {
   List<CatalogMap> get routes => catalogList(data['profiles']);
   CatalogMap get assignments => catalogMap(data['assignments']);
   String? get selected => data['selectedNodeId'] as String?;
-  TunnelSettings get settings => TunnelSettings.fromMap({
-    ...catalogMap(data['settings']),
-    'inboundCredentialsConfigured': data['inboundCredentials'] is Map,
-  });
+  TunnelSettings get settings {
+    final stored = catalogMap(data['settings']);
+    final merged = <String, Object?>{
+      ...?_portableDefaults,
+      ...stored,
+      'inboundCredentialsConfigured': data['inboundCredentials'] is Map,
+    };
+    if (stored['profileDNSMode'] == null &&
+        stored['useDNSFromJSON'] == false) {
+      merged.remove('profileDNSMode');
+    }
+    return TunnelSettings.fromMap(merged);
+  }
   CatalogMap settingsSnapshot() => {
     ...settings.toMap(),
     'inboundCredentialsConfigured': data['inboundCredentials'] is Map,

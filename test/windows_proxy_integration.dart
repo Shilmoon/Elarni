@@ -13444,15 +13444,16 @@ child.stdin.close(); child.wait(timeout=10)
         onTimeout: () => fail('No scheduled refresh started'),
       );
       // The user never started this refresh, so it must not reject their Save.
+      final appDir = Platform.isLinux
+          ? '/opt/discord/'
+          : r'C:\Users\Friend\AppData\Local\Discord\';
       final saving = backend.control.updateTunnelSettings(
         (await backend.control.tunnelSettings()).copyWith(
-          perAppProcesses: [r'C:\Users\Friend\AppData\Local\Discord\'],
+          perAppProcesses: [appDir],
         ),
       );
       release.complete();
-      expect((await saving).perAppProcesses, [
-        r'C:\Users\Friend\AppData\Local\Discord\',
-      ]);
+      expect((await saving).perAppProcesses, [appDir]);
     } finally {
       if (!release.isCompleted) release.complete();
       await feed.close(force: true);

@@ -146,6 +146,156 @@ struct NativeControlChecks {
       }
     }
     print("PASS Custom DNS is kept as a draft and reaches the compiler only while chosen")
+    // Replay the shared settings_plan.json golden fixture against live Rust settingsPlan and AppTunnelSettings.
+    do {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
+      let fixtureData = try Data(contentsOf: fixtureURL)
+      guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+            fixture["schemaVersion"] as? Int == 1,
+            let cases = fixture["cases"] as? [[String: Any]], cases.count >= 50 else {
+        throw Failure(message: "settings_plan.json missing or invalid")
+      }
+      for entry in cases {
+        guard let name = entry["name"] as? String,
+              let payload = entry["payload"] as? [String: Any],
+              let expected = entry["response"] as? [String: Any] else {
+          throw Failure(message: "malformed case in settings_plan.json")
+        }
+        let actual = try AppTunnelSettings.settingsPlan(payload)
+        let actualBytes = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+        let expectedBytes = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+        guard actualBytes == expectedBytes else {
+          throw Failure(message: "settingsPlan mismatch for \(name)")
+        }
+      }
+      // macOS equal-port rule depends on httpInboundEnabled; credentials stay local; default DNS derives useDNSFromJSON false.
+      let equalOff = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": false], base: .defaults)
+      guard equalOff.socksPort == 10_890, equalOff.httpPort == 10_890 else { throw Failure(message: "macOS equal ports off failed") }
+      do {
+        _ = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": true], base: .defaults)
+        throw Failure(message: "macOS accepted equal ports with httpInboundEnabled true")
+      } catch RunnerTunnelError.invalidSettings {}
+      let defaultDNS = try AppTunnelSettings(arguments: ["profileDNSMode": "default"], base: .defaults)
+      guard !defaultDNS.useDNSFromJSON, defaultDNS.compilerRuntime["useDnsFromJson"] as? Bool == false else {
+        throw Failure(message: "macOS default DNS did not derive useDNSFromJSON false")
+      }
+      var withCreds = AppTunnelSettings.defaults
+      withCreds.inboundAuthEnabled = true; withCreds.allowLAN = true; withCreds.inboundCredentialRef = "inbound.1"
+      try withCreds.validate()
+      guard withCreds.connectionPlanMap["inboundCredentialRef"] as? String == "inbound.1" else {
+        throw Failure(message: "macOS lost local inboundCredentialRef in connectionPlanMap")
+      }
+      // Rust rejects credential and OS-only keys if any caller attempts to send them.
+      let credStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "validate", "platform": "macos", "settings": ["inboundCredentialRef": "inbound.1"], "hasCredentials": true,
+      ])
+      guard credStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject inboundCredentialRef in settings")
+      }
+      let osKeyStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "runtime", "platform": "macos", "settings": ["protectOnFailure": true],
+      ])
+      guard osKeyStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject OS-only key in settings")
+      }
+      // Outgoing portable payload stays portable-only while connectionPlanMap preserves macOS runtime fields.
+      var fullMac = AppTunnelSettings.resolvedDefaults()
+      fullMac.xrayTunEnabled = true; fullMac.protectOnFailure = true; fullMac.hideVPNIcon = true
+      let outgoing = fullMac.portableSettingsPayload()
+      for osKey in ["xrayTunEnabled", "protectOnFailure", "hideVPNIcon", "onDemandEnabled", "perAppTargets", "inboundCredentialRef"] {
+        guard outgoing[osKey] == nil else {
+          throw Failure(message: "macOS portableSettingsPayload leaked OS-only key \(osKey)")
+        }
+      }
+      let plan = fullMac.connectionPlanMap
+      guard plan["xrayTunEnabled"] as? Bool == true, plan["hideVPNIcon"] as? Bool == true,
+            plan["protectOnFailure"] == nil,
+            plan["onDemandEnabled"] == nil,
+            plan["disconnectOnSleep"] == nil else {
+        throw Failure(message: "macOS connectionPlanMap did not preserve local runtime fields cleanly")
+      }
+      // Regression: legacy saved record with useDNSFromJSON: false and no profileDNSMode must stay default/false
+      // through load, runtime projection, compilerRuntime, and subsequent unrelated updates.
+      do {
+        let legacySuite = "elarni.settings-legacy-dns.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyJSON = try JSONSerialization.data(withJSONObject: ["useDNSFromJSON": false])
+        legacyDefaults.set(legacyJSON, forKey: "ElarniTunnelSettingsV1")
+        let legacyStore = TunnelSettingsStore(defaults: legacyDefaults)
+        guard legacyStore.current.useDNSFromJSON == false,
+              legacyStore.current.profileDNSMode == "default",
+              legacyStore.current.connectionPlanMap["profileDNSMode"] as? String == "default",
+              legacyStore.current.connectionPlanMap["useDNSFromJSON"] as? Bool == false,
+              legacyStore.current.compilerRuntime["profileDnsMode"] as? String == "default" else {
+          throw Failure(message: "macOS legacy useDNSFromJSON:false regressed to profile DNS")
+        }
+        let edited = try AppTunnelSettings(arguments: ["socksPort": 10_895], base: legacyStore.current)
+        guard edited.socksPort == 10_895,
+              edited.useDNSFromJSON == false,
+              edited.profileDNSMode == "default",
+              edited.connectionPlanMap["profileDNSMode"] as? String == "default" else {
+          throw Failure(message: "macOS unrelated update reversed legacy DNS opt-out")
+        }
+      }
+      // Regression: near-60KiB saved macOS settings (128 per-app block targets with 226-227 byte paths + UUID ref)
+      // must load cleanly without exceeding maxSettingsPayloadBytes or falling back to defaults.
+      do {
+        let nearSuite = "elarni.settings-near-limit.\(UUID().uuidString)"
+        let nearDefaults = UserDefaults(suiteName: nearSuite)!
+        defer { nearDefaults.removePersistentDomain(forName: nearSuite) }
+        var near = AppTunnelSettings.resolvedDefaults()
+        near.xrayTunEnabled = true
+        near.perAppMode = "bypass"
+        near.inboundAuthEnabled = true
+        let credRef = "inbound." + UUID().uuidString.lowercased()
+        near.inboundCredentialRef = credRef
+        let processes = (0..<128).map { i -> String in
+          let prefix = String(format: "/Applications/NearLimitApp-%03d-", i)
+          let suffix = ".app"
+          let targetLen = (i < 104) ? 228 : 227
+          return prefix + String(repeating: "a", count: max(1, targetLen - prefix.count - suffix.count)) + suffix
+        }
+        near.perAppProcesses = processes
+        near.perAppTargets = Dictionary(uniqueKeysWithValues: processes.map { ($0, "block") })
+        var sizedCheck = near.connectionPlanMap
+        sizedCheck["perAppTargets"] = near.perAppTargets
+        let sizedBytes = (try JSONSerialization.data(withJSONObject: sizedCheck, options: [.sortedKeys])).count
+        guard sizedBytes > AppTunnelSettings.maxSettingsPayloadBytes - 50,
+              sizedBytes <= AppTunnelSettings.maxSettingsPayloadBytes else {
+          throw Failure(message: "near-limit fixture size \(sizedBytes) not within 50 bytes of \(AppTunnelSettings.maxSettingsPayloadBytes)")
+        }
+        try near.validate()
+        nearDefaults.set(try JSONEncoder().encode(near), forKey: "ElarniTunnelSettingsV1")
+        let nearStore = TunnelSettingsStore(defaults: nearDefaults)
+        guard nearStore.current.perAppMode == "bypass",
+              nearStore.current.perAppTargets.count == 128,
+              nearStore.current.inboundCredentialRef == credRef else {
+          throw Failure(message: "near-limit saved macOS settings fell back to defaults on load")
+        }
+      }
+      // Changing a Rust default propagates through TunnelSettingsStore initialization and omitted-field loads.
+      defer { AppTunnelSettings.domainPlan = nil }
+      AppTunnelSettings.domainPlan = { payload in
+        var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
+        if payload["op"] as? String == "defaults" {
+          reply["socksPort"] = 10_999
+          reply["idleTimeoutSeconds"] = 900
+        }
+        return reply
+      }
+      let suiteName = "elarni.settings-defaults.\(UUID().uuidString)"
+      let freshDefaults = UserDefaults(suiteName: suiteName)!
+      defer { freshDefaults.removePersistentDomain(forName: suiteName) }
+      let freshStore = TunnelSettingsStore(defaults: freshDefaults)
+      guard freshStore.current.socksPort == 10_999, freshStore.current.idleTimeoutSeconds == 900,
+            freshStore.current.onDemandEnabled == false else {
+        throw Failure(message: "macOS TunnelSettingsStore did not consume injected Rust defaults")
+      }
+    }
+    print("PASS macOS settings_plan.json golden fixture replay and AppTunnelSettings parity")
     // Regression: non-byte-aligned CIDR prefixes (e.g. 172.16.0.0/12, fc00::/7) previously trapped
     // in masked() because `0xff << (8 - remaining)` overflowed UInt8.
     let maskedRoutes = try AppTunnelSettings(arguments: [

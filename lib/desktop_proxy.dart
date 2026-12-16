@@ -566,11 +566,15 @@ final class DesktopProxy {
             if (envelope['version'] != 1 || envelope['committed'] is! Map)
               throw const FormatException();
             pending = envelope['pending'];
+            final portableDefaults = DesktopProxy.portableDefaults(
+              _settingsPlanDomain,
+            );
             _catalog = DesktopCatalog(
               catalogMap(envelope['committed']),
               _native,
               _domainRequest,
               clock: _refreshClock,
+              portableDefaults: portableDefaults,
             )..validate();
           } on PlatformException {
             rethrow;
@@ -584,11 +588,15 @@ final class DesktopProxy {
           if (migrated || pending != null)
             await _save({'version': 1, 'committed': _catalog!.data});
         } else {
+          final portableDefaults = DesktopProxy.portableDefaults(
+            _settingsPlanDomain,
+          );
           _catalog = DesktopCatalog(
-            DesktopCatalog.empty(),
+            DesktopCatalog.empty(portableDefaults: portableDefaults),
             _native,
             _domainRequest,
             clock: _refreshClock,
+            portableDefaults: portableDefaults,
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
@@ -783,7 +791,8 @@ final class DesktopProxy {
                   final context = _compileContext(
                     catalog,
                     routing,
-                    _preferring(settings, preference),
+                    settings,
+                    nodeIpPreference: preference,
                   );
                   final chained = DesktopCatalog.chainedPerAppTargets(
                     catalogList(
@@ -807,10 +816,8 @@ final class DesktopProxy {
                       context: _compileContext(
                         catalog,
                         routing,
-                        _preferring(
-                          settings,
-                          preference,
-                        ).copyWith(perAppMode: 'off'),
+                        settings.copyWith(perAppMode: 'off'),
+                        nodeIpPreference: preference,
                       ),
                       error: null,
                     );
@@ -844,12 +851,15 @@ final class DesktopProxy {
   static Future<Map<String, String>> _digestsOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(
       path,
       (request) => {
-        for (final input in _compileInputs(_workerCatalog(data, request)))
+        for (final input in _compileInputs(
+          _workerCatalog(data, request, portableDefaults: portableDefaults),
+        ))
           if (nodeIds.contains(input.node['id']))
             input.node['id']! as String: sha256
                 .convert(
@@ -871,12 +881,13 @@ final class DesktopProxy {
   static Future<Set<String>> _refusedOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String>{};
       for (final input in _compileInputs(
-        _workerCatalog(data, request),
+        _workerCatalog(data, request, portableDefaults: portableDefaults),
         checking: true,
       )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
@@ -892,16 +903,36 @@ final class DesktopProxy {
     }),
   );
 
+  static String compileWithWorker(
+    CatalogMap data,
+    DomainRequest request,
+    String nodeId, {
+    CatalogMap? portableDefaults,
+  }) {
+    final catalog = _workerCatalog(
+      data,
+      request,
+      portableDefaults: portableDefaults,
+    );
+    return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
+        as String;
+  }
+
   static Future<String> _compileOff(
     String path,
     CatalogMap data,
-    String nodeId,
-  ) => Isolate.run(
-    () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
-      return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
-          as String;
-    }),
+    String nodeId, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
+    () => _withDomain(
+      path,
+      (request) => compileWithWorker(
+        data,
+        request,
+        nodeId,
+        portableDefaults: portableDefaults,
+      ),
+    ),
   );
 
   // The config of a tunnel whose core may move to [backups] by itself, and
@@ -910,10 +941,15 @@ final class DesktopProxy {
     String path,
     CatalogMap data,
     String nodeId,
-    List<String> backups,
-  ) => Isolate.run(
+    List<String> backups, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
+      final catalog = _workerCatalog(
+        data,
+        request,
+        portableDefaults: portableDefaults,
+      );
       final reply = _compileWith(
         request,
         catalog,
@@ -926,11 +962,13 @@ final class DesktopProxy {
 
   static DesktopCatalog _workerCatalog(
     CatalogMap data,
-    DomainRequest request,
-  ) => DesktopCatalog(
+    DomainRequest request, {
+    CatalogMap? portableDefaults,
+  }) => DesktopCatalog(
     data,
     (_, _) => throw StateError('Compile workers make no platform calls.'),
     request,
+    portableDefaults: portableDefaults ?? DesktopProxy.portableDefaults(request),
   );
 
   static T _withDomain<T>(String path, T Function(DomainRequest) work) {
@@ -1001,7 +1039,8 @@ final class DesktopProxy {
       _compileContext(
         catalog,
         routeID == null ? null : catalog.route(routeID as String),
-        _nodeSettings(catalog, node),
+        catalog.settings,
+        nodeIpPreference: node['ipPreference'] as String?,
         failoverCandidates: DesktopAutomation.coreCandidates(catalog, backups),
       ),
       node,
@@ -1035,40 +1074,88 @@ final class DesktopProxy {
     }
   }
 
+  /// Test-only fallback for `settingsPlan` when pure-Dart tests pass a
+  /// placeholder [domainPath] without [domainSync]. Always null in production.
+  static DomainRequest? testSettingsPlanFallback;
+
+  DomainRequest get _settingsPlanDomain =>
+      _domainSync == null &&
+          testSettingsPlanFallback != null &&
+          !File(domainPath).existsSync()
+      ? testSettingsPlanFallback!
+      : _domainRequest;
+
+  /// Calls `settingsPlan` through [domain] and enforces `schemaVersion == 1`.
+  static CatalogMap settingsPlanRequest(
+    DomainRequest domain,
+    CatalogMap payload,
+  ) {
+    final reply = domain('settingsPlan', payload);
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw desktopError('native_unavailable');
+    }
+    return reply;
+  }
+
+  /// Portable settings defaults from Rust `settingsPlan(op: "defaults")`.
+  static CatalogMap portableDefaults(DomainRequest domain) =>
+      settingsPlanRequest(domain, const {'op': 'defaults'});
+
+  /// Migrates legacy saved probe modes (such as `activeProxy` -> `proxy`) via
+  /// Rust `settingsPlan`, returning [fallback] for absent or invalid values.
+  static String migrateProbeMode(
+    Object? raw,
+    DomainRequest domain, {
+    String? platform,
+    String fallback = 'tcp',
+  }) {
+    if (raw is! String) return fallback;
+    final reply = settingsPlanRequest(domain, {
+      'op': 'validate',
+      'platform':
+          platform ??
+          (Platform.isMacOS
+              ? 'macos'
+              : Platform.isLinux
+              ? 'linux'
+              : 'windows'),
+      'settings': {'probeMode': raw},
+      'hasCredentials': false,
+      'initialLoad': true,
+    });
+    if (reply['ok'] != true) return fallback;
+    final mode = catalogMap(reply['normalized'])['probeMode'];
+    return mode is String ? mode : fallback;
+  }
+
   // Everything a compile takes besides the server's own config.
   static CatalogMap _compileContext(
     DesktopCatalog catalog,
     CatalogMap? routing,
     TunnelSettings nodeSettings, {
+    String? nodeIpPreference,
+    String? platform,
     List<CatalogMap> failoverCandidates = const [],
   }) {
     final settings = nodeSettings.listeners;
+    final plan = settingsPlanRequest(catalog.domain, {
+      'op': 'runtime',
+      'platform': platform ?? (Platform.isLinux ? 'linux' : 'windows'),
+      'settings': settings.portableMap(),
+      if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
+    });
     return {
       'routes': routing?['enabled'] == true ? routing!['routeModel'] : null,
       'socksPort': settings.socksPort,
       'packetBackend': settings.xrayTunEnabled ? 'xrayTun' : 'nativeTun2Proxy',
       'tunMtu': 1500,
-      if (settings.profilePreferredIP != 'inherit')
-        'preferredIp': settings.profilePreferredIP,
+      if (plan['profilePreferredIp'] case final String preferredIp)
+        'preferredIp': preferredIp,
       'runtime': {
-        'httpInboundEnabled': settings.httpInboundEnabled,
-        'httpPort': settings.httpPort,
-        'allowLan': settings.allowLAN,
+        ...catalogMap(plan['compilerRuntime']),
         if (settings.inboundAuthEnabled)
           'inboundAuth': catalog.data['inboundCredentials'],
-        'fragmentationEnabled': settings.fragmentationEnabled,
-        'fragmentPackets': settings.fragmentPackets,
-        'fragmentLength': settings.fragmentLength,
-        'fragmentInterval': settings.fragmentInterval,
-        'muxEnabled': settings.muxEnabled,
-        'tlsFingerprint': settings.tlsFingerprint,
-        'preferredIp': settings.preferredIP,
-        'connectionIdleSeconds': settings.idleTimeoutSeconds,
-        'sniffingEnabled': settings.sniffingEnabled,
-        'useDnsFromJson': settings.useDNSFromJSON,
-        'profileDnsMode': settings.profileDNSMode,
-        if (settings.profileDNSMode == 'custom' && settings.customDNS != null)
-          'customDns': settings.customDNS,
         'perAppMode': settings.perAppMode,
         'perAppProcesses': settings.perAppProcesses,
         'perAppTargets': catalog.perAppTargets(settings),
@@ -1367,6 +1454,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         : 'native_unavailable',
   'routingLists' || 'routingDescribe' => 'native_unavailable',
   'perAppRouting' => 'invalid_settings',
+  'settingsPlan' => 'invalid_settings',
   _ => 'invalid_routing',
 };
 

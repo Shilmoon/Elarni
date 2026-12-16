@@ -15,8 +15,164 @@ CatalogMap? subscriptionDomain(String operation, CatalogMap payload) =>
     switch (operation) {
       'subscriptionMerge' => _merge(payload),
       'subscriptionSchedule' => _schedule(payload),
+      'settingsPlan' => _settingsPlan(payload),
       _ => null,
     };
+
+CatalogMap settingsPlanDomain(String operation, CatalogMap payload) =>
+    subscriptionDomain(operation, payload) ?? const {};
+
+const _portableSettingKeys = {
+  'schemaVersion',
+  'socksPort',
+  'httpPort',
+  'httpInboundEnabled',
+  'allowLAN',
+  'inboundAuthEnabled',
+  'subscriptionAutoUpdateHours',
+  'preferredIP',
+  'profilePreferredIP',
+  'profileDNSMode',
+  'useDNSFromJSON',
+  'customDNS',
+  'probeMode',
+  'sniffingEnabled',
+  'fragmentationEnabled',
+  'fragmentPackets',
+  'fragmentLength',
+  'fragmentInterval',
+  'muxEnabled',
+  'tlsFingerprint',
+  'memoryLimitMB',
+  'idleTimeoutSeconds',
+  'tcpMaxConnections',
+  'udpMaxConnections',
+  'logLevel',
+  'includedRoutes',
+  'excludedRoutes',
+  'trustedWiFiNetworks',
+};
+
+const _portableNonRuntimeKeys = {
+  'subscriptionAutoUpdateHours',
+  'logLevel',
+  'trustedWiFiNetworks',
+  'probeMode',
+};
+
+CatalogMap _portableDefaultsReply() => <String, Object?>{
+  'schemaVersion': 1,
+  'socksPort': 10890,
+  'httpPort': 10891,
+  'httpInboundEnabled': false,
+  'allowLAN': false,
+  'inboundAuthEnabled': false,
+  'subscriptionAutoUpdateHours': 4,
+  'preferredIP': 'ipv4',
+  'profilePreferredIP': 'inherit',
+  'profileDNSMode': 'inherit',
+  'useDNSFromJSON': true,
+  'sniffingEnabled': true,
+  'fragmentationEnabled': false,
+  'fragmentPackets': 'tlshello',
+  'fragmentLength': '100-200',
+  'fragmentInterval': '0-1',
+  'muxEnabled': false,
+  'tlsFingerprint': 'server',
+  'memoryLimitMB': 0,
+  'idleTimeoutSeconds': 1800,
+  'tcpMaxConnections': 2048,
+  'udpMaxConnections': 1024,
+  'logLevel': 'warning',
+  'includedRoutes': ['0.0.0.0/0', '::/0'],
+  'excludedRoutes': <String>[],
+  'trustedWiFiNetworks': <String>[],
+};
+
+CatalogMap _settingsPlan(CatalogMap request) {
+  if (request['op'] == 'defaults') {
+    return _portableDefaultsReply();
+  }
+  final settings = request['settings'] is Map
+      ? copyCatalog(catalogMap(request['settings']))
+      : <String, Object?>{};
+  for (final key in settings.keys) {
+    if (!_portableSettingKeys.contains(key)) {
+      throw desktopError('invalid_settings');
+    }
+  }
+  return switch (request['op']) {
+    'validate' => () {
+      final normalized = copyCatalog(settings);
+      if (normalized['probeMode'] case final raw?) {
+        if (raw == 'activeProxy') {
+          normalized['probeMode'] = 'proxy';
+        } else if (!const {'proxy', 'tcp', 'icmp'}.contains(raw)) {
+          return <String, Object?>{
+            'schemaVersion': 1,
+            'ok': false,
+            'error': 'invalid_settings',
+          };
+        }
+      }
+      final mode = normalized['profileDNSMode'] as String?;
+      if (mode != null) {
+        normalized['useDNSFromJSON'] = mode != 'default';
+      } else if (normalized['useDNSFromJSON'] == false) {
+        normalized['profileDNSMode'] = 'default';
+      } else {
+        normalized['profileDNSMode'] = 'inherit';
+        normalized['useDNSFromJSON'] = true;
+      }
+      return <String, Object?>{
+        'schemaVersion': 1,
+        'ok': true,
+        'migratedMemoryLimit': false,
+        'normalized': normalized,
+      };
+    }(),
+    'runtime' => () {
+      final mode = settings['profileDNSMode'] as String? ?? 'inherit';
+      final projected = copyCatalog(settings)
+        ..removeWhere(
+          (key, _) =>
+              _portableNonRuntimeKeys.contains(key) ||
+              (key == 'customDNS' && mode != 'custom'),
+        );
+      projected['useDNSFromJSON'] = mode != 'default';
+      final preferredIp = settings['preferredIP'] as String? ?? 'ipv4';
+      final profileIp = settings['profilePreferredIP'] as String?;
+      final nodeIp = request['nodeIpPreference'] as String?;
+      final override =
+          nodeIp ?? (profileIp == null || profileIp == 'inherit' ? null : profileIp);
+      return <String, Object?>{
+        'schemaVersion': 1,
+        'effectivePreferredIp': override ?? preferredIp,
+        if (override != null) 'profilePreferredIp': override,
+        'runtimeSettings': projected,
+        'compilerRuntime': <String, Object?>{
+          'fragmentationEnabled': settings['fragmentationEnabled'] ?? false,
+          'fragmentPackets': settings['fragmentPackets'] ?? 'tlshello',
+          'fragmentLength': settings['fragmentLength'] ?? '100-200',
+          'fragmentInterval': settings['fragmentInterval'] ?? '0-1',
+          'muxEnabled': settings['muxEnabled'] ?? false,
+          'tlsFingerprint': settings['tlsFingerprint'] ?? 'server',
+          'preferredIp': nodeIp ?? preferredIp,
+          'connectionIdleSeconds': settings['idleTimeoutSeconds'] ?? 1800,
+          'sniffingEnabled': settings['sniffingEnabled'] ?? true,
+          'httpInboundEnabled': settings['httpInboundEnabled'] ?? false,
+          'httpPort': settings['httpPort'] ?? 10891,
+          'allowLan': settings['allowLAN'] ?? false,
+          'useDnsFromJson': mode != 'default',
+          'profileDnsMode': mode,
+          if (mode == 'custom' && settings['customDNS'] != null)
+            'customDns': settings['customDNS'],
+        },
+      };
+    }(),
+    _ => throw StateError('${request['op']}'),
+  };
+}
 
 CatalogMap _merge(CatalogMap request) {
   final previous = catalogList(request['previous']);
