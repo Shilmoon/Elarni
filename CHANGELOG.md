@@ -4,6 +4,8 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ## Unreleased
 
+## 0.7.1 - 2026-12-16
+
 ### Changed
 
 - Desktop: the tray icon shows the connection: dimmed when off, pulsing while connecting, the full mark when connected, and "!" in place of the dot when traffic stalls or the connection fails (on Windows and Linux in amber and red tiles). The macOS menu bar mark is larger and no longer sits in a padded square.
