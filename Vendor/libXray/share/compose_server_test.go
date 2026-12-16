@@ -221,6 +221,9 @@ func TestComposeServerContractFixture(t *testing.T) {
 	}
 	seenRejections := map[string]bool{}
 	for _, tc := range fixture.Cases {
+		if tc.WantField != "" {
+			seenRejections[tc.WantField] = true
+		}
 		t.Run(tc.Name, func(t *testing.T) {
 			hasFields := len(tc.Fields) > 0 && string(tc.Fields) != "null"
 			if hasFields == (tc.Text != nil) {
@@ -259,7 +262,6 @@ func TestComposeServerContractFixture(t *testing.T) {
 			if got.Text != "" || got.Field != tc.WantField {
 				t.Fatalf("got %+v, want field %q", got, tc.WantField)
 			}
-			seenRejections[got.Field] = true
 		})
 	}
 	for _, field := range fixture.RejectionFields {
