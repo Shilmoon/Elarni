@@ -1189,29 +1189,55 @@ fn percent_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn key_matches_restricted(c: &NormalizedUrlKey, res: &NormalizedUrlKey) -> bool {
-    c.scheme == res.scheme
-        && c.host == res.host
-        && c.port == res.port
-        && (res.path == "/"
-            || c.path == res.path
-            || c.path
-                .strip_prefix(&res.path)
-                .is_some_and(|rest| rest.starts_with('/')))
-        && (res.query.is_none()
-            || c.query == res.query
-            || (!res.query_pairs.is_empty()
-                && res
-                    .query_pairs
-                    .iter()
-                    .all(|pair| c.query_pairs.contains(pair))))
+fn is_embedded_boundary_byte(b: u8) -> bool {
+    matches!(b, b')' | b']' | b'\'' | b',' | b';')
 }
 
-fn key_is_restricted(c: &NormalizedUrlKey, restricted: &[RestrictedUrl]) -> bool {
+fn key_matches_restricted(c: &NormalizedUrlKey, res: &NormalizedUrlKey, embedded: bool) -> bool {
+    let path_matches = res.path == "/"
+        || c.path == res.path
+        || c.path.strip_prefix(&res.path).is_some_and(|rest| {
+            rest.starts_with('/')
+                || (embedded
+                    && rest
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&b| is_embedded_boundary_byte(b)))
+        });
+    if !(c.scheme == res.scheme && c.host == res.host && c.port == res.port && path_matches) {
+        return false;
+    }
+    if res.query.is_none() || c.query == res.query {
+        return true;
+    }
+    if embedded
+        && let (Some(cq), Some(rq)) = (&c.query, &res.query)
+        && cq
+            .strip_prefix(rq.as_str())
+            .and_then(|rest| rest.as_bytes().first())
+            .is_some_and(|&b| is_embedded_boundary_byte(b))
+    {
+        return true;
+    }
+    !res.query_pairs.is_empty()
+        && res.query_pairs.iter().all(|(rk, rv)| {
+            c.query_pairs.iter().any(|(ck, cv)| {
+                ck == rk
+                    && (cv == rv
+                        || (embedded
+                            && cv
+                                .strip_prefix(rv.as_str())
+                                .and_then(|rest| rest.as_bytes().first())
+                                .is_some_and(|&b| is_embedded_boundary_byte(b))))
+            })
+        })
+}
+
+fn key_is_restricted(c: &NormalizedUrlKey, restricted: &[RestrictedUrl], embedded: bool) -> bool {
     restricted.iter().any(|r| {
         r.parsed
             .as_ref()
-            .is_some_and(|res| key_matches_restricted(c, res))
+            .is_some_and(|res| key_matches_restricted(c, res, embedded))
     })
 }
 
@@ -1234,7 +1260,7 @@ fn url_is_restricted(raw: &str, parsed: Option<&Url>, restricted: &[RestrictedUr
                 .is_some_and(|u| u == r.unreserved_lower)
             || matches!(
                 (&cand_key, &r.parsed),
-                (Some(c), Some(res)) if key_matches_restricted(c, res)
+                (Some(c), Some(res)) if key_matches_restricted(c, res, false)
             )
     })
 }
@@ -1360,7 +1386,7 @@ fn check_single_url_candidate(
     }
     if let Some(url) = parsed.as_ref() {
         if !restricted.is_empty()
-            && normalized_url_key(url).is_some_and(|key| key_is_restricted(&key, restricted))
+            && normalized_url_key(url).is_some_and(|key| key_is_restricted(&key, restricted, true))
         {
             return true;
         }
