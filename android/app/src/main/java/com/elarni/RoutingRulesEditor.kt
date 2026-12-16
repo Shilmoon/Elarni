@@ -97,15 +97,15 @@ private fun settingName(label: String) = when (label) {
     else -> label
 }
 /** A change in words, as the desktop's change list says it; [name] names a rule. */
-internal fun changeText(change: RoutingChange, name: (String) -> String): String {
-    val subject = if (change.rule) name(change.subject) else change.subject
+internal fun changeText(change: RoutingChange, name: (String, Boolean) -> String): String {
+    val subject = if (change.rule) name(change.subject, change.network) else change.subject
     return when (change.kind) {
         ChangeKind.Added -> tr(R.string.change_added, subject, destinationName(change.to))
         ChangeKind.Removed -> tr(R.string.change_removed, subject, destinationName(change.from))
         ChangeKind.Moved -> tr(R.string.change_moved, subject, destinationName(change.from), destinationName(change.to))
         ChangeKind.Order -> tr(R.string.change_order, change.order.joinToString(" → ", transform = ::actionName))
         ChangeKind.Fallback -> tr(R.string.change_fallback, tr(if (change.proxy) R.string.use_proxy else R.string.connect_directly))
-        ChangeKind.Setting -> tr(R.string.change_setting, settingName(change.subject))
+        ChangeKind.Setting -> tr(R.string.change_setting, if (change.rawKey) change.subject else settingName(change.subject))
         ChangeKind.Edited -> tr(R.string.change_setting, subject)
     }
 }
@@ -214,9 +214,11 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     val composed = remember(encoded) { draft.compose() }
     val composedText = remember(composed) { composed.toString() }
     val baseline = remember(baselineText) { JSONObject(baselineText) }
-    val changes = remember(composedText, baselineText) { RoutingChanges.describe(baseline, composed) }
+    val changes = remember(composedText, baselineText) {
+        runCatching { RoutingChanges.describe(baseline, composed) }.getOrDefault(emptyList())
+    }
     // What Save would write, whether or not the change list names it.
-    val dirty = changes.isNotEmpty() || !RoutingChanges.same(composed, baseline)
+    val dirty = changes.isNotEmpty() || Catalog.canonical(composed) != Catalog.canonical(baseline)
 
     // The full geofiles of the profile; a list file whose link is edited here is not downloaded yet.
     val revision = record?.let { it.string("assetRevision") + "/" + it.string("originalAssetRevision") }
@@ -252,7 +254,12 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     val current = read?.takeIf { it.first == overviewKey }
     val unreadable = current != null && current.second == null
     val overview = if (unreadable) null else current?.second ?: lastGood
-    fun nameOf(rule: String) = if (isLink(rule)) listName(rule) else (labels["sites" to rule] ?: labels["ips" to rule])?.let(::ruleName) ?: rule
+    fun nameOf(rule: String, network: Boolean) = if (isLink(rule)) listName(rule) else {
+        val primary = if (network) "ips" else "sites"
+        val fallback = if (network) "sites" else "ips"
+        (labels[primary to rule] ?: labels[fallback to rule])?.let(::ruleName) ?: rule
+    }
+    fun nameOf(rule: String) = nameOf(rule, false)
 
     // A saved profile's switch saves itself onto the stored profile; the rest waits for Save, as in the earlier editor.
     var flippedKeys by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -368,7 +375,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("routing-change:$index"), verticalAlignment = Alignment.CenterVertically) {
                     Text("${change.sign} ${changeText(change, ::nameOf)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
                         color = when (change.sign) { '+' -> MaterialTheme.colorScheme.primary; '−' -> MaterialTheme.colorScheme.error; else -> MaterialTheme.colorScheme.onSurface })
-                    TextButton({ update(RoutingDraft.load(change.revert(), RoutingDraft.decode(encoded))) }, Modifier.testTag("routing-undo:$index")) { Text(tr(R.string.undo_change)) }
+                    TextButton({ runCatching { RoutingDraft.load(change.revert(), RoutingDraft.decode(encoded)) }.onSuccess(::update) }, Modifier.testTag("routing-undo:$index")) { Text(tr(R.string.undo_change)) }
                 }
             }
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {

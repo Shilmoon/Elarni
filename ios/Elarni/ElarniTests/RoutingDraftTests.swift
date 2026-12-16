@@ -120,7 +120,11 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertTrue(draft.flag("FakeDNS"))
     XCTAssertTrue(draft.flag("UseChunkFiles"), "a profile without the key is reduced, as the decoder reads it")
     XCTAssertTrue(draft.proxyFallback, "a profile without GlobalProxy sends the rest to the server")
-    XCTAssertTrue(RoutingChanges.same("true", true), "a flag written either way is the same")
+    // Decoder flags compare equal across Bool vs String, while unknown provider keys do not.
+    XCTAssertTrue(RoutingChanges.describe(["GlobalProxy": true, "FakeDNS": false, "UseChunkFiles": true],
+      ["GlobalProxy": "true", "FakeDNS": "false", "UseChunkFiles": "true"], name: { $0 }).isEmpty)
+    let unknownDiff = RoutingChanges.describe(["CustomFlag": "true"], ["CustomFlag": true], name: { $0 })
+    XCTAssertEqual(unknownDiff.map { "\($0.sign) \($0.text)" }, ["~ CustomFlag changed"])
   }
 
   /// The same edits made through the previous editor's bindings and save, and through the draft, save the same profile.
@@ -222,10 +226,10 @@ final class RoutingDraftTests: XCTestCase {
     }
     let legacy: [String: Any] = ["RemoteDNSType": "DoH", "RemoteDNSDomain": "https://resolver.example/dns-query", "RemoteDNSIP": "192.0.2.53",
                                  "DomesticDNSType": "DoU", "DomesticDNSDomain": "", "DomesticDNSIP": "198.51.100.53"]
-    XCTAssertTrue(RoutingChanges.same(roundTrip(legacy), legacy))
+    XCTAssertEqual(try json(roundTrip(legacy)), try json(legacy))
     for domains in [[], ["domain:example.cn"]] {
       let profile = legacy.merging(["DomesticDNSDomains": domains]) { $1 }
-      XCTAssertTrue(RoutingChanges.same(roundTrip(profile), profile))
+      XCTAssertEqual(try json(roundTrip(profile)), try json(profile))
     }
     // DNS lists and no DomesticDNSDomains: stored for every name, placed on the second, saved as it came.
     let implicit = legacy.merging(["ManagedSources": [dnsList("a"), dnsList("b")]]) { $1 }
@@ -234,17 +238,17 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(DNSLookups.place(read, ["a", "b"])[1].domains, [])
     XCTAssertEqual(DNSLookups.place(read, ["a", "b"])[1].lists, ["a", "b"])
     XCTAssertTrue(DNSLookups.place(read, [])[1].general)
-    XCTAssertTrue(RoutingChanges.same(roundTrip(implicit), implicit))
+    XCTAssertEqual(try json(roundTrip(implicit)), try json(implicit))
     // A third resolver: DnsLookups, and a pair for older readers.
     let third = roundTrip(legacy.merging(["DomesticDNSDomains": ["domain:example.cn"]]) { $1 }) {
       $0.rows.append(DNSRow(type: "DoU", ip: "203.0.113.53", domains: ["full:corp.example"]))
     }
     let resolvers = try XCTUnwrap((third["DnsLookups"] as? [String: Any])?["Resolvers"] as? [[String: Any]])
-    XCTAssertTrue(RoutingChanges.same(resolvers, [
+    XCTAssertEqual(try json(["Resolvers": resolvers]), try json(["Resolvers": [
       ["Type": "DoH", "Url": "https://resolver.example/dns-query", "IP": "192.0.2.53"],
       ["Type": "DoU", "IP": "198.51.100.53", "Domains": ["domain:example.cn"]],
       ["Type": "DoU", "IP": "203.0.113.53", "Domains": ["full:corp.example"]],
-    ]))
+    ]]))
     XCTAssertEqual(third["RemoteDNSDomain"] as? String, "https://resolver.example/dns-query")
     XCTAssertEqual(third["DomesticDNSDomains"] as? [String], [])
     // System DNS off again: back to Remote and Domestic.
@@ -362,7 +366,7 @@ final class RoutingDraftTests: XCTestCase {
     // Back to two: saved as it came.
     var removed = draft
     removed.removeDNSRow(2)
-    XCTAssertTrue(RoutingChanges.same(removed.composed(), RoutingDraft(object: base).composed()))
+    XCTAssertEqual(try json(removed.composed()), try json(RoutingDraft(object: base).composed()))
     // At most four.
     XCTAssertTrue(draft.addDNSRow())
     XCTAssertFalse(draft.addDNSRow())
@@ -466,5 +470,53 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(draft.string("Name"), "Provider rules Copy")
     let saved = try draft.validated()
     XCTAssertEqual(saved["Name"] as? String, "Provider rules Copy")
+  }
+
+  func testCollidingProviderKeysAndIdenticalResolverPendingMatching() throws {
+    // Unknown provider keys named like built-in setting IDs keep rawKey: true and never mislocalize.
+    var before = base
+    before["dnsLookups"] = "v1"
+    before["profileName"] = "p1"
+    var after = before
+    after["dnsLookups"] = "v2"
+    after["profileName"] = "p2"
+    after["Name"] = "Renamed"
+    let changes = RoutingChanges.describe(before, after, name: { $0 })
+    XCTAssertEqual(changes.map { "\($0.sign) \($0.text)" }, [
+      "~ Profile name changed",
+      "~ dnsLookups changed",
+      "~ profileName changed",
+    ])
+    for change in changes {
+      let undone = change.revert()
+      let remaining = RoutingChanges.describe(before, undone, name: { $0 }).map { "\($0.sign) \($0.text)" }
+      XCTAssertEqual(remaining, changes.filter { $0.id != change.id }.map { "\($0.sign) \($0.text)" })
+    }
+
+    // Two identical resolver addresses with different lists: reorder + undo neither loses nor duplicates pending text.
+    var listed = base
+    listed["ManagedSources"] = [
+      ["id": "l1", "url": "https://lists.example/l1.txt", "destination": "dns", "matchMode": "subdomains"],
+      ["id": "l2", "url": "https://lists.example/l2.txt", "destination": "dns", "matchMode": "subdomains"],
+      ["id": "l3", "url": "https://lists.example/l3.txt", "destination": "dns", "matchMode": "subdomains"],
+    ]
+    listed["DnsLookups"] = [
+      "Version": 1,
+      "Resolvers": [
+        ["Type": "DoU", "IP": "1.1.1.1"],
+        ["Type": "DoU", "IP": "127.0.0.2", "Domains": [String](), "Lists": ["l1"]],
+        ["Type": "DoU", "IP": "127.0.0.2", "Domains": [String](), "Lists": ["l2", "l3"]],
+      ],
+    ]
+    var draft = RoutingDraft(object: listed)
+    let initial = draft.composed()
+    draft.setDNSField(1, \.pending, "first.lan")
+    draft.setDNSField(2, \.pending, "second.lan")
+    draft.moveDNSRow(2, by: -1)
+    XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "second.lan", "first.lan"])
+    let lookupChanges = RoutingChanges.describe(initial, draft.composed(), name: { $0 })
+    XCTAssertEqual(lookupChanges.count, 1)
+    draft.load(lookupChanges[0].revert())
+    XCTAssertEqual(draft.dnsRows.map(\.pending), ["", "first.lan", "second.lan"])
   }
 }

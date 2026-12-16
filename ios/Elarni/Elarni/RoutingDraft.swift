@@ -1,14 +1,261 @@
 import Foundation
 
-// The routing profile as the rules editor edits it, and what saving it would change. Ported from the desktop's
-// lib/routing_editor.dart (_compose) and lib/routing_rules_editor.dart (describeChanges, ChangeLine); the profile is
-// saved as the previous iOS editor saved it, so every key it kept, and every key a provider added, stays.
+// The routing profile as the rules editor edits it, and what saving it would change. Profile normalization,
+// change diffing, independent per-change undo, and pending-text resolver matching delegate directly to Rust
+// `elarni-domain`'s `"routingDraft"` v1 FFI operation (`native/elarni-domain/src/routing_draft.rs`), while
+// UI labels, localization, and SwiftUI binding state remain local.
 
 /// A row of the DNS tab's fixed addresses.
 struct DNSHostDraft: Identifiable, Equatable {
   let id = UUID()
   var host: String
   var address: String
+}
+
+/// Resolver row descriptor passed to Rust `routingDraft` `op: "matchPending"`.
+struct PendingResolverRow: Equatable {
+  let type: String?
+  let ip: String
+  let url: String
+  let domains: [String]?
+  let lists: [String]
+
+  init(type: String?, ip: String = "", url: String = "", domains: [String]? = nil, lists: [String] = []) {
+    self.type = type
+    self.ip = ip
+    self.url = url
+    self.domains = domains
+    self.lists = lists
+  }
+
+  init(_ row: DNSRow) {
+    type = row.type
+    ip = row.ip
+    url = row.url
+    domains = row.domains
+    lists = row.lists
+  }
+
+  var wire: [String: Any] {
+    var value: [String: Any] = ["ip": ip, "url": url, "lists": lists]
+    if let type { value["type"] = type } else { value["type"] = NSNull() }
+    if let domains { value["domains"] = domains } else { value["domains"] = NSNull() }
+    return value
+  }
+}
+
+/// Decoded response of Rust `routingDraft` `op: "normalize"`.
+struct RoutingDraftNormalizeResponse {
+  let profile: [String: Any]
+  let routeOrder: [RuleAction]
+  let proxyFallback: Bool?
+}
+
+/// One decoded change item from Rust `routingDraft` `op: "describe"`.
+struct RoutingDraftChange: Equatable {
+  enum Detail: Equatable {
+    case ruleAdded(rule: String, to: RuleAction, network: Bool)
+    case ruleMoved(rule: String, from: RuleAction, to: RuleAction, network: Bool)
+    case ruleRemoved(rule: String, from: RuleAction, network: Bool)
+    case sourceAdded(sourceID: String, host: String, to: String)
+    case sourceMoved(sourceID: String, host: String, from: String, to: String)
+    case sourceEdited(sourceID: String, host: String)
+    case sourceRemoved(sourceID: String, host: String, from: String)
+    case managedSourcesOrder(orderHosts: [String])
+    case order([RuleAction])
+    case fallback(proxy: Bool)
+    case setting(settingID: String, rawKey: Bool)
+  }
+
+  let id: String
+  let sign: String
+  let detail: Detail
+}
+
+enum RoutingDraftDomainError: Error, Equatable {
+  case invalidResponse
+}
+
+/// Typed synchronous bridge to Rust `elarni-domain` `"routingDraft"` v1 with strict `schemaVersion == 1` validation.
+enum RoutingDraftDomain {
+  private static let destinations: Set<String> = ["block", "direct", "proxy", "dns"]
+
+  /// Injectable in unit tests to verify `schemaVersion != 1` and malformed response handling.
+  static var requestDomain: (String, [String: Any]) throws -> [String: Any] = RoutingDomainDecoder.request
+
+  static func normalize(_ profile: [String: Any]) throws -> RoutingDraftNormalizeResponse {
+    let response = try requestDomain("routingDraft", ["op": "normalize", "profile": profile])
+    return try decodeNormalize(response)
+  }
+
+  static func describe(before: [String: Any], after: [String: Any]) throws -> [RoutingDraftChange] {
+    let response = try requestDomain("routingDraft", ["op": "describe", "before": before, "after": after])
+    return try decodeDescribe(response)
+  }
+
+  static func undo(before: [String: Any], after: [String: Any], changeID: String) throws -> [String: Any] {
+    let response = try requestDomain("routingDraft", [
+      "op": "undo",
+      "before": before,
+      "after": after,
+      "changeId": changeID,
+    ])
+    return try decodeUndo(response)
+  }
+
+  static func matchPending(previous: [PendingResolverRow], next: [PendingResolverRow]) throws -> [Int?] {
+    let response = try requestDomain("routingDraft", [
+      "op": "matchPending",
+      "previous": previous.map(\.wire),
+      "next": next.map(\.wire),
+    ])
+    return try decodeMatchPending(response, previousCount: previous.count)
+  }
+
+  static func decodeNormalize(_ response: [String: Any]) throws -> RoutingDraftNormalizeResponse {
+    guard intValue(response["schemaVersion"]) == 1,
+          let profile = response["profile"] as? [String: Any],
+          let routeOrder = decodeRouteOrder(response["routeOrder"]) else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    let fallback: Bool?
+    if let raw = response["proxyFallback"], !(raw is NSNull) {
+      guard let flag = boolValue(raw) else { throw RoutingDraftDomainError.invalidResponse }
+      fallback = flag
+    } else {
+      fallback = nil
+    }
+    return RoutingDraftNormalizeResponse(profile: profile, routeOrder: routeOrder, proxyFallback: fallback)
+  }
+
+  static func decodeDescribe(_ response: [String: Any]) throws -> [RoutingDraftChange] {
+    guard intValue(response["schemaVersion"]) == 1,
+          let rawChanges = response["changes"] as? [Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return try rawChanges.map(decodeChange)
+  }
+
+  static func decodeUndo(_ response: [String: Any]) throws -> [String: Any] {
+    guard intValue(response["schemaVersion"]) == 1,
+          let profile = response["profile"] as? [String: Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return profile
+  }
+
+  static func decodeMatchPending(_ response: [String: Any], previousCount: Int) throws -> [Int?] {
+    guard intValue(response["schemaVersion"]) == 1,
+          let rawMatches = response["matches"] as? [Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return try rawMatches.map { item in
+      if item is NSNull { return nil }
+      guard let idx = intValue(item), (0..<previousCount).contains(idx) else {
+        throw RoutingDraftDomainError.invalidResponse
+      }
+      return idx
+    }
+  }
+
+  private static func decodeChange(_ raw: Any) throws -> RoutingDraftChange {
+    guard let obj = raw as? [String: Any],
+          let id = obj["id"] as? String,
+          let sign = obj["sign"] as? String,
+          let kind = obj["kind"] as? String else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    let detail: RoutingDraftChange.Detail
+    switch kind {
+    case "ruleAdded":
+      guard let rule = obj["rule"] as? String,
+            let to = (obj["to"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let network = boolValue(obj["network"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .ruleAdded(rule: rule, to: to, network: network)
+    case "ruleMoved":
+      guard let rule = obj["rule"] as? String,
+            let from = (obj["from"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let to = (obj["to"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let network = boolValue(obj["network"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .ruleMoved(rule: rule, from: from, to: to, network: network)
+    case "ruleRemoved":
+      guard let rule = obj["rule"] as? String,
+            let from = (obj["from"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let network = boolValue(obj["network"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .ruleRemoved(rule: rule, from: from, network: network)
+    case "sourceAdded":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String,
+            let to = obj["to"] as? String, destinations.contains(to) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceAdded(sourceID: sourceID, host: host, to: to)
+    case "sourceMoved":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String,
+            let from = obj["from"] as? String, destinations.contains(from),
+            let to = obj["to"] as? String, destinations.contains(to) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceMoved(sourceID: sourceID, host: host, from: from, to: to)
+    case "sourceEdited":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceEdited(sourceID: sourceID, host: host)
+    case "sourceRemoved":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String,
+            let from = obj["from"] as? String, destinations.contains(from) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceRemoved(sourceID: sourceID, host: host, from: from)
+    case "managedSourcesOrder":
+      guard let hosts = stringArray(obj["orderHosts"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .managedSourcesOrder(orderHosts: hosts)
+    case "order":
+      guard let order = decodeRouteOrder(obj["order"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .order(order)
+    case "fallback":
+      guard let proxy = boolValue(obj["proxy"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .fallback(proxy: proxy)
+    case "setting":
+      guard let settingID = obj["settingId"] as? String else { throw RoutingDraftDomainError.invalidResponse }
+      let rawKey: Bool
+      if let raw = obj["rawKey"], !(raw is NSNull) {
+        guard let flag = boolValue(raw) else { throw RoutingDraftDomainError.invalidResponse }
+        rawKey = flag
+      } else {
+        rawKey = false
+      }
+      detail = .setting(settingID: settingID, rawKey: rawKey)
+    default:
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return RoutingDraftChange(id: id, sign: sign, detail: detail)
+  }
+
+  private static func decodeRouteOrder(_ raw: Any?) -> [RuleAction]? {
+    guard let names = stringArray(raw), names.count == 3 else { return nil }
+    let actions = names.compactMap(RuleAction.init(rawValue:))
+    return actions.count == 3 && Set(actions).count == 3 ? actions : nil
+  }
+
+  private static func stringArray(_ raw: Any?) -> [String]? {
+    guard let items = raw as? [Any] else { return nil }
+    var out: [String] = []
+    out.reserveCapacity(items.count)
+    for item in items {
+      guard let text = item as? String else { return nil }
+      out.append(text)
+    }
+    return out
+  }
+
+  private static func boolValue(_ raw: Any?) -> Bool? {
+    guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+    return number.boolValue
+  }
+
+  private static func intValue(_ raw: Any?) -> Int? {
+    guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    let double = number.doubleValue
+    guard double.isFinite, floor(double) == double, double >= Double(Int.min), double <= Double(Int.max) else { return nil }
+    return Int(double)
+  }
 }
 
 struct RoutingDraft {
@@ -45,48 +292,42 @@ struct RoutingDraft {
   init(_ profile: RoutingProfile?) { load(Self.draft(profile)) }
   init(object: [String: Any]) { load(object) }
 
-  /// The profile's keys as the editor shows them: a new profile's defaults, Fake DNS under its current key, and the
-  /// resolver addresses a stored profile may keep under a legacy key.
+  /// The profile's keys as the editor shows them, normalized via Rust `routingDraft` `op: "normalize"`.
   static func draft(_ profile: RoutingProfile?) -> [String: Any] {
-    var object = profile.flatMap { try? JSONSerialization.jsonObject(with: Data($0.json.utf8)) as? [String: Any] } ??
+    let raw = profile.flatMap { try? JSONSerialization.jsonObject(with: Data($0.json.utf8)) as? [String: Any] } ??
       ["Name": "My routing", "GlobalProxy": true, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "1.1.1.1", "RouteOrder": "block-direct-proxy", "DomainStrategy": "AsIs", "UseChunkFiles": "true"]
-    object["FakeDNS"] = object["FakeDNS"] ?? object["FakeDns"] ?? "false"
-    // A stored profile carries an empty current key beside the legacy one it was imported with.
-    for keys in [["RemoteDNSIP", "RemoteDNSIp", "RemoteDns"], ["DomesticDNSIP", "DomesticDNSIp", "DomesticDns"]] {
-      let address = keys.lazy.compactMap { object[$0] as? String }.first { !$0.isEmpty }
-      object[keys[0]] = address ?? ""
-    }
+    var object = (try? RoutingDraftDomain.normalize(raw).profile) ?? raw
+    object["FakeDNS"] = object["FakeDNS"] ?? "false"
+    if object["RemoteDNSIP"] as? String == nil { object["RemoteDNSIP"] = "" }
+    if object["DomesticDNSIP"] as? String == nil { object["DomesticDNSIP"] = "" }
     return object
   }
 
-  /// Shows `object` in the editor: as it opened, or as an undo leaves it. A resolver keeps the sites it had while it
-  /// answered every name, as the same row did before.
+  /// Shows `object` in the editor: as it opened, or as an undo leaves it. Resolver pending text and stashed sites
+  /// are matched onto the reloaded rows by Rust `routingDraft` `op: "matchPending"`.
   mutating func load(_ object: [String: Any]) {
     if profile.isEmpty { importedHosts = Set((object["DnsHosts"] as? [String: String] ?? [:]).keys) }
     let previous = dns.rows
     profile = object
     profile["FakeDNS"] = profile["FakeDNS"] ?? profile["FakeDns"] ?? "false"
     dns = DNSLookups.read(object)
-    // Reserve matching scopes first. One previous row can supply at most one draft.
-    var available = Set(previous.indices)
-    var restored = Set<Int>()
-    for exact in [true, false] {
-      for index in dns.rows.indices where !restored.contains(index) {
-        let row = dns.rows[index]
-        let matches = previous.indices.filter { old in
-          available.contains(old) && previous[old].type == row.type &&
-            previous[old].ip == row.ip && previous[old].url == row.url &&
-            (!exact || (previous[old].domains == row.domains && previous[old].lists == row.lists))
+    if !previous.isEmpty && !dns.rows.isEmpty,
+       let matches = try? RoutingDraftDomain.matchPending(
+         previous: previous.map(PendingResolverRow.init),
+         next: dns.rows.map(PendingResolverRow.init)
+       ) {
+      for index in dns.rows.indices {
+        if index < matches.count, let match = matches[index], previous.indices.contains(match) {
+          dns.rows[index].pending = previous[match].pending
+          dns.rows[index].stash = dns.rows[index].domains ?? previous[match].stash
+        } else {
+          dns.rows[index].stash = dns.rows[index].domains ?? []
         }
-        guard let match = matches.contains(index) ? index : matches.first else { continue }
-        available.remove(match)
-        restored.insert(index)
-        dns.rows[index].pending = previous[match].pending
-        dns.rows[index].stash = row.domains ?? previous[match].stash
       }
-    }
-    for index in dns.rows.indices where !restored.contains(index) {
-      dns.rows[index].stash = dns.rows[index].domains ?? []
+    } else {
+      for index in dns.rows.indices {
+        dns.rows[index].stash = dns.rows[index].domains ?? []
+      }
     }
     hosts = (object["DnsHosts"] as? [String: String] ?? [:]).sorted { $0.key < $1.key }.map { DNSHostDraft(host: $0.key, address: $0.value) }
   }
@@ -176,11 +417,9 @@ struct RoutingDraft {
   /// Adds the preset after the group's own rules, each once.
   mutating func addRussianSites() { write("DirectSites", lines("DirectSites") + Self.russianSitesPreset) }
 
-  /// The groups in the order the profile checks them, as its RouteOrder names them, else the decoder's default.
+  /// The groups in the order the profile checks them, resolved by Rust `routingDraft` `op: "normalize"`.
   static func order(_ profile: [String: Any]) -> [RuleAction] {
-    let names = (profile["RouteOrder"] as? String ?? "").lowercased().split(separator: "-").map(String.init)
-    let actions = names.compactMap(RuleAction.init(rawValue:))
-    return actions.count == 3 && Set(actions).count == 3 && names.count == 3 ? actions : [.block, .proxy, .direct]
+    (try? RoutingDraftDomain.normalize(profile).routeOrder) ?? [.block, .proxy, .direct]
   }
   var order: [RuleAction] { Self.order(profile) }
 
@@ -193,7 +432,7 @@ struct RoutingDraft {
   }
 
   var proxyFallback: Bool {
-    get { flag("GlobalProxy") }
+    get { (try? RoutingDraftDomain.normalize(profile).proxyFallback) ?? true }
     set { profile["GlobalProxy"] = newValue }
   }
 
@@ -351,237 +590,85 @@ struct RoutingDraft {
 
 // MARK: - Changes
 
-/// A change Save makes: "+" added, "−" removed, "→" moved, "~" changed; `revert` gives the profile with this change
-/// alone undone.
+/// A change Save makes: "+" added, "−" removed, "→" moved, "~" changed; `revert` delegates to Rust `routingDraft`
+/// `op: "undo"` for `changeID`.
 struct RoutingChange: Identifiable {
   let id: Int
+  let changeID: String
   let sign: String
   let text: String
   let revert: () -> [String: Any]
 }
 
 enum RoutingChanges {
-  /// Keys whose changes are said rule by rule, not as a setting.
-  private static let ruleKeys: Set<String> = ["BlockSites", "BlockIp", "DirectSites", "DirectIp", "ProxySites", "ProxyIp", "RouteOrder", "GlobalProxy", "ManagedSources"]
-  /// The keys a profile's resolvers are written in: with DnsLookups on either side, one change, undone together.
-  private static let dnsKeys = ["RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain", "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain", "DomesticDNSDomains", "DnsLookups"]
+  private static func destinationLabel(_ value: String) -> String {
+    RuleAction(rawValue: value).map(RoutingWords.action) ?? String(localized: "Direct DNS")
+  }
 
-  static func settingLabel(_ key: String) -> String {
-    switch key {
-    case "Name": String(localized: "Profile name")
-    case "RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain": String(localized: "Remote DNS")
-    case "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain": String(localized: "Direct DNS")
-    case "DomesticDNSDomains": String(localized: "Domains using direct DNS")
-    case "DnsLookups": String(localized: "Lookups")
-    case "FakeDNS": String(localized: "Keep domain identity for routing")
-    case "DnsHosts": String(localized: "Static DNS hosts")
-    case "DomainStrategy": String(localized: "Resolve domains for routing")
-    case "UseChunkFiles": String(localized: "Reduce routing-data size")
-    case "Geoipurl", "GeoipUrl": String(localized: "GeoIP URL")
-    case "Geositeurl", "GeositeUrl": String(localized: "GeoSite URL")
-    default: key
+  static func settingLabel(_ settingID: String) -> String {
+    switch settingID {
+    case "profileName": String(localized: "Profile name")
+    case "remoteDns": String(localized: "Remote DNS")
+    case "directDns": String(localized: "Direct DNS")
+    case "domainsUsingDirectDns": String(localized: "Domains using direct DNS")
+    case "dnsLookups": String(localized: "Lookups")
+    case "keepDomainIdentity": String(localized: "Keep domain identity for routing")
+    case "staticDnsHosts": String(localized: "Static DNS hosts")
+    case "resolveDomainsForRouting": String(localized: "Resolve domains for routing")
+    case "reduceRoutingDataSize": String(localized: "Reduce routing-data size")
+    case "geoipUrl": String(localized: "GeoIP URL")
+    case "geositeUrl": String(localized: "GeoSite URL")
+    default: settingID
     }
   }
 
-  /// Whether two values save the same: JSON-equal, a flag written as text equal to the same flag as a Bool.
-  static func same(_ a: Any?, _ b: Any?) -> Bool {
-    func canonical(_ value: Any?) -> Any {
-      switch value {
-      case nil: return NSNull()
-      case let text as String where text == "true" || text == "false": return text == "true"
-      case let value?: return value
-      }
+  /// Formats a Rust `routingDraft` change into localized text, respecting `rawKey: true` so colliding provider keys
+  /// are never mislocalized.
+  static func format(_ change: RoutingDraftChange, name: (String, Bool) -> String) -> String {
+    switch change.detail {
+    case .ruleAdded(let rule, let to, let network):
+      return String(localized: "\(name(rule, network)), in \(RoutingWords.action(to))")
+    case .ruleMoved(let rule, let from, let to, let network):
+      return String(localized: "\(name(rule, network)): \(RoutingWords.action(from)) to \(RoutingWords.action(to))")
+    case .ruleRemoved(let rule, let from, let network):
+      return String(localized: "\(name(rule, network)), from \(RoutingWords.action(from))")
+    case .sourceAdded(_, let host, let to):
+      return String(localized: "\(host), in \(destinationLabel(to))")
+    case .sourceMoved(_, let host, let from, let to):
+      return String(localized: "\(host): \(destinationLabel(from)) to \(destinationLabel(to))")
+    case .sourceEdited(_, let host):
+      return String(localized: "\(host) changed")
+    case .sourceRemoved(_, let host, let from):
+      return String(localized: "\(host), from \(destinationLabel(from))")
+    case .managedSourcesOrder(let hosts):
+      let label = hosts.map { $0.isEmpty ? String(localized: "downloaded list") : $0 }.joined(separator: " → ")
+      return String(localized: "Downloaded lists order: \(label)")
+    case .order(let order):
+      return String(localized: "Order: \(order.map(RoutingWords.action).joined(separator: " → "))")
+    case .fallback(let proxy):
+      return String(localized: "Everything else: \(proxy ? String(localized: "Use proxy") : String(localized: "Connect directly"))")
+    case .setting(let settingID, let rawKey):
+      let label = rawKey ? settingID : settingLabel(settingID)
+      return String(localized: "\(label) changed")
     }
-    let options: JSONSerialization.WritingOptions = [.sortedKeys, .fragmentsAllowed]
-    let left = try? JSONSerialization.data(withJSONObject: [canonical(a)], options: options)
-    let right = try? JSONSerialization.data(withJSONObject: [canonical(b)], options: options)
-    return left != nil && left == right
   }
 
-  private static func copy(_ profile: [String: Any]) -> [String: Any] {
-    (try? JSONSerialization.data(withJSONObject: profile)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? profile
-  }
-
-  private struct Placed: Hashable { let rule: String; let key: String; let action: RuleAction }
-
-  /// Each rule in each list that holds it: one rule may be in several groups.
-  private static func placed(_ profile: [String: Any]) -> [Placed] {
-    RuleAction.allCases.flatMap { action in
-      [false, true].flatMap { network -> [Placed] in
-        let key = RoutingDraft.key(action, network: network)
-        var seen = Set<String>()
-        return (profile[key] as? [String] ?? []).filter { seen.insert($0).inserted }.map { Placed(rule: $0, key: key, action: action) }
-      }
+  /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, each with independent
+  /// undo via Rust `routingDraft` `op: "undo"`. `name` reads a rule as its chip does, disambiguated by `network`.
+  static func describe(_ before: [String: Any], _ after: [String: Any], name: (String, Bool) -> String) -> [RoutingChange] {
+    guard let items = try? RoutingDraftDomain.describe(before: before, after: after) else { return [] }
+    return items.enumerated().map { offset, item in
+      RoutingChange(
+        id: offset,
+        changeID: item.id,
+        sign: item.sign,
+        text: format(item, name: name),
+        revert: { (try? RoutingDraftDomain.undo(before: before, after: after, changeID: item.id)) ?? after }
+      )
     }
   }
 
-  private static func host(_ url: String) -> String { URL(string: url)?.host.flatMap { $0.isEmpty ? nil : $0 } ?? url }
-
-  /// What saving `after` changes in `before`, both as the editor saves a profile, in words, each with how to undo it.
-  /// `name` reads a rule as its chip does.
   static func describe(_ before: [String: Any], _ after: [String: Any], name: (String) -> String) -> [RoutingChange] {
-    var lines: [(String, String, () -> [String: Any])] = []
-    // `after` with `edit` made to a copy of it.
-    func undo(_ edit: @escaping (inout [String: Any]) -> Void) -> () -> [String: Any] {
-      { var profile = copy(after); edit(&profile); return profile }
-    }
-    // Puts `rule` back into `key` where `before` had it.
-    func restore(_ profile: inout [String: Any], _ key: String, _ rule: String) {
-      var rules = profile[key] as? [String] ?? []
-      let at = (before[key] as? [String] ?? []).firstIndex(of: rule) ?? 0
-      rules.insert(rule, at: min(max(at, 0), rules.count))
-      profile[key] = rules
-    }
-    func drop(_ profile: inout [String: Any], _ key: String, _ rule: String) {
-      guard var rules = profile[key] as? [String] else { return }
-      if let at = rules.firstIndex(of: rule) { rules.remove(at: at) }
-      profile[key] = rules
-    }
-    let was = placed(before), now = placed(after)
-    let wasSet = Set(was), nowSet = Set(now)
-    let added = now.filter { !wasSet.contains($0) }
-    let removed = was.filter { !nowSet.contains($0) }
-    // Index removed entries by rule text so move detection stays O(N) on large profiles.
-    var removedByRule: [String: [Int]] = [:]
-    removedByRule.reserveCapacity(removed.count)
-    for (index, item) in removed.enumerated() { removedByRule[item.rule, default: []].append(index) }
-    var matched = Array(repeating: false, count: removed.count)
-    for to in added {
-      // Taken out of one group and put into another: a move.
-      guard let at = removedByRule[to.rule]?.first(where: { !matched[$0] && removed[$0].action != to.action }) else {
-        lines.append(("+", String(localized: "\(name(to.rule)), in \(RoutingWords.action(to.action))"),
-          undo { drop(&$0, to.key, to.rule) }))
-        continue
-      }
-      matched[at] = true
-      let from = removed[at]
-      lines.append(("→", String(localized: "\(name(to.rule)): \(RoutingWords.action(from.action)) to \(RoutingWords.action(to.action))"),
-        undo { drop(&$0, to.key, to.rule); restore(&$0, from.key, from.rule) }))
-    }
-    for (index, from) in removed.enumerated() where !matched[index] {
-      lines.append(("−", String(localized: "\(name(from.rule)), from \(RoutingWords.action(from.action))"),
-        undo { restore(&$0, from.key, from.rule) }))
-    }
-    // Downloaded lists, by their id.
-    func sources(_ profile: [String: Any]) -> [[String: Any]] { profile["ManagedSources"] as? [[String: Any]] ?? [] }
-    func destination(_ value: Any?) -> String {
-      (value as? String).flatMap(RuleAction.init(rawValue:)).map(RoutingWords.action) ?? String(localized: "Direct DNS")
-    }
-    func id(_ source: [String: Any]) -> String { "\(source["id"] ?? "")" }
-    // The downloaded lists of `profile` with `key`'s as `before` had it, or without it when `before` had none.
-    func putBack(_ profile: inout [String: Any], _ key: String) {
-      var items = sources(profile)
-      let old = sources(before).firstIndex(where: { id($0) == key })
-      if let current = items.firstIndex(where: { id($0) == key }) {
-        if let old { items[current] = sources(before)[old] } else { items.remove(at: current) }
-      } else if let old {
-        items.insert(sources(before)[old], at: min(old, items.count))
-      }
-      profile["ManagedSources"] = items
-      let previous = DNSLookups.read(before).rows
-      guard let owner = previous.firstIndex(where: { $0.lists.contains(key) }),
-            var lookups = profile["DnsLookups"] as? [String: Any],
-            var rows = lookups["Resolvers"] as? [[String: Any]],
-            !rows.contains(where: { ($0["Lists"] as? [String] ?? []).contains(key) }) else { return }
-      let oldRow = previous[owner]
-      // A sibling that did not change cannot be the edited owner, even
-      // when the two resolvers previously had the same address.
-      var available = rows.indices.filter { rows[$0]["Domains"] != nil }
-      func endpoint(_ index: Int, _ row: DNSRow) -> Bool {
-        rows[index]["Type"] as? String == row.type &&
-          (rows[index]["IP"] as? String ?? "") == row.ip && (rows[index]["Url"] as? String ?? "") == row.url
-      }
-      for sibling in previous.indices where sibling != owner {
-        let row = previous[sibling]
-        let unchanged = available.filter {
-          endpoint($0, row) && rows[$0]["Domains"] as? [String] == row.domains &&
-            (rows[$0]["Lists"] as? [String] ?? []) == row.lists
-        }
-        if unchanged.count == 1 { available.removeAll { $0 == unchanged[0] } }
-      }
-      let matches = available.filter { endpoint($0, oldRow) }
-      let possible = matches.isEmpty ? available : matches
-      let related = possible.filter { (rows[$0]["Lists"] as? [String] ?? []) == oldRow.lists.filter { $0 != key } }
-      let scoped = related.isEmpty ? possible : related
-      let same = scoped.filter { rows[$0]["Domains"] as? [String] == oldRow.domains }
-      let candidates = same.isEmpty ? scoped : same
-      guard let index = candidates.contains(owner) ? owner : candidates.first else { return }
-      var lists = rows[index]["Lists"] as? [String] ?? []
-      lists.insert(key, at: min(oldRow.lists.firstIndex(of: key) ?? lists.count, lists.count))
-      rows[index]["Lists"] = lists
-      lookups["Resolvers"] = rows
-      profile["DnsLookups"] = lookups
-    }
-    let oldSources = Dictionary(sources(before).map { (id($0), $0) }, uniquingKeysWith: { first, _ in first })
-    var seenSources = Set<String>()
-    for source in sources(after) where seenSources.insert(id(source)).inserted {
-      let key = id(source), host = host(source["url"] as? String ?? "")
-      let revert = undo { putBack(&$0, key) }
-      if let old = oldSources[key] {
-        if !same(old["destination"], source["destination"]) {
-          lines.append(("→", String(localized: "\(host): \(destination(old["destination"])) to \(destination(source["destination"]))"), revert))
-        } else if !same(old, source) {
-          lines.append(("~", String(localized: "\(host) changed"), revert))
-        }
-      } else {
-        lines.append(("+", String(localized: "\(host), in \(destination(source["destination"]))"), revert))
-      }
-    }
-    let newIDs = Set(sources(after).map(id))
-    for source in sources(before) where !newIDs.contains(id(source)) {
-      let key = id(source)
-      lines.append(("−", String(localized: "\(host(source["url"] as? String ?? "")), from \(destination(source["destination"]))"), undo { putBack(&$0, key) }))
-    }
-    func uniqueIDs(_ items: [[String: Any]]) -> [String] {
-      var seen = Set<String>()
-      return items.map(id).filter { seen.insert($0).inserted }
-    }
-    let commonBefore = uniqueIDs(sources(before)).filter { newIDs.contains($0) }
-    let commonAfter = uniqueIDs(sources(after)).filter { oldSources[$0] != nil }
-    if commonBefore != commonAfter {
-      let orderLabel = sources(after).filter { oldSources[id($0)] != nil }.map { source in
-        let text = host(source["url"] as? String ?? "")
-        return text.isEmpty ? String(localized: "downloaded list") : text
-      }.joined(separator: " → ")
-      lines.append(("~", String(localized: "Downloaded lists order: \(orderLabel)"), undo { profile in
-        let current = sources(profile)
-        let byID = Dictionary(current.map { (id($0), $0) }, uniquingKeysWith: { first, _ in first })
-        let ordered = commonBefore.compactMap { byID[$0] }
-        let originalIDs = Set(commonBefore)
-        var nextOriginal = ordered.makeIterator()
-        profile["ManagedSources"] = current.compactMap { item in
-          originalIDs.contains(id(item)) ? nextOriginal.next() : item
-        }
-      }))
-    }
-    // Sets `keys` of a copy of `after` as `before` has them.
-    func reset(_ keys: [String]) -> () -> [String: Any] {
-      undo { profile in
-        for key in keys {
-          if let value = before[key] { profile[key] = copy(["v": value])["v"] } else { profile.removeValue(forKey: key) }
-        }
-      }
-    }
-    // All three groups, empty or not: the order is saved as it is shown.
-    let to = RoutingDraft.order(after)
-    if RoutingDraft.order(before) != to {
-      lines.append(("~", String(localized: "Order: \(to.map(RoutingWords.action).joined(separator: " → "))"),
-        reset(["RouteOrder"])))
-    }
-    let fallback = RoutingDraft(object: after).proxyFallback
-    if RoutingDraft(object: before).proxyFallback != fallback {
-      lines.append(("~", String(localized: "Everything else: \(fallback ? String(localized: "Use proxy") : String(localized: "Connect directly"))"), reset(["GlobalProxy"])))
-    }
-    // Settings changed, by their name: one name may cover several keys.
-    var settings: [(String, [String])] = []
-    let lookups = before["DnsLookups"] != nil || after["DnsLookups"] != nil
-    for key in Set(before.keys).union(after.keys).sorted() where !ruleKeys.contains(key) && !same(before[key], after[key]) {
-      let label = lookups && dnsKeys.contains(key) ? settingLabel("DnsLookups") : settingLabel(key)
-      if let at = settings.firstIndex(where: { $0.0 == label }) { settings[at].1.append(key) } else { settings.append((label, [key])) }
-    }
-    for (label, keys) in settings {
-      lines.append(("~", String(localized: "\(label) changed"), reset(lookups && keys.contains(where: dnsKeys.contains) ? dnsKeys : keys)))
-    }
-    return lines.enumerated().map { RoutingChange(id: $0.offset, sign: $0.element.0, text: $0.element.1, revert: $0.element.2) }
+    describe(before, after, name: { rule, _ in name(rule) })
   }
 }

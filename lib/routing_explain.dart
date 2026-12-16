@@ -5,8 +5,8 @@ import 'dart:convert';
 import 'platform_services.dart' show PlatformException;
 import 'tunnel_channel.dart' show RoutingProfile;
 
-/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s five
-/// routing explanation operations (`native/elarni-domain/src/routing_explain.rs`).
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
+/// explanation and draft operations (`routing_explain.rs`, `routing_draft.rs`).
 abstract interface class RoutingExplain {
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -34,6 +34,22 @@ abstract interface class RoutingExplain {
     String rule, [
     GeoFilePaths files = GeoFilePaths.none,
   ]);
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(
+    Map<String, Object?> profile,
+  );
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  });
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  });
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  });
 }
 
 Map<String, Object?> routingOverviewPayload({
@@ -62,6 +78,29 @@ Map<String, Object?> routingEntriesPayload(GeoFilePaths files, String rule, {int
 
 Map<String, Object?> routingDescribePayload(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
     {'rule': rule, 'files': files.toMap()};
+
+Map<String, Object?> routingDraftNormalizePayload(Map<String, Object?> profile) =>
+    {'op': 'normalize', 'profile': profile};
+
+Map<String, Object?> routingDraftDescribePayload({
+  required Map<String, Object?> before,
+  required Map<String, Object?> after,
+}) => {'op': 'describe', 'before': before, 'after': after};
+
+Map<String, Object?> routingDraftUndoPayload({
+  required Map<String, Object?> before,
+  required Map<String, Object?> after,
+  required String changeId,
+}) => {'op': 'undo', 'before': before, 'after': after, 'changeId': changeId};
+
+Map<String, Object?> routingDraftMatchPendingPayload({
+  required List<PendingResolverRow> previous,
+  required List<PendingResolverRow> next,
+}) => {
+  'op': 'matchPending',
+  'previous': [for (final row in previous) row.toMap()],
+  'next': [for (final row in next) row.toMap()],
+};
 
 /// Where the selected server's traffic goes Direct (`directSources` in
 /// `native/elarni-domain/src/direct_sources.rs`), in the domain's order.
@@ -612,6 +651,276 @@ final class RuleMeaning extends _Value {
   ];
 }
 
+/// Discriminator of a single change returned by `routingDraft` `op: "describe"`
+/// (`ChangeDetail` in `native/elarni-domain/src/routing_draft.rs`).
+enum RoutingDraftChangeKind {
+  ruleAdded,
+  ruleMoved,
+  ruleRemoved,
+  sourceAdded,
+  sourceMoved,
+  sourceEdited,
+  sourceRemoved,
+  managedSourcesOrder,
+  order,
+  fallback,
+  setting,
+}
+
+/// `routingDraft` `op: "normalize"` response (`NormalizeResponse`).
+final class RoutingDraftNormalizeData extends _Value {
+  const RoutingDraftNormalizeData({
+    required this.profile,
+    required this.routeOrder,
+    required this.proxyFallback,
+  });
+
+  factory RoutingDraftNormalizeData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftNormalizeData');
+    return RoutingDraftNormalizeData(
+      profile: _deepMap(m.obj('profile'), 'profile'),
+      routeOrder: _routeOrderList(m, 'routeOrder'),
+      proxyFallback: m['proxyFallback'] == null ? null : m.flag('proxyFallback'),
+    );
+  }
+
+  final Map<String, Object?> profile;
+  final List<RuleAction> routeOrder;
+  final bool? proxyFallback;
+
+  Map<String, dynamic> cloneProfile() => _deepMap(profile, 'profile');
+
+  RoutingDraftNormalizeData _clone() => RoutingDraftNormalizeData(
+    profile: _deepMap(profile, 'profile'),
+    routeOrder: List<RuleAction>.unmodifiable(routeOrder),
+    proxyFallback: proxyFallback,
+  );
+
+  @override
+  List<Object?> get _props => [profile, routeOrder, proxyFallback];
+}
+
+/// One change returned by `routingDraft` `op: "describe"` (`RoutingChange`).
+final class RoutingDraftChange extends _Value {
+  const RoutingDraftChange({
+    required this.id,
+    required this.sign,
+    required this.kind,
+    this.rule,
+    this.network,
+    this.sourceId,
+    this.host,
+    this.from,
+    this.to,
+    this.orderHosts = const [],
+    this.order = const [],
+    this.proxy,
+    this.settingId,
+    this.rawKey = false,
+  });
+
+  factory RoutingDraftChange.fromMap(Map<String, Object?> m) {
+    final id = m.str('id');
+    final sign = m.str('sign');
+    final kind = m.en('kind', RoutingDraftChangeKind.values);
+    return switch (kind) {
+      RoutingDraftChangeKind.ruleAdded => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        rule: m.str('rule'),
+        to: m.en('to', RuleAction.values).name,
+        network: m.flag('network'),
+      ),
+      RoutingDraftChangeKind.ruleMoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        rule: m.str('rule'),
+        from: m.en('from', RuleAction.values).name,
+        to: m.en('to', RuleAction.values).name,
+        network: m.flag('network'),
+      ),
+      RoutingDraftChangeKind.ruleRemoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        rule: m.str('rule'),
+        from: m.en('from', RuleAction.values).name,
+        network: m.flag('network'),
+      ),
+      RoutingDraftChangeKind.sourceAdded => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+        to: _sourceDest(m, 'to'),
+      ),
+      RoutingDraftChangeKind.sourceMoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+        from: _sourceDest(m, 'from'),
+        to: _sourceDest(m, 'to'),
+      ),
+      RoutingDraftChangeKind.sourceEdited => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+      ),
+      RoutingDraftChangeKind.sourceRemoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+        from: _sourceDest(m, 'from'),
+      ),
+      RoutingDraftChangeKind.managedSourcesOrder => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        orderHosts: m.strs('orderHosts'),
+      ),
+      RoutingDraftChangeKind.order => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        order: _routeOrderList(m, 'order'),
+      ),
+      RoutingDraftChangeKind.fallback => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        proxy: m.flag('proxy'),
+      ),
+      RoutingDraftChangeKind.setting => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        settingId: m.str('settingId'),
+        rawKey: m['rawKey'] == null ? false : m.flag('rawKey'),
+      ),
+    };
+  }
+
+  final String id, sign;
+  final RoutingDraftChangeKind kind;
+  final String? rule, sourceId, host, from, to, settingId;
+  final bool? network, proxy;
+  final List<String> orderHosts;
+  final List<RuleAction> order;
+  final bool rawKey;
+
+  @override
+  List<Object?> get _props => [
+    id, sign, kind, rule, network, sourceId, host, from, to,
+    orderHosts, order, proxy, settingId, rawKey,
+  ];
+}
+
+/// `routingDraft` `op: "describe"` response (`DescribeResponse`).
+final class RoutingDraftDescribeData extends _Value {
+  const RoutingDraftDescribeData({required this.changes});
+
+  factory RoutingDraftDescribeData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftDescribeData');
+    return RoutingDraftDescribeData(
+      changes: [for (final item in m.objs('changes')) RoutingDraftChange.fromMap(item)],
+    );
+  }
+
+  final List<RoutingDraftChange> changes;
+
+  @override
+  List<Object?> get _props => [changes];
+}
+
+/// `routingDraft` `op: "undo"` response (`UndoResponse`).
+final class RoutingDraftUndoData extends _Value {
+  const RoutingDraftUndoData({required this.profile});
+
+  factory RoutingDraftUndoData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftUndoData');
+    return RoutingDraftUndoData(profile: _deepMap(m.obj('profile'), 'profile'));
+  }
+
+  final Map<String, Object?> profile;
+
+  Map<String, dynamic> cloneProfile() => _deepMap(profile, 'profile');
+
+  RoutingDraftUndoData _clone() =>
+      RoutingDraftUndoData(profile: _deepMap(profile, 'profile'));
+
+  @override
+  List<Object?> get _props => [profile];
+}
+
+/// Resolver row descriptor passed to `routingDraft` `op: "matchPending"`
+/// (`PendingResolverRow` in `native/elarni-domain/src/routing_draft.rs`).
+final class PendingResolverRow extends _Value {
+  const PendingResolverRow({
+    this.type,
+    this.ip = '',
+    this.url = '',
+    this.domains,
+    this.lists = const [],
+  });
+
+  factory PendingResolverRow.fromMap(Map<String, Object?> m) => PendingResolverRow(
+    type: m.strOrNull('type'),
+    ip: m.strOrNull('ip') ?? '',
+    url: m.strOrNull('url') ?? '',
+    domains: m['domains'] == null ? null : m.strs('domains'),
+    lists: m['lists'] == null ? const [] : m.strs('lists'),
+  );
+
+  final String? type;
+  final String ip, url;
+  final List<String>? domains;
+  final List<String> lists;
+
+  Map<String, Object?> toMap() => {
+    'type': type,
+    'ip': ip,
+    'url': url,
+    'domains': domains,
+    'lists': lists,
+  };
+
+  @override
+  List<Object?> get _props => [type, ip, url, domains, lists];
+}
+
+/// `routingDraft` `op: "matchPending"` response (`MatchPendingResponse`).
+final class RoutingDraftMatchPendingData extends _Value {
+  const RoutingDraftMatchPendingData({required this.matches});
+
+  factory RoutingDraftMatchPendingData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftMatchPendingData');
+    return RoutingDraftMatchPendingData(
+      matches: [
+        for (final item in m.arr('matches'))
+          item == null
+              ? null
+              : item is int && item >= 0
+              ? item
+              : throw const FormatException('Expected non-negative int or null in matches'),
+      ],
+    );
+  }
+
+  final List<int?> matches;
+
+  @override
+  List<Object?> get _props => [matches];
+}
+
 sealed class _CachedExplain {
   const _CachedExplain();
 }
@@ -683,6 +992,34 @@ final class RoutingExplainClient implements RoutingExplain {
   RuleMeaning? peekDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _peek<RuleMeaning>('routingDescribe', routingDescribePayload(rule, files));
 
+  RoutingDraftNormalizeData? peekDraftNormalize(Map<String, Object?> profile) =>
+      _peek<RoutingDraftNormalizeData>('routingDraft', routingDraftNormalizePayload(profile))?._clone();
+
+  RoutingDraftDescribeData? peekDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) => _peek<RoutingDraftDescribeData>(
+    'routingDraft',
+    routingDraftDescribePayload(before: before, after: after),
+  );
+
+  RoutingDraftUndoData? peekDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) => _peek<RoutingDraftUndoData>(
+    'routingDraft',
+    routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+  )?._clone();
+
+  RoutingDraftMatchPendingData? peekDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) => _peek<RoutingDraftMatchPendingData>(
+    'routingDraft',
+    routingDraftMatchPendingPayload(previous: previous, next: next),
+  );
+
   @override
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -722,7 +1059,46 @@ final class RoutingExplainClient implements RoutingExplain {
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _request('routingDescribe', routingDescribePayload(rule, files), () => _backend.routingDescribe(rule, files));
 
-  static String _cacheKey(String op, Map<String, Object?> payload) => jsonEncode([op, payload]);
+  @override
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) => _request(
+    'routingDraft',
+    routingDraftNormalizePayload(profile),
+    () => _backend.routingDraftNormalize(profile),
+  ).then((value) => value._clone());
+
+  @override
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) => _request(
+    'routingDraft',
+    routingDraftDescribePayload(before: before, after: after),
+    () => _backend.routingDraftDescribe(before: before, after: after),
+  );
+
+  @override
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) => _request(
+    'routingDraft',
+    routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+    () => _backend.routingDraftUndo(before: before, after: after, changeId: changeId),
+  ).then((value) => value._clone());
+
+  @override
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) => _request(
+    'routingDraft',
+    routingDraftMatchPendingPayload(previous: previous, next: next),
+    () => _backend.routingDraftMatchPending(previous: previous, next: next),
+  );
+
+  static String _cacheKey(String op, Map<String, Object?> payload) =>
+      jsonEncode([op, _canonicalSort(payload)]);
 
   _CachedExplain? _get(String key) {
     final entry = _cache.remove(key);
@@ -802,7 +1178,10 @@ final class RoutingExplainClient implements RoutingExplain {
 
 extension _Json on Map<String, Object?> {
   void checkSchema(String label) {
-    if (this['schemaVersion'] != 1) throw FormatException('Unsupported $label schemaVersion.');
+    final version = this['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw FormatException('Unsupported $label schemaVersion.');
+    }
   }
   String str(String k) => this[k] is String ? this[k]! as String : throw FormatException('Expected string: $k');
   String? strOrNull(String k) => this[k] == null ? null : str(k);
@@ -837,6 +1216,44 @@ Map<String, Object?> _asMap(Object? value, String label) {
   return out;
 }
 
+Map<String, Object?> _deepMap(Object? value, String label) {
+  final map = _asMap(value, label);
+  return {for (final MapEntry(:key, :value) in map.entries) key: _cloneJson(value)};
+}
+
+Object? _cloneJson(Object? value) => switch (value) {
+  final Map map => _deepMap(map, 'object'),
+  final List list => [for (final item in list) _cloneJson(item)],
+  _ => value,
+};
+
+Object? _canonicalSort(Object? value) => switch (value) {
+  final Map map => {
+    for (final k in map.keys.map((e) => '$e').toList()..sort()) k: _canonicalSort(map[k]),
+  },
+  final List list => [for (final item in list) _canonicalSort(item)],
+  _ => value,
+};
+
+List<RuleAction> _routeOrderList(Map<String, Object?> m, String key) {
+  final items = [
+    for (final raw in m.strs(key))
+      RuleAction.values.asNameMap()[raw] ?? (throw FormatException('Invalid $key item: $raw')),
+  ];
+  if (items.length != 3 || items.toSet().length != 3) {
+    throw FormatException('Expected 3 distinct actions in $key.');
+  }
+  return List<RuleAction>.unmodifiable(items);
+}
+
+String _sourceDest(Map<String, Object?> m, String key) {
+  final value = m.str(key);
+  if (!const {'block', 'direct', 'proxy', 'dns'}.contains(value)) {
+    throw FormatException('Invalid $key: $value');
+  }
+  return value;
+}
+
 DomainStrategy _domainStrategy(Object? value) => switch (value) {
   'AsIs' => DomainStrategy.asIs,
   'IPIfNonMatch' => DomainStrategy.ipIfNonMatch,
@@ -859,8 +1276,21 @@ bool _eq(Object? a, Object? b) {
     }
     return true;
   }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final MapEntry(:key, :value) in a.entries) {
+      if (!b.containsKey(key) || !_eq(value, b[key])) return false;
+    }
+    return true;
+  }
   return a == b;
 }
 
-int _hash(Object? value) =>
-    value is List ? Object.hashAll([for (final item in value) _hash(item)]) : value.hashCode;
+int _hash(Object? value) => switch (value) {
+  final List list => Object.hashAll([for (final item in list) _hash(item)]),
+  final Map map => Object.hashAll([
+    for (final key in map.keys.map((e) => '$e').toList()..sort())
+      Object.hash(key, _hash(map[key])),
+  ]),
+  _ => value.hashCode,
+};

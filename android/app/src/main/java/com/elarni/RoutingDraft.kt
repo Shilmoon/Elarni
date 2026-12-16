@@ -1,18 +1,286 @@
 package com.elarni
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 /*
- * The routing editor's draft and what saving it would change, ported from the desktop editor (lib/routing_editor.dart
- * _compose, lib/routing_rules_editor.dart's lanes, routeOrder and describeChanges). The profile is saved as the earlier
- * Android editor saved it: every key it kept and every key a provider added stays, each rule group's lists are written
- * trimmed and once each, and the DNS hosts are checked before they are sent. No Android classes, so JVM tests can call it.
+ * The routing editor's draft and what saving it would change. Profile normalization, change diffing, independent
+ * per-change undo, and pending-text resolver matching delegate directly to Rust `elarni-domain`'s `"routingDraft"` v1
+ * operation (`native/elarni-domain/src/routing_draft.rs`) via an injectable domain transport so JVM tests remain 100%
+ * JNI-free. No Android classes, so JVM tests can call it.
  */
+
+/** Resolver row descriptor passed to Rust `routingDraft` `op: "matchPending"`. */
+data class PendingResolverRow(
+    val type: String?,
+    val ip: String = "",
+    val url: String = "",
+    val domains: List<String>? = null,
+    val lists: List<String> = emptyList(),
+) {
+    internal fun toWireJson(): JSONObject = JSONObject().apply {
+        put("type", type ?: JSONObject.NULL)
+        put("ip", ip)
+        put("url", url)
+        put("domains", domains?.let(::JSONArray) ?: JSONObject.NULL)
+        put("lists", JSONArray(lists))
+    }
+
+    companion object {
+        fun from(row: DnsRow) = PendingResolverRow(row.type, row.ip, row.url, row.domains, row.lists)
+    }
+}
+
+/** Decoded response of Rust `routingDraft` `op: "normalize"`. */
+data class RoutingDraftNormalizeResult(
+    val profile: JSONObject,
+    val routeOrder: List<PathAction>,
+    val proxyFallback: Boolean?,
+)
+
+/** One decoded change item from Rust `routingDraft` `op: "describe"`. */
+data class RoutingDraftChange(
+    val id: String,
+    val sign: Char,
+    val kind: String,
+    val rule: String? = null,
+    val network: Boolean = false,
+    val sourceId: String? = null,
+    val host: String? = null,
+    val from: String? = null,
+    val to: String? = null,
+    val orderHosts: List<String> = emptyList(),
+    val order: List<PathAction> = emptyList(),
+    val proxy: Boolean = false,
+    val settingId: String? = null,
+    val rawKey: Boolean = false,
+)
+
+/** Typed bridge to Rust `elarni-domain` `"routingDraft"` v1 with strict `schemaVersion == 1` validation. */
+object RoutingDraftDomain {
+    private val actions = setOf("block", "direct", "proxy")
+    private val destinations = setOf("block", "direct", "proxy", "dns")
+
+    fun normalize(
+        profile: JSONObject,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): RoutingDraftNormalizeResult {
+        val response = domain("routingDraft", obj("op" to "normalize", "profile" to profile))
+        return decodeNormalize(response)
+    }
+
+    fun describe(
+        before: JSONObject,
+        after: JSONObject,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): List<RoutingDraftChange> {
+        val response = domain("routingDraft", obj("op" to "describe", "before" to before, "after" to after))
+        return decodeDescribe(response)
+    }
+
+    fun undo(
+        before: JSONObject,
+        after: JSONObject,
+        changeId: String,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
+        val response = domain(
+            "routingDraft",
+            obj("op" to "undo", "before" to before, "after" to after, "changeId" to changeId),
+        )
+        return decodeUndo(response)
+    }
+
+    fun matchPending(
+        previous: List<PendingResolverRow>,
+        next: List<PendingResolverRow>,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): List<Int?> {
+        val response = domain(
+            "routingDraft",
+            obj(
+                "op" to "matchPending",
+                "previous" to JSONArray(previous.map(PendingResolverRow::toWireJson)),
+                "next" to JSONArray(next.map(PendingResolverRow::toWireJson)),
+            ),
+        )
+        return decodeMatchPending(response, previous.size)
+    }
+
+    internal fun decodeNormalize(response: JSONObject): RoutingDraftNormalizeResult = try {
+        requireSchemaV1(response)
+        val profile = response.strictObject("profile").copy()
+        val routeOrder = strictRouteOrder(response.strictArray("routeOrder"))
+        val fallback = if (!response.has("proxyFallback") || response.isNull("proxyFallback")) {
+            null
+        } else {
+            response.strictBoolean("proxyFallback")
+        }
+        RoutingDraftNormalizeResult(profile, routeOrder, fallback)
+    } catch (error: AppFailure) {
+        throw error
+    } catch (error: JSONException) {
+        throw AppFailure("invalid_input", error)
+    }
+
+    internal fun decodeDescribe(response: JSONObject): List<RoutingDraftChange> = try {
+        requireSchemaV1(response)
+        response.strictArray("changes").strictObjects().map(::decodeChange)
+    } catch (error: AppFailure) {
+        throw error
+    } catch (error: JSONException) {
+        throw AppFailure("invalid_input", error)
+    }
+
+    internal fun decodeUndo(response: JSONObject): JSONObject = try {
+        requireSchemaV1(response)
+        response.strictObject("profile").copy()
+    } catch (error: AppFailure) {
+        throw error
+    } catch (error: JSONException) {
+        throw AppFailure("invalid_input", error)
+    }
+
+    internal fun decodeMatchPending(response: JSONObject, previousSize: Int): List<Int?> = try {
+        requireSchemaV1(response)
+        val raw = response.strictArray("matches")
+        (0 until raw.length()).map { index ->
+            val item = raw.opt(index)
+            if (item == null || item == JSONObject.NULL) {
+                null
+            } else if (item is Int || item is Long) {
+                val value = (item as Number).toInt()
+                if (value !in 0 until previousSize) throw AppFailure("invalid_input")
+                value
+            } else {
+                throw AppFailure("invalid_input")
+            }
+        }
+    } catch (error: AppFailure) {
+        throw error
+    } catch (error: JSONException) {
+        throw AppFailure("invalid_input", error)
+    }
+
+    private fun decodeChange(item: JSONObject): RoutingDraftChange {
+        val id = item.strictString("id")
+        val signText = item.strictString("sign")
+        if (signText.length != 1) throw AppFailure("invalid_input")
+        val sign = signText[0]
+        return when (val kind = item.strictString("kind")) {
+            "ruleAdded" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                rule = item.strictString("rule"),
+                to = strictIn(item.strictString("to"), actions),
+                network = item.strictBoolean("network"),
+            )
+            "ruleMoved" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                rule = item.strictString("rule"),
+                from = strictIn(item.strictString("from"), actions),
+                to = strictIn(item.strictString("to"), actions),
+                network = item.strictBoolean("network"),
+            )
+            "ruleRemoved" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                rule = item.strictString("rule"),
+                from = strictIn(item.strictString("from"), actions),
+                network = item.strictBoolean("network"),
+            )
+            "sourceAdded" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                sourceId = item.strictString("sourceId"),
+                host = item.strictString("host"),
+                to = strictIn(item.strictString("to"), destinations),
+            )
+            "sourceMoved" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                sourceId = item.strictString("sourceId"),
+                host = item.strictString("host"),
+                from = strictIn(item.strictString("from"), destinations),
+                to = strictIn(item.strictString("to"), destinations),
+            )
+            "sourceEdited" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                sourceId = item.strictString("sourceId"),
+                host = item.strictString("host"),
+            )
+            "sourceRemoved" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                sourceId = item.strictString("sourceId"),
+                host = item.strictString("host"),
+                from = strictIn(item.strictString("from"), destinations),
+            )
+            "managedSourcesOrder" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                orderHosts = item.strictArray("orderHosts").strictStrings(),
+            )
+            "order" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                order = strictRouteOrder(item.strictArray("order")),
+            )
+            "fallback" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                proxy = item.strictBoolean("proxy"),
+            )
+            "setting" -> RoutingDraftChange(
+                id = id, sign = sign, kind = kind,
+                settingId = item.strictString("settingId"),
+                rawKey = if (!item.has("rawKey") || item.isNull("rawKey")) false else item.strictBoolean("rawKey"),
+            )
+            else -> throw AppFailure("invalid_input")
+        }
+    }
+
+    private fun requireSchemaV1(response: JSONObject) {
+        val version = response.opt("schemaVersion")
+        if ((version !is Int && version !is Long) || (version as Number).toLong() != 1L) {
+            throw AppFailure("invalid_input")
+        }
+    }
+
+    private fun strictRouteOrder(array: JSONArray): List<PathAction> {
+        val names = array.strictStrings()
+        val parsed = names.mapNotNull(PathAction::of)
+        if (names.size != 3 || parsed.size != 3 || parsed.toSet().size != 3) {
+            throw AppFailure("invalid_input")
+        }
+        return parsed
+    }
+
+    private fun strictIn(value: String, allowed: Set<String>): String =
+        if (value in allowed) value else throw AppFailure("invalid_input")
+
+    private fun JSONObject.strictString(key: String): String =
+        opt(key) as? String ?: throw AppFailure("invalid_input")
+
+    private fun JSONObject.strictBoolean(key: String): Boolean =
+        opt(key) as? Boolean ?: throw AppFailure("invalid_input")
+
+    private fun JSONObject.strictObject(key: String): JSONObject =
+        opt(key) as? JSONObject ?: throw AppFailure("invalid_input")
+
+    private fun JSONObject.strictArray(key: String): JSONArray =
+        opt(key) as? JSONArray ?: throw AppFailure("invalid_input")
+
+    private fun JSONArray.strictStrings(): List<String> =
+        (0 until length()).map { opt(it) as? String ?: throw AppFailure("invalid_input") }
+
+    private fun JSONArray.strictObjects(): List<JSONObject> =
+        (0 until length()).map { opt(it) as? JSONObject ?: throw AppFailure("invalid_input") }
+}
 
 /** The draft: the profile as edited, its DNS host rows (which may be empty or repeat a name until saved), and its resolvers
  *  and System DNS names ([DnsLookups], written into the profile on [compose]). Each edit returns a new draft. */
-class RoutingDraft private constructor(private val profile: JSONObject, val hosts: List<Pair<String, String>>, val dns: DnsLookupsDraft) {
+class RoutingDraft private constructor(
+    private val profile: JSONObject,
+    val hosts: List<Pair<String, String>>,
+    val dns: DnsLookupsDraft,
+    internal val domain: (String, JSONObject) -> JSONObject,
+    private val cachedOrder: List<PathAction>? = null,
+    private val cachedFallback: Boolean? = null,
+) {
     companion object {
         /** What a new profile starts with, as the earlier editor opened it. */
         val DEFAULTS: JSONObject get() = obj("Name" to "My routing", "GlobalProxy" to "true", "RouteOrder" to "block-direct-proxy", "DomainStrategy" to "AsIs",
@@ -24,33 +292,66 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
         /** The flags the decoder reads as true or false, and what it takes when one is missing. */
         private val FLAGS = mapOf("GlobalProxy" to true, "UseChunkFiles" to true, "FakeDNS" to false)
 
-        /** The draft of [original], or of a new profile. The compiler falls back to a legacy RemoteDns/DomesticDns IP (and
-         *  reads RemoteDNSIp as RemoteDNSIP), which would bring back one cleared here, or name it twice; the draft keeps only
-         *  the current key, as the earlier editor did. */
-        fun open(original: JSONObject?): RoutingDraft {
-            val profile = (original ?: DEFAULTS).copy()
-            for (prefix in listOf("Remote", "Domestic")) for (alias in listOf("${prefix}DNSIp", "${prefix}Dns")) {
-                val legacy = profile.string(alias); profile.remove(alias)
-                if (profile.string("${prefix}DNSIP").isEmpty() && legacy.isNotEmpty()) profile.put("${prefix}DNSIP", legacy)
-            }
-            return RoutingDraft(profile, hostRows(profile, sorted = true), stashed(DnsLookups.read(profile), null))
+        /** The draft of [original], or of a new profile, normalized via Rust `routingDraft` `op: "normalize"`. */
+        fun open(
+            original: JSONObject?,
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ): RoutingDraft {
+            val normalized = RoutingDraftDomain.normalize((original ?: DEFAULTS).copy(), domain)
+            val profile = normalized.profile
+            return RoutingDraft(
+                profile,
+                hostRows(profile, sorted = true),
+                stashed(DnsLookups.read(profile), null, domain),
+                domain,
+                normalized.routeOrder,
+                normalized.proxyFallback,
+            )
         }
+
         /** [composed] (a profile as [compose] writes it, such as an undo gives) in the editor; the sites [previous]'s
-         *  resolvers kept while they answered every name stay kept. */
-        fun load(composed: JSONObject, previous: RoutingDraft? = null) =
-            RoutingDraft(composed.copy().apply {
+         *  resolvers kept while they answered every name stay kept via Rust `routingDraft` `op: "matchPending"`. */
+        fun load(
+            composed: JSONObject,
+            previous: RoutingDraft? = null,
+            domain: (String, JSONObject) -> JSONObject = previous?.domain ?: Native::domain,
+        ): RoutingDraft {
+            val profile = composed.copy().apply {
                 // Undo changes editable rows, never which keys came from the imported profile.
                 if (previous != null) put("DnsHosts", previous.profile.mapObject("DnsHosts"))
-            }, hostRows(composed, sorted = false), stashed(DnsLookups.read(composed), previous?.dns))
-        /** Only carry unsaved sites to the same resolver, even when Undo changes row order. */
-        private fun stashed(dns: DnsLookupsDraft, previous: DnsLookupsDraft?) =
-            dns.copy(rows = dns.rows.mapIndexed { index, row ->
-                fun matches(old: DnsRow) = old.type == row.type && old.ip == row.ip && old.url == row.url
-                val old = previous?.rows?.getOrNull(index)?.takeIf { matches(it) && it.domains == row.domains }
-                    ?: previous?.rows?.singleOrNull(::matches)
+            }
+            return RoutingDraft(
+                profile,
+                hostRows(composed, sorted = false),
+                stashed(DnsLookups.read(composed), previous?.dns, domain),
+                domain,
+            )
+        }
+
+        /** Only carry unsaved sites to the same resolver via Rust `matchPending`, even when Undo changes row order. */
+        private fun stashed(
+            dns: DnsLookupsDraft,
+            previous: DnsLookupsDraft?,
+            domain: (String, JSONObject) -> JSONObject,
+        ): DnsLookupsDraft {
+            if (previous == null || previous.rows.isEmpty() || dns.rows.isEmpty()) {
+                return dns.copy(rows = dns.rows.map { it.copy(stash = it.domains.orEmpty()) })
+            }
+            val matches = RoutingDraftDomain.matchPending(
+                previous = previous.rows.map(PendingResolverRow::from),
+                next = dns.rows.map(PendingResolverRow::from),
+                domain = domain,
+            )
+            return dns.copy(rows = dns.rows.mapIndexed { index, row ->
+                val old = matches.getOrNull(index)?.let(previous.rows::getOrNull)
                 row.copy(stash = row.domains ?: old?.stash.orEmpty(), pending = old?.pending.orEmpty())
             })
-        fun decode(text: String): RoutingDraft {
+        }
+
+        fun decode(
+            text: String,
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ): RoutingDraft {
             val value = JSONObject(text)
             val hosts = value.optJSONArray("hosts")?.let { rows -> (0 until rows.length()).map { rows.getJSONArray(it).let { row -> row.optString(0) to row.optString(1) } } } ?: emptyList()
             val profile = value.getJSONObject("profile")
@@ -58,9 +359,10 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
                 DnsLookupsDraft(saved.objects("rows").map { row ->
                     DnsRow(row.opt("type") as? String, row.string("url"), row.string("ip"), row.optJSONArray("domains")?.let { row.strings("domains") }, row.strings("lists"), row.strings("stash"), row.string("pending"))
                 }, saved.optJSONArray("system")?.let { saved.strings("system") }, saved.optBoolean("domesticDomainsAbsent"))
-            } ?: stashed(DnsLookups.read(profile), null)
-            return RoutingDraft(profile, hosts, dns)
+            } ?: stashed(DnsLookups.read(profile), null, domain)
+            return RoutingDraft(profile, hosts, dns, domain)
         }
+
         private fun hostRows(profile: JSONObject, sorted: Boolean): List<Pair<String, String>> = profile.mapObject("DnsHosts").let { map ->
             map.keys().asSequence().toList().let { if (sorted) it.sorted() else it }.map { it to map.optString(it) }
         }
@@ -70,6 +372,10 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
         fun lines(text: String) = text.lines().map(String::trim).filter(String::isNotEmpty)
     }
 
+    private val normalizedLazy: RoutingDraftNormalizeResult by lazy {
+        RoutingDraftDomain.normalize(profile, domain)
+    }
+
     fun encode(): String = obj("profile" to profile, "hosts" to JSONArray(hosts.map { JSONArray(listOf(it.first, it.second)) }), "dns" to JSONObject().apply {
         put("rows", JSONArray(dns.rows.map { row ->
             JSONObject().put("type", row.type).put("url", row.url).put("ip", row.ip).put("domains", row.domains?.let { JSONArray(it) })
@@ -77,8 +383,9 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
         }))
         put("system", dns.system?.let { JSONArray(it) }); put("domesticDomainsAbsent", dns.domesticDomainsAbsent)
     }).toString()
-    private fun edit(change: JSONObject.() -> Unit) = RoutingDraft(profile.copy().apply(change), hosts, dns)
-    private fun dns(next: DnsLookupsDraft) = RoutingDraft(profile, hosts, next)
+
+    private fun edit(change: JSONObject.() -> Unit) = RoutingDraft(profile.copy().apply(change), hosts, dns, domain)
+    private fun dns(next: DnsLookupsDraft) = RoutingDraft(profile, hosts, next, domain, cachedOrder, cachedFallback)
 
     fun string(key: String, fallback: String = "") = profile.string(key, fallback)
     /** A flag as the decoder reads it: true, "true", false or "false" (Fake DNS also under its legacy key); else its default. */
@@ -98,7 +405,7 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     fun rules(action: PathAction) = (list(key(action, false)) + list(key(action, true))).distinct()
     /** [action]'s site rules as a set: read once per group, it tells which stored field ("sites" or "ips") holds a rule. */
     fun sites(action: PathAction) = list(key(action, false)).toSet()
-    val order: List<PathAction> get() = RoutingChanges.routeOrder(profile)
+    val order: List<PathAction> get() = cachedOrder ?: normalizedLazy.routeOrder
     /** Moves [action] by [step] in the order: up is -1. */
     fun shift(action: PathAction, step: Int): RoutingDraft {
         val order = order.toMutableList(); val to = order.indexOf(action) + step
@@ -134,7 +441,7 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     /** Adds the Russian sites preset to Direct: the user's lines stay first and each site is added once. */
     fun addRussianSites() = edit { put("DirectSites", JSONArray(lines(withSites(strings("DirectSites").joinToString("\n"), RUSSIAN_SITES)))) }
 
-    val proxyFallback get() = flag("GlobalProxy")
+    val proxyFallback: Boolean get() = cachedFallback ?: normalizedLazy.proxyFallback ?: true
 
     // The resolvers, in the order the core asks them, with their DNS lists placed as Save writes them.
     val dnsRows: List<DnsRow> get() = DnsLookups.place(dns, DnsLookups.listIds(profile))
@@ -174,7 +481,7 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     /** The names the network's own resolver is asked for first; null turns System DNS off. */
     fun system(names: List<String>?) = dns(dns.copy(system = names))
 
-    fun hosts(rows: List<Pair<String, String>>) = RoutingDraft(profile, rows, dns)
+    fun hosts(rows: List<Pair<String, String>>) = RoutingDraft(profile, rows, dns, domain, cachedOrder, cachedFallback)
 
     val sources: List<JSONObject> get() = profile.objects("ManagedSources")
     fun sources(items: List<JSONObject>) = edit { put("ManagedSources", JSONArray(items)) }
@@ -237,183 +544,62 @@ sealed interface DnsProblem {
 enum class ChangeKind { Added, Removed, Moved, Order, Fallback, Setting, Edited }
 
 /**
- * A change Save makes, as the desktop's ChangeLine: [sign] '+' added, '−' removed, '→' moved, '~' changed. [subject] is the
- * rule ([rule] true), a downloaded list's host, or for [ChangeKind.Setting] the setting's name ([RoutingChanges.settingLabel]).
- * [from] and [to] are groups ("block", "direct", "proxy") or "dns" for a list that gives direct DNS its sites. [revert] gives
- * the profile with this change alone undone.
+ * A change Save makes, as the desktop's ChangeLine: [sign] '+' added, '−' removed, '→' moved, '~' changed. [subject] is
+ * the rule ([rule] true), a downloaded list's host, or for [ChangeKind.Setting] the Rust setting ID (or literal key when
+ * [rawKey] is true). [from] and [to] are groups ("block", "direct", "proxy") or "dns" for a list that gives direct DNS
+ * its sites. [revert] delegates to Rust `routingDraft` `op: "undo"` for [id].
  */
-class RoutingChange(val sign: Char, val kind: ChangeKind, val subject: String, val rule: Boolean = false, val from: String? = null, val to: String? = null,
-    val order: List<PathAction> = emptyList(), val proxy: Boolean = false, val revert: () -> JSONObject) {
+class RoutingChange(
+    val sign: Char,
+    val kind: ChangeKind,
+    val subject: String,
+    val rule: Boolean = false,
+    val from: String? = null,
+    val to: String? = null,
+    val order: List<PathAction> = emptyList(),
+    val proxy: Boolean = false,
+    val id: String = "",
+    val network: Boolean = false,
+    val rawKey: Boolean = false,
+    val revert: () -> JSONObject,
+) {
     override fun toString() = "$sign $kind $subject ${from.orEmpty()}→${to.orEmpty()} $order"
 }
 
 object RoutingChanges {
-    private val ruleKeys = setOf("BlockSites", "BlockIp", "DirectSites", "DirectIp", "ProxySites", "ProxyIp", "RouteOrder", "GlobalProxy", "ManagedSources")
-    /** The keys a profile's resolvers are written in: with DnsLookups on either side, one change, undone together. */
-    private val dnsKeys = listOf("RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain", "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain", "DomesticDNSDomains", "DnsLookups")
+    /** The groups in the order [profile] checks them, resolved by Rust `routingDraft` `op: "normalize"`. */
+    fun routeOrder(
+        profile: JSONObject,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): List<PathAction> = RoutingDraftDomain.normalize(profile, domain).routeOrder
 
-    /** The groups in the order [profile] checks them, as its RouteOrder names them, else the decoder's default. */
-    fun routeOrder(profile: JSONObject): List<PathAction> {
-        val names = profile.string("RouteOrder").lowercase().split('-')
-        val actions = names.mapNotNull { PathAction.of(it) }
-        return if (names.size == 3 && actions.toSet().size == 3) actions else listOf(PathAction.Block, PathAction.Proxy, PathAction.Direct)
-    }
     /** Where what no rule takes goes: true to the server; null when the decoder would refuse the value. */
-    fun proxyFallback(profile: JSONObject): Boolean? = when (val value = profile.opt("GlobalProxy")) { null, JSONObject.NULL, true, "true" -> true; false, "false" -> false; else -> null }
+    fun proxyFallback(
+        profile: JSONObject,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): Boolean? = RoutingDraftDomain.normalize(profile, domain).proxyFallback
 
-    /** The name the change list gives a setting key: one name may cover several keys. */
-    fun settingLabel(key: String) = when (key) {
-        "Name" -> "profileName"
-        "RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain" -> "remoteDns"
-        "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain" -> "directDns"
-        "DomesticDNSDomains" -> "domainsUsingDirectDns"
-        "DnsLookups" -> "dnsLookups"
-        "FakeDNS", "FakeDns" -> "keepDomainIdentity"
-        "DnsHosts" -> "staticDnsHosts"
-        "DomainStrategy" -> "resolveDomainsForRouting"
-        "UseChunkFiles" -> "reduceRoutingDataSize"
-        "Geoipurl", "GeoipUrl" -> "geoipUrl"
-        "Geositeurl", "GeositeUrl" -> "geositeUrl"
-        else -> key
-    }
-
-    /** Whether [a] and [b] hold the same JSON values, whatever the order of their keys; a JSON null is no value. */
-    fun same(a: Any?, b: Any?): Boolean {
-        val x = a.takeUnless { it == JSONObject.NULL }; val y = b.takeUnless { it == JSONObject.NULL }
-        return when {
-            x is JSONObject && y is JSONObject -> x.keys().asSequence().toSet() == y.keys().asSequence().toSet() && x.keys().asSequence().all { same(x.opt(it), y.opt(it)) }
-            x is JSONArray && y is JSONArray -> x.length() == y.length() && (0 until x.length()).all { same(x.opt(it), y.opt(it)) }
-            x is Number && y is Number -> x.toDouble() == y.toDouble()
-            else -> x == y
+    /** What saving [after] changes in [before], computed by Rust `routingDraft` `op: "describe"`, each with independent
+     *  undo via Rust `routingDraft` `op: "undo"`. */
+    fun describe(
+        before: JSONObject,
+        after: JSONObject,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): List<RoutingChange> = RoutingDraftDomain.describe(before, after, domain).map { change ->
+        val revert: () -> JSONObject = { RoutingDraftDomain.undo(before, after, change.id, domain) }
+        when (change.kind) {
+            "ruleAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.rule!!, rule = true, to = change.to, id = change.id, network = change.network, revert = revert)
+            "ruleMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.rule!!, rule = true, from = change.from, to = change.to, id = change.id, network = change.network, revert = revert)
+            "ruleRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.rule!!, rule = true, from = change.from, id = change.id, network = change.network, revert = revert)
+            "sourceAdded" -> RoutingChange(change.sign, ChangeKind.Added, change.host!!, to = change.to, id = change.id, revert = revert)
+            "sourceMoved" -> RoutingChange(change.sign, ChangeKind.Moved, change.host!!, from = change.from, to = change.to, id = change.id, revert = revert)
+            "sourceEdited" -> RoutingChange(change.sign, ChangeKind.Edited, change.host!!, id = change.id, revert = revert)
+            "sourceRemoved" -> RoutingChange(change.sign, ChangeKind.Removed, change.host!!, from = change.from, id = change.id, revert = revert)
+            "managedSourcesOrder" -> RoutingChange(change.sign, ChangeKind.Setting, "managedSourcesOrder", id = change.id, revert = revert)
+            "order" -> RoutingChange(change.sign, ChangeKind.Order, "RouteOrder", order = change.order, id = change.id, revert = revert)
+            "fallback" -> RoutingChange(change.sign, ChangeKind.Fallback, "GlobalProxy", proxy = change.proxy, id = change.id, revert = revert)
+            "setting" -> RoutingChange(change.sign, ChangeKind.Setting, change.settingId!!, id = change.id, rawKey = change.rawKey, revert = revert)
+            else -> throw AppFailure("invalid_input")
         }
-    }
-
-    private fun host(url: String) = runCatching { java.net.URI(url.trim()).host }.getOrNull()?.takeIf(String::isNotEmpty) ?: url
-    private fun destination(value: Any?) = when (value) { "block", "direct", "proxy" -> value as String; else -> "dns" }
-    private fun sources(profile: JSONObject) = profile.optJSONArray("ManagedSources")?.let { items -> (0 until items.length()).mapNotNull { items.opt(it) as? JSONObject } } ?: emptyList()
-    private fun JSONObject.textList(key: String) = optJSONArray(key)?.let { items -> (0 until items.length()).mapNotNull { items.opt(it) as? String } } ?: emptyList()
-
-    private data class Placed(val rule: String, val key: String, val action: PathAction)
-
-    /** What saving [after] changes in [before], both as [RoutingDraft.compose] writes a profile, each with how to undo it. */
-    fun describe(before: JSONObject, after: JSONObject): List<RoutingChange> {
-        val lines = mutableListOf<RoutingChange>()
-        // [after] with [edit] made to a copy of it.
-        fun undo(edit: JSONObject.() -> Unit): () -> JSONObject = { after.copy().apply(edit) }
-        // Puts [rule] back into [key] where [before] had it.
-        fun JSONObject.restore(key: String, rule: String) {
-            val rules = textList(key).toMutableList()
-            rules.add(before.textList(key).indexOf(rule).coerceIn(0, rules.size), rule)
-            put(key, JSONArray(rules))
-        }
-        fun JSONObject.drop(key: String, rule: String) { optJSONArray(key)?.let { put(key, JSONArray(textList(key).toMutableList().apply { remove(rule) })) } }
-        // Each rule in each list that holds it: one rule may be in several groups.
-        fun placed(profile: JSONObject) = PathAction.entries.flatMap { action ->
-            listOf(false, true).flatMap { network -> RoutingDraft.key(action, network).let { key -> profile.textList(key).distinct().map { Placed(it, key, action) } } }
-        }
-        val was = placed(before); val now = placed(after)
-        val wasSet = was.toHashSet(); val nowSet = now.toHashSet()
-        val added = now.filter { it !in wasSet }
-        val removed = was.filter { it !in nowSet }
-        // Index removed rules by text so move detection stays O(N) on large drafts.
-        val removedByRule = hashMapOf<String, MutableList<Int>>()
-        removed.forEachIndexed { index, item -> removedByRule.getOrPut(item.rule) { mutableListOf() } += index }
-        val matched = BooleanArray(removed.size)
-        for (to in added) {
-            // Taken out of one group and put into another: a move.
-            val at = removedByRule[to.rule]?.firstOrNull { !matched[it] && removed[it].action != to.action }
-            if (at == null) {
-                lines += RoutingChange('+', ChangeKind.Added, to.rule, rule = true, to = to.action.name.lowercase(), revert = undo { drop(to.key, to.rule) })
-                continue
-            }
-            matched[at] = true
-            val from = removed[at]
-            lines += RoutingChange('→', ChangeKind.Moved, to.rule, rule = true, from = from.action.name.lowercase(), to = to.action.name.lowercase(),
-                revert = undo { drop(to.key, to.rule); restore(from.key, from.rule) })
-        }
-        removed.forEachIndexed { index, from ->
-            if (!matched[index]) lines += RoutingChange('−', ChangeKind.Removed, from.rule, rule = true, from = from.action.name.lowercase(), revert = undo { restore(from.key, from.rule) })
-        }
-
-        fun sourceId(source: JSONObject) = source.opt("id")?.toString() ?: "null"
-        val oldSources = sources(before).associateBy(::sourceId)
-        val newSources = sources(after).associateBy(::sourceId)
-        val oldOrder = sources(before).map(::sourceId).filter { it in newSources }
-        val newOrder = sources(after).map(::sourceId).filter { it in oldSources }
-        // The downloaded lists of a profile with [id]'s as [before] had it (in place when still present so a reorder
-        // stays intact), or without it when [before] had none.
-        fun JSONObject.putBack(id: String) {
-            val current = sources(this).map { it.copy() }.toMutableList()
-            val existing = current.indexOfFirst { sourceId(it) == id }
-            val at = sources(before).indexOfFirst { sourceId(it) == id }
-            when {
-                at < 0 -> if (existing >= 0) current.removeAt(existing)
-                existing >= 0 -> current[existing] = sources(before)[at].copy()
-                else -> current.add(at.coerceIn(0, current.size), sources(before)[at].copy())
-            }
-            put("ManagedSources", JSONArray(current))
-            val previous = DnsLookups.read(before).rows
-            val index = previous.indexOfFirst { id in it.lists }
-            val original = previous.getOrNull(index) ?: return
-            val rows = optJSONObject("DnsLookups")?.optJSONArray("Resolvers") ?: return
-            fun endpoint(row: JSONObject, old: DnsRow) = row.string("Type") == old.type &&
-                row.string("IP") == old.ip && row.string("Url") == old.url
-            val available = (0 until rows.length()).map(rows::getJSONObject).filter { it.has("Domains") }.toMutableList()
-            // Keep unchanged siblings out of the candidates even when they shared the owner's old endpoint.
-            for ((position, old) in previous.withIndex()) {
-                if (position == index || old.general) continue
-                val unchanged = available.singleOrNull { endpoint(it, old) &&
-                    it.strings("Domains") == old.domains && it.strings("Lists") == old.lists }
-                if (unchanged != null) available.remove(unchanged)
-            }
-            val candidates = available.filter { endpoint(it, original) }.ifEmpty { available }
-            val related = candidates.filter { it.strings("Lists") == original.lists - id }.ifEmpty { candidates }
-            val scoped = related.filter { it.strings("Domains") == original.domains }.ifEmpty { related }
-            val owner = rows.optJSONObject(index)?.takeIf { it in scoped } ?: scoped.firstOrNull() ?: return
-            if ((0 until rows.length()).none { id in rows.getJSONObject(it).strings("Lists") }) {
-                val ids = owner.strings("Lists").toMutableList()
-                ids.add(original.lists.indexOf(id).coerceIn(0,ids.size),id)
-                owner.put("Lists", JSONArray(ids))
-            }
-        }
-        fun JSONObject.restoreSourceOrder() {
-            val current = sources(this)
-            val byId = current.associateBy(::sourceId)
-            val ordered = oldOrder.mapNotNull { byId[it]?.copy() }
-            val added = current.filter { sourceId(it) !in oldSources }.map { it.copy() }
-            put("ManagedSources", JSONArray(ordered + added))
-        }
-        for ((id, source) in newSources) {
-            val old = oldSources[id]
-            val name = host(source.string("url"))
-            val revert = undo { putBack(id) }
-            when {
-                old == null -> lines += RoutingChange('+', ChangeKind.Added, name, to = destination(source.opt("destination")), revert = revert)
-                old.opt("destination") != source.opt("destination") ->
-                    lines += RoutingChange('→', ChangeKind.Moved, name, from = destination(old.opt("destination")), to = destination(source.opt("destination")), revert = revert)
-                !same(old, source) -> lines += RoutingChange('~', ChangeKind.Edited, name, revert = revert)
-            }
-        }
-        for ((id, source) in oldSources) if (id !in newSources)
-            lines += RoutingChange('−', ChangeKind.Removed, host(source.string("url")), from = destination(source.opt("destination")), revert = undo { putBack(id) })
-        if (oldOrder != newOrder)
-            lines += RoutingChange('~', ChangeKind.Setting, "managedSourcesOrder", revert = undo { restoreSourceOrder() })
-
-        // Sets [keys] of a copy of [after] as [before] has them.
-        fun reset(keys: Collection<String>) = undo { keys.forEach { key -> if (before.has(key)) put(key, before.get(key).let { if (it is JSONObject || it is JSONArray) JSONObject(obj("v" to it).toString()).get("v") else it }) else remove(key) } }
-        // All three groups, empty or not: the order is saved as it is shown.
-        val order = routeOrder(after)
-        if (routeOrder(before) != order) lines += RoutingChange('~', ChangeKind.Order, "RouteOrder", order = order, revert = reset(listOf("RouteOrder")))
-        val wasProxy = proxyFallback(before); val proxy = proxyFallback(after)
-        if (wasProxy != null && proxy != null && wasProxy != proxy) lines += RoutingChange('~', ChangeKind.Fallback, "GlobalProxy", proxy = proxy, revert = reset(listOf("GlobalProxy")))
-        // Settings changed, by their name.
-        val settings = linkedMapOf<String, MutableList<String>>()
-        val lookups = before.has("DnsLookups") || after.has("DnsLookups")
-        (before.keys().asSequence() + after.keys().asSequence()).distinct().filter { it !in ruleKeys }.forEach { key ->
-            val label = if (lookups && key in dnsKeys) "dnsLookups" else settingLabel(key)
-            if (!same(before.opt(key), after.opt(key))) settings.getOrPut(label) { mutableListOf() } += key
-        }
-        settings.forEach { (label, keys) -> lines += RoutingChange('~', ChangeKind.Setting, label, revert = reset(if (label == "dnsLookups") dnsKeys else keys)) }
-        return lines
     }
 }

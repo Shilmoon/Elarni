@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: desktop Flutter, Android Kotlin, and Apple Swift routing editors now delegate draft normalization, change diffing, independent per-change undo, and pending-resolver matching to Rust `elarni-domain` `routingDraft` v1, removing the three duplicated host implementations and all `preCutoverDiffs` contract-test workarounds.
 - For contributors: `elarni-domain` gains the pure Rust `routingDraft` v1 FFI operation (`normalize`, `describe`, `undo`, `matchPending`) with a shared cross-platform parity corpus (`native/elarni-domain/tests/fixtures/routing_changes.json`) replayed against Dart, Android JVM, and iOS XCTest; runtime callers stay unchanged until Step 2 cutover.
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.

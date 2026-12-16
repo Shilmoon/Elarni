@@ -963,5 +963,48 @@ void main() {
       final result = await save(tester, () => saved);
       expect(result['DnsHosts'], {'*.internal.lan': '192.0.2.11', 'db.internal.lan': '192.0.2.10'});
     });
+
+    testWidgets(
+      'undo preserves pending site text on two identical resolver addresses with different lists via matchPending',
+      (tester) async {
+        final value = profile()
+          ..['ManagedSources'] = [
+            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+          ]
+          ..['DnsLookups'] = {
+            'Version': 1,
+            'Resolvers': [
+              {'Type': 'DoU', 'IP': '1.1.1.1'},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l1']},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l2']},
+            ],
+          };
+        await openEditor(tester, value, (_) {});
+        await section(tester, 'DNS');
+        // Type pending text on resolver 2 (lists: [l2]), reorder it up to index 1, then undo the reorder.
+        await type(tester, 'routing-field:dns-add:2', 'pending.internal');
+        await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          'pending.internal',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          '',
+        );
+        // Undo the Lookups reorder; Rust matchPending keeps pending text on [l2] alone (now back at index 2).
+        final undo = find.byKey(const ValueKey('routing-undo:0'));
+        await tapShown(tester, undo);
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          'pending.internal',
+        );
+      },
+    );
   });
 }

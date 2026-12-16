@@ -65,8 +65,11 @@ struct RoutingEditor: View {
   private var files: RoutingFiles { profile?.explainFiles ?? RoutingFiles() }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   private var composed: [String: Any] { draft.composed() }
-  private var changes: [RoutingChange] { RoutingChanges.describe(baseline, composed, name: ruleName) }
-  private var dirty: Bool { !changes.isEmpty || !RoutingChanges.same(baseline, composed) }
+  private static func sameJSON(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+    guard let left = try? JSONSerialization.data(withJSONObject: a, options: [.sortedKeys]),
+          let right = try? JSONSerialization.data(withJSONObject: b, options: [.sortedKeys]) else { return false }
+    return left == right
+  }
   private var title: String {
     if custom { return String(localized: "Custom DNS") }
     let name = draft.string("Name").trimmingCharacters(in: .whitespaces)
@@ -74,7 +77,9 @@ struct RoutingEditor: View {
   }
 
   var body: some View {
-    let changes = changes
+    let current = composed
+    let changes = RoutingChanges.describe(baseline, current, name: ruleName)
+    let dirty = !changes.isEmpty || !Self.sameJSON(baseline, current)
     AppForm {
       if custom {
         // Its scope, before Save: every server, while it is chosen.
@@ -183,10 +188,13 @@ struct RoutingEditor: View {
   }
 
   /// How a rule reads in a chip or a change line: its name, with a list's size.
-  private func ruleName(_ rule: String) -> String {
-    guard let view = labels[RuleViewKey(field: "sites", text: rule)] ?? labels[RuleViewKey(field: "ips", text: rule)] else { return rule }
+  private func ruleName(_ rule: String, network: Bool = false) -> String {
+    let primary = network ? "ips" : "sites"
+    let fallback = network ? "sites" : "ips"
+    guard let view = labels[RuleViewKey(field: primary, text: rule)] ?? labels[RuleViewKey(field: fallback, text: rule)] else { return rule }
     return RoutingWords.name(view)
   }
+  private func ruleName(_ rule: String) -> String { ruleName(rule, network: false) }
 
   /// The lists the profile has in a group already, by rule.
   private var usedLists: [String: RuleAction] {

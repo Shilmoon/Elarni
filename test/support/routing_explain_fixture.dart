@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:elarni/desktop_proxy.dart' show domainFailureCode;
+import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_rules_editor.dart' show validIpTarget;
@@ -51,13 +53,49 @@ final class RoutingExplainFixture {
       _byKey[canonicalExplainRequestKey(operation, payload)]?.response;
 }
 
+/// Golden routing-changes fixture backed by
+/// `native/elarni-domain/tests/fixtures/routing_changes.json`.
+final class RoutingChangesFixture {
+  RoutingChangesFixture._(this.cases, this._byKey);
+  static final RoutingChangesFixture shared = RoutingChangesFixture.load();
+
+  factory RoutingChangesFixture.load([
+    String path = 'native/elarni-domain/tests/fixtures/routing_changes.json',
+  ]) {
+    final decoded = jsonDecode(File(path).readAsStringSync()) as Map<String, Object?>;
+    final cases = <RoutingExplainFixtureCase>[];
+    final byKey = <String, RoutingExplainFixtureCase>{};
+    for (final raw in decoded['cases']! as List<Object?>) {
+      final item = raw! as Map<String, Object?>;
+      final entry = (
+        name: item['name']! as String,
+        operation: item['operation']! as String,
+        payload: Map<String, Object?>.from(item['payload']! as Map),
+        response: Map<String, Object?>.from(item['response']! as Map),
+      );
+      final key = canonicalExplainRequestKey(entry.operation, entry.payload);
+      if (byKey.containsKey(key)) throw StateError('Duplicate fixture key: ${entry.name}');
+      cases.add(entry);
+      byKey[key] = entry;
+    }
+    return RoutingChangesFixture._(List.unmodifiable(cases), byKey);
+  }
+
+  final List<RoutingExplainFixtureCase> cases;
+  final Map<String, RoutingExplainFixtureCase> _byKey;
+
+  Map<String, Object?>? lookup(String operation, Map<String, Object?> payload) =>
+      _byKey[canonicalExplainRequestKey(operation, payload)]?.response;
+}
+
 typedef RoutingExplainHandler =
     FutureOr<Map<String, Object?>?> Function(String operation, Map<String, Object?> payload);
 
-/// Replays [RoutingExplainFixture] by exact `(operation, payload)` without a
-/// native library; unknown requests fail the test loudly.
+/// Replays [RoutingExplainFixture] and [RoutingChangesFixture] by exact
+/// `(operation, payload)` without a native library; unknown requests fail loudly.
 mixin FakeRoutingExplain implements RoutingExplain {
   RoutingExplainFixture get explainFixture => RoutingExplainFixture.shared;
+  RoutingChangesFixture get draftFixture => RoutingChangesFixture.shared;
   final List<({String operation, Map<String, Object?> payload})> explainCalls = [];
   RoutingExplainHandler? explainHandler;
   Future<void> Function(String operation, Map<String, Object?> payload)? explainGate;
@@ -69,7 +107,10 @@ mixin FakeRoutingExplain implements RoutingExplain {
       final handled = await handler(operation, payload);
       if (handled != null) return handled;
     }
-    return explainFixture.lookup(operation, payload) ??
+    final hit = operation == 'routingDraft'
+        ? draftFixture.lookup(operation, payload)
+        : explainFixture.lookup(operation, payload);
+    return hit ??
         (throw StateError('Unexpected routing explain request: $operation ${jsonEncode(payload)}'));
   }
 
@@ -117,6 +158,43 @@ mixin FakeRoutingExplain implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
       RuleMeaning.fromMap(await _explain('routingDescribe', routingDescribePayload(rule, files)));
+
+  @override
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) async =>
+      RoutingDraftNormalizeData.fromMap(
+        await _explain('routingDraft', routingDraftNormalizePayload(profile)),
+      );
+
+  @override
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) async => RoutingDraftDescribeData.fromMap(
+    await _explain('routingDraft', routingDraftDescribePayload(before: before, after: after)),
+  );
+
+  @override
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) async => RoutingDraftUndoData.fromMap(
+    await _explain(
+      'routingDraft',
+      routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+    ),
+  );
+
+  @override
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) async => RoutingDraftMatchPendingData.fromMap(
+    await _explain(
+      'routingDraft',
+      routingDraftMatchPendingPayload(previous: previous, next: next),
+    ),
+  );
 }
 
 /// Standalone [RoutingExplain] fake for widgets and tests built without [FakeTunnelControl].
@@ -340,6 +418,7 @@ Map<String, Object?> _fixtureCheck(Map<String, Object?> payload, bool hasSites, 
 /// dynamic draft profiles/rules not present verbatim in [RoutingExplainFixture.shared].
 /// Never installed by default on [FakeRoutingExplain].
 Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?> payload) {
+  if (operation == 'routingDraft') return _widgetRoutingDraft(payload);
   if (operation != 'routingOverview' && RoutingExplainFixture.shared.lookup(operation, payload) != null) return null;
   final files = payload['files'] is Map ? payload['files']! as Map : const {};
   final hasSites = files['sites'] == '@sites', hasNets = files['networks'] == '@networks';
@@ -530,4 +609,229 @@ Map<String, Object?>? editorDraftOverview(String operation, Map<String, Object?>
       'fakeDns': p['FakeDNS'] == true || p['FakeDNS'] == 'true' || p['FakeDns'] == true || p['FakeDns'] == 'true',
     },
   };
+}
+
+ElarniDomainFfi? _liveTestDomain;
+String? _liveTestDomainPath;
+
+ElarniDomainFfi? _openLiveTestDomain() {
+  final path = Platform.environment['ELARNI_TEST_DOMAIN'];
+  if (path == null || path.isEmpty) return null;
+  if (_liveTestDomain == null || _liveTestDomainPath != path) {
+    _liveTestDomain?.dispose();
+    _liveTestDomain = ElarniDomainFfi.openLibrary(path);
+    _liveTestDomainPath = path;
+  }
+  return _liveTestDomain;
+}
+
+/// Test-only `routingDraft` responder for dynamic Flutter widget tests; uses
+/// live Rust FFI when `ELARNI_TEST_DOMAIN` is set, else golden fixture lookup
+/// and a minimal widget-test fake.
+Map<String, Object?> _widgetRoutingDraft(Map<String, Object?> payload) {
+  if (_openLiveTestDomain() case final live?) {
+    try {
+      return live.request({'schemaVersion': 1, 'operation': 'routingDraft', 'payload': payload});
+    } on Object catch (error) {
+      throw PlatformException(code: domainFailureCode('routingDraft', error));
+    }
+  }
+  if (RoutingChangesFixture.shared.lookup('routingDraft', payload) case final hit?) {
+    return Map<String, Object?>.from(jsonDecode(jsonEncode(hit)) as Map);
+  }
+  final op = payload['op'] as String?;
+  Map<String, Object?> cloneMap(Object? raw) =>
+      Map<String, Object?>.from(jsonDecode(jsonEncode(raw as Map)) as Map);
+  List<String> routeOrderOf(Map<String, Object?> p) {
+    final raw = '${p['RouteOrder'] ?? ''}'.toLowerCase().replaceAll('_', '-');
+    final parts = raw.split('-');
+    if (parts.length == 3 && parts.toSet().length == 3 && parts.every({'block', 'direct', 'proxy'}.contains)) {
+      return parts;
+    }
+    return ['block', 'proxy', 'direct'];
+  }
+  bool? proxyFallbackOf(Map<String, Object?> p) => switch (p['GlobalProxy']) {
+    null || true || 'true' => true,
+    false || 'false' => false,
+    _ => null,
+  };
+  if (op == 'normalize') {
+    final p = cloneMap(payload['profile']);
+    for (final k in const ['BlockSites', 'BlockIp', 'DirectSites', 'DirectIp', 'ProxySites', 'ProxyIp']) {
+      if (p.containsKey(k)) {
+        final raw = p[k];
+        final lines = raw is List ? raw.whereType<String>() : raw is String ? raw.split(RegExp(r'\r?\n')) : const <String>[];
+        p[k] = lines.map((s) => s.trim()).where((s) => s.isNotEmpty).toSet().toList();
+      }
+    }
+    for (final (canonical, aliases) in const [('RemoteDNSIP', ['RemoteDNSIp', 'RemoteDns']), ('DomesticDNSIP', ['DomesticDNSIp', 'DomesticDns'])]) {
+      final empty = p[canonical] is! String || (p[canonical]! as String).isEmpty;
+      String? promoted;
+      for (final a in aliases) {
+        final v = p.remove(a);
+        if (empty && promoted == null && v is String && v.isNotEmpty) promoted = v;
+      }
+      if (promoted != null) p[canonical] = promoted;
+    }
+    final legacyFake = p.remove('FakeDns');
+    if (p['FakeDNS'] == null && legacyFake != null) p['FakeDNS'] = legacyFake;
+    return {'schemaVersion': 1, 'profile': p, 'routeOrder': routeOrderOf(p), 'proxyFallback': proxyFallbackOf(p)};
+  }
+  if (op == 'matchPending') {
+    final prev = [for (final r in payload['previous']! as List) Map<String, Object?>.from(r as Map)];
+    final next = [for (final r in payload['next']! as List) Map<String, Object?>.from(r as Map)];
+    final matches = List<int?>.filled(next.length, null);
+    final avail = List<bool>.filled(prev.length, true);
+    bool eq(Object? a, Object? b) => jsonEncode(_sortKeys(a)) == jsonEncode(_sortKeys(b));
+    bool sameEp(Map a, Map b) => a['type'] == b['type'] && (a['ip'] ?? '') == (b['ip'] ?? '') && (a['url'] ?? '') == (b['url'] ?? '');
+    bool sameScope(Map a, Map b) => sameEp(a, b) && eq(a['domains'], b['domains']);
+    bool sameAll(Map a, Map b) => sameScope(a, b) && eq(a['lists'] ?? const [], b['lists'] ?? const []);
+    void pass(bool unique, bool Function(Map, Map) pred) {
+      for (var i = 0; i < next.length; i++) {
+        if (matches[i] == null && i < prev.length && avail[i] && pred(prev[i], next[i])) { matches[i] = i; avail[i] = false; }
+      }
+      for (var i = 0; i < next.length; i++) {
+        if (matches[i] != null) continue;
+        int? hit; var amb = false;
+        for (var j = 0; j < prev.length; j++) {
+          if (avail[j] && pred(prev[j], next[i])) {
+            if (hit == null) { hit = j; if (!unique) break; } else { amb = true; break; }
+          }
+        }
+        if (!amb && hit != null) { matches[i] = hit; avail[hit] = false; }
+      }
+    }
+    pass(false, sameAll); pass(false, sameScope); pass(true, sameEp);
+    return {'schemaVersion': 1, 'matches': matches};
+  }
+  const ruleLists = [
+    ('BlockSites', 'block', false), ('BlockIp', 'block', true),
+    ('DirectSites', 'direct', false), ('DirectIp', 'direct', true),
+    ('ProxySites', 'proxy', false), ('ProxyIp', 'proxy', true),
+  ];
+  const ruleKeys = {'BlockSites', 'BlockIp', 'DirectSites', 'DirectIp', 'ProxySites', 'ProxyIp', 'RouteOrder', 'GlobalProxy', 'ManagedSources'};
+  const dnsKeys = ['RemoteDNSType', 'RemoteDNSIP', 'RemoteDNSDomain', 'DomesticDNSType', 'DomesticDNSIP', 'DomesticDNSDomain', 'DomesticDNSDomains', 'DnsLookups'];
+  const settingMap = {
+    'Name': 'profileName', 'RemoteDNSType': 'remoteDns', 'RemoteDNSIP': 'remoteDns', 'RemoteDNSDomain': 'remoteDns',
+    'DomesticDNSType': 'directDns', 'DomesticDNSIP': 'directDns', 'DomesticDNSDomain': 'directDns',
+    'DomesticDNSDomains': 'domainsUsingDirectDns', 'DnsLookups': 'dnsLookups', 'FakeDNS': 'keepDomainIdentity', 'FakeDns': 'keepDomainIdentity',
+    'DnsHosts': 'staticDnsHosts', 'DomainStrategy': 'resolveDomainsForRouting', 'UseChunkFiles': 'reduceRoutingDataSize',
+    'Geoipurl': 'geoipUrl', 'GeoipUrl': 'geoipUrl', 'Geositeurl': 'geositeUrl', 'GeositeUrl': 'geositeUrl',
+  };
+  bool valEq(String k, Object? a, Object? b) {
+    if (const {'FakeDNS', 'FakeDns', 'GlobalProxy', 'UseChunkFiles'}.contains(k)) {
+      Object? norm(Object? v) => v == 'true' ? true : v == 'false' ? false : v;
+      return jsonEncode(_sortKeys(norm(a))) == jsonEncode(_sortKeys(norm(b)));
+    }
+    return jsonEncode(_sortKeys(a)) == jsonEncode(_sortKeys(b));
+  }
+  String hostOf(String url) => Uri.tryParse(url.trim())?.host.isNotEmpty == true ? Uri.parse(url.trim()).host : url;
+  String destOf(Object? v) => const {'block', 'direct', 'proxy'}.contains(v) ? v! as String : 'dns';
+  List<(Map<String, Object?> change, void Function(Map<String, Object?>) undo)> diff(Map<String, Object?> before, Map<String, Object?> after) {
+    final out = <(Map<String, Object?>, void Function(Map<String, Object?>))>[];
+    List<({String r, String k, String a, bool n})> placed(Map<String, Object?> p) => [
+      for (final (k, a, n) in ruleLists)
+        if (p[k] case final List items)
+          for (final r in items.whereType<String>().toSet()) (r: r, k: k, a: a, n: n),
+    ];
+    void drop(Map<String, Object?> p, String k, String r) {
+      if (p[k] case final List items) p[k] = [for (final x in items) if (x != r) x];
+    }
+    void restore(Map<String, Object?> p, String k, String r) {
+      final rules = [...?p[k] as List?];
+      final at = (before[k] as List? ?? const []).indexOf(r);
+      rules.insert(at < 0 ? rules.length : at.clamp(0, rules.length), r);
+      p[k] = rules;
+    }
+    final was = placed(before), now = placed(after);
+    final wasS = was.toSet(), nowS = now.toSet();
+    final added = [for (final x in now) if (!wasS.contains(x)) x];
+    final removed = [for (final x in was) if (!nowS.contains(x)) x];
+    final used = List<bool>.filled(removed.length, false);
+    for (final to in added) {
+      final at = [for (var i = 0; i < removed.length; i++) if (!used[i] && removed[i].r == to.r && removed[i].a != to.a) i].firstOrNull;
+      if (at == null) {
+        out.add(({'id': 'rule:add:${to.k}:${to.r}', 'sign': '+', 'kind': 'ruleAdded', 'rule': to.r, 'to': to.a, 'network': to.n}, (p) => drop(p, to.k, to.r)));
+      } else {
+        used[at] = true; final from = removed[at];
+        out.add(({'id': 'rule:move:${from.k}->${to.k}:${to.r}', 'sign': '→', 'kind': 'ruleMoved', 'rule': to.r, 'from': from.a, 'to': to.a, 'network': to.n}, (p) { drop(p, to.k, to.r); restore(p, from.k, from.r); }));
+      }
+    }
+    for (var i = 0; i < removed.length; i++) {
+      if (used[i]) continue; final from = removed[i];
+      out.add(({'id': 'rule:remove:${from.k}:${from.r}', 'sign': '−', 'kind': 'ruleRemoved', 'rule': from.r, 'from': from.a, 'network': from.n}, (p) => restore(p, from.k, from.r)));
+    }
+    List<Map<String, Object?>> srcs(Map<String, Object?> p) => [
+      if (p['ManagedSources'] case final List items) for (final x in items) if (x is Map) Map<String, Object?>.from(x),
+    ];
+    final oldS = <String, Map<String, Object?>>{for (final s in srcs(before)) '${s['id'] ?? ''}': s};
+    final newS = <String, Map<String, Object?>>{for (final s in srcs(after)) '${s['id'] ?? ''}': s};
+    void putBack(Map<String, Object?> p, String id) {
+      final cur = srcs(p), oldList = srcs(before);
+      final at = oldList.indexWhere((x) => '${x['id'] ?? ''}' == id), curAt = cur.indexWhere((x) => '${x['id'] ?? ''}' == id);
+      if (at >= 0 && curAt >= 0) { cur[curAt] = cloneMap(oldList[at]); }
+      else {
+        cur.removeWhere((x) => '${x['id'] ?? ''}' == id);
+        if (at >= 0) cur.insert(at.clamp(0, cur.length), cloneMap(oldList[at]));
+      }
+      if (cur.isEmpty && !before.containsKey('ManagedSources')) { p.remove('ManagedSources'); } else { p['ManagedSources'] = cur; }
+    }
+    for (final MapEntry(key: id, value: s) in newS.entries) {
+      final old = oldS[id]; final h = hostOf('${s['url'] ?? ''}');
+      if (old == null) { out.add(({'id': 'source:add:$id', 'sign': '+', 'kind': 'sourceAdded', 'sourceId': id, 'host': h, 'to': destOf(s['destination'])}, (p) => putBack(p, id))); }
+      else if (old['destination'] != s['destination']) { out.add(({'id': 'source:move:$id', 'sign': '→', 'kind': 'sourceMoved', 'sourceId': id, 'host': h, 'from': destOf(old['destination']), 'to': destOf(s['destination'])}, (p) => putBack(p, id))); }
+      else if (jsonEncode(_sortKeys(old)) != jsonEncode(_sortKeys(s))) { out.add(({'id': 'source:edit:$id', 'sign': '~', 'kind': 'sourceEdited', 'sourceId': id, 'host': h}, (p) => putBack(p, id))); }
+    }
+    for (final MapEntry(key: id, value: s) in oldS.entries) {
+      if (!newS.containsKey(id)) out.add(({'id': 'source:remove:$id', 'sign': '−', 'kind': 'sourceRemoved', 'sourceId': id, 'host': hostOf('${s['url'] ?? ''}'), 'from': destOf(s['destination'])}, (p) => putBack(p, id)));
+    }
+    final cb = [for (final id in oldS.keys) if (newS.containsKey(id)) id];
+    final ca = [for (final id in newS.keys) if (oldS.containsKey(id)) id];
+    if (jsonEncode(cb) != jsonEncode(ca)) {
+      out.add(({'id': 'source:order', 'sign': '~', 'kind': 'managedSourcesOrder', 'orderHosts': [for (final id in ca) hostOf('${newS[id]?['url'] ?? ''}')]}, (p) {
+        final cur = srcs(p), byId = {for (final x in cur) '${x['id'] ?? ''}': x};
+        final rest = [for (final id in cb) if (byId[id] case final x?) x];
+        var c = 0; final seen = <String>{};
+        p['ManagedSources'] = [for (final x in cur) if (cb.contains('${x['id'] ?? ''}') && seen.add('${x['id'] ?? ''}') && c < rest.length) rest[c++] else x];
+      }));
+    }
+    void resetKeys(Map<String, Object?> p, Iterable<String> keys) {
+      for (final k in keys) { if (before.containsKey(k)) { p[k] = jsonDecode(jsonEncode(before[k])); } else { p.remove(k); } }
+    }
+    final toOrd = routeOrderOf(after);
+    if (jsonEncode(routeOrderOf(before)) != jsonEncode(toOrd)) {
+      out.add(({'id': 'order', 'sign': '~', 'kind': 'order', 'order': toOrd}, (p) => resetKeys(p, const ['RouteOrder'])));
+    }
+    final bf = proxyFallbackOf(before), af = proxyFallbackOf(after);
+    if (bf != null && af != null && bf != af) {
+      out.add(({'id': 'fallback', 'sign': '~', 'kind': 'fallback', 'proxy': af}, (p) => resetKeys(p, const ['GlobalProxy'])));
+    }
+    final hasLookups = before.containsKey('DnsLookups') || after.containsKey('DnsLookups');
+    final keys = {...before.keys, ...after.keys}.toList()..sort();
+    final grouped = <(String, bool), List<String>>{};
+    for (final k in keys) {
+      if (ruleKeys.contains(k) || valEq(k, before[k], after[k])) continue;
+      final sid = hasLookups && dnsKeys.contains(k) ? 'dnsLookups' : settingMap[k];
+      (grouped[(sid ?? k, sid == null)] ??= []).add(k);
+    }
+    for (final MapEntry(key: (sid, raw), value: ks) in grouped.entries) {
+      final cid = raw && (settingMap.values.contains(sid) || sid.startsWith('raw:')) ? 'setting:raw:$sid' : 'setting:$sid';
+      out.add(({
+        'id': cid, 'sign': '~', 'kind': 'setting', 'settingId': sid, if (raw) 'rawKey': true,
+      }, (p) => resetKeys(p, hasLookups && !raw && sid == 'dnsLookups' ? dnsKeys : ks)));
+    }
+    return out;
+  }
+  final before = cloneMap(payload['before']), after = cloneMap(payload['after']);
+  final plan = diff(before, after);
+  if (op == 'describe') return {'schemaVersion': 1, 'changes': [for (final (c, _) in plan) c]};
+  if (op == 'undo') {
+    final id = payload['changeId'] as String?;
+    final match = plan.where((e) => e.$1['id'] == id).firstOrNull;
+    if (match == null) throw PlatformException(code: 'native_unavailable');
+    final profile = cloneMap(after);
+    match.$2(profile);
+    return {'schemaVersion': 1, 'profile': profile};
+  }
+  throw PlatformException(code: 'native_unavailable');
 }

@@ -1,13 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/strings.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-Map<String, dynamic> _asMap(Object? value) =>
-    Map<String, dynamic>.from(value! as Map);
+import 'support/fake_tunnel_control.dart';
+import 'support/routing_explain_fixture.dart';
+
+Map<String, Object?> _asMap(Object? value) =>
+    Map<String, Object?>.from(value! as Map);
 
 Object? _canonicalJson(Object? value) => switch (value) {
   final Map map => {
@@ -43,7 +47,7 @@ String _settingLabelForId(String settingId) => switch (settingId) {
 };
 
 String _formatExpectedChange(
-  Map<String, dynamic> change, {
+  Map<String, Object?> change, {
   required String Function(String rule, {bool network}) nameOf,
 }) {
   final sign = change['sign']! as String;
@@ -104,195 +108,234 @@ void main() {
       .map(_asMap)
       .toList(growable: false);
 
+  final normalizeCases = cases
+      .where((c) => _asMap(c['payload'])['op'] == 'normalize')
+      .toList(growable: false);
   final describeCases = cases
       .where((c) => _asMap(c['payload'])['op'] == 'describe')
       .toList(growable: false);
   final undoCases = cases
       .where((c) => _asMap(c['payload'])['op'] == 'undo')
       .toList(growable: false);
-  final normalizeCases = cases
-      .where((c) => _asMap(c['payload'])['op'] == 'normalize')
-      .toList(growable: false);
   final matchPendingCases = cases
       .where((c) => _asMap(c['payload'])['op'] == 'matchPending')
       .toList(growable: false);
 
-  // Known pre-cutover Dart differences in lib/routing_rules_editor.dart that
-  // Step 2 cutover to Rust `routingDraft` will unify:
-  // - lines 1965 & 2065: key-order-sensitive `jsonEncode` equality and strict
-  //   bool-vs-string inequality on `UseChunkFiles`/`FakeDNS`/`FakeDns`.
-  // - line 1713: `_settingLabel` maps `'FakeDNS'` but not legacy `'FakeDns'`.
-  // - line 2063: iterates `{...before.keys, ...after.keys}` (so keys added only
-  //   in `after`, like `DnsLookups`, follow keys present in `before` like `Name`),
-  //   whereas Rust and Swift iterate the sorted union of keys.
-  const preCutoverDescribeDiffs = <String, List<String>>{
-    'describe: no change on key-reordered nested objects and managed sources': [
-      '~ lists.example changed',
-      '~ Static DNS hosts changed',
-      '~ ProviderNote changed',
-    ],
-    'describe: no change on bool vs string decoder flags': [
-      '~ Keep domain identity for routing changed',
-      '~ FakeDns changed',
-      '~ Reduce routing-data size changed',
-    ],
-    'describe: legacy FakeDns value change maps to keepDomainIdentity': [
-      '~ FakeDns changed',
-    ],
-    'describe: DnsLookups collapses all eight DNS keys into one change': [
-      '~ Profile name changed',
-      '~ Lookups changed',
-    ],
-  };
-
-  test('routing_changes.json covers all four routingDraft sub-operations', () {
+  test('routing_changes.json covers all 34 cases across all four sub-operations', () {
+    expect(cases.length, 34);
     expect(normalizeCases, isNotEmpty);
     expect(describeCases, isNotEmpty);
     expect(undoCases, isNotEmpty);
     expect(matchPendingCases, isNotEmpty);
+    expect(RoutingChangesFixture.shared.cases.length, 34);
   });
 
-  group('routing_changes.json describe parity against Dart describeChanges', () {
+  group('routing_changes.json normalize parity via RoutingExplainClient', () {
+    for (final entry in normalizeCases) {
+      final name = entry['name']! as String;
+      test(name, () async {
+        final payload = _asMap(entry['payload']);
+        final response = _asMap(entry['response']);
+        final client = RoutingExplainClient(FakeTunnelControl());
+
+        final result = await client.routingDraftNormalize(_asMap(payload['profile']));
+        expect(
+          jsonEncode(_canonicalJson(result.profile)),
+          jsonEncode(_canonicalJson(response['profile'])),
+        );
+        expect(
+          result.routeOrder.map((action) => action.name).toList(),
+          (response['routeOrder']! as List).cast<String>(),
+        );
+        expect(result.proxyFallback, response['proxyFallback']);
+        expect(client.peekDraftNormalize(_asMap(payload['profile'])), result);
+      });
+    }
+  });
+
+  group('routing_changes.json describe parity via RoutingExplainClient + formatRoutingDraftChanges', () {
     String taggedRuleName(String rule, {bool network = false}) =>
         '${network ? 'ip' : 'site'}:$rule';
 
     for (final entry in describeCases) {
       final name = entry['name']! as String;
-      test(name, () {
+      test(name, () async {
         final payload = _asMap(entry['payload']);
         final before = _asMap(payload['before']);
         final after = _asMap(payload['after']);
         final response = _asMap(entry['response']);
-        final actual = describeChanges(before, after, taggedRuleName)
+        final client = RoutingExplainClient(FakeTunnelControl());
+
+        final described = await client.routingDraftDescribe(
+          before: before,
+          after: after,
+        );
+        final actual = formatRoutingDraftChanges(described.changes, taggedRuleName)
             .map((line) => '$line')
             .toList();
-
-        if (preCutoverDescribeDiffs.containsKey(name)) {
-          expect(actual, preCutoverDescribeDiffs[name]);
-          return;
-        }
-
         final expected = (response['changes']! as List<Object?>)
             .map((c) => _formatExpectedChange(_asMap(c), nameOf: taggedRuleName))
             .toList();
         expect(actual, expected);
+        expect(
+          described.changes.map((c) => c.id).toList(),
+          (response['changes']! as List<Object?>).map((c) => _asMap(c)['id']).toList(),
+        );
+        expect(client.peekDraftDescribe(before: before, after: after), described);
       });
     }
   });
 
-  group('routing_changes.json undo parity against Dart revert()', () {
-    // Map each fixture undo case's changeId to its formatted ChangeLine label
-    // via a fresh `describe` reference from the same fixture corpus.
-    String expectedLabelForUndo(Map<String, dynamic> entry) {
-      final payload = _asMap(entry['payload']);
-      final changeId = payload['changeId']! as String;
-      // Find matching change metadata from a describe case with the same
-      // (before, after), or derive directly from the deterministic changeId.
-      final beforeKey = jsonEncode(_canonicalJson(payload['before']));
-      final afterKey = jsonEncode(_canonicalJson(payload['after']));
-      for (final desc in describeCases) {
-        final descPayload = _asMap(desc['payload']);
-        if (jsonEncode(_canonicalJson(descPayload['before'])) == beforeKey &&
-            jsonEncode(_canonicalJson(descPayload['after'])) == afterKey) {
-          final changes = (_asMap(desc['response'])['changes']! as List)
-              .map(_asMap);
-          for (final change in changes) {
-            if (change['id'] == changeId) {
-              return _formatExpectedChange(
-                change,
-                nameOf: (rule, {network = false}) => rule,
-              );
-            }
-          }
-        }
-      }
-      if (changeId == 'source:order') return '~ ${l10n.changeManagedOrder}';
-      if (changeId.startsWith('rule:add:')) {
-        final parts = changeId.split(':');
-        final key = parts[2];
-        final rule = parts.sublist(3).join(':');
-        final action = key.startsWith('Block')
-            ? RuleAction.block
-            : key.startsWith('Direct')
-            ? RuleAction.direct
-            : RuleAction.proxy;
-        return '+ ${l10n.changeAdded(rule, actionName(action))}';
-      }
-      if (changeId.startsWith('source:add:')) {
-        final sources = (_asMap(payload['after'])['ManagedSources']! as List)
-            .map(_asMap);
-        final id = changeId.substring('source:add:'.length);
-        final source = sources.firstWhere((s) => s['id'] == id);
-        final host = Uri.tryParse('${source['url']}')?.host ?? '${source['url']}';
-        return '+ ${l10n.changeAdded(host, _destinationLabel('${source['destination']}'))}';
-      }
-      if (changeId.startsWith('source:remove:')) {
-        final sources = (_asMap(payload['before'])['ManagedSources']! as List)
-            .map(_asMap);
-        final id = changeId.substring('source:remove:'.length);
-        final source = sources.firstWhere((s) => s['id'] == id);
-        final host = Uri.tryParse('${source['url']}')?.host ?? '${source['url']}';
-        return '− ${l10n.changeRemoved(host, _destinationLabel('${source['destination']}'))}';
-      }
-      throw StateError('Unhandled undo changeId in contract test: $changeId');
-    }
-
+  group('routing_changes.json undo parity via RoutingExplainClient', () {
     for (final entry in undoCases) {
       final name = entry['name']! as String;
-      test(name, () {
+      test(name, () async {
         final payload = _asMap(entry['payload']);
         final before = _asMap(payload['before']);
         final after = _asMap(payload['after']);
+        final changeId = payload['changeId']! as String;
         final expectedProfile = _asMap(_asMap(entry['response'])['profile']);
-        final label = expectedLabelForUndo(entry);
-        final line = describeChanges(before, after)
-            .singleWhere((c) => '$c' == label);
-        final reverted = line.revert();
+        final client = RoutingExplainClient(FakeTunnelControl());
 
-        if (name == 'undo: duplicate rule add removes all copies cleanly') {
-          // Pre-cutover Dart `drop` (routing_rules_editor.dart:1775) removes
-          // only the first occurrence; Rust removes all copies cleanly.
-          expect(reverted['DirectSites'], [
-            'domain:keep.example',
-            'domain:new.example',
-          ]);
-          return;
-        }
-
+        final undone = await client.routingDraftUndo(
+          before: before,
+          after: after,
+          changeId: changeId,
+        );
         expect(
-          jsonEncode(_canonicalJson(reverted)),
+          jsonEncode(_canonicalJson(undone.profile)),
           jsonEncode(_canonicalJson(expectedProfile)),
+        );
+        // Cloning prevents mutating cached undo results.
+        final copy = undone.cloneProfile()..['__mutated__'] = true;
+        expect(copy.containsKey('__mutated__'), isTrue);
+        expect(
+          client
+              .peekDraftUndo(before: before, after: after, changeId: changeId)!
+              .profile
+              .containsKey('__mutated__'),
+          isFalse,
         );
       });
     }
   });
 
-  test('normalize fixture routeOrder matches Dart routeOrder', () {
-    for (final entry in normalizeCases) {
-      final payload = _asMap(entry['payload']);
-      final response = _asMap(entry['response']);
-      final expectedOrder = (response['routeOrder']! as List).cast<String>();
-      final actualOrder = routeOrder(_asMap(payload['profile']))
-          .map((action) => action.name)
-          .toList();
-      expect(actualOrder, expectedOrder, reason: entry['name']! as String);
+  group('routing_changes.json matchPending parity via RoutingExplainClient', () {
+    for (final entry in matchPendingCases) {
+      final name = entry['name']! as String;
+      test(name, () async {
+        final payload = _asMap(entry['payload']);
+        final previous = [
+          for (final item in payload['previous']! as List)
+            PendingResolverRow.fromMap(_asMap(item)),
+        ];
+        final next = [
+          for (final item in payload['next']! as List)
+            PendingResolverRow.fromMap(_asMap(item)),
+        ];
+        final expectedMatches = (_asMap(entry['response'])['matches']! as List)
+            .map((e) => e as int?)
+            .toList();
+        final client = RoutingExplainClient(FakeTunnelControl());
+
+        final result = await client.routingDraftMatchPending(
+          previous: previous,
+          next: next,
+        );
+        expect(result.matches, expectedMatches);
+        final seen = <int>{};
+        for (final idx in result.matches) {
+          if (idx == null) continue;
+          expect(idx, inInclusiveRange(0, previous.length - 1));
+          expect(seen.add(idx), isTrue, reason: '$name: duplicate $idx');
+        }
+      });
     }
   });
 
-  test('matchPending fixture never assigns one previous index twice', () {
-    for (final entry in matchPendingCases) {
-      final payload = _asMap(entry['payload']);
-      final previous = payload['previous']! as List;
-      final next = payload['next']! as List;
-      final matches = (_asMap(entry['response'])['matches']! as List);
-      expect(matches.length, next.length, reason: entry['name']! as String);
-      final seen = <int>{};
-      for (final match in matches) {
-        if (match == null) continue;
-        final idx = match as int;
-        expect(idx, inInclusiveRange(0, previous.length - 1));
-        expect(seen.add(idx), isTrue, reason: '${entry['name']}: duplicate $idx');
-      }
+  test('formatRoutingDraftChange respects rawKey: true for colliding provider keys', () {
+    for (final key in const ['dnsLookups', 'profileName', 'remoteDns']) {
+      final raw = RoutingDraftChange.fromMap({
+        'id': 'setting:raw:$key',
+        'sign': '~',
+        'kind': 'setting',
+        'settingId': key,
+        'rawKey': true,
+      });
+      final builtIn = RoutingDraftChange.fromMap({
+        'id': 'setting:$key',
+        'sign': '~',
+        'kind': 'setting',
+        'settingId': key,
+      });
+      expect('${formatRoutingDraftChange(raw)}', '~ ${l10n.changeSetting(key)}');
+      expect(
+        '${formatRoutingDraftChange(builtIn)}',
+        '~ ${l10n.changeSetting(_settingLabelForId(key))}',
+      );
+      expect(
+        '${formatRoutingDraftChange(raw)}',
+        isNot('${formatRoutingDraftChange(builtIn)}'),
+      );
     }
+  });
+
+  test('routingDraft DTO decoders reject unsupported schemaVersion and malformed payloads', () {
+    for (final badVersion in const <Object?>[null, 0, 2, '1', true, 1.0, 1.5]) {
+      expect(
+        () => RoutingDraftNormalizeData.fromMap({
+          'schemaVersion': badVersion,
+          'profile': <String, Object?>{},
+          'routeOrder': const ['block', 'proxy', 'direct'],
+          'proxyFallback': true,
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => RoutingDraftDescribeData.fromMap({
+          'schemaVersion': badVersion,
+          'changes': const <Object?>[],
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => RoutingDraftUndoData.fromMap({
+          'schemaVersion': badVersion,
+          'profile': <String, Object?>{},
+        }),
+        throwsFormatException,
+      );
+      expect(
+        () => RoutingDraftMatchPendingData.fromMap({
+          'schemaVersion': badVersion,
+          'matches': const <Object?>[],
+        }),
+        throwsFormatException,
+      );
+    }
+    expect(
+      () => RoutingDraftNormalizeData.fromMap({
+        'schemaVersion': 1,
+        'profile': <String, Object?>{},
+        'routeOrder': const ['block', 'block', 'direct'],
+        'proxyFallback': true,
+      }),
+      throwsFormatException,
+    );
+    expect(
+      () => RoutingDraftChange.fromMap({
+        'id': 'x',
+        'sign': '~',
+        'kind': 'futureKind',
+      }),
+      throwsFormatException,
+    );
+    expect(
+      () => RoutingDraftMatchPendingData.fromMap({
+        'schemaVersion': 1,
+        'matches': const ['0'],
+      }),
+      throwsFormatException,
+    );
   });
 }

@@ -920,6 +920,43 @@ final class NativeTunnelControl implements TunnelControl {
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
 
   @override
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) async =>
+      RoutingDraftNormalizeData.fromMap(
+        await _mapResult('routingDraft', routingDraftNormalizePayload(profile)),
+      );
+
+  @override
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) async => RoutingDraftDescribeData.fromMap(
+    await _mapResult('routingDraft', routingDraftDescribePayload(before: before, after: after)),
+  );
+
+  @override
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) async => RoutingDraftUndoData.fromMap(
+    await _mapResult(
+      'routingDraft',
+      routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+    ),
+  );
+
+  @override
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) async => RoutingDraftMatchPendingData.fromMap(
+    await _mapResult(
+      'routingDraft',
+      routingDraftMatchPendingPayload(previous: previous, next: next),
+    ),
+  );
+
+  @override
   Future<List<DirectSource>?> directSources() async {
     if (!_macOS) return null;
     try {

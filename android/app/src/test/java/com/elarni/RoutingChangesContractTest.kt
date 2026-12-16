@@ -7,21 +7,39 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Pure-JVM (100% JNI-free) parity replay of the shared Rust contract fixture
- * `native/elarni-domain/tests/fixtures/routing_changes.json` against Kotlin's
- * existing [RoutingChanges.describe], [RoutingChanges.routeOrder], and
- * [RoutingChanges.proxyFallback].
+ * Pure-JVM (100% JNI-free) contract test replaying all 34 cases of the shared Rust fixture
+ * `native/elarni-domain/tests/fixtures/routing_changes.json` through [RoutingDraftDomain],
+ * [RoutingChanges], and [RoutingDraft] with zero divergences.
  */
 class RoutingChangesContractTest {
     private val fixture: JSONObject by lazy {
-        val file = locateFixture()
-        JSONObject(file.readText())
+        JSONObject(locateFixture().readText())
     }
 
     private val cases: List<JSONObject> by lazy {
         val array = fixture.getJSONArray("cases")
         (0 until array.length()).map(array::getJSONObject)
     }
+
+    private val responsesByKey: Map<String, JSONObject> by lazy {
+        val map = LinkedHashMap<String, JSONObject>(cases.size)
+        for (entry in cases) {
+            val key = canonicalKey(entry.getString("operation"), entry.getJSONObject("payload"))
+            assertFalse("Duplicate fixture key: ${entry.getString("name")}", key in map)
+            map[key] = entry.getJSONObject("response")
+        }
+        map
+    }
+
+    private val fixtureDomain: (String, JSONObject) -> JSONObject = { operation, payload ->
+        val key = canonicalKey(operation, payload)
+        val hit = responsesByKey[key]
+            ?: error("Unexpected routingDraft request: $operation ${Catalog.canonical(payload)}")
+        hit.copy()
+    }
+
+    private fun canonicalKey(operation: String, payload: JSONObject): String =
+        "$operation:${Catalog.canonical(payload)}"
 
     private fun locateFixture(): File {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
@@ -57,13 +75,41 @@ class RoutingChangesContractTest {
     }
 
     @Test
-    fun fixtureCoversAllFourRoutingDraftOperations() {
+    fun fixtureCoversAll34CasesAcrossAllFourOperations() {
+        assertEquals(34, cases.size)
         val ops = cases.map { it.getJSONObject("payload").getString("op") }.toSet()
         assertEquals(setOf("normalize", "describe", "undo", "matchPending"), ops)
     }
 
     @Test
-    fun describeFixtureParityAgainstKotlinRoutingChanges() {
+    fun normalizeFixtureParityAcrossAllCases() {
+        val normalizeCases = cases.filter { it.getJSONObject("payload").getString("op") == "normalize" }
+        assertTrue(normalizeCases.isNotEmpty())
+        for (entry in normalizeCases) {
+            val name = entry.getString("name")
+            val profile = entry.getJSONObject("payload").getJSONObject("profile")
+            val response = entry.getJSONObject("response")
+            val result = RoutingDraftDomain.normalize(profile, fixtureDomain)
+
+            assertEquals(
+                name,
+                Catalog.canonical(response.getJSONObject("profile")),
+                Catalog.canonical(result.profile),
+            )
+            val expectedOrder = response.getJSONArray("routeOrder").let { arr ->
+                (0 until arr.length()).map { arr.getString(it) }
+            }
+            assertEquals(name, expectedOrder, result.routeOrder.map { it.name.lowercase() })
+            assertEquals(name, expectedOrder, RoutingChanges.routeOrder(profile, fixtureDomain).map { it.name.lowercase() })
+
+            val expectedFallback: Boolean? = if (response.isNull("proxyFallback")) null else response.getBoolean("proxyFallback")
+            assertEquals(name, expectedFallback, result.proxyFallback)
+            assertEquals(name, expectedFallback, RoutingChanges.proxyFallback(profile, fixtureDomain))
+        }
+    }
+
+    @Test
+    fun describeFixtureParityWithZeroDivergences() {
         val describeCases = cases.filter { it.getJSONObject("payload").getString("op") == "describe" }
         assertTrue(describeCases.isNotEmpty())
 
@@ -73,168 +119,152 @@ class RoutingChangesContractTest {
             val before = payload.getJSONObject("before")
             val after = payload.getJSONObject("after")
             val expectedJson = entry.getJSONObject("response").getJSONArray("changes")
-            val actual = RoutingChanges.describe(before, after)
 
-            if (name == "describe: no change on bool vs string decoder flags") {
-                // Known pre-cutover Kotlin difference (RoutingDraft.kt:287):
-                // RoutingChanges.same compares `true == "true"` as unequal for
-                // UseChunkFiles/FakeDNS/FakeDns, whereas Rust unifies decoder flags.
-                assertEquals(
-                    setOf("~ Setting keepDomainIdentity → []", "~ Setting reduceRoutingDataSize → []"),
-                    actual.map { it.toString() }.toSet(),
-                )
-                continue
-            }
-
+            val actual = RoutingChanges.describe(before, after, fixtureDomain)
             val expectedLines = (0 until expectedJson.length()).map { expectedLine(expectedJson.getJSONObject(it)) }
-            val actualLines = actual.map { it.toString() }
+            assertEquals("Exact ordered diff mismatch for '$name'", expectedLines, actual.map { it.toString() })
 
-            // Non-setting changes preserve exact order; org.json.JSONObject stores keys
-            // in HashMap order so setting lines are compared as sets (see RoutingDraftTest.kt:328).
-            val expectedNonSetting = expectedLines.filterNot { it.startsWith("~ Setting ") && !it.contains("managedSourcesOrder") }
-            val actualNonSetting = actualLines.filterNot { it.startsWith("~ Setting ") && !it.contains("managedSourcesOrder") }
-            assertEquals("Non-setting diff mismatch for '$name'", expectedNonSetting, actualNonSetting)
+            val expectedIds = (0 until expectedJson.length()).map { expectedJson.getJSONObject(it).getString("id") }
+            assertEquals("Change IDs mismatch for '$name'", expectedIds, actual.map { it.id })
 
-            val expectedSettings = expectedLines.filter { it.startsWith("~ Setting ") && !it.contains("managedSourcesOrder") }.toSet()
-            val actualSettings = actualLines.filter { it.startsWith("~ Setting ") && !it.contains("managedSourcesOrder") }.toSet()
-            assertEquals("Setting diff mismatch for '$name'", expectedSettings, actualSettings)
-
-            // Verify fallback boolean payload matches whenever present.
             for (i in 0 until expectedJson.length()) {
                 val item = expectedJson.getJSONObject(i)
-                if (item.getString("kind") == "fallback") {
-                    assertEquals(
-                        "Fallback proxy flag mismatch for '$name'",
-                        item.getBoolean("proxy"),
-                        actual.single { it.kind == ChangeKind.Fallback }.proxy,
-                    )
+                val change = actual[i]
+                when (item.getString("kind")) {
+                    "fallback" -> assertEquals(name, item.getBoolean("proxy"), change.proxy)
+                    "setting" -> assertEquals(name, item.optBoolean("rawKey", false), change.rawKey)
+                    "ruleAdded", "ruleMoved", "ruleRemoved" -> assertEquals(name, item.getBoolean("network"), change.network)
                 }
             }
         }
     }
 
     @Test
-    fun undoFixtureParityAgainstKotlinRevert() {
-        val describeCases = cases.filter { it.getJSONObject("payload").getString("op") == "describe" }
+    fun undoFixtureParityWithZeroDivergences() {
         val undoCases = cases.filter { it.getJSONObject("payload").getString("op") == "undo" }
         assertTrue(undoCases.isNotEmpty())
-
-        fun targetLineForUndo(entry: JSONObject): String {
-            val payload = entry.getJSONObject("payload")
-            val before = payload.getJSONObject("before")
-            val after = payload.getJSONObject("after")
-            val changeId = payload.getString("changeId")
-            for (desc in describeCases) {
-                val dp = desc.getJSONObject("payload")
-                if (RoutingChanges.same(dp.getJSONObject("before"), before) &&
-                    RoutingChanges.same(dp.getJSONObject("after"), after)
-                ) {
-                    val changes = desc.getJSONObject("response").getJSONArray("changes")
-                    for (i in 0 until changes.length()) {
-                        val c = changes.getJSONObject(i)
-                        if (c.getString("id") == changeId) return expectedLine(c)
-                    }
-                }
-            }
-            return when {
-                changeId == "source:order" -> "~ Setting managedSourcesOrder → []"
-                changeId.startsWith("rule:add:") -> {
-                    val parts = changeId.split(":")
-                    val key = parts[2]
-                    val rule = parts.drop(3).joinToString(":")
-                    val action = when {
-                        key.startsWith("Block") -> "block"
-                        key.startsWith("Direct") -> "direct"
-                        else -> "proxy"
-                    }
-                    "+ Added $rule →$action []"
-                }
-                changeId.startsWith("source:add:") -> {
-                    val id = changeId.removePrefix("source:add:")
-                    val src = after.objects("ManagedSources").first { it.string("id") == id }
-                    val host = java.net.URI(src.string("url").trim()).host ?: src.string("url")
-                    "+ Added $host →${src.string("destination")} []"
-                }
-                changeId.startsWith("source:remove:") -> {
-                    val id = changeId.removePrefix("source:remove:")
-                    val src = before.objects("ManagedSources").first { it.string("id") == id }
-                    val host = java.net.URI(src.string("url").trim()).host ?: src.string("url")
-                    "− Removed $host ${src.string("destination")}→ []"
-                }
-                else -> error("Unhandled undo changeId: $changeId")
-            }
-        }
 
         for (entry in undoCases) {
             val name = entry.getString("name")
             val payload = entry.getJSONObject("payload")
             val before = payload.getJSONObject("before")
             val after = payload.getJSONObject("after")
+            val changeId = payload.getString("changeId")
             val expectedProfile = entry.getJSONObject("response").getJSONObject("profile")
-            val line = RoutingChanges.describe(before, after).single { it.toString() == targetLineForUndo(entry) }
-            val reverted = line.revert()
 
-            when (name) {
-                "undo: duplicate rule add removes all copies cleanly" -> {
-                    // Pre-cutover Kotlin `drop` (RoutingDraft.kt:309) removes only the first occurrence.
-                    assertEquals(listOf("domain:keep.example", "domain:new.example"), reverted.strings("DirectSites"))
-                }
-                "undo: managed source add when absent from before removes ManagedSources key" -> {
-                    // Pre-cutover Kotlin `putBack` (RoutingDraft.kt:354) writes an empty ManagedSources array
-                    // instead of removing the key when absent from `before`.
-                    assertTrue(reverted.has("ManagedSources"))
-                    assertEquals(0, reverted.getJSONArray("ManagedSources").length())
-                }
-                "undo: managed sources order restores common sources in place keeping added source" -> {
-                    // Pre-cutover Kotlin `restoreSourceOrder` (RoutingDraft.kt:384) appends added sources
-                    // at the end (`ordered + added`) rather than restoring common sources in place around them.
-                    assertEquals(listOf("a", "b", "new"), reverted.objects("ManagedSources").map { it.string("id") })
-                }
-                else -> {
-                    assertTrue(
-                        "Undo mismatch for '$name'\nExpected: $expectedProfile\nActual:   $reverted",
-                        RoutingChanges.same(expectedProfile, reverted),
-                    )
-                }
+            val revertedDirect = RoutingDraftDomain.undo(before, after, changeId, fixtureDomain)
+            assertEquals(
+                "Undo mismatch for '$name'",
+                Catalog.canonical(expectedProfile),
+                Catalog.canonical(revertedDirect),
+            )
+
+            // Whenever a matching describe fixture exists for (before, after), verify RoutingChange.revert() too.
+            val describeKey = canonicalKey("routingDraft", obj("op" to "describe", "before" to before, "after" to after))
+            if (describeKey in responsesByKey) {
+                val change = RoutingChanges.describe(before, after, fixtureDomain).single { it.id == changeId }
+                val reverted = change.revert()
+                assertEquals(
+                    "RoutingChange.revert() mismatch for '$name'",
+                    Catalog.canonical(expectedProfile),
+                    Catalog.canonical(reverted),
+                )
             }
         }
     }
 
     @Test
-    fun normalizeFixtureRouteOrderAndProxyFallbackMatchKotlin() {
-        val normalizeCases = cases.filter { it.getJSONObject("payload").getString("op") == "normalize" }
-        assertTrue(normalizeCases.isNotEmpty())
-        for (entry in normalizeCases) {
-            val name = entry.getString("name")
-            val profile = entry.getJSONObject("payload").getJSONObject("profile")
-            val response = entry.getJSONObject("response")
-            val expectedOrder = response.getJSONArray("routeOrder").let { arr ->
-                (0 until arr.length()).map { arr.getString(it) }
-            }
-            assertEquals(name, expectedOrder, RoutingChanges.routeOrder(profile).map { it.name.lowercase() })
-            val expectedFallback: Boolean? = if (response.isNull("proxyFallback")) null else response.getBoolean("proxyFallback")
-            assertEquals(name, expectedFallback, RoutingChanges.proxyFallback(profile))
-        }
-    }
-
-    @Test
-    fun matchPendingFixtureNeverDuplicatesPreviousIndex() {
+    fun matchPendingFixtureParityAndZeroDuplicateAssignments() {
         val matchCases = cases.filter { it.getJSONObject("payload").getString("op") == "matchPending" }
         assertTrue(matchCases.isNotEmpty())
+
+        fun parseRows(array: JSONArray): List<PendingResolverRow> = (0 until array.length()).map { i ->
+            val row = array.getJSONObject(i)
+            PendingResolverRow(
+                type = if (row.isNull("type")) null else row.getString("type"),
+                ip = row.optString("ip", ""),
+                url = row.optString("url", ""),
+                domains = if (row.isNull("domains")) null else row.strings("domains"),
+                lists = row.strings("lists"),
+            )
+        }
+
         for (entry in matchCases) {
             val name = entry.getString("name")
             val payload = entry.getJSONObject("payload")
-            val previousCount = payload.getJSONArray("previous").length()
-            val nextCount = payload.getJSONArray("next").length()
-            val matches = entry.getJSONObject("response").getJSONArray("matches")
-            assertEquals(name, nextCount, matches.length())
+            val previous = parseRows(payload.getJSONArray("previous"))
+            val next = parseRows(payload.getJSONArray("next"))
+            val expectedArr = entry.getJSONObject("response").getJSONArray("matches")
+            val expected = (0 until expectedArr.length()).map { if (expectedArr.isNull(it)) null else expectedArr.getInt(it) }
+
+            val actual = RoutingDraftDomain.matchPending(previous, next, fixtureDomain)
+            assertEquals(name, expected, actual)
+
             val seen = mutableSetOf<Int>()
-            for (i in 0 until matches.length()) {
-                if (matches.isNull(i)) continue
-                val idx = matches.getInt(i)
-                assertTrue("$name: index $idx out of bounds", idx in 0 until previousCount)
+            for (idx in actual) {
+                if (idx == null) continue
+                assertTrue("$name: index $idx out of bounds", idx in previous.indices)
                 assertTrue("$name: duplicate previous index $idx", seen.add(idx))
             }
         }
+    }
+
+    @Test
+    fun decodersStrictlyValidateSchemaVersion1AndShapes() {
+        val badVersions = listOf<Any?>(null, 0, 2, "1", true, 1.5)
+        for (version in badVersions) {
+            val versionObj: (JSONObject) -> JSONObject = { base ->
+                base.copy().apply {
+                    if (version == null) remove("schemaVersion") else put("schemaVersion", version)
+                }
+            }
+            assertThrows(AppFailure::class.java) {
+                RoutingDraftDomain.decodeNormalize(versionObj(obj("profile" to obj(), "routeOrder" to JSONArray(listOf("block", "proxy", "direct")), "proxyFallback" to true)))
+            }
+            assertThrows(AppFailure::class.java) {
+                RoutingDraftDomain.decodeDescribe(versionObj(obj("changes" to JSONArray())))
+            }
+            assertThrows(AppFailure::class.java) {
+                RoutingDraftDomain.decodeUndo(versionObj(obj("profile" to obj())))
+            }
+            assertThrows(AppFailure::class.java) {
+                RoutingDraftDomain.decodeMatchPending(versionObj(obj("matches" to JSONArray())), 1)
+            }
+        }
+        // Invalid routeOrder, unknown change kind, and out-of-bounds match index fail loudly.
+        assertThrows(AppFailure::class.java) {
+            RoutingDraftDomain.decodeNormalize(obj("schemaVersion" to 1, "profile" to obj(), "routeOrder" to JSONArray(listOf("block", "block", "direct")), "proxyFallback" to true))
+        }
+        assertThrows(AppFailure::class.java) {
+            RoutingDraftDomain.decodeDescribe(obj("schemaVersion" to 1, "changes" to JSONArray(listOf(obj("id" to "x", "sign" to "~", "kind" to "futureKind")))))
+        }
+        assertThrows(AppFailure::class.java) {
+            RoutingDraftDomain.decodeMatchPending(obj("schemaVersion" to 1, "matches" to JSONArray(listOf(3))), 2)
+        }
+    }
+
+    @Test
+    fun rawKeyFlagDistinguishesCollidingProviderKeysFromBuiltInSettings() {
+        val rawDomain: (String, JSONObject) -> JSONObject = { op, _ ->
+            assertEquals("routingDraft", op)
+            obj(
+                "schemaVersion" to 1,
+                "changes" to JSONArray(
+                    listOf(
+                        obj("id" to "setting:raw:dnsLookups", "sign" to "~", "kind" to "setting", "settingId" to "dnsLookups", "rawKey" to true),
+                        obj("id" to "setting:dnsLookups", "sign" to "~", "kind" to "setting", "settingId" to "dnsLookups"),
+                        obj("id" to "setting:raw:profileName", "sign" to "~", "kind" to "setting", "settingId" to "profileName", "rawKey" to true),
+                    ),
+                ),
+            )
+        }
+        val changes = RoutingChanges.describe(obj(), obj(), rawDomain)
+        assertEquals(3, changes.size)
+        assertTrue(changes[0].rawKey)
+        assertEquals("dnsLookups", changes[0].subject)
+        assertFalse(changes[1].rawKey)
+        assertEquals("dnsLookups", changes[1].subject)
+        assertTrue(changes[2].rawKey)
+        assertEquals("profileName", changes[2].subject)
     }
 }

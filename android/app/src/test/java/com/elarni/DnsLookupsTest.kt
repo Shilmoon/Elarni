@@ -18,7 +18,7 @@ class DnsLookupsTest {
         DnsLookups.write(copy, edit(DnsLookups.read(copy)))
         return copy
     }
-    private fun assertSame(expected: JSONObject, actual: JSONObject) = assertTrue("Expected $expected\nGot $actual", RoutingChanges.same(expected, actual))
+    private fun assertSame(expected: JSONObject, actual: JSONObject) = assertEquals("Expected $expected\nGot $actual", Catalog.canonical(expected), Catalog.canonical(actual))
     private fun resolvers(saved: JSONObject) = saved.getJSONObject("DnsLookups").getJSONArray("Resolvers")
 
     @Test fun aLegacyProfileWithoutDomesticDomainsSavesAsItCame() {
