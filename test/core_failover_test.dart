@@ -3052,6 +3052,7 @@ void main() {
       final ports = await allocPorts();
       ServerSocket? listener;
       var activeStartCount = 0;
+      var replacementPingCount = 0;
       var replacementProbeBusySeen = false;
       var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
 
@@ -3129,7 +3130,15 @@ void main() {
                     details: {'diagnostics': {'code': 'timeout'}},
                   );
                 }
-                // Replacement candidate memA encounters scheduler-busy diagnostic!
+                // Replacement candidate memA: target 1 returns target_dns_failed (sets invalidTarget=true),
+                // then target 2 encounters scheduler-busy diagnostic!
+                replacementPingCount++;
+                if (replacementPingCount == 1) {
+                  throw PlatformException(
+                    code: 'ping_failed',
+                    details: {'diagnostics': {'code': 'target_dns_failed'}},
+                  );
+                }
                 replacementProbeBusySeen = true;
                 throw PlatformException(
                   code: 'ping_failed',
@@ -3155,7 +3164,8 @@ void main() {
         'subscriptionID': 'sub1',
         'nodeIDs': ['primary', 'memA'],
         'targets': [
-          {'id': 'h', 'url': 'https://health.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+          {'id': 'h1', 'url': 'https://health1.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+          {'id': 'h2', 'url': 'https://health2.test/204', 'expectedStatus': 204, 'expectedBody': ''},
         ],
       });
 
@@ -3166,6 +3176,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 60));
       }
       expect(replacementProbeBusySeen, isTrue, reason: 'Recovery must test replacement candidate memA');
+      expect(replacementPingCount, greaterThanOrEqualTo(2), reason: 'Both target_dns_failed and wrapped probe_busy targets must run');
       // Wait for _recoverAllowed rollback to settle.
       final settleDeadline = DateTime.now().add(const Duration(seconds: 5));
       while (DateTime.now().isBefore(settleDeadline)) {

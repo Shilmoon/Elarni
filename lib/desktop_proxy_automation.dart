@@ -896,7 +896,7 @@ extension _ProxyAutomation on DesktopProxy {
     }
     // Nor does a failure, which would count or postpone that check.
     _checkPath(path);
-    if (!invalidTarget && schedulerCode != null) {
+    if (schedulerCode != null) {
       throw PlatformException(
         code: 'indeterminate',
         message: desktopError('indeterminate').message,
