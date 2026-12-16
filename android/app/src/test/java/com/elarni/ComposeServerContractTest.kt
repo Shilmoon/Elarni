@@ -74,9 +74,25 @@ class ComposeServerContractTest {
                 assertEquals(name, expected.toValueMap(), actualMap)
                 seenKeys.addAll(actualMap.keys)
             } else {
-                val draft = expected.toValueMap().mapValues { (_, v) -> v?.toString().orEmpty() }
-                val actualKeys = newServerFields(draft).toValueMap().keys
-                assertTrue("$name emitted unknown keys: ${actualKeys - fieldIds}", actualKeys.all { it in fieldIds })
+                val expectedMap = expected.toValueMap()
+                val draft = expectedMap.mapValues { (_, v) -> v?.toString().orEmpty() }
+                val actualMap = newServerFields(draft).toValueMap()
+                assertTrue("$name emitted unknown keys: ${actualMap.keys - fieldIds}", actualMap.keys.all { it in fieldIds })
+                val protocol = draft["protocol"].orEmpty()
+                val supportsTransport = protocol in setOf("vless", "vmess", "trojan")
+                val trimmedKeys = setOf("name", "host", "id", "path", "hostHeader", "serviceName", "sni", "fingerprint", "publicKey", "shortId")
+                for ((key, value) in expectedMap) {
+                    val omitted = (key == "transport" && !supportsTransport) || (key == "flow" && value == "")
+                    if (omitted) {
+                        assertTrue("$name should omit inactive key $key", key !in actualMap)
+                    } else {
+                        val want = if (key in trimmedKeys && value is String) value.trim() else value
+                        assertEquals("$name[$key]", want, actualMap[key])
+                    }
+                }
+                for (extra in actualMap.keys - expectedMap.keys) {
+                    assertEquals("$name extra default $extra", "", actualMap[extra])
+                }
             }
         }
 
