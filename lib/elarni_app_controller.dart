@@ -1,5 +1,34 @@
 part of 'elarni_app.dart';
 
+typedef TrafficSample = ({num down, num up, DateTime at});
+typedef TrafficSpeed = ({double down, double up});
+
+/// Computes the next traffic baseline and download/upload speeds (bytes/s).
+/// A missing counter resets both baseline and speed; the first sample, a
+/// non-advancing timestamp, or a decreased counter (core restart) updates
+/// the baseline and returns `null` speed.
+({TrafficSample? sample, TrafficSpeed? rate}) computeTrafficRate(
+  TrafficSample? previous, {
+  required num? down,
+  required num? up,
+  required DateTime at,
+}) {
+  if (down == null || up == null) return (sample: null, rate: null);
+  final next = (down: down, up: up, at: at);
+  final seconds = previous == null
+      ? 0
+      : at.difference(previous.at).inMicroseconds /
+            Duration.microsecondsPerSecond;
+  final rate =
+      previous != null &&
+          seconds > 0 &&
+          down >= previous.down &&
+          up >= previous.up
+      ? (down: (down - previous.down) / seconds, up: (up - previous.up) / seconds)
+      : null;
+  return (sample: next, rate: rate);
+}
+
 extension _HomeController on _ElarniHomeState {
   Future<void> _load({bool pingOnLoad = false}) async {
     await Future.wait(<Future<void>>[
@@ -1223,17 +1252,14 @@ extension _HomeController on _ElarniHomeState {
       _forgetTraffic();
       return;
     }
-    final at = (widget.clock ?? DateTime.now)();
-    final last = _trafficSample;
-    _trafficSample = (down: down, up: up, at: at);
-    final seconds = last == null
-        ? 0
-        : at.difference(last.at).inMicroseconds /
-              Duration.microsecondsPerSecond;
-    _trafficRate.value =
-        last != null && seconds > 0 && down >= last.down && up >= last.up
-        ? (down: (down - last.down) / seconds, up: (up - last.up) / seconds)
-        : null;
+    final next = computeTrafficRate(
+      _trafficSample,
+      down: down,
+      up: up,
+      at: (widget.clock ?? DateTime.now)(),
+    );
+    _trafficSample = next.sample;
+    _trafficRate.value = next.rate;
   }
 
   Future<void> _refreshMetrics() async {

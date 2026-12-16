@@ -52,6 +52,7 @@ void main() {
                     transport: 'tcp',
                     security: 'tls',
                     selected: true,
+                    location: ParsedServerLocation(code: 'NL', displayName: 'Amsterdam'),
                   ),
                   SubscriptionNode(
                     id: 'b',
@@ -60,6 +61,7 @@ void main() {
                     transport: 'tcp',
                     security: 'tls',
                     selected: false,
+                    location: ParsedServerLocation(code: 'DE', displayName: 'Germany 2'),
                   ),
                 ],
               ),

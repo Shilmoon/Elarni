@@ -1,0 +1,385 @@
+{
+  "schemaVersion": 1,
+  "countryNames": {
+    "DE": "Germany",
+    "EU": "European Union",
+    "FI": "Finland",
+    "NL": "Netherlands",
+    "US": "United States"
+  },
+  "catalogs": {
+    "basic": {
+      "subscriptions": [
+        {
+          "id": "s",
+          "name": "Provider",
+          "notices": [],
+          "nodes": [
+            {"id": "a", "name": "Amsterdam", "favorite": false, "locationCode": "NL"},
+            {"id": "b", "name": "Rotterdam", "favorite": true, "locationCode": "NL"},
+            {"id": "c", "name": "Berlin", "favorite": false, "locationCode": "DE"},
+            {"id": "u", "name": "Legacy Relay", "favorite": false, "omitLocation": true}
+          ]
+        },
+        {
+          "id": "t",
+          "name": "Travel",
+          "notices": [],
+          "nodes": [
+            {"id": "d", "name": "Utrecht", "favorite": true, "locationCode": "NL"},
+            {"id": "e", "name": "Private server", "favorite": false, "locationCode": null}
+          ]
+        }
+      ],
+      "probes": {}
+    },
+    "notices": {
+      "subscriptions": [
+        {"id": "s", "name": "Provider", "notices": [], "nodes": [{"id": "s1", "name": "Berlin", "favorite": false, "locationCode": "DE"}]},
+        {"id": "m", "name": "Ended", "notices": ["Package ended"], "nodes": []},
+        {"id": "empty", "name": "Empty", "notices": [], "nodes": []},
+        {"id": "t", "name": "Travel", "notices": [], "nodes": [{"id": "t1", "name": "Amsterdam", "favorite": false, "locationCode": "NL"}]}
+      ],
+      "probes": {}
+    },
+    "pinnedDiff": {
+      "subscriptions": [
+        {
+          "id": "s1",
+          "name": "One",
+          "notices": [],
+          "nodes": [
+            {"id": "a1", "name": "NL One", "favorite": false, "locationCode": "NL"},
+            {"id": "a2", "name": "NL Two", "favorite": true, "locationCode": "NL"}
+          ]
+        },
+        {
+          "id": "s2",
+          "name": "Two",
+          "notices": [],
+          "nodes": [
+            {"id": "b1", "name": "NL Three", "favorite": false, "locationCode": "NL"},
+            {"id": "b2", "name": "NL Four", "favorite": true, "locationCode": "NL"},
+            {"id": "b3", "name": "Unlocated", "favorite": false, "omitLocation": true}
+          ]
+        },
+        {
+          "id": "s3",
+          "name": "Pinned",
+          "notices": [],
+          "nodes": [
+            {"id": "p1", "name": "NL Pinned", "favorite": false, "locationCode": "NL"},
+            {"id": "p2", "name": "DE Pinned", "favorite": false, "locationCode": "DE"}
+          ]
+        }
+      ],
+      "probes": {}
+    },
+    "latency": {
+      "subscriptions": [
+        {
+          "id": "s1",
+          "name": "One",
+          "notices": [],
+          "nodes": [
+            {"id": "miss", "name": "NL Miss", "favorite": false, "locationCode": "NL"},
+            {"id": "stale", "name": "NL Stale", "favorite": false, "locationCode": "NL"},
+            {"id": "failed", "name": "NL Failed", "favorite": false, "locationCode": "NL"},
+            {"id": "rev_old", "name": "NL Rev", "favorite": false, "locationCode": "NL", "revision": "v2"},
+            {"id": "slow", "name": "NL Slow", "favorite": false, "locationCode": "NL"},
+            {"id": "tie_1", "name": "NL Tie A", "favorite": false, "locationCode": "NL"},
+            {"id": "fav_unknown", "name": "NL Fav Unknown", "favorite": true, "locationCode": "NL"},
+            {"id": "tie_2", "name": "NL Tie B", "favorite": false, "locationCode": "NL"},
+            {"id": "fast", "name": "NL Fast", "favorite": false, "locationCode": "NL"},
+            {"id": "other_1", "name": "Unlocated One", "favorite": false, "omitLocation": true}
+          ]
+        },
+        {
+          "id": "s2",
+          "name": "Two",
+          "notices": [],
+          "nodes": [
+            {"id": "tie_3", "name": "NL Tie C", "favorite": false, "locationCode": "NL"},
+            {"id": "fav_fast", "name": "NL Fav Fast", "favorite": true, "locationCode": "NL"},
+            {"id": "other_2", "name": "Unlocated Two", "favorite": false, "locationCode": null}
+          ]
+        }
+      ],
+      "probes": {
+        "stale": {"status": "success", "latencyMs": 5, "ageSec": 360},
+        "failed": {"status": "failed", "latencyMs": null, "ageSec": 10},
+        "rev_old": {"status": "success", "latencyMs": 8, "ageSec": 10, "revision": "v1"},
+        "slow": {"status": "success", "latencyMs": 120, "ageSec": 10},
+        "tie_1": {"status": "success", "latencyMs": 40, "ageSec": 10},
+        "tie_2": {"status": "success", "latencyMs": 40, "ageSec": 20},
+        "fast": {"status": "success", "latencyMs": 15, "ageSec": 10},
+        "other_1": {"status": "success", "latencyMs": 5, "ageSec": 10},
+        "tie_3": {"status": "success", "latencyMs": 40, "ageSec": 30},
+        "fav_fast": {"status": "success", "latencyMs": 25, "ageSec": 10}
+      }
+    },
+    "nameTies": {
+      "subscriptions": [
+        {
+          "id": "s1",
+          "name": "One",
+          "notices": [],
+          "nodes": [
+            {"id": "n_ten", "name": "Node 10", "favorite": false, "locationCode": "NL"},
+            {"id": "n_eq1", "name": "Edge Beta", "favorite": false, "locationCode": "NL"},
+            {"id": "n_two", "name": "Node 2", "favorite": false, "locationCode": "NL"},
+            {"id": "n_eq2", "name": "Edge Beta", "favorite": false, "locationCode": "NL"},
+            {"id": "n_fav", "name": "Zeta", "favorite": true, "locationCode": "NL"}
+          ]
+        },
+        {
+          "id": "s2",
+          "name": "Two",
+          "notices": [],
+          "nodes": [{"id": "n_eq3", "name": "Edge Beta", "favorite": false, "locationCode": "NL"}]
+        }
+      ],
+      "probes": {}
+    },
+    "favorites": {
+      "subscriptions": [
+        {
+          "id": "s1",
+          "name": "One",
+          "notices": [],
+          "nodes": [
+            {"id": "f1", "name": "NL One", "favorite": true, "locationCode": "NL"},
+            {"id": "nf1", "name": "NL NonFav", "favorite": false, "locationCode": "NL"},
+            {"id": "f2", "name": "DE Fav", "favorite": true, "locationCode": "DE"}
+          ]
+        },
+        {
+          "id": "s2",
+          "name": "Pinned",
+          "notices": [],
+          "nodes": [
+            {"id": "f3", "name": "US Fav", "favorite": true, "locationCode": "US"},
+            {"id": "f4", "name": "Unlocated Fav", "favorite": true, "omitLocation": true},
+            {"id": "nf2", "name": "DE NonFav", "favorite": false, "locationCode": "DE"}
+          ]
+        }
+      ],
+      "probes": {
+        "f1": {"status": "success", "latencyMs": 80, "ageSec": 10},
+        "nf1": {"status": "success", "latencyMs": 5, "ageSec": 10},
+        "f2": {"status": "success", "latencyMs": 20, "ageSec": 10},
+        "f3": {"status": "success", "latencyMs": 150, "ageSec": 10},
+        "nf2": {"status": "success", "latencyMs": 1, "ageSec": 10}
+      }
+    }
+  },
+  "serverListCases": [
+    {
+      "name": "all_provider_favorites_first_true",
+      "catalog": "basic",
+      "filter": "all",
+      "order": "provider",
+      "favoritesFirst": true,
+      "pinned": [],
+      "expected": {
+        "sourceIds": ["s", "t"],
+        "sourceGroupKeys": {"s": ["s:DE", "s:NL", "s:other"], "t": ["t:NL", "t:other"]},
+        "visibleIds": ["c", "b", "a", "u", "d", "e"]
+      }
+    },
+    {
+      "name": "all_provider_favorites_first_false",
+      "catalog": "basic",
+      "filter": "all",
+      "order": "provider",
+      "favoritesFirst": false,
+      "pinned": [],
+      "expected": {
+        "sourceIds": ["s", "t"],
+        "sourceGroupKeys": {"s": ["s:DE", "s:NL", "s:other"], "t": ["t:NL", "t:other"]},
+        "visibleIds": ["c", "a", "b", "u", "d", "e"]
+      }
+    },
+    {
+      "name": "all_pinned_first_and_notices_only_subscription",
+      "catalog": "notices",
+      "filter": "all",
+      "order": "provider",
+      "favoritesFirst": true,
+      "pinned": ["t"],
+      "expected": {
+        "sourceIdsByHost": {"dart": ["t", "s", "m", "empty"], "kotlin": ["t", "s", "m"], "swift": ["t", "s", "m"]},
+        "sourceGroupKeys": {"t": ["t:NL"], "s": ["s:DE"], "m": []},
+        "visibleIds": ["t1", "s1"]
+      }
+    },
+    {
+      "name": "country_pinned_outranks_favorites_and_provider_diff",
+      "catalog": "pinnedDiff",
+      "filter": "country",
+      "order": "provider",
+      "favoritesFirst": true,
+      "pinned": ["s3"],
+      "expected": {
+        "countryGroupKeys": [":DE", ":NL", ":other"],
+        "visibleIdsByHost": {
+          "dart": ["p2", "p1", "a2", "a1", "b2", "b1", "b3"],
+          "kotlin": ["p2", "p1", "a2", "b2", "a1", "b1", "b3"],
+          "swift": ["p2", "p1", "a2", "b2", "a1", "b1", "b3"]
+        }
+      }
+    },
+    {
+      "name": "country_latency_unknown_stale_failed_and_ties_fav_true",
+      "catalog": "latency",
+      "filter": "country",
+      "order": "latency",
+      "favoritesFirst": true,
+      "pinned": [],
+      "expected": {
+        "countryGroupKeys": [":NL", ":other"],
+        "visibleIds": ["fav_fast", "fav_unknown", "fast", "tie_1", "tie_2", "tie_3", "slow", "miss", "stale", "failed", "rev_old", "other_1", "other_2"]
+      }
+    },
+    {
+      "name": "country_latency_unknown_stale_failed_and_ties_fav_false",
+      "catalog": "latency",
+      "filter": "country",
+      "order": "latency",
+      "favoritesFirst": false,
+      "pinned": [],
+      "expected": {
+        "countryGroupKeys": [":NL", ":other"],
+        "visibleIds": ["fast", "fav_fast", "tie_1", "tie_2", "tie_3", "slow", "miss", "stale", "failed", "rev_old", "fav_unknown", "other_1", "other_2"]
+      }
+    },
+    {
+      "name": "country_name_equal_ties_and_numeric_compare_diff",
+      "catalog": "nameTies",
+      "filter": "country",
+      "order": "name",
+      "favoritesFirst": true,
+      "pinned": [],
+      "expected": {
+        "countryGroupKeys": [":NL"],
+        "visibleIdsByHost": {
+          "dart": ["n_fav", "n_eq1", "n_eq2", "n_eq3", "n_ten", "n_two"],
+          "kotlin": ["n_fav", "n_eq1", "n_eq2", "n_eq3", "n_ten", "n_two"],
+          "swift": ["n_fav", "n_eq1", "n_eq2", "n_eq3", "n_two", "n_ten"]
+        }
+      }
+    },
+    {
+      "name": "favorites_flat_list_pinned_and_latency",
+      "catalog": "favorites",
+      "filter": "favorites",
+      "order": "latency",
+      "favoritesFirst": true,
+      "pinned": ["s2"],
+      "expected": {
+        "sourceIds": [],
+        "countryGroupKeys": [],
+        "visibleIds": ["f3", "f4", "f2", "f1"]
+      }
+    }
+  ],
+  "largeCatalog": {
+    "subscriptionCount": 4,
+    "pinned": ["sub-2"],
+    "serversPerSubscription": 60,
+    "countryCycle": ["NL", "DE", "US", null, "FI", "DE"],
+    "favoriteEvery": 7,
+    "latencyBucketsMs": [45, 45, 90, null, 45, -1, 120, 90],
+    "staleEvery": 11,
+    "nameBuckets": ["Edge Alpha", "Edge Beta", "Edge Alpha", "Edge Gamma"],
+    "expectedSourceIds": ["sub-2", "sub-0", "sub-1", "sub-3"],
+    "expectedCountryKeys": [":FI", ":DE", ":NL", ":US", ":other"],
+    "combos": [
+      {"filter": "all", "order": "provider", "favoritesFirst": true, "count": 240, "fnv1a32": "de215681", "firstIds": ["s2_n34", "s2_n04", "s2_n10", "s2_n16", "s2_n22"], "lastIds": ["s3_n27", "s3_n33", "s3_n39", "s3_n45", "s3_n57"]},
+      {"filter": "all", "order": "latency", "favoritesFirst": true, "count": 240, "fnv1a32": "ad34eb2b", "firstIds": ["s2_n34", "s2_n04", "s2_n16", "s2_n28", "s2_n40"], "lastIds": ["s3_n27", "s3_n15", "s3_n33", "s3_n39", "s3_n57"]},
+      {"filter": "all", "order": "name", "favoritesFirst": false, "count": 240, "fnv1a32": "7e35552b", "firstIds": ["s2_n04", "s2_n10", "s2_n16", "s2_n22", "s2_n28"], "lastIds": ["s3_n03", "s3_n15", "s3_n27", "s3_n39", "s3_n51"]},
+      {"filter": "country", "order": "provider", "favoritesFirst": true, "count": 240, "fnv1a32ByHost": {"dart": "fd2f9221", "kotlin": "9643c86f", "swift": "9643c86f"}, "firstIds": ["s2_n34", "s2_n04", "s2_n10", "s2_n16", "s2_n22"], "lastIds": ["s3_n27", "s3_n33", "s3_n39", "s3_n45", "s3_n57"]},
+      {"filter": "country", "order": "latency", "favoritesFirst": true, "count": 240, "fnv1a32": "8d801efd", "firstIds": ["s2_n34", "s2_n04", "s2_n16", "s2_n28", "s2_n40"], "lastIds": ["s1_n57", "s3_n15", "s3_n33", "s3_n39", "s3_n57"]},
+      {"filter": "country", "order": "latency", "favoritesFirst": false, "count": 240, "fnv1a32": "86fc7e25", "firstIds": ["s2_n04", "s2_n16", "s2_n28", "s2_n40", "s2_n52"], "lastIds": ["s3_n15", "s3_n33", "s3_n39", "s3_n51", "s3_n57"]},
+      {"filter": "country", "order": "name", "favoritesFirst": true, "count": 240, "fnv1a32": "30f804b5", "firstIds": ["s2_n34", "s2_n04", "s2_n10", "s2_n16", "s2_n22"], "lastIds": ["s1_n51", "s3_n03", "s3_n15", "s3_n27", "s3_n39"]},
+      {"filter": "favorites", "order": "latency", "favoritesFirst": true, "count": 35, "fnv1a32": "817815d5", "firstIds": ["s2_n20", "s2_n41", "s2_n48", "s2_n55", "s2_n06"], "lastIds": ["s1_n17", "s1_n31", "s3_n09", "s3_n23", "s3_n51"]},
+      {"filter": "favorites", "order": "name", "favoritesFirst": false, "count": 35, "fnv1a32": "175f1571", "firstIds": ["s2_n34", "s2_n06", "s2_n48", "s2_n20", "s2_n13"], "lastIds": ["s1_n31", "s1_n59", "s3_n23", "s1_n03", "s3_n51"]}
+    ]
+  },
+  "trafficRateCases": [
+    {
+      "name": "first_sample_and_monotonic_growth",
+      "steps": [
+        {"atMs": 10000, "down": 1000, "up": 500, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 12000, "down": 4000, "up": 1000, "dartSwift": {"down": 1500.0, "up": 250.0}, "kotlin": {"down": 1500, "up": 250}, "kotlinAccepted": true},
+        {"atMs": 12500, "down": 5024, "up": 1000, "dartSwift": {"down": 2048.0, "up": 0.0}, "kotlin": {"down": 2048, "up": 0}, "kotlinAccepted": true}
+      ]
+    },
+    {
+      "name": "fractional_rate_double_vs_kotlin_integer_truncation",
+      "steps": [
+        {"atMs": 0, "down": 0, "up": 0, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 3000, "down": 10, "up": 5, "dartSwift": {"down": 3.3333333333333335, "up": 1.6666666666666667}, "kotlin": {"down": 3, "up": 1}, "kotlinAccepted": true}
+      ]
+    },
+    {
+      "name": "zero_elapsed_time",
+      "steps": [
+        {"atMs": 10000, "down": 1000, "up": 500, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 10000, "down": 2000, "up": 1000, "dartSwift": null, "kotlin": null, "kotlinAccepted": false},
+        {"atMs": 12000, "down": 4000, "up": 2000, "dartSwift": {"down": 1000.0, "up": 500.0}, "kotlin": {"down": 1500, "up": 750}, "kotlinAccepted": true}
+      ]
+    },
+    {
+      "name": "backward_stale_timestamp",
+      "steps": [
+        {"atMs": 20000, "down": 5000, "up": 2000, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 19500, "down": 4000, "up": 1500, "dartSwift": null, "kotlin": null, "kotlinAccepted": false},
+        {"atMs": 22000, "down": 7000, "up": 3000, "dartSwift": {"down": 1200.0, "up": 600.0}, "kotlin": {"down": 1000, "up": 500}, "kotlinAccepted": true}
+      ]
+    },
+    {
+      "name": "missing_counters_reset_dart_and_swift",
+      "hosts": ["dart", "swift"],
+      "steps": [
+        {"atMs": 10000, "down": 1000, "up": 500, "dartSwift": null},
+        {"atMs": 12000, "down": 3000, "up": 1500, "dartSwift": {"down": 1000.0, "up": 500.0}},
+        {"atMs": 14000, "down": null, "up": 2000, "dartSwift": null},
+        {"atMs": 16000, "down": 5000, "up": 3000, "dartSwift": null},
+        {"atMs": 18000, "down": 7000, "up": 4000, "dartSwift": {"down": 1000.0, "up": 500.0}},
+        {"atMs": 20000, "down": 8000, "up": null, "dartSwift": null},
+        {"atMs": 22000, "down": 9000, "up": 5000, "dartSwift": null}
+      ]
+    },
+    {
+      "name": "counter_decrease_both_core_restart",
+      "steps": [
+        {"atMs": 10000, "down": 9000, "up": 4000, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 12000, "down": 200, "up": 100, "dartSwift": null, "kotlin": {"down": 0, "up": 0}, "kotlinAccepted": true},
+        {"atMs": 14000, "down": 2200, "up": 1100, "dartSwift": {"down": 1000.0, "up": 500.0}, "kotlin": {"down": 1000, "up": 500}, "kotlinAccepted": true}
+      ]
+    },
+    {
+      "name": "counter_decrease_down_only",
+      "steps": [
+        {"atMs": 10000, "down": 9000, "up": 100, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 12000, "down": 200, "up": 300, "dartSwift": null, "kotlin": {"down": 0, "up": 100}, "kotlinAccepted": true}
+      ]
+    },
+    {
+      "name": "counter_decrease_up_only",
+      "steps": [
+        {"atMs": 10000, "down": 100, "up": 9000, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 12000, "down": 500, "up": 200, "dartSwift": null, "kotlin": {"down": 200, "up": 0}, "kotlinAccepted": true}
+      ]
+    },
+    {
+      "name": "session_reset_drops_prior_baseline",
+      "steps": [
+        {"atMs": 10000, "down": 1000, "up": 500, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 12000, "down": 5000, "up": 2500, "reset": true, "dartSwift": null, "kotlin": null, "kotlinAccepted": true},
+        {"atMs": 14000, "down": 7000, "up": 3500, "dartSwift": {"down": 1000.0, "up": 500.0}, "kotlin": {"down": 1000, "up": 500}, "kotlinAccepted": true}
+      ]
+    }
+  ]
+}
