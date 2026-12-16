@@ -5667,8 +5667,8 @@ final class ElarniTests: XCTestCase {
   func testRecoverySwitchedOffWithAnUnusableAddressKeepsTheSavedChecks() throws {
     let custom = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
     let saved = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["A"], targets: [custom])
-    // "My own address" with an empty or single-slash URL, then the switch turned off.
-    for invalidURL in ["", "https:/example.com/"] {
+    // "My own address" with an empty, single-slash, or malformed Unicode URL, then the switch turned off.
+    for invalidURL in ["", "https:/example.com/", "https:/éxample.com/", "https:é"] {
       let off = AutomationConfiguration.derived(
         saved: saved,
         enabled: false,
@@ -5686,6 +5686,37 @@ final class ElarniTests: XCTestCase {
       XCTAssertEqual(off.targets, [custom], "invalidURL=\(invalidURL)")
       try off.validate()
     }
+
+    // Removing a previously Russian-entry backup while editing a valid address and disabling recovery
+    // must refresh russianEntryNodeIDs before validating so the edited valid address is preserved.
+    let edited = AutomationConfiguration.Target(id: "primary", url: "https://edited.example/204", expectedStatus: 204, expectedBody: "")
+    let savedWithRuBackup = AutomationConfiguration(
+      enabled: true,
+      policy: .orderedFallback,
+      subscriptionID: "s1",
+      nodeIDs: ["A", "RU"],
+      targets: [custom],
+      russianEntryNodeIDs: ["RU"]
+    )
+    let offEdited = AutomationConfiguration.derived(
+      saved: savedWithRuBackup,
+      enabled: false,
+      draftEdited: true,
+      draftServers: [],
+      selectedID: "A",
+      selectedSubscriptionID: "s1",
+      availableNodeIDs: ["A", "RU"],
+      russianEntryNodeIDs: ["RU"],
+      fastest: false,
+      ownAddress: true,
+      typedTarget: edited,
+      initialTargets: savedWithRuBackup.targets
+    )
+    XCTAssertFalse(offEdited.enabled)
+    XCTAssertEqual(offEdited.nodeIDs, ["A"])
+    XCTAssertEqual(offEdited.russianEntryNodeIDs, [String]())
+    XCTAssertEqual(offEdited.targets, [edited])
+    try offEdited.validate()
   }
 
   func testRecoveryDecisionsFixtureReplayAndSchemaGuard() throws {

@@ -943,6 +943,7 @@ extension AutomationConfiguration {
   ) -> AutomationConfiguration {
     var config = saved
     config.enabled = enabled
+    config.subscriptionID = selectedSubscriptionID
     if let plan = planEditor(
       saved: saved,
       enabled: enabled,
@@ -958,6 +959,7 @@ extension AutomationConfiguration {
     ) {
       config.nodeIDs = plan.nodeIDs
       config.policy = plan.policy
+      config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
       if !enabled && draftEdited {
         var candidate = config
         candidate.targets = plan.targets
@@ -965,9 +967,9 @@ extension AutomationConfiguration {
       } else {
         config.targets = plan.targets
       }
+    } else {
+      config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
     }
-    config.subscriptionID = selectedSubscriptionID
-    config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
     return config
   }
 }

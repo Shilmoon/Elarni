@@ -736,9 +736,13 @@ fn validate_targets(targets: &[EditorTarget]) -> bool {
         {
             return false;
         }
-        let prefix = target.url.get(..8).unwrap_or(&target.url);
-        if !(prefix.len() >= 7 && prefix[..7].eq_ignore_ascii_case("http://")
-            || prefix.len() >= 8 && prefix[..8].eq_ignore_ascii_case("https://"))
+        let raw = target.url.as_bytes();
+        if !(raw
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+            || raw
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://")))
             || target.url.contains('\\')
         {
             return false;
