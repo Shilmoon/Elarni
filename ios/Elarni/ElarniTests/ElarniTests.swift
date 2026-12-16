@@ -695,6 +695,53 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(node.profilePreferredIP, "automatic")
   }
 
+  func testSettingsPlanGoldenFixtureReplayAndIOSSettingsParity() throws {
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: fixtureData) as? [String: Any])
+    XCTAssertEqual(fixture["schemaVersion"] as? Int, 1)
+    let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(cases.count, 50)
+    for entry in cases {
+      let name = try XCTUnwrap(entry["name"] as? String)
+      let payload = try XCTUnwrap(entry["payload"] as? [String: Any])
+      let expected = try XCTUnwrap(entry["response"] as? [String: Any])
+      let actual = try IOSTunnelSettings.settingsPlan(payload)
+      let actualBytes = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+      let expectedBytes = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+      XCTAssertEqual(actualBytes, expectedBytes, "settingsPlan mismatch for \(name)")
+    }
+    // iOS fresh-install On Demand default stays true; equal-port rule depends on httpInboundEnabled.
+    XCTAssertTrue(IOSTunnelSettings().onDemandEnabled)
+    var equalPorts = IOSTunnelSettings()
+    equalPorts.socksPort = 10_890; equalPorts.httpPort = 10_890; equalPorts.httpInboundEnabled = false
+    XCTAssertNoThrow(try equalPorts.validate())
+    equalPorts.httpInboundEnabled = true
+    XCTAssertThrowsError(try equalPorts.validate())
+    // Fragment field validation delegates to Rust (strict ASCII digits).
+    XCTAssertTrue(IOSTunnelSettings.validFragmentField("fragmentPackets", "tlshello"))
+    XCTAssertTrue(IOSTunnelSettings.validFragmentField("fragmentPackets", "1-3"))
+    XCTAssertFalse(IOSTunnelSettings.validFragmentField("fragmentPackets", "bad"))
+    XCTAssertFalse(IOSTunnelSettings.validFragmentField("fragmentLength", "١٠-٢٠"))
+    XCTAssertFalse(IOSTunnelSettings.validFragmentField("fragmentInterval", "0-1001"))
+    // Default DNS derives useDNSFromJSON false; inboundCredentialRef stays local.
+    var localCreds = IOSTunnelSettings()
+    localCreds.profileDNSMode = "default"
+    localCreds.inboundAuthEnabled = true; localCreds.allowLAN = true; localCreds.inboundCredentialRef = "inbound.1"
+    XCTAssertNoThrow(try localCreds.validate())
+    XCTAssertEqual(try localCreds.runtime().useDNSFromJSON, false)
+    XCTAssertEqual(try localCreds.runtime().inboundCredentialRef, "inbound.1")
+    XCTAssertEqual(localCreds.compilerRuntime["useDnsFromJson"] as? Bool, false)
+    // Rust rejects credential keys if any caller attempts to send them.
+    let credStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+      "op": "validate", "platform": "ios", "settings": ["inboundCredentialRef": "inbound.1"], "hasCredentials": true,
+    ])
+    XCTAssertEqual(credStatus.status, ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT))
+  }
+
   // Real HTTP through the in-process Xray SOCKS listener proves response
   // validation, cancellation latency, and listener reuse after joined cleanup.
   func testNativeProxyTrafficValidationCancellationAndCleanup() async throws {

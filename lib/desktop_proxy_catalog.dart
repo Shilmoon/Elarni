@@ -927,69 +927,27 @@ extension _ProxyCatalog on DesktopProxy {
         await _compile(candidate, candidate.node(candidate.selected!));
   }
 
-  CatalogMap _runtimeSettings(TunnelSettings settings) => settings.toMap()
-    ..remove('subscriptionAutoUpdateHours')
-    ..remove('monitoringEnabled')
-    ..remove('logLevel')
-    ..remove('onDemandEnabled')
-    ..remove('connectOnUntrustedWiFi')
-    ..remove('trustedWiFiNetworks')
-    ..remove('disconnectOnSleep')
-    // A Custom DNS draft changes the tunnel only while it is chosen.
-    ..removeWhere(
-      (key, _) => key == 'customDNS' && settings.profileDNSMode != 'custom',
-    );
+  CatalogMap _settingsPlan(CatalogMap payload) =>
+      DesktopProxy.settingsPlanRequest(_domainRequest, payload);
+
+  CatalogMap _runtimeSettings(TunnelSettings settings) => catalogMap(
+    _settingsPlan({
+      'op': 'runtime',
+      'platform': _linux ? 'linux' : 'windows',
+      'settings': settings.toMap(),
+    })['runtimeSettings'],
+  );
 
   void _validateSettings(TunnelSettings settings) {
-    if (!settings.validFragmentation) throw desktopError('invalid_settings');
-    if (settings.schemaVersion != 1 ||
-        settings.subscriptionAutoUpdateHours < 1 ||
-        settings.subscriptionAutoUpdateHours > 168 ||
-        settings.socksPort < 1 ||
-        settings.socksPort > 65535 ||
-        settings.httpPort < 1 ||
-        settings.httpPort > 65535 ||
-        settings.httpPort == settings.socksPort ||
-        settings.allowLAN && !settings.inboundAuthEnabled ||
-        settings.inboundAuthEnabled && !settings.inboundCredentialsConfigured ||
-        (settings.memoryLimitMB != 0 && settings.memoryLimitMB < 40) ||
-        settings.memoryLimitMB > 4096 ||
-        settings.idleTimeoutSeconds < 30 ||
-        settings.idleTimeoutSeconds > 3600 ||
-        settings.tcpMaxConnections < 1 ||
-        settings.tcpMaxConnections > 4096 ||
-        settings.udpMaxConnections < 1 ||
-        settings.udpMaxConnections > 4096 ||
-        settings.includedRoutes.isEmpty ||
-        settings.includedRoutes.length > 64 ||
-        settings.excludedRoutes.length > 64 ||
-        settings.routeEnforcementError != null ||
-        !{'ipv4', 'ipv6', 'automatic'}.contains(settings.preferredIP) ||
-        !TunnelSettings.logLevels.contains(settings.logLevel) ||
-        !TunnelSettings.tlsFingerprints.contains(settings.tlsFingerprint) ||
-        !{
-          'inherit',
-          'ipv4',
-          'ipv6',
-          'automatic',
-        }.contains(settings.profilePreferredIP) ||
-        !{
-          'inherit',
-          'default',
-          'routing',
-          'custom',
-        }.contains(settings.profileDNSMode) ||
-        !settings.validTrustedWiFi)
+    final reply = _settingsPlan({
+      'op': 'validate',
+      'platform': _linux ? 'linux' : 'windows',
+      'settings': settings.toMap(),
+      'hasCredentials': settings.inboundCredentialsConfigured,
+      'initialLoad': false,
+    });
+    if (reply['ok'] != true || settings.routeEnforcementError != null) {
       throw desktopError('invalid_settings');
-    // Custom DNS is saved only as the tunnel reads it, so a refused draft
-    // leaves the working settings as they are.
-    if (settings.customDNS case final custom?) {
-      try {
-        _domainRequest('customDns', {'customDns': custom});
-      } on PlatformException catch (error) {
-        if (error.code == 'native_unavailable') rethrow;
-        throw desktopError('invalid_settings');
-      }
     }
     final included = _canonicalRoutes(settings.includedRoutes);
     final excluded = _canonicalRoutes(settings.excludedRoutes);

@@ -783,7 +783,8 @@ final class DesktopProxy {
                   final context = _compileContext(
                     catalog,
                     routing,
-                    _preferring(settings, preference),
+                    settings,
+                    nodeIpPreference: preference,
                   );
                   final chained = DesktopCatalog.chainedPerAppTargets(
                     catalogList(
@@ -806,10 +807,8 @@ final class DesktopProxy {
                       context: _compileContext(
                         catalog,
                         routing,
-                        _preferring(
-                          settings,
-                          preference,
-                        ).copyWith(perAppMode: 'off'),
+                        settings.copyWith(perAppMode: 'off'),
+                        nodeIpPreference: preference,
                       ),
                       error: null,
                     );
@@ -1000,7 +999,8 @@ final class DesktopProxy {
       _compileContext(
         catalog,
         routeID == null ? null : catalog.route(routeID as String),
-        _nodeSettings(catalog, node),
+        catalog.settings,
+        nodeIpPreference: node['ipPreference'] as String?,
         failoverCandidates: DesktopAutomation.coreCandidates(catalog, backups),
       ),
       node,
@@ -1033,40 +1033,46 @@ final class DesktopProxy {
     }
   }
 
+  /// Calls `settingsPlan` through [domain] and enforces `schemaVersion == 1`.
+  static CatalogMap settingsPlanRequest(
+    DomainRequest domain,
+    CatalogMap payload,
+  ) {
+    final reply = domain('settingsPlan', payload);
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw desktopError('native_unavailable');
+    }
+    return reply;
+  }
+
   // Everything a compile takes besides the server's own config.
   static CatalogMap _compileContext(
     DesktopCatalog catalog,
     CatalogMap? routing,
     TunnelSettings nodeSettings, {
+    String? nodeIpPreference,
+    String? platform,
     List<CatalogMap> failoverCandidates = const [],
   }) {
     final settings = nodeSettings.listeners;
+    final plan = settingsPlanRequest(catalog.domain, {
+      'op': 'runtime',
+      'platform': platform ?? (Platform.isLinux ? 'linux' : 'windows'),
+      'settings': settings.toMap(),
+      if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
+    });
     return {
       'routes': routing?['enabled'] == true ? routing!['routeModel'] : null,
       'socksPort': settings.socksPort,
       'packetBackend': settings.xrayTunEnabled ? 'xrayTun' : 'nativeTun2Proxy',
       'tunMtu': 1500,
-      if (settings.profilePreferredIP != 'inherit')
-        'preferredIp': settings.profilePreferredIP,
+      if (plan['profilePreferredIp'] case final String preferredIp)
+        'preferredIp': preferredIp,
       'runtime': {
-        'httpInboundEnabled': settings.httpInboundEnabled,
-        'httpPort': settings.httpPort,
-        'allowLan': settings.allowLAN,
+        ...catalogMap(plan['compilerRuntime']),
         if (settings.inboundAuthEnabled)
           'inboundAuth': catalog.data['inboundCredentials'],
-        'fragmentationEnabled': settings.fragmentationEnabled,
-        'fragmentPackets': settings.fragmentPackets,
-        'fragmentLength': settings.fragmentLength,
-        'fragmentInterval': settings.fragmentInterval,
-        'muxEnabled': settings.muxEnabled,
-        'tlsFingerprint': settings.tlsFingerprint,
-        'preferredIp': settings.preferredIP,
-        'connectionIdleSeconds': settings.idleTimeoutSeconds,
-        'sniffingEnabled': settings.sniffingEnabled,
-        'useDnsFromJson': settings.useDNSFromJSON,
-        'profileDnsMode': settings.profileDNSMode,
-        if (settings.profileDNSMode == 'custom' && settings.customDNS != null)
-          'customDns': settings.customDNS,
         'perAppMode': settings.perAppMode,
         'perAppProcesses': settings.perAppProcesses,
         'perAppTargets': catalog.perAppTargets(settings),
@@ -1363,6 +1369,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         ? 'not_a_list_rule'
         : 'native_unavailable',
   'routingLists' || 'routingDescribe' => 'native_unavailable',
+  'settingsPlan' => 'invalid_settings',
   _ => 'invalid_routing',
 };
 

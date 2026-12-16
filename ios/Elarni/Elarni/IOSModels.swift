@@ -389,15 +389,49 @@ struct IOSTunnelSettings: Codable, Equatable {
     return String(localized: "In Strict mode iOS blocks Direct connections. Going Direct now: \(names.joined(separator: ", ")). Standard removes the system-level block and keeps Direct working.")
   }
 
-  static func validRange(_ text: String, low: Int, high: Int) -> Bool {
-    let parts = text.split(separator: "-", omittingEmptySubsequences: false)
-    guard (1...2).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
-          let a = Int(parts[0]), let b = Int(parts[parts.count - 1]) else { return false }
-    return a >= low && a <= b && b <= high
+  private static func isSchemaV1(_ reply: [String: Any]) -> Bool {
+    guard let version = reply["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID() else { return false }
+    return version.intValue == 1 && Double(version.intValue) == version.doubleValue
   }
 
-  static func validFragmentPackets(_ text: String) -> Bool {
-    text == "tlshello" || validRange(text, low: 1, high: 65535)
+  private static func isBoolTrue(_ value: Any?) -> Bool {
+    guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+    return flag.boolValue
+  }
+
+  /// Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`.
+  static func settingsPlan(_ payload: [String: Any]) throws -> [String: Any] {
+    guard let reply = try? RoutingDomainDecoder.request("settingsPlan", payload: payload),
+          isSchemaV1(reply) else {
+      throw IOSAppError.invalidSettings
+    }
+    return reply
+  }
+
+  /// Portable settings payload with credentials and `inboundCredentialRef` stripped locally.
+  private func portableSettingsPayload(allowInvalidCustomDNS: Bool = false) throws -> [String: Any] {
+    var map = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] ?? [:]
+    map["schemaVersion"] = version
+    map.removeValue(forKey: "version")
+    map.removeValue(forKey: "inboundCredentialRef")
+    if let customDNS {
+      if let fields = RoutingDomainDecoder.customDNSFields(customDNS) {
+        map["customDNS"] = fields
+      } else if allowInvalidCustomDNS {
+        map["customDNS"] = customDNS
+      } else {
+        map.removeValue(forKey: "customDNS")
+      }
+    }
+    return map
+  }
+
+  static func validFragmentField(_ key: String, _ value: String) -> Bool {
+    guard let reply = try? settingsPlan([
+      "op": "validate", "platform": "ios", "settings": [key: value], "hasCredentials": false,
+    ]) else { return false }
+    return isBoolTrue(reply["ok"])
   }
 
   var effectiveExcludedRoutes: [String] {
@@ -407,49 +441,53 @@ struct IOSTunnelSettings: Codable, Equatable {
   }
 
   func validate(requireEffectiveRoutes: Bool = true) throws {
-    guard version == 1, (1...65535).contains(socksPort), (1...65535).contains(httpPort),
-          !httpInboundEnabled || socksPort != httpPort, !allowLAN || inboundAuthEnabled,
-          !inboundAuthEnabled || inboundCredentialRef != nil,
-          ["inherit", "automatic", "ipv4", "ipv6"].contains(profilePreferredIP),
-          ["inherit", "routing", "default", "custom"].contains(profileDNSMode),
-          customDNS == nil || RoutingDomainDecoder.customDNSFields(customDNS).flatMap(RoutingDomainDecoder.customDNSText) != nil,
-          tlsFingerprint == nil || TunnelRuntimeSettings.tlsFingerprints.contains(tlsFingerprint!),
-          Self.validFragmentPackets(fragmentPackets),
-          Self.validRange(fragmentLength, low: 1, high: 65535), Self.validRange(fragmentInterval, low: 0, high: 1000),
+    let reply = try Self.settingsPlan([
+      "op": "validate",
+      "platform": "ios",
+      "settings": try portableSettingsPayload(allowInvalidCustomDNS: true),
+      "hasCredentials": inboundCredentialRef != nil,
+      "initialLoad": false,
+    ])
+    guard Self.isBoolTrue(reply["ok"]),
           includedRoutes.allSatisfy(Self.validCIDR), excludedRoutes.allSatisfy(Self.validCIDR),
           !requireEffectiveRoutes || TunnelSettingsFactory.hasEffectiveUserRoutes(
             included: includedRoutes, excluded: effectiveExcludedRoutes),
-          (trustedWiFiNetworks ?? []).count <= 64,
-          (trustedWiFiNetworks ?? []).allSatisfy({ (1...32).contains($0.utf8.count) &&
-            $0.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) }),
           !enforceRoutes || (!includeAllNetworks && !includedRoutes.contains(where: { $0.hasSuffix("/0") }))
     else { throw IOSAppError.invalidSettings }
     try runtime().validate()
   }
 
   func runtime(nodePreference: String? = nil) throws -> TunnelRuntimeSettings {
+    var request: [String: Any] = [
+      "op": "runtime", "platform": "ios", "settings": try portableSettingsPayload(),
+    ]
+    if let nodePreference { request["nodeIpPreference"] = nodePreference }
+    let reply = try Self.settingsPlan(request)
+    guard let projected = reply["runtimeSettings"] as? [String: Any] else { throw IOSAppError.invalidSettings }
     var map = try JSONSerialization.jsonObject(with: JSONEncoder().encode(TunnelRuntimeSettings.defaults)) as! [String: Any]
-    let own = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as! [String: Any]
-    for (key, value) in own where map[key] != nil || ["fragmentPackets", "fragmentLength", "fragmentInterval", "httpPort", "allowLAN", "inboundAuthEnabled", "inboundCredentialRef", "resolveServer", "profileDNSMode", "tlsFingerprint", "recordDiagnostics"].contains(key) {
+    for (key, value) in projected where map[key] != nil || [
+      "fragmentPackets", "fragmentLength", "fragmentInterval", "profilePreferredIP",
+      "httpPort", "allowLAN", "inboundAuthEnabled", "resolveServer", "profileDNSMode",
+      "tlsFingerprint", "useDNSFromJSON", "recordDiagnostics",
+    ].contains(key) {
       map[key] = value
     }
-    if profilePreferredIP != "inherit" { map["profilePreferredIP"] = profilePreferredIP }
-    if let nodePreference { map["profilePreferredIP"] = nodePreference; map["preferredIP"] = nodePreference }
-    map["useDNSFromJSON"] = profileDNSMode != "default"
-    // A Custom DNS draft reaches the tunnel only while it is chosen.
-    if profileDNSMode == "custom", let customDNS { map["customDNS"] = customDNS }
+    if let ref = inboundCredentialRef { map["inboundCredentialRef"] = ref }
+    // Rust omits customDNS unless profileDNSMode == "custom"; TunnelRuntimeSettings decodes JSON text.
+    if projected["customDNS"] != nil, let customDNS { map["customDNS"] = customDNS }
     return try JSONDecoder().decode(TunnelRuntimeSettings.self, from: JSONSerialization.data(withJSONObject: map))
   }
 
   var compilerRuntime: [String: Any] {
-    var runtime: [String: Any] = ["fragmentationEnabled": fragmentationEnabled, "fragmentPackets": fragmentPackets,
-     "fragmentLength": fragmentLength, "fragmentInterval": fragmentInterval, "muxEnabled": muxEnabled,
-     "tlsFingerprint": tlsFingerprint ?? "server",
-     "preferredIp": preferredIP, "connectionIdleSeconds": idleTimeoutSeconds, "sniffingEnabled": sniffingEnabled,
-     "httpInboundEnabled": httpInboundEnabled, "httpPort": httpPort, "allowLan": allowLAN,
-     "useDnsFromJson": profileDNSMode != "default", "profileDnsMode": profileDNSMode,
-     "perAppMode": "off", "perAppProcesses": []]
-    if profileDNSMode == "custom", let custom = RoutingDomainDecoder.customDNSFields(customDNS) { runtime["customDns"] = custom }
+    guard let settings = try? portableSettingsPayload(),
+          let reply = try? Self.settingsPlan([
+            "op": "runtime", "platform": "ios", "settings": settings,
+          ]),
+          var runtime = reply["compilerRuntime"] as? [String: Any] else {
+      return [:]
+    }
+    runtime["perAppMode"] = "off"
+    runtime["perAppProcesses"] = []
     return runtime
   }
 

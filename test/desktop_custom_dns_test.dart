@@ -27,12 +27,44 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
-        if (op != 'customDns') return {};
-        checked.add(p['customDns']);
-        if (catalogMap(p['customDns'])['RemoteDNSIP'] == 'dns.example') {
-          throw PlatformException(code: 'invalid_routing');
+        if (op != 'settingsPlan') return {};
+        final settings = catalogMap(p['settings']);
+        if (p['op'] == 'runtime') {
+          final projected = copyCatalog(settings);
+          if (settings['profileDNSMode'] != 'custom') {
+            projected.remove('customDNS');
+          }
+          return {
+            'schemaVersion': 1,
+            'effectivePreferredIp': settings['preferredIP'] ?? 'ipv4',
+            'runtimeSettings': projected,
+            'compilerRuntime': <String, Object?>{},
+          };
         }
-        return {'schemaVersion': 1, 'customDns': p['customDns']};
+        if (settings['customDNS'] case final custom?) {
+          checked.add(custom);
+          if (catalogMap(custom)['RemoteDNSIP'] == 'dns.example') {
+            return {
+              'schemaVersion': 1,
+              'ok': false,
+              'error': 'invalid_settings',
+            };
+          }
+        }
+        if (!const {'inherit', 'default', 'routing', 'custom'}
+            .contains(settings['profileDNSMode'])) {
+          return {
+            'schemaVersion': 1,
+            'ok': false,
+            'error': 'invalid_settings',
+          };
+        }
+        return {
+          'schemaVersion': 1,
+          'ok': true,
+          'migratedMemoryLimit': false,
+          'normalized': settings,
+        };
       },
       domainIO: (_, _) async => {},
     );

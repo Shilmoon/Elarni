@@ -12,6 +12,7 @@ pub mod routing;
 pub mod routing_explain;
 mod rule_sets;
 pub mod server_location;
+pub mod settings;
 pub mod subscription;
 
 #[cfg(test)]
@@ -52,3 +53,6 @@ mod dns_legacy_tests;
 
 #[cfg(test)]
 mod dns_lookups_tests;
+
+#[cfg(test)]
+mod settings_tests;

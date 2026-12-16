@@ -329,14 +329,33 @@ object Settings {
         SettingField("probeExpectedStatus", tr(R.string.expected_http_status), 204, "Server tests"),
         SettingField("probeExpectedBody", tr(R.string.expected_response_body), "", "Server tests"),
     )
-    // The running core does not read these, so changing one keeps every connection.
-    private val preferenceKeys = setOf("theme", "accent", "sort", "favoritesFirst", "expiryReminders", "subscriptionAutoUpdateHours",
-        "onDemandEnabled", "disconnectOnSleep", "monitoringEnabled", "launchAtBoot", "logLevel", "updateFeedURL", "autoUpdate", "allowExternalControl",
-        "connectOnUntrustedWiFi", "trustedWiFiNetworks") + fields.filter { it.section == "Server tests" }.map { it.key }
-    fun runtime(value: JSONObject) = value.copy().apply {
-        preferenceKeys.forEach(::remove)
-        // A Custom DNS draft changes the tunnel only while it is chosen.
-        if (optString("profileDNSMode") != "custom") remove("customDNS")
+    /** Calls the shared Rust `"settingsPlan"` operation and enforces `schemaVersion == 1`. */
+    fun plan(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val reply = domain("settingsPlan", payload)
+        if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
+        return reply
+    }
+    fun portableDefaults(domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        plan(obj("op" to "defaults"), domain)
+    fun runtimePlan(value: JSONObject, nodeIpPreference: String? = null, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val request = obj("op" to "runtime", "platform" to "android", "settings" to value)
+        if (!nodeIpPreference.isNullOrEmpty()) request.put("nodeIpPreference", nodeIpPreference)
+        return plan(request, domain)
+    }
+    fun runtime(value: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        runtimePlan(value, domain = domain).getJSONObject("runtimeSettings")
+    fun validatePortable(value: JSONObject, hasCredentials: Boolean, initialLoad: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+        val reply = plan(obj("op" to "validate", "platform" to "android", "settings" to value,
+            "hasCredentials" to hasCredentials, "initialLoad" to initialLoad), domain)
+        if (reply.opt("ok") != true) {
+            val error = reply.string("error")
+            throw AppFailure(when (error) {
+                "inbound_credentials_required", "invalid_trusted_wifi" -> error
+                else -> "invalid_settings"
+            })
+        }
+        return reply.getJSONObject("normalized")
     }
     fun probeArgs(value: JSONObject, ids: List<String>) = obj("ids" to JSONArray(ids),
         "protocol" to value.string("probeMode", "proxy"), "timeout" to value.optInt("probeTimeout", 5),
@@ -360,56 +379,29 @@ object Settings {
         // The core still reads the flag; [DnsChoice] derives it from profileDNSMode.
         put("useDNSFromJSON", true)
     }
-    fun normalize(raw: JSONObject, credentials: JSONObject?): JSONObject {
+    fun normalize(raw: JSONObject, credentials: JSONObject?, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         val value = defaults().merge(raw)
-        if (value.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
-        // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
-        if (value.opt("probeMode") == "activeProxy") value.put("probeMode", "proxy")
+        val normalized = validatePortable(value, hasCredentials = credentials != null, domain = domain)
+        value.merge(normalized)
+        if (!normalized.has("customDNS")) value.remove("customDNS")
         fields.forEach { field ->
             val item = value.get(field.key)
             if (field.initial is Boolean && item !is Boolean || field.initial is Int && item !is Int ||
                 field.initial is String && item !is String || field.choices.isNotEmpty() && item !in field.choices) throw AppFailure("invalid_settings")
         }
-        DnsChoice.derive(value)
-        // Custom DNS is saved only as the tunnel reads it, so a refused draft leaves the working settings as they are.
-        when (val custom = value.opt("customDNS")) {
-            null, JSONObject.NULL -> value.remove("customDNS")
-            is JSONObject -> value.put("customDNS", runCatching { Native.domain("customDns", obj("customDns" to custom)).getJSONObject("customDns") }
-                .getOrElse { throw AppFailure("invalid_settings") })
-            else -> throw AppFailure("invalid_settings")
-        }
         fun range(key: String, lower: Int, upper: Int) {
             if (value.getInt(key) !in lower..upper) throw AppFailure("invalid_settings")
         }
-        range("socksPort", 1, 65535); range("httpPort", 1, 65535)
-        range("subscriptionAutoUpdateHours", 1, 168); range("idleTimeoutSeconds", 30, 3600)
-        range("tcpMaxConnections", 1, 4096); range("udpMaxConnections", 1, 4096)
         range("probeTimeout", 1, 15); range("probeExpectedStatus", 200, 299)
         val probeURL = value.getString("probeURL")
         val probeURI = runCatching { java.net.URI(probeURL) }.getOrNull()
         if (Catalog.safeURL(probeURL) == null || probeURL.toByteArray().size > 4096 || probeURL.any { it.code <= 32 || it.code == 127 } ||
             probeURI == null || probeURI.port != -1 && probeURI.port !in 1..65535 || value.getString("probeExpectedBody").toByteArray().size > 4096 ||
             value.getString("probeMethod") == "HEAD" && value.getString("probeExpectedBody").isNotEmpty()) throw AppFailure("invalid_settings")
-        if (value.getInt("socksPort") == value.getInt("httpPort") || (value.getInt("memoryLimitMB") != 0 && value.getInt("memoryLimitMB") !in 40..4096)) throw AppFailure("invalid_settings")
-        if (value.getBoolean("allowLAN") && !value.getBoolean("inboundAuthEnabled") || value.getBoolean("inboundAuthEnabled") && credentials == null) throw AppFailure("inbound_credentials_required")
-        fun validRange(text: String, min: Int, max: Int): Boolean {
-            if (!Regex("^[0-9]{1,5}(-[0-9]{1,5})?$").matches(text)) return false
-            val parts = text.split('-').map(String::toInt)
-            return parts.first() >= min && parts.first() <= parts.last() && parts.last() <= max
-        }
-        if (value.getString("fragmentPackets") != "tlshello" && !validRange(value.getString("fragmentPackets"), 1, 65535) ||
-            !validRange(value.getString("fragmentLength"), 1, 65535) || !validRange(value.getString("fragmentInterval"), 0, 1000)) throw AppFailure("invalid_settings")
         numericAddress(value.getString("bootstrapDNS"))
         value.getString("updateFeedURL").let { if (it.isNotEmpty() && !UpdateCheck.isHttps(it)) throw AppFailure("invalid_update_feed") }
-        // Up to 64 names of 1-32 bytes without control characters, as Wi-Fi allows.
-        val trusted = value.optJSONArray("trustedWiFiNetworks") ?: throw AppFailure("invalid_trusted_wifi")
-        if (trusted.length() > 64 || (0 until trusted.length()).any { index -> (trusted.get(index) as? String)
-                ?.let { it.isEmpty() || it.toByteArray().size > 32 || it.any { char -> char.code < 32 || char.code == 127 } } ?: true }) throw AppFailure("invalid_trusted_wifi")
         for (key in listOf("includedRoutes", "excludedRoutes")) {
-            val input = value.optJSONArray(key) ?: throw AppFailure("invalid_settings")
-            if ((0 until input.length()).any { input.get(it) !is String }) throw AppFailure("invalid_settings")
             val routes = value.strings(key)
-            if (routes.size > 64 || key == "includedRoutes" && routes.isEmpty()) throw AppFailure("invalid_settings")
             value.put(key, JSONArray(routes.map { Cidr.parse(it).toString() }.distinct()))
         }
         // The per-app part, with the code that says what is wrong with it.

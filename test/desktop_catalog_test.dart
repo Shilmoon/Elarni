@@ -2597,6 +2597,7 @@ void main() {
         return {};
       },
       platformIO: (_, _) async => {},
+      domainSync: settingsPlanDomain,
     );
     addTearDown(proxy.dispose);
     final base = await proxy.control.tunnelSettings();
@@ -2634,6 +2635,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        domainSync: settingsPlanDomain,
       );
       addTearDown(proxy.dispose);
       final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);

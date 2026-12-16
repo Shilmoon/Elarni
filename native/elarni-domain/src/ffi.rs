@@ -674,10 +674,70 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
+        "settingsPlan" => settings_plan(envelope.payload),
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
         ),
+    }
+}
+
+fn settings_plan(payload: Value) -> (ElarniStatus, Value) {
+    let invalid = || {
+        (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"error": "invalid settings plan payload"}),
+        )
+    };
+    let Some(obj) = payload.as_object() else {
+        return invalid();
+    };
+    let Some(op) = obj.get("op").and_then(Value::as_str) else {
+        return invalid();
+    };
+    match op {
+        "defaults" => {
+            if serde_json::from_value::<crate::settings::DefaultsRequest>(payload).is_err() {
+                return invalid();
+            }
+            (ELARNI_STATUS_OK, crate::settings::defaults())
+        }
+        "validate" => {
+            if !obj.get("platform").is_some_and(Value::is_string)
+                || !obj.get("settings").is_some_and(Value::is_object)
+                || !obj.get("hasCredentials").is_some_and(Value::is_boolean)
+                || !obj.get("initialLoad").is_none_or(Value::is_boolean)
+            {
+                return invalid();
+            }
+            let Ok(request) = serde_json::from_value::<crate::settings::ValidateRequest>(payload)
+            else {
+                return invalid();
+            };
+            match crate::settings::validate(&request) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+            }
+        }
+        "runtime" => {
+            if !obj.get("platform").is_some_and(Value::is_string)
+                || !obj.get("settings").is_some_and(Value::is_object)
+                || !obj
+                    .get("nodeIpPreference")
+                    .is_none_or(|value| value.is_null() || value.is_string())
+            {
+                return invalid();
+            }
+            let Ok(request) = serde_json::from_value::<crate::settings::RuntimeRequest>(payload)
+            else {
+                return invalid();
+            };
+            match crate::settings::runtime(&request) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+            }
+        }
+        _ => invalid(),
     }
 }
 

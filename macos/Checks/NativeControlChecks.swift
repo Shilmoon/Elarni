@@ -146,6 +146,56 @@ struct NativeControlChecks {
       }
     }
     print("PASS Custom DNS is kept as a draft and reaches the compiler only while chosen")
+    // Replay the shared settings_plan.json golden fixture against live Rust settingsPlan and AppTunnelSettings.
+    do {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
+      let fixtureData = try Data(contentsOf: fixtureURL)
+      guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+            fixture["schemaVersion"] as? Int == 1,
+            let cases = fixture["cases"] as? [[String: Any]], cases.count >= 50 else {
+        throw Failure(message: "settings_plan.json missing or invalid")
+      }
+      for entry in cases {
+        guard let name = entry["name"] as? String,
+              let payload = entry["payload"] as? [String: Any],
+              let expected = entry["response"] as? [String: Any] else {
+          throw Failure(message: "malformed case in settings_plan.json")
+        }
+        let actual = try AppTunnelSettings.settingsPlan(payload)
+        let actualBytes = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+        let expectedBytes = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+        guard actualBytes == expectedBytes else {
+          throw Failure(message: "settingsPlan mismatch for \(name)")
+        }
+      }
+      // macOS equal-port rule depends on httpInboundEnabled; credentials stay local; default DNS derives useDNSFromJSON false.
+      let equalOff = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": false], base: .defaults)
+      guard equalOff.socksPort == 10_890, equalOff.httpPort == 10_890 else { throw Failure(message: "macOS equal ports off failed") }
+      do {
+        _ = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": true], base: .defaults)
+        throw Failure(message: "macOS accepted equal ports with httpInboundEnabled true")
+      } catch RunnerTunnelError.invalidSettings {}
+      let defaultDNS = try AppTunnelSettings(arguments: ["profileDNSMode": "default"], base: .defaults)
+      guard !defaultDNS.useDNSFromJSON, defaultDNS.compilerRuntime["useDnsFromJson"] as? Bool == false else {
+        throw Failure(message: "macOS default DNS did not derive useDNSFromJSON false")
+      }
+      var withCreds = AppTunnelSettings.defaults
+      withCreds.inboundAuthEnabled = true; withCreds.allowLAN = true; withCreds.inboundCredentialRef = "inbound.1"
+      try withCreds.validate()
+      guard withCreds.connectionPlanMap["inboundCredentialRef"] as? String == "inbound.1" else {
+        throw Failure(message: "macOS lost local inboundCredentialRef in connectionPlanMap")
+      }
+      // Rust rejects credential keys if any caller attempts to send them.
+      let credStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "validate", "platform": "macos", "settings": ["inboundCredentialRef": "inbound.1"], "hasCredentials": true,
+      ])
+      guard credStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject inboundCredentialRef in settings")
+      }
+    }
+    print("PASS macOS settings_plan.json golden fixture replay and AppTunnelSettings parity")
     // Regression: non-byte-aligned CIDR prefixes (e.g. 172.16.0.0/12, fc00::/7) previously trapped
     // in masked() because `0xff << (8 - remaining)` overflowed UInt8.
     let maskedRoutes = try AppTunnelSettings(arguments: [
