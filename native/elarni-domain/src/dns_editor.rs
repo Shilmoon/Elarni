@@ -115,6 +115,8 @@ pub struct DnsComposeRequest {
     pub implicit_owner_id: Option<String>,
     pub unsupported: bool,
     pub custom_dns: bool,
+    pub preview_patch: bool,
+    pub deduplicate_system: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -227,7 +229,7 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
     let unsup = req.unsupported
         || (orig.get("DnsLookups").is_some_and(|v| !v.is_null()) && v1_lookups(orig).is_none());
 
-    let (mut issues, mut hosts_map) = (Vec::new(), None);
+    let (mut issues, mut hosts_map, mut normalized_system) = (Vec::new(), None, None);
     if unsup {
         push(&mut issues, "unsupportedDnsLookups", None, None);
     } else {
@@ -236,8 +238,9 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
             push(&mut issues, "customDnsListsForbidden", None, None);
         }
         if let Some(names) = &system {
-            check_system(names, &mut issues);
+            normalized_system = check_system(names, req.deduplicate_system, &mut issues);
         }
+        let effective_system = normalized_system.as_deref().or(system.as_deref());
         let raw_domains = placed
             .iter()
             .filter_map(|r| r.domains.as_ref())
@@ -248,7 +251,7 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
             .filter_map(|r| r.domains.as_ref())
             .map(|d| crate::routing::canonical_sites(d).len())
             .sum::<usize>()
-            + system.as_ref().map_or(0, Vec::len);
+            + effective_system.map_or(0, <[String]>::len);
         if raw_domains > MAX_ROUTING_TARGETS || dns_targets > MAX_ROUTING_TARGETS {
             push(&mut issues, "tooManyDnsTargets", None, None);
         }
@@ -270,96 +273,140 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
     }
 
     let ok = issues.is_empty();
-    let (mut set, mut rem) = (Map::new(), BTreeSet::new());
-    if ok {
-        rem.extend(LEGACY_ALIASES.into_iter().map(str::to_owned));
-        let legacy = system.is_none()
-            && placed.len() == 2
-            && placed[0].domains.is_none()
-            && placed[1]
-                .domains
-                .as_ref()
-                .map_or(ids.is_empty(), |_| placed[1].lists.len() == ids.len());
-        let (remote, domestic) = if legacy {
-            rem.insert("DnsLookups".into());
-            let omit = !ids.is_empty() && req.domestic_domains_absent;
-            let dom = placed[1]
-                .domains
-                .as_ref()
-                .filter(|d| !(d.is_empty() && omit));
-            if let Some(d) = dom {
-                set.insert("DomesticDNSDomains".into(), json!(d));
-            } else {
-                rem.insert("DomesticDNSDomains".into());
-            }
-            (&placed[0], &placed[1])
-        } else {
-            let mut rs = Vec::with_capacity(placed.len());
-            for r in &placed {
-                let mut o = json!({"Type": r.kind});
-                if r.kind.as_deref() == Some("DoH") && !r.url.is_empty() {
-                    o["Url"] = json!(r.url);
-                }
-                if !r.ip.is_empty() {
-                    o["IP"] = json!(r.ip);
-                }
-                if let Some(d) = &r.domains {
-                    o["Domains"] = json!(d);
-                }
-                if !r.lists.is_empty() {
-                    o["Lists"] = json!(r.lists);
-                }
-                rs.push(o);
-            }
-            let mut lookups = json!({"Version": DNS_LOOKUPS_VERSION, "Resolvers": rs});
-            if let Some(names) = &system {
-                lookups["SystemDomains"] = json!(names);
-            }
-            set.insert("DnsLookups".into(), lookups);
-            set.insert("DomesticDNSDomains".into(), json!([]));
-            let r = placed.iter().find(|r| r.domains.is_none());
-            let d = placed.iter().find(|r| !r.lists.is_empty());
-            (
-                r.unwrap_or(&placed[0]),
-                d.or(placed.get(1)).unwrap_or(&placed[0]),
-            )
-        };
-        for (role, row) in [("Remote", remote), ("Domestic", domestic)] {
-            if let Some(k) = &row.kind {
-                set.insert(format!("{role}DNSType"), json!(k));
-            }
-            for (suf, val) in [("DNSDomain", &row.url), ("DNSIP", &row.ip)] {
-                let key = format!("{role}{suf}");
-                if !val.is_empty() || orig.contains_key(&key) {
-                    set.insert(key, json!(val));
-                }
-            }
-        }
-        if let Some(map) = hosts_map
-            && (!map.is_empty() || orig.contains_key("DnsHosts"))
-        {
-            set.insert("DnsHosts".into(), Value::Object(map));
-        }
-        let flag = |v: bool| json!(if v { "true" } else { "false" });
-        if req.fake_dns.is_some() || orig.contains_key("FakeDns") {
-            rem.insert("FakeDns".into());
-        }
-        if let Some(v) = req.fake_dns {
-            set.insert("FakeDNS".into(), flag(v));
-        } else if (orig.contains_key("FakeDns") && !orig.contains_key("FakeDNS"))
-            || (req.custom_dns && fake_flag(orig).is_some())
-        {
-            set.insert("FakeDNS".into(), flag(fake_flag(orig).unwrap_or(false)));
-        }
-        if req.custom_dns {
-            set.retain(|k, _| CUSTOM_DNS_FIELDS.contains(&k.as_str()));
-        }
-    }
-    let remove: Vec<String> = rem.into_iter().collect();
-    Ok(json!({
+    let effective_system = normalized_system.as_deref().or(system.as_deref());
+    let (set, remove) = if ok {
+        build_patch(
+            orig,
+            &placed,
+            &ids,
+            effective_system,
+            hosts_map.take(),
+            req.domestic_domains_absent,
+            req.fake_dns,
+            req.custom_dns,
+        )
+    } else {
+        (Map::new(), Vec::new())
+    };
+    let mut response = json!({
         "schemaVersion": 1, "ok": ok, "issues": issues,
         "placedRows": placed, "set": set, "remove": remove,
-    }))
+    });
+    if !ok && req.preview_patch && !unsup && !placed.is_empty() {
+        let (preview_set, preview_remove) = build_patch(
+            orig,
+            &placed,
+            &ids,
+            effective_system,
+            hosts_map,
+            req.domestic_domains_absent,
+            req.fake_dns,
+            req.custom_dns,
+        );
+        response["previewSet"] = Value::Object(preview_set);
+        response["previewRemove"] = json!(preview_remove);
+    }
+    if let Some(normalized) = normalized_system {
+        response["normalizedSystem"] = json!(normalized);
+    }
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_patch(
+    orig: &Map<String, Value>,
+    placed: &[DraftRow],
+    ids: &[String],
+    system: Option<&[String]>,
+    hosts_map: Option<Map<String, Value>>,
+    domestic_domains_absent: bool,
+    fake_dns: Option<bool>,
+    custom_dns: bool,
+) -> (Map<String, Value>, Vec<String>) {
+    let (mut set, mut rem) = (Map::new(), BTreeSet::new());
+    rem.extend(LEGACY_ALIASES.into_iter().map(str::to_owned));
+    let legacy = system.is_none()
+        && placed.len() == 2
+        && placed[0].domains.is_none()
+        && placed[1]
+            .domains
+            .as_ref()
+            .map_or(ids.is_empty(), |_| placed[1].lists.len() == ids.len());
+    let (remote, domestic) = if legacy {
+        rem.insert("DnsLookups".into());
+        let omit = !ids.is_empty() && domestic_domains_absent;
+        let dom = placed[1]
+            .domains
+            .as_ref()
+            .filter(|d| !(d.is_empty() && omit));
+        if let Some(d) = dom {
+            set.insert("DomesticDNSDomains".into(), json!(d));
+        } else {
+            rem.insert("DomesticDNSDomains".into());
+        }
+        (&placed[0], &placed[1])
+    } else {
+        let mut rs = Vec::with_capacity(placed.len());
+        for r in placed {
+            let mut o = json!({"Type": r.kind});
+            if r.kind.as_deref() == Some("DoH") && !r.url.is_empty() {
+                o["Url"] = json!(r.url);
+            }
+            if !r.ip.is_empty() {
+                o["IP"] = json!(r.ip);
+            }
+            if let Some(d) = &r.domains {
+                o["Domains"] = json!(d);
+            }
+            if !r.lists.is_empty() {
+                o["Lists"] = json!(r.lists);
+            }
+            rs.push(o);
+        }
+        let mut lookups = json!({"Version": DNS_LOOKUPS_VERSION, "Resolvers": rs});
+        if let Some(names) = system {
+            lookups["SystemDomains"] = json!(names);
+        }
+        set.insert("DnsLookups".into(), lookups);
+        set.insert("DomesticDNSDomains".into(), json!([]));
+        let r = placed.iter().find(|r| r.domains.is_none());
+        let d = placed.iter().find(|r| !r.lists.is_empty());
+        (
+            r.unwrap_or(&placed[0]),
+            d.or(placed.get(1)).unwrap_or(&placed[0]),
+        )
+    };
+    for (role, row) in [("Remote", remote), ("Domestic", domestic)] {
+        if let Some(k) = &row.kind {
+            set.insert(format!("{role}DNSType"), json!(k));
+        }
+        for (suf, val) in [("DNSDomain", &row.url), ("DNSIP", &row.ip)] {
+            let key = format!("{role}{suf}");
+            if !val.is_empty() || orig.contains_key(&key) {
+                set.insert(key, json!(val));
+            }
+        }
+    }
+    if let Some(map) = hosts_map
+        && (!map.is_empty() || orig.contains_key("DnsHosts"))
+    {
+        set.insert("DnsHosts".into(), Value::Object(map));
+    }
+    let flag = |v: bool| json!(if v { "true" } else { "false" });
+    if fake_dns.is_some() || orig.contains_key("FakeDns") {
+        rem.insert("FakeDns".into());
+    }
+    if let Some(v) = fake_dns {
+        set.insert("FakeDNS".into(), flag(v));
+    } else if (orig.contains_key("FakeDns") && !orig.contains_key("FakeDNS"))
+        || (custom_dns && fake_flag(orig).is_some())
+    {
+        set.insert("FakeDNS".into(), flag(fake_flag(orig).unwrap_or(false)));
+    }
+    if custom_dns {
+        set.retain(|k, _| CUSTOM_DNS_FIELDS.contains(&k.as_str()));
+    }
+    (set, rem.into_iter().collect())
 }
 
 fn check_resolvers(rows: &[DraftRow], ids: &[String], custom: bool, out: &mut Vec<DnsIssue>) {
@@ -460,21 +507,37 @@ fn check_bootstrap_conflicts(
     }
 }
 
-fn check_system(names: &[String], out: &mut Vec<DnsIssue>) {
+fn check_system(names: &[String], dedup: bool, out: &mut Vec<DnsIssue>) -> Option<Vec<String>> {
     if names.is_empty() {
-        return push(out, "emptySystemNames", None, None);
+        push(out, "emptySystemNames", None, None);
+        return dedup.then(Vec::new);
     }
-    if names.len() > MAX_SYSTEM_DNS_NAMES {
+    if !dedup && names.len() > MAX_SYSTEM_DNS_NAMES {
         push(out, "tooManySystemNames", None, None);
     }
     let mut seen = HashSet::new();
+    let mut normalized = dedup.then(|| Vec::with_capacity(names.len()));
     for (i, n) in names.iter().enumerate() {
         match parse_dns_name(n) {
-            Some(p) if !seen.insert(p.key()) => push(out, "duplicateSystemName", Some(i), Some(n)),
-            Some(_) => {}
+            Some(p) if !seen.insert(p.key()) => {
+                if !dedup {
+                    push(out, "duplicateSystemName", Some(i), Some(n));
+                }
+            }
+            Some(_) => {
+                if let Some(list) = normalized.as_mut() {
+                    list.push(n.clone());
+                }
+            }
             None => push(out, "invalidSystemName", Some(i), Some(n)),
         }
     }
+    if let Some(list) = &normalized
+        && list.len() > MAX_SYSTEM_DNS_NAMES
+    {
+        push(out, "tooManySystemNames", None, None);
+    }
+    normalized
 }
 
 fn check_hosts(

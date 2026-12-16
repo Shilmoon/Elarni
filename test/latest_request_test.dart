@@ -123,6 +123,22 @@ final class _ControlledExplain implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _run('describe', rule, () => RuleMeaning(form: RuleMeaningForm.domain, domain: rule));
+
+  @override
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) => _run('dnsDraft', '${profile['Name'] ?? ''}', () => const DnsDraftData(
+    rows: [], placedRows: [], system: null, hosts: [], importedHosts: [],
+    fakeDns: false, domesticDomainsAbsent: false, implicitOwnerId: null, unsupported: false,
+  ));
+
+  @override
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input) => _run(
+    'dnsCompose',
+    '${input.rows.length}',
+    () => const DnsComposeData(ok: true, issues: [], placedRows: [], set: {}, remove: []),
+  );
 }
 
 void main() {

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:elarni/elarni_widgets.dart';
+import 'package:elarni/platform_services.dart' show PlatformException;
 import 'package:elarni/routing_explain.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -251,7 +252,7 @@ void main() {
     await tester.tap(find.text('Validate and save'));
     await tester.pumpAndSettle();
     final result = jsonDecode(saved!) as Map;
-    expect(result['RemoteDNSIP'], '');
+    expect(result.containsKey('RemoteDNSIP'), isFalse);
     expect(result['DomesticDNSIP'], '8.8.8.8');
     expect(result.containsKey('RemoteDns'), isFalse);
     expect(result.containsKey('DomesticDns'), isFalse);
@@ -962,6 +963,95 @@ void main() {
       await type(tester, 'routing-host-address:1', '192.0.2.10');
       final result = await save(tester, () => saved);
       expect(result['DnsHosts'], {'*.internal.lan': '192.0.2.11', 'db.internal.lan': '192.0.2.10'});
+    });
+
+    testWidgets('preview and Save reuse the cached dnsCompose result, Undo preserves stash/pending text, and native_unavailable stays open', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var failCompose = false;
+      final fake = StandaloneFakeRoutingExplain(
+        handler: (op, payload) {
+          if (op == 'dnsCompose' && failCompose) {
+            throw PlatformException(code: 'native_unavailable');
+          }
+          return editorDraftOverview(op, payload);
+        },
+      );
+      final explain = RoutingExplainClient(fake);
+      String? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RoutingEditor(
+              json: jsonEncode(profile()..['DomesticDNSDomains'] = ['domain:example.cn']),
+              explain: explain,
+              initialSection: 1,
+              overviewSettle: Duration.zero,
+              onSave: (content) async {
+                saved = content;
+                return true;
+              },
+              onClose: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Type pending text in row 1's site adder, stash row 1's sites by turning scope off,
+      // then toggle FakeDNS and undo FakeDNS: pending text and stash survive Undo reload.
+      await type(tester, 'routing-field:dns-add:1', 'pending.example');
+      await tapShown(
+        tester,
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-dns-explicit:1')),
+          matching: find.byType(ElarniSwitch),
+        ),
+      );
+      await tapShown(tester, find.byKey(const Key('routing-fake-dns')));
+      final undoFake = find.descendant(
+        of: find
+            .ancestor(
+              of: find.descendant(
+                of: find.byKey(const Key('routing-changes')),
+                matching: find.textContaining('Keep domain identity'),
+              ),
+              matching: find.byType(Row),
+            )
+            .first,
+        matching: find.byType(IconButton),
+      );
+      await tapShown(tester, undoFake);
+      await tapShown(
+        tester,
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-dns-explicit:1')),
+          matching: find.byType(ElarniSwitch),
+        ),
+      );
+      expect(find.byKey(const ValueKey('routing-dns-site:1:domain:example.cn')), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+        'pending.example',
+      );
+
+      // Save reuses the exact cached preview dnsCompose result (0 additional dnsCompose calls).
+      final composeCallsBeforeSave = fake.explainCalls.where((c) => c.operation == 'dnsCompose').length;
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(saved, isNotNull);
+      expect(fake.explainCalls.where((c) => c.operation == 'dnsCompose').length, composeCallsBeforeSave);
+
+      // On native_unavailable during Save (uncached edit), editor stays open with routingChangeFailed.
+      saved = null;
+      explain.clearCache();
+      failCompose = true;
+      await type(tester, 'routing-dns-ip:0', '9.9.9.9');
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(saved, isNull);
+      expect(find.text('Routing change failed. The last working profile was kept.'), findsOneWidget);
+      expect(find.byType(RoutingEditor), findsOneWidget);
     });
   });
 }

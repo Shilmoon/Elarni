@@ -645,3 +645,155 @@ fn dns_domain_ops_fixture_matches_the_library() {
         .replace("\r\n", "\n");
     assert_eq!(latest, expected);
 }
+
+#[test]
+fn dns_flutter_replay_fixture_matches_the_library() {
+    let path = fixture_path("dns_flutter_replay.json");
+    let committed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let handle = Handle::new();
+    let (mut seen, mut ops, mut lines) = (HashSet::new(), HashSet::new(), Vec::new());
+    for case in committed["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let op = case["operation"].as_str().unwrap();
+        assert!(seen.insert(name.to_owned()), "duplicate case: {name}");
+        assert!(
+            matches!(op, "dnsDraft" | "dnsCompose"),
+            "unexpected op: {op}"
+        );
+        ops.insert(op.to_owned());
+        let (st, actual) = handle.call(op, case["payload"].clone());
+        assert_eq!(st, ELARNI_STATUS_OK, "{name}: {actual}");
+        let rec =
+            json!({"name": name, "operation": op, "payload": case["payload"], "response": actual});
+        lines.push(format!("  {}", serde_json::to_string(&rec).unwrap()));
+    }
+    assert!(ops.contains("dnsDraft") && ops.contains("dnsCompose"));
+    let about = json!(committed["about"]);
+    let body = lines.join(",\n");
+    let expected = format!("{{\n \"about\": {about},\n \"cases\": [\n{body}\n ]\n}}\n");
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).unwrap();
+    }
+    let latest = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert_eq!(latest, expected);
+}
+
+#[test]
+fn preview_patch_and_deduplicate_system_opt_in_extensions() {
+    let h = Handle::new();
+    let call = |req| {
+        let (st, r) = h.call("dnsCompose", req);
+        assert_eq!(st, ELARNI_STATUS_OK);
+        r
+    };
+    let one = json!([{"id": "r0", "type": "DoU", "ip": "1.1.1.1"}]);
+
+    // 1. previewPatch on ok == true omits previewSet / previewRemove.
+    let r = call(json!({"original": {}, "rows": one, "previewPatch": true}));
+    assert_eq!(r["ok"], true);
+    assert!(
+        r.get("previewSet").is_none()
+            && r.get("previewRemove").is_none()
+            && r.get("normalizedSystem").is_none()
+    );
+
+    // 2. previewPatch on !ok keeps set/remove strictly empty and emits previewSet/previewRemove.
+    let r = call(json!({
+        "original": {"RemoteDNSType": "DoU", "RemoteDns": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "FakeDns": "false"},
+        "rows": [{"id": "r0", "type": "DoU", "ip": "1.1.1.1"}, {"id": "r1", "type": "DoU", "ip": "8.8.8.8"}, {"id": "r2", "type": "DoU", "ip": ""}],
+        "hosts": [{"host": " a.lan ", "address": " 192.0.2.1 "}],
+        "fakeDns": true,
+        "previewPatch": true
+    }));
+    assert_eq!(
+        (&r["ok"], &r["set"], &r["remove"]),
+        (&json!(false), &json!({}), &json!([]))
+    );
+    assert!(issue_codes(&r).contains("invalidResolverIp"));
+    assert_eq!(r["previewSet"]["DnsHosts"], json!({"a.lan": "192.0.2.1"}));
+    assert_eq!(r["previewSet"]["FakeDNS"], json!("true"));
+    assert_eq!(
+        r["previewSet"]["DnsLookups"]["Resolvers"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let prem = r["previewRemove"].as_array().unwrap();
+    assert!(prem.iter().any(|k| k == "RemoteDns") && prem.iter().any(|k| k == "FakeDns"));
+
+    // 3. previewPatch on unsupported v2 or empty resolvers omits previewSet / previewRemove.
+    for req in [
+        json!({"original": {"DnsLookups": {"Version": 2, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1"}]}}, "rows": one, "unsupported": true, "previewPatch": true}),
+        json!({"original": {}, "rows": [], "previewPatch": true}),
+    ] {
+        let r = call(req);
+        assert_eq!(
+            (&r["ok"], &r["set"], &r["remove"]),
+            (&json!(false), &json!({}), &json!([]))
+        );
+        assert!(r.get("previewSet").is_none() && r.get("previewRemove").is_none());
+    }
+
+    // 4. deduplicateSystem: false (default) reports duplicateSystemName and omits normalizedSystem.
+    let r =
+        call(json!({"original": {}, "rows": one, "system": ["*.internal.lan", "*.Internal.LAN."]}));
+    assert_eq!(r["ok"], false);
+    assert!(issue_codes(&r).contains("duplicateSystemName") && r.get("normalizedSystem").is_none());
+
+    // 5. deduplicateSystem: true keeps first spelling and writes deduplicated SystemDomains.
+    let r = call(json!({
+        "original": {}, "rows": one, "deduplicateSystem": true,
+        "system": ["*.internal.lan", "nas.home.arpa", "*.Internal.LAN.", "_srv.example", "пример.рф", "ПРИМЕР.РФ."]
+    }));
+    let want = json!([
+        "*.internal.lan",
+        "nas.home.arpa",
+        "_srv.example",
+        "пример.рф"
+    ]);
+    assert_eq!(
+        (&r["ok"], &r["issues"], &r["normalizedSystem"]),
+        (&json!(true), &json!([]), &want)
+    );
+    assert_eq!(r["set"]["DnsLookups"]["SystemDomains"], want);
+
+    // 6. deduplicateSystem: true rejects invalid names with value and empty list with emptySystemNames.
+    let r = call(json!({
+        "original": {}, "rows": one, "deduplicateSystem": true,
+        "system": ["one.lan", "a.*.lan", "two.lan", "tab\tname", "123.456", "bad!.lan", "a/b", "host:53", "a b.lan", "::1", "2001:db8::1"]
+    }));
+    assert_eq!(
+        (&r["ok"], &r["set"], &r["remove"]),
+        (&json!(false), &json!({}), &json!([]))
+    );
+    assert_eq!(
+        r["issues"][0],
+        json!({"code": "invalidSystemName", "rowIndex": 1, "value": "a.*.lan"})
+    );
+    assert_eq!(r["normalizedSystem"], json!(["one.lan", "two.lan"]));
+    let r = call(json!({"original": {}, "rows": one, "system": [], "deduplicateSystem": true}));
+    assert!(issue_codes(&r).contains("emptySystemNames") && r["normalizedSystem"] == json!([]));
+
+    // 7. deduplicateSystem: true enforces MAX_SYSTEM_DNS_NAMES post-dedup and still emits normalizedSystem on !ok rows.
+    let mut at_limit: Vec<String> = (0..1024).map(|i| format!("s{i}.lan")).collect();
+    at_limit.push("S0.LAN.".to_owned());
+    let r = call(
+        json!({"original": {}, "rows": [{"id": "r0", "type": "DoU", "ip": ""}], "system": at_limit, "deduplicateSystem": true}),
+    );
+    let codes = issue_codes(&r);
+    assert!(
+        codes.contains("invalidResolverIp")
+            && !codes.contains("tooManySystemNames")
+            && !codes.contains("duplicateSystemName")
+    );
+    assert_eq!(r["normalizedSystem"].as_array().unwrap().len(), 1024);
+
+    let over_limit: Vec<String> = (0..1025).map(|i| format!("s{i}.lan")).collect();
+    let r =
+        call(json!({"original": {}, "rows": one, "system": over_limit, "deduplicateSystem": true}));
+    assert_eq!(r["ok"], false);
+    assert!(issue_codes(&r).contains("tooManySystemNames"));
+}

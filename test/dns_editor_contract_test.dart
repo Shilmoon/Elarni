@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:elarni/elarni_widgets.dart' show ElarniSwitch, ElarniSwitchTile, SegmentSwitch;
-import 'package:elarni/routing_dns_lookups.dart';
 import 'package:elarni/routing_editor.dart' show RoutingEditor, customDnsFields;
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_rules_editor.dart' show RuleChip;
@@ -16,14 +15,6 @@ Map<String, dynamic> _clone(Map<String, dynamic> v) =>
     Map<String, dynamic>.from(jsonDecode(jsonEncode(v)) as Map);
 
 List<String> _strings(Object? v) => v is List ? [for (final s in v) '$s'] : <String>[];
-
-Map<String, Object?> _draftJson(List<DnsLookupRow> rows, List<String>? system, bool absent) => {
-  'rows': [
-    for (final r in rows) {'type': r.type, 'url': r.url, 'ip': r.ip, 'domains': r.domains, 'lists': r.lists},
-  ],
-  'system': system,
-  'domesticDomainsAbsent': absent,
-};
 
 String? _keyStr(Widget w) => w.key is ValueKey<String> ? (w.key! as ValueKey<String>).value : null;
 Finder _byKey(String p, [String s = '']) => find.byWidgetPredicate((w) => _keyStr(w)?.startsWith(p) == true && _keyStr(w)!.endsWith(s));
@@ -138,6 +129,7 @@ void _expectIssue(String issue) => expect(switch (issue) {
   'blankDohUrl' || 'invalidResolver' => find.textContaining('needs an HTTPS URL'),
   'blankDouIp' => find.textContaining('needs a resolver type and IP address'),
   'invalidHost' || 'duplicateHost' || 'emptyHostAddress' || 'invalidHostAddress' => find.text(l10n.dnsHostsInvalid),
+  'unsupportedVersion' => find.text(l10n.routingChangeFailed),
   _ => throw StateError('Unexpected rejected issue: $issue'),
 }, findsOneWidget);
 
@@ -219,36 +211,21 @@ Future<({String? saved, bool uiBlocked, Map<String, String> reverseIds})> _drive
   return (saved: readSaved(), uiBlocked: uiBlocked, reverseIds: reverseIds);
 }
 
-void _applyHelperEdit(DnsLookupsDraft draft, Map<String, dynamic> edit) {
-  switch (edit['op'] as String) {
-    case 'removeRow':
-      draft.rows.removeAt(edit['index'] as int);
-    case 'moveRow':
-      final i = edit['index'] as int, step = edit['step'] as int;
-      draft.rows.insert(i + step, draft.rows.removeAt(i));
-    default:
-      throw StateError('Unsupported helper op: ${edit['op']}');
-  }
-}
-
 void main() {
   final fixture = jsonDecode(File('native/elarni-domain/tests/fixtures/dns_editor.json').readAsStringSync())
       as Map<String, dynamic>;
 
   test('customDnsFields matches shared fixture', () => expect(customDnsFields, fixture['customDnsFields']));
 
-  group('dnsNameKey matches shared fixture', () {
-    for (final raw in fixture['nameChecks'] as List) {
-      final entry = raw as Map<String, dynamic>;
-      final input = entry['input'] as String;
-      test('nameCheck ${jsonEncode(input)}', () => expect(dnsNameKey(input), entry['key']));
-    }
-  });
-
+  // Helper-only cases and nameChecks are verified directly against Rust FFI in
+  // `native/elarni-domain/src/dns_editor_tests.rs` and `dns_lookups_tests.rs`.
+  // Here we drive every `mode == "editor"` case through the real `RoutingEditor`
+  // widget backed by Rust `dnsDraft` & `dnsCompose`.
   group('DNS editor contract replay (Dart)', () {
     for (final raw in fixture['cases'] as List) {
       final entry = raw as Map<String, dynamic>;
-      final name = entry['name'] as String, mode = entry['mode'] as String;
+      if (entry['mode'] != 'editor') continue;
+      final name = entry['name'] as String;
       final initial = Map<String, dynamic>.from(entry['initial'] as Map);
       final edits = [for (final op in entry['edits'] as List) Map<String, dynamic>.from(op as Map)];
       final div = (entry['divergences'] as Map?)?['dart'] as Map<String, dynamic>?;
@@ -258,27 +235,6 @@ void main() {
       testWidgets(name, (tester) async {
         if (div != null) expect((div['reason'] as String).trim(), isNotEmpty);
         final originalBefore = jsonEncode(initial);
-        if (mode == 'helper') {
-          final working = _clone(initial);
-          final draft = readDnsLookups(working);
-          for (final e in edits) {
-            _applyHelperEdit(draft, e);
-          }
-          if (expectedDraft != null) {
-            expect(_draftJson(placeDnsLookups(draft, dnsListIds(working)), draft.system, draft.domesticDomainsAbsent), expectedDraft);
-          }
-          if (expectedOutcome['ok'] == true) {
-            writeDnsLookups(working, draft);
-            expect(working, expectedOutcome['saved']);
-          } else {
-            final beforeWrite = jsonEncode(working);
-            final expectedMsg = expectedOutcome['issue'] == 'unsupportedVersion' ? 'Unsupported DNS lookups' : 'Missing DNS list owner';
-            expect(() => writeDnsLookups(working, draft), throwsA(isA<FormatException>().having((e) => e.message, 'message', expectedMsg)));
-            expect(jsonEncode(working), beforeWrite);
-            expect(jsonEncode(initial), originalBefore);
-          }
-          return;
-        }
 
         await tester.binding.setSurfaceSize(const Size(1100, 800));
         addTearDown(() => tester.binding.setSurfaceSize(null));

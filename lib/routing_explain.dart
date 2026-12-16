@@ -5,8 +5,16 @@ import 'dart:convert';
 import 'platform_services.dart' show PlatformException;
 import 'tunnel_channel.dart' show RoutingProfile;
 
-/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s five
-/// routing explanation operations (`native/elarni-domain/src/routing_explain.rs`).
+/// The most resolvers a profile lists (`MAX_DNS_LOOKUPS` in
+/// `native/elarni-domain/src/routing.rs`).
+const maxDnsLookups = 4;
+
+/// The most names the network's own resolver is asked for first
+/// (`MAX_SYSTEM_DNS_NAMES`).
+const maxSystemDnsNames = 1024;
+
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
+/// explanation and DNS editor operations (`routing_explain.rs`, `dns_editor.rs`).
 abstract interface class RoutingExplain {
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -34,6 +42,11 @@ abstract interface class RoutingExplain {
     String rule, [
     GeoFilePaths files = GeoFilePaths.none,
   ]);
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  });
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input);
 }
 
 Map<String, Object?> routingOverviewPayload({
@@ -62,6 +75,14 @@ Map<String, Object?> routingEntriesPayload(GeoFilePaths files, String rule, {int
 
 Map<String, Object?> routingDescribePayload(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
     {'rule': rule, 'files': files.toMap()};
+
+Map<String, Object?> dnsDraftPayload({
+  required Map<String, Object?> profile,
+  List<String>? managedListIds,
+}) => {
+  'profile': profile,
+  if (managedListIds != null) 'managedListIds': managedListIds,
+};
 
 /// Where the selected server's traffic goes Direct (`directSources` in
 /// `native/elarni-domain/src/direct_sources.rs`), in the domain's order.
@@ -612,6 +633,176 @@ final class RuleMeaning extends _Value {
   ];
 }
 
+/// One ordered resolver row in a `dnsDraft` / `dnsCompose` exchange (`DraftRow`).
+final class DnsDraftRow extends _Value {
+  const DnsDraftRow({
+    required this.id, this.type, this.url = '', this.ip = '', this.domains, this.lists = const [],
+  });
+  factory DnsDraftRow.fromMap(Map<String, Object?> m) => DnsDraftRow(
+    id: m.str('id'), type: m.strOrNull('type'), url: m.str('url'), ip: m.str('ip'),
+    domains: m['domains'] == null ? null : m.strs('domains'), lists: m.strs('lists'),
+  );
+  final String id, url, ip;
+  final String? type;
+  final List<String>? domains;
+  final List<String> lists;
+  bool get general => domains == null;
+  Map<String, Object?> toMap() => {
+    if (id.isNotEmpty) 'id': id,
+    if (type != null) 'type': type,
+    if (url.isNotEmpty) 'url': url,
+    if (ip.isNotEmpty) 'ip': ip,
+    if (domains != null) 'domains': domains,
+    if (lists.isNotEmpty) 'lists': lists,
+  };
+  @override
+  List<Object?> get _props => [id, type, url, ip, domains, lists];
+}
+
+/// One fixed host entry in a `dnsDraft` / `dnsCompose` exchange (`DnsHostEntry`).
+final class DnsHostRow extends _Value {
+  const DnsHostRow({required this.host, required this.address});
+  factory DnsHostRow.fromMap(Map<String, Object?> m) =>
+      DnsHostRow(host: m.str('host'), address: m.str('address'));
+  final String host, address;
+  Map<String, Object?> toMap() => {'host': host, 'address': address};
+  @override
+  List<Object?> get _props => [host, address];
+}
+
+/// `dnsDraft` response (`native/elarni-domain/src/dns_editor.rs`).
+final class DnsDraftData extends _Value {
+  const DnsDraftData({
+    required this.rows, required this.placedRows, required this.system, required this.hosts,
+    required this.importedHosts, required this.fakeDns, required this.domesticDomainsAbsent,
+    required this.implicitOwnerId, required this.unsupported,
+  });
+  factory DnsDraftData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('DnsDraftData');
+    return DnsDraftData(
+      rows: [for (final item in m.objs('rows')) DnsDraftRow.fromMap(item)],
+      placedRows: [for (final item in m.objs('placedRows')) DnsDraftRow.fromMap(item)],
+      system: m['system'] == null ? null : m.strs('system'),
+      hosts: [for (final item in m.objs('hosts')) DnsHostRow.fromMap(item)],
+      importedHosts: m.strs('importedHosts'),
+      fakeDns: m.flag('fakeDns'),
+      domesticDomainsAbsent: m.flag('domesticDomainsAbsent'),
+      implicitOwnerId: m.strOrNull('implicitOwnerId'),
+      unsupported: m.flag('unsupported'),
+    );
+  }
+  final List<DnsDraftRow> rows, placedRows;
+  final List<String>? system;
+  final List<DnsHostRow> hosts;
+  final List<String> importedHosts;
+  final bool fakeDns, domesticDomainsAbsent, unsupported;
+  final String? implicitOwnerId;
+  @override
+  List<Object?> get _props => [
+    rows, placedRows, system, hosts, importedHosts,
+    fakeDns, domesticDomainsAbsent, implicitOwnerId, unsupported,
+  ];
+}
+
+/// One validation issue returned by `dnsCompose` (`DnsIssue`).
+final class DnsComposeIssue extends _Value {
+  const DnsComposeIssue({required this.code, this.rowIndex, this.value});
+  factory DnsComposeIssue.fromMap(Map<String, Object?> m) => DnsComposeIssue(
+    code: m.str('code'), rowIndex: m.intOrNull('rowIndex'), value: m.strOrNull('value'),
+  );
+  final String code;
+  final int? rowIndex;
+  final String? value;
+  @override
+  List<Object?> get _props => [code, rowIndex, value];
+}
+
+/// `dnsCompose` request payload (`DnsComposeRequest`).
+final class DnsComposeInput extends _Value {
+  const DnsComposeInput({
+    required this.original, required this.rows, this.system, this.hosts, this.importedHosts,
+    this.fakeDns, this.managedListIds, this.domesticDomainsAbsent = false,
+    this.implicitOwnerId, this.unsupported = false, this.customDns = false,
+    this.previewPatch = false, this.deduplicateSystem = false,
+  });
+  final Map<String, Object?> original;
+  final List<DnsDraftRow> rows;
+  final List<String>? system, importedHosts, managedListIds;
+  final List<DnsHostRow>? hosts;
+  final bool? fakeDns;
+  final String? implicitOwnerId;
+  final bool domesticDomainsAbsent, unsupported, customDns, previewPatch, deduplicateSystem;
+  Map<String, Object?> toMap() => {
+    'original': original,
+    'rows': [for (final row in rows) row.toMap()],
+    if (system != null) 'system': system,
+    if (hosts != null) 'hosts': [for (final host in hosts!) host.toMap()],
+    if (importedHosts != null) 'importedHosts': importedHosts,
+    if (fakeDns != null) 'fakeDns': fakeDns,
+    if (managedListIds != null) 'managedListIds': managedListIds,
+    if (domesticDomainsAbsent) 'domesticDomainsAbsent': true,
+    if (implicitOwnerId != null) 'implicitOwnerId': implicitOwnerId,
+    if (unsupported) 'unsupported': true,
+    if (customDns) 'customDns': true,
+    if (previewPatch) 'previewPatch': true,
+    if (deduplicateSystem) 'deduplicateSystem': true,
+  };
+  @override
+  List<Object?> get _props => [
+    original, rows, system, hosts, importedHosts, fakeDns, managedListIds,
+    domesticDomainsAbsent, implicitOwnerId, unsupported, customDns, previewPatch, deduplicateSystem,
+  ];
+}
+
+/// `dnsCompose` response (`native/elarni-domain/src/dns_editor.rs`).
+final class DnsComposeData extends _Value {
+  const DnsComposeData({
+    required this.ok, required this.issues, required this.placedRows, required this.set,
+    required this.remove, this.previewSet = const {}, this.previewRemove = const [],
+    this.normalizedSystem,
+  });
+  factory DnsComposeData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('DnsComposeData');
+    return DnsComposeData(
+      ok: m.flag('ok'),
+      issues: [for (final item in m.objs('issues')) DnsComposeIssue.fromMap(item)],
+      placedRows: [for (final item in m.objs('placedRows')) DnsDraftRow.fromMap(item)],
+      set: _deepMap(m.obj('set'), 'set'),
+      remove: m.strs('remove'),
+      previewSet: m['previewSet'] == null ? const {} : _deepMap(m.obj('previewSet'), 'previewSet'),
+      previewRemove: m['previewRemove'] == null ? const [] : m.strs('previewRemove'),
+      normalizedSystem: m['normalizedSystem'] == null ? null : m.strs('normalizedSystem'),
+    );
+  }
+  final bool ok;
+  final List<DnsComposeIssue> issues;
+  final List<DnsDraftRow> placedRows;
+  final Map<String, Object?> set, previewSet;
+  final List<String> remove, previewRemove;
+  final List<String>? normalizedSystem;
+  @override
+  List<Object?> get _props => [
+    ok, issues, placedRows, set, remove, previewSet, previewRemove, normalizedSystem,
+  ];
+}
+
+/// Applies a canonical `dnsCompose` patch onto [profile], removing keys in
+/// [remove], deep-cloning values in [set], and leaving unrelated provider keys
+/// (and already-equal entries' key order) untouched.
+void applyDnsPatch(
+  Map<String, dynamic> profile,
+  Map<String, Object?> set,
+  List<String> remove,
+) {
+  for (final key in remove) {
+    profile.remove(key);
+  }
+  for (final MapEntry(:key, :value) in set.entries) {
+    if (profile.containsKey(key) && _eq(profile[key], value)) continue;
+    profile[key] = _cloneJson(value);
+  }
+}
+
 sealed class _CachedExplain {
   const _CachedExplain();
 }
@@ -683,6 +874,17 @@ final class RoutingExplainClient implements RoutingExplain {
   RuleMeaning? peekDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _peek<RuleMeaning>('routingDescribe', routingDescribePayload(rule, files));
 
+  DnsDraftData? peekDnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) => _peek<DnsDraftData>(
+    'dnsDraft',
+    dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+  );
+
+  DnsComposeData? peekDnsCompose(DnsComposeInput input) =>
+      _peek<DnsComposeData>('dnsCompose', input.toMap());
+
   @override
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -721,6 +923,23 @@ final class RoutingExplainClient implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _request('routingDescribe', routingDescribePayload(rule, files), () => _backend.routingDescribe(rule, files));
+
+  @override
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) => _request(
+    'dnsDraft',
+    dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+    () => _backend.dnsDraft(profile: profile, managedListIds: managedListIds),
+  );
+
+  @override
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input) => _request(
+    'dnsCompose',
+    input.toMap(),
+    () => _backend.dnsCompose(input),
+  );
 
   static String _cacheKey(String op, Map<String, Object?> payload) => jsonEncode([op, payload]);
 
@@ -850,6 +1069,32 @@ DnsType _dnsType(Object? value) => switch (value) {
   _ => throw FormatException('Invalid dnsType: $value'),
 };
 
+Map<String, Object?> _deepMap(Map<String, Object?> map, String label) => {
+  for (final MapEntry(:key, :value) in map.entries) key: _deepJson(value, '$label.$key'),
+};
+
+Object? _deepJson(Object? value, String label) => switch (value) {
+  final Map map => <String, Object?>{
+    for (final MapEntry(:key, :value) in map.entries)
+      key is String
+          ? key
+          : throw FormatException('Expected string key in $label.'): _deepJson(
+        value,
+        '$label.$key',
+      ),
+  },
+  final List list => [for (final item in list) _deepJson(item, '$label[]')],
+  _ => value,
+};
+
+Object? _cloneJson(Object? value) => switch (value) {
+  final Map map => <String, dynamic>{
+    for (final MapEntry(:key, :value) in map.entries) '$key': _cloneJson(value),
+  },
+  final List list => [for (final item in list) _cloneJson(item)],
+  _ => value,
+};
+
 bool _eq(Object? a, Object? b) {
   if (identical(a, b)) return true;
   if (a is List && b is List) {
@@ -859,8 +1104,20 @@ bool _eq(Object? a, Object? b) {
     }
     return true;
   }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final MapEntry(:key, :value) in a.entries) {
+      if (!b.containsKey(key) || !_eq(value, b[key])) return false;
+    }
+    return true;
+  }
   return a == b;
 }
 
-int _hash(Object? value) =>
-    value is List ? Object.hashAll([for (final item in value) _hash(item)]) : value.hashCode;
+int _hash(Object? value) => switch (value) {
+  final List list => Object.hashAll([for (final item in list) _hash(item)]),
+  final Map map => Object.hashAllUnordered([
+    for (final MapEntry(:key, :value) in map.entries) Object.hash(key, _hash(value)),
+  ]),
+  _ => value.hashCode,
+};
