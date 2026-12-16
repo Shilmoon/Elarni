@@ -3303,4 +3303,87 @@ fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
     assert_eq!(body["dimension"], "reachablePolicyGroups");
     assert_eq!(body["actual"], 5);
     assert_eq!(body["allowed"], 4);
+
+    // 4. FFI pinning: transitive freedom -> dialerProxy -> client yields requiresDefaultProxy: true,
+    // while unchained freedom yields requiresDefaultProxy: false.
+    let v2_proxy_only = json!({
+        "version": 2,
+        "rules": [],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    });
+    let chain_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {
+                "outbounds": [
+                    {
+                        "tag": "f0",
+                        "protocol": "freedom",
+                        "settings": {},
+                        "streamSettings": {"sockopt": {"dialerProxy": "proxy"}}
+                    },
+                    primary_node
+                ]
+            },
+            "routesV2": v2_proxy_only,
+            "socksPort": 1080
+        }
+    });
+    let (st, rep) = handle.request(chain_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK);
+    assert_eq!(rep.unwrap()["policyManifest"]["requiresDefaultProxy"], true);
+
+    let unchained_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {
+                "outbounds": [
+                    {"tag": "f0", "protocol": "freedom", "settings": {}},
+                    primary_node
+                ]
+            },
+            "routesV2": v2_proxy_only,
+            "socksPort": 1080
+        }
+    });
+    let (st, rep) = handle.request(unchained_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK);
+    assert_eq!(
+        rep.unwrap()["policyManifest"]["requiresDefaultProxy"],
+        false
+    );
+
+    // 5. FFI pinning: provider dns.hosts with σ.test + ς.test or non-ASCII-folds-to-ASCII keys
+    // fails closed so FFI never emits JSON that Go's strict decoder rejects.
+    for bad_hosts in [
+        json!({"σ.test": "1.1.1.1", "ς.test": "2.2.2.2"}),
+        json!({"ſ.test": "1.1.1.1"}),
+        json!({"K.test": "1.1.1.1"}),
+        json!({"İ.test": "1.1.1.1"}),
+    ] {
+        let bad_hosts_req = json!({
+            "schemaVersion": 1,
+            "operation": "compileProfile",
+            "payload": {
+                "policyVersion": 1,
+                "profile": {
+                    "outbounds": [primary_node],
+                    "dns": {"hosts": bad_hosts}
+                },
+                "routesV2": v2_proxy_only,
+                "socksPort": 1080
+            }
+        });
+        let (st, rep) = handle.request(bad_hosts_req.to_string().as_bytes());
+        assert!(matches!(
+            st,
+            ELARNI_STATUS_INVALID_ARGUMENT | ELARNI_STATUS_COMPILE_ERROR
+        ));
+        assert_eq!(rep.unwrap()["code"], "policy_invalid");
+    }
 }

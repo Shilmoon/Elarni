@@ -10117,7 +10117,7 @@ mod policy_group_manifest_tests {
         DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, FailoverCandidate,
         FailoverServer, PacketBackend, PolicyGroupRuntime, PolicyRoutingRuntime,
         PolicyServerTarget, PreferredIp, ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy,
-        RouteModelV2, RuntimeOptions,
+        RouteModel, RouteModelV2, RuntimeOptions,
     };
     use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
     use crate::policy_budget::BudgetDimension;
@@ -10125,7 +10125,9 @@ mod policy_group_manifest_tests {
         PolicyBudgetReport, PolicyGroupManifest, PolicyManifest, PolicyMemberManifest,
         PolicyOwnerManifest, PolicyRuleManifest,
     };
-    use crate::profile::{compile_profile_v2, compile_profile_v2_with_retained, prepare_config};
+    use crate::profile::{
+        compile_profile, compile_profile_v2, compile_profile_v2_with_retained, prepare_config,
+    };
 
     fn vless(tag: &str, host: &str, uuid: &str) -> Value {
         json!({
@@ -11277,5 +11279,346 @@ mod policy_group_manifest_tests {
             .expect("standalone manifest valid");
         assert_eq!(compiled.budget.policy_groups, 1);
         assert_eq!(compiled.budget.policy_servers, 1);
+    }
+
+    #[test]
+    fn requires_default_proxy_follows_transitive_outbound_chains() {
+        let client_p = vless(
+            "p",
+            "chain-client.test",
+            "00000000-0000-4000-8000-0000000000aa",
+        );
+        let v2_proxy_fallback = routes(vec![], Some(RouteAction::Proxy));
+        let runtime = rt(DeviceClass::Ios, Some(1), vec![], vec![]);
+
+        // 1. Direct dialerProxy edge: freedom -> p (client) => requiresDefaultProxy == true.
+        let dialer_profile = json!({
+            "outbounds": [
+                {
+                    "tag": "f0",
+                    "protocol": "freedom",
+                    "settings": {},
+                    "streamSettings": {"sockopt": {"dialerProxy": "p"}}
+                },
+                client_p.clone()
+            ]
+        });
+        let compiled = compile_profile_v2(
+            dialer_profile,
+            &v2_proxy_fallback,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("freedom -> dialerProxy -> client");
+        let manifest = compiled.policy_manifest.as_ref().unwrap();
+        manifest
+            .validate_against_config(&compiled.config)
+            .expect("valid manifest");
+        assert!(manifest.requires_default_proxy);
+
+        // 2. Multi-hop chain: freedom -> freedom -> client => requiresDefaultProxy == true.
+        let multi_hop = json!({
+            "outbounds": [
+                {
+                    "tag": "f0",
+                    "protocol": "freedom",
+                    "settings": {},
+                    "streamSettings": {"sockopt": {"dialerProxy": "f1"}}
+                },
+                {
+                    "tag": "f1",
+                    "protocol": "freedom",
+                    "settings": {},
+                    "streamSettings": {"sockopt": {"dialerProxy": "p"}}
+                },
+                client_p.clone()
+            ]
+        });
+        let compiled_multi = compile_profile_v2(
+            multi_hop,
+            &v2_proxy_fallback,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("multi-hop chain");
+        assert!(
+            compiled_multi
+                .policy_manifest
+                .unwrap()
+                .requires_default_proxy
+        );
+
+        // 3. Legacy proxySettings.tag migrated to dialerProxy => requiresDefaultProxy == true.
+        let proxy_settings_chain = json!({
+            "outbounds": [
+                {
+                    "tag": "f0",
+                    "protocol": "freedom",
+                    "settings": {},
+                    "proxySettings": {"tag": "p"}
+                },
+                client_p.clone()
+            ]
+        });
+        let compiled_ps = compile_profile_v2(
+            proxy_settings_chain,
+            &v2_proxy_fallback,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("proxySettings.tag chain");
+        assert!(compiled_ps.policy_manifest.unwrap().requires_default_proxy);
+
+        // 4. xhttpSettings.downloadSettings.sockopt.dialerProxy => requiresDefaultProxy == true.
+        let xhttp_dl_chain = json!({
+            "outbounds": [
+                {
+                    "tag": "f0",
+                    "protocol": "freedom",
+                    "settings": {},
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "xhttpSettings": {
+                            "downloadSettings": {
+                                "sockopt": {"dialerProxy": "p"}
+                            }
+                        }
+                    }
+                },
+                client_p.clone()
+            ]
+        });
+        let compiled_dl = compile_profile_v2(
+            xhttp_dl_chain,
+            &v2_proxy_fallback,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("xhttp downloadSettings chain");
+        assert!(compiled_dl.policy_manifest.unwrap().requires_default_proxy);
+
+        // 5. provider_rules balancer -> freedom -> dialerProxy -> client => requiresDefaultProxy == true.
+        let balancer_chain = json!({
+            "outbounds": [
+                {"tag": "direct-first", "protocol": "freedom", "settings": {}},
+                {
+                    "tag": "hop",
+                    "protocol": "freedom",
+                    "settings": {},
+                    "streamSettings": {"sockopt": {"dialerProxy": "p"}}
+                },
+                client_p.clone()
+            ],
+            "routing": {
+                "balancers": [{"tag": "prov-bal", "selector": ["hop"]}],
+                "rules": [{
+                    "type": "field",
+                    "domain": ["full:via-bal.test"],
+                    "balancerTag": "prov-bal"
+                }]
+            }
+        });
+        let compiled_bal = compile_profile_v2(
+            balancer_chain,
+            &v2_proxy_fallback,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("balancer transitive chain");
+        assert!(compiled_bal.policy_manifest.unwrap().requires_default_proxy);
+
+        // 6. Unchained freedom (even with an unreferenced client outbound) => requiresDefaultProxy == false.
+        let unchained = json!({
+            "outbounds": [
+                {"tag": "direct-first", "protocol": "freedom", "settings": {}},
+                client_p
+            ]
+        });
+        let compiled_unchained = compile_profile_v2(
+            unchained,
+            &v2_proxy_fallback,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("unchained freedom");
+        assert!(
+            !compiled_unchained
+                .policy_manifest
+                .unwrap()
+                .requires_default_proxy
+        );
+    }
+
+    #[test]
+    fn legacy_v1_preserves_balancer_tag_length_and_policy_prefix_while_v2_enforces_rules() {
+        let primary = vless("p", "v1compat.test", "00000000-0000-4000-8000-0000000000bb");
+        let long_tag = "b".repeat(257);
+        let profile_long = json!({
+            "outbounds": [primary.clone()],
+            "routing": {
+                "balancers": [{"tag": long_tag, "selector": ["p"]}],
+                "rules": [{
+                    "type": "field",
+                    "domain": ["full:long.test"],
+                    "balancerTag": long_tag
+                }]
+            }
+        });
+        let v1_routes = RouteModel {
+            rules: vec![],
+            dns_servers: vec!["1.1.1.1".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Proxy),
+            domain_strategy: None,
+            dns_policy: None,
+            fake_dns: false,
+        };
+        let v2_routes = routes(vec![], Some(RouteAction::Proxy));
+
+        // v1 (no routesV2): 257-byte balancer tag still compiles cleanly.
+        let v1_long = compile_profile(
+            profile_long.clone(),
+            Some(&v1_routes),
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .expect("v1 preserves 257-byte balancer tag");
+        let v1_long_cfg: Value = serde_json::from_slice(&v1_long.config).unwrap();
+        assert_eq!(v1_long_cfg["routing"]["balancers"][0]["tag"], long_tag);
+
+        // v2 (routesV2 present): 257-byte balancer tag is rejected.
+        assert_eq!(
+            compile_profile_v2(
+                profile_long,
+                &v2_routes,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+                None,
+            )
+            .err(),
+            Some(CompileError::InvalidRoute)
+        );
+
+        // Provider balancer named `elarni-policy-provider` + mixed-case `ELARNI-POLICY-rule` ruleTag:
+        let profile_policy_named = json!({
+            "outbounds": [primary],
+            "routing": {
+                "balancers": [{"tag": "elarni-policy-provider", "selector": ["p"]}],
+                "rules": [{
+                    "type": "field",
+                    "ruleTag": "ELARNI-POLICY-rule",
+                    "domain": ["full:prov.test"],
+                    "balancerTag": "elarni-policy-provider"
+                }]
+            }
+        });
+        // v1 leaves provider balancer tag and mixed-case ruleTag unchanged.
+        let v1_named = compile_profile(
+            profile_policy_named.clone(),
+            Some(&v1_routes),
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .expect("v1 keeps provider balancer & mixed-case ruleTag unchanged");
+        let v1_named_cfg: Value = serde_json::from_slice(&v1_named.config).unwrap();
+        assert_eq!(
+            v1_named_cfg["routing"]["balancers"][0]["tag"],
+            "elarni-policy-provider"
+        );
+        let v1_rule = v1_named_cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["domain"] == json!(["full:prov.test"]))
+            .unwrap();
+        assert_eq!(v1_rule["balancerTag"], "elarni-policy-provider");
+        assert_eq!(v1_rule["ruleTag"], "ELARNI-POLICY-rule");
+
+        // v2 renames both into the provider-* namespace and passes manifest validation.
+        let v2_named = compile_profile_v2(
+            profile_policy_named,
+            &v2_routes,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &RuntimeOptions::default(),
+            None,
+        )
+        .expect("v2 isolates provider elarni-policy-* balancer & mixed-case ruleTag");
+        v2_named
+            .policy_manifest
+            .as_ref()
+            .unwrap()
+            .validate_against_config(&v2_named.config)
+            .expect("v2 manifest valid");
+        let v2_named_cfg: Value = serde_json::from_slice(&v2_named.config).unwrap();
+        assert_eq!(
+            v2_named_cfg["routing"]["balancers"][0]["tag"],
+            "provider-elarni-policy-provider"
+        );
+        let v2_rule = v2_named_cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["domain"] == json!(["full:prov.test"]))
+            .unwrap();
+        assert_eq!(v2_rule["balancerTag"], "provider-elarni-policy-provider");
+        assert_eq!(v2_rule["ruleTag"], "provider-ELARNI-POLICY-rule");
+    }
+
+    #[test]
+    fn compile_profile_v2_rejects_go_ambiguous_or_duplicate_folded_dns_host_keys() {
+        let primary = vless("p", "hosts.test", "00000000-0000-4000-8000-0000000000cc");
+        let v2 = routes(vec![], Some(RouteAction::Proxy));
+        for bad_hosts in [
+            json!({"σ.test": "1.1.1.1", "ς.test": "2.2.2.2"}),
+            json!({"ſ.test": "1.1.1.1"}),
+            json!({"K.test": "1.1.1.1"}),
+            json!({"İ.test": "1.1.1.1"}),
+        ] {
+            let profile = json!({
+                "outbounds": [primary.clone()],
+                "dns": {"hosts": bad_hosts}
+            });
+            assert!(
+                compile_profile_v2(
+                    profile,
+                    &v2,
+                    1080,
+                    PacketBackend::NativeTun2Proxy,
+                    1500,
+                    &RuntimeOptions::default(),
+                    None,
+                )
+                .is_err(),
+                "expected compile_profile_v2 to fail closed on {bad_hosts}"
+            );
+        }
     }
 }

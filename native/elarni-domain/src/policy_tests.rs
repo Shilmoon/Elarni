@@ -10388,4 +10388,132 @@ mod pr09_policy_manifest_tests {
         assert!(!dbg.contains("aaaa1111bbbb2222"));
         assert!(!dbg.contains(&base_manifest.config_digest));
     }
+
+    #[test]
+    fn fold_key_matches_go_json_key_and_rejects_ambiguous_or_duplicate_folded_keys() {
+        use crate::policy_manifest::fold_key;
+
+        // Cross-language fixture matching Go `share.jsonKey` (`unicode.SimpleFold` orbit minimum
+        // followed by `strings.ToLower`) across multi-element Unicode case-fold orbits.
+        let go_json_key_vectors: &[(&str, &str)] = &[
+            ("Σ.test", "σ.test"),
+            ("σ.test", "σ.test"),
+            ("ς.test", "σ.test"),
+            ("Μ", "µ"),
+            ("μ", "µ"),
+            ("µ", "µ"),
+            ("Β", "β"),
+            ("β", "β"),
+            ("ϐ", "β"),
+            ("Ε", "ε"),
+            ("ε", "ε"),
+            ("ϵ", "ε"),
+            ("Θ", "θ"),
+            ("θ", "θ"),
+            ("ϑ", "θ"),
+            ("Κ", "κ"),
+            ("κ", "κ"),
+            ("ϰ", "κ"),
+            ("Π", "π"),
+            ("π", "π"),
+            ("ϖ", "π"),
+            ("Ρ", "ρ"),
+            ("ρ", "ρ"),
+            ("ϱ", "ρ"),
+            ("Φ", "φ"),
+            ("φ", "φ"),
+            ("ϕ", "φ"),
+            ("Ṡ", "ṡ"),
+            ("ṡ", "ṡ"),
+            ("ẛ", "ṡ"),
+            ("ſ", "s"),
+            ("K", "k"),
+            ("İ", "i"),
+            ("Ι", "\u{0345}"),
+            ("ι", "\u{0345}"),
+            ("ι", "\u{0345}"),
+            ("ᲀ", "в"),
+            ("ᲁ", "д"),
+            ("ᲂ", "о"),
+            ("ᲃ", "с"),
+            ("ᲄ", "т"),
+            ("ᲅ", "т"),
+            ("ᲆ", "ъ"),
+            ("ᲇ", "ѣ"),
+            ("ΐ", "ΐ"),
+            ("ΰ", "ΰ"),
+            ("Ꙋ", "ᲈ"),
+            ("ꙋ", "ᲈ"),
+            ("ﬆ", "ﬅ"),
+        ];
+        for &(input, expected) in go_json_key_vectors {
+            assert_eq!(
+                fold_key(input),
+                expected,
+                "fold_key({input:?}) drifted from Go share.jsonKey"
+            );
+        }
+
+        let base_cfg = json!({
+            "elarniPolicy": {"version": 1, "revision": 5, "blockTag": "elarni-policy-block"},
+            "outbounds": [
+                {"tag": "proxy", "protocol": "vless", "settings": {}},
+                {"tag": "elarni-policy-block", "protocol": "blackhole", "settings": {}}
+            ],
+            "dns": {"hosts": {}},
+            "routing": {"balancers": [], "rules": []}
+        });
+        let validate = |cfg: &Value| {
+            let bytes = serde_json::to_vec(cfg).unwrap();
+            let manifest = PolicyManifest {
+                version: 1,
+                revision: 5,
+                config_digest: crate::catalog::sha256_hex(&bytes),
+                block_tag: "elarni-policy-block".into(),
+                requires_default_proxy: true,
+                required_rule_sets: vec![],
+                groups: vec![],
+                rules: vec![],
+                owners: vec![],
+            };
+            manifest.validate_against_config(&bytes)
+        };
+        assert!(validate(&base_cfg).is_ok());
+
+        // Multi-element simple case-fold duplicates in dns.hosts (`σ.test` + `ς.test`, `β` + `ϐ`, `μ` + `µ`)
+        for (k1, k2) in [
+            ("σ.test", "ς.test"),
+            ("β.test", "ϐ.test"),
+            ("μ.test", "µ.test"),
+        ] {
+            let mut dup_cfg = base_cfg.clone();
+            dup_cfg["dns"]["hosts"] = json!({k1: "1.1.1.1", k2: "2.2.2.2"});
+            assert_eq!(
+                validate(&dup_cfg),
+                Err(PolicyManifestError::InvalidJson),
+                "expected duplicate folded keys ({k1}, {k2}) to be rejected"
+            );
+        }
+
+        // Standalone non-ASCII keys folding to ASCII (`ſ`, `K`, `İ`) rejected matching Go strict decoder
+        for bad_key in ["ſ.test", "K.test", "İ.test"] {
+            let mut non_ascii_cfg = base_cfg.clone();
+            non_ascii_cfg["dns"]["hosts"] = json!({bad_key: "1.1.1.1"});
+            assert_eq!(
+                validate(&non_ascii_cfg),
+                Err(PolicyManifestError::InvalidJson),
+                "expected non-ASCII-folds-to-ASCII key {bad_key:?} to be rejected"
+            );
+        }
+
+        // PolicyManifest JSON decoder also rejects non-ASCII-folds-to-ASCII keys (`verſion`)
+        let bad_manifest_json = format!(
+            r#"{{"verſion":1,"revision":0,"configDigest":"{}","blockTag":"elarni-policy-block","requiresDefaultProxy":false,"groups":[],"rules":[],"owners":[]}}"#,
+            "0".repeat(64)
+        );
+        assert_eq!(
+            PolicyManifest::from_json_bytes(bad_manifest_json.as_bytes()),
+            Err(PolicyManifestError::InvalidJson)
+        );
+    }
 }

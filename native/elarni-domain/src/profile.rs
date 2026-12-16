@@ -1629,7 +1629,9 @@ fn compile_tunnel_internal(
             let tag = balancer["tag"]
                 .as_str()
                 .filter(|tag| {
-                    !tag.is_empty() && tag.len() <= 256 && !tag.chars().any(char::is_control)
+                    !tag.is_empty()
+                        && (routes_v2.is_none()
+                            || (tag.len() <= 256 && !tag.chars().any(char::is_control)))
                 })
                 .ok_or(CompileError::InvalidRoute)?;
             if !original_balancer_tags.insert(tag.to_owned()) {
@@ -1645,9 +1647,10 @@ fn compile_tunnel_internal(
         }
     }
     final_balancer_tags.extend(original_balancer_tags.iter().cloned());
-    if let Some(balancers) = routing_object
-        .get_mut("balancers")
-        .filter(|value| !value.is_null())
+    if routes_v2.is_some()
+        && let Some(balancers) = routing_object
+            .get_mut("balancers")
+            .filter(|value| !value.is_null())
     {
         for balancer in balancers.as_array_mut().ok_or(CompileError::InvalidRoute)? {
             let tag = balancer["tag"].as_str().unwrap().to_owned();
@@ -1689,7 +1692,8 @@ fn compile_tunnel_internal(
         // bypass default-owned Recovery rewrites.
         if let Some(tag) = rule.get("ruleTag").and_then(Value::as_str).filter(|tag| {
             tag.starts_with(crate::compiler::PER_APP_RULE_PREFIX)
-                || crate::policy_manifest::has_policy_prefix_fold(tag)
+                || tag.starts_with(crate::outbound_registry::POLICY_RULE_PREFIX)
+                || (routes_v2.is_some() && crate::policy_manifest::has_policy_prefix_fold(tag))
         }) {
             let mut renamed = format!("provider-{tag}");
             while !rule_tags.insert(renamed.clone()) {
@@ -1759,7 +1763,7 @@ fn compile_tunnel_internal(
             let selectors = balancer["selector"]
                 .as_array()
                 .ok_or(CompileError::InvalidRoute)?;
-            if selectors.iter().any(|selector| !selector.is_string()) {
+            if routes_v2.is_some() && selectors.iter().any(|selector| !selector.is_string()) {
                 return Err(CompileError::InvalidRoute);
             }
             let members: Vec<&String> = tags
@@ -1916,54 +1920,11 @@ fn compile_tunnel_internal(
         for bal_tag in &final_balancer_tags {
             registry.namespace_mut().add_occupied(bal_tag.clone());
         }
-        let provider_graph_has_client = {
-            let provider_client_tags: BTreeSet<&str> = outbounds[..provider_outbound_count]
-                .iter()
-                .filter(|ob| ob["protocol"].as_str().is_some_and(is_client_protocol))
-                .filter_map(|ob| ob["tag"].as_str())
-                .collect();
-            if outbounds[0]["protocol"]
-                .as_str()
-                .is_some_and(is_client_protocol)
-            {
-                true
-            } else if provider_client_tags.is_empty() {
-                false
-            } else {
-                let client_balancers: BTreeSet<&str> = routing_object
-                    .get("balancers")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|bal| {
-                        bal.get("fallbackTag")
-                            .and_then(Value::as_str)
-                            .is_some_and(|tag| provider_client_tags.contains(tag))
-                            || bal
-                                .get("selector")
-                                .and_then(Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str)
-                                .any(|sel| {
-                                    provider_client_tags
-                                        .iter()
-                                        .any(|tag| selector_matches(tag, sel))
-                                })
-                    })
-                    .filter_map(|bal| bal["tag"].as_str())
-                    .collect();
-                provider_rules.iter().any(|rule| {
-                    rule.get("outboundTag")
-                        .and_then(Value::as_str)
-                        .is_some_and(|tag| provider_client_tags.contains(tag))
-                        || rule
-                            .get("balancerTag")
-                            .and_then(Value::as_str)
-                            .is_some_and(|tag| client_balancers.contains(tag))
-                })
-            }
-        };
+        let provider_graph_has_client = provider_graph_has_client(
+            &outbounds[..provider_outbound_count],
+            routing_object.get("balancers").and_then(Value::as_array),
+            &provider_rules,
+        );
         let direct_tag = format!("{prefix}direct");
         let block_tag = format!("{prefix}block");
         let finalized_tunnel_hosts = owned["dns"]["hosts"].clone();
@@ -2475,6 +2436,68 @@ fn migrate_udp_hop(outbound: &mut serde_json::Map<String, Value>) {
     udp.as_array_mut()
         .unwrap()
         .push(json!({"type": "udphop", "settings": settings}));
+}
+
+fn provider_graph_has_client(
+    provider_outbounds: &[Value],
+    balancers: Option<&Vec<Value>>,
+    provider_rules: &[Value],
+) -> bool {
+    let by_tag: BTreeMap<&str, &Value> = provider_outbounds
+        .iter()
+        .filter_map(|ob| ob["tag"].as_str().map(|tag| (tag, ob)))
+        .collect();
+    let balancers_by_tag: BTreeMap<&str, &Value> = balancers
+        .into_iter()
+        .flatten()
+        .filter_map(|bal| bal["tag"].as_str().map(|tag| (tag, bal)))
+        .collect();
+
+    let mut stack: Vec<&str> = Vec::new();
+    if let Some(first_tag) = provider_outbounds.first().and_then(|ob| ob["tag"].as_str()) {
+        stack.push(first_tag);
+    }
+    for rule in provider_rules {
+        if let Some(tag) = nonempty_tag(rule.get("outboundTag")) {
+            stack.push(tag);
+        }
+        if let Some(bal_tag) = nonempty_tag(rule.get("balancerTag"))
+            && let Some(bal) = balancers_by_tag.get(bal_tag)
+        {
+            if let Some(fallback) = nonempty_tag(bal.get("fallbackTag")) {
+                stack.push(fallback);
+            }
+            if let Some(selectors) = bal.get("selector").and_then(Value::as_array) {
+                for sel in selectors.iter().filter_map(Value::as_str) {
+                    for &tag in by_tag.keys() {
+                        if selector_matches(tag, sel) {
+                            stack.push(tag);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    while let Some(tag) = stack.pop() {
+        if !visited.insert(tag) {
+            continue;
+        }
+        let Some(ob) = by_tag.get(tag) else {
+            continue;
+        };
+        if ob["protocol"].as_str().is_some_and(is_client_protocol) {
+            return true;
+        }
+        for dep in outbound_dependencies(ob) {
+            stack.push(dep);
+        }
+        if let Some(dep) = nonempty_tag(ob.pointer("/proxySettings/tag")) {
+            stack.push(dep);
+        }
+    }
+    false
 }
 
 fn validate_dependencies(outbounds: &[Value], tags: &BTreeSet<String>) -> Result<(), CompileError> {

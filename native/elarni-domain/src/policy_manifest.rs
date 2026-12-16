@@ -427,7 +427,7 @@ impl PolicyManifest {
         // Reject duplicate keys anywhere in the JSON document first.
         let unique: UniqueJsonValue =
             serde_json::from_slice(raw).map_err(|_| PolicyManifestError::InvalidJson)?;
-        if !unique.0.is_object() {
+        if !unique.0.is_object() || has_duplicate_folded_keys(&unique.0) {
             return Err(PolicyManifestError::InvalidJson);
         }
         if let Some(ver) = unique
@@ -721,11 +721,45 @@ struct CompiledGraph<'a> {
     start_member: String,
 }
 
-fn fold_key(key: &str) -> String {
-    key.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == '\u{17F}' { 's' } else { c })
-        .collect()
+/// Folds a JSON object key identically to Go's `share.jsonKey`
+/// (`unicode.SimpleFold` orbit minimum followed by `strings.ToLower`).
+pub(crate) fn fold_key(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        let mapped = match c {
+            '\u{0130}' => Some('i'),
+            '\u{017F}' => Some('s'),
+            '\u{0399}' | '\u{03B9}' | '\u{1FBE}' => Some('\u{0345}'),
+            '\u{039C}' | '\u{03BC}' => Some('\u{00B5}'),
+            '\u{03C2}' => Some('\u{03C3}'),
+            '\u{03D0}' => Some('\u{03B2}'),
+            '\u{03D1}' => Some('\u{03B8}'),
+            '\u{03D5}' => Some('\u{03C6}'),
+            '\u{03D6}' => Some('\u{03C0}'),
+            '\u{03F0}' => Some('\u{03BA}'),
+            '\u{03F1}' => Some('\u{03C1}'),
+            '\u{03F5}' => Some('\u{03B5}'),
+            '\u{1C80}' => Some('\u{0432}'),
+            '\u{1C81}' => Some('\u{0434}'),
+            '\u{1C82}' => Some('\u{043E}'),
+            '\u{1C83}' => Some('\u{0441}'),
+            '\u{1C84}' | '\u{1C85}' => Some('\u{0442}'),
+            '\u{1C86}' => Some('\u{044A}'),
+            '\u{1C87}' => Some('\u{0463}'),
+            '\u{1E9B}' => Some('\u{1E61}'),
+            '\u{1FD3}' => Some('\u{0390}'),
+            '\u{1FE3}' => Some('\u{03B0}'),
+            '\u{A64A}' | '\u{A64B}' => Some('\u{1C88}'),
+            '\u{FB06}' => Some('\u{FB05}'),
+            _ => None,
+        };
+        if let Some(ch) = mapped {
+            out.push(ch);
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
 }
 
 fn has_duplicate_folded_keys(value: &Value) -> bool {
@@ -735,7 +769,8 @@ fn has_duplicate_folded_keys(value: &Value) -> bool {
             Value::Object(map) => {
                 let mut seen = BTreeSet::new();
                 for (key, child) in map {
-                    if !seen.insert(fold_key(key)) {
+                    let folded = fold_key(key);
+                    if (!key.is_ascii() && folded.is_ascii()) || !seen.insert(folded) {
                         return true;
                     }
                     stack.push(child);
