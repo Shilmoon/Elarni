@@ -262,6 +262,34 @@ final class DesktopCatalog {
   CatalogMap sharingEligibility(CatalogMap payload) =>
       domain('sharingEligibility', payload);
 
+  CatalogMap _catalogBackup(CatalogMap payload) {
+    final reply = domain('catalogBackup', payload);
+    if (reply['schemaVersion'] is! int || reply['schemaVersion'] != 1 || reply['ok'] is! bool) {
+      throw desktopError('invalid_backup');
+    }
+    return reply;
+  }
+
+  static List<String> _backupStrings(CatalogMap map, String key) {
+    final v = map[key];
+    if (v is! List || v.any((e) => e is! String)) throw desktopError('invalid_backup');
+    return List<String>.from(v);
+  }
+
+  static Map<String, String> _backupStringMap(CatalogMap map, String key) {
+    final v = map[key];
+    if (v is! Map || v.entries.any((e) => e.key is! String || e.value is! String)) {
+      throw desktopError('invalid_backup');
+    }
+    return Map<String, String>.from(v);
+  }
+
+  static String? _backupOptString(CatalogMap map, String key) {
+    final v = map[key];
+    if (v != null && v is! String) throw desktopError('invalid_backup');
+    return v as String?;
+  }
+
   /// The backup [document], without the subscriptions a backup may not hold,
   /// which [excluded] names with the reason: their provider forbids sharing
   /// (`sharing_disabled`), or they were downloaded and never refreshed, so
@@ -270,96 +298,78 @@ final class DesktopCatalog {
   /// profiles, not the assignments or the selection that point at them. When
   /// that leaves nothing to save, the first refusal stands.
   ({CatalogMap document, List<CatalogMap> excluded}) backup() {
-    final eligibility = sharingEligibility({
-      'action': 'backup',
-      'sources': [for (final source in sources) sharingSourceSummary(source)],
-      'routeProviderIds': [
-        for (final route in routes) route['providerSubscriptionId'] as String?,
+    final reply = _catalogBackup({
+      'op': 'exportPlan',
+      'subscriptions': [
+        for (final source in sources)
+          () {
+            final meta = catalogMap(source['metadata'] ?? const {});
+            final shown = catalogList(source['nodes']);
+            final hidden = catalogList(source['hiddenNodes'] ?? const []);
+            return <String, Object?>{
+              'id': source['id']! as String,
+              'name': source['name'] as String? ?? '',
+              'isLocal': source['url'] == null,
+              'hideUrl': meta['hideURL'] is bool ? meta['hideURL'] : null,
+              'hasHiddenLocalNode': shown.any((n) => n['hideURL'] == true) || hidden.any((n) => n['hideURL'] == true),
+              'shownNodeIds': [for (final n in shown) n['id']! as String],
+            };
+          }(),
       ],
+      'routes': [
+        for (final r in routes)
+          {'id': r['id']! as String, 'providerSubscriptionId': r['providerSubscriptionId'] as String?},
+      ],
+      'assignments': {for (final e in assignments.entries) if (e.value is String) e.key: e.value},
+      'selectedNodeId': selected,
     });
-    if (eligibility['allowed'] != true) {
-      throw desktopError(eligibility['reason']! as String);
+    if (reply['ok'] != true) {
+      final err = _backupOptString(reply, 'error');
+      throw desktopError(err != null && err.isNotEmpty ? err : 'invalid_backup');
     }
-    final includedIds = {
-      for (final id in eligibility['includedIds'] as List? ?? const [])
-        if (id is String) id,
-    };
-    final excludedItems = catalogList(eligibility['excluded']);
-    final left = {for (final item in excludedItems) item['id']};
-    final excluded = <CatalogMap>[
-      for (final item in excludedItems)
-        {'name': item['name'], 'reason': item['reason']},
-    ];
-    final included = [
-      for (final source in sources)
-        if (includedIds.contains(source['id'])) source,
-    ];
-    final kept = [
-      for (final route in routes)
-        if (!left.contains(route['providerSubscriptionId'])) route,
-    ];
-    final keptRoutes = {for (final route in kept) route['id']};
+    final rawExcluded = reply['excluded'];
+    if (rawExcluded is! List) throw desktopError('invalid_backup');
+    final excluded = <CatalogMap>[];
+    for (final item in rawExcluded) {
+      if (item is! Map || item['id'] is! String || item['name'] is! String || item['reason'] is! String) {
+        throw desktopError('invalid_backup');
+      }
+      excluded.add({'name': item['name'], 'reason': item['reason']});
+    }
+    final sourcesById = {for (final s in sources) s['id']! as String: s};
+    final routesById = {for (final r in routes) r['id']! as String: r};
+    final included = [for (final id in _backupStrings(reply, 'includedSourceIds')) if (sourcesById[id] case final s?) s];
+    final kept = [for (final id in _backupStrings(reply, 'keptRouteIds')) if (routesById[id] case final r?) r];
+    final keptAssignments = _backupStringMap(reply, 'keptAssignments');
+    final keptSelected = _backupOptString(reply, 'selectedNodeId');
     final document = {
       'version': 1,
-      if (included.any(
-        (source) =>
-            catalogList(source['nodes']).any((node) => node['id'] == selected),
-      ))
-        'selectedNodeId': selected,
+      if (keptSelected != null) 'selectedNodeId': keptSelected,
       'subscriptions': [
         for (final source in included)
           {
-            for (final key in [
-              'id',
-              'name',
-              'url',
-              'shareLink',
-              'fallbackHosts',
-              'fetchOptions',
-              'manualRouting',
-            ])
+            for (final key in ['id', 'name', 'url', 'shareLink', 'fallbackHosts', 'fetchOptions', 'manualRouting'])
               if (source[key] != null) key: source[key],
-            'nodes': [
-              for (final node in catalogList(source['nodes'])) backupNode(node),
-            ],
-            'hiddenNodes': [
-              for (final node in catalogList(source['hiddenNodes'] ?? []))
-                backupNode(node),
-            ],
+            'nodes': [for (final node in catalogList(source['nodes'])) backupNode(node)],
+            'hiddenNodes': [for (final node in catalogList(source['hiddenNodes'] ?? [])) backupNode(node)],
           },
       ],
       'routes': [
         for (final route in kept)
           {
-            for (final key in [
-              'id',
-              'profile',
-              'enabled',
-              'edited',
-              'providerSubscriptionId',
-            ])
+            for (final key in ['id', 'profile', 'enabled', 'edited', 'providerSubscriptionId'])
               if (route[key] != null) key: route[key],
-            if (route['providerSubscriptionId'] != null)
-              'providerProfile': route['original'],
+            if (route['providerSubscriptionId'] != null) 'providerProfile': route['original'],
           },
       ],
-      'assignments': {
-        for (final MapEntry(:key, :value) in assignments.entries)
-          if (!left.contains(key) && keptRoutes.contains(value)) key: value,
-      },
+      'assignments': <String, Object?>{...keptAssignments},
     };
     return (document: document, excluded: excluded);
   }
 
   // A renamed server carries the provider's name beside the user's.
   static CatalogMap backupNode(CatalogMap node) => {
-    for (final key in [
-      'id',
-      'format',
-      'config',
-      'groupOverrides',
-      'ipPreference',
-    ])
+    for (final key in ['id', 'format', 'config', 'groupOverrides', 'ipPreference'])
       if (node[key] != null) key: node[key],
     'name': node['manualName'] ?? node['name'],
     if (node['manualName'] != null) 'providerName': node['name'],
@@ -367,73 +377,131 @@ final class DesktopCatalog {
   };
 
   void restoreBackup(CatalogMap backup) {
-    final sourceIDs = <String, String>{},
-        nodeIDs = <String, String>{},
-        routeIDs = <String, String>{};
-    // A per-app target can name a server of this catalog that the backup
-    // holds under another ID; its configuration finds it again below.
     final previous = [
-      for (final source in sources) ...[
-        ...catalogList(source['nodes']),
-        ...catalogList(source['hiddenNodes'] ?? []),
-      ],
+      for (final s in sources) ...[...catalogList(s['nodes']), ...catalogList(s['hiddenNodes'] ?? [])],
     ];
+    final rawSources = catalogList(backup['subscriptions']), rawRoutes = catalogList(backup['routes']);
+    final rawAssignments = catalogMap(backup['assignments'] ?? const {});
+    if (rawAssignments.values.any((v) => v is! String) || (backup['selectedNodeId'] != null && backup['selectedNodeId'] is! String)) {
+      throw desktopError('invalid_backup');
+    }
+    final settings = catalogMap(data['settings'] ?? const {});
+    final rawTargets = settings['perAppTargets'] is Map
+        ? {for (final e in (settings['perAppTargets']! as Map).entries) if (e.key is String && e.value is String) e.key as String: e.value as String}
+        : null;
+    final perAppProcesses = settings['perAppProcesses'] is List
+        ? [for (final item in settings['perAppProcesses']! as List) if (item is String) item]
+        : null;
+    final referenced = <String>{
+      if (rawTargets != null)
+        for (final v in rawTargets.values) if (v.startsWith('node:') && v.length > 5) v.substring(5),
+    };
+    final shownBackupXray = <String>{
+      for (final s in rawSources)
+        for (final n in catalogList(s['nodes'])) if (n['format'] == 'xrayProfile' && n['id'] is String) n['id']! as String,
+    };
+    String? nodeIdentity(CatalogMap node) {
+      if (node['format'] != 'xrayProfile') return null;
+      try {
+        return domain('catalogIdentity', catalogMap(node['config']))['identity'] as String?;
+      } on PlatformException {
+        return null;
+      }
+    }
+
+    final prevIdentities = <String, String?>{};
+    final unresolved = referenced.difference(shownBackupXray);
+    if (unresolved.isNotEmpty) {
+      for (final n in previous) {
+        final id = n['id'];
+        if (id is String && unresolved.contains(id) && !prevIdentities.containsKey(id)) {
+          prevIdentities[id] = nodeIdentity(n);
+        }
+      }
+    }
+    final needBackupIdentities = prevIdentities.values.any((v) => v != null && v.isNotEmpty);
+    final plan = _catalogBackup({
+      'op': 'restorePlan',
+      'subscriptions': [
+        for (final s in rawSources)
+          {
+            'id': s['id']! as String,
+            'isLocal': s['url'] == null,
+            'manualRouting': s['manualRouting'] == true,
+            'nodes': [
+              for (final n in catalogList(s['nodes']))
+                {'id': n['id']! as String, 'format': n['format']! as String, 'identity': needBackupIdentities ? nodeIdentity(n) : null},
+            ],
+            'hiddenNodes': [
+              for (final n in catalogList(s['hiddenNodes'] ?? const []))
+                {'id': n['id']! as String, 'format': n['format']! as String, 'identity': null},
+            ],
+          },
+      ],
+      'routes': [for (final r in rawRoutes) {'id': r['id']! as String, 'providerSubscriptionId': r['providerSubscriptionId'] as String?}],
+      'assignments': Map<String, String>.from(rawAssignments),
+      'selectedNodeId': backup['selectedNodeId'] as String?,
+      'hostIds': {
+        'sourceIds': [for (final _ in rawSources) desktopID()],
+        'nodeIds': [for (final s in rawSources) for (final _ in [...catalogList(s['nodes']), ...catalogList(s['hiddenNodes'] ?? const [])]) desktopID()],
+        'routeIds': [for (final _ in rawRoutes) desktopID()],
+      },
+      'previousNodes': [
+        for (final n in previous)
+          if (n['id'] is String &&
+              unresolved.contains(n['id']) &&
+              const {'xrayProfile', 'telegram'}.contains(n['format']))
+            {'id': n['id']! as String, 'format': n['format']! as String, 'identity': prevIdentities[n['id']! as String]},
+      ],
+      if (rawTargets != null) 'perAppTargets': rawTargets,
+      if (perAppProcesses != null) 'perAppProcesses': perAppProcesses,
+    });
+    if (plan['ok'] != true) {
+      final err = _backupOptString(plan, 'error');
+      throw desktopError(err != null && err.isNotEmpty ? err : 'invalid_backup');
+    }
+    final sourceIDs = _backupStringMap(plan, 'sourceIdMap');
+    final allNodeIDs = _backupStringMap(plan, 'allNodeIdMap');
+    final routeIDs = _backupStringMap(plan, 'routeIdMap');
+    final routeProviderMap = _backupStringMap(plan, 'routeProviderMap');
+    final plannedAssignments = _backupStringMap(plan, 'assignments');
+    final manualSources = _backupStrings(plan, 'manualRoutingSourceIds').toSet();
+    final plannedSelected = _backupOptString(plan, 'selectedNodeId');
+    final remappedTargets = _backupStringMap(plan, 'remappedPerAppTargets');
+
     data['subscriptions'] = <Object?>[];
     data['profiles'] = <Object?>[];
     data['assignments'] = <String, Object?>{};
     data['selectedNodeId'] = null;
-    for (final source in catalogList(backup['subscriptions'])) {
-      final id = sourceIDs[source['id']! as String] = desktopID();
-      // Hidden servers restore with the rest, then leave the list below.
-      final shownCount = catalogList(source['nodes']).length;
+    for (final source in rawSources) {
+      final id = sourceIDs[source['id']! as String]!;
       final hiddenCount = catalogList(source['hiddenNodes'] ?? []).length;
-      final rawNodes = [
-        ...catalogList(source['nodes']),
-        ...catalogList(source['hiddenNodes'] ?? []),
-      ];
-      final nodes = rawNodes.isEmpty
-          ? <CatalogMap>[]
-          : freshNodes({'profiles': rawNodes});
+      final rawNodes = [...catalogList(source['nodes']), ...catalogList(source['hiddenNodes'] ?? [])];
+      final nodes = rawNodes.isEmpty ? <CatalogMap>[] : freshNodes({'profiles': rawNodes});
       for (var index = 0; index < nodes.length; index++) {
         final raw = rawNodes[index], node = nodes[index];
-        if (index < shownCount) {
-          nodeIDs[raw['id']! as String] = node['id']! as String;
-        }
         node
+          ..['id'] = allNodeIDs[raw['id']! as String]!
           ..remove('providerName')
           ..['favorite'] = raw['favorite'] == true;
         if (raw['providerName'] case final String provider) {
-          node
-            ..['manualName'] = raw['name']
-            ..['name'] = provider;
+          node..['manualName'] = raw['name']..['name'] = provider;
         }
       }
       final local = source['url'] == null;
       putSource({
         ...source,
-        'id': id,
-        'manualName': source['name'],
-        'nodes': nodes,
-        'hiddenNodes': <Object?>[],
-        'format': 'source',
+        'id': id, 'manualName': source['name'], if (manualSources.contains(id)) 'manualRouting': true,
+        'nodes': nodes, 'hiddenNodes': <Object?>[], 'format': 'source',
         'status': local ? 'ready' : 'needsApproval',
         'metadata': local ? {'hideURL': false} : <String, Object?>{},
-        'approvedChain': <String>[],
-        'links': {if (!local) 'source': source['url']},
+        'approvedChain': <String>[], 'links': {if (!local) 'source': source['url']},
       });
       for (var index = 0; index < nodes.length; index++) {
-        for (final choice in catalogMap(
-          rawNodes[index]['groupOverrides'] ?? {},
-        ).entries) {
+        for (final choice in catalogMap(rawNodes[index]['groupOverrides'] ?? {}).entries) {
           try {
-            selectGroup(
-              nodes[index]['id']! as String,
-              choice.key,
-              choice.value! as String,
-            );
+            selectGroup(nodes[index]['id']! as String, choice.key, choice.value! as String);
           } on PlatformException catch (error) {
-            // Overrides outlive provider group edits; a stale one must not
-            // make the whole backup unrestorable.
             if (error.code != 'invalid_group') rethrow;
           }
         }
@@ -441,124 +509,35 @@ final class DesktopCatalog {
       if (hiddenCount > 0) {
         final restored = sources.firstWhere((item) => item['id'] == id);
         final all = catalogList(restored['nodes']);
-        putSource({
-          ...restored,
-          'nodes': all.sublist(0, all.length - hiddenCount),
-          'hiddenNodes': all.sublist(all.length - hiddenCount),
-        });
+        putSource({...restored, 'nodes': all.sublist(0, all.length - hiddenCount), 'hiddenNodes': all.sublist(all.length - hiddenCount)});
       }
     }
-    for (final route in catalogList(backup['routes'])) {
-      // The user's own profile: its System DNS names stay.
-      final decoded = catalogMap(
-        domain('decodeRouting', {
-          'content': jsonEncode(route['profile']),
-          'keepSystemDns': true,
-        })['import'],
-      );
+    for (final route in rawRoutes) {
+      final decoded = catalogMap(domain('decodeRouting', {'content': jsonEncode(route['profile']), 'keepSystemDns': true})['import']);
       final profile = catalogMap(decoded['profile']);
-      CatalogMap? original;
-      if (route['providerProfile'] != null) {
-        original = catalogMap(
-          catalogMap(
-            domain('decodeRouting', {
-              'content': jsonEncode(route['providerProfile']),
-            })['import'],
-          )['profile'],
-        );
-      }
-      final id = routeIDs[route['id']! as String] = desktopID();
+      final original = route['providerProfile'] == null
+          ? null
+          : catalogMap(catalogMap(domain('decodeRouting', {'content': jsonEncode(route['providerProfile'])})['import'])['profile']);
+      final id = routeIDs[route['id']! as String]!;
+      final hasGeo = ['Geoipurl', 'Geositeurl'].any((k) => (profile[k] as String? ?? '').isNotEmpty);
       putRoute({
-        'id': id,
-        'name': display(profile['Name']) ?? 'Routing profile',
-        'profile': profile,
-        'original': original ?? profile,
-        'providerSubscriptionId': sourceIDs[route['providerSubscriptionId']],
-        'source': original == null ? 'local' : 'provider',
-        'edited': route['edited'],
-        'enabled': route['enabled'],
-        'lists': <String, Object?>{},
-        'routeModel': domain('mergeManagedRouting', {
-          'profile': profile,
-          'lists': <String, Object?>{},
-        })['routeModel'],
-        'geofileStatus':
-            [
-              'Geoipurl',
-              'Geositeurl',
-            ].any((key) => (profile[key] as String? ?? '').isNotEmpty)
-            ? 'pending'
-            : 'ready',
-        'geofiles': <Object?>[],
-        'reductionStatus': profile['UseChunkFiles'] == 'true'
-            ? 'pending'
-            : 'disabled',
-        // Backups hold no lists or assets; schedule them as an import would.
-        'nextManagedRefreshAt': catalogList(profile['ManagedSources']).isEmpty
-            ? null
-            : now,
-        'nextGeoRefreshAt':
-            [
-              'Geoipurl',
-              'Geositeurl',
-            ].any((key) => (profile[key] as String? ?? '').isNotEmpty)
-            ? now
-            : null,
+        'id': id, 'name': display(profile['Name']) ?? 'Routing profile', 'profile': profile, 'original': original ?? profile,
+        'providerSubscriptionId': routeProviderMap[id], 'source': original == null ? 'local' : 'provider',
+        'edited': route['edited'], 'enabled': route['enabled'], 'lists': <String, Object?>{},
+        'routeModel': domain('mergeManagedRouting', {'profile': profile, 'lists': <String, Object?>{}})['routeModel'],
+        'geofileStatus': hasGeo ? 'pending' : 'ready', 'geofiles': <Object?>[],
+        'reductionStatus': profile['UseChunkFiles'] == 'true' ? 'pending' : 'disabled',
+        'nextManagedRefreshAt': catalogList(profile['ManagedSources']).isEmpty ? null : now,
+        'nextGeoRefreshAt': hasGeo ? now : null,
       });
     }
-    data['assignments'] = {
-      for (final entry in catalogMap(backup['assignments']).entries)
-        sourceIDs[entry.key]!: routeIDs[entry.value]!,
-    };
-    data['selectedNodeId'] = nodeIDs[backup['selectedNodeId']];
-    // Per-app server targets name servers by ID, which the restore renumbered.
-    final settings = catalogMap(data['settings'] ?? {});
-    if (settings['perAppTargets'] case final Map targets) {
-      // A server's identity, or null where the core refuses its
-      // configuration: such a server matches none, and the restore goes on.
-      String? identity(CatalogMap node) {
-        try {
-          return catalogIdentity(node);
-        } on PlatformException {
-          return null;
-        }
-      }
-
-      // Each restored configuration's first shown server. A hidden one is no
-      // target: per-app routing compiles only shown servers, so every
-      // Connect would fail for it. Built only when a target needs it.
-      Map<String, String>? restored;
-      String? sameServer(String id) {
-        final old = previous.where((node) => node['id'] == id).firstOrNull;
-        final key = old == null ? null : identity(old);
-        if (key == null) return null;
-        if (restored == null) {
-          final found = restored = <String, String>{};
-          for (final source in sources)
-            for (final node in catalogList(source['nodes']))
-              if (identity(node) case final same?)
-                found.putIfAbsent(same, () => node['id']! as String);
-        }
-        return restored![key];
-      }
-
-      // A target that names no restored server follows the routing rules, as
-      // after a delete: with none, Bypass would send its app around the VPN.
-      String placed(String id) => switch (nodeIDs[id] ?? sameServer(id)) {
-        final String found => 'node:$found',
-        null => 'routing',
-      };
-      settings['perAppTargets'] = {
-        for (final MapEntry(:key, :value) in targets.entries)
-          key: value is String && value.startsWith('node:')
-              ? placed(value.substring(5))
-              : value,
-      };
+    data['assignments'] = <String, Object?>{...plannedAssignments};
+    data['selectedNodeId'] = plannedSelected;
+    if (rawTargets != null) {
+      settings['perAppTargets'] = <String, Object?>{...remappedTargets};
       data['settings'] = settings;
     }
-    data.remove('automation');
-    data.remove('automationEpisode');
-    data['connectionIntent'] = false;
+    data..remove('automation')..remove('automationEpisode')..['connectionIntent'] = false;
   }
 
   /// The core's per-app targets for these settings, with each server's profile.

@@ -7,6 +7,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'catalog_backup_contract_test.dart' show fakeCatalogBackup;
 import 'support/subscription_domain.dart';
 
 void main() {
@@ -210,6 +211,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
+            'catalogBackup' => fakeCatalogBackup(payload),
             'catalogIdentity' => {'identity': jsonEncode(payload)},
             'decodeRouting' => {
               'import': {'profile': jsonDecode(payload['content']! as String)},
@@ -450,6 +452,7 @@ void main() {
         (operation, payload) =>
             subscriptionDomain(operation, payload) ??
             switch (operation) {
+            'catalogBackup' => fakeCatalogBackup(payload),
               'catalogIdentity' => {'identity': jsonEncode(payload)},
               _ => throw StateError(operation),
             },
@@ -610,6 +613,7 @@ void main() {
       (operation, payload) =>
           subscriptionDomain(operation, payload) ??
           switch (operation) {
+            'catalogBackup' => fakeCatalogBackup(payload),
             'catalogIdentity' => () {
               identities++;
               // As the core refuses a configuration it cannot read.
@@ -2208,9 +2212,10 @@ void main() {
         'importClientProfiles' => {'profiles': feed, 'provider': provider},
         _ => throw StateError(method),
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          (throw StateError(operation)),
+      (operation, payload) => operation == 'catalogBackup'
+          ? fakeCatalogBackup(payload)
+          : subscriptionDomain(operation, payload) ??
+              (throw StateError(operation)),
     );
     catalog.putSource({
       'id': 'feed',

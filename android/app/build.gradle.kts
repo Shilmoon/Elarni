@@ -51,6 +51,7 @@ val prepareNotices = tasks.register<Sync>("prepareNotices") {
 tasks.named("preBuild") { dependsOn(prepareNotices) }
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/catalog_mutations.json"))
+    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/catalog_backup.json"))
 }
 kotlin { jvmToolchain(17) }
 dependencies {

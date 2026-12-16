@@ -337,6 +337,185 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual((restored.routing.snapshot()["assignments"] as? [String: String])?.count, 1)
   }
 
+  func testCatalogBackupContractSchemaValidationHiddenFallbackAndCrossWriterRoundTrip() async throws {
+    let validExport: [String: Any] = [
+      "schemaVersion": 1, "ok": true, "error": NSNull(),
+      "includedSourceIds": ["s1"], "excluded": [[String: Any]](), "keptRouteIds": ["r1"],
+      "keptAssignments": ["s1": "r1"], "selectedNodeId": "n1",
+    ]
+    let validRestore: [String: Any] = [
+      "schemaVersion": 1, "ok": true, "error": NSNull(),
+      "sourceIdMap": ["s1": "ns1"], "shownNodeIdMap": ["n1": "nn1"], "allNodeIdMap": ["n1": "nn1"],
+      "routeIdMap": ["r1": "nr1"], "routeProviderMap": [String: String](), "assignments": ["ns1": "nr1"],
+      "manualRoutingSourceIds": [String](), "selectedNodeId": "nn1",
+      "restoredTargetNodeIds": [String: String](), "remappedPerAppTargets": [String: String](), "movedApps": [String](),
+    ]
+    _ = try RoutingDomainDecoder.decodeCatalogBackupExportPlan(validExport)
+    _ = try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(validRestore)
+    for bad: Any? in [nil, NSNull(), 0, 2, "1", true, 1.5] {
+      var badExport = validExport, badRestore = validRestore
+      if let value = bad { badExport["schemaVersion"] = value; badRestore["schemaVersion"] = value }
+      else { badExport.removeValue(forKey: "schemaVersion"); badRestore.removeValue(forKey: "schemaVersion") }
+      XCTAssertThrowsError(try RoutingDomainDecoder.decodeCatalogBackupExportPlan(badExport))
+      XCTAssertThrowsError(try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(badRestore))
+    }
+    let plan = try RoutingDomainDecoder.catalogBackupRestorePlan([
+      "op": "restorePlan", "routes": [], "assignments": [:], "selectedNodeId": "dev-h",
+      "subscriptions": [
+        ["id": "s1", "isLocal": true, "manualRouting": false, "nodes": [["id": "other", "format": "xrayProfile", "identity": "id-other"]],
+         "hiddenNodes": [["id": "dev-h", "format": "xrayProfile", "identity": "id-hid"]]],
+        ["id": "s2", "isLocal": false, "manualRouting": true, "nodes": [["id": "shown-copy", "format": "xrayProfile", "identity": "id-shared"]], "hiddenNodes": []],
+      ],
+      "hostIds": ["sourceIds": ["ns1", "ns2"], "nodeIds": ["nn-other", "nn-hid", "nn-shown"], "routeIds": []],
+      "previousNodes": [["id": "dev-h", "format": "xrayProfile", "identity": "id-shared"]], "perAppServerIds": ["dev-h"],
+    ])
+    XCTAssertTrue(plan.ok); XCTAssertNil(plan.selectedNodeID)
+    XCTAssertEqual(plan.manualRoutingSourceIDs, ["ns2"]); XCTAssertEqual(plan.restoredTargetNodeIDs, ["dev-h": "nn-shown"])
+
+    let fixture = try CatalogFixture(); defer { fixture.remove() }
+    let store = try fixture.store()
+    let source = try await store.registerProfiles("socks://test-user:test-password@127.0.0.1:1080#Shared")
+    _ = try await store.refresh(id: source)
+    let groups = try XCTUnwrap(store.snapshot()["subscriptions"] as? [[String: Any]])
+    let oldNodeID = try XCTUnwrap((groups.first?["nodes"] as? [[String: Any]])?.first?["id"] as? String)
+    let sharedConfig = try store.outbound(nodeID: oldNodeID)
+    let diffCfg: [String: Any] = ["outbounds": [["protocol": "socks", "tag": "proxy", "settings": ["servers": [["address": "127.0.0.1", "port": 1087]]]]]]
+    let groupCfg: [String: Any] = [
+      "outbounds": [
+        ["tag": "one", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1081]]]],
+        ["tag": "two", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1082]]]],
+        ["tag": "PROXY", "protocol": "blackhole"],
+      ],
+      "elarniGroups": [["name": "PROXY", "type": "select", "options": ["one", "two"], "selected": "one"]],
+      "routing": ["rules": [["type": "field", "network": "tcp,udp", "outboundTag": "PROXY"]]],
+    ]
+    let tgCfg: [String: Any] = ["url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"]
+    let routeProfile: [String: Any] = ["Name": "Shared Rules", "GlobalProxy": true, "BlockSites": ["example.invalid"],
+      "RemoteDNSType": "DoU", "DomesticDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSIP": "1.1.1.1"]
+    let payload: [String: Any] = [
+      "version": 1, "selectedNodeId": "shown-copy",
+      "subscriptions": [
+        ["id": "s1", "name": "Local One", "nodes": [["id": "other", "name": "Other", "format": "xrayProfile", "config": diffCfg]],
+         "hiddenNodes": [["id": oldNodeID, "name": "Hidden Same ID", "format": "xrayProfile", "config": diffCfg]]],
+        ["id": "s2", "name": "Remote Two", "url": "https://provider.invalid/feed", "manualRouting": true,
+         "nodes": [
+           ["id": "shown-copy", "name": "Renamed Server", "providerName": "Provider Server",
+            "format": "xrayProfile", "config": sharedConfig, "favorite": true, "ipPreference": "ipv6"],
+           ["id": "tg-1", "name": "TG", "format": "telegram", "config": tgCfg],
+         ],
+         "hiddenNodes": [["id": "hid-2", "name": "Hidden Two", "format": "xrayProfile", "config": diffCfg]]],
+      ],
+      "routes": [["id": "r-prov", "profile": routeProfile, "providerProfile": routeProfile,
+                  "providerSubscriptionId": "s2", "enabled": true, "edited": true]],
+      "assignments": ["s2": "r-prov"],
+    ]
+    let password = "cross-writer-ios-password"
+    let sealedReply = try await NativeAPI.perform("sealCatalogBackup", ["catalog": payload, "password": password])
+    let text = try XCTUnwrap(sealedReply["text"] as? String)
+    let openedReply = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": password])
+    let opened = try XCTUnwrap(openedReply["catalog"] as? [String: Any])
+
+    let prior = store.snapshot() as NSDictionary
+    _ = try await store.beginBackupRestore(opened, perAppServerIDs: [oldNodeID])
+    let recovered = try fixture.store()
+    XCTAssertFalse(recovered.publicationInProgress); XCTAssertTrue((recovered.snapshot() as NSDictionary).isEqual(prior))
+    try recovered.finishRuntimeReconciliation()
+
+    _ = try await recovered.beginBackupRestore(opened, perAppServerIDs: [oldNodeID])
+    try recovered.finishBackupRestore()
+    let subs = try XCTUnwrap(recovered.snapshot()["subscriptions"] as? [[String: Any]])
+    let sub2ID = try XCTUnwrap(subs[1]["id"] as? String), sub2Nodes = try XCTUnwrap(subs[1]["nodes"] as? [[String: Any]])
+    let shownCopyID = try XCTUnwrap(sub2Nodes[0]["id"] as? String)
+    XCTAssertEqual(subs.count, 2); XCTAssertEqual(sub2Nodes.count, 2)
+    XCTAssertEqual(recovered.restoredNodeIDs[oldNodeID], shownCopyID); XCTAssertEqual(recovered.selectedNodeID(), shownCopyID)
+    XCTAssertEqual(sub2Nodes[0]["name"] as? String, "Renamed Server"); XCTAssertEqual(sub2Nodes[0]["favorite"] as? Bool, true)
+    XCTAssertEqual(sub2Nodes[0]["ipPreference"] as? String, "ipv6"); XCTAssertEqual((subs[1]["hiddenNodes"] as? [Any])?.count, 1)
+    XCTAssertTrue(recovered.routing.isManual(subscriptionID: sub2ID))
+
+    // Cross-writer round-trip: seal, open, restore, and compile Desktop, Android, and Apple writer documents on iOS.
+    let writerCases: [(name: String, doc: [String: Any], wantName: String, wantSelected: Bool, wantIP: String?, wantNodes: Int, wantRoutes: Int)] = [
+      ("desktop", [
+        "version": 1, "selectedNodeId": "desk-n1",
+        "subscriptions": [[
+          "id": "desk-local", "name": "My servers", "manualRouting": true,
+          "nodes": [
+            ["id": "desk-n1", "name": "Custom NL", "providerName": "NL-1", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv6", "favorite": true],
+            ["id": "desk-tg", "name": "TG", "format": "telegram", "config": tgCfg],
+          ],
+          "hiddenNodes": [["id": "desk-h1", "name": "Hidden NL", "format": "xrayProfile", "config": groupCfg]],
+        ]],
+        "routes": [["id": "desk-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "desk-local", "enabled": true, "edited": true]],
+        "assignments": ["desk-local": "desk-r1"],
+      ], "Custom NL", true, "ipv6", 2, 1),
+      ("android", [
+        "version": 1, "selectedNodeId": NSNull(),
+        "subscriptions": [[
+          "id": "and-remote", "name": "Provider", "url": "https://provider.invalid/sub", "shareLink": "https://provider.invalid/sub",
+          "fallbackHosts": ["fallback.invalid"], "fetchOptions": ["userAgent": "Elarni/1.0", "refreshHours": "12"], "manualRouting": true,
+          "nodes": [
+            ["id": "and-n1", "name": "Renamed", "providerName": "Orig", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv4", "favorite": true],
+          ],
+          "hiddenNodes": [["id": "and-h1", "name": "Hidden", "format": "xrayProfile", "config": groupCfg]],
+        ]],
+        "routes": [
+          ["id": "and-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "and-remote", "enabled": true, "edited": false],
+          ["id": "and-r2", "profile": routeProfile, "enabled": false, "edited": true],
+        ],
+        "assignments": ["and-remote": "and-r1"],
+      ], "Renamed", false, "ipv4", 1, 2),
+      ("apple", [
+        "version": 1, "selectedNodeId": "app-n1",
+        "subscriptions": [[
+          "id": "app-sub", "name": "Apple Sub", "url": "https://provider.invalid/feed", "fallbackHosts": [String](), "fetchOptions": [String: String](), "manualRouting": true,
+          "nodes": [
+            ["id": "app-n1", "name": "My Apple Node", "providerName": "NL-Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": NSNull(), "favorite": true],
+            ["id": "app-tg", "name": "TG", "format": "telegram", "config": tgCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()],
+          ],
+          "hiddenNodes": [["id": "app-h1", "name": "Hidden Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()]],
+        ]],
+        "routes": [["id": "app-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "app-sub", "enabled": true, "edited": true]],
+        "assignments": ["app-sub": "app-r1"],
+      ], "My Apple Node", true, nil, 2, 1),
+    ]
+    for w in writerCases {
+      let sReply = try await NativeAPI.perform("sealCatalogBackup", ["catalog": w.doc, "password": password])
+      let oReply = try await NativeAPI.perform("openCatalogBackup", ["text": try XCTUnwrap(sReply["text"] as? String), "password": password])
+      _ = try await recovered.beginBackupRestore(try XCTUnwrap(oReply["catalog"] as? [String: Any]))
+      try recovered.finishBackupRestore()
+      let wSubs = try XCTUnwrap(recovered.snapshot()["subscriptions"] as? [[String: Any]])
+      XCTAssertEqual(wSubs.count, 1, w.name)
+      let subID = try XCTUnwrap(wSubs[0]["id"] as? String)
+      let wNodes = try XCTUnwrap(wSubs[0]["nodes"] as? [[String: Any]])
+      XCTAssertEqual(wNodes.count, w.wantNodes, w.name)
+      let nodeID = try XCTUnwrap(wNodes[0]["id"] as? String)
+      XCTAssertEqual(wNodes[0]["name"] as? String, w.wantName, w.name)
+      XCTAssertEqual(wNodes[0]["favorite"] as? Bool, true, w.name)
+      XCTAssertEqual(wNodes[0]["ipPreference"] as? String, w.wantIP, w.name)
+      let nodeGroups = try XCTUnwrap(wNodes[0]["groups"] as? [[String: Any]])
+      XCTAssertEqual(nodeGroups.first?["selected"] as? String, "two", w.name)
+      XCTAssertEqual((wSubs[0]["hiddenNodes"] as? [Any])?.count, 1, w.name)
+      XCTAssertTrue(recovered.routing.isManual(subscriptionID: subID), w.name)
+      XCTAssertEqual(recovered.selectedNodeID(), w.wantSelected ? nodeID : nil, w.name)
+      let rSnap = try XCTUnwrap(recovered.routing.snapshot()["profiles"] as? [[String: Any]])
+      XCTAssertEqual(rSnap.count, w.wantRoutes, w.name)
+      let rBackup = try XCTUnwrap(recovered.routing.backupCatalog()["routes"] as? [[String: Any]])
+      XCTAssertEqual(rBackup.count, w.wantRoutes, w.name)
+      XCTAssertNotNil(rBackup[0]["providerProfile"], w.name)
+      XCTAssertEqual(rBackup[0]["providerSubscriptionId"] as? String, subID, w.name)
+      let assigns = try XCTUnwrap(recovered.routing.snapshot()["assignments"] as? [String: String])
+      XCTAssertEqual(assigns[subID], rBackup[0]["id"] as? String, w.name)
+      if w.name == "desktop" {
+        let reExport = try recovered.backupCatalog()
+        let reNode = ((reExport.document["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first
+        XCTAssertEqual(reNode?["name"] as? String, "Custom NL")
+        XCTAssertEqual(reNode?["providerName"] as? String, "NL-1")
+      }
+      let outbound = try recovered.outbound(nodeID: nodeID)
+      let compiled = try RoutingDomainDecoder.request("compileProfile", payload: ["profile": outbound, "socksPort": 10808])
+      XCTAssertNotNil(compiled["configUtf8"] as? String, w.name)
+    }
+  }
+
   // Notification delivery cannot be time-travelled in the UI. Reconciliation
   // must remove deleted/changed sources and must not repeat a delivered reminder.
   func testExpiryRemindersReconcileWithoutRepeating() {

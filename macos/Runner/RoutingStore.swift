@@ -187,14 +187,20 @@ final class RoutingStore {
     return ["routes": routes, "assignments": catalog.assignments]
   }
 
-  func stageBackup(_ routes: [[String: Any]], assignments: [String: String], sourceIDs: [String: String], manual: [String] = []) throws -> Data {
+  func stageBackup(
+    _ routes: [[String: Any]],
+    routeIDs: [String: String],
+    routeProviderMap: [String: String],
+    assignments: [String: String],
+    manualRoutingSourceIDs: [String] = []
+  ) throws -> Data {
     let previous = catalog
     defer { catalog = previous }
     catalog = RoutingCatalog(schemaVersion: 1, profiles: [], assignments: [:])
-    var ids: [String: String] = [:]
     for entry in routes {
-      guard let oldID = entry["id"] as? String, let enabled = entry["enabled"] as? Bool,
-            let edited = entry["edited"] as? Bool, let raw = entry["profile"] as? [String: Any] else { throw RoutingStoreError.invalidImport }
+      guard let oldID = entry["id"] as? String, let id = routeIDs[oldID],
+            let enabled = entry["enabled"] as? Bool, let edited = entry["edited"] as? Bool,
+            let raw = entry["profile"] as? [String: Any] else { throw RoutingStoreError.invalidImport }
       // The user's own backup keeps the names its System DNS asks the network for; a provider's original has none.
       let decoded = try RoutingDomainDecoder.decode(String(decoding: JSONSerialization.data(withJSONObject: raw), as: UTF8.self), keepSystemDns: true)
       guard let profile = decoded.profile, let model = decoded.routeModel else { throw RoutingStoreError.invalidImport }
@@ -205,11 +211,9 @@ final class RoutingStore {
         originalProfile = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
         originalModel = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
       }
-      let id = UUID().uuidString.lowercased()
-      ids[oldID] = id
       let hasGeo = ["Geoipurl", "Geositeurl"].contains { (profile[$0] as? String)?.isEmpty == false }
       catalog.profiles.append(RoutingRecord(id: id, name: profile["Name"] as? String ?? "Routing Profile",
-        providerSubscriptionID: (entry["providerSubscriptionId"] as? String).flatMap { sourceIDs[$0] },
+        providerSubscriptionID: routeProviderMap[id],
         providerProfile: originalProfile, providerRouteModel: originalModel,
         workingProfile: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]),
         routeModel: try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys]),
@@ -218,11 +222,8 @@ final class RoutingStore {
         reductionStatus: "disabled"))
       try rebuildManaged(index: catalog.profiles.count - 1)
     }
-    for (source, route) in assignments {
-      guard let newSource = sourceIDs[source], let newRoute = ids[route] else { throw RoutingStoreError.invalidImport }
-      catalog.assignments[newSource] = newRoute
-    }
-    catalog.manualAssignments = manual.compactMap { sourceIDs[$0] }
+    catalog.assignments = assignments
+    catalog.manualAssignments = manualRoutingSourceIDs
     return try checkpoint()
   }
 
@@ -1721,6 +1722,73 @@ enum RoutingDomainDecoder {
     guard let bytes = output.data else { return (status, nil) }
     let data = Data(bytes: bytes, count: output.len)
     return (status, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+  }
+
+  struct CatalogBackupExcluded: Equatable { let id, name, reason: String }
+  struct CatalogBackupExportPlan: Equatable {
+    let ok: Bool; let error, selectedNodeID: String?
+    let includedSourceIDs, keptRouteIDs: [String]
+    let excluded: [CatalogBackupExcluded]; let keptAssignments: [String: String]
+  }
+  struct CatalogBackupRestorePlan: Equatable {
+    let ok: Bool; let error, selectedNodeID: String?
+    let sourceIDMap, shownNodeIDMap, allNodeIDMap, routeIDMap, routeProviderMap: [String: String]
+    let assignments, restoredTargetNodeIDs, remappedPerAppTargets: [String: String]
+    let manualRoutingSourceIDs, movedApps: [String]
+  }
+
+  private static func exactInt(_ value: Any?) -> Int? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), !CFNumberIsFloatType(n) else { return nil }
+    return n.intValue
+  }
+  private static func exactBool(_ value: Any?) -> Bool? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+  }
+  private static func optionalString(_ dict: [String: Any], _ key: String) throws -> String? {
+    guard let value = dict[key], !(value is NSNull) else { return nil }
+    guard let text = value as? String else { throw RoutingStoreError.invalidImport }
+    return text
+  }
+  private static func stringArray(_ dict: [String: Any], _ key: String) throws -> [String] {
+    guard let raw = dict[key] as? [Any] else { throw RoutingStoreError.invalidImport }
+    return try raw.map { guard let s = $0 as? String else { throw RoutingStoreError.invalidImport }; return s }
+  }
+  private static func stringMap(_ dict: [String: Any], _ key: String) throws -> [String: String] {
+    guard let raw = dict[key] as? [String: Any] else { throw RoutingStoreError.invalidImport }
+    return try raw.mapValues { guard let s = $0 as? String else { throw RoutingStoreError.invalidImport }; return s }
+  }
+
+  static func decodeCatalogBackupExportPlan(_ r: [String: Any]) throws -> CatalogBackupExportPlan {
+    guard exactInt(r["schemaVersion"]) == 1, let ok = exactBool(r["ok"]),
+          let rawExc = r["excluded"] as? [Any] else { throw RoutingStoreError.invalidImport }
+    let excluded: [CatalogBackupExcluded] = try rawExc.map {
+      guard let o = $0 as? [String: Any], let id = o["id"] as? String,
+            let name = o["name"] as? String, let reason = o["reason"] as? String else { throw RoutingStoreError.invalidImport }
+      return CatalogBackupExcluded(id: id, name: name, reason: reason)
+    }
+    return CatalogBackupExportPlan(
+      ok: ok, error: try optionalString(r, "error"), selectedNodeID: try optionalString(r, "selectedNodeId"),
+      includedSourceIDs: try stringArray(r, "includedSourceIds"), keptRouteIDs: try stringArray(r, "keptRouteIds"),
+      excluded: excluded, keptAssignments: try stringMap(r, "keptAssignments"))
+  }
+
+  static func decodeCatalogBackupRestorePlan(_ r: [String: Any]) throws -> CatalogBackupRestorePlan {
+    guard exactInt(r["schemaVersion"]) == 1, let ok = exactBool(r["ok"]) else { throw RoutingStoreError.invalidImport }
+    return CatalogBackupRestorePlan(
+      ok: ok, error: try optionalString(r, "error"), selectedNodeID: try optionalString(r, "selectedNodeId"),
+      sourceIDMap: try stringMap(r, "sourceIdMap"), shownNodeIDMap: try stringMap(r, "shownNodeIdMap"),
+      allNodeIDMap: try stringMap(r, "allNodeIdMap"), routeIDMap: try stringMap(r, "routeIdMap"),
+      routeProviderMap: try stringMap(r, "routeProviderMap"), assignments: try stringMap(r, "assignments"),
+      restoredTargetNodeIDs: try stringMap(r, "restoredTargetNodeIds"), remappedPerAppTargets: try stringMap(r, "remappedPerAppTargets"),
+      manualRoutingSourceIDs: try stringArray(r, "manualRoutingSourceIds"), movedApps: try stringArray(r, "movedApps"))
+  }
+
+  static func catalogBackupExportPlan(_ payload: [String: Any]) throws -> CatalogBackupExportPlan {
+    try decodeCatalogBackupExportPlan(try request("catalogBackup", payload: payload))
+  }
+  static func catalogBackupRestorePlan(_ payload: [String: Any]) throws -> CatalogBackupRestorePlan {
+    try decodeCatalogBackupRestorePlan(try request("catalogBackup", payload: payload))
   }
 
   static func canonicalImport(_ content: String) -> Data? {

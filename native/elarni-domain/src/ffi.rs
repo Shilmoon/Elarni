@@ -389,6 +389,12 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             };
             match crate::subscription::subscription_fetch_options(payload) {
                 Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "sharingEligibility" => {
             if !envelope.payload.is_object() {
                 return (
@@ -398,6 +404,12 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
             match crate::subscription::sharing_eligibility(envelope.payload) {
                 Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "approvalEligibility" => {
             if !envelope.payload.is_object() {
                 return (
@@ -415,6 +427,12 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             };
             match crate::subscription::approval_eligibility(payload) {
                 Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "catalogMutation" => {
             if !envelope.payload.is_object() {
                 return (
@@ -436,6 +454,13 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "catalogBackup" => match crate::subscription::catalog_backup(envelope.payload) {
+            Ok(reply) => (ELARNI_STATUS_OK, reply),
+            Err(error) => (
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"error": error.to_string()}),
+            ),
+        },
         "profileEndpoints" | "prepareConfig" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

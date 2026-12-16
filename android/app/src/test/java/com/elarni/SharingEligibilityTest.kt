@@ -333,7 +333,7 @@ class SharingEligibilityTest {
         assertEquals("invalid_input", emptyFailure?.code)
     }
 
-    @Test fun replaysBackupThroughCatalogBackup() {
+    @Test fun replaysBackupEligibilityThroughCatalogSharingEligibility() {
         var replayed = 0
         for (entry in cases) {
             val payload = entry.getJSONObject("payload")
@@ -353,21 +353,22 @@ class SharingEligibilityTest {
                 domain = strictFixtureDomain(seen),
             )
             val response = entry.getJSONObject("response")
-            if (response.getBoolean("allowed")) {
-                val (document, excluded) = catalog.backup()
-                assertEquals(name, response.strings("includedIds"), document.objects("subscriptions").map { it.string("id") })
-                assertEquals(
-                    name,
-                    response.objects("excluded").map { it.string("name") to it.string("reason") },
-                    excluded.map { it.string("name") to it.string("reason") },
-                )
-                val excludedIds = response.objects("excluded").map { it.string("id") }.toSet()
-                val expectedRoutes = routes.filter { it.string("providerSubscriptionId") !in excludedIds }.map { it.string("id") }
-                assertEquals(name, expectedRoutes, document.objects("routes").map { it.string("id") })
-            } else {
-                val failure = runCatching { catalog.backup() }.exceptionOrNull() as? AppFailure
-                assertEquals(name, response.string("reason"), failure?.code)
-            }
+            val reply = Catalog.sharingEligibility(
+                obj(
+                    "action" to "backup",
+                    "sources" to JSONArray(catalog.sources.map(Catalog::sharingSourceSummary)),
+                    "routeProviderIds" to JSONArray(catalog.routes.map { it.opt("providerSubscriptionId") ?: JSONObject.NULL }),
+                ),
+                domain = strictFixtureDomain(seen),
+            )
+            assertEquals(name, response.getBoolean("allowed"), reply.getBoolean("allowed"))
+            assertEquals(name, response.opt("reason"), reply.opt("reason"))
+            assertEquals(name, response.strings("includedIds"), reply.strings("includedIds"))
+            assertEquals(
+                name,
+                response.objects("excluded").map { it.string("name") to it.string("reason") },
+                reply.objects("excluded").map { it.string("name") to it.string("reason") },
+            )
             assertEquals(name, 1, seen.size)
         }
         assertEquals(7, replayed)

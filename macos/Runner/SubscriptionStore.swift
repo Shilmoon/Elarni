@@ -1883,38 +1883,35 @@ final class SubscriptionStore {
   func backupCatalog() throws -> (document: [String: Any], excluded: [[String: String]]) {
     guard transaction == nil, !publicationRecoveryRequired else { throw SubscriptionError.invalidState }
     var backup = try routing.backupCatalog()
-    let allRoutes = backup["routes"] as? [[String: Any]] ?? []
-    let routeProviderIDs: [Any] = allRoutes.map { route in
-      if let id = route["providerSubscriptionId"] as? String, !id.isEmpty { return id }
-      return NSNull()
-    }
-    let eligibility = try sharingEligibility([
-      "action": "backup",
-      "sources": catalog.subscriptions.map(sharingSourceSummary),
-      "routeProviderIds": routeProviderIDs,
+    let rawRoutes = backup["routes"] as? [[String: Any]] ?? []
+    let plan = try RoutingDomainDecoder.catalogBackupExportPlan([
+      "op": "exportPlan",
+      "subscriptions": catalog.subscriptions.map { r -> [String: Any] in
+        ["id": r.id, "name": r.manualName ?? r.providerName, "isLocal": r.isLocal == true,
+         "hideUrl": r.metadata?.hideURL as Any? ?? NSNull(), "hasHiddenLocalNode": false, "shownNodeIds": r.nodes.map(\.id)]
+      },
+      "routes": rawRoutes.compactMap { r -> [String: Any]? in
+        guard let id = r["id"] as? String else { return nil }
+        return ["id": id, "providerSubscriptionId": r["providerSubscriptionId"] as? String ?? NSNull()]
+      },
+      "assignments": backup["assignments"] as? [String: String] ?? [:],
+      "selectedNodeId": catalog.selectedNodeID ?? NSNull(),
     ])
-    if eligibility["allowed"] as? Bool != true {
-      let reason = eligibility["reason"] as? String
-      throw SubscriptionError.incompatibleProfile(reason == "sharing_disabled"
+    guard plan.ok else {
+      throw SubscriptionError.incompatibleProfile(plan.error == "sharing_disabled"
         ? "This provider has disabled sharing and backups." : "Refresh every subscription before creating a backup.")
     }
-    let includedIDs = Set(eligibility["includedIds"] as? [String] ?? [])
-    let excludedItems = eligibility["excluded"] as? [[String: Any]] ?? []
-    let left = Set(excludedItems.compactMap { $0["id"] as? String })
-    let excluded: [[String: String]] = excludedItems.map { item in
-      ["name": item["name"] as? String ?? "", "reason": item["reason"] as? String ?? ""]
-    }
-    let included = catalog.subscriptions.filter { includedIDs.contains($0.id) }
-    let routes = allRoutes.filter { !left.contains($0["providerSubscriptionId"] as? String ?? "") }
-    let kept = Set(routes.compactMap { $0["id"] as? String })
-    backup["routes"] = routes
-    backup["assignments"] = (backup["assignments"] as? [String: String] ?? [:]).filter { !left.contains($0.key) && kept.contains($0.value) }
+    let recordsByID = Dictionary(uniqueKeysWithValues: catalog.subscriptions.map { ($0.id, $0) })
+    let routesByID = Dictionary(uniqueKeysWithValues: rawRoutes.compactMap { r in (r["id"] as? String).map { ($0, r) } })
+    let included = plan.includedSourceIDs.compactMap { recordsByID[$0] }
+    let excluded = plan.excluded.map { ["name": $0.name, "reason": $0.reason] }
+    backup["routes"] = plan.keptRouteIDs.compactMap { routesByID[$0] }
+    backup["assignments"] = plan.keptAssignments
     let sources: [[String: Any]] = try included.map { record in
       var source: [String: Any] = ["id": record.id, "name": record.manualName ?? record.providerName,
         "fallbackHosts": record.fallbackHosts ?? [], "fetchOptions": record.fetchOptions ?? [:]]
       if record.isLocal != true {
-        let shared = try sharingText(id: record.id, subscription: true)
-        let input = try normalizeClientInput(shared)
+        let input = try normalizeClientInput(try sharingText(id: record.id, subscription: true))
         source["url"] = input.text
         if let link = input.shareLink { source["shareLink"] = link }
       }
@@ -1925,9 +1922,7 @@ final class SubscriptionStore {
     }
     backup["version"] = 1
     backup["subscriptions"] = sources
-    if let selected = catalog.selectedNodeID, included.contains(where: { $0.nodes.contains { $0.id == selected } }) {
-      backup["selectedNodeId"] = selected
-    }
+    if let selected = plan.selectedNodeID { backup["selectedNodeId"] = selected }
     return (backup, excluded)
   }
 
@@ -2004,51 +1999,95 @@ final class SubscriptionStore {
     var nextParsed = parsed.makeIterator()
     cancelRefreshes()
     let previous = catalog
-    var sourceIDs: [String: String] = [:], nodeIDs: [String: String] = [:]
-    var records: [SubscriptionRecord] = [], refs: [String] = []
-    var outbounds: [String: Data] = [:]
-    func restoreNodes(_ rawNodes: [[String: Any]], subscriptionID id: String) throws -> [SubscriptionNode] {
+    typealias PreparedNode = (oldID: String, raw: [String: Any], parsed: ParsedNode)
+    typealias PreparedSource = (oldID: String, name: String, raw: [String: Any], rawNodes: [[String: Any]], shown: [PreparedNode], hidden: [PreparedNode])
+    func unpackNodes(_ rawNodes: [[String: Any]]) throws -> [PreparedNode] {
       try rawNodes.map { raw in
-        let result = nextParsed.next()
-        guard let oldNodeID = raw["id"] as? String else { throw SubscriptionError.invalidFeed }
-        guard let node = try result?.get() else { throw SubscriptionError.invalidFeed }
-        let nodeID = UUID().uuidString.lowercased()
-        nodeIDs[oldNodeID] = nodeID
-        outbounds[nodeID] = node.outbound
+        guard let oldNodeID = raw["id"] as? String, let node = try nextParsed.next()?.get() else { throw SubscriptionError.invalidFeed }
+        return (oldNodeID, raw, node)
+      }
+    }
+    let preparedSources: [PreparedSource] = try sources.map { source in
+      guard let oldID = source["id"] as? String, let name = source["name"] as? String else { throw SubscriptionError.invalidFeed }
+      let rawNodes = source["nodes"] as? [[String: Any]] ?? []
+      return (oldID, try storedName(name), source, rawNodes, try unpackNodes(rawNodes),
+              try unpackNodes(source["hiddenNodes"] as? [[String: Any]] ?? []))
+    }
+    let shownBackupXrayIDs = Set(preparedSources.flatMap(\.shown).filter { $0.parsed.format == "xrayProfile" }.map(\.oldID))
+    let unresolved = perAppServerIDs.subtracting(shownBackupXrayIDs)
+    var previousIdentities: [String: String] = [:]
+    if !unresolved.isEmpty {
+      for node in previous.subscriptions.flatMap(\.allNodes) where unresolved.contains(node.id) && previousIdentities[node.id] == nil {
+        guard node.format != "telegram", let data = try? readSecret(ref: node.outboundRef),
+              let identity = try? outboundIdentity(data), !identity.isEmpty else { continue }
+        previousIdentities[node.id] = identity
+      }
+    }
+    let needBackupIdentities = !previousIdentities.isEmpty
+    var restorePayload: [String: Any] = [
+      "op": "restorePlan",
+      "subscriptions": preparedSources.map { s -> [String: Any] in
+        ["id": s.oldID, "isLocal": (s.raw["url"] as? String) == nil, "manualRouting": s.raw["manualRouting"] as? Bool == true,
+         "nodes": s.shown.map { item -> [String: Any] in
+           let ident: Any = (needBackupIdentities && item.parsed.format == "xrayProfile") ? ((try? outboundIdentity(item.parsed.outbound)) ?? NSNull()) : NSNull()
+           return ["id": item.oldID, "format": item.parsed.format == "telegram" ? "telegram" : "xrayProfile", "identity": ident]
+         },
+         "hiddenNodes": s.hidden.map { ["id": $0.oldID, "format": $0.parsed.format == "telegram" ? "telegram" : "xrayProfile", "identity": NSNull()] }]
+      },
+      "routes": routes.map { r -> [String: Any] in
+        ["id": r["id"] as? String ?? "", "providerSubscriptionId": r["providerSubscriptionId"] as? String ?? NSNull()]
+      },
+      "assignments": assignments,
+      "selectedNodeId": backup["selectedNodeId"] as? String ?? NSNull(),
+      "hostIds": [
+        "sourceIds": preparedSources.map { _ in UUID().uuidString.lowercased() },
+        "nodeIds": preparedSources.flatMap { $0.shown + $0.hidden }.map { _ in UUID().uuidString.lowercased() },
+        "routeIds": routes.map { _ in UUID().uuidString.lowercased() },
+      ],
+      "previousNodes": previous.subscriptions.flatMap(\.allNodes).filter { unresolved.contains($0.id) }.map { node -> [String: Any] in
+        ["id": node.id, "format": node.format == "telegram" ? "telegram" : "xrayProfile", "identity": previousIdentities[node.id] ?? NSNull()]
+      },
+    ]
+    if !perAppServerIDs.isEmpty { restorePayload["perAppServerIds"] = perAppServerIDs.sorted() }
+    let plan = try RoutingDomainDecoder.catalogBackupRestorePlan(restorePayload)
+    guard plan.ok else { throw SubscriptionError.invalidFeed }
+
+    var records: [SubscriptionRecord] = [], refs: [String] = []
+    func restoreNodes(_ items: [PreparedNode], subscriptionID id: String) throws -> [SubscriptionNode] {
+      try items.map { item in
+        guard let nodeID = plan.allNodeIDMap[item.oldID] else { throw SubscriptionError.invalidFeed }
+        let node = item.parsed
         let ref = "subscription.\(id).node.\(UUID().uuidString.lowercased())"
         try storeSecret(node.outbound, ref: ref); refs.append(ref)
-        let provider = try (raw["providerName"] as? String).map(storedName)
+        let provider = try (item.raw["providerName"] as? String).map(storedName)
         return SubscriptionNode(id: nodeID, name: provider ?? node.name, protocolName: node.protocolName,
           transport: node.transport, security: node.security, outboundRef: ref, format: node.format,
-          groups: node.groups, groupOverrides: raw["groupOverrides"] as? [String: String],
-          ipPreference: raw["ipPreference"] as? String, favorite: raw["favorite"] as? Bool == true ? true : nil,
+          groups: node.groups, groupOverrides: item.raw["groupOverrides"] as? [String: String],
+          ipPreference: item.raw["ipPreference"] as? String, favorite: item.raw["favorite"] as? Bool == true ? true : nil,
           manualName: provider == nil ? nil : node.name, probeKeys: probeKeys(outbound: node.outbound).sorted(),
           serverRouting: node.serverRouting)
       }
     }
     do {
-      for source in sources {
-        guard let oldID = source["id"] as? String, let name = source["name"] as? String else { throw SubscriptionError.invalidFeed }
-        let id = UUID().uuidString.lowercased()
-        sourceIDs[oldID] = id
-        let rawNodes = source["nodes"] as? [[String: Any]] ?? []
-        let nodes = try restoreNodes(rawNodes, subscriptionID: id)
-        let hidden = try restoreNodes(source["hiddenNodes"] as? [[String: Any]] ?? [], subscriptionID: id)
-        let remote = source["url"] as? String
-        let data = try remote.map { Data((source["shareLink"] as? String ?? $0).utf8) } ??
-          JSONSerialization.data(withJSONObject: ["elarniLocalNodes": rawNodes])
+      for source in preparedSources {
+        guard let id = plan.sourceIDMap[source.oldID] else { throw SubscriptionError.invalidFeed }
+        let nodes = try restoreNodes(source.shown, subscriptionID: id)
+        let hidden = try restoreNodes(source.hidden, subscriptionID: id)
+        let remote = source.raw["url"] as? String
+        let data = try remote.map { Data((source.raw["shareLink"] as? String ?? $0).utf8) } ??
+          JSONSerialization.data(withJSONObject: ["elarniLocalNodes": source.rawNodes])
         let ref = "subscription.\(id).source"
         try storeSecret(data, ref: ref); refs.append(ref)
         var metadata = ProviderMetadata()
         if remote == nil { metadata.hideURL = false }
-        records.append(SubscriptionRecord(id: id, manualName: try storedName(name), providerName: try storedName(name),
+        records.append(SubscriptionRecord(id: id, manualName: source.name, providerName: source.name,
           sourceRef: ref, status: remote == nil ? "ready" : "approval_required", nodes: nodes,
           metadata: metadata, preferredFormat: "source", isLocal: remote == nil,
-          fallbackHosts: source["fallbackHosts"] as? [String], fetchOptions: source["fetchOptions"] as? [String: String],
+          fallbackHosts: source.raw["fallbackHosts"] as? [String], fetchOptions: source.raw["fetchOptions"] as? [String: String],
           hiddenNodes: hidden.isEmpty ? nil : hidden))
       }
-      let stagedRouting = try routing.stageBackup(routes, assignments: assignments, sourceIDs: sourceIDs,
-        manual: sources.filter { $0["manualRouting"] as? Bool == true }.compactMap { $0["id"] as? String })
+      let stagedRouting = try routing.stageBackup(routes, routeIDs: plan.routeIDMap, routeProviderMap: plan.routeProviderMap,
+        assignments: plan.assignments, manualRoutingSourceIDs: plan.manualRoutingSourceIDs)
       let marker = RefreshTransaction(schemaVersion: 1, subscriptions: try JSONEncoder().encode(previous),
         routing: try routing.checkpoint(), subscriptionID: "", approvedChain: [], candidateSecretRefs: refs,
         catalogReplacement: true)
@@ -2056,38 +2095,15 @@ final class SubscriptionStore {
       transaction = marker
       try routing.restore(stagedRouting)
       catalog = SubscriptionCatalog(schemaVersion: 1, subscriptions: records,
-        selectedNodeID: (backup["selectedNodeId"] as? String).flatMap { nodeIDs[$0] }, installationID: previous.installationID)
+        selectedNodeID: plan.selectedNodeID, installationID: previous.installationID)
       try saveCatalog()
-      // An app's target is built only from a shown server, so one that would land on a hidden server has none.
-      let shown = Set(records.flatMap(\.nodes).map(\.id))
-      restoredNodeIDs = nodeIDs.merging(sameServers(perAppServerIDs.subtracting(nodeIDs.keys), previous: previous,
-        outbounds: outbounds)) { backup, _ in backup }.filter { shown.contains($0.value) }
+      restoredNodeIDs = plan.restoredTargetNodeIDs
       return snapshot()
     } catch {
       if transaction != nil { try rollbackPublication() }
       else { refs.forEach(deleteSecret) }
       throw error
     }
-  }
-
-  /// For each of [ids] that names a server of [previous], the first shown restored server with its
-  /// configuration (the identity a refresh matches by). A hidden server cannot be an app's target, and a
-  /// server whose configuration cannot be read has none.
-  private func sameServers(_ ids: Set<String>, previous: SubscriptionCatalog, outbounds: [String: Data]) -> [String: String] {
-    let old = previous.subscriptions.flatMap(\.allNodes).filter { ids.contains($0.id) }
-    guard !old.isEmpty else { return [:] }
-    var restored: [String: String] = [:]
-    for node in catalog.subscriptions.flatMap(\.nodes) {
-      guard let data = outbounds[node.id], let identity = try? outboundIdentity(data), restored[identity] == nil else { continue }
-      restored[identity] = node.id
-    }
-    var result: [String: String] = [:]
-    for node in old {
-      guard let data = try? readSecret(ref: node.outboundRef), let identity = try? outboundIdentity(data),
-            let id = restored[identity] else { continue }
-      result[node.id] = id
-    }
-    return result
   }
 
   func finishBackupRestore() throws {

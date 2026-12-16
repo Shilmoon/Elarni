@@ -406,7 +406,7 @@ void main() {
     expect(replayed, 8);
   });
 
-  test('replays every backup case through DesktopCatalog.backup()', () {
+  test('replays every backup eligibility case through DesktopCatalog.sharingEligibility()', () {
     var replayed = 0;
     for (final entry in cases) {
       if (entry.payload['action'] != 'backup') continue;
@@ -438,44 +438,17 @@ void main() {
         strictFixtureDomain(seen),
       );
 
-      final allowed = entry.response['allowed'] == true;
-      final reason = entry.response['reason'] as String?;
-      if (allowed) {
-        final (:document, :excluded) = catalog.backup();
-        final expectedIncluded = [
-          for (final id in entry.response['includedIds']! as List<Object?>)
-            id! as String,
-        ];
-        final expectedExcluded = [
-          for (final item in catalogList(entry.response['excluded']))
-            {'name': item['name'], 'reason': item['reason']},
-        ];
-        expect(
-          catalogList(document['subscriptions']).map((s) => s['id']),
-          expectedIncluded,
-          reason: entry.name,
-        );
-        expect(excluded, expectedExcluded, reason: entry.name);
-        final excludedIds = {
-          for (final item in catalogList(entry.response['excluded'])) item['id'],
-        };
-        final expectedRouteIds = [
-          for (final route in routes)
-            if (!excludedIds.contains(route['providerSubscriptionId']))
-              route['id'],
-        ];
-        expect(
-          catalogList(document['routes']).map((r) => r['id']),
-          expectedRouteIds,
-          reason: entry.name,
-        );
-      } else {
-        expect(
-          () => catalog.backup(),
-          throwsA(isA<PlatformException>().having((e) => e.code, 'code', reason)),
-          reason: entry.name,
-        );
-      }
+      final reply = catalog.sharingEligibility({
+        'action': 'backup',
+        'sources': [for (final source in catalog.sources) DesktopCatalog.sharingSourceSummary(source)],
+        'routeProviderIds': [
+          for (final route in catalog.routes) route['providerSubscriptionId'] as String?,
+        ],
+      });
+      expect(reply['allowed'], entry.response['allowed'], reason: entry.name);
+      expect(reply['reason'], entry.response['reason'], reason: entry.name);
+      expect(reply['includedIds'], entry.response['includedIds'], reason: entry.name);
+      expect(reply['excluded'], entry.response['excluded'], reason: entry.name);
       expect(seen, hasLength(1), reason: entry.name);
     }
     expect(replayed, 7);
