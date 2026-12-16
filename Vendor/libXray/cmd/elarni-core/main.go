@@ -230,6 +230,29 @@ func importFailureCategory(detail string) string {
 	return ""
 }
 
+func attachReplyID(text, id string) string {
+	if id == "" || len(id) > 64 {
+		return text
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < 0x20 || id[i] >= 0x7f {
+			return text
+		}
+	}
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return text
+	}
+	encodedID, err := json.Marshal(id)
+	if err != nil {
+		return text
+	}
+	if len(trimmed) == 2 {
+		return `{"id":` + string(encodedID) + `}`
+	}
+	return `{"id":` + string(encodedID) + `,` + trimmed[1:]
+}
+
 func nativeResponse(data any, err error) string {
 	if err != nil {
 		// Native operations return fixed error codes, never OS/path diagnostics.
@@ -355,6 +378,7 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			var next struct {
 				APIVersion int    `json:"apiVersion"`
 				Method     string `json:"method"`
+				ID         string `json:"id"`
 			}
 			if json.Unmarshal([]byte(raw), &next) != nil || next.APIVersion != 1 || !slices.Contains(proxySessionMethods, next.Method) {
 				return 1
@@ -363,7 +387,8 @@ func serve(input io.Reader, output io.Writer, invoke func(string) response, stop
 			go func() { done <- invoke(raw) }()
 			select {
 			case res := <-done:
-				go func() { _, err := fmt.Fprintln(output, res.text); written <- err }()
+				replyText := attachReplyID(res.text, next.ID)
+				go func() { _, err := fmt.Fprintln(output, replyText); written <- err }()
 				select {
 				case err := <-written:
 					if err != nil {
@@ -471,6 +496,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			var request struct {
 				APIVersion int    `json:"apiVersion"`
 				Method     string `json:"method"`
+				ID         string `json:"id"`
 				Payload    struct {
 					StreamMetrics bool `json:"streamMetrics"`
 				} `json:"payload"`
@@ -485,7 +511,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			}
 			if request.Method == "reloadVPN" && !active {
 				// The tunnel ended while the app asked: there is nothing to reload, and the app starts one.
-				if !write(json.RawMessage(`{"success":false,"error":"vpn_reload_restart"}`)) {
+				if !write(json.RawMessage(attachReplyID(`{"success":false,"error":"vpn_reload_restart"}`, request.ID))) {
 					select {
 					case <-closed:
 						return 0
@@ -496,7 +522,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 				continue
 			}
 			if isControl && !active {
-				if !write(json.RawMessage(inactiveVPNControlReply(request.Method))) {
+				if !write(json.RawMessage(attachReplyID(inactiveVPNControlReply(request.Method), request.ID))) {
 					select {
 					case <-closed:
 						return 0
@@ -510,7 +536,7 @@ func serveVPNSession(requests <-chan string, closed <-chan struct{}, output io.W
 			go func() { done <- invoke(raw) }()
 			select {
 			case result := <-done:
-				if !write(json.RawMessage(result.text)) {
+				if !write(json.RawMessage(attachReplyID(result.text, request.ID))) {
 					select {
 					case <-closed:
 						return 0

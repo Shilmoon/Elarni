@@ -322,15 +322,9 @@ extension _ProxyProbes on DesktopProxy {
       };
     } on Object catch (error) {
       if (error is PlatformException &&
-          const {
-            'unsupported_ping_method',
-            'deadline',
-            'probe_queue_timeout',
-            'probe_rate_limited',
-            'probe_cancelled',
-            'probe_network_changed',
-            'probe_scheduler_closed',
-          }.contains(error.code)) {
+          (error.code == 'unsupported_ping_method' ||
+              error.code == 'deadline' ||
+              _isProbeSchedulerNonFailure(error.code))) {
         _checkGeneration(generation, manualProbe);
         rethrow;
       }
@@ -349,6 +343,21 @@ extension _ProxyProbes on DesktopProxy {
 
   static const int _maxDesktopSessionProbes = 8;
   static const int _maxPerKeyExternalProbes = 2;
+
+  static const Set<String> _probeSchedulerNonFailureCodes = {
+    'probe_queue_timeout',
+    'probe_rate_limited',
+    'probe_cancelled',
+    'probe_network_changed',
+    'probe_scheduler_closed',
+    'probe_busy',
+    'probe_budget_exhausted',
+    'policy_session_changed',
+    'policy_invalid',
+  };
+
+  static bool _isProbeSchedulerNonFailure(String code) =>
+      _probeSchedulerNonFailureCodes.contains(code);
 
   List<String> _normalizedExternalProbeKeys(
     DesktopCatalog catalog,
@@ -412,7 +421,10 @@ extension _ProxyProbes on DesktopProxy {
     required Duration timeout,
   }) async {
     final keys = _normalizedExternalProbeKeys(catalog, nodeId);
-    final queueDeadline = DateTime.now().add(const Duration(seconds: 30));
+    final queueLimit = Duration(
+      milliseconds: (timeout.inMilliseconds * 2).clamp(500, 30000),
+    );
+    final queueDeadline = DateTime.now().add(queueLimit);
     bool canAcquireLocal() {
       if (_externalProbeActive >= _maxDesktopSessionProbes) return false;
       for (final k in keys) {
@@ -476,23 +488,25 @@ extension _ProxyProbes on DesktopProxy {
     String? permitId;
     try {
       final session = _coreSessionId;
-      final target = session == null
-          ? null
-          : _externalProbeTarget(catalog, nodeId, keys);
-      if (_state == 'connected' && session != null && target != null) {
+      if (_state == 'connected' && session != null) {
+        final target = _externalProbeTarget(catalog, nodeId, keys);
+        if (target == null) {
+          throw desktopError('probe_scheduler_closed');
+        }
         final ttlMs = (timeout.inMilliseconds + 10000).clamp(5000, 120000);
         final priority = automatic ? 'background' : 'normal';
         final useExtraKeys =
             target['group'] == null &&
             target['outboundTag'] != _corePrimaryOutboundTag &&
             keys.isNotEmpty;
+        var networkRetries = 0;
         for (;;) {
           _checkGeneration(generation, manualProbe);
           if (deadline != null && _now >= deadline) {
             throw desktopError('deadline');
           }
           if (_state != 'connected' || _coreSessionId != session) {
-            break;
+            throw desktopError('probe_scheduler_closed');
           }
           final leftMs = queueDeadline.difference(DateTime.now()).inMilliseconds;
           if (leftMs <= 0) throw desktopError('probe_queue_timeout');
@@ -509,10 +523,12 @@ extension _ProxyProbes on DesktopProxy {
               'ttlMs': ttlMs,
               'maxQueueWaitMs': sliceMs,
             });
-            if (res['permitId'] case final String id when id.isNotEmpty) {
-              coreSession = session;
-              permitId = id;
+            final id = res['permitId'];
+            if (id is! String || id.isEmpty) {
+              throw desktopError('probe_scheduler_closed');
             }
+            coreSession = session;
+            permitId = id;
             break;
           } on PlatformException catch (error) {
             if (error.code == 'probe_queue_timeout' ||
@@ -525,16 +541,12 @@ extension _ProxyProbes on DesktopProxy {
             }
             if (error.code == 'probe_network_changed') {
               // Refresh against latest network generation once if still connected.
-              if (_state == 'connected' && _coreSessionId == session) {
+              if (networkRetries++ == 0 &&
+                  _state == 'connected' &&
+                  _coreSessionId == session) {
                 continue;
               }
               rethrow;
-            }
-            if (error.code == 'policy_session_changed' ||
-                error.code == 'probe_scheduler_closed' ||
-                error.code == 'policy_invalid') {
-              // Core stopped or does not expose the target; local cap still applies.
-              break;
             }
             rethrow;
           }
@@ -799,12 +811,43 @@ extension _ProxyProbes on DesktopProxy {
         assets: DesktopProxy._runtimeAssets(catalog),
         optional: (_) => true,
       );
+      final fixedNodeByTag = _ProxyCatalog._policyFixedNodeByTag(
+        catalog,
+        node,
+        config,
+      );
+      final slotByNumber = {
+        for (final info in compiled.policySlotMap.values) info.slot: info,
+      };
+      String? ownerForEndpoint(CatalogMap endpoint) {
+        if (endpoint['memberSlots'] case final List members
+            when members.isNotEmpty) {
+          for (final item in members) {
+            if (item is Map) {
+              final gSlot = (item['group'] as num?)?.toInt();
+              final mSlot = (item['member'] as num?)?.toInt();
+              final found = gSlot == null || mSlot == null
+                  ? null
+                  : slotByNumber[gSlot]?.memberNodes[mSlot];
+              if (found != null) return found;
+            }
+          }
+        }
+        final tag = endpoint['outboundTag'] as String?;
+        return tag == null ? null : fixedNodeByTag[tag];
+      }
+
       await Future.wait([
         for (final endpoint in endpoints)
           if (!failed.contains(endpoint['addressPath']))
             _endpointAddresses(
               endpoint,
-              DesktopProxy._nodeSettings(catalog, node),
+              _ProxyCatalog._resolveEndpointSettings(
+                catalog,
+                node,
+                endpoint,
+                ownerForEndpoint(endpoint),
+              ),
               mapping: mappings[endpoint['addressPath']],
               optional: true,
             ).then<void>((_) {}, onError: (Object _) {}),

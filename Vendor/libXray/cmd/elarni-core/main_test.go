@@ -1505,12 +1505,41 @@ func TestVPNSessionControlMethodsAndInactiveReplies(t *testing.T) {
 	if line := send("readPolicyGroups", `{}`); !strings.Contains(line, `"session":"sess-1"`) {
 		t.Fatalf("active readPolicyGroups: %s", line)
 	}
+	// Request correlation IDs are echoed on active and inactive VPN session control replies.
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"id":"req-active","method":"readPolicyGroups","payload":{}}`+"\n")
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read correlated active reply: %v", err)
+		}
+		if strings.Contains(line, `"event":`) {
+			continue
+		}
+		if !strings.Contains(line, `"id":"req-active"`) || !strings.Contains(line, `"session":"sess-1"`) {
+			t.Fatalf("correlated active reply = %s", line)
+		}
+		break
+	}
 	if line := send("stopVPN", `{}`); !strings.Contains(line, `"success":true`) {
 		t.Fatalf("stopVPN: %s", line)
 	}
 	// Inactive VPN session answers control methods cleanly without killing the reusable owner.
 	if line := send("readPolicyGroups", `{}`); !strings.Contains(line, `"policy_session_changed"`) {
 		t.Fatalf("inactive readPolicyGroups: %s", line)
+	}
+	_, _ = io.WriteString(parent, `{"apiVersion":1,"id":"req-inactive","method":"readPolicyGroups","payload":{}}`+"\n")
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read correlated inactive reply: %v", err)
+		}
+		if strings.Contains(line, `"event":`) {
+			continue
+		}
+		if !strings.Contains(line, `"id":"req-inactive"`) || !strings.Contains(line, `"policy_session_changed"`) {
+			t.Fatalf("correlated inactive reply = %s", line)
+		}
+		break
 	}
 	if line := send("readConnections", `{}`); !strings.Contains(line, `"success":true`) {
 		t.Fatalf("inactive readConnections: %s", line)

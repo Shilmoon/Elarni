@@ -820,6 +820,70 @@ extension _ProxyRuntime on DesktopProxy {
     }
   }
 
+  bool get _hasActiveVPNReply => _vpnPendingReplies.any((p) => !p.timedOut);
+  bool get _hasActiveProxyReply => _proxyPendingReplies.any((p) => !p.timedOut);
+  Completer<CatalogMap>? get _activeVPNReply =>
+      _vpnPendingReplies.where((p) => !p.timedOut).firstOrNull?.completer;
+
+  void _rememberTimedOutControlId(String? id) {
+    if (id == null) return;
+    _timedOutControlIds.add(id);
+    if (_timedOutControlIds.length > 64) {
+      _timedOutControlIds.removeAt(0);
+    }
+  }
+
+  void _failPendingReplies(List<_PendingControlReply> queue) {
+    final drained = queue.toList();
+    queue.clear();
+    for (final entry in drained) {
+      if (!entry.timedOut && !entry.completer.isCompleted) {
+        entry.completer.completeError(desktopError('operation_failed'));
+      }
+    }
+  }
+
+  void _deliverRuntimeReply(
+    bool session,
+    Process process,
+    CatalogMap value,
+  ) {
+    if (session && _vpnReplyProcess != process) {
+      throw const FormatException();
+    }
+    if (!session && _proxyReplyProcess != process) {
+      throw const FormatException();
+    }
+    final queue = session ? _vpnPendingReplies : _proxyPendingReplies;
+    final replyId = value['id'] is String ? value['id']! as String : null;
+    if (replyId != null) {
+      final idx = queue.indexWhere((e) => e.id == replyId);
+      if (idx >= 0) {
+        final entry = queue.removeAt(idx);
+        // Any older entries before a matched id that already timed out can be
+        // pruned from the active queue while keeping their ids remembered so
+        // late arrivals are still silently discarded.
+        for (var i = idx - 1; i >= 0; i--) {
+          if (queue[i].timedOut) {
+            _rememberTimedOutControlId(queue[i].id);
+            queue.removeAt(i);
+          }
+        }
+        if (entry.timedOut) return;
+        if (entry.completer.isCompleted) throw const FormatException();
+        entry.completer.complete(value);
+        return;
+      }
+      if (_timedOutControlIds.remove(replyId)) return;
+      throw const FormatException();
+    }
+    if (queue.isEmpty) throw const FormatException();
+    final head = queue.removeAt(0);
+    if (head.timedOut) return;
+    if (head.completer.isCompleted) throw const FormatException();
+    head.completer.complete(value);
+  }
+
   Future<CatalogMap> _sendLiveControlNow(
     String method,
     CatalogMap payload, {
@@ -842,17 +906,27 @@ extension _ProxyRuntime on DesktopProxy {
     if (_process != launch || _state != 'connected' || _stopping != null) {
       throw desktopError('policy_session_changed');
     }
+    final queue = isVpn ? _vpnPendingReplies : _proxyPendingReplies;
     if (isVpn) {
-      if (_vpnReplyProcess != process || _vpnReply != null) {
+      if (_vpnReplyProcess != process || _hasActiveVPNReply) {
         throw desktopError('policy_session_changed');
       }
     } else {
-      if (_proxyReplyProcess != process || _proxyReply != null) {
+      if (_proxyReplyProcess != process || _hasActiveProxyReply) {
         throw desktopError('policy_session_changed');
       }
     }
+    if (queue.length >= 8) {
+      throw PlatformException(
+        code: 'operation_failed',
+        message: desktopError('operation_failed').message,
+        details: 'control_timeout',
+      );
+    }
+    final controlId = 'c${++_controlReplySeq}';
     final encoded = jsonEncode({
       'apiVersion': 1,
+      'id': controlId,
       'method': method,
       'payload': payload,
     });
@@ -861,18 +935,17 @@ extension _ProxyRuntime on DesktopProxy {
       throw desktopError('request_too_large');
     }
     final completer = Completer<CatalogMap>();
-    if (isVpn) {
-      _vpnReply = completer;
-    } else {
-      _proxyReply = completer;
-    }
+    final pending = _PendingControlReply(completer, id: controlId);
+    queue.add(pending);
     final response = awakeTimeout(
       completer.future,
       timeout ?? _replyTimeout,
     );
+    var wrote = false;
     final write = Future<void>(() async {
       process.stdin.writeln(encoded);
       await process.stdin.flush();
+      wrote = true;
     });
     final CatalogMap reply;
     try {
@@ -881,9 +954,23 @@ extension _ProxyRuntime on DesktopProxy {
         write,
       ], eagerError: true);
       reply = catalogMap(values.first);
+    } on TimeoutException {
+      // Keep the timed-out entry in the queue so any late reply on this pipe
+      // is discarded rather than misassociated with a subsequent command.
+      pending.timedOut = true;
+      _rememberTimedOutControlId(controlId);
+      throw PlatformException(
+        code: 'operation_failed',
+        message: desktopError('operation_failed').message,
+        details: 'control_timeout',
+      );
     } on Object catch (error) {
-      if (isVpn && identical(_vpnReply, completer)) _vpnReply = null;
-      if (!isVpn && identical(_proxyReply, completer)) _proxyReply = null;
+      if (wrote) {
+        pending.timedOut = true;
+        _rememberTimedOutControlId(controlId);
+      } else {
+        queue.remove(pending);
+      }
       if (error is PlatformException) rethrow;
       throw desktopError('policy_session_changed');
     }
@@ -1015,7 +1102,7 @@ extension _ProxyRuntime on DesktopProxy {
         _runningPolicyManifest != null && _coreSessionId != null;
     if (!policyReload) {
       if (launch != _vpnSession ||
-          _vpnReply != null ||
+          _vpnPendingReplies.isNotEmpty ||
           !before.settings.xrayTunEnabled ||
           // Legacy reload handles per-app routing edits only.
           jsonEncode(_runtimeSettings(candidate.settings)) ==
@@ -1178,7 +1265,11 @@ extension _ProxyRuntime on DesktopProxy {
         lease || leased
             ? _readLine(_leaseOutput!)
             : reused
-            ? (_vpnReply = Completer<CatalogMap>()).future
+            ? () {
+                final completer = Completer<CatalogMap>();
+                _vpnPendingReplies.add(_PendingControlReply(completer));
+                return completer.future;
+              }()
             : runtime
             ? _readRuntimeResponse(process, session: session)
             : _readResponse(process),
@@ -1300,31 +1391,25 @@ extension _ProxyRuntime on DesktopProxy {
   }) {
     final ready = Completer<CatalogMap>();
     if (session) {
-      _vpnReply = ready;
+      _vpnPendingReplies.clear();
+      _vpnPendingReplies.add(_PendingControlReply(ready));
     } else {
-      _proxyReply = ready;
+      _proxyPendingReplies.clear();
+      _proxyPendingReplies.add(_PendingControlReply(ready));
       _proxyReplyProcess = process;
     }
     final bytes = BytesBuilder(copy: false);
     void failed() {
       if (!ready.isCompleted)
         ready.completeError(desktopError('operation_failed'));
-      if (session &&
-          _vpnReplyProcess == process &&
-          _vpnReply != null &&
-          !_vpnReply!.isCompleted) {
-        _vpnReply!.completeError(desktopError('operation_failed'));
-        _vpnReply = null;
+      if (session && _vpnReplyProcess == process) {
+        _failPendingReplies(_vpnPendingReplies);
+        _vpnReplyProcess = null;
       }
-      if (session && _vpnReplyProcess == process) _vpnReplyProcess = null;
-      if (!session &&
-          _proxyReplyProcess == process &&
-          _proxyReply != null &&
-          !_proxyReply!.isCompleted) {
-        _proxyReply!.completeError(desktopError('operation_failed'));
-        _proxyReply = null;
+      if (!session && _proxyReplyProcess == process) {
+        _failPendingReplies(_proxyPendingReplies);
+        _proxyReplyProcess = null;
       }
-      if (!session && _proxyReplyProcess == process) _proxyReplyProcess = null;
       process.kill();
     }
 
@@ -1353,27 +1438,8 @@ extension _ProxyRuntime on DesktopProxy {
                 event == 'path' ||
                 event == 'systemDNS' ||
                 event == 'stopped';
-            if (!isKnownEvent && session) {
-              final pending = _vpnReply;
-              if (_vpnReplyProcess != process ||
-                  pending == null ||
-                  pending.isCompleted)
-                throw const FormatException();
-              _vpnReply = null;
-              pending.complete(value);
-            } else if (!isKnownEvent && !session) {
-              if (!ready.isCompleted) {
-                if (identical(_proxyReply, ready)) _proxyReply = null;
-                ready.complete(value);
-              } else {
-                final pending = _proxyReply;
-                if (_proxyReplyProcess != process ||
-                    pending == null ||
-                    pending.isCompleted)
-                  throw const FormatException();
-                _proxyReply = null;
-                pending.complete(value);
-              }
+            if (!isKnownEvent) {
+              _deliverRuntimeReply(session, process, value);
             } else if (event == 'stopped' && session) {
               // The tunnel ended by itself. Its elevated owner waits for the
               // next connect, which then needs no new consent.
@@ -1570,7 +1636,7 @@ extension _ProxyRuntime on DesktopProxy {
   Future<({bool timedOut, Duration elapsed})> _awaitInFlightVPNReply({
     DateTime? deadline,
   }) async {
-    final inFlight = _vpnReply;
+    final inFlight = _activeVPNReply;
     if (inFlight == null) return (timedOut: false, elapsed: Duration.zero);
     final limit = _remainingBudget(deadline, _inFlightReleaseWait());
     if (limit <= Duration.zero) return (timedOut: true, elapsed: Duration.zero);
@@ -1610,7 +1676,7 @@ extension _ProxyRuntime on DesktopProxy {
     if (release &&
         !hold &&
         blockingSession &&
-        _vpnReply != null &&
+        _hasActiveVPNReply &&
         !_storageLost) {
       final result = await _awaitInFlightVPNReply(deadline: deadline);
       inFlightTimedOut = result.timedOut;
@@ -1618,7 +1684,7 @@ extension _ProxyRuntime on DesktopProxy {
     }
     if (launch != null &&
         launch == _vpnSession &&
-        _vpnReply == null &&
+        _vpnPendingReplies.isEmpty &&
         (!_disposed || release) &&
         !_storageLost) {
       try {
@@ -1692,7 +1758,7 @@ extension _ProxyRuntime on DesktopProxy {
     }
     if (_process == launch) _process = null;
     _metricsProcess = null;
-    _proxyReply = null;
+    _failPendingReplies(_proxyPendingReplies);
     _proxyReplyProcess = null;
     _coreStatus = null;
     _systemDnsUnavailable = null;
@@ -1708,14 +1774,14 @@ extension _ProxyRuntime on DesktopProxy {
     if (!_guardHeld && !(release && _guardKept)) return;
     if (release &&
         _vpnSession != null &&
-        _vpnReply != null &&
+        _hasActiveVPNReply &&
         !_storageLost) {
       await _awaitInFlightVPNReply(deadline: deadline);
     }
     final session = _vpnSession;
     final reachable =
         session != null &&
-        _vpnReply == null &&
+        _vpnPendingReplies.isEmpty &&
         (!_disposed || release) &&
         !_storageLost;
     if (!release || reachable) _guardKept = _guardHeld = false;
@@ -1876,6 +1942,8 @@ String desktopFailureCode(
     'probe_cancelled',
     'probe_network_changed',
     'probe_scheduler_closed',
+    'probe_busy',
+    'probe_budget_exhausted',
     ...policyErrorCodes,
   };
   if (code is String && (safe.contains(code) || wintunFailure(code)))

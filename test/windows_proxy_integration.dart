@@ -13497,25 +13497,58 @@ child.stdin.close(); child.wait(timeout=10)
 
   test('long-lived proxy policy IPC switches live manual group without core restart and survives helper crash', () async {
     final port = Uri.parse(profile).port;
-    final subA = (await backend.control.importClientProfiles(
-      content: 'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#Primary',
-    )).snapshot.subscriptions.single;
-    final primaryId = subA.nodes.single.id;
-    final subB = (await backend.control.importClientProfiles(
+    Future<ServerSocket> startTcpRelay() async {
+      final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      unawaited(
+        relay.forEach((client) async {
+          try {
+            final upstreamSocket = await Socket.connect(
+              InternetAddress.loopbackIPv4,
+              port,
+            );
+            client.listen(
+              upstreamSocket.add,
+              onDone: upstreamSocket.close,
+              onError: (Object _) => upstreamSocket.destroy(),
+            );
+            upstreamSocket.listen(
+              client.add,
+              onDone: client.close,
+              onError: (Object _) => client.destroy(),
+            );
+          } on Object {
+            client.destroy();
+          }
+        }).catchError((Object _) {}),
+      );
+      return relay;
+    }
+
+    final relayA = await startTcpRelay();
+    final relayB = await startTcpRelay();
+    addTearDown(() async {
+      await relayA.close();
+      await relayB.close();
+    });
+
+    final sub = (await backend.control.importClientProfiles(
       content:
-          'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#MemberA\n'
-          'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#MemberB',
-    )).snapshot.subscriptions.last;
-    final memAId = subB.nodes[0].id;
-    final memBId = subB.nodes[1].id;
+          'vless://$userID@127.0.0.1:$port?encryption=none&security=none&type=tcp#Primary\n'
+          'vless://$userID@127.0.0.1:${relayA.port}?encryption=none&security=none&type=tcp#MemberA\n'
+          'vless://$userID@127.0.0.1:${relayB.port}?encryption=none&security=none&type=tcp#MemberB',
+    )).snapshot.subscriptions.single;
+    expect(sub.nodes, hasLength(3));
+    final primaryId = sub.nodes[0].id;
+    final memAId = sub.nodes[1].id;
+    final memBId = sub.nodes[2].id;
     await backend.control.selectNode(primaryId);
 
     final createdGroup = await backend.request('createPolicyGroup', {
       'name': 'Live Group',
       'strategy': 'select',
       'members': [
-        {'id': 'mA', 'server': {'subscriptionId': subB.id, 'nodeId': memAId}},
-        {'id': 'mB', 'server': {'subscriptionId': subB.id, 'nodeId': memBId}},
+        {'id': 'mA', 'server': {'subscriptionId': sub.id, 'nodeId': memAId}},
+        {'id': 'mB', 'server': {'subscriptionId': sub.id, 'nodeId': memBId}},
       ],
       'selectedMemberId': 'mA',
     });
@@ -13548,10 +13581,11 @@ child.stdin.close(); child.wait(timeout=10)
         ],
       },
     });
-    await backend.control.assignRoutingProfile(subA.id, routeId);
+    await backend.control.assignRoutingProfile(sub.id, routeId);
 
     coreMethods = <String>[];
     await backend.control.connect();
+    final liveCore = lastProcess!;
     final runCountAfterConnect = coreMethods!.where((m) => m == 'runXrayFromJson').length;
     expect(runCountAfterConnect, 1);
 
@@ -13574,14 +13608,16 @@ child.stdin.close(); child.wait(timeout=10)
       'url': 'http://127.0.0.1:${target.port}/fixture',
       'method': 'GET',
       'mode': 'default',
+      'expectedStatus': 200,
+      'expectedBody': body,
       'timeout': 5,
     });
     expect(ping['status'], 'success');
     expect(coreMethods, contains('reserveProbeStart'));
     expect(coreMethods, contains('releaseProbeStart'));
 
-    // Killing the helper transitions cleanly to failed and clears live policy session.
-    lastProcess!.kill();
+    // Killing the live helper transitions cleanly to failed and clears live policy session.
+    liveCore.kill();
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect((await backend.request('state'))['state'], 'failed');
     expect((await backend.request('readPolicyGroups'))['active'], isFalse);

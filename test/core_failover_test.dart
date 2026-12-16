@@ -803,13 +803,27 @@ void main() {
       required bool tun,
       bool blockWithoutVPN = false,
       bool connectOnUntrustedWiFi = false,
+      bool disconnectOnSleep = false,
+      String primaryPreferredIP = 'inherit',
+      String memAHost = '127.0.0.1',
+      String memBHost = 'member-b.example',
       String selectedMemberId = 'mA',
+      String groupStrategy = 'select',
+      bool includeUrlTestGroup = false,
+      String? fixedV6Host,
     }) {
-      CatalogMap node(String id, String host, String sni) => {
+      CatalogMap node(
+        String id,
+        String host,
+        String sni, {
+        String? ipPreference,
+      }) => {
         'id': id,
         'name': 'Node $id',
         'format': 'xrayProfile',
         'configurationRevision': 'rev-$id',
+        if (ipPreference != null && ipPreference != 'inherit')
+          'ipPreference': ipPreference,
         'config': {
           'outbounds': [
             {
@@ -852,6 +866,7 @@ void main() {
           'inboundAuthEnabled': false,
           'blockWithoutVPN': blockWithoutVPN,
           'connectOnUntrustedWiFi': connectOnUntrustedWiFi,
+          'disconnectOnSleep': disconnectOnSleep,
         },
         'subscriptions': [
           {
@@ -859,9 +874,21 @@ void main() {
             'name': 'Local',
             'status': 'ready',
             'nodes': [
-              node('primary', '127.0.0.1', 'primary.example'),
-              node('memA', '127.0.0.1', 'shared-sni.example'),
-              node('memB', 'member-b.example', 'shared-sni.example'),
+              node(
+                'primary',
+                '127.0.0.1',
+                'primary.example',
+                ipPreference: primaryPreferredIP,
+              ),
+              node('memA', memAHost, 'shared-sni.example'),
+              node('memB', memBHost, 'shared-sni.example'),
+              if (fixedV6Host != null)
+                node(
+                  'fixedV6',
+                  fixedV6Host,
+                  'fixed-v6.example',
+                  ipPreference: 'ipv6',
+                ),
             ],
             'hiddenNodes': const <Object?>[],
           },
@@ -892,6 +919,23 @@ void main() {
                   'domains': ['full:policy.example'],
                   'target': {'kind': 'group', 'groupId': 'g1'},
                 },
+                if (includeUrlTestGroup)
+                  {
+                    'kind': 'custom',
+                    'id': 'r1',
+                    'domains': ['full:latency.example'],
+                    'target': {'kind': 'group', 'groupId': 'g2'},
+                  },
+                if (fixedV6Host != null)
+                  {
+                    'kind': 'custom',
+                    'id': 'r-fixed',
+                    'domains': ['full:fixed.example'],
+                    'target': {
+                      'kind': 'server',
+                      'server': {'subscriptionId': 'sub1', 'nodeId': 'fixedV6'},
+                    },
+                  },
               ],
             },
           },
@@ -900,14 +944,24 @@ void main() {
         'policyGroups': [
           {
             'id': 'g1',
-            'name': 'Manual Group',
-            'strategy': 'select',
-            'selectedMemberId': selectedMemberId,
+            'name': 'Group 1',
+            'strategy': groupStrategy,
+            if (groupStrategy == 'select') 'selectedMemberId': selectedMemberId,
             'members': [
               {'id': 'mA', 'server': {'subscriptionId': 'sub1', 'nodeId': 'memA'}},
               {'id': 'mB', 'server': {'subscriptionId': 'sub1', 'nodeId': 'memB'}},
             ],
           },
+          if (includeUrlTestGroup)
+            {
+              'id': 'g2',
+              'name': 'Latency Group',
+              'strategy': 'url-test',
+              'members': [
+                {'id': 'mA2', 'server': {'subscriptionId': 'sub1', 'nodeId': 'memA'}},
+                {'id': 'mB2', 'server': {'subscriptionId': 'sub1', 'nodeId': 'memB'}},
+              ],
+            },
         ],
         'policyBindings': const <Object?>[],
       };
@@ -916,20 +970,23 @@ void main() {
     CatalogMap makeCompiledPolicyReply(CatalogMap catalogData, {String? nodeId}) {
       final rev = (catalogData['revision'] as num?)?.toInt() ?? 1;
       final groups = catalogList(catalogData['policyGroups']);
-      if (groups.isEmpty) {
-        String host = '127.0.0.1';
+      String hostOf(String id, String fallback) {
         for (final sub in catalogList(catalogData['subscriptions'])) {
           for (final n in catalogList(sub['nodes'])) {
-            if (nodeId == null || n['id'] == nodeId) {
-              final cfg = catalogMap(n['config']);
-              final obs = catalogList(cfg['outbounds']);
+            if (n['id'] == id) {
+              final obs = catalogList(catalogMap(n['config'])['outbounds']);
               if (obs.isNotEmpty) {
                 final vnext = catalogList(catalogMap(obs.first['settings'])['vnext']);
-                if (vnext.isNotEmpty) host = vnext.first['address']! as String;
+                if (vnext.isNotEmpty) return vnext.first['address']! as String;
               }
             }
           }
         }
+        return fallback;
+      }
+
+      if (groups.isEmpty) {
+        final host = nodeId != null ? hostOf(nodeId, '127.0.0.1') : '127.0.0.1';
         final cfg = {
           'outbounds': [
             {'tag': 'proxy', 'protocol': 'vless', 'settings': {'vnext': [{'address': host, 'port': 443}]}},
@@ -944,22 +1001,58 @@ void main() {
       for (var i = 0; i < members.length; i++) {
         if (members[i]['id'] == selectedId) selectedSlot = i;
       }
+      final hasFixedV6 = catalogList(catalogData['subscriptions']).any(
+        (s) => catalogList(s['nodes']).any((n) => n['id'] == 'fixedV6'),
+      );
+      final fixedV6Addr = hasFixedV6 ? hostOf('fixedV6', 'fixed-v6.example') : null;
+      final outbounds = <CatalogMap>[
+        {'tag': 'proxy', 'protocol': 'vless', 'settings': {'vnext': [{'address': '127.0.0.1', 'port': 443}]}},
+        for (var i = 0; i < members.length; i++)
+          {
+            'tag': 'elarni-policy-s$i',
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': hostOf(
+                    catalogMap(members[i]['server'])['nodeId']! as String,
+                    i == 0 ? '127.0.0.1' : 'member-b.example',
+                  ),
+                  'port': 443,
+                },
+              ],
+            },
+          },
+        if (fixedV6Addr != null)
+          {
+            'tag': 'elarni-policy-fixed-0123456789abcdef',
+            'protocol': 'vless',
+            'settings': {'vnext': [{'address': fixedV6Addr, 'port': 443}]},
+            'streamSettings': {
+              'sockopt': {'domainStrategy': 'ForceIPv6'},
+            },
+          },
+        {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}},
+      ];
+      final balancers = <CatalogMap>[
+        for (var gi = 0; gi < groups.length; gi++)
+          {'tag': 'elarni-policy-g$gi', 'selector': ['elarni-exact:elarni-policy-block']},
+      ];
+      final rules = <CatalogMap>[
+        {'type': 'field', 'domain': ['full:policy.example'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'},
+        if (groups.length > 1)
+          {'type': 'field', 'domain': ['full:latency.example'], 'balancerTag': 'elarni-policy-g1', 'ruleTag': 'elarni-policy-r1'},
+        if (fixedV6Addr != null)
+          {
+            'type': 'field',
+            'domain': ['full:fixed.example'],
+            'outboundTag': 'elarni-policy-fixed-0123456789abcdef',
+            'ruleTag': 'elarni-policy-fixed-rule-4-domain',
+          },
+      ];
       final cfg = {
-        'outbounds': [
-          {'tag': 'proxy', 'protocol': 'vless', 'settings': {'vnext': [{'address': '127.0.0.1', 'port': 443}]}},
-          {'tag': 'elarni-policy-s0', 'protocol': 'vless', 'settings': {'vnext': [{'address': '127.0.0.1', 'port': 443}]}},
-          if (members.length > 1)
-            {'tag': 'elarni-policy-s1', 'protocol': 'vless', 'settings': {'vnext': [{'address': 'member-b.example', 'port': 443}]}},
-          {'tag': 'elarni-policy-block', 'protocol': 'blackhole', 'settings': {'response': {'type': 'none'}}},
-        ],
-        'routing': {
-          'balancers': [
-            {'tag': 'elarni-policy-g0', 'selector': ['elarni-exact:elarni-policy-block']},
-          ],
-          'rules': [
-            {'type': 'field', 'domain': ['full:policy.example'], 'balancerTag': 'elarni-policy-g0', 'ruleTag': 'elarni-policy-r0'},
-          ],
-        },
+        'outbounds': outbounds,
+        'routing': {'balancers': balancers, 'rules': rules},
         'elarniPolicy': {'version': 1, 'revision': rev, 'blockTag': 'elarni-policy-block'},
       };
       final raw = jsonEncode(cfg);
@@ -967,7 +1060,7 @@ void main() {
       return {
         'policyVersion': 1,
         'configUtf8': raw,
-        'policyGroupSlots': [g['id']],
+        'policyGroupSlots': [for (final grp in groups) grp['id']],
         'policyServerSlots': [
           for (final m in members) m['server'],
         ],
@@ -978,23 +1071,26 @@ void main() {
           'blockTag': 'elarni-policy-block',
           'requiresDefaultProxy': true,
           'groups': [
-            {
-              'slot': 0,
-              'balancer': 'elarni-policy-g0',
-              'strategy': g['strategy'],
-              'selected': selectedSlot,
-              'members': [
-                for (var i = 0; i < members.length; i++)
-                  {'slot': i, 'tag': 'elarni-policy-s$i', 'prepared': true},
-              ],
-            },
+            for (var gi = 0; gi < groups.length; gi++)
+              {
+                'slot': gi,
+                'balancer': 'elarni-policy-g$gi',
+                'strategy': groups[gi]['strategy'],
+                if (groups[gi]['strategy'] == 'select') 'selected': selectedSlot,
+                'members': [
+                  for (var i = 0; i < members.length; i++)
+                    {'slot': i, 'tag': 'elarni-policy-s$i', 'prepared': true},
+                ],
+              },
           ],
           'rules': [
-            {'slot': 0, 'tags': ['elarni-policy-r0'], 'group': 0},
+            for (var gi = 0; gi < groups.length; gi++)
+              {'slot': gi, 'tags': ['elarni-policy-r$gi'], 'group': gi},
           ],
           'owners': [
-            for (var i = 0; i < members.length; i++)
-              {'tag': 'elarni-policy-s$i', 'group': 0, 'member': i},
+            for (var gi = 0; gi < groups.length; gi++)
+              for (var i = 0; i < members.length; i++)
+                {'tag': 'elarni-policy-s$i', 'group': gi, 'member': i},
           ],
         },
       };
@@ -1024,8 +1120,16 @@ void main() {
               final vnext = catalogList(catalogMap(ob['settings'])['vnext']).first;
               final host = vnext['address']! as String;
               final tag = ob['tag']! as String;
-              final isPolicy = tag.startsWith('elarni-policy-s');
-              final slot = isPolicy ? int.parse(tag.substring('elarni-policy-s'.length)) : null;
+              final isPolicyGroup = tag.startsWith('elarni-policy-s');
+              final isPolicyFixed = tag.startsWith('elarni-policy-fixed-');
+              final slot = isPolicyGroup ? int.parse(tag.substring('elarni-policy-s'.length)) : null;
+              final strategy =
+                  (ob['streamSettings'] is Map &&
+                          (ob['streamSettings'] as Map)['sockopt'] is Map)
+                      ? ((ob['streamSettings'] as Map)['sockopt']
+                              as Map)['domainStrategy']
+                          as String?
+                      : null;
               eps.add({
                 'host': host,
                 'port': 443,
@@ -1033,7 +1137,12 @@ void main() {
                 'physical': true,
                 'supportsTcpProbe': true,
                 'outboundTag': tag,
-                'ownerKind': isPolicy ? 'policyGroup' : 'defaultPrimary',
+                if (strategy != null) 'domainStrategy': strategy,
+                'ownerKind': isPolicyGroup
+                    ? 'policyGroup'
+                    : isPolicyFixed
+                    ? 'policyFixed'
+                    : 'defaultPrimary',
                 if (slot != null)
                   'memberSlots': [
                     {'group': 0, 'member': slot},
@@ -1072,6 +1181,13 @@ void main() {
                   if (resolved[path] case final String ip) {
                     (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
                   }
+                }
+              } else if (tag.startsWith('elarni-policy-fixed-')) {
+                if (unavailable.contains(path)) {
+                  ob['protocol'] = 'blackhole';
+                  ob['settings'] = {'response': {'type': 'none'}};
+                } else if (resolved[path] case final String ip) {
+                  (((ob['settings'] as Map)['vnext'] as List).first as Map)['address'] = ip;
                 }
               }
             }
@@ -1591,6 +1707,960 @@ void main() {
       expect((await proxy.request('state'))['state'], 'failed');
       expect((await proxy.request('readPolicyGroups'))['active'], isFalse);
     });
+
+    // Finding 1: F3 restart recovery must keep saved live manual selection B
+    // when originally-selected member A later recovers DNS on a stable network.
+    test('F3 restart recovery preserves saved live manual selection B when member A DNS recovers', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var memberAResolved = false;
+      var coreStarts = 0;
+      final startPayloads = <CatalogMap>[];
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memAHost: 'member-a.example',
+          memBHost: '127.0.0.1',
+          selectedMemberId: 'mA',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        policyRepairBackoff: const Duration(milliseconds: 40),
+        livenessTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'member-a.example') {
+            if (!memberAResolved) throw const SocketException('NXDOMAIN');
+            return [InternetAddress('192.0.2.11')];
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                coreStarts++;
+                startPayloads.add(copyCatalog(payload));
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f1-$coreStarts');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'selectPolicyMember':
+                return proc.selectMember(payload);
+              case 'reloadRoutingWithPolicy':
+                // Simulate Go reload.go:214 blackhole-to-client on retained tag requiring restart.
+                throw PlatformException(code: 'vpn_reload_restart');
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      expect(coreStarts, 1);
+      final initial = await proxy.request('readPolicyGroups');
+      final gInit = catalogList(initial['groups']).single;
+      expect(gInit['activeMemberId'], isNull);
+      expect(catalogList(gInit['members'])[0]['state'], 'unavailable');
+
+      // Live manual switch to B without restarting core.
+      await proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mB'});
+      expect(coreStarts, 1);
+      expect(catalogList((await proxy.request('readPolicyGroups'))['groups']).single['activeMemberId'], 'mB');
+
+      // Now member A's DNS recovers on the stable network -> reload refuses with
+      // vpn_reload_restart -> F3 performs protected replacement startup.
+      memberAResolved = true;
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline) && coreStarts < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      expect(coreStarts, 2);
+      final afterRestart = await proxy.request('readPolicyGroups');
+      final gAfter = catalogList(afterRestart['groups']).single;
+      expect(gAfter['activeMemberId'], 'mB', reason: 'F3 restart must preserve saved live selection B');
+      expect(catalogList(gAfter['members'])[0]['state'], 'available', reason: 'Recovered member A must become eligible');
+      expect(catalogList(gAfter['members'])[1]['state'], 'active');
+      expect(
+        catalogList(catalogMap(startPayloads.last['policyManifest'])['groups']).single['selected'],
+        1,
+      );
+    });
+
+    // Finding 2: Failed persistence after live selection to B when prior member A
+    // is blocked/unavailable must never silently clear the pending journal while
+    // core keeps routing through unauthorized B.
+    test('failed catalog persistence after live switch from blocked A to B prevents silent divergence and preserves journal on persistent failure', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var coreStarts = 0;
+      var failCommitWrites = 0;
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memAHost: 'member-a.example',
+          memBHost: '127.0.0.1',
+          selectedMemberId: 'mA',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        policyRepairBackoff: const Duration(hours: 1),
+        livenessTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'member-a.example') throw const SocketException('NXDOMAIN');
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            final doc = catalogMap(payload['catalog']);
+            if (doc['pending'] == null && failCommitWrites > 0) {
+              failCommitWrites--;
+              throw PlatformException(code: 'storage_unavailable');
+            }
+            storedEnvelope = copyCatalog(doc);
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                coreStarts++;
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-$coreStarts');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'selectPolicyMember':
+                return proc.selectMember(payload);
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      expect(coreStarts, 1);
+
+      // Sub-case 2a: committed save fails once, rollback save succeeds.
+      // Compensation to unavailable A is refused -> Dart must restart from `before`
+      // so live core returns to blocked A instead of staying on unauthorized B.
+      failCommitWrites = 1;
+      await expectLater(
+        proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mB'}),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'storage_unavailable')),
+      );
+      expect(coreStarts, 2, reason: 'Uncompensatable live selection must restart from before');
+      final afterRollback = await proxy.request('readPolicyGroups');
+      expect(catalogList(afterRollback['groups']).single['activeMemberId'], isNull);
+      expect(storedEnvelope['pending'], isNull);
+
+      // Sub-case 2b: persistent write failure after pending journal was written.
+      // Core must stop (no unauthorized B traffic) and pending journal must NOT be cleared.
+      failCommitWrites = 0;
+      await proxy.request('state');
+      var sawPending = false;
+      var liveCore2Exited = false;
+      final proxy2 = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        policyRepairBackoff: const Duration(hours: 1),
+        livenessTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'member-a.example') throw const SocketException('NXDOMAIN');
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            final doc = catalogMap(payload['catalog']);
+            if (doc['pending'] != null) {
+              sawPending = true;
+              storedEnvelope = copyCatalog(doc);
+              storedRevision++;
+              return {'revision': '$storedRevision'};
+            }
+            if (sawPending) {
+              throw PlatformException(code: 'storage_unavailable');
+            }
+            storedEnvelope = copyCatalog(doc);
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(
+                  proc.exitCode.then((_) {
+                    liveCore2Exited = true;
+                    listener?.close();
+                  }),
+                );
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f2-persist');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'selectPolicyMember':
+                return proc.selectMember(payload);
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(proxy2.dispose);
+      await proxy.dispose();
+      await listener?.close();
+      await proxy2.request('connect');
+      await expectLater(
+        proxy2.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mB'}),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'rollback_failed')),
+      );
+      expect(liveCore2Exited, isTrue, reason: 'Unauthorized live core must be stopped on uncompensatable save failure');
+      expect(storedEnvelope['pending'], isNotNull, reason: 'Pending journal must stay preserved when rollback save fails');
+      await expectLater(
+        proxy2.request('readPolicyGroups'),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'storage_unavailable')),
+      );
+    });
+
+    // Finding 3: Lost/delayed selectPolicyMember reply reconciles via requestId
+    // replay and live readPolicyGroups without misassociating late replies.
+    test('delayed or lost selectPolicyMember ack reconciles via requestId replay and snapshot without reply misassociation', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      final seenRequestIds = <String>[];
+      var selectCalls = 0;
+      var dropDedupOnSecondSwitch = false;
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memAHost: '127.0.0.1',
+          memBHost: '127.0.0.1',
+          selectedMemberId: 'mA',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        replyTimeout: const Duration(milliseconds: 120),
+        livenessTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f3');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'selectPolicyMember':
+                selectCalls++;
+                final reqId = payload['requestId'] as String? ?? '';
+                seenRequestIds.add(reqId);
+                if (selectCalls == 1) {
+                  // Apply B immediately in the core, but delay ack past replyTimeout
+                  // so attempt 1 times out and attempt 2 replays the same requestId.
+                  final applied = proc.selectMember(payload);
+                  await Future<void>.delayed(const Duration(milliseconds: 220));
+                  return applied;
+                }
+                if (selectCalls == 3 && dropDedupOnSecondSwitch) {
+                  // Apply A without storing requestId dedup and delay past timeout:
+                  // retry hits policy_revision_conflict -> reconciled via readPolicyGroups.
+                  final applied = proc.selectMember(payload, recordRequestId: false);
+                  await Future<void>.delayed(const Duration(milliseconds: 220));
+                  return applied;
+                }
+                return proc.selectMember(payload);
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      // Switch 1: attempt 1 times out while core applies B; attempt 2 replays same requestId.
+      await proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mB'});
+      expect(seenRequestIds.length, 2);
+      expect(seenRequestIds[0], seenRequestIds[1], reason: 'Retry must replay identical requestId');
+      expect(catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']).single['selectedMemberId'], 'mB');
+      // Wait past late reply delivery and ensure subsequent readPolicyGroups stays synchronized.
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      final snapAfter1 = await proxy.request('readPolicyGroups');
+      expect(catalogList(snapAfter1['groups']).single['activeMemberId'], 'mB');
+
+      // Switch 2: lost ack + evicted dedup entry -> replay hits conflict -> readPolicyGroups reconciles A.
+      dropDedupOnSecondSwitch = true;
+      await proxy.request('selectPolicyMember', {'id': 'g1', 'memberId': 'mA'});
+      expect(catalogList(catalogMap(storedEnvelope['committed'])['policyGroups']).single['selectedMemberId'], 'mA');
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      final snapAfter2 = await proxy.request('readPolicyGroups');
+      expect(catalogList(snapAfter2['groups']).single['activeMemberId'], 'mA');
+    });
+
+    // Finding 4: F3 restart recovery must carry policyFallback and policyLatency
+    // controller specs into replacement startup.
+    test('F3 restart recovery preserves automatic policyFallback and policyLatency controller specs', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var memberBResolved = false;
+      var coreStarts = 0;
+      final startPayloads = <CatalogMap>[];
+      final checkedGroups = <int>[];
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          groupStrategy: 'fallback',
+          includeUrlTestGroup: true,
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        policyRepairBackoff: const Duration(milliseconds: 40),
+        livenessTargets: const [
+          {'id': 'probe1', 'url': 'https://probe.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+        ],
+        hostLookup: (host) async {
+          if (host == 'member-b.example') {
+            if (!memberBResolved) throw const SocketException('NXDOMAIN');
+            return [InternetAddress('192.0.2.44')];
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'validateConfig':
+                return {'valid': true};
+              case 'runXrayFromJson':
+                coreStarts++;
+                startPayloads.add(copyCatalog(payload));
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f4-$coreStarts');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'reloadRoutingWithPolicy':
+                throw PlatformException(code: 'vpn_reload_restart');
+              case 'checkPolicyGroup':
+                checkedGroups.add((payload['group']! as num).toInt());
+                return proc.snapshot();
+              case 'reserveProbeStart':
+                return {'permitId': 'p-f4', 'session': proc.sessionId, 'networkGeneration': 0};
+              case 'releaseProbeStart':
+                return {'released': true};
+              case 'ping':
+                return {'delay': 15};
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      expect(coreStarts, 1);
+      expect(startPayloads[0]['policyFallback'], isA<Map>());
+      expect(startPayloads[0]['policyLatency'], isA<Map>());
+
+      memberBResolved = true;
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline) && coreStarts < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      expect(coreStarts, 2);
+      expect(startPayloads[1]['policyFallback'], isA<Map>(), reason: 'F3 restart must preserve policyFallback spec');
+      expect(startPayloads[1]['policyLatency'], isA<Map>(), reason: 'F3 restart must preserve policyLatency spec');
+      expect(catalogList(catalogMap(startPayloads[1]['policyFallback'])['targets']), hasLength(1));
+      expect(catalogList(catalogMap(startPayloads[1]['policyLatency'])['targets']), hasLength(1));
+      await proxy.request('checkPolicyGroup', {'id': 'g1'});
+      expect(checkedGroups, contains(0));
+    });
+
+    // Finding 5: Sleep/wake with disconnectOnSleep == false cancels pre-sleep
+    // in-flight DNS lookup and rearms F3 repair on the retained session.
+    test('sleep/wake with disconnectOnSleep disabled invalidates pre-sleep F3 lookup and recovers member B after wake', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      final preSleepDnsStarted = Completer<void>();
+      final releasePreSleepDns = Completer<List<InternetAddress>>();
+      var lookupCount = 0;
+      var wakeResolved = false;
+      final reloadIps = <String>[];
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          disconnectOnSleep: false,
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        policyRepairBackoff: const Duration(milliseconds: 40),
+        livenessTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'member-b.example') {
+            lookupCount++;
+            if (lookupCount == 1) throw const SocketException('NXDOMAIN');
+            if (lookupCount == 2) {
+              if (!preSleepDnsStarted.isCompleted) preSleepDnsStarted.complete();
+              return releasePreSleepDns.future;
+            }
+            if (!wakeResolved) throw const SocketException('NXDOMAIN');
+            return [InternetAddress('192.0.2.55')];
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f5');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'reloadRoutingWithPolicy':
+                reloadIps.add(payload['configJSON']! as String);
+                return proc.reloadPolicy(payload);
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        if (!releasePreSleepDns.isCompleted) {
+          releasePreSleepDns.complete([InternetAddress('192.0.2.1')]);
+        }
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      await preSleepDnsStarted.future.timeout(const Duration(seconds: 5));
+
+      // Enter sleep while keeping session connected: increments _generation & cancels pre-sleep lookup.
+      await proxy.handleSleep(true);
+      releasePreSleepDns.complete([InternetAddress('192.0.2.1')]);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(reloadIps, isEmpty, reason: 'Pre-sleep in-flight DNS completion must be discarded');
+
+      // Wake up and allow DNS to resolve: F3 repair must still be armed and recover member B.
+      wakeResolved = true;
+      await proxy.handleSleep(false);
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      var recovered = false;
+      while (DateTime.now().isBefore(deadline)) {
+        final snap = await proxy.request('readPolicyGroups');
+        if (catalogList(catalogList(snap['groups']).single['members'])[1]['state'] == 'available') {
+          recovered = true;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      expect(recovered, isTrue, reason: 'Retained session F3 repair must recover member B after sleep/wake');
+      expect(reloadIps.single, contains('192.0.2.55'));
+      expect(reloadIps.single, isNot(contains('192.0.2.1')));
+    });
+
+    // Finding 6: IPv6-only fixed policy target with hash-based tag must NOT inherit
+    // IPv4-only primary preference during startup or F3 repair.
+    test('fixed policy target with hash-based tag preserves IPv6 preference under IPv4-only primary during startup and F3 repair', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var fixedResolved = false;
+      String? startedConfig;
+      String? reloadedConfig;
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          primaryPreferredIP: 'ipv4',
+          memBHost: '127.0.0.1',
+          fixedV6Host: 'fixed-v6.example',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        policyRepairBackoff: const Duration(milliseconds: 40),
+        livenessTargets: const [],
+        hostLookup: (host) async {
+          if (host == 'fixed-v6.example') {
+            if (!fixedResolved) throw const SocketException('NXDOMAIN');
+            return [InternetAddress('2001:db8::42')];
+          }
+          return [InternetAddress('127.0.0.1')];
+        },
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                startedConfig = payload['configJSON']! as String;
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f6');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'readPolicyGroups':
+                return proc.snapshot();
+              case 'reloadRoutingWithPolicy':
+                reloadedConfig = payload['configJSON']! as String;
+                return proc.reloadPolicy(payload);
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      // Part A: Startup with IPv6-only fixed target already resolvable under IPv4-only primary.
+      fixedResolved = true;
+      await proxy.request('connect');
+      expect(startedConfig, contains('2001:db8::42'));
+      expect(
+        catalogList(catalogMap(jsonDecode(startedConfig!))['outbounds'])
+            .firstWhere((o) => o['tag'] == 'elarni-policy-fixed-0123456789abcdef')['protocol'],
+        'vless',
+      );
+      await proxy.request('disconnect');
+
+      // Part B: Startup with fixed target NXDOMAIN -> F3 repair recovers IPv6 address.
+      fixedResolved = false;
+      reloadedConfig = null;
+      await proxy.request('connect');
+      expect(
+        catalogList(catalogMap(jsonDecode(startedConfig!))['outbounds'])
+            .firstWhere((o) => o['tag'] == 'elarni-policy-fixed-0123456789abcdef')['protocol'],
+        'blackhole',
+      );
+      fixedResolved = true;
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(deadline) && reloadedConfig == null) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      expect(reloadedConfig, isNotNull);
+      expect(reloadedConfig, contains('2001:db8::42'));
+    });
+
+    // Finding 7: Connected-session external probes must fail closed without
+    // launching any ping when reserveProbeStart refuses or omits permitId.
+    test('external probes issue zero ping commands when connected session scheduler refuses or omits permitId', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var pingIssued = 0;
+      var reserveMode = 'closed';
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '127.0.0.1',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        livenessTargets: const [],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f7');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'reserveProbeStart':
+                if (reserveMode == 'closed') {
+                  throw PlatformException(code: 'probe_scheduler_closed');
+                }
+                if (reserveMode == 'missing') {
+                  return {'session': proc.sessionId, 'networkGeneration': 0};
+                }
+                throw PlatformException(code: 'policy_invalid');
+              case 'ping':
+                pingIssued++;
+                return {'delay': 10};
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      for (final modeAndCode in const [
+        ('closed', 'probe_scheduler_closed'),
+        ('missing', 'probe_scheduler_closed'),
+        ('invalid', 'policy_invalid'),
+      ]) {
+        reserveMode = modeAndCode.$1;
+        await expectLater(
+          proxy.request('pingNode', {
+            'nodeId': 'memA',
+            'protocol': 'proxy',
+            'url': 'https://check.test/generate_204',
+            'method': 'GET',
+            'mode': 'default',
+            'timeout': 5,
+          }),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', modeAndCode.$2)),
+        );
+      }
+      expect(pingIssued, 0, reason: 'No ping subprocess may launch without a valid session permit');
+    });
+
+    // Finding 8: Scheduler cancellation and queue timeouts must be inconclusive
+    // in both liveness monitoring and optimization candidate scoring.
+    test('scheduler cancellation and queue timeout do not trigger liveness failure or candidate cooldown', () async {
+      final ports = await allocPorts();
+      ServerSocket? listener;
+      var livenessReserveCount = 0;
+      var candidateReserveCount = 0;
+      var pingCount = 0;
+      var now = DateTime.utc(2026, 12, 17, 0, 0, 0);
+
+      var storedRevision = 1;
+      CatalogMap storedEnvelope = {
+        'version': 1,
+        'committed': buildPolicyCatalog(
+          socksPort: ports.socks,
+          httpPort: ports.http,
+          tun: false,
+          memBHost: '127.0.0.1',
+        ),
+      };
+
+      final proxy = DesktopProxy(
+        corePath: '/fake/core',
+        domainPath: '/fake/domain',
+        coreFailover: false,
+        clock: () => now,
+        automationProbeSeconds: 1,
+        livenessInterval: const Duration(milliseconds: 50),
+        livenessTargets: const [
+          {'id': 'live', 'url': 'https://live.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+        ],
+        hostLookup: (_) async => [InternetAddress('127.0.0.1')],
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'revision': '$storedRevision', 'catalog': copyCatalog(storedEnvelope)};
+          }
+          if (method == 'saveCatalog') {
+            storedEnvelope = copyCatalog(catalogMap(payload['catalog']));
+            storedRevision++;
+            return {'revision': '$storedRevision'};
+          }
+          return {'stale': false};
+        },
+        domainIO: makeFakeDomain(),
+        domainSync: fakeDomainSync,
+        startProcess: (_) async {
+          late _RuntimeFakeCore proc;
+          proc = _RuntimeFakeCore((method, payload) async {
+            switch (method) {
+              case 'policyCapabilities':
+                return {'manifest': 1, 'selection': 1, 'reload': 1, 'dns': 1, 'clashGroupImport': 0};
+              case 'runXrayFromJson':
+                await listener?.close();
+                listener = await ServerSocket.bind(InternetAddress.loopbackIPv4, ports.socks);
+                unawaited(proc.exitCode.then((_) => listener?.close()));
+                proc.installPolicy(catalogMap(payload['policyManifest']), sessionId: 'sess-f8');
+                return {'session': proc.sessionId, 'networkGeneration': 0, 'policy': proc.snapshot()};
+              case 'reserveProbeStart':
+                final target = catalogMap(payload['target'] ?? const {});
+                // Candidate memA (group 0, member 0) gets scheduler cancellation/queue timeout.
+                if (target['group'] == 0 && target['member'] == 0) {
+                  candidateReserveCount++;
+                  throw PlatformException(
+                    code: candidateReserveCount == 1 ? 'probe_cancelled' : 'probe_queue_timeout',
+                  );
+                }
+                // Primary liveness checks before automation is enabled get probe_cancelled.
+                if (candidateReserveCount == 0 && livenessReserveCount < 3) {
+                  livenessReserveCount++;
+                  throw PlatformException(code: 'probe_cancelled');
+                }
+                return {'permitId': 'p-f8-$livenessReserveCount', 'session': proc.sessionId, 'networkGeneration': 0};
+              case 'releaseProbeStart':
+                return {'released': true};
+              case 'ping':
+                pingCount++;
+                return {'delay': 12, 'delays': [12, 13]};
+              default:
+                return {};
+            }
+          }, keepAliveOn: const {'runXrayFromJson'});
+          return proc;
+        },
+      );
+      addTearDown(() async {
+        await proxy.dispose();
+        await listener?.close();
+      });
+
+      await proxy.request('connect');
+      // Let several liveness ticks hit probe_cancelled: must stay connected with zero noTraffic/ping.
+      final liveDeadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(liveDeadline) && livenessReserveCount < 2) {
+        now = now.add(const Duration(seconds: 2));
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      }
+      expect(livenessReserveCount, greaterThanOrEqualTo(2));
+      expect(pingCount, 0);
+      final stateDuringLiveness = await proxy.request('state');
+      expect(stateDuringLiveness['state'], 'connected');
+      expect(stateDuringLiveness['liveness'], isNot('noTraffic'));
+
+      // Now enable lowestLatency automation so candidate scoring probes memA and hits
+      // probe_cancelled / probe_queue_timeout: candidateFailures must stay empty (no cooldown).
+      await proxy.request('configureAutomation', {
+        'schemaVersion': 1,
+        'enabled': true,
+        'policy': 'lowestLatency',
+        'subscriptionID': 'sub1',
+        'nodeIDs': ['primary', 'memA'],
+        'targets': [
+          {'id': 'h', 'url': 'https://health.test/204', 'expectedStatus': 204, 'expectedBody': ''},
+        ],
+      });
+      now = now.add(const Duration(seconds: 400));
+      final scoreDeadline = DateTime.now().add(const Duration(seconds: 6));
+      while (DateTime.now().isBefore(scoreDeadline) && candidateReserveCount < 1) {
+        now = now.add(const Duration(seconds: 10));
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      }
+      expect(candidateReserveCount, greaterThanOrEqualTo(1));
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      final autoStatus = await proxy.request('automationStatus');
+      expect(
+        catalogMap(autoStatus['candidateFailures']),
+        isEmpty,
+        reason: 'Scheduler refusal/cancellation must not record candidate failure or cooldown',
+      );
+    });
   });
 }
 
@@ -1610,15 +2680,35 @@ final class _RuntimeFakeCore implements Process {
   int revision = 0;
   int policySeq = 0;
   int groupGen = 1;
-  int activeMember = 0;
+  String groupStrategy = 'select';
+  int? activeMember = 0;
   List<CatalogMap> manifestMembers = const [];
+  final Map<String, CatalogMap> _selectAcks = {};
 
   void installPolicy(CatalogMap manifest, {required String sessionId}) {
     this.sessionId = sessionId;
     revision = (manifest['revision'] as num?)?.toInt() ?? 1;
     final g0 = catalogList(manifest['groups']).first;
-    activeMember = (g0['selected'] as num?)?.toInt() ?? 0;
+    groupStrategy = g0['strategy'] as String? ?? 'select';
     manifestMembers = catalogList(g0['members']);
+    final desired = (g0['selected'] as num?)?.toInt();
+    if (groupStrategy == 'select') {
+      final selectedEntry = desired == null
+          ? null
+          : manifestMembers
+                .where((m) => (m['slot']! as num).toInt() == desired)
+                .firstOrNull;
+      activeMember =
+          selectedEntry != null && selectedEntry['prepared'] == true
+          ? desired
+          : null;
+    } else {
+      final firstPrepared = manifestMembers
+          .where((m) => m['prepared'] == true)
+          .firstOrNull;
+      activeMember = (firstPrepared?['slot'] as num?)?.toInt();
+    }
+    _selectAcks.clear();
     policySeq = 1;
     groupGen = 1;
   }
@@ -1631,9 +2721,9 @@ final class _RuntimeFakeCore implements Process {
       {
         'slot': 0,
         'generation': groupGen,
-        'strategy': 'select',
-        'state': 'ready',
-        'active': activeMember,
+        'strategy': groupStrategy,
+        'state': activeMember == null ? 'blocked' : 'ready',
+        if (activeMember != null) 'active': activeMember,
         'members': [
           for (final m in manifestMembers)
             {
@@ -1649,9 +2739,13 @@ final class _RuntimeFakeCore implements Process {
     ],
   };
 
-  CatalogMap selectMember(CatalogMap payload) {
+  CatalogMap selectMember(CatalogMap payload, {bool recordRequestId = true}) {
     if (payload['session'] != sessionId) {
       throw PlatformException(code: 'policy_session_changed');
+    }
+    final reqId = payload['requestId'] as String?;
+    if (reqId != null && reqId.isNotEmpty && _selectAcks.containsKey(reqId)) {
+      return copyCatalog(_selectAcks[reqId]!);
     }
     if ((payload['expectedGroupGeneration'] as num?)?.toInt() != groupGen) {
       throw PlatformException(code: 'policy_revision_conflict');
@@ -1666,7 +2760,11 @@ final class _RuntimeFakeCore implements Process {
     activeMember = member;
     groupGen++;
     policySeq++;
-    return snapshot();
+    final ack = snapshot();
+    if (recordRequestId && reqId != null && reqId.isNotEmpty) {
+      _selectAcks[reqId] = copyCatalog(ack);
+    }
+    return ack;
   }
 
   CatalogMap reloadPolicy(CatalogMap payload) {
@@ -1711,20 +2809,23 @@ final class _RuntimeFakeCore implements Process {
     (line) async {
       final req = catalogMap(jsonDecode(line));
       final method = req['method']! as String;
+      final id = req['id'] as String?;
       final payload = catalogMap(req['payload'] ?? const {});
       try {
         final res = await _handler(method, payload);
         if (keepAliveOn.contains(method)) _keepAlive = true;
         if (!_output.isClosed) {
           _output.add(
-            utf8.encode('${jsonEncode({'success': true, 'data': res})}\n'),
+            utf8.encode(
+              '${jsonEncode({if (id != null) 'id': id, 'success': true, 'data': res})}\n',
+            ),
           );
         }
       } on PlatformException catch (error) {
         if (!_output.isClosed) {
           _output.add(
             utf8.encode(
-              '${jsonEncode({'success': false, 'error': error.code})}\n',
+              '${jsonEncode({if (id != null) 'id': id, 'success': false, 'error': error.code})}\n',
             ),
           );
         }

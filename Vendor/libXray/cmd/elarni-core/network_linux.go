@@ -226,7 +226,15 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 	if json.Unmarshal(validated, &config) != nil {
 		return nil, errors.New("invalid_vpn_config")
 	}
-	hasPolicy := config["elarniPolicy"] != nil
+	hasPolicy := false
+	if rawPolicy := config["elarniPolicy"]; rawPolicy != nil {
+		hasPolicy = true
+		if pm, _ := rawPolicy.(map[string]any); pm != nil {
+			if bt, _ := pm["blockTag"].(string); isReservedLinuxDNSTag(bt) {
+				return nil, errors.New("invalid_vpn_config")
+			}
+		}
+	}
 	outbounds := config["outbounds"].([]any)
 	for i, entry := range outbounds {
 		outbound := entry.(map[string]any)
@@ -279,25 +287,13 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 	routing := config["routing"].(map[string]any)
 	rules := routing["rules"].([]any)
 	for _, entry := range rules[1:] {
-		if rule, _ := entry.(map[string]any); rule != nil && rule["outboundTag"] == "elarni-linux-dns" {
+		if rule, _ := entry.(map[string]any); rule != nil &&
+			(rule["outboundTag"] == "elarni-linux-dns" || rule["balancerTag"] == "elarni-linux-dns") {
 			return nil, errors.New("invalid_vpn_config")
 		}
 	}
-	if balancers, _ := routing["balancers"].([]any); balancers != nil {
-		for _, entry := range balancers {
-			if b, _ := entry.(map[string]any); b != nil {
-				if b["fallbackTag"] == "elarni-linux-dns" {
-					return nil, errors.New("invalid_vpn_config")
-				}
-				if selectors, _ := b["selector"].([]any); selectors != nil {
-					for _, sel := range selectors {
-						if s, _ := sel.(string); s != "" && strings.HasPrefix("elarni-linux-dns", s) {
-							return nil, errors.New("invalid_vpn_config")
-						}
-					}
-				}
-			}
-		}
+	if !validateLinuxRoutingBalancers(routing) {
+		return nil, errors.New("invalid_vpn_config")
 	}
 	dnsRule := rules[0].(map[string]any)
 	dnsRule["outboundTag"] = "elarni-linux-dns"
@@ -314,11 +310,16 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 			}
 			its["elarni-linux-dns"] = its["elarni-windows-dns"]
 			delete(its, "elarni-windows-dns")
-			setRules := set["routing"].(map[string]any)["rules"].([]any)
+			setRouting := set["routing"].(map[string]any)
+			setRules := setRouting["rules"].([]any)
 			for _, ruleEntry := range setRules[1:] {
-				if rule, _ := ruleEntry.(map[string]any); rule != nil && rule["outboundTag"] == "elarni-linux-dns" {
+				if rule, _ := ruleEntry.(map[string]any); rule != nil &&
+					(rule["outboundTag"] == "elarni-linux-dns" || rule["balancerTag"] == "elarni-linux-dns") {
 					return nil, errors.New("invalid_vpn_config")
 				}
+			}
+			if !validateLinuxRoutingBalancers(setRouting) {
+				return nil, errors.New("invalid_vpn_config")
 			}
 			setRule := setRules[0].(map[string]any)
 			setRule["outboundTag"] = "elarni-linux-dns"
@@ -343,6 +344,73 @@ func linuxTunnelConfig(raw []byte, network linuxNetwork, policy *share.WindowsRo
 		return nil, errors.New("invalid_vpn_config")
 	}
 	return encoded, nil
+}
+
+const linuxExactSelectorPrefix = "elarni-exact:"
+
+func isReservedLinuxDNSTag(tag string) bool {
+	return tag == "elarni-linux-dns" || tag == "elarni-linux-dns0" || tag == "elarni-linux-dns1"
+}
+
+// selectorTargetsReservedLinuxDNS mirrors share.selectorTargetsReservedWindowsDNS and Xray's
+// outbound.Manager.Select so no balancer (ordinary or managed) can match the elevated Linux DNS
+// outbound via exact or prefix selectors.
+func selectorTargetsReservedLinuxDNS(selector string) bool {
+	if exact, isExact := strings.CutPrefix(selector, linuxExactSelectorPrefix); isExact {
+		return exact == "elarni-linux-dns"
+	}
+	return strings.HasPrefix("elarni-linux-dns", selector)
+}
+
+func validateLinuxRoutingBalancers(routing map[string]any) bool {
+	rawBalancers, exists := routing["balancers"]
+	if !exists || rawBalancers == nil {
+		return true
+	}
+	balancers, ok := rawBalancers.([]any)
+	if !ok {
+		return false
+	}
+	for _, entry := range balancers {
+		b, ok := entry.(map[string]any)
+		if !ok {
+			return false
+		}
+		if rawTag, hasTag := b["tag"]; hasTag && rawTag != nil {
+			tag, ok := rawTag.(string)
+			if !ok || isReservedLinuxDNSTag(tag) {
+				return false
+			}
+		}
+		if rawFB, hasFB := b["fallbackTag"]; hasFB && rawFB != nil {
+			fb, ok := rawFB.(string)
+			if !ok || isReservedLinuxDNSTag(fb) {
+				return false
+			}
+		}
+		if rawSel, hasSel := b["selector"]; hasSel && rawSel != nil {
+			switch sel := rawSel.(type) {
+			case string:
+				// Match Xray StringList.UnmarshalJSON (`infra/conf/common.go:37`), which splits
+				// string selectors on "," before passing each selector to outbound.Manager.Select.
+				for _, part := range strings.Split(sel, ",") {
+					if selectorTargetsReservedLinuxDNS(part) {
+						return false
+					}
+				}
+			case []any:
+				for _, item := range sel {
+					s, ok := item.(string)
+					if !ok || selectorTargetsReservedLinuxDNS(s) {
+						return false
+					}
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return true
 }
 
 var errLinuxFirewallUnavailable = errors.New("vpn_firewall_unavailable")

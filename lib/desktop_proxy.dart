@@ -267,8 +267,11 @@ final class DesktopProxy {
   _PolicyRepairState? _policyRepair;
   int _policyRepairToken = 0;
   bool _policyRepairBusy = false;
-  Completer<CatalogMap>? _proxyReply;
+  final List<_PendingControlReply> _proxyPendingReplies = [];
   Process? _proxyReplyProcess;
+  final List<_PendingControlReply> _vpnPendingReplies = [];
+  int _controlReplySeq = 0;
+  final List<String> _timedOutControlIds = [];
   final List<_ControlEntry> _controlQueue = [];
   bool _controlBusy = false;
   int _externalProbeActive = 0;
@@ -340,7 +343,6 @@ final class DesktopProxy {
   Future<int>? _leaseExit;
   Future<void> _storageQueue = Future<void>.value();
   Future<Process>? _vpnSession;
-  Completer<CatalogMap>? _vpnReply;
   Process? _vpnReplyProcess;
   final Set<Process> _workers = {};
   final Set<void Function()> _manualProbeCancels = {};
@@ -1276,6 +1278,7 @@ final class DesktopProxy {
       _cancelCamera?.call();
       // Cancel probes even when the connection is allowed to remain up.
       _generation++;
+      _policyRepairToken++;
       _killWorkers();
       if (_catalog?.settings.disconnectOnSleep == true) {
         final existing = _disconnecting;
@@ -1292,13 +1295,26 @@ final class DesktopProxy {
           _disconnecting = task;
           await task;
         }
+      } else {
+        // Keep F3 repair alive for the retained session across sleep (including
+        // missed-wake fallback) while invalidating pre-sleep in-flight lookups.
+        final repair = _policyRepair;
+        if (repair != null &&
+            _state == 'connected' &&
+            _coreSessionId == repair.sessionId) {
+          repair.generation = _generation;
+        }
       }
       if (_automation.sleeping) _automation.status = 'sleeping';
     } else {
-      // System wake: invalidate any pre-sleep F3 repair lookups and retry now.
+      // System wake: invalidate any pre-sleep F3 repair lookups, rearm the
+      // retained session to the post-wake generation, and retry now.
       _policyRepairToken++;
       final repair = _policyRepair;
-      if (repair != null) {
+      if (repair != null &&
+          _state == 'connected' &&
+          _coreSessionId == repair.sessionId) {
+        repair.generation = _generation;
         repair.failures = 0;
         repair.nextRetryAt = _now;
       }
@@ -1618,7 +1634,7 @@ final class _PolicyRepairState {
   final String sessionId;
   int revision;
   int pathEpoch;
-  final int generation;
+  int generation;
   final String server;
   final List<String> backups;
   final String rawConfig;
@@ -1635,6 +1651,13 @@ final class _PolicyRepairState {
   String preparedDigest;
   double nextRetryAt;
   int failures = 0;
+}
+
+final class _PendingControlReply {
+  _PendingControlReply(this.completer, {this.id});
+  final String? id;
+  final Completer<CatalogMap> completer;
+  bool timedOut = false;
 }
 
 final class _ControlEntry {

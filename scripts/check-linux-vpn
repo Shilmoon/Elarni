@@ -537,8 +537,13 @@ def isolated_main(core, selected, protocol='vless'):
                     }
                     return cfg_text, manifest
                 policy_cfg_1, policy_manifest_1 = build_policy_bundle(1)
-                # Marker without manifest must fail closed before supervisor/worker start.
-                owner.request('runVPN', {'configJSON': policy_cfg_1, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
+                # Marker without manifest must fail closed before supervisor/worker start
+                # (use an isolated broker since pre-supervisor refusal exits the process).
+                bad_owner = Core(core); owners.append(bad_owner)
+                try:
+                    bad_owner.request('runVPN', {'configJSON': policy_cfg_1, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}, success=False)
+                finally:
+                    bad_owner.close()
                 options = {'configJSON': policy_cfg_1, 'policyManifest': policy_manifest_1, 'routePolicy': routes, 'reuseSession': True, 'streamMetrics': True, 'memoryLimitMB': 64}
             else:
                 if case=='session-limits':

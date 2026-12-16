@@ -2491,10 +2491,80 @@ func TestLinuxTunnelConfigPostTunDNSBudgetAndReservedTags(t *testing.T) {
 				"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": "elarni-linux-dns"}},
 			}},
 		},
+		"reserved rule balancerTag": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"rules": []any{map[string]any{"type": "field", "network": "tcp", "balancerTag": "elarni-linux-dns"}}},
+		},
+		"reserved balancer tag": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "elarni-linux-dns", "selector": []any{"direct"}}}},
+		},
+		"reserved balancer string selector": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": "elarni-linux-dns"}}},
+		},
+		"reserved balancer comma string selector": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": "direct,elarni-linux"}}},
+		},
+		"reserved balancer exact string selector": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": "elarni-exact:elarni-linux-dns"}}},
+		},
+		"reserved balancer exact array selector": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": []any{"elarni-exact:elarni-linux-dns"}}}},
+		},
+		"reserved balancer prefix array selector": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": []any{"elarni-linux"}}}},
+		},
+		"reserved balancer empty selector": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"routing":   map[string]any{"balancers": []any{map[string]any{"tag": "b1", "selector": []any{""}}}},
+		},
+		"reserved rule-set balancer exact selector": {
+			"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+			"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
+			"elarniRuleSets": map[string]any{
+				"sets": []any{map[string]any{
+					"name":         "rs1",
+					"members":      []any{"direct"},
+					"dns":          map[string]any{"servers": []any{"localhost"}},
+					"dnsOutbounds": map[string]any{},
+					"routing": map[string]any{
+						"balancers": []any{map[string]any{"tag": "b-rs", "selector": "elarni-exact:elarni-linux-dns"}},
+						"rules":     []any{},
+					},
+				}},
+			},
+		},
 	} {
 		raw, _ := json.Marshal(cfg)
 		if _, err := linuxTunnelConfig(raw, network, nil); err == nil {
 			t.Errorf("%s: accepted forbidden elarni-linux-dns reference", name)
 		}
+	}
+	// Legitimate exact/prefix selectors that do not match elarni-linux-dns remain allowed.
+	okCfg, _ := json.Marshal(map[string]any{
+		"inbounds":  []any{map[string]any{"tag": "elarni-tun", "protocol": "tun"}, map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890}},
+		"outbounds": []any{map[string]any{"tag": "proxy", "protocol": "freedom"}, map[string]any{"tag": "direct", "protocol": "freedom"}},
+		"routing": map[string]any{
+			"balancers": []any{
+				map[string]any{"tag": "b-exact", "selector": []any{"elarni-exact:proxy"}},
+				map[string]any{"tag": "b-str", "selector": "proxy,direct"},
+			},
+		},
+	})
+	if _, err := linuxTunnelConfig(okCfg, network, nil); err != nil {
+		t.Fatalf("legitimate balancer selectors rejected: %v", err)
 	}
 }

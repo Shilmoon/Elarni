@@ -309,14 +309,16 @@ extension _ProxyAutomation on DesktopProxy {
             final endpoint = repair.endpointMeta[path];
             if (endpoint == null) return;
             final nodeId = repair.endpointNodeIds[path];
-            final targetNode =
-                nodeId != null && catalog.findNodeById(nodeId) != null
-                ? catalog.node(nodeId)
-                : fallbackNode;
+            final targetSettings = _ProxyCatalog._resolveEndpointSettings(
+              catalog,
+              fallbackNode,
+              endpoint,
+              nodeId,
+            );
             try {
               final addrs = await _endpointAddresses(
                 endpoint,
-                DesktopProxy._nodeSettings(catalog, targetNode),
+                targetSettings,
                 mapping: repair.endpointMappings[path],
                 optional: true,
               );
@@ -349,9 +351,14 @@ extension _ProxyAutomation on DesktopProxy {
         ...repair.staticUnavailable,
         ...remainingUnresolved,
       ];
+      final manifestInput = _manifestWithCurrentManualSelections(
+        repair.rawManifest,
+        catalog,
+        repair.slotMap,
+      );
       final prepared = await _domainOffCall('prepareConfig', {
         'configUtf8': repair.rawConfig,
-        'policyManifest': repair.rawManifest,
+        'policyManifest': manifestInput,
         if (repair.failoverCompiled != null)
           'failover': repair.failoverCompiled,
         'resolved': nextResolved,
@@ -417,6 +424,7 @@ extension _ProxyAutomation on DesktopProxy {
       final done = _operation = Completer<void>();
       try {
         if (isObsolete()) return;
+        final policySpecs = _policyControllerSpecs(catalog, nextManifest);
         final readyForRepair = (
           config: nextConfigUtf8,
           server: repair.server,
@@ -434,8 +442,8 @@ extension _ProxyAutomation on DesktopProxy {
                   transfers: _transferTargets,
                 ),
           policyManifest: nextManifest,
-          policyFallback: null,
-          policyLatency: null,
+          policyFallback: policySpecs.fallback,
+          policyLatency: policySpecs.latency,
           policySlotMap: repair.slotMap,
           policyServerNodes: repair.serverNodes,
           primaryTag: _corePrimaryOutboundTag,
@@ -508,7 +516,7 @@ extension _ProxyAutomation on DesktopProxy {
                 server: repair.server,
                 backups: repair.backups,
                 rawConfig: repair.rawConfig,
-                rawManifest: repair.rawManifest,
+                rawManifest: manifestInput,
                 failoverCompiled: repair.failoverCompiled,
                 resolvedEndpoints: nextResolved,
                 unresolvedPaths: remainingUnresolved,
@@ -856,6 +864,12 @@ extension _ProxyAutomation on DesktopProxy {
       } on PlatformException catch (error) {
         // Nor does its failure count on the new path.
         _checkPath(path);
+        if (error.code == 'cancelled') rethrow;
+        if (_ProxyProbes._isProbeSchedulerNonFailure(error.code)) {
+          // Scheduler refusal, cancellation, or network invalidation is
+          // inconclusive — never server failure evidence.
+          break;
+        }
         final details = error.details is Map
             ? catalogMap(error.details)
             : <String, Object?>{};
@@ -874,7 +888,6 @@ extension _ProxyAutomation on DesktopProxy {
         if (diagnostic['code'] == 'target_dns_failed' ||
             (diagnostic['httpStatus'] as num? ?? 0) != 0)
           invalidTarget = true;
-        if (error.code == 'cancelled') rethrow;
       }
     }
     // Nor does a failure, which would count or postpone that check.
@@ -1027,6 +1040,8 @@ extension _ProxyAutomation on DesktopProxy {
     final generation = _generation, catalog = _catalog!, runtime = _connectedAt;
     final path = _pathEpoch;
     var result = 'noTraffic';
+    var schedulerInconclusive = false;
+    var endpointFailed = false;
     try {
       for (final target in _livenessTargets) {
         try {
@@ -1045,7 +1060,13 @@ extension _ProxyAutomation on DesktopProxy {
           );
           result = 'ok';
           break;
-        } on PlatformException {
+        } on PlatformException catch (error) {
+          if (error.code == 'cancelled' ||
+              _ProxyProbes._isProbeSchedulerNonFailure(error.code)) {
+            schedulerInconclusive = true;
+            break;
+          }
+          endpointFailed = true;
           // The next target may still answer.
         }
       }
@@ -1061,6 +1082,14 @@ extension _ProxyAutomation on DesktopProxy {
         _connectedAt != runtime ||
         path != _pathEpoch)
       return;
+    // Scheduler refusal, cancellation, or network invalidation is inconclusive:
+    // never count it as server failure evidence or trigger `noTraffic`.
+    if (result != 'ok' && schedulerInconclusive && !endpointFailed) {
+      _livenessAt = _now;
+      _livenessUplink = counter('uplinkBytes');
+      _scheduleAutomation();
+      return;
+    }
     _liveness = result;
     _livenessFailures = result == 'ok' ? 0 : _livenessFailures + 1;
     if (result == 'ok') _trafficServer = _serverRevision(catalog);
@@ -1418,8 +1447,11 @@ extension _ProxyAutomation on DesktopProxy {
             }
           } on PlatformException catch (error) {
             _checkAutomation(epoch);
-            // Waiting its turn took the time it needed: it is not a failure.
-            if (error.code == 'deadline') {
+            // Waiting its turn or scheduler refusal/cancellation/invalidation
+            // is inconclusive: never count it as failure or apply cooldown.
+            if (error.code == 'deadline' ||
+                error.code == 'cancelled' ||
+                _ProxyProbes._isProbeSchedulerNonFailure(error.code)) {
               unmeasured ??= id;
               continue;
             }
