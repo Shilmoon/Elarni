@@ -267,6 +267,49 @@ object PerAppList {
     }
 }
 
+/**
+ * Server-test settings normalization and validation shared by [Settings.normalize] and JVM unit tests.
+ * Kept apart from [Settings], whose titles need the application, so unit tests can call it.
+ */
+object ProbeSettings {
+    val modes = listOf("proxy", "tcp", "icmp")
+    val methods = listOf("GET", "HEAD")
+    val variants = listOf("default", "double", "keepalive")
+    const val DEFAULT_URL = "https://www.gstatic.com/generate_204"
+    fun defaults(): JSONObject = obj(
+        "probeMode" to "proxy",
+        "probeTimeout" to 5,
+        "probeMethod" to "GET",
+        "probeVariant" to "default",
+        "probeURL" to DEFAULT_URL,
+        "probeExpectedStatus" to 204,
+        "probeExpectedBody" to "",
+    )
+    fun normalize(raw: JSONObject): JSONObject = defaults().merge(raw).also(::validate)
+    fun validate(value: JSONObject) {
+        // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
+        if (value.opt("probeMode") == "activeProxy") value.put("probeMode", "proxy")
+        val mode = value.opt("probeMode")
+        val timeout = value.opt("probeTimeout")
+        val method = value.opt("probeMethod")
+        val variant = value.opt("probeVariant")
+        val url = value.opt("probeURL")
+        val status = value.opt("probeExpectedStatus")
+        val body = value.opt("probeExpectedBody")
+        if (mode !is String || mode !in modes ||
+            timeout !is Int || timeout !in 1..15 ||
+            method !is String || method !in methods ||
+            variant !is String || variant !in variants ||
+            url !is String ||
+            status !is Int || status !in 200..299 ||
+            body !is String) throw AppFailure("invalid_settings")
+        val probeURI = runCatching { java.net.URI(url) }.getOrNull()
+        if (Catalog.safeURL(url) == null || url.toByteArray().size > 4096 || url.any { it.code <= 32 || it.code == 127 } ||
+            probeURI == null || probeURI.port != -1 && probeURI.port !in 1..65535 || body.toByteArray().size > 4096 ||
+            method == "HEAD" && body.isNotEmpty()) throw AppFailure("invalid_settings")
+    }
+}
+
 object Settings {
     const val DEFAULT_BOOTSTRAP_DNS = "1.1.1.1"
     val logLevels = listOf("none", "error", "warning", "info", "debug")
@@ -321,11 +364,11 @@ object Settings {
         // Chosen on the Logs screen, not in a settings section.
         SettingField("logLevel", tr(R.string.log_level), "warning", "Logs", logLevels),
         SettingField("includeAllNetworks", tr(R.string.capture_all_ip_routes), false, "Apps & routes", detail = tr(R.string.overrides_the_included_route_list_excluded)),
-        SettingField("probeMode", tr(R.string.test_type), "proxy", "Server tests", listOf("proxy", "tcp", "icmp")),
+        SettingField("probeMode", tr(R.string.test_type), "proxy", "Server tests", ProbeSettings.modes),
         SettingField("probeTimeout", tr(R.string.timeout_in_seconds_1_15), 5, "Server tests"),
-        SettingField("probeMethod", tr(R.string.http_method), "GET", "Server tests", listOf("GET", "HEAD")),
-        SettingField("probeVariant", tr(R.string.test_mode), "default", "Server tests", listOf("default", "double", "keepalive")),
-        SettingField("probeURL", tr(R.string.test_url), "https://www.gstatic.com/generate_204", "Server tests"),
+        SettingField("probeMethod", tr(R.string.http_method), "GET", "Server tests", ProbeSettings.methods),
+        SettingField("probeVariant", tr(R.string.test_mode), "default", "Server tests", ProbeSettings.variants),
+        SettingField("probeURL", tr(R.string.test_url), ProbeSettings.DEFAULT_URL, "Server tests"),
         SettingField("probeExpectedStatus", tr(R.string.expected_http_status), 204, "Server tests"),
         SettingField("probeExpectedBody", tr(R.string.expected_response_body), "", "Server tests"),
     )
@@ -384,12 +427,7 @@ object Settings {
         range("socksPort", 1, 65535); range("httpPort", 1, 65535)
         range("subscriptionAutoUpdateHours", 1, 168); range("idleTimeoutSeconds", 30, 3600)
         range("tcpMaxConnections", 1, 4096); range("udpMaxConnections", 1, 4096)
-        range("probeTimeout", 1, 15); range("probeExpectedStatus", 200, 299)
-        val probeURL = value.getString("probeURL")
-        val probeURI = runCatching { java.net.URI(probeURL) }.getOrNull()
-        if (Catalog.safeURL(probeURL) == null || probeURL.toByteArray().size > 4096 || probeURL.any { it.code <= 32 || it.code == 127 } ||
-            probeURI == null || probeURI.port != -1 && probeURI.port !in 1..65535 || value.getString("probeExpectedBody").toByteArray().size > 4096 ||
-            value.getString("probeMethod") == "HEAD" && value.getString("probeExpectedBody").isNotEmpty()) throw AppFailure("invalid_settings")
+        ProbeSettings.validate(value)
         if (value.getInt("socksPort") == value.getInt("httpPort") || (value.getInt("memoryLimitMB") != 0 && value.getInt("memoryLimitMB") !in 40..4096)) throw AppFailure("invalid_settings")
         if (value.getBoolean("allowLAN") && !value.getBoolean("inboundAuthEnabled") || value.getBoolean("inboundAuthEnabled") && credentials == null) throw AppFailure("inbound_credentials_required")
         fun validRange(text: String, min: Int, max: Int): Boolean {
