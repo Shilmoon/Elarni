@@ -1034,8 +1034,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             return moved
         }
         /** Managed-list and geodata scheduling via Rust `managedRefreshSchedule` (kept separate from `subscriptionSchedule`). */
-        fun managedRefreshSchedule(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
-            domain("managedRefreshSchedule", payload)
+        fun managedRefreshSchedule(payload: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
+            val reply = domain("managedRefreshSchedule", payload)
+            if (reply.opt("schemaVersion") != 1) throw AppFailure("native_unavailable")
+            return reply
+        }
         fun retryDelay(failures: Int, domain: (String, JSONObject) -> JSONObject = Native::domain): Int =
             managedRefreshSchedule(obj("op" to "retryDelay", "failures" to failures.coerceAtLeast(0), "mode" to "cap"), domain)
                 .getDouble("delay").toInt()

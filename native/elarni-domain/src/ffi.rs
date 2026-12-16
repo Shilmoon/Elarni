@@ -317,13 +317,18 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
         }
         "managedRefreshSchedule" => {
-            // Guard top-level payload and nested struct fields as JSON objects so serde never
-            // accepts positional JSON arrays for structs.
-            let valid_objects = envelope
-                .payload
-                .as_object()
-                .is_some_and(|fields| fields.get("state").is_none_or(Value::is_object));
-            if !valid_objects {
+            // Guard top-level payload, nested struct fields, and string enum discriminants so
+            // serde never accepts positional JSON arrays or externally-tagged enum objects.
+            let valid_shape = envelope.payload.as_object().is_some_and(|fields| {
+                fields.get("op").is_some_and(Value::is_string)
+                    && fields.get("mode").is_none_or(Value::is_string)
+                    && fields.get("action").is_none_or(Value::is_string)
+                    && fields
+                        .get("failureKind")
+                        .is_none_or(|value| value.is_null() || value.is_string())
+                    && fields.get("state").is_none_or(Value::is_object)
+            });
+            if !valid_shape {
                 return (
                     ELARNI_STATUS_INVALID_ARGUMENT,
                     json!({"error": "invalid managed refresh schedule payload"}),

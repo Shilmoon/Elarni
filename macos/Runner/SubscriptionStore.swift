@@ -34,7 +34,7 @@ struct RefreshSchedule: Codable, Equatable {
   private func encodedState(relativeTo now: Date) -> [String: Any] {
     var state: [String: Any] = [
       "nextRefreshAt": nextRefreshAt.timeIntervalSince(now),
-      "retryIndex": retryIndex < 0 ? 3 : retryIndex,
+      "retryIndex": retryIndex < 0 || retryIndex >= 3 ? 3 : retryIndex,
       "paused": paused,
     ]
     if let retryAt { state["retryAt"] = retryAt.timeIntervalSince(now) }

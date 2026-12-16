@@ -670,9 +670,10 @@ fn managed_refresh_schedule_rejects_invalid_positional_and_non_finite_payloads()
         json!("retryDelay"),
         json!({"op": "appleStep", "action": "due", "state": [1000.0, 0, null, null, false], "now": 1000.0, "interval": 3600.0}),
         json!({"op": "appleStep", "action": "due", "state": null, "now": 1000.0, "interval": 3600.0}),
-        // Unknown ops, unknown fields, missing required fields, and invalid bounds.
+        // Unknown ops, unknown fields, object-shaped enums, missing required fields, and invalid bounds.
         json!({"op": "unknown"}),
         json!({"op": "retryDelay", "failures": 1, "mode": "bogus"}),
+        json!({"op": "retryDelay", "failures": 1, "mode": {"cap": null}}),
         json!({"op": "retryDelay", "failures": 1, "extra": true}),
         json!({"op": "retryDelay"}),
         json!({"op": "clockCheck", "now": 100.0, "longest": -1.0}),
@@ -680,6 +681,8 @@ fn managed_refresh_schedule_rejects_invalid_positional_and_non_finite_payloads()
         json!({"op": "interval", "seconds": 100.0}),
         json!({"op": "approvalWait", "now": 100.0, "interval": -1.0}),
         json!({"op": "managedOutcome", "now": 100.0, "interval": -1.0, "failed": true}),
+        json!({"op": "appleStep", "action": {"due": null}, "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": {"approval": null}}),
         json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0, "failureKind": "other"}),
         json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0}, "now": 100.0, "interval": 3600.0, "category": "refresh"}),
         json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "extra": 1}, "now": 100.0, "interval": 3600.0}),

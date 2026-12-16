@@ -1891,10 +1891,16 @@ final class DesktopCatalog {
         _ => {},
       };
 
+  CatalogMap _managedSchedule(CatalogMap payload) {
+    final reply = domain('managedRefreshSchedule', payload);
+    if (reply['schemaVersion'] != 1) throw desktopError('native_unavailable');
+    return reply;
+  }
+
   // Whether a scheduled refresh is due, delegated to Rust managedRefreshSchedule
   // (clockCheck, including the +3600 s clock-set-back correction grace).
   bool refreshDue(Object? at, num longest) =>
-      domain('managedRefreshSchedule', {
+      _managedSchedule({
         'op': 'clockCheck',
         'at': at is num && at.isFinite ? at : null,
         'now': now,
@@ -1964,7 +1970,7 @@ final class DesktopCatalog {
 
   // Every failed managed-list or geofile refresh retries after this many seconds.
   int managedRetryDelay(int failures) =>
-      (domain('managedRefreshSchedule', {
+      (_managedSchedule({
             'op': 'retryDelay',
             'failures': failures < 0 ? 0 : failures,
             'mode': 'cap',
@@ -2254,7 +2260,7 @@ final class DesktopCatalog {
     final previousFailures = item['managedFailures'] as int? ?? 0;
     final previousNext = item['nextManagedRefreshAt'];
     final CatalogMap? outcome = sourceId == null || error != null
-        ? domain('managedRefreshSchedule', {
+        ? _managedSchedule({
             'op': 'managedOutcome',
             'now': now,
             'interval': 86400,
