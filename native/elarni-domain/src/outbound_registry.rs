@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -16,7 +17,10 @@ use crate::policy_budget::{
     BudgetDimension, BudgetError, COMMON_MAX_OUTBOUNDS, FinalConfigMeasurement, PolicyBudgetLimits,
     check_final_xray_config_budget,
 };
-use crate::profile::{OutboundDnsView, host_key, outbound_dependencies, profile_endpoints};
+use crate::profile::{
+    DnsHostViewIndex, OutboundDnsView, ProfileEndpoint, host_key, outbound_dependencies,
+    profile_endpoints,
+};
 
 /// Default namespace prefix for Elarni-generated outbounds and balancers.
 pub(crate) const DEFAULT_NAMESPACE_PREFIX: &str = "elarni-";
@@ -60,48 +64,173 @@ const FALLBACK_NAMESPACE_ROOTS: [&str; 18] = [
 /// Credential and secret keys replaced with [`PER_APP_NAME_PLACEHOLDER`] at any depth before
 /// hashing an outbound's public settings (F4).
 ///
-/// Includes all 21 legacy `PER_APP_NAME_SECRETS` keys verbatim plus HTTP/header and auxiliary
-/// credential keys so legacy Per-App and Recovery hashes remain byte-for-byte compatible while
-/// excluding every credential field from outbound tag hashes.
-const SANITIZED_SECRET_KEYS: [&str; 37] = [
+/// Includes all 21 legacy `PER_APP_NAME_SECRETS` keys verbatim plus key-material (`echServerKeys`,
+/// private/signing keys) and credential camelCase/snake_case variants so legacy Per-App and
+/// Recovery hashes remain byte-for-byte compatible while excluding all credentials and key
+/// material from outbound tag hashes.
+const SANITIZED_SECRET_KEYS: [&str; 71] = [
+    "access_key",
+    "access_token",
+    "accesskey",
+    "accesstoken",
     "api-key",
+    "api_key",
     "apikey",
     "auth",
+    "auth_token",
     "authorization",
+    "authtoken",
+    "bearer",
+    "client_key",
+    "client_secret",
     "clientkey",
+    "clientsecret",
     "cookie",
     "credential",
     "credentials",
     "decryption",
+    "ech_key",
+    "ech_private_key",
+    "ech_server_keys",
+    "echkey",
+    "echprivatekey",
+    "echserverkeys",
     "email",
     "encryption",
+    "hmac",
     "id",
+    "id_token",
+    "idtoken",
+    "jwt",
     "key",
+    "master_key",
+    "masterkey",
     "mldsa65seed",
     "mldsa65verify",
+    "oauth",
     "obfs-password",
+    "obfs_password",
     "obfspassword",
     "pass",
     "passphrase",
     "password",
+    "pre_shared_key",
+    "preshared_key",
     "presharedkey",
+    "private_key",
     "privatekey",
     "proxy-authorization",
     "psk",
+    "public_key",
     "publickey",
+    "refresh_token",
+    "refreshtoken",
     "secret",
+    "secret_key",
     "secretkey",
     "secrets",
     "seed",
+    "session",
+    "session_id",
+    "session_token",
+    "sessionid",
+    "sessiontoken",
     "set-cookie",
+    "shared_secret",
+    "sharedsecret",
     "shortid",
     "shortids",
+];
+
+/// Additional exact secret keys checked alongside [`SANITIZED_SECRET_KEYS`].
+const SANITIZED_EXTRA_SECRET_KEYS: [&str; 9] = [
+    "signature",
+    "signing_key",
+    "signingkey",
     "token",
     "user",
     "username",
     "uuid",
     "x-api-key",
+    "x-auth-token",
 ];
+
+/// Case-insensitive check for sensitive credential/auth keys outside `"headers"` maps.
+fn is_sensitive_field_key(lower: &str) -> bool {
+    SANITIZED_SECRET_KEYS.contains(&lower) || SANITIZED_EXTRA_SECRET_KEYS.contains(&lower)
+}
+
+/// Case-insensitive check for authentication/credential HTTP transport header names inside
+/// `"headers"` maps (e.g. `Authorization`, `X-Auth-Token`, `X-Api-Key`, `X-Session-Id`,
+/// `X-Signature`, `Cookie`), while preserving non-secret public headers such as `Host`,
+/// `User-Agent`, `Accept`, and `Content-Type`.
+fn is_sensitive_header_name(lower: &str) -> bool {
+    if is_sensitive_field_key(lower) {
+        return true;
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "auth"
+                    | "authenticate"
+                    | "authorization"
+                    | "token"
+                    | "tokens"
+                    | "key"
+                    | "keys"
+                    | "apikey"
+                    | "secret"
+                    | "secrets"
+                    | "pass"
+                    | "password"
+                    | "passphrase"
+                    | "pwd"
+                    | "cookie"
+                    | "cookies"
+                    | "cred"
+                    | "credential"
+                    | "credentials"
+                    | "session"
+                    | "sessionid"
+                    | "sig"
+                    | "sign"
+                    | "signature"
+                    | "bearer"
+                    | "jwt"
+                    | "oauth"
+                    | "csrf"
+                    | "xsrf"
+                    | "hmac"
+            )
+        })
+    {
+        return true;
+    }
+    [
+        "auth",
+        "token",
+        "secret",
+        "password",
+        "passphrase",
+        "cookie",
+        "credential",
+        "session",
+        "signature",
+        "bearer",
+        "jwt",
+        "oauth",
+        "apikey",
+        "clientkey",
+        "privatekey",
+        "secretkey",
+        "accesskey",
+        "signingkey",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
 /// Local identifiers, display labels, and session-slot metadata stripped from the top-level
 /// outbound object before computing its sanitized settings hash (F4).
@@ -167,7 +296,12 @@ fn sanitize_value(value: &Value, is_root: bool, in_headers: bool) -> Value {
                 if !in_headers && NESTED_STRIPPED_LOCAL_KEYS.contains(&lower.as_str()) {
                     continue;
                 }
-                let next_value = if SANITIZED_SECRET_KEYS.contains(&lower.as_str()) {
+                let is_secret = if in_headers {
+                    is_sensitive_header_name(&lower)
+                } else {
+                    is_sensitive_field_key(&lower)
+                };
+                let next_value = if is_secret {
                     json!(PER_APP_NAME_PLACEHOLDER)
                 } else {
                     sanitize_value(child, false, in_headers || lower == "headers")
@@ -454,9 +588,50 @@ impl fmt::Debug for PlacedEndpointPath {
     }
 }
 
-/// Extracts [`PlacedEndpointPath`] records for a single normalized outbound against `dns_hosts`.
-/// Returns an empty vector for non-client/non-endpoint helpers (`blackhole`, `loopback`, `dns`,
-/// plain `freedom`).
+/// Extracts [`PlacedEndpointPath`] records for outbound `source_index` directly from an
+/// already-computed full-graph `profile_endpoints` slice, preserving `dialerProxy` dependency
+/// physicality (`freedom` chains) and inherited `domain_strategy`, and rewriting paths to
+/// `target_index` when placing into another outbounds array.
+pub fn placed_endpoints_for_outbound(
+    endpoints: &[ProfileEndpoint],
+    source_index: usize,
+    target_index: Option<usize>,
+) -> Vec<PlacedEndpointPath> {
+    let source_prefix = format!("/outbounds/{source_index}/");
+    let source_root = format!("/outbounds/{source_index}");
+    endpoints
+        .iter()
+        .filter(|ep| ep.address_path.starts_with(&source_prefix))
+        .map(|ep| {
+            let rewrite_path = |path: &str| -> String {
+                match target_index {
+                    Some(idx) if idx == source_index => path.to_owned(),
+                    Some(idx) => path.strip_prefix(&source_prefix).map_or_else(
+                        || path.to_owned(),
+                        |rest| format!("/outbounds/{idx}/{rest}"),
+                    ),
+                    None => path
+                        .strip_prefix(&source_root)
+                        .map_or_else(|| path.to_owned(), str::to_owned),
+                }
+            };
+            PlacedEndpointPath {
+                outbound_index: target_index,
+                address_path: rewrite_path(&ep.address_path),
+                stream_path: ep.stream_path.as_deref().map(rewrite_path),
+                host: ep.host.clone(),
+                port: ep.port,
+                physical: ep.physical,
+                bootstrap_addresses: ep.addresses.clone(),
+                domain_strategy: ep.domain_strategy.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Extracts [`PlacedEndpointPath`] records for a standalone (unchained) normalized outbound
+/// against `dns_hosts`. Prefer [`placed_endpoints_for_outbound`] whenever the full compiled
+/// outbound graph is available so `dialerProxy` dependencies preserve exact `physical` status.
 pub fn extract_placed_endpoints(
     outbound: &Value,
     outbound_index: Option<usize>,
@@ -469,31 +644,7 @@ pub fn extract_placed_endpoints(
     let Ok(endpoints) = profile_endpoints(&synthetic) else {
         return Vec::new();
     };
-    endpoints
-        .into_iter()
-        .map(|ep| {
-            let rewrite_path = |path: String| -> String {
-                match outbound_index {
-                    Some(idx) => path
-                        .strip_prefix("/outbounds/0/")
-                        .map_or(path.clone(), |rest| format!("/outbounds/{idx}/{rest}")),
-                    None => path
-                        .strip_prefix("/outbounds/0")
-                        .map_or(path.clone(), str::to_owned),
-                }
-            };
-            PlacedEndpointPath {
-                outbound_index,
-                address_path: rewrite_path(ep.address_path),
-                stream_path: ep.stream_path.map(rewrite_path),
-                host: ep.host,
-                port: ep.port,
-                physical: ep.physical,
-                bootstrap_addresses: ep.addresses,
-                domain_strategy: ep.domain_strategy,
-            }
-        })
-        .collect()
+    placed_endpoints_for_outbound(&endpoints, 0, outbound_index)
 }
 
 /// Complete normalized effective configuration of a placed outbound held in memory for
@@ -673,10 +824,13 @@ impl fmt::Debug for EffectiveOutboundConfig {
 /// Snapshot of every tag, string literal, and wildcard selector prefix already present in a
 /// provider profile or base compiled config, used to prevent tag collisions and accidental
 /// capture by provider balancer/observatory wildcards (F4).
+///
+/// Backed by copy-on-write `Arc<BTreeSet<String>>` so cloning a registry during speculative
+/// candidate evaluation in `rule_sets.rs` is O(1) unless mutated.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct ProviderNamespace {
-    occupied: BTreeSet<String>,
-    wildcards: BTreeSet<String>,
+    occupied: Arc<BTreeSet<String>>,
+    wildcards: Arc<BTreeSet<String>>,
 }
 
 impl ProviderNamespace {
@@ -704,13 +858,14 @@ impl ProviderNamespace {
     }
 
     fn collect_config(&mut self, config: &Value, collect_wildcards: bool) {
+        let occupied = Arc::make_mut(&mut self.occupied);
         // Iterative traversal avoids stack overflow on adversarial deep JSON.
         let mut stack = vec![config];
         while let Some(node) = stack.pop() {
             match node {
                 Value::String(text) => {
                     if !text.is_empty() && text.len() <= MAX_TAG_BYTES {
-                        self.occupied.insert(text.clone());
+                        occupied.insert(text.clone());
                     }
                 }
                 Value::Array(items) => {
@@ -721,7 +876,7 @@ impl ProviderNamespace {
                 Value::Object(map) => {
                     for (key, value) in map {
                         if !key.is_empty() && key.len() <= MAX_TAG_BYTES {
-                            self.occupied.insert(key.clone());
+                            occupied.insert(key.clone());
                         }
                         stack.push(value);
                     }
@@ -764,10 +919,10 @@ impl ProviderNamespace {
     fn record_selector_str(&mut self, sel: &str, collect_wildcards: bool) {
         if let Some(exact) = sel.strip_prefix("elarni-exact:") {
             if !exact.is_empty() && exact.len() <= MAX_TAG_BYTES {
-                self.occupied.insert(exact.to_owned());
+                Arc::make_mut(&mut self.occupied).insert(exact.to_owned());
             }
         } else if collect_wildcards {
-            self.wildcards.insert(sel.to_owned());
+            Arc::make_mut(&mut self.wildcards).insert(sel.to_owned());
         }
     }
 
@@ -780,13 +935,13 @@ impl ProviderNamespace {
                 && !tag.is_empty()
                 && tag.len() <= MAX_TAG_BYTES
             {
-                self.occupied.insert(tag.to_owned());
+                Arc::make_mut(&mut self.occupied).insert(tag.to_owned());
             }
             if let Some(fallback) = balancer.get("fallbackTag").and_then(Value::as_str)
                 && !fallback.is_empty()
                 && fallback.len() <= MAX_TAG_BYTES
             {
-                self.occupied.insert(fallback.to_owned());
+                Arc::make_mut(&mut self.occupied).insert(fallback.to_owned());
             }
             if let Some(selectors) = balancer.get("selector").and_then(Value::as_array) {
                 for sel in selectors.iter().filter_map(Value::as_str) {
@@ -805,7 +960,7 @@ impl ProviderNamespace {
     pub fn add_occupied(&mut self, tag: impl Into<String>) {
         let tag = tag.into();
         if !tag.is_empty() && tag.len() <= MAX_TAG_BYTES {
-            self.occupied.insert(tag);
+            Arc::make_mut(&mut self.occupied).insert(tag);
         }
     }
 
@@ -816,12 +971,12 @@ impl ProviderNamespace {
         if let Some(exact) = selector.strip_prefix("elarni-exact:") {
             self.add_occupied(exact.to_owned());
         } else {
-            self.wildcards.insert(selector);
+            Arc::make_mut(&mut self.wildcards).insert(selector);
         }
     }
 
     pub fn add_wildcard(&mut self, prefix: impl Into<String>) {
-        self.wildcards.insert(prefix.into());
+        Arc::make_mut(&mut self.wildcards).insert(prefix.into());
     }
 
     pub fn is_occupied(&self, candidate: &str) -> bool {
@@ -845,14 +1000,6 @@ impl ProviderNamespace {
     /// Returns `true` if an empty-string wildcard (`""`) captures the entire tag namespace.
     pub fn captures_all(&self) -> bool {
         self.wildcards.contains("")
-    }
-
-    pub fn occupied_count(&self) -> usize {
-        self.occupied.len()
-    }
-
-    pub fn wildcard_count(&self) -> usize {
-        self.wildcards.len()
     }
 }
 
@@ -903,6 +1050,9 @@ pub struct PlacementRequest {
     pub endpoints: Vec<PlacedEndpointPath>,
     /// Optional explicit tag (for `DefaultPrimary`, `Provider`, or named `Helper` outbounds).
     pub preferred_tag: Option<String>,
+    /// Optional naming-hash override for freshly allocated Recovery tags (hashes the standing
+    /// outbound before fragmentation/mux/fingerprint for legacy `{prefix}failover-<hash>` parity).
+    pub(crate) naming_hash_override: Option<u64>,
 }
 
 impl PlacementRequest {
@@ -918,11 +1068,17 @@ impl PlacementRequest {
             owner,
             endpoints,
             preferred_tag: None,
+            naming_hash_override: None,
         }
     }
 
     pub fn with_preferred_tag(mut self, tag: impl Into<String>) -> Self {
         self.preferred_tag = Some(tag.into());
+        self
+    }
+
+    pub(crate) fn with_naming_hash(mut self, hash: u64) -> Self {
+        self.naming_hash_override = Some(hash);
         self
     }
 }
@@ -1157,12 +1313,12 @@ impl OutboundRegistry {
             .unwrap();
         let namespace = ProviderNamespace::from_config(profile);
         let mut registry = Self::new(base_prefix, namespace)?;
-        let dns_hosts = &profile["dns"]["hosts"];
+        let dns_index = DnsHostViewIndex::new(&profile["dns"]["hosts"]);
         let all_endpoints = profile_endpoints(profile).unwrap_or_default();
         for (idx, outbound) in outbounds.iter().enumerate() {
             let tag = outbound["tag"].as_str().unwrap().to_owned();
-            let dns_view = crate::profile::outbound_dns_view(&all_endpoints, idx, dns_hosts);
-            let endpoints = extract_placed_endpoints(outbound, Some(idx), dns_hosts);
+            let dns_view = dns_index.view_for(&all_endpoints, idx);
+            let endpoints = placed_endpoints_for_outbound(&all_endpoints, idx, Some(idx));
             let effective = EffectiveOutboundConfig::new(
                 outbound.clone(),
                 PreferredIp::Automatic,
@@ -1198,7 +1354,7 @@ impl OutboundRegistry {
     ) -> Result<Self, OutboundRegistryError> {
         let namespace = ProviderNamespace::from_config(config);
         let mut registry = Self::new(base_prefix.to_owned(), namespace)?;
-        let dns_hosts = &config["dns"]["hosts"];
+        let dns_index = DnsHostViewIndex::new(&config["dns"]["hosts"]);
         let all_endpoints = profile_endpoints(config).unwrap_or_default();
         let failover_prefix = format!("{base_prefix}{RECOVERY_ROLE_SEGMENT}");
         let per_app_prefix = format!("{base_prefix}{PER_APP_ROLE_SEGMENT}");
@@ -1212,8 +1368,8 @@ impl OutboundRegistry {
                 .as_str()
                 .ok_or(OutboundRegistryError::InvalidTag)?;
             validate_tag_str(tag)?;
-            let dns_view = crate::profile::outbound_dns_view(&all_endpoints, idx, dns_hosts);
-            let endpoints = extract_placed_endpoints(outbound, Some(idx), dns_hosts);
+            let dns_view = dns_index.view_for(&all_endpoints, idx);
+            let endpoints = placed_endpoints_for_outbound(&all_endpoints, idx, Some(idx));
             if idx == 0 {
                 let effective = EffectiveOutboundConfig::new(
                     outbound.clone(),
@@ -1246,7 +1402,8 @@ impl OutboundRegistry {
                     LogicalOwner::PerApp {
                         process: tag.to_owned(),
                     },
-                    preferred_ip,
+                    // Legacy Per-App outbounds do not inherit tunnel `preferred_ip`.
+                    PreferredIp::Automatic,
                 )
             } else if tag.starts_with(&policy_fixed_prefix) {
                 (
@@ -1284,8 +1441,44 @@ impl OutboundRegistry {
                     preferred_ip,
                 )
             };
-            let effective =
-                EffectiveOutboundConfig::new(outbound.clone(), eff_ip, dns_view, BTreeMap::new())?;
+            let mut bootstrap_hosts = BTreeMap::new();
+            let mut entry_dns_view = dns_view;
+            if is_recovery
+                && let Some(own_hosts_obj) = config
+                    .get(crate::profile::FAILOVER_HOSTS_KEY)
+                    .and_then(|map| map.get(tag))
+                    .and_then(Value::as_object)
+            {
+                let mut merged = config["dns"]["hosts"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                for (name, val) in own_hosts_obj {
+                    let addrs: Vec<String> = match val {
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        Value::String(s) => vec![s.clone()],
+                        _ => Vec::new(),
+                    };
+                    if !addrs.is_empty() {
+                        bootstrap_hosts.insert(name.clone(), addrs);
+                    }
+                    if !merged.keys().any(|key| host_key(key) == host_key(name)) {
+                        merged.insert(name.clone(), val.clone());
+                    }
+                }
+                entry_dns_view =
+                    crate::profile::outbound_dns_view(&all_endpoints, idx, &Value::Object(merged));
+            }
+            let effective = EffectiveOutboundConfig::new(
+                outbound.clone(),
+                eff_ip,
+                entry_dns_view,
+                bootstrap_hosts,
+            )?;
             registry.insert_explicit_entry(
                 tag.to_owned(),
                 domain,
@@ -1465,32 +1658,6 @@ impl OutboundRegistry {
             return Err(OutboundRegistryError::OwnerDomainMismatch);
         }
         let hash = effective.sanitized_hash(OwnershipDomain::Recovery);
-        self.place_hashed_internal(
-            OwnershipDomain::Recovery,
-            RECOVERY_ROLE_SEGMENT,
-            hash,
-            effective,
-            owner,
-            endpoints,
-            true,
-            &BTreeSet::new(),
-        )
-    }
-
-    /// Like [`Self::place_recovery`], hashing `naming_outbound` (the pre-fragment/pre-mux
-    /// standing outbound) so `failover_servers` and `failover_candidates` keep identical legacy
-    /// `{prefix}failover-<16-hex>` tags while storing the complete compiled effective outbound.
-    pub(crate) fn place_recovery_with_naming_base(
-        &mut self,
-        effective: EffectiveOutboundConfig,
-        naming_outbound: &Value,
-        owner: LogicalOwner,
-        endpoints: Vec<PlacedEndpointPath>,
-    ) -> Result<String, OutboundRegistryError> {
-        if owner.domain() != OwnershipDomain::Recovery {
-            return Err(OutboundRegistryError::OwnerDomainMismatch);
-        }
-        let hash = sanitized_outbound_hash(naming_outbound);
         self.place_hashed_internal(
             OwnershipDomain::Recovery,
             RECOVERY_ROLE_SEGMENT,
@@ -1755,25 +1922,45 @@ impl OutboundRegistry {
         requests: &[PlacementRequest],
         retained: &[RetainedOutbound],
     ) -> Result<ReconciliationReport, OutboundRegistryError> {
+        let mut extra_reasons = Vec::new();
+        let assigned_tags = self.reconcile_retained_step(requests, retained, &mut extra_reasons)?;
+        let mut report = self.finalize_reconciliation(retained, &extra_reasons);
+        report.assigned_tags = assigned_tags;
+        Ok(report)
+    }
+
+    /// Incremental stage of F4 reconciliation used across compile phases (`compile_tunnel`,
+    /// `apply_per_app_routing_with_registry`, `rule_sets::stand_in`):
+    /// - Pass 1 preserves unambiguous exact `(domain, effective)` matches from `retained`.
+    /// - Pass 2 allocates fresh tags for unmatched requests while blocking ALL retained tags not
+    ///   preserved by `self`, ensuring a retired/changed retained tag is never reused.
+    /// - Records immediate conflict/ambiguity reasons (`AmbiguousRetainedTag`,
+    ///   `RetainedTagConflict`, `PrimaryOutboundChanged`) in `restart_reasons`.
+    pub(crate) fn reconcile_retained_step(
+        &mut self,
+        requests: &[PlacementRequest],
+        retained: &[RetainedOutbound],
+        restart_reasons: &mut Vec<RestartReason>,
+    ) -> Result<Vec<String>, OutboundRegistryError> {
         for req in requests {
             if req.owner.domain() != req.domain {
                 return Err(OutboundRegistryError::OwnerDomainMismatch);
             }
         }
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let mut restart_reasons: Vec<RestartReason> = Vec::new();
-        let mut push_reason = |reason: RestartReason| {
-            if !restart_reasons.contains(&reason) {
-                restart_reasons.push(reason);
+        let push_reason = |reasons: &mut Vec<RestartReason>, reason: RestartReason| {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
             }
         };
 
-        // Step 1: Index retained entries and detect internal snapshot ambiguity.
-        let mut all_retained_tags: BTreeSet<String> = BTreeSet::new();
+        // Index retained entries by tag and `(domain, sanitized_hash)` bucket.
         let mut retained_by_tag: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         let mut retained_by_bucket: BTreeMap<(OwnershipDomain, u64), Vec<usize>> = BTreeMap::new();
         for (idx, item) in retained.iter().enumerate() {
-            all_retained_tags.insert(item.tag.clone());
             retained_by_tag
                 .entry(item.tag.as_str())
                 .or_default()
@@ -1788,13 +1975,11 @@ impl OutboundRegistry {
         let mut ambiguous_retained_indices: BTreeSet<usize> = BTreeSet::new();
         for indices in retained_by_tag.values() {
             if indices.len() > 1 {
-                // Conflicting retained entries sharing one tag.
-                push_reason(RestartReason::AmbiguousRetainedTag);
+                push_reason(restart_reasons, RestartReason::AmbiguousRetainedTag);
                 ambiguous_retained_indices.extend(indices.iter().copied());
             }
         }
-        // Group non-conflicting retained entries by identical `(domain, effective)`.
-        // Linear scan per bucket avoids hashing secret values while remaining exact in memory.
+
         let retained_matches_for =
             |domain: OwnershipDomain, effective: &EffectiveOutboundConfig| -> Vec<usize> {
                 let hash = effective.sanitized_hash(domain);
@@ -1810,12 +1995,12 @@ impl OutboundRegistry {
                     .unwrap_or_default()
             };
 
-        // Step 2: Deduplicate requests into unique `(domain, effective)` candidates within each
-        // compatible domain (preserving request order).
+        // Deduplicate requests into unique `(domain, effective)` candidates within each domain.
         struct UniqueCandidate {
             domain: OwnershipDomain,
             effective: EffectiveOutboundConfig,
             sanitized_hash: u64,
+            naming_hash: u64,
             endpoints: Vec<PlacedEndpointPath>,
             preferred_tag: Option<String>,
             owners: Vec<LogicalOwner>,
@@ -1825,6 +2010,7 @@ impl OutboundRegistry {
         let mut request_to_unique: Vec<usize> = Vec::with_capacity(requests.len());
         for req in requests {
             let hash = req.effective.sanitized_hash(req.domain);
+            let naming_hash = req.naming_hash_override.unwrap_or(hash);
             let existing = unique.iter().position(|cand| {
                 cand.domain == req.domain
                     && cand.sanitized_hash == hash
@@ -1842,6 +2028,7 @@ impl OutboundRegistry {
                     domain: req.domain,
                     effective: req.effective.clone(),
                     sanitized_hash: hash,
+                    naming_hash,
                     endpoints: req.endpoints.clone(),
                     preferred_tag: req.preferred_tag.clone(),
                     owners: vec![req.owner.clone()],
@@ -1851,34 +2038,24 @@ impl OutboundRegistry {
             }
         }
 
-        let mut preserved_tags: BTreeSet<String> = BTreeSet::new();
         let mut preserved_retained_indices: BTreeSet<usize> = BTreeSet::new();
         let mut blocked_retained_tags: BTreeSet<String> = BTreeSet::new();
 
-        // Account for entries already placed in `self` before `reconcile_retained` was invoked
-        // (for instance, `DefaultPrimary` and `Recovery` already registered on `self` when
-        // reconciling policy/Per-App requests).
+        // Preserve retained tags already matched by pre-existing entries in `self`.
         for (r_idx, item) in retained.iter().enumerate() {
             if ambiguous_retained_indices.contains(&r_idx) {
                 continue;
             }
-            if let Some(existing) = self.entry(&item.tag) {
-                if existing.domain == item.domain && existing.effective == item.effective {
-                    preserved_tags.insert(item.tag.clone());
-                    preserved_retained_indices.insert(r_idx);
-                } else if item.domain == OwnershipDomain::DefaultPrimary {
-                    push_reason(RestartReason::PrimaryOutboundChanged);
-                } else if item.domain == OwnershipDomain::Recovery {
-                    push_reason(RestartReason::RecoveryOutboundChanged);
-                }
-            } else if item.domain == OwnershipDomain::DefaultPrimary && self.primary_tag.is_some() {
-                push_reason(RestartReason::PrimaryOutboundChanged);
+            if let Some(existing) = self.entry(&item.tag)
+                && existing.domain == item.domain
+                && existing.effective == item.effective
+            {
+                preserved_retained_indices.insert(r_idx);
             }
         }
 
-        // Step 3: Pass 1 — preserve unambiguous retained tags whose exact `(domain, effective)`
-        // matches and whose tag remains free of namespace/wildcard/cross-domain conflicts.
-
+        // Pass 1: preserve unambiguous retained tags whose exact `(domain, effective)` matches
+        // and whose tag remains free of provider namespace/wildcard/cross-domain conflicts.
         for cand in &mut unique {
             let matches = retained_matches_for(cand.domain, &cand.effective);
             if matches.is_empty() {
@@ -1889,7 +2066,7 @@ impl OutboundRegistry {
                     .iter()
                     .any(|idx| ambiguous_retained_indices.contains(idx))
             {
-                push_reason(RestartReason::AmbiguousRetainedTag);
+                push_reason(restart_reasons, RestartReason::AmbiguousRetainedTag);
                 for idx in matches {
                     blocked_retained_tags.insert(retained[idx].tag.clone());
                 }
@@ -1899,26 +2076,20 @@ impl OutboundRegistry {
             let old_tag = &retained[r_idx].tag;
             let explicit_matches_old = cand.preferred_tag.as_deref() == Some(old_tag.as_str());
 
-            // Check whether `self` already has this exact entry placed (e.g. primary reserved
-            // before calling reconcile_retained).
             if let Some(existing) = self.entry(old_tag) {
                 if existing.domain == cand.domain && existing.effective == cand.effective {
                     for owner in &cand.owners {
                         self.attach_owner(old_tag, owner.clone());
                     }
                     cand.assigned_tag = Some(old_tag.clone());
-                    preserved_tags.insert(old_tag.clone());
                     preserved_retained_indices.insert(r_idx);
                     continue;
                 }
-                // Another domain or different effective config already occupies `old_tag`.
-                push_reason(RestartReason::RetainedTagConflict);
+                push_reason(restart_reasons, RestartReason::RetainedTagConflict);
                 blocked_retained_tags.insert(old_tag.clone());
                 continue;
             }
 
-            // For non-explicitly-named roles (PerApp, PolicyFixed, PolicyGroup, Recovery), the
-            // retained tag must still be free in the new provider namespace & wildcards.
             let can_preserve = if explicit_matches_old {
                 self.namespace.matching_wildcard(old_tag).is_none()
                     && !self.reserved_tags.contains(old_tag)
@@ -1929,12 +2100,11 @@ impl OutboundRegistry {
             };
 
             if !can_preserve {
-                push_reason(RestartReason::RetainedTagConflict);
+                push_reason(restart_reasons, RestartReason::RetainedTagConflict);
                 blocked_retained_tags.insert(old_tag.clone());
                 continue;
             }
 
-            // Preserve `old_tag` verbatim!
             let first_owner = cand.owners[0].clone();
             if cand.domain == OwnershipDomain::DefaultPrimary {
                 self.reserve_primary(
@@ -1943,10 +2113,11 @@ impl OutboundRegistry {
                     cand.endpoints.clone(),
                 )?;
             } else {
-                self.insert_explicit_entry(
+                self.insert_entry_with_hash(
                     old_tag.clone(),
                     cand.domain,
                     cand.effective.clone(),
+                    cand.naming_hash,
                     first_owner,
                     cand.endpoints.clone(),
                     cand.domain.is_reserved_domain(),
@@ -1956,7 +2127,6 @@ impl OutboundRegistry {
                 self.attach_owner(old_tag, owner.clone());
             }
             cand.assigned_tag = Some(old_tag.clone());
-            preserved_tags.insert(old_tag.clone());
             preserved_retained_indices.insert(r_idx);
         }
 
@@ -1967,75 +2137,8 @@ impl OutboundRegistry {
             }
         }
 
-        // Step 4: Detect ambiguous secret-only collision buckets and reserved-domain changes.
-        let mut new_by_bucket: BTreeMap<(OwnershipDomain, u64), Vec<usize>> = BTreeMap::new();
-        for (u_idx, cand) in unique.iter().enumerate() {
-            new_by_bucket
-                .entry((cand.domain, cand.sanitized_hash))
-                .or_default()
-                .push(u_idx);
-        }
-
-        let mut all_buckets: BTreeSet<(OwnershipDomain, u64)> = BTreeSet::new();
-        all_buckets.extend(retained_by_bucket.keys().copied());
-        all_buckets.extend(new_by_bucket.keys().copied());
-
-        for bucket @ (domain, _) in all_buckets {
-            let ret_list = retained_by_bucket
-                .get(&bucket)
-                .map_or(&[][..], Vec::as_slice);
-            let new_list = new_by_bucket.get(&bucket).map_or(&[][..], Vec::as_slice);
-
-            let unmatched_retained = ret_list
-                .iter()
-                .filter(|idx| !preserved_retained_indices.contains(idx))
-                .count();
-            let unmatched_new = new_list
-                .iter()
-                .filter(|&&u_idx| unique[u_idx].assigned_tag.is_none())
-                .count();
-
-            if unmatched_retained > 0 && unmatched_new > 0 {
-                match domain {
-                    OwnershipDomain::DefaultPrimary => {
-                        push_reason(RestartReason::PrimaryOutboundChanged);
-                    }
-                    OwnershipDomain::Recovery => {
-                        push_reason(RestartReason::RecoveryOutboundChanged);
-                    }
-                    OwnershipDomain::PerApp
-                    | OwnershipDomain::PolicyFixed
-                    | OwnershipDomain::PolicyGroup => {
-                        if ret_list.len() >= 2 || new_list.len() >= 2 {
-                            push_reason(RestartReason::AmbiguousSecretCollision);
-                        }
-                    }
-                    OwnershipDomain::Provider | OwnershipDomain::Helper => {}
-                }
-            }
-        }
-
-        // Also detect DefaultPrimary changed even across different hashes/tags.
-        let had_retained_primary = retained
-            .iter()
-            .any(|item| item.domain == OwnershipDomain::DefaultPrimary);
-        let primary_preserved = retained.iter().enumerate().any(|(idx, item)| {
-            item.domain == OwnershipDomain::DefaultPrimary
-                && preserved_retained_indices.contains(&idx)
-        });
-        if had_retained_primary
-            && !primary_preserved
-            && (unique
-                .iter()
-                .any(|c| c.domain == OwnershipDomain::DefaultPrimary)
-                || self.primary_tag.is_some())
-        {
-            push_reason(RestartReason::PrimaryOutboundChanged);
-        }
-
-        // Step 5: Pass 2 — allocate fresh collision-free tags for all unmatched candidates,
-        // strictly forbidding reuse of any tag in `blocked_retained_tags`.
-        let mut added_tags: BTreeSet<String> = BTreeSet::new();
+        // Pass 2: allocate fresh collision-free tags for all unmatched candidates, strictly
+        // forbidding reuse of any tag in `blocked_retained_tags`.
         for cand in &mut unique {
             if cand.assigned_tag.is_some() {
                 continue;
@@ -2044,10 +2147,9 @@ impl OutboundRegistry {
             let tag = if let Some(ref preferred) = cand.preferred_tag {
                 validate_tag_str(preferred)?;
                 if blocked_retained_tags.contains(preferred) {
-                    // Explicit preferred tag had changed settings in retained snapshot.
                     match cand.domain {
                         OwnershipDomain::DefaultPrimary => {
-                            push_reason(RestartReason::PrimaryOutboundChanged);
+                            push_reason(restart_reasons, RestartReason::PrimaryOutboundChanged);
                             self.reserve_primary(
                                 preferred.clone(),
                                 cand.effective.clone(),
@@ -2055,7 +2157,7 @@ impl OutboundRegistry {
                             )?
                         }
                         _ => {
-                            push_reason(RestartReason::RetainedTagConflict);
+                            push_reason(restart_reasons, RestartReason::RetainedTagConflict);
                             let fresh =
                                 self.allocate_named_tag(preferred, &blocked_retained_tags)?;
                             self.insert_explicit_entry(
@@ -2094,7 +2196,7 @@ impl OutboundRegistry {
                 self.place_hashed_internal(
                     cand.domain,
                     role_segment,
-                    cand.sanitized_hash,
+                    cand.naming_hash,
                     cand.effective.clone(),
                     first_owner,
                     cand.endpoints.clone(),
@@ -2105,13 +2207,10 @@ impl OutboundRegistry {
             for owner in cand.owners.iter().skip(1) {
                 self.attach_owner(&tag, owner.clone());
             }
-            cand.assigned_tag = Some(tag.clone());
-            if !preserved_tags.contains(&tag) {
-                added_tags.insert(tag);
-            }
+            cand.assigned_tag = Some(tag);
         }
 
-        let assigned_tags: Vec<String> = request_to_unique
+        Ok(request_to_unique
             .into_iter()
             .map(|u_idx| {
                 unique[u_idx]
@@ -2119,29 +2218,169 @@ impl OutboundRegistry {
                     .clone()
                     .expect("every unique candidate is assigned in pass 1 or pass 2")
             })
-            .collect();
+            .collect())
+    }
 
+    /// Evaluates the complete F4 [`ReconciliationReport`] for the finalized registry `self`
+    /// against `retained`, merging any conflict/ambiguity reasons captured during placement.
+    pub(crate) fn finalize_reconciliation(
+        &self,
+        retained: &[RetainedOutbound],
+        extra_reasons: &[RestartReason],
+    ) -> ReconciliationReport {
+        let mut restart_reasons: Vec<RestartReason> = Vec::new();
+        let mut push_reason = |reason: RestartReason| {
+            if !restart_reasons.contains(&reason) {
+                restart_reasons.push(reason);
+            }
+        };
+        for &reason in extra_reasons {
+            push_reason(reason);
+        }
+
+        let mut all_retained_tags: BTreeSet<String> = BTreeSet::new();
+        let mut retained_by_tag: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut retained_by_bucket: BTreeMap<(OwnershipDomain, u64), Vec<usize>> = BTreeMap::new();
+        for (idx, item) in retained.iter().enumerate() {
+            all_retained_tags.insert(item.tag.clone());
+            retained_by_tag
+                .entry(item.tag.as_str())
+                .or_default()
+                .push(idx);
+            let hash = item.effective.sanitized_hash(item.domain);
+            retained_by_bucket
+                .entry((item.domain, hash))
+                .or_default()
+                .push(idx);
+        }
+
+        let mut ambiguous_retained_indices: BTreeSet<usize> = BTreeSet::new();
+        for indices in retained_by_tag.values() {
+            if indices.len() > 1 {
+                push_reason(RestartReason::AmbiguousRetainedTag);
+                ambiguous_retained_indices.extend(indices.iter().copied());
+            }
+        }
+
+        let mut preserved_tags: BTreeSet<String> = BTreeSet::new();
+        let mut preserved_retained_indices: BTreeSet<usize> = BTreeSet::new();
+        for (r_idx, item) in retained.iter().enumerate() {
+            if ambiguous_retained_indices.contains(&r_idx) {
+                continue;
+            }
+            if let Some(existing) = self.entry(&item.tag) {
+                if existing.domain == item.domain && existing.effective == item.effective {
+                    preserved_tags.insert(item.tag.clone());
+                    preserved_retained_indices.insert(r_idx);
+                } else if item.domain == OwnershipDomain::DefaultPrimary {
+                    push_reason(RestartReason::PrimaryOutboundChanged);
+                } else if item.domain == OwnershipDomain::Recovery {
+                    push_reason(RestartReason::RecoveryOutboundChanged);
+                }
+            } else if item.domain == OwnershipDomain::DefaultPrimary && self.primary_tag.is_some() {
+                push_reason(RestartReason::PrimaryOutboundChanged);
+            }
+        }
+
+        // Group finalized entries by `(domain, effective.sanitized_hash(domain))` bucket to detect
+        // ambiguous secret-only collision churn and reserved-domain replacements.
+        let mut new_by_bucket: BTreeMap<(OwnershipDomain, u64), Vec<usize>> = BTreeMap::new();
+        for (e_idx, entry) in self.entries.iter().enumerate() {
+            let hash = entry.effective.sanitized_hash(entry.domain);
+            new_by_bucket
+                .entry((entry.domain, hash))
+                .or_default()
+                .push(e_idx);
+        }
+
+        let mut all_buckets: BTreeSet<(OwnershipDomain, u64)> = BTreeSet::new();
+        all_buckets.extend(retained_by_bucket.keys().copied());
+        all_buckets.extend(new_by_bucket.keys().copied());
+
+        for bucket @ (domain, _) in all_buckets {
+            let ret_list = retained_by_bucket
+                .get(&bucket)
+                .map_or(&[][..], Vec::as_slice);
+            let new_list = new_by_bucket.get(&bucket).map_or(&[][..], Vec::as_slice);
+
+            let unmatched_retained = ret_list
+                .iter()
+                .filter(|idx| !preserved_retained_indices.contains(idx))
+                .count();
+            let unmatched_new = new_list
+                .iter()
+                .filter(|&&e_idx| !preserved_tags.contains(&self.entries[e_idx].tag))
+                .count();
+
+            if unmatched_retained > 0 && unmatched_new > 0 {
+                match domain {
+                    OwnershipDomain::DefaultPrimary => {
+                        push_reason(RestartReason::PrimaryOutboundChanged);
+                    }
+                    OwnershipDomain::Recovery => {
+                        push_reason(RestartReason::RecoveryOutboundChanged);
+                    }
+                    OwnershipDomain::PerApp
+                    | OwnershipDomain::PolicyFixed
+                    | OwnershipDomain::PolicyGroup => {
+                        if ret_list.len() >= 2 || new_list.len() >= 2 {
+                            push_reason(RestartReason::AmbiguousSecretCollision);
+                        }
+                    }
+                    OwnershipDomain::Provider | OwnershipDomain::Helper => {}
+                }
+            }
+        }
+
+        let had_retained_primary = retained
+            .iter()
+            .any(|item| item.domain == OwnershipDomain::DefaultPrimary);
+        let primary_preserved = retained.iter().enumerate().any(|(idx, item)| {
+            item.domain == OwnershipDomain::DefaultPrimary
+                && preserved_retained_indices.contains(&idx)
+        });
+        if had_retained_primary && !primary_preserved && self.primary_tag.is_some() {
+            push_reason(RestartReason::PrimaryOutboundChanged);
+        }
+
+        let added_tags: BTreeSet<String> = self
+            .entries
+            .iter()
+            .map(|e| &e.tag)
+            .filter(|tag| !preserved_tags.contains(*tag))
+            .cloned()
+            .collect();
         let retired_tags: BTreeSet<String> = all_retained_tags
             .difference(&preserved_tags)
             .cloned()
             .collect();
 
-        // Hard F4 invariant: no newly added non-primary tag may ever reuse a retired retained tag.
+        // Hard F4 invariant: no newly added client/recovery tag may ever reuse a retired retained tag.
         debug_assert!(
             added_tags
                 .iter()
-                .filter(|t| Some(t.as_str()) != self.primary_tag.as_deref())
+                .filter(|t| {
+                    self.entry(t).is_some_and(|e| {
+                        matches!(
+                            e.domain,
+                            OwnershipDomain::Recovery
+                                | OwnershipDomain::PerApp
+                                | OwnershipDomain::PolicyFixed
+                                | OwnershipDomain::PolicyGroup
+                        )
+                    })
+                })
                 .all(|t| !retired_tags.contains(t))
         );
 
-        Ok(ReconciliationReport {
-            assigned_tags,
+        ReconciliationReport {
+            assigned_tags: Vec::new(),
             preserved_tags,
             added_tags,
             retired_tags,
             requires_restart: !restart_reasons.is_empty(),
             restart_reasons,
-        })
+        }
     }
 
     /// Computes checked counts of placed physical outbound instances and physical endpoints per
@@ -2432,46 +2671,8 @@ impl OutboundRegistry {
         sanitized_hash: u64,
         blocked_tags: &BTreeSet<String>,
     ) -> Result<String, OutboundRegistryError> {
-        if self.namespace.captures_all() {
-            return Err(OutboundRegistryError::WildcardCapturesNamespace);
-        }
-        let mut saw_wildcard = false;
-        for ns_prefix in self.candidate_prefixes() {
-            let base = format!("{ns_prefix}{role_segment}{sanitized_hash:016x}");
-            if base.len() > MAX_TAG_BYTES {
-                continue;
-            }
-            if self.namespace.matching_wildcard(&base).is_some() {
-                saw_wildcard = true;
-                continue;
-            }
-            if !self.is_tag_taken(&base, blocked_tags) {
-                return Ok(base);
-            }
-            let suffixed_prefix = format!("{base}-");
-            if self.namespace.matching_wildcard(&suffixed_prefix).is_some() {
-                saw_wildcard = true;
-                continue;
-            }
-            for suffix in 1..=MAX_COLLISION_SUFFIXES {
-                let candidate = format!("{base}-{suffix}");
-                if candidate.len() > MAX_TAG_BYTES {
-                    break;
-                }
-                if self.namespace.matching_wildcard(&candidate).is_some() {
-                    saw_wildcard = true;
-                    continue;
-                }
-                if !self.is_tag_taken(&candidate, blocked_tags) {
-                    return Ok(candidate);
-                }
-            }
-        }
-        if saw_wildcard {
-            Err(OutboundRegistryError::WildcardCapturesNamespace)
-        } else {
-            Err(OutboundRegistryError::TagSpaceExhausted)
-        }
+        let suffix = format!("{role_segment}{sanitized_hash:016x}");
+        self.allocate_named_tag(&suffix, blocked_tags)
     }
 
     fn allocate_named_tag(

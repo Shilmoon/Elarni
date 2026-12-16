@@ -7033,13 +7033,13 @@ fn provider_policy_rule_tags_are_sanitized_and_still_follow_recovery() {
     assert!(spoof_rule.get("outboundTag").is_none());
 }
 
-// F1 end-to-end: A failover candidate with a different IP preference than the primary tunnel
-// does not share the primary's Per-App outbound (effective IP preference differs in memory).
+// Finding 1 regression: Compiling an IPv4 primary with an IPv6 Recovery backup candidate and a
+// Per-App local proxy (`socks://127.0.0.1:1099`) must keep the Recovery backup admitted cleanly
+// without `"endpoint"` exclusion because legacy Per-App outbounds do not inherit tunnel `preferred_ip`.
 #[test]
-fn failover_candidate_with_different_preferred_ip_does_not_deduplicate_per_app_outbound() {
+fn failover_ipv6_candidate_is_admitted_with_per_app_local_proxy_on_ipv4_primary() {
     let server_a = node("proxy", "a.example.com");
     let server_b = node("b", "b.example.com");
-    let per_app_server = node("app-srv", "app.example.com");
     let own_routes: RouteModel = serde_json::from_value(json!({
         "rules": [{"action": "direct", "domains": ["full:one.test"], "ips": []}],
         "dnsServers": ["1.1.1.1"],
@@ -7055,7 +7055,7 @@ fn failover_candidate_with_different_preferred_ip_does_not_deduplicate_per_app_o
         "perAppMode": "bypass",
         "perAppProcesses": ["telegram"],
         "perAppTargets": [
-            {"process": "telegram", "target": "server", "server": per_app_server}
+            {"process": "telegram", "target": "proxy", "proxy": "socks://127.0.0.1:1099"}
         ],
         "failoverCandidates": [
             {"server": server_b, "routes": other_routes, "preferredIp": "ipv6"}
@@ -7073,9 +7073,656 @@ fn failover_candidate_with_different_preferred_ip_does_not_deduplicate_per_app_o
         Some(PreferredIp::Ipv4),
     )
     .unwrap();
-    // Because the candidate's Per-App target has a distinct IP preference (IPv6 vs IPv4), it
-    // cannot silently reuse the IPv4 Per-App outbound; copying a separate physical outbound is
-    // refused by the candidate endpoint gate (`endpoint`), preserving strict IP-preference isolation.
-    assert_eq!(compiled.left_out.len(), 1);
-    assert_eq!(compiled.left_out[0].reason, "endpoint");
+    assert!(
+        compiled.left_out.is_empty(),
+        "IPv6 Recovery candidate must not be excluded: {:?}",
+        compiled.left_out
+    );
+    let failover = compiled.failover.expect("failover active");
+    assert_eq!(failover.members.len(), 2);
+
+    let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+    let app_outbounds: Vec<&Value> = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|outbound| {
+            outbound["tag"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with("elarni-app-"))
+        })
+        .collect();
+    assert_eq!(
+        app_outbounds.len(),
+        1,
+        "local proxy Per-App outbound should be reused across primary and IPv6 rule set"
+    );
+    let app_tag = app_outbounds[0]["tag"].as_str().unwrap();
+    assert_ne!(app_tag, failover.members[0].tag);
+    assert_ne!(app_tag, failover.members[1].tag);
+    // Backup rule set points telegram's Per-App rule at the exact reused Per-App tag.
+    let backup_set = &config["elarniRuleSets"]["sets"][0];
+    let backup_per_app_rule = backup_set["routing"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|rule| rule["process"] == json!(["telegram"]))
+        .expect("backup rule set keeps telegram Per-App rule");
+    assert_eq!(backup_per_app_rule["outboundTag"], app_tag);
+}
+
+// Finding 1 regression: IPv4 primary + IPv6 Recovery backup with a Per-App server target admits
+// the backup cleanly while preserving F1 isolation from primary/Recovery tags and DNS-view isolation.
+#[test]
+fn failover_ipv6_candidate_is_admitted_with_per_app_server_while_preserving_dns_isolation() {
+    let server_a = node("proxy", "a.example.com");
+    let server_b = node("b", "b.example.com");
+    let own_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [{"action": "direct", "domains": ["full:one.test"], "ips": []}],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    }))
+    .unwrap();
+    let other_routes = json!({
+        "rules": [{"action": "direct", "domains": ["full:two.test"], "ips": []}],
+        "dnsServers": ["8.8.8.8"],
+        "fallbackAction": "proxy"
+    });
+    // Per-App server points at the exact same physical server as primary (`server_a`), verifying
+    // both IPv6 candidate admission AND F1 isolation (Per-App never reuses primary or Recovery).
+    let runtime: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["telegram"],
+        "perAppTargets": [
+            {"process": "telegram", "target": "server", "server": server_a}
+        ],
+        "failoverCandidates": [
+            {"server": server_b, "routes": other_routes, "preferredIp": "ipv6"}
+        ]
+    }))
+    .unwrap();
+
+    let compiled = compile_profile(
+        json!({"outbounds": [server_a]}),
+        Some(&own_routes),
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime,
+        Some(PreferredIp::Ipv4),
+    )
+    .unwrap();
+    assert!(
+        compiled.left_out.is_empty(),
+        "IPv6 Recovery candidate with Per-App server must be admitted: {:?}",
+        compiled.left_out
+    );
+    let failover = compiled.failover.expect("failover active");
+    assert_eq!(failover.members.len(), 2);
+
+    let config: Value = serde_json::from_slice(&compiled.config).unwrap();
+    let app_outbounds: Vec<&str> = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|outbound| outbound["tag"].as_str())
+        .filter(|tag| tag.starts_with("elarni-app-"))
+        .collect();
+    assert_eq!(app_outbounds.len(), 1);
+    assert_ne!(app_outbounds[0], "proxy");
+    assert_ne!(app_outbounds[0], failover.members[1].tag);
+
+    // Distinct DNS-host resolution for the Per-App server hostname still prevents silent reuse!
+    let b_different_dns = json!({
+        "outbounds": [node("b", "b.example.com")],
+        "dns": {
+            "servers": ["8.8.8.8"],
+            "hosts": {"a.example.com": "198.51.100.77"}
+        }
+    });
+    let dns_conflict_runtime: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["telegram"],
+        "perAppTargets": [
+            {"process": "telegram", "target": "server", "server": node("app-a", "a.example.com")}
+        ],
+        "failoverCandidates": [
+            {"server": b_different_dns, "routes": other_routes, "preferredIp": "ipv6"}
+        ]
+    }))
+    .unwrap();
+    let conflict = compile_profile(
+        json!({
+            "outbounds": [node("proxy", "a.example.com")],
+            "dns": {"hosts": {"a.example.com": "192.0.2.10"}}
+        }),
+        Some(&own_routes),
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &dns_conflict_runtime,
+        Some(PreferredIp::Ipv4),
+    )
+    .unwrap();
+    assert_eq!(conflict.left_out.len(), 1);
+    assert_eq!(conflict.left_out[0].reason, "endpoint");
+}
+
+// Finding 2 regression: Changing `X-Auth-Token` in transport `headers` or `echServerKeys` in
+// `tlsSettings` must not change the generated `elarni-app-<hash>` tag through `compile_profile`,
+// while full-settings equality still prevents cross-credential deduplication and public headers
+// (`Host`, `User-Agent`) continue affecting the tag.
+#[test]
+fn per_app_tags_ignore_auth_headers_and_ech_server_keys_while_preserving_credentials() {
+    let make_server = |auth_token: &str, ech_server_keys: &str, user_agent: &str| {
+        json!({
+            "protocol": "vless",
+            "settings": {
+                "address": "ws-edge.example.com",
+                "port": 443,
+                "id": "11111111-1111-4111-8111-111111111111",
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "ws",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "ws-edge.example.com",
+                    "echServerKeys": ech_server_keys
+                },
+                "wsSettings": {
+                    "path": "/tunnel",
+                    "headers": {
+                        "Host": "ws-edge.example.com",
+                        "User-Agent": user_agent,
+                        "X-Auth-Token": auth_token
+                    }
+                }
+            }
+        })
+    };
+
+    let s_alpha = make_server("token-alpha", "ech-key-alpha", "elarni-client/1.0");
+    let s_diff_header = make_server("token-beta", "ech-key-alpha", "elarni-client/1.0");
+    let s_diff_ech = make_server("token-alpha", "ech-key-beta", "elarni-client/1.0");
+    let s_diff_ua = make_server("token-alpha", "ech-key-alpha", "elarni-client/2.0");
+
+    let cfg_alpha = compile_per_app(&per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": s_alpha}
+    ])))
+    .unwrap();
+    let cfg_diff_header = compile_per_app(&per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": s_diff_header}
+    ])))
+    .unwrap();
+    let cfg_diff_ech = compile_per_app(&per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": s_diff_ech}
+    ])))
+    .unwrap();
+    let cfg_diff_ua = compile_per_app(&per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": s_diff_ua}
+    ])))
+    .unwrap();
+
+    let tag_alpha = per_app_outbound_of(&cfg_alpha, "telegram")["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        per_app_outbound_of(&cfg_diff_header, "telegram")["tag"],
+        tag_alpha,
+        "X-Auth-Token must not influence generated tag"
+    );
+    assert_eq!(
+        per_app_outbound_of(&cfg_diff_ech, "telegram")["tag"],
+        tag_alpha,
+        "echServerKeys must not influence generated tag"
+    );
+    assert_ne!(
+        per_app_outbound_of(&cfg_diff_ua, "telegram")["tag"],
+        tag_alpha,
+        "non-secret User-Agent header should remain part of public settings hash"
+    );
+
+    // Two targets differing only in X-Auth-Token must NOT deduplicate and must keep real tokens.
+    let both_headers = compile_per_app(&per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": s_alpha},
+        {"process": "steam", "target": "server", "server": s_diff_header}
+    ])))
+    .unwrap();
+    let out_tg = per_app_outbound_of(&both_headers, "telegram");
+    let out_st = per_app_outbound_of(&both_headers, "steam");
+    assert_eq!(out_tg["tag"], tag_alpha);
+    assert_eq!(out_st["tag"], format!("{tag_alpha}-1"));
+    assert_eq!(
+        out_tg["streamSettings"]["wsSettings"]["headers"]["X-Auth-Token"],
+        "token-alpha"
+    );
+    assert_eq!(
+        out_st["streamSettings"]["wsSettings"]["headers"]["X-Auth-Token"],
+        "token-beta"
+    );
+
+    // Two targets differing only in echServerKeys must NOT deduplicate and must keep real keys.
+    let both_ech = compile_per_app(&per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": s_alpha},
+        {"process": "steam", "target": "server", "server": s_diff_ech}
+    ])))
+    .unwrap();
+    let out_ech_a = per_app_outbound_of(&both_ech, "telegram");
+    let out_ech_b = per_app_outbound_of(&both_ech, "steam");
+    assert_eq!(out_ech_a["tag"], tag_alpha);
+    assert_eq!(out_ech_b["tag"], format!("{tag_alpha}-1"));
+    assert_eq!(
+        out_ech_a["streamSettings"]["tlsSettings"]["echServerKeys"],
+        "ech-key-alpha"
+    );
+    assert_eq!(
+        out_ech_b["streamSettings"]["tlsSettings"]["echServerKeys"],
+        "ech-key-beta"
+    );
+}
+
+// Finding 3 regression: Final materialized outbound count must never exceed COMMON_MAX_OUTBOUNDS
+// (1,024), including when Per-App reentry (`elarni-apps-0`) or Per-App targets push the total over.
+#[test]
+fn compile_profile_rejects_exceeding_1024_outbounds_with_per_app_reentry() {
+    let build_profile = |provider_count: usize| {
+        let mut outbounds = Vec::with_capacity(provider_count);
+        outbounds.push(node("proxy", "primary.example.com"));
+        for idx in 1..provider_count {
+            outbounds.push(json!({
+                "tag": format!("helper-{idx}"),
+                "protocol": "blackhole",
+                "settings": {"response": {"type": "none"}}
+            }));
+        }
+        json!({"outbounds": outbounds})
+    };
+
+    let per_app_only: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["telegram"]
+    }))
+    .unwrap();
+
+    // 1,018 provider outbounds + 5 base helpers + 1 Per-App reentry = 1,024 (exact ceiling).
+    let at_ceiling = compile_profile(
+        build_profile(1_018),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &per_app_only,
+        None,
+    )
+    .expect("1,024 total outbounds should succeed");
+    let at_ceiling_config: Value = serde_json::from_slice(&at_ceiling.config).unwrap();
+    assert_eq!(
+        at_ceiling_config["outbounds"].as_array().unwrap().len(),
+        1_024
+    );
+
+    // 1,019 provider outbounds + 5 base helpers + 1 Per-App reentry = 1,025 -> MUST be rejected!
+    let over_by_reentry = compile_profile(
+        build_profile(1_019),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &per_app_only,
+        None,
+    );
+    assert!(
+        matches!(
+            over_by_reentry,
+            Err(crate::compiler::CompileError::InvalidOutbound)
+        ),
+        "1,025 outbounds via Per-App reentry must fail with InvalidOutbound"
+    );
+
+    // 1,018 provider outbounds + 5 base helpers + 1 Per-App server + 1 reentry = 1,025 -> rejected!
+    let per_app_with_server: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["telegram"],
+        "perAppTargets": [
+            {"process": "telegram", "target": "server", "server": node("app-srv", "app.example.com")}
+        ]
+    }))
+    .unwrap();
+    let over_by_target = compile_profile(
+        build_profile(1_018),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &per_app_with_server,
+        None,
+    );
+    assert!(
+        matches!(
+            over_by_target,
+            Err(crate::compiler::CompileError::InvalidOutbound)
+        ),
+        "1,025 outbounds via Per-App target must fail with InvalidOutbound"
+    );
+}
+
+// Finding 4 regression: End-to-end `compile_profile_with_retained` reconciles secret-colliding
+// Per-App targets (and failover candidates) without swapping tags on reorder, without reassigning
+// a removed target's base tag to a surviving target, and without reusing retired tags on secret rotation.
+#[test]
+fn compile_profile_with_retained_reconciles_secret_colliding_per_app_targets() {
+    use crate::outbound_registry::RestartReason;
+    use crate::profile::compile_profile_with_retained;
+
+    let make_account = |uuid: &str| {
+        json!({
+            "protocol": "vless",
+            "settings": {
+                "address": "shared-app.example.com",
+                "port": 443,
+                "id": uuid,
+                "encryption": "none"
+            }
+        })
+    };
+    let acct_1 = make_account("11111111-1111-4111-8111-111111111111");
+    let acct_2 = make_account("22222222-2222-4222-8222-222222222222");
+    let acct_3 = make_account("33333333-3333-4333-8333-333333333333");
+    let profile = json!({"outbounds": [node("proxy", "primary.example.com")]});
+
+    // Initial compile: [telegram -> acct_1, steam -> acct_2]
+    let rt_initial = per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": acct_1},
+        {"process": "steam", "target": "server", "server": acct_2}
+    ]));
+    let compiled_1 = compile_profile_with_retained(
+        profile.clone(),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &rt_initial,
+        None,
+        &[],
+    )
+    .unwrap();
+    let cfg_1: Value = serde_json::from_slice(&compiled_1.profile.config).unwrap();
+    let tag_1 = per_app_outbound_of(&cfg_1, "telegram")["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tag_2 = per_app_outbound_of(&cfg_1, "steam")["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(tag_2, format!("{tag_1}-1"));
+
+    // (a) Reorder to [steam -> acct_2, telegram -> acct_1] against retained snapshot:
+    // BOTH accounts preserve their exact prior tags, with no restart required!
+    let rt_reordered = per_app_runtime(json!([
+        {"process": "steam", "target": "server", "server": acct_2},
+        {"process": "telegram", "target": "server", "server": acct_1}
+    ]));
+    for retained_source in [
+        compiled_1.retained.clone(),
+        compiled_1.profile.retained_outbounds().unwrap(),
+    ] {
+        let reordered = compile_profile_with_retained(
+            profile.clone(),
+            None,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &rt_reordered,
+            None,
+            &retained_source,
+        )
+        .unwrap();
+        let cfg_reordered: Value = serde_json::from_slice(&reordered.profile.config).unwrap();
+        assert_eq!(
+            per_app_outbound_of(&cfg_reordered, "telegram")["tag"],
+            tag_1
+        );
+        assert_eq!(per_app_outbound_of(&cfg_reordered, "steam")["tag"], tag_2);
+        assert!(!reordered.reconciliation.requires_restart);
+        assert!(reordered.reconciliation.preserved_tags.contains(&tag_1));
+        assert!(reordered.reconciliation.preserved_tags.contains(&tag_2));
+        assert!(reordered.reconciliation.added_tags.is_empty());
+        assert!(reordered.reconciliation.retired_tags.is_empty());
+    }
+
+    // (b) Remove acct_1, keep only [steam -> acct_2]:
+    // acct_2 keeps `tag_2` (`-1`), NEVER reassigns removed `tag_1`, and needs no restart!
+    let rt_removed = per_app_runtime(json!([
+        {"process": "steam", "target": "server", "server": acct_2}
+    ]));
+    let removed = compile_profile_with_retained(
+        profile.clone(),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &rt_removed,
+        None,
+        &compiled_1.retained,
+    )
+    .unwrap();
+    let cfg_removed: Value = serde_json::from_slice(&removed.profile.config).unwrap();
+    assert_eq!(per_app_outbound_of(&cfg_removed, "steam")["tag"], tag_2);
+    assert!(removed.reconciliation.preserved_tags.contains(&tag_2));
+    assert!(removed.reconciliation.retired_tags.contains(&tag_1));
+    assert!(removed.reconciliation.added_tags.is_empty());
+    assert!(!removed.reconciliation.requires_restart);
+
+    // (c) Rotate acct_1's secret to acct_3 while keeping acct_2:
+    // MUST NEVER reuse retired `tag_1`; allocates `-2` and flags `AmbiguousSecretCollision` restart.
+    let rt_rotated = per_app_runtime(json!([
+        {"process": "telegram", "target": "server", "server": acct_3},
+        {"process": "steam", "target": "server", "server": acct_2}
+    ]));
+    let rotated = compile_profile_with_retained(
+        profile.clone(),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &rt_rotated,
+        None,
+        &compiled_1.retained,
+    )
+    .unwrap();
+    let cfg_rotated: Value = serde_json::from_slice(&rotated.profile.config).unwrap();
+    let new_tag_3 = per_app_outbound_of(&cfg_rotated, "telegram")["tag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(per_app_outbound_of(&cfg_rotated, "steam")["tag"], tag_2);
+    assert_ne!(
+        new_tag_3, tag_1,
+        "retired retained tag must never be reused for changed credentials"
+    );
+    assert_eq!(new_tag_3, format!("{tag_1}-2"));
+    assert!(rotated.reconciliation.retired_tags.contains(&tag_1));
+    assert!(rotated.reconciliation.added_tags.contains(&new_tag_3));
+    assert!(rotated.reconciliation.requires_restart);
+    assert!(
+        rotated
+            .reconciliation
+            .restart_reasons
+            .contains(&RestartReason::AmbiguousSecretCollision)
+    );
+
+    // (d) End-to-end with failoverCandidates (`rule_sets.rs` integration):
+    // Reordering secret-colliding Per-App targets alongside a failover candidate preserves all
+    // Per-App and Recovery tags cleanly without duplicating outbounds or requiring restart.
+    let other_routes = json!({
+        "rules": [{"action": "direct", "domains": ["full:backup.test"], "ips": []}],
+        "dnsServers": ["8.8.8.8"],
+        "fallbackAction": "proxy"
+    });
+    let rt_cand_1: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["telegram", "steam"],
+        "perAppTargets": [
+            {"process": "telegram", "target": "server", "server": acct_1},
+            {"process": "steam", "target": "server", "server": acct_2}
+        ],
+        "failoverCandidates": [
+            {"server": node("b", "backup.example.com"), "routes": other_routes}
+        ]
+    }))
+    .unwrap();
+    let cand_1 = compile_profile_with_retained(
+        profile.clone(),
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &rt_cand_1,
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(cand_1.profile.left_out.is_empty());
+    let recovery_tag_1 = cand_1.profile.failover.as_ref().unwrap().members[1]
+        .tag
+        .clone();
+
+    let rt_cand_2: RuntimeOptions = serde_json::from_value(json!({
+        "perAppMode": "bypass",
+        "perAppProcesses": ["steam", "telegram"],
+        "perAppTargets": [
+            {"process": "steam", "target": "server", "server": acct_2},
+            {"process": "telegram", "target": "server", "server": acct_1}
+        ],
+        "failoverCandidates": [
+            {"server": node("b", "backup.example.com"), "routes": other_routes}
+        ]
+    }))
+    .unwrap();
+    let cand_2 = compile_profile_with_retained(
+        profile,
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &rt_cand_2,
+        None,
+        &cand_1.retained,
+    )
+    .unwrap();
+    assert!(cand_2.profile.left_out.is_empty());
+    let cfg_cand_2: Value = serde_json::from_slice(&cand_2.profile.config).unwrap();
+    assert_eq!(per_app_outbound_of(&cfg_cand_2, "telegram")["tag"], tag_1);
+    assert_eq!(per_app_outbound_of(&cfg_cand_2, "steam")["tag"], tag_2);
+    assert_eq!(
+        cand_2.profile.failover.as_ref().unwrap().members[1].tag,
+        recovery_tag_1
+    );
+    assert!(!cand_2.reconciliation.requires_restart);
+}
+
+// Finding 5 regression: A provider client dialing through a `freedom` helper via `dialerProxy`
+// must record `physical == true`, full-graph endpoints, inherited `domain_strategy`, and exact
+// DNS view in `compile_tunnel`'s `OutboundRegistry`.
+#[test]
+fn compile_tunnel_registry_records_physical_endpoints_and_dns_view_for_freedom_chained_client() {
+    let profile = json!({
+        "outbounds": [
+            {
+                "tag": "primary",
+                "protocol": "vless",
+                "settings": {
+                    "address": "primary.example.com",
+                    "port": 443,
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "encryption": "none"
+                },
+                "streamSettings": {
+                    "sockopt": {"dialerProxy": "direct-helper"}
+                }
+            },
+            {
+                "tag": "chained-node",
+                "protocol": "vless",
+                "settings": {
+                    "address": "chained.example.com",
+                    "port": 8443,
+                    "id": "22222222-2222-4222-8222-222222222222",
+                    "encryption": "none"
+                },
+                "streamSettings": {
+                    "sockopt": {"dialerProxy": "direct-helper"}
+                }
+            },
+            {
+                "tag": "direct-helper",
+                "protocol": "freedom",
+                "settings": {"domainStrategy": "UseIPv4"}
+            }
+        ],
+        "dns": {
+            "hosts": {
+                "primary.example.com": "192.0.2.11",
+                "chained.example.com": "203.0.113.42"
+            }
+        }
+    });
+
+    let tunnel = crate::profile::compile_tunnel(
+        profile,
+        None,
+        1080,
+        PacketBackend::XrayTun,
+        1500,
+        &RuntimeOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    let primary_entry = tunnel.registry.entry("primary").expect("primary entry");
+    assert_eq!(primary_entry.endpoints.len(), 1);
+    assert!(
+        primary_entry.endpoints[0].physical,
+        "freedom-chained primary must be physical"
+    );
+    assert_eq!(primary_entry.endpoints[0].host, "primary.example.com");
+    assert_eq!(primary_entry.endpoints[0].domain_strategy, "UseIPv4");
+    assert_eq!(
+        primary_entry.endpoints[0].bootstrap_addresses,
+        vec!["192.0.2.11"]
+    );
+    assert!(
+        primary_entry
+            .effective
+            .dns_view()
+            .exact
+            .contains_key("primary.example.com")
+    );
+
+    let chained_entry = tunnel
+        .registry
+        .entry("chained-node")
+        .expect("chained-node entry");
+    assert_eq!(chained_entry.endpoints.len(), 1);
+    assert!(
+        chained_entry.endpoints[0].physical,
+        "freedom-chained provider client must be physical"
+    );
+    assert_eq!(chained_entry.endpoints[0].host, "chained.example.com");
+    assert_eq!(chained_entry.endpoints[0].port, 8443);
+    assert_eq!(chained_entry.endpoints[0].domain_strategy, "UseIPv4");
+    assert_eq!(
+        chained_entry.endpoints[0].bootstrap_addresses,
+        vec!["203.0.113.42"]
+    );
+    assert!(
+        chained_entry
+            .effective
+            .dns_view()
+            .exact
+            .contains_key("chained.example.com")
+    );
 }

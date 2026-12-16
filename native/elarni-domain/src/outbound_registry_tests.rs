@@ -1557,3 +1557,287 @@ fn from_compiled_config_reserves_primary_and_recovery_and_maps_endpoint_owners()
     assert_ne!(fixed_backup, backup_tag);
     assert!(fixed_backup.starts_with("elarni-policy-fixed-"));
 }
+
+// ---------------------------------------------------------------------------
+// 9. Round 1 review pinning tests (Findings 2, 5, 6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sanitized_hash_scrubs_credential_headers_and_ech_server_keys_without_touching_public_headers() {
+    let make_ws_tls = |auth_token: &str,
+                       session_id: &str,
+                       sig: &str,
+                       ech_keys: &str,
+                       host_header: &str,
+                       user_agent: &str| {
+        json!({
+            "protocol": "vless",
+            "settings": {
+                "address": "edge.example.com",
+                "port": 443,
+                "id": "11111111-1111-4111-8111-111111111111",
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "ws",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "edge.example.com",
+                    "echServerKeys": ech_keys
+                },
+                "wsSettings": {
+                    "path": "/ws",
+                    "headers": {
+                        "Host": host_header,
+                        "User-Agent": user_agent,
+                        "Accept": "application/octet-stream",
+                        "X-Auth-Token": auth_token,
+                        "Authorization": format!("Bearer {auth_token}"),
+                        "X-Session-Id": session_id,
+                        "X-Signature": sig,
+                        "Cookie": format!("sid={session_id}")
+                    }
+                }
+            }
+        })
+    };
+
+    let base = make_ws_tls(
+        "tok-1",
+        "sess-1",
+        "sig-1",
+        "ech-priv-1",
+        "cdn.example.com",
+        "elarni/1.0",
+    );
+    let diff_secrets = make_ws_tls(
+        "tok-2",
+        "sess-2",
+        "sig-2",
+        "ech-priv-2",
+        "cdn.example.com",
+        "elarni/1.0",
+    );
+    let diff_ua = make_ws_tls(
+        "tok-1",
+        "sess-1",
+        "sig-1",
+        "ech-priv-1",
+        "cdn.example.com",
+        "elarni/2.0",
+    );
+    let diff_host = make_ws_tls(
+        "tok-1",
+        "sess-1",
+        "sig-1",
+        "ech-priv-1",
+        "other-cdn.example.com",
+        "elarni/1.0",
+    );
+
+    assert_eq!(
+        sanitized_outbound_hash(&base),
+        sanitized_outbound_hash(&diff_secrets),
+        "credential headers and echServerKeys must not affect sanitized hash"
+    );
+    assert_ne!(
+        sanitized_outbound_hash(&base),
+        sanitized_outbound_hash(&diff_ua),
+        "User-Agent header must remain in public settings hash"
+    );
+    assert_ne!(
+        sanitized_outbound_hash(&base),
+        sanitized_outbound_hash(&diff_host),
+        "Host header must remain in public settings hash"
+    );
+
+    let sanitized_str = sanitized_outbound_name_settings(&base).to_string();
+    for secret in ["tok-1", "sess-1", "sig-1", "ech-priv-1"] {
+        assert!(
+            !sanitized_str.contains(secret),
+            "secret {secret:?} leaked into sanitized JSON: {sanitized_str}"
+        );
+    }
+    assert!(sanitized_str.contains("elarni/1.0"));
+    assert!(sanitized_str.contains("cdn.example.com"));
+}
+
+#[test]
+fn from_provider_profile_and_compiled_config_preserve_freedom_chained_physical_endpoints() {
+    let profile = json!({
+        "outbounds": [
+            {
+                "tag": "primary",
+                "protocol": "vless",
+                "settings": {
+                    "address": "primary.example.com",
+                    "port": 443,
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "encryption": "none"
+                }
+            },
+            {
+                "tag": "via-freedom",
+                "protocol": "vless",
+                "settings": {
+                    "address": "chained.example.com",
+                    "port": 8443,
+                    "id": "22222222-2222-4222-8222-222222222222",
+                    "encryption": "none"
+                },
+                "streamSettings": {
+                    "sockopt": {"dialerProxy": "direct-helper"}
+                }
+            },
+            {
+                "tag": "via-proxy",
+                "protocol": "vless",
+                "settings": {
+                    "address": "hop2.example.com",
+                    "port": 443,
+                    "id": "33333333-3333-4333-8333-333333333333",
+                    "encryption": "none"
+                },
+                "streamSettings": {
+                    "sockopt": {"dialerProxy": "primary"}
+                }
+            },
+            {
+                "tag": "direct-helper",
+                "protocol": "freedom",
+                "settings": {"domainStrategy": "UseIPv6"}
+            }
+        ],
+        "dns": {
+            "hosts": {
+                "chained.example.com": "203.0.113.99",
+                "hop2.example.com": "198.51.100.88"
+            }
+        }
+    });
+
+    for reg in [
+        OutboundRegistry::from_provider_profile(&profile).unwrap(),
+        OutboundRegistry::from_compiled_config(&profile, "elarni-").unwrap(),
+    ] {
+        let freedom_chained = reg.entry("via-freedom").expect("via-freedom entry");
+        assert_eq!(freedom_chained.endpoints.len(), 1);
+        assert!(
+            freedom_chained.endpoints[0].physical,
+            "client dialing through freedom helper must be physical"
+        );
+        assert_eq!(freedom_chained.endpoints[0].domain_strategy, "UseIPv6");
+        assert_eq!(
+            freedom_chained.endpoints[0].bootstrap_addresses,
+            vec!["203.0.113.99"]
+        );
+        assert!(
+            freedom_chained
+                .effective
+                .dns_view()
+                .exact
+                .contains_key("chained.example.com")
+        );
+
+        let proxy_chained = reg.entry("via-proxy").expect("via-proxy entry");
+        assert_eq!(proxy_chained.endpoints.len(), 1);
+        assert!(
+            !proxy_chained.endpoints[0].physical,
+            "client dialing through another proxy outbound must remain non-physical"
+        );
+        assert!(proxy_chained.effective.dns_view().is_empty());
+    }
+}
+
+#[test]
+fn dns_views_share_arc_pattern_storage_across_128_outbounds_and_512_patterns() {
+    use std::sync::Arc;
+
+    let mut outbounds = Vec::with_capacity(128);
+    for idx in 0..128usize {
+        outbounds.push(json!({
+            "tag": format!("node-{idx:03}"),
+            "protocol": "vless",
+            "settings": {
+                "address": format!("node-{idx:03}.edge.example"),
+                "port": 443,
+                "id": format!("00000000-0000-4000-8000-{idx:012}"),
+                "encryption": "none"
+            }
+        }));
+    }
+    let mut hosts = serde_json::Map::new();
+    for pat_idx in 0..512usize {
+        hosts.insert(
+            format!("domain:pat-{pat_idx:03}.example"),
+            json!(format!("198.18.{}.{}", pat_idx / 256, pat_idx % 256)),
+        );
+    }
+    hosts.insert("node-000.edge.example".to_owned(), json!("203.0.113.10"));
+    hosts.insert("node-127.edge.example".to_owned(), json!("203.0.113.20"));
+
+    let profile = json!({
+        "outbounds": outbounds,
+        "dns": {"hosts": Value::Object(hosts.clone())}
+    });
+
+    // 1. OutboundRegistry::from_provider_profile shares one Arc<BTreeMap> across all 128 outbounds.
+    let reg = OutboundRegistry::from_provider_profile(&profile).unwrap();
+    let v0 = reg.entry("node-000").unwrap().effective.dns_view();
+    assert_eq!(v0.patterns.len(), 512);
+    assert!(v0.exact.contains_key("node-000.edge.example"));
+    for idx in 1..128usize {
+        let vi = reg
+            .entry(&format!("node-{idx:03}"))
+            .unwrap()
+            .effective
+            .dns_view();
+        assert_eq!(vi.patterns.len(), 512);
+        assert!(
+            Arc::ptr_eq(&v0.patterns, &vi.patterns),
+            "node-{idx:03} cloned DNS pattern map instead of sharing Arc"
+        );
+    }
+
+    // Cloning the registry preserves shared Arc storage (no deep pattern-map copy).
+    let cloned = reg.clone();
+    let v0_cloned = cloned.entry("node-000").unwrap().effective.dns_view();
+    assert!(Arc::ptr_eq(&v0.patterns, &v0_cloned.patterns));
+
+    // Value equality matches an independently built `outbound_dns_view`.
+    let all_eps = crate::profile::profile_endpoints(&profile).unwrap();
+    let independent_v0 = outbound_dns_view(&all_eps, 0, &profile["dns"]["hosts"]);
+    assert_eq!(*v0, independent_v0);
+    assert!(!Arc::ptr_eq(&v0.patterns, &independent_v0.patterns));
+
+    // 2. Full `compile_tunnel` also shares one Arc<BTreeMap> across all 128 provider outbounds.
+    let tunnel = crate::profile::compile_tunnel(
+        profile,
+        None,
+        1080,
+        crate::model::PacketBackend::XrayTun,
+        1500,
+        &crate::model::RuntimeOptions::default(),
+        None,
+    )
+    .unwrap();
+    let tv0 = tunnel
+        .registry
+        .entry("node-000")
+        .unwrap()
+        .effective
+        .dns_view();
+    assert_eq!(tv0.patterns.len(), 512);
+    for idx in 1..128usize {
+        let tvi = tunnel
+            .registry
+            .entry(&format!("node-{idx:03}"))
+            .unwrap()
+            .effective
+            .dns_view();
+        assert!(
+            Arc::ptr_eq(&tv0.patterns, &tvi.patterns),
+            "compile_tunnel node-{idx:03} failed to share DNS pattern Arc"
+        );
+    }
+}

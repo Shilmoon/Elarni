@@ -1347,6 +1347,12 @@ pub(crate) fn compile_owned_config(
     });
     close_with_app(&mut config);
     apply_per_app_routing(&mut config, runtime, "elarni-")?;
+    if config["outbounds"]
+        .as_array()
+        .is_none_or(|items| items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS)
+    {
+        return Err(CompileError::InvalidOutbound);
+    }
     block_tun_own_subnets(&mut config, "elarni-block", packet_backend);
     serde_json::to_vec(&config).map_err(|_| CompileError::InvalidRoute)
 }
@@ -1532,24 +1538,27 @@ pub(crate) fn apply_per_app_routing_on(
     prefix: &str,
     windows: bool,
 ) -> Result<(), CompileError> {
-    apply_per_app_routing_with_registry(config, runtime, prefix, windows, None)
+    apply_per_app_routing_with_registry(config, runtime, prefix, windows, None, &[], None)
 }
 
 /// Applies per-app process gating and places per-app server/local-proxy outbounds through the
 /// compile-scoped [`OutboundRegistry`], enforcing F1 (never reusing primary or Recovery tags) and
-/// F4 (sanitized-settings hash naming, provider namespace/wildcard checks, and full-config
-/// deduplication within [`OwnershipDomain::PerApp`]).
+/// F4 (sanitized-settings hash naming, provider namespace/wildcard checks, full-config
+/// deduplication within [`OwnershipDomain::PerApp`], and retained-name reconciliation).
 pub(crate) fn apply_per_app_routing_with_registry(
     config: &mut Value,
     runtime: &RuntimeOptions,
     prefix: &str,
     windows: bool,
     registry: Option<&mut crate::outbound_registry::OutboundRegistry>,
+    retained: &[crate::outbound_registry::RetainedOutbound],
+    restart_reasons: Option<&mut Vec<crate::outbound_registry::RestartReason>>,
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
     use crate::outbound_registry::{
-        EffectiveOutboundConfig, HelperOwnerKind, MAX_COLLISION_SUFFIXES, OutboundRegistry,
-        extract_placed_endpoints,
+        EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, MAX_COLLISION_SUFFIXES,
+        OutboundRegistry, OutboundRegistryError, OwnershipDomain, PlacementRequest,
+        placed_endpoints_for_outbound,
     };
     if runtime.per_app_processes.len() > 256
         || runtime.per_app_processes.iter().any(|name| {
@@ -1650,17 +1659,28 @@ pub(crate) fn apply_per_app_routing_with_registry(
         .filter_map(|outbound| outbound["tag"].as_str().map(str::to_owned))
         .collect();
     let dns_hosts = config["dns"]["hosts"].clone();
+    let dns_index = crate::profile::DnsHostViewIndex::new(&dns_hosts);
     // Each target's outbound tag is allocated through `OutboundRegistry` under `OwnershipDomain::PerApp`:
     // named after sanitized public settings (`fnv1a_64`), never reusing primary/Recovery tags (F1),
-    // avoiding provider tags and wildcard selectors (F4), and deduplicating only on full effective
-    // configuration match within `PerApp`.
-    let mut extra: BTreeMap<String, Value> = BTreeMap::new();
+    // avoiding provider tags and wildcard selectors (F4), deduplicating only on full effective
+    // configuration match within `PerApp`, and reconciling against retained tags when provided.
+    // Legacy Per-App server/local-proxy outbounds do not inherit tunnel/candidate `preferred_ip`.
+    let mut extra: BTreeMap<String, (Value, Vec<crate::profile::ProfileEndpoint>)> =
+        BTreeMap::new();
     let mut tags: BTreeMap<&str, String> = BTreeMap::new();
+    let mut pending_targets: Vec<(&str, Value, Vec<crate::profile::ProfileEndpoint>)> = Vec::new();
+    let mut pending_requests: Vec<PlacementRequest> = Vec::new();
     for item in &runtime.per_app_targets {
-        let tag = match item.target.as_str() {
-            "direct" => direct_tag.clone(),
-            "routing" => reentry.clone(),
-            "block" => block_tag.clone(),
+        match item.target.as_str() {
+            "direct" => {
+                tags.insert(&item.process, direct_tag.clone());
+            }
+            "routing" => {
+                tags.insert(&item.process, reentry.clone());
+            }
+            "block" => {
+                tags.insert(&item.process, block_tag.clone());
+            }
             kind => {
                 let outbound = match kind {
                     "server" => per_app_server_outbound(item.server.as_ref().unwrap(), runtime)?,
@@ -1668,28 +1688,49 @@ pub(crate) fn apply_per_app_routing_with_registry(
                 };
                 let synthetic = json!({"outbounds": [&outbound], "dns": {"hosts": &dns_hosts}});
                 let eps = crate::profile::profile_endpoints(&synthetic).unwrap_or_default();
-                let dns_view = crate::profile::outbound_dns_view(&eps, 0, &dns_hosts);
-                let placed_eps = extract_placed_endpoints(&outbound, None, &dns_hosts);
+                let dns_view = dns_index.view_for(&eps, 0);
+                let placed_eps = placed_endpoints_for_outbound(&eps, 0, None);
                 let effective = EffectiveOutboundConfig::new(
                     outbound.clone(),
-                    runtime.preferred_ip,
+                    PreferredIp::Automatic,
                     dns_view,
                     BTreeMap::new(),
                 )
                 .map_err(|_| CompileError::InvalidOutbound)?;
-                let tag = registry
-                    .place_per_app(effective, item.process.clone(), placed_eps)
-                    .map_err(|_| CompileError::InvalidRoute)?;
-                if !existing_outbound_tags.contains(&tag) {
-                    extra.entry(tag.clone()).or_insert(outbound);
-                }
-                tag
+                pending_targets.push((&item.process, outbound, eps));
+                pending_requests.push(PlacementRequest::new(
+                    OwnershipDomain::PerApp,
+                    effective,
+                    LogicalOwner::PerApp {
+                        process: item.process.clone(),
+                    },
+                    placed_eps,
+                ));
             }
-        };
-        tags.insert(&item.process, tag);
+        }
+    }
+    if !pending_requests.is_empty() {
+        let mut local_reasons = Vec::new();
+        let reasons = restart_reasons.unwrap_or(&mut local_reasons);
+        let assigned = registry
+            .reconcile_retained_step(&pending_requests, retained, reasons)
+            .map_err(|err| match err {
+                OutboundRegistryError::BudgetExceeded(_)
+                | OutboundRegistryError::InvalidOutbound => CompileError::InvalidOutbound,
+                _ => CompileError::InvalidRoute,
+            })?;
+        for ((process, outbound, eps), tag) in pending_targets.into_iter().zip(assigned) {
+            if !existing_outbound_tags.contains(&tag) {
+                extra.entry(tag.clone()).or_insert((outbound, eps));
+            }
+            tags.insert(process, tag);
+        }
     }
     // In the order of their tags, whatever the order of the targets (BTreeMap is tag-sorted).
-    let extra: Vec<(String, Value)> = extra.into_iter().collect();
+    let extra: Vec<(String, Value, Vec<crate::profile::ProfileEndpoint>)> = extra
+        .into_iter()
+        .map(|(tag, (outbound, eps))| (tag, outbound, eps))
+        .collect();
     // The router takes the first rule that matches, so the more specific rule comes first,
     // whatever the order of the list and of the targets. First the rules that match a program by
     // itself (its name, path or folder), then the "children:" rules, which match it through what
@@ -1769,23 +1810,30 @@ pub(crate) fn apply_per_app_routing_with_registry(
         .as_array_mut()
         .ok_or(CompileError::InvalidOutbound)?;
     let base_index = outbounds.len();
-    for (offset, (tag, mut outbound)) in extra.into_iter().enumerate() {
-        let placed_eps = extract_placed_endpoints(&outbound, Some(base_index + offset), &dns_hosts);
-        let _ = registry.set_endpoints(&tag, placed_eps);
+    for (offset, (tag, mut outbound, eps)) in extra.into_iter().enumerate() {
+        let placed_eps = placed_endpoints_for_outbound(&eps, 0, Some(base_index + offset));
+        registry
+            .set_endpoints(&tag, placed_eps)
+            .map_err(|_| CompileError::InvalidOutbound)?;
         outbound["tag"] = json!(tag);
         outbounds.push(outbound);
     }
     let reentry_outbound =
         json!({"tag": reentry, "protocol": "loopback", "settings": {"inboundTag": reentry}});
-    if let Ok(effective) = EffectiveOutboundConfig::from_outbound(reentry_outbound.clone()) {
-        let _ = registry.register_helper_with_tag(
+    let reentry_effective = EffectiveOutboundConfig::from_outbound(reentry_outbound.clone())
+        .map_err(|_| CompileError::InvalidOutbound)?;
+    registry
+        .register_helper_with_tag(
             reentry.clone(),
-            effective,
+            reentry_effective,
             HelperOwnerKind::PerAppReentry,
             Vec::new(),
-        );
-    }
+        )
+        .map_err(|_| CompileError::InvalidOutbound)?;
     outbounds.push(reentry_outbound);
+    if outbounds.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS {
+        return Err(CompileError::InvalidOutbound);
+    }
     Ok(())
 }
 

@@ -23,18 +23,19 @@ use crate::compiler::CompileError;
 use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
 use crate::outbound_registry::{
     EffectiveOutboundConfig, LogicalOwner, OutboundRegistry, OutboundRegistryError,
-    OwnershipDomain, RuleReferenceOwnership, classify_rule_object_ownership,
-    extract_placed_endpoints,
+    OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason, RetainedOutbound,
+    RuleReferenceOwnership, classify_rule_object_ownership, placed_endpoints_for_outbound,
+    sanitized_outbound_hash,
 };
 use crate::policy_budget::{
     BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
 };
 use crate::profile::{
-    FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, ProfileEndpoint, ProfileFailover,
-    ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections, chooses_among_servers,
-    host_key, lead_to_balancer, outbound_dependencies, outbound_dependency_paths,
-    outbound_dns_view, own_hosts, own_rules, profile_endpoints, server_profile, standing_outbound,
-    uses_fake_dns,
+    DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, ProfileEndpoint,
+    ProfileFailover, ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections,
+    chooses_among_servers, host_key, lead_to_balancer, outbound_dependencies,
+    outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules, profile_endpoints,
+    server_profile, standing_outbound, uses_fake_dns,
 };
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
@@ -85,18 +86,28 @@ struct Combined {
     /// Compile-scoped outbound ownership registry carried across primary + backup rule sets
     /// (F1: permanently reserves primary and Recovery tags; F4: full effective-config dedup).
     registry: OutboundRegistry,
+    /// Accumulated F4 reconciliation restart reasons across accepted candidates.
+    restart_reasons: Vec<RestartReason>,
 }
 
 /// The tunnel with the candidates that can stand in for its first outbound, what the core's
-/// failover is started with, and the candidates left out. `alone` compiles a candidate's own
-/// tunnel: its server, its routing profile (or the tunnel's own when `same_routes`), and its IP
-/// preference.
+/// failover is started with, the candidates left out, the finalized outbound registry, and the
+/// F4 reconciliation report. `alone` compiles a candidate's own tunnel: its server, its routing
+/// profile (or the tunnel's own when `same_routes`), and its IP preference.
 pub(crate) fn stand_in<F>(
     tunnel: Tunnel,
     candidates: &[FailoverCandidate],
     budget: Option<FailoverBudget>,
+    retained: &[RetainedOutbound],
+    initial_restart_reasons: Vec<RestartReason>,
     alone: F,
-) -> (Value, Option<ProfileFailover>, Vec<FailoverLeftOut>)
+) -> (
+    Value,
+    Option<ProfileFailover>,
+    Vec<FailoverLeftOut>,
+    OutboundRegistry,
+    ReconciliationReport,
+)
 where
     F: Fn(Value, Option<&RouteModel>, bool, Option<PreferredIp>) -> Result<Tunnel, CompileError>,
 {
@@ -105,7 +116,16 @@ where
         let left_out = (0..candidates.len())
             .map(|place| left(place, "selected"))
             .collect();
-        return (tunnel.config, tunnel.failover, left_out);
+        let reconciliation = tunnel
+            .registry
+            .finalize_reconciliation(retained, &initial_restart_reasons);
+        return (
+            tunnel.config,
+            tunnel.failover,
+            left_out,
+            tunnel.registry,
+            reconciliation,
+        );
     }
     let own = Own {
         first: tunnel.first,
@@ -120,15 +140,25 @@ where
         servers: tunnel.servers,
         rule_set_bytes: 0,
         registry: tunnel.registry,
+        restart_reasons: initial_restart_reasons,
     };
     let mut left_out = Vec::new();
     for (place, candidate) in candidates.iter().enumerate() {
-        match combined.with(&own, place, candidate, &budget, &alone) {
+        match combined.with(&own, place, candidate, &budget, retained, &alone) {
             Ok(next) => combined = next,
             Err(reason) => left_out.push(left(place, reason)),
         }
     }
-    (combined.config, combined.failover, left_out)
+    let reconciliation = combined
+        .registry
+        .finalize_reconciliation(retained, &combined.restart_reasons);
+    (
+        combined.config,
+        combined.failover,
+        left_out,
+        combined.registry,
+        reconciliation,
+    )
 }
 
 impl Combined {
@@ -139,6 +169,7 @@ impl Combined {
         place: usize,
         candidate: &FailoverCandidate,
         budget: &FailoverBudget,
+        retained: &[RetainedOutbound],
         alone: &F,
     ) -> Result<Self, &'static str>
     where
@@ -183,10 +214,9 @@ impl Combined {
         .map_err(|_| "invalid")?;
         let own_endpoints = profile_endpoints(&self.config).map_err(|_| "invalid")?;
         let its_endpoints = profile_endpoints(&its.config).map_err(|_| "invalid")?;
-        let identity = (
-            server,
-            outbound_dns_view(&its_endpoints, 0, &its.config["dns"]["hosts"]),
-        );
+        let own_dns_index = DnsHostViewIndex::new(&self.config["dns"]["hosts"]);
+        let its_dns_index = DnsHostViewIndex::new(&its.config["dns"]["hosts"]);
+        let identity = (server, its_dns_index.view_for(&its_endpoints, 0));
         if self.servers.contains(&identity) {
             return Err("sameServer");
         }
@@ -204,8 +234,6 @@ impl Combined {
 
         let mut next = self.clone();
         let balancer = next.lead(own)?;
-        let own_dns_hosts = &self.config["dns"]["hosts"];
-        let its_dns_hosts = &its.config["dns"]["hosts"];
         let its_preferred_ip = its.preferred_ip.unwrap_or(PreferredIp::Automatic);
         // The outbounds its rules lead to, and those its server dials through.
         let mut placed = Placed {
@@ -215,9 +243,10 @@ impl Combined {
             its_registry: &its.registry,
             own_endpoints: &own_endpoints,
             its_endpoints: &its_endpoints,
-            own_dns_hosts,
-            its_dns_hosts,
-            its_preferred_ip,
+            own_dns_index: &own_dns_index,
+            its_dns_index: &its_dns_index,
+            retained,
+            restart_reasons: &mut next.restart_reasons,
             renamed: BTreeMap::new(),
             dns_outbounds: Map::new(),
             copies: BTreeSet::new(),
@@ -285,20 +314,25 @@ impl Combined {
         )
         .map_err(|_| "invalid")?;
         let member_placed_eps =
-            extract_placed_endpoints(&member, Some(placed.outbounds.len()), its_dns_hosts);
+            placed_endpoints_for_outbound(&its_endpoints, 0, Some(placed.outbounds.len()));
+        let member_request = PlacementRequest::new(
+            OwnershipDomain::Recovery,
+            member_effective,
+            LogicalOwner::RecoveryMember {
+                server_index: None,
+                candidate_index: Some(place),
+                rule_set: None,
+            },
+            member_placed_eps,
+        )
+        .with_naming_hash(sanitized_outbound_hash(&identity.0));
         let tag = placed
             .registry
-            .place_recovery_with_naming_base(
-                member_effective,
-                &identity.0,
-                LogicalOwner::RecoveryMember {
-                    server_index: None,
-                    candidate_index: Some(place),
-                    rule_set: None,
-                },
-                member_placed_eps,
-            )
-            .map_err(registry_error_to_reason)?;
+            .reconcile_retained_step(&[member_request], placed.retained, placed.restart_reasons)
+            .map_err(registry_error_to_reason)?
+            .into_iter()
+            .next()
+            .ok_or("invalid")?;
         member["tag"] = json!(tag);
         placed.outbounds.push(member);
         let Placed {
@@ -498,9 +532,10 @@ struct Placed<'a> {
     its_registry: &'a OutboundRegistry,
     own_endpoints: &'a [ProfileEndpoint],
     its_endpoints: &'a [ProfileEndpoint],
-    own_dns_hosts: &'a Value,
-    its_dns_hosts: &'a Value,
-    its_preferred_ip: PreferredIp,
+    own_dns_index: &'a DnsHostViewIndex,
+    its_dns_index: &'a DnsHostViewIndex,
+    retained: &'a [RetainedOutbound],
+    restart_reasons: &'a mut Vec<RestartReason>,
     /// The tag each of its outbounds has in the running tunnel.
     renamed: BTreeMap<String, String>,
     /// The settings of its DNS outbounds that differ from the tunnel's, by their tags.
@@ -534,8 +569,8 @@ impl Placed<'_> {
         }
         // Compare effective DNS-host views (literal IPs, aliases, blocked answers such as `#3` or
         // `[]`, and pattern-based host keys) before reusing a physical helper outbound.
-        outbound_dns_view(self.own_endpoints, own_index, self.own_dns_hosts)
-            == outbound_dns_view(self.its_endpoints, its_index, self.its_dns_hosts)
+        self.own_dns_index.view_for(self.own_endpoints, own_index)
+            == self.its_dns_index.view_for(self.its_endpoints, its_index)
     }
 
     /// The tag in the running tunnel of the candidate's outbound `tag`: the tunnel's own
@@ -587,15 +622,12 @@ impl Placed<'_> {
             Some(domain) => domain,
             None => OwnershipDomain::Helper,
         };
-        let eff_ip = if matches!(
-            source_domain,
-            OwnershipDomain::PerApp | OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
-        ) {
-            self.its_preferred_ip
-        } else {
-            PreferredIp::Automatic
-        };
-        let its_dns_view = outbound_dns_view(self.its_endpoints, its_index, self.its_dns_hosts);
+        let eff_ip = self
+            .its_registry
+            .entry(tag)
+            .map(|entry| entry.effective.preferred_ip())
+            .unwrap_or(PreferredIp::Automatic);
+        let its_dns_view = self.its_dns_index.view_for(self.its_endpoints, its_index);
         let its_effective =
             EffectiveOutboundConfig::new(outbound.clone(), eff_ip, its_dns_view, BTreeMap::new())
                 .map_err(|_| "invalid")?;
@@ -639,21 +671,63 @@ impl Placed<'_> {
             return Err("dnsOutbound");
         }
 
-        let placed_eps =
-            extract_placed_endpoints(&outbound, Some(self.outbounds.len()), self.its_dns_hosts);
+        let placed_eps = placed_endpoints_for_outbound(
+            self.its_endpoints,
+            its_index,
+            Some(self.outbounds.len()),
+        );
         let name = match source_domain {
-            OwnershipDomain::PerApp => self
-                .registry
-                .place_per_app(its_effective, format!("rule-set:{tag}"), placed_eps)
-                .map_err(registry_error_to_reason)?,
-            OwnershipDomain::PolicyFixed => self
-                .registry
-                .place_policy_fixed(its_effective, format!("rule-set:{tag}"), 0, placed_eps)
-                .map_err(registry_error_to_reason)?,
-            OwnershipDomain::PolicyGroup => self
-                .registry
-                .place_policy_group_member(its_effective, 0, 0, 0, placed_eps)
-                .map_err(registry_error_to_reason)?,
+            OwnershipDomain::PerApp => {
+                let req = PlacementRequest::new(
+                    OwnershipDomain::PerApp,
+                    its_effective,
+                    LogicalOwner::PerApp {
+                        process: format!("rule-set:{tag}"),
+                    },
+                    placed_eps,
+                );
+                self.registry
+                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
+                    .map_err(registry_error_to_reason)?
+                    .into_iter()
+                    .next()
+                    .ok_or("invalid")?
+            }
+            OwnershipDomain::PolicyFixed => {
+                let req = PlacementRequest::new(
+                    OwnershipDomain::PolicyFixed,
+                    its_effective,
+                    LogicalOwner::PolicyFixed {
+                        rule_id: format!("rule-set:{tag}"),
+                        server_slot: 0,
+                    },
+                    placed_eps,
+                );
+                self.registry
+                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
+                    .map_err(registry_error_to_reason)?
+                    .into_iter()
+                    .next()
+                    .ok_or("invalid")?
+            }
+            OwnershipDomain::PolicyGroup => {
+                let req = PlacementRequest::new(
+                    OwnershipDomain::PolicyGroup,
+                    its_effective,
+                    LogicalOwner::PolicyGroupMember {
+                        group_slot: 0,
+                        member_slot: 0,
+                        server_slot: 0,
+                    },
+                    placed_eps,
+                );
+                self.registry
+                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
+                    .map_err(registry_error_to_reason)?
+                    .into_iter()
+                    .next()
+                    .ok_or("invalid")?
+            }
             OwnershipDomain::Helper
             | OwnershipDomain::Provider
             | OwnershipDomain::DefaultPrimary
