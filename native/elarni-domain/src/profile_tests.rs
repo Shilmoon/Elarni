@@ -8226,6 +8226,7 @@ mod policy_fixed_server_tests {
         RuntimeOptions {
             policy_routing: Some(PolicyRoutingRuntime {
                 version: ROUTING_POLICY_VERSION,
+                revision: None,
                 budget_class,
                 servers,
                 groups: Vec::new(),
@@ -9062,7 +9063,7 @@ mod policy_fixed_server_tests {
             );
         }
 
-        // 4. Group targets deferred to PR 09 -> PolicyGroupUnsupported
+        // 4. Group referencing a missing member server slot -> PolicyReferenceMissing
         let group_routes = v2_routes(
             vec![custom_rule(
                 0,
@@ -9096,7 +9097,7 @@ mod policy_fixed_server_tests {
                 None,
             )
             .err(),
-            Some(CompileError::PolicyGroupUnsupported)
+            Some(CompileError::PolicyReferenceMissing)
         );
 
         // 5. Missing server slot -> PolicyReferenceMissing
@@ -10102,5 +10103,1179 @@ mod policy_fixed_server_tests {
         );
         assert_eq!(failover_7.members[1].server, Some(0));
         assert_eq!(failover_7.members[2].server, Some(8));
+    }
+}
+
+mod policy_group_manifest_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use serde_json::{Value, json};
+
+    use crate::catalog::sha256_hex;
+    use crate::compiler::{CompileError, compile_xray_outbound_config_v2_with_manifest};
+    use crate::model::{
+        DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, FailoverCandidate,
+        FailoverServer, PacketBackend, PolicyGroupRuntime, PolicyRoutingRuntime,
+        PolicyServerTarget, PreferredIp, ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy,
+        RouteModelV2, RuntimeOptions,
+    };
+    use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
+    use crate::policy_budget::BudgetDimension;
+    use crate::policy_manifest::{
+        PolicyBudgetReport, PolicyGroupManifest, PolicyManifest, PolicyMemberManifest,
+        PolicyOwnerManifest, PolicyRuleManifest,
+    };
+    use crate::profile::{compile_profile_v2, compile_profile_v2_with_retained, prepare_config};
+
+    fn vless(tag: &str, host: &str, uuid: &str) -> Value {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"address": host, "port": 443, "id": uuid, "encryption": "none"},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    }
+
+    fn http_proxy(tag: &str, host: &str, port: u16) -> Value {
+        json!({
+            "tag": tag,
+            "protocol": "http",
+            "settings": {"servers": [{"address": host, "port": port}]}
+        })
+    }
+
+    fn rule(
+        index: u32,
+        target: EffectiveTarget,
+        domains: &[&str],
+        ips: &[&str],
+    ) -> EffectiveRuleV2 {
+        EffectiveRuleV2 {
+            id: format!("r-{index}"),
+            target,
+            domains: domains.iter().map(|s| (*s).to_owned()).collect(),
+            ips: ips.iter().map(|s| (*s).to_owned()).collect(),
+            origin: EffectiveRouteOrigin::Custom { index },
+        }
+    }
+
+    fn routes(rules: Vec<EffectiveRuleV2>, fallback: Option<RouteAction>) -> RouteModelV2 {
+        RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules,
+            dns_servers: vec!["1.1.1.1".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: fallback,
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: None,
+        }
+    }
+
+    fn srv(slot: u32, server: Value) -> PolicyServerTarget {
+        PolicyServerTarget {
+            slot,
+            server,
+            preferred_ip: None,
+            dns_hosts: BTreeMap::new(),
+        }
+    }
+
+    fn rt(
+        budget_class: DeviceClass,
+        revision: Option<u64>,
+        servers: Vec<PolicyServerTarget>,
+        groups: Vec<PolicyGroupRuntime>,
+    ) -> RuntimeOptions {
+        RuntimeOptions {
+            policy_routing: Some(PolicyRoutingRuntime {
+                version: ROUTING_POLICY_VERSION,
+                revision,
+                budget_class,
+                servers,
+                groups,
+            }),
+            ..RuntimeOptions::default()
+        }
+    }
+
+    #[test]
+    fn shared_member_across_groups_f1_separation_f4_reconcile_and_fixture_comparison() {
+        let primary_node = vless(
+            "proxy",
+            "primary.shared.test",
+            "00000000-0000-4000-8000-000000000001",
+        );
+        let backup_node = vless(
+            "backup",
+            "backup.shared.test",
+            "00000000-0000-4000-8000-000000000002",
+        );
+        let extra_node = vless(
+            "extra",
+            "extra.shared.test",
+            "00000000-0000-4000-8000-000000000003",
+        );
+        let primary = json!({"outbounds": [primary_node.clone()]});
+
+        // Server 0 == primary_node (shared by fixed rule 0, group 0 member 0, AND group 1 member 1!)
+        // Server 1 == extra_node (group 0 member 1)
+        // Server 2 == backup_node (group 1 member 0, also a Recovery failover_server!)
+        let v2 = routes(
+            vec![
+                rule(
+                    0,
+                    EffectiveTarget::Server { slot: 0 },
+                    &["full:fixed.test"],
+                    &[],
+                ),
+                rule(
+                    1,
+                    EffectiveTarget::Group { slot: 0 },
+                    &["geosite:youtube"],
+                    &["198.51.100.0/24"],
+                ),
+                rule(
+                    2,
+                    EffectiveTarget::Group { slot: 1 },
+                    &["full:office.test"],
+                    &[],
+                ),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let mut runtime = rt(
+            DeviceClass::Desktop,
+            Some(42),
+            vec![
+                srv(0, primary_node.clone()),
+                srv(1, extra_node.clone()),
+                srv(2, backup_node.clone()),
+            ],
+            vec![
+                PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::UrlTest,
+                    members: vec![0, 1],
+                    selected: None,
+                },
+                PolicyGroupRuntime {
+                    slot: 1,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![2, 0],
+                    selected: Some(1),
+                },
+            ],
+        );
+        runtime.failover_servers = vec![FailoverServer(backup_node)];
+
+        let first = compile_profile_v2_with_retained(
+            primary.clone(),
+            &v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            None,
+            &[],
+        )
+        .expect("compile shared group fixture");
+        let cfg: Value = serde_json::from_slice(&first.profile.config).unwrap();
+        let manifest = first.profile.policy_manifest.as_ref().expect("manifest");
+        let budget = first.profile.budget.expect("budget");
+
+        // Self-validator passes against exact serialized bytes.
+        manifest
+            .validate_against_config(&first.profile.config)
+            .expect("manifest validates against compiled config");
+        assert_eq!(manifest.config_digest, sha256_hex(&first.profile.config));
+        assert_eq!(
+            cfg["elarniPolicy"],
+            json!({"version": 1, "revision": 42, "blockTag": "elarni-policy-block"})
+        );
+
+        // F1: Primary, Recovery, PolicyFixed, and PolicyGroup tags are strictly disjoint.
+        let failover = first.profile.failover.as_ref().expect("recovery failover");
+        let recovery_tag = &failover.members[1].tag;
+        let fixed_tag = cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["ruleTag"] == "elarni-policy-fixed-rule-0-domain")
+            .unwrap()["outboundTag"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let shared_group_tag = manifest.groups[0].members[0].tag.clone();
+        let extra_group_tag = manifest.groups[0].members[1].tag.clone();
+        let backup_group_tag = manifest.groups[1].members[0].tag.clone();
+
+        // Common member deduplicates to ONE PolicyGroup outbound shared by both groups!
+        assert_eq!(manifest.groups[1].members[1].tag, shared_group_tag);
+        assert!(shared_group_tag.starts_with("elarni-policy-group-"));
+        assert!(fixed_tag.starts_with("elarni-policy-fixed-"));
+        assert_ne!(shared_group_tag, "proxy");
+        assert_ne!(shared_group_tag, fixed_tag);
+        assert_ne!(backup_group_tag, *recovery_tag);
+        assert_eq!(
+            cfg["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|o| o["tag"] == shared_group_tag.as_str())
+                .count(),
+            1
+        );
+
+        // Exact fixture comparison of PolicyManifest and PolicyBudgetReport.
+        let expected_manifest = PolicyManifest {
+            version: 1,
+            revision: 42,
+            config_digest: sha256_hex(&first.profile.config),
+            block_tag: "elarni-policy-block".into(),
+            requires_default_proxy: true,
+            required_rule_sets: Vec::new(),
+            groups: vec![
+                PolicyGroupManifest {
+                    slot: 0,
+                    balancer: "elarni-policy-group-0".into(),
+                    strategy: PolicyGroupStrategy::UrlTest,
+                    members: vec![
+                        PolicyMemberManifest {
+                            slot: 0,
+                            tag: shared_group_tag.clone(),
+                            prepared: true,
+                        },
+                        PolicyMemberManifest {
+                            slot: 1,
+                            tag: extra_group_tag.clone(),
+                            prepared: true,
+                        },
+                    ],
+                    selected: None,
+                },
+                PolicyGroupManifest {
+                    slot: 1,
+                    balancer: "elarni-policy-group-1".into(),
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![
+                        PolicyMemberManifest {
+                            slot: 0,
+                            tag: backup_group_tag.clone(),
+                            prepared: true,
+                        },
+                        PolicyMemberManifest {
+                            slot: 1,
+                            tag: shared_group_tag.clone(),
+                            prepared: true,
+                        },
+                    ],
+                    selected: Some(1),
+                },
+            ],
+            rules: vec![
+                PolicyRuleManifest {
+                    slot: 0,
+                    tags: vec![
+                        "elarni-policy-group-rule-1-domain".into(),
+                        "elarni-policy-group-rule-1-ip".into(),
+                    ],
+                    group: 0,
+                },
+                PolicyRuleManifest {
+                    slot: 1,
+                    tags: vec!["elarni-policy-group-rule-2-domain".into()],
+                    group: 1,
+                },
+            ],
+            owners: vec![
+                PolicyOwnerManifest {
+                    tag: shared_group_tag.clone(),
+                    group: 0,
+                    member: 0,
+                },
+                PolicyOwnerManifest {
+                    tag: extra_group_tag.clone(),
+                    group: 0,
+                    member: 1,
+                },
+                PolicyOwnerManifest {
+                    tag: backup_group_tag.clone(),
+                    group: 1,
+                    member: 0,
+                },
+                PolicyOwnerManifest {
+                    tag: shared_group_tag.clone(),
+                    group: 1,
+                    member: 1,
+                },
+            ],
+        };
+        assert_eq!(*manifest, expected_manifest);
+        assert_eq!(
+            budget,
+            PolicyBudgetReport {
+                config_bytes: first.profile.config.len() as u64,
+                outbounds: cfg["outbounds"].as_array().unwrap().len() as u64,
+                // 1 PolicyFixed + 3 unique PolicyGroup outbounds = 4
+                policy_servers: 4,
+                policy_groups: 2,
+            }
+        );
+
+        // Every managed balancer starts strictly at exact blackhole (even select with selected: Some(1)).
+        for btag in ["elarni-policy-group-0", "elarni-policy-group-1"] {
+            let bal = cfg["routing"]["balancers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["tag"] == btag)
+                .expect("managed balancer");
+            assert_eq!(bal["selector"], json!(["elarni-exact:elarni-policy-block"]));
+            assert!(bal.get("fallbackTag").is_none());
+            assert!(bal.get("strategy").is_none());
+        }
+
+        // F4 retained reconciliation preserves PolicyGroup tags across member reorder.
+        let mut reordered = runtime.clone();
+        reordered.policy_routing.as_mut().unwrap().groups[0].members = vec![1, 0];
+        let second = compile_profile_v2_with_retained(
+            primary,
+            &v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &reordered,
+            None,
+            &first.retained,
+        )
+        .expect("reconcile reordered group");
+        assert!(!second.reconciliation.requires_restart);
+        assert!(
+            second
+                .reconciliation
+                .preserved_tags
+                .contains(&shared_group_tag)
+        );
+        assert!(
+            second
+                .reconciliation
+                .preserved_tags
+                .contains(&extra_group_tag)
+        );
+        assert!(
+            second
+                .reconciliation
+                .preserved_tags
+                .contains(&backup_group_tag)
+        );
+    }
+
+    #[test]
+    fn first_outbound_freedom_empty_group_absent_manual_and_automatic_groups_stay_blocked() {
+        // First outbound is `freedom` — uninitialized groups must select ONLY blackhole,
+        // NEVER falling back to outbounds[0] (`freedom`).
+        let freedom_profile = json!({
+            "outbounds": [
+                {"tag": "direct-first", "protocol": "freedom", "settings": {}}
+            ]
+        });
+        let m0 = vless(
+            "node-a",
+            "a.freedom.test",
+            "00000000-0000-4000-8000-000000000011",
+        );
+        let v2 = routes(
+            vec![
+                rule(
+                    0,
+                    EffectiveTarget::Group { slot: 0 },
+                    &["full:empty.test"],
+                    &[],
+                ),
+                rule(
+                    1,
+                    EffectiveTarget::Group { slot: 1 },
+                    &["full:absent-select.test"],
+                    &[],
+                ),
+                rule(
+                    2,
+                    EffectiveTarget::Group { slot: 2 },
+                    &["full:fallback.test"],
+                    &[],
+                ),
+                rule(
+                    3,
+                    EffectiveTarget::Group { slot: 3 },
+                    &["full:urltest.test"],
+                    &[],
+                ),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let runtime = rt(
+            DeviceClass::Desktop,
+            Some(7),
+            vec![srv(0, m0)],
+            vec![
+                PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![], // empty repair state
+                    selected: None,
+                },
+                PolicyGroupRuntime {
+                    slot: 1,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![0], // absent manual choice
+                    selected: None,
+                },
+                PolicyGroupRuntime {
+                    slot: 2,
+                    strategy: PolicyGroupStrategy::Fallback,
+                    members: vec![0],
+                    selected: None,
+                },
+                PolicyGroupRuntime {
+                    slot: 3,
+                    strategy: PolicyGroupStrategy::UrlTest,
+                    members: vec![0],
+                    selected: None,
+                },
+            ],
+        );
+
+        let compiled = compile_profile_v2(
+            freedom_profile,
+            &v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("compile freedom-first fixture");
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let manifest = compiled.policy_manifest.as_ref().expect("manifest");
+        manifest
+            .validate_against_config(&compiled.config)
+            .expect("valid manifest");
+
+        // Primary outbounds[0] is still freedom; default graph has no client -> requiresDefaultProxy == false.
+        assert_eq!(cfg["outbounds"][0]["tag"], "direct-first");
+        assert_eq!(cfg["outbounds"][0]["protocol"], "freedom");
+        assert!(!manifest.requires_default_proxy);
+        assert_eq!(manifest.groups[0].members, vec![]);
+        assert_eq!(manifest.groups[0].selected, None);
+        assert_eq!(manifest.groups[1].selected, None);
+        assert_eq!(manifest.groups[2].selected, None);
+        assert_eq!(manifest.groups[3].selected, None);
+
+        // Every single group balancer points strictly to exact blackhole (`elarni-policy-block`).
+        let block_ob = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == manifest.block_tag.as_str())
+            .expect("blackhole outbound");
+        assert_eq!(block_ob["protocol"], "blackhole");
+        let balancers = cfg["routing"]["balancers"].as_array().unwrap();
+        assert_eq!(balancers.len(), 4);
+        for bal in balancers {
+            assert_eq!(
+                bal["selector"],
+                json!([format!("elarni-exact:{}", manifest.block_tag)])
+            );
+            assert!(bal.get("fallbackTag").is_none());
+            assert!(bal.get("strategy").is_none());
+        }
+        // Serialized manifest JSON omits `"selected"` when None.
+        let m_json = serde_json::to_value(manifest).unwrap();
+        for g in m_json["groups"].as_array().unwrap() {
+            assert!(g.get("selected").is_none());
+        }
+
+        // Contrast requiresDefaultProxy: incidental Direct rule with Proxy fallback stays true,
+        // while explicit Direct fallback with no Proxy rule is false.
+        let client_primary =
+            json!({"outbounds": [vless("p", "p.test", "00000000-0000-4000-8000-000000000099")]});
+        let incidental_direct = routes(
+            vec![
+                rule(0, EffectiveTarget::Direct, &["full:local.test"], &[]),
+                rule(1, EffectiveTarget::Group { slot: 0 }, &["full:g.test"], &[]),
+            ],
+            Some(RouteAction::Proxy),
+        );
+        let one_grp = rt(
+            DeviceClass::Desktop,
+            Some(1),
+            vec![],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![],
+                selected: None,
+            }],
+        );
+        let c_proxy = compile_profile_v2(
+            client_primary.clone(),
+            &incidental_direct,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &one_grp,
+            None,
+        )
+        .unwrap();
+        assert!(c_proxy.policy_manifest.unwrap().requires_default_proxy);
+
+        let explicit_direct_fallback = routes(
+            vec![rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["full:g.test"],
+                &[],
+            )],
+            Some(RouteAction::Direct),
+        );
+        let c_direct = compile_profile_v2(
+            client_primary,
+            &explicit_direct_fallback,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &one_grp,
+            None,
+        )
+        .unwrap();
+        assert!(!c_direct.policy_manifest.unwrap().requires_default_proxy);
+    }
+
+    #[test]
+    fn duplicate_member_names_provider_balancer_collisions_and_wildcard_isolation() {
+        // Provider profile with colliding `elarni-custom`, `elarni-policy-block`, colliding
+        // provider balancers `elarni-policy-group-0` & `ELARNI-POLICY-media`, and wildcard `""`.
+        let provider = json!({
+            "outbounds": [
+                vless("elarni-custom", "p1.coll.test", "00000000-0000-4000-8000-000000000001"),
+                vless("elarni-policy-block", "p2.coll.test", "00000000-0000-4000-8000-000000000002")
+            ],
+            "routing": {
+                "balancers": [
+                    {"tag": "elarni-policy-group-0", "selector": ["elarni-custom"]},
+                    {"tag": "ELARNI-POLICY-media", "selector": [""]},
+                    {"tag": "provider-wild", "selector": ["elarni"]}
+                ],
+                "rules": [
+                    {"type": "field", "domain": ["full:prov-a.test"], "balancerTag": "elarni-policy-group-0"},
+                    {"type": "field", "domain": ["full:prov-b.test"], "balancerTag": "ELARNI-POLICY-media"},
+                    {"type": "field", "domain": ["full:prov-c.test"], "balancerTag": "provider-wild"}
+                ]
+            }
+        });
+        // Two members with duplicate display tag & same public settings but distinct UUIDs.
+        let dup_a = vless(
+            "Same Name",
+            "edge.dup.test",
+            "00000000-0000-4000-8000-0000000000a1",
+        );
+        let dup_b = vless(
+            "Same Name",
+            "edge.dup.test",
+            "00000000-0000-4000-8000-0000000000b2",
+        );
+        let v2 = routes(
+            vec![rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["full:g.test"],
+                &[],
+            )],
+            Some(RouteAction::Proxy),
+        );
+        let runtime = rt(
+            DeviceClass::Desktop,
+            Some(9),
+            vec![srv(0, dup_a), srv(1, dup_b)],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Fallback,
+                members: vec![0, 1],
+                selected: None,
+            }],
+        );
+        let compiled = compile_profile_v2(
+            provider,
+            &v2,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            None,
+        )
+        .expect("compile collision isolation");
+        let manifest = compiled.policy_manifest.as_ref().expect("manifest");
+        manifest
+            .validate_against_config(&compiled.config)
+            .expect("PR 13 validator passes despite provider collisions and wildcards");
+
+        // BlockTag avoided provider's `elarni-policy-block` while staying in `elarni-policy-*`.
+        assert_eq!(manifest.block_tag, "elarni-policy-block-1");
+        assert!(
+            manifest.groups[0]
+                .balancer
+                .starts_with("elarni-policy-group-0")
+        );
+        assert_ne!(
+            manifest.groups[0].members[0].tag,
+            manifest.groups[0].members[1].tag
+        );
+        assert!(
+            manifest.groups[0].members[0]
+                .tag
+                .starts_with("elarni-policy-group-")
+        );
+        assert!(
+            manifest.groups[0].members[1]
+                .tag
+                .starts_with("elarni-policy-group-")
+        );
+
+        // Provider balancers were renamed out of `elarni-policy-*` and never became policy groups.
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let balancers = cfg["routing"]["balancers"].as_array().unwrap();
+        assert_eq!(manifest.groups.len(), 1);
+        assert!(
+            balancers
+                .iter()
+                .any(|b| b["tag"] == "provider-elarni-policy-group-0")
+        );
+        assert!(
+            balancers
+                .iter()
+                .any(|b| b["tag"] == "provider-ELARNI-POLICY-media")
+        );
+
+        // Invalid provider balancers are rejected.
+        for bad_bal in [
+            json!({"tag": "", "selector": ["p"]}),
+            json!({"tag": "b1", "selector": ["missing"]}),
+            json!({"tag": "b1", "selector": [123, "p"]}),
+            json!({"tag": "b1", "selector": "p"}),
+            json!({"tag": "b1", "selector": ["p"], "fallbackTag": "no-such"}),
+        ] {
+            let bad_profile = json!({
+                "outbounds": [vless("p", "p.test", "00000000-0000-4000-8000-000000000001")],
+                "routing": {"balancers": [bad_bal]}
+            });
+            assert_eq!(
+                compile_profile_v2(
+                    bad_profile,
+                    &v2,
+                    1080,
+                    PacketBackend::XrayTun,
+                    1500,
+                    &runtime,
+                    None
+                )
+                .err(),
+                Some(CompileError::InvalidRoute)
+            );
+        }
+    }
+
+    #[test]
+    fn group_validation_rejects_stale_slots_bad_selected_duplicate_members_and_http_udp_leak() {
+        let primary =
+            json!({"outbounds": [vless("p", "p.test", "00000000-0000-4000-8000-000000000001")]});
+        let s0 = vless("s0", "s0.test", "00000000-0000-4000-8000-000000000010");
+        let v2_g0 = routes(
+            vec![rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["full:a.test"],
+                &[],
+            )],
+            Some(RouteAction::Proxy),
+        );
+
+        // Stale group slot (rule references slot 1, only slot 0 exists)
+        let v2_stale = routes(
+            vec![rule(
+                0,
+                EffectiveTarget::Group { slot: 1 },
+                &["full:a.test"],
+                &[],
+            )],
+            Some(RouteAction::Proxy),
+        );
+        let rt_g0 = rt(
+            DeviceClass::Desktop,
+            None,
+            vec![srv(0, s0.clone())],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![0],
+                selected: Some(0),
+            }],
+        );
+        assert_eq!(
+            compile_profile_v2(
+                primary.clone(),
+                &v2_stale,
+                1080,
+                PacketBackend::XrayTun,
+                1500,
+                &rt_g0,
+                None
+            )
+            .err(),
+            Some(CompileError::PolicyReferenceMissing)
+        );
+        // Non-contiguous reachable group slot (only slot 1 present and referenced)
+        let rt_noncontig = rt(
+            DeviceClass::Desktop,
+            None,
+            vec![srv(0, s0.clone())],
+            vec![PolicyGroupRuntime {
+                slot: 1,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![0],
+                selected: Some(0),
+            }],
+        );
+        assert_eq!(
+            compile_profile_v2(
+                primary.clone(),
+                &v2_stale,
+                1080,
+                PacketBackend::XrayTun,
+                1500,
+                &rt_noncontig,
+                None
+            )
+            .err(),
+            Some(CompileError::InvalidPolicy("groups.slot"))
+        );
+
+        // Invalid selected: out-of-range on select, selected on empty group, selected on fallback/url-test
+        for (strategy, members, selected) in [
+            (PolicyGroupStrategy::Select, vec![0], Some(1)),
+            (PolicyGroupStrategy::Select, vec![], Some(0)),
+            (PolicyGroupStrategy::Fallback, vec![0], Some(0)),
+            (PolicyGroupStrategy::UrlTest, vec![0], Some(0)),
+        ] {
+            let bad_rt = rt(
+                DeviceClass::Desktop,
+                None,
+                vec![srv(0, s0.clone())],
+                vec![PolicyGroupRuntime {
+                    slot: 0,
+                    strategy,
+                    members,
+                    selected,
+                }],
+            );
+            assert_eq!(
+                compile_profile_v2(
+                    primary.clone(),
+                    &v2_g0,
+                    1080,
+                    PacketBackend::XrayTun,
+                    1500,
+                    &bad_rt,
+                    None
+                )
+                .err(),
+                Some(CompileError::InvalidPolicy("groups.selected"))
+            );
+        }
+
+        // Duplicate member server slot AND two distinct server slots collapsing to identical config in one group
+        let dup_slot_rt = rt(
+            DeviceClass::Desktop,
+            None,
+            vec![srv(0, s0.clone())],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Fallback,
+                members: vec![0, 0],
+                selected: None,
+            }],
+        );
+        assert_eq!(
+            compile_profile_v2(
+                primary.clone(),
+                &v2_g0,
+                1080,
+                PacketBackend::XrayTun,
+                1500,
+                &dup_slot_rt,
+                None
+            )
+            .err(),
+            Some(CompileError::InvalidPolicy("groups.members"))
+        );
+        let identical_slots_rt = rt(
+            DeviceClass::Desktop,
+            None,
+            vec![srv(0, s0.clone()), srv(1, s0.clone())],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Fallback,
+                members: vec![0, 1],
+                selected: None,
+            }],
+        );
+        assert_eq!(
+            compile_profile_v2(
+                primary.clone(),
+                &v2_g0,
+                1080,
+                PacketBackend::XrayTun,
+                1500,
+                &identical_slots_rt,
+                None
+            )
+            .err(),
+            Some(CompileError::InvalidPolicy("groups.members"))
+        );
+
+        // HTTP proxy group: all-HTTP drops UDP explicitly to policy-block; mixed group uses balancer.
+        let h0 = http_proxy("h0", "http0.group.test", 8080);
+        let v2_http = routes(
+            vec![
+                rule(
+                    0,
+                    EffectiveTarget::Group { slot: 0 },
+                    &["full:all-http.test"],
+                    &["203.0.113.0/24"],
+                ),
+                rule(
+                    1,
+                    EffectiveTarget::Group { slot: 1 },
+                    &["full:mixed.test"],
+                    &[],
+                ),
+            ],
+            Some(RouteAction::Direct),
+        );
+        let http_rt = rt(
+            DeviceClass::Desktop,
+            Some(5),
+            vec![srv(0, h0), srv(1, s0.clone())],
+            vec![
+                PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![0],
+                    selected: Some(0),
+                },
+                PolicyGroupRuntime {
+                    slot: 1,
+                    strategy: PolicyGroupStrategy::Fallback,
+                    members: vec![1, 0],
+                    selected: None,
+                },
+            ],
+        );
+        let compiled = compile_profile_v2(
+            primary.clone(),
+            &v2_http,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &http_rt,
+            None,
+        )
+        .expect("compile http & mixed groups");
+        let manifest = compiled.policy_manifest.as_ref().unwrap();
+        manifest
+            .validate_against_config(&compiled.config)
+            .expect("valid http/mixed manifest");
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let rules_arr = cfg["routing"]["rules"].as_array().unwrap();
+        assert!(rules_arr.iter().any(|r| {
+            r["ruleTag"] == "elarni-policy-group-rule-0-domain-tcp"
+                && r["network"] == "tcp"
+                && r["balancerTag"] == "elarni-policy-group-0"
+        }));
+        assert!(rules_arr.iter().any(|r| {
+            r["ruleTag"] == "elarni-policy-group-rule-0-domain-udp-drop"
+                && r["network"] == "udp"
+                && r["outboundTag"] == "elarni-policy-block"
+        }));
+        assert!(rules_arr.iter().any(|r| {
+            r["ruleTag"] == "elarni-policy-group-rule-0-ip-udp-drop"
+                && r["network"] == "udp"
+                && r["outboundTag"] == "elarni-policy-block"
+        }));
+        assert_eq!(
+            manifest.rules[0].tags,
+            vec![
+                "elarni-policy-group-rule-0-domain-tcp",
+                "elarni-policy-group-rule-0-ip-tcp",
+            ]
+        );
+        assert_eq!(
+            manifest.rules[1].tags,
+            vec!["elarni-policy-group-rule-1-domain"]
+        );
+
+        // Recovery candidates (both sameRoutes: true and false) fail closed with "policy" while
+        // groups are active, and prepare_config preserves elarniPolicy and managed balancers.
+        let mut with_cands = http_rt;
+        let cand_srv = vless(
+            "cand",
+            "cand.rec.test",
+            "00000000-0000-4000-8000-000000000077",
+        );
+        with_cands.failover_candidates = vec![
+            FailoverCandidate {
+                server: cand_srv.clone(),
+                routes: None,
+                same_routes: true,
+                preferred_ip: Some(PreferredIp::Ipv6),
+                same_geofiles: true,
+            },
+            FailoverCandidate {
+                server: cand_srv,
+                routes: None,
+                same_routes: false,
+                preferred_ip: None,
+                same_geofiles: true,
+            },
+        ];
+        let compiled_cands = compile_profile_v2(
+            primary,
+            &v2_http,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &with_cands,
+            None,
+        )
+        .expect("compile with excluded failover candidates");
+        assert_eq!(compiled_cands.left_out.len(), 2);
+        assert_eq!(compiled_cands.left_out[0].reason, "policy");
+        assert_eq!(compiled_cands.left_out[1].reason, "policy");
+        compiled_cands
+            .policy_manifest
+            .as_ref()
+            .unwrap()
+            .validate_against_config(&compiled_cands.config)
+            .expect("valid manifest with excluded candidates");
+
+        let prepared = prepare_config(
+            cfg,
+            &BTreeMap::from([
+                ("p.test".into(), "198.51.100.1".into()),
+                ("http0.group.test".into(), "198.51.100.2".into()),
+            ]),
+            &BTreeSet::from(["s0.test".to_owned()]),
+            true,
+            &BTreeSet::new(),
+        )
+        .expect("prepare_config preserves elarniPolicy");
+        assert_eq!(
+            prepared["elarniPolicy"],
+            json!({"version": 1, "revision": 5, "blockTag": "elarni-policy-block"})
+        );
+        assert_eq!(
+            prepared["routing"]["balancers"].as_array().unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn device_class_group_and_member_caps_enforced_exactly() {
+        let primary = json!({"outbounds": [vless("p", "p.cap.test", "00000000-0000-4000-8000-000000000001")]});
+        let s0 = vless("s0", "s0.cap.test", "00000000-0000-4000-8000-000000000010");
+
+        // Reachable groups cap: iOS 4, Android 12, Desktop 24 (N passes, N+1 fails).
+        for (class, cap) in [
+            (DeviceClass::Ios, 4usize),
+            (DeviceClass::Android, 12usize),
+            (DeviceClass::Desktop, 24usize),
+        ] {
+            let make_groups = |n: usize| {
+                let rs: Vec<_> = (0..n as u32)
+                    .map(|i| {
+                        rule(
+                            i,
+                            EffectiveTarget::Group { slot: i },
+                            &[&format!("full:g{i}.test")],
+                            &[],
+                        )
+                    })
+                    .collect();
+                let mut gs: Vec<_> = (0..n as u32)
+                    .map(|i| PolicyGroupRuntime {
+                        slot: i,
+                        strategy: PolicyGroupStrategy::Fallback,
+                        members: vec![0],
+                        selected: None,
+                    })
+                    .collect();
+                // Extra unreachable group at slot n does NOT trigger the reachable group cap.
+                gs.push(PolicyGroupRuntime {
+                    slot: n as u32,
+                    strategy: PolicyGroupStrategy::Fallback,
+                    members: vec![0],
+                    selected: None,
+                });
+                (
+                    routes(rs, Some(RouteAction::Proxy)),
+                    rt(class, Some(1), vec![srv(0, s0.clone())], gs),
+                )
+            };
+            let (v2_ok, rt_ok) = make_groups(cap);
+            let ok = compile_profile_v2(
+                primary.clone(),
+                &v2_ok,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_ok,
+                None,
+            )
+            .expect("N reachable groups fits");
+            assert_eq!(ok.policy_manifest.as_ref().unwrap().groups.len(), cap);
+
+            let (v2_over, rt_over) = make_groups(cap + 1);
+            assert_eq!(
+                compile_profile_v2(
+                    primary.clone(),
+                    &v2_over,
+                    1080,
+                    PacketBackend::NativeTun2Proxy,
+                    1500,
+                    &rt_over,
+                    None,
+                )
+                .err(),
+                Some(CompileError::PolicyBudgetExceeded {
+                    dimension: BudgetDimension::ReachablePolicyGroups,
+                    actual: Some((cap + 1) as u64),
+                    allowed: cap as u64,
+                })
+            );
+        }
+
+        // Members per reachable group cap: iOS 4, Android 12, Desktop 16 (N passes, N+1 fails).
+        for (class, cap) in [
+            (DeviceClass::Ios, 4usize),
+            (DeviceClass::Android, 12usize),
+            (DeviceClass::Desktop, 16usize),
+        ] {
+            let make_members = |n: usize| {
+                let servers: Vec<_> = (0..n as u32)
+                    .map(|i| {
+                        srv(
+                            i,
+                            vless(
+                                &format!("m{i}"),
+                                &format!("m{i}.cap.test"),
+                                &format!("00000000-0000-4000-8000-{i:012x}"),
+                            ),
+                        )
+                    })
+                    .collect();
+                let groups = vec![PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::UrlTest,
+                    members: (0..n as u32).collect(),
+                    selected: None,
+                }];
+                (
+                    routes(
+                        vec![rule(
+                            0,
+                            EffectiveTarget::Group { slot: 0 },
+                            &["full:g.test"],
+                            &[],
+                        )],
+                        Some(RouteAction::Proxy),
+                    ),
+                    rt(class, Some(2), servers, groups),
+                )
+            };
+            let (v2_ok, rt_ok) = make_members(cap);
+            let ok = compile_profile_v2(
+                primary.clone(),
+                &v2_ok,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_ok,
+                None,
+            )
+            .expect("N members fits");
+            assert_eq!(
+                ok.policy_manifest.as_ref().unwrap().groups[0].members.len(),
+                cap
+            );
+
+            let (v2_over, rt_over) = make_members(cap + 1);
+            assert_eq!(
+                compile_profile_v2(
+                    primary.clone(),
+                    &v2_over,
+                    1080,
+                    PacketBackend::NativeTun2Proxy,
+                    1500,
+                    &rt_over,
+                    None,
+                )
+                .err(),
+                Some(CompileError::PolicyBudgetExceeded {
+                    dimension: BudgetDimension::MembersPerReachableGroup,
+                    actual: Some((cap + 1) as u64),
+                    allowed: cap as u64,
+                })
+            );
+        }
+
+        // Standalone compile_xray_outbound_config_v2_with_manifest produces validated manifest too.
+        let (compiled, host) = compile_xray_outbound_config_v2_with_manifest(
+            vless(
+                "p",
+                "standalone.test",
+                "00000000-0000-4000-8000-000000000001",
+            ),
+            &routes(
+                vec![rule(
+                    0,
+                    EffectiveTarget::Group { slot: 0 },
+                    &["full:g.test"],
+                    &[],
+                )],
+                Some(RouteAction::Proxy),
+            ),
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt(
+                DeviceClass::Ios,
+                Some(11),
+                vec![srv(0, s0)],
+                vec![PolicyGroupRuntime {
+                    slot: 0,
+                    strategy: PolicyGroupStrategy::Select,
+                    members: vec![0],
+                    selected: Some(0),
+                }],
+            ),
+        )
+        .expect("standalone outbound with policy group");
+        assert_eq!(host, "standalone.test");
+        compiled
+            .policy_manifest
+            .validate_against_config(&compiled.config)
+            .expect("standalone manifest valid");
+        assert_eq!(compiled.budget.policy_groups, 1);
+        assert_eq!(compiled.budget.policy_servers, 1);
     }
 }

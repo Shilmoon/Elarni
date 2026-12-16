@@ -483,6 +483,7 @@ fn fixed_server_policy_router_fixture_verifies_ordering_arms_and_tag_placement()
     let runtime = RuntimeOptions {
         policy_routing: Some(PolicyRoutingRuntime {
             version: ROUTING_POLICY_VERSION,
+            revision: None,
             budget_class: DeviceClass::Desktop,
             servers: vec![
                 PolicyServerTarget {

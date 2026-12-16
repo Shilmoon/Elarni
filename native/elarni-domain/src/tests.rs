@@ -2751,7 +2751,7 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     });
     let (status, resp) = handle.request(group_req.to_string().as_bytes());
     assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
-    assert_eq!(resp.unwrap()["code"], "policy_runtime_unsupported");
+    assert_eq!(resp.unwrap()["code"], "policy_reference_missing");
 
     let missing_slot_req = json!({
         "schemaVersion": 1,
@@ -2832,6 +2832,7 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
     };
     let secret_rt = PolicyRoutingRuntime {
         version: ROUTING_POLICY_VERSION,
+        revision: Some(42),
         budget_class: DeviceClass::Ios,
         servers: vec![secret_target.clone()],
         groups: vec![PolicyGroupRuntime {
@@ -3118,4 +3119,188 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
     assert_eq!(body["code"], "policy_budget_exceeded");
     assert_eq!(body["dimension"], "inputBytes");
     assert_eq!(body["allowed"], 786_432);
+}
+
+#[test]
+fn ffi_policy_group_manifest_roundtrip_budget_caps_and_v1_compat() {
+    use crate::catalog::sha256_hex;
+    use crate::policy_manifest::{PolicyBudgetReport, PolicyManifest};
+
+    let handle = FfiHandle::new();
+    let node = |tag: &str, host: &str, uuid: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"address": host, "port": 443, "id": uuid, "encryption": "none"},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    let primary_node = node(
+        "proxy",
+        "primary.grp.ffi.test",
+        "00000000-0000-4000-8000-000000000001",
+    );
+    let member_a = node(
+        "a",
+        "a.grp.ffi.test",
+        "00000000-0000-4000-8000-000000000002",
+    );
+    let member_b = node(
+        "b",
+        "b.grp.ffi.test",
+        "00000000-0000-4000-8000-000000000003",
+    );
+    let routes_v2 = json!({
+        "version": 2,
+        "rules": [
+            {"id": "r-media", "target": {"kind": "group", "slot": 0}, "domains": ["geosite:youtube"], "ips": [], "origin": {"kind": "custom", "index": 0}},
+            {"id": "r-empty", "target": {"kind": "group", "slot": 1}, "domains": ["full:repair.test"], "ips": [], "origin": {"kind": "custom", "index": 1}}
+        ],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy",
+        "domainStrategy": "IPIfNonMatch"
+    });
+    let policy_routing = json!({
+        "version": 1,
+        "revision": 42,
+        "budgetClass": "ios",
+        "servers": [
+            {"slot": 0, "server": member_a},
+            {"slot": 1, "server": member_b}
+        ],
+        "groups": [
+            {"slot": 0, "strategy": "select", "members": [0, 1], "selected": 1},
+            {"slot": 1, "strategy": "url-test", "members": []}
+        ]
+    });
+
+    // 1. Round-trip across compileProfile, compileOutbound, and compileHy2Uri with manifest & budget.
+    for (op, payload) in [
+        (
+            "compileProfile",
+            json!({
+                "policyVersion": 1,
+                "profile": {"outbounds": [primary_node]},
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": policy_routing}
+            }),
+        ),
+        (
+            "compileOutbound",
+            json!({
+                "policyVersion": 1,
+                "outbound": primary_node,
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": policy_routing}
+            }),
+        ),
+        (
+            "compileHy2Uri",
+            json!({
+                "policyVersion": 1,
+                "uri": "hy2://supersecret@hy2.grp.ffi.test:443?sni=hy2.grp.ffi.test",
+                "authenticationRef": {"id": "profile.auth"},
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": policy_routing}
+            }),
+        ),
+    ] {
+        let req = json!({"schemaVersion": 1, "operation": op, "payload": payload});
+        let (status, resp) = handle.request(req.to_string().as_bytes());
+        assert_eq!(status, ELARNI_STATUS_OK, "{op}: {resp:?}");
+        let body = resp.unwrap();
+        assert_eq!(body["policyVersion"], 1);
+        let cfg_utf8 = body["configUtf8"].as_str().unwrap();
+        let manifest_raw = serde_json::to_vec(&body["policyManifest"]).unwrap();
+        let manifest = PolicyManifest::from_json_bytes(&manifest_raw).expect("decode manifest");
+        manifest
+            .validate_against_config(cfg_utf8.as_bytes())
+            .expect("validate manifest against FFI configUtf8");
+        assert_eq!(manifest.revision, 42);
+        assert_eq!(manifest.config_digest, sha256_hex(cfg_utf8.as_bytes()));
+        assert_eq!(manifest.groups.len(), 2);
+        assert_eq!(manifest.groups[0].selected, Some(1));
+        assert_eq!(manifest.groups[1].members.len(), 0);
+        assert_eq!(manifest.groups[1].selected, None);
+        let budget: PolicyBudgetReport =
+            serde_json::from_value(body["budget"].clone()).expect("decode budget");
+        assert_eq!(budget.config_bytes, cfg_utf8.len() as u64);
+        assert_eq!(budget.policy_servers, 2);
+        assert_eq!(budget.policy_groups, 2);
+    }
+
+    // 2. v1 request omits policyVersion, policyManifest, and budget completely.
+    let v1_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "profile": {"outbounds": [primary_node]},
+            "routes": {"rules": [], "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"},
+            "socksPort": 1080
+        }
+    });
+    let (status, resp) = handle.request(v1_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_OK);
+    let body = resp.unwrap();
+    assert!(body.get("policyVersion").is_none());
+    assert!(body.get("policyManifest").is_none());
+    assert!(body.get("budget").is_none());
+
+    // 3. Closed JSON errors (null revision / null selected / unknown group field) & typed budget error.
+    for bad_pr in [
+        json!({"version": 1, "revision": null, "budgetClass": "ios", "servers": [], "groups": []}),
+        json!({"version": 1, "budgetClass": "ios", "servers": [], "groups": [{"slot": 0, "strategy": "select", "members": [], "selected": null}]}),
+        json!({"version": 1, "budgetClass": "ios", "servers": [], "groups": [{"slot": 0, "strategy": "select", "members": [], "extra": 1}]}),
+    ] {
+        let req = json!({
+            "schemaVersion": 1,
+            "operation": "compileProfile",
+            "payload": {
+                "policyVersion": 1,
+                "profile": {"outbounds": [primary_node]},
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": bad_pr}
+            }
+        });
+        let (st, rep) = handle.request(req.to_string().as_bytes());
+        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(rep.unwrap()["code"], "policy_invalid");
+    }
+
+    let over_groups_rules: Vec<Value> = (0..5)
+        .map(|i| {
+            json!({
+                "id": format!("r{i}"),
+                "target": {"kind": "group", "slot": i},
+                "domains": [format!("full:g{i}.test")],
+                "ips": [],
+                "origin": {"kind": "custom", "index": i}
+            })
+        })
+        .collect();
+    let over_groups: Vec<Value> = (0..5)
+        .map(|i| json!({"slot": i, "strategy": "fallback", "members": []}))
+        .collect();
+    let over_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": {"version": 2, "rules": over_groups_rules, "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"},
+            "socksPort": 1080,
+            "runtime": {"policyRouting": {"version": 1, "budgetClass": "ios", "servers": [], "groups": over_groups}}
+        }
+    });
+    let (st, rep) = handle.request(over_req.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR);
+    let body = rep.unwrap();
+    assert_eq!(body["code"], "policy_budget_exceeded");
+    assert_eq!(body["dimension"], "reachablePolicyGroups");
+    assert_eq!(body["actual"], 5);
+    assert_eq!(body["allowed"], 4);
 }

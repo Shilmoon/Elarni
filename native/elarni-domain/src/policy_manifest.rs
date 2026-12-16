@@ -1,0 +1,1079 @@
+//! Closed v1 supplemental `PolicyManifest`, `PolicyBudgetReport`, and independent
+//! compiled-config self-validator matching `Vendor/libXray/xray/policy.go`
+//! (PER_RULE_ROUTING_PLAN §§2.2 item 7, 3.2, 3.5, 4.3 PR 09).
+//!
+//! All internal constants are `pub(crate) const` (never `pub const`) so `cbindgen`
+//! keeps `include/elarni_ffi.h` unchanged.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::catalog::sha256_hex;
+use crate::compiler::is_client_protocol;
+use crate::policy::{PolicyGroupStrategy, UniqueJsonValue, deserialize_object, some_non_null};
+
+/// Supported `PolicyManifest` contract version (matches Go `PolicyManifestVersion`).
+pub(crate) const POLICY_MANIFEST_VERSION: u32 = 1;
+/// Hard serialized byte cap for `PolicyManifest` JSON (matches Go `MaxPolicyManifestBytes`).
+pub(crate) const MAX_POLICY_MANIFEST_BYTES: usize = 1024 * 1024;
+/// Top-level compiled Xray config marker key paired with `PolicyManifest`.
+pub(crate) const POLICY_MARKER_KEY: &str = "elarniPolicy";
+/// Reserved tag prefix for all policy-owned tags and managed policy balancers.
+pub(crate) const POLICY_MANAGED_PREFIX: &str = "elarni-policy-";
+/// Exact-match Xray balancer selector prefix.
+pub(crate) const EXACT_SELECTOR_PREFIX: &str = "elarni-exact:";
+/// Reserved Recovery failover balancer tag.
+pub(crate) const PRIMARY_FAILOVER_BALANCER: &str = "elarni-failover";
+
+pub(crate) const MAX_MANIFEST_GROUPS: usize = 128;
+pub(crate) const MAX_MANIFEST_MEMBERS_PER_GROUP: usize = 64;
+pub(crate) const MAX_MANIFEST_RULES: usize = 4_096;
+pub(crate) const MAX_MANIFEST_OWNERS: usize = 4_096;
+pub(crate) const MAX_MANIFEST_REQUIRED_RULE_SETS: usize = 64;
+
+/// Case-insensitive check for the reserved `elarni-policy-` namespace prefix
+/// (matching Go `hasPolicyPrefixFold`).
+pub(crate) fn has_policy_prefix_fold(tag: &str) -> bool {
+    tag.len() >= POLICY_MANAGED_PREFIX.len()
+        && tag
+            .as_bytes()
+            .get(..POLICY_MANAGED_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(POLICY_MANAGED_PREFIX.as_bytes()))
+}
+
+/// Checks whether a tag is a valid non-empty string without control characters
+/// in the reserved `elarni-policy-` namespace.
+pub(crate) fn is_valid_policy_owned_tag(tag: &str) -> bool {
+    tag.starts_with(POLICY_MANAGED_PREFIX)
+        && tag.len() > POLICY_MANAGED_PREFIX.len()
+        && !tag.chars().any(char::is_control)
+}
+
+/// Builds the top-level `"elarniPolicy"` compiled config marker JSON object.
+pub(crate) fn policy_marker_json(revision: u64, block_tag: &str) -> Value {
+    json!({
+        "version": POLICY_MANIFEST_VERSION,
+        "revision": revision,
+        "blockTag": block_tag,
+    })
+}
+
+/// Typed validation failure returned by [`PolicyManifest`] decoding and self-validation.
+#[derive(Clone, Debug, Error, Eq, PartialEq)]
+pub enum PolicyManifestError {
+    #[error("policy manifest exceeds {max} bytes")]
+    Oversized { max: usize },
+    #[error("unsupported policy manifest version: {0}")]
+    UnsupportedVersion(u32),
+    #[error("malformed policy manifest JSON")]
+    InvalidJson,
+    #[error("invalid policy manifest field: {0}")]
+    InvalidField(&'static str),
+    #[error("compiled config digest does not match policyManifest.configDigest")]
+    DigestMismatch,
+    #[error("compiled config missing or invalid elarniPolicy marker")]
+    InvalidMarker,
+    #[error("policy blockTag is missing, not blackhole, or collides with reserved tag")]
+    InvalidBlockTag,
+    #[error("policy group or member collides with reserved primary/recovery tag")]
+    ReservedTagCollision,
+    #[error("policy member outbound is missing or uses a disallowed protocol")]
+    InvalidMemberOutbound,
+    #[error("managed policy balancer is missing, duplicated, or lacks exact blackhole selector")]
+    InvalidManagedBalancer,
+    #[error("undeclared policy-prefixed balancer in compiled routing.balancers")]
+    UndeclaredPolicyBalancer,
+    #[error("non-policy balancer selector or fallbackTag matches a policy-owned tag")]
+    BalancerIsolationViolation,
+    #[error("declared policy rule tag is missing or does not target its group balancer")]
+    RuleTargetMismatch,
+    #[error("required rule set is missing, duplicated, or invalid in elarniRuleSets")]
+    InvalidRequiredRuleSet,
+    #[error("policy owners table is incomplete or inconsistent with declared members")]
+    OwnerMismatch,
+}
+
+/// Closed v1 supplemental policy manifest pairing a compiled Xray configuration with
+/// its managed policy groups, rules, and logical owners (Plan §3.2, Go `xray.PolicyManifest`).
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyManifest {
+    pub version: u32,
+    pub revision: u64,
+    pub config_digest: String,
+    pub block_tag: String,
+    pub requires_default_proxy: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_rule_sets: Vec<String>,
+    pub groups: Vec<PolicyGroupManifest>,
+    pub rules: Vec<PolicyRuleManifest>,
+    pub owners: Vec<PolicyOwnerManifest>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyManifest {
+    version: u32,
+    revision: u64,
+    config_digest: String,
+    block_tag: String,
+    requires_default_proxy: bool,
+    #[serde(default, deserialize_with = "some_non_null")]
+    required_rule_sets: Option<Vec<String>>,
+    groups: Vec<PolicyGroupManifest>,
+    rules: Vec<PolicyRuleManifest>,
+    owners: Vec<PolicyOwnerManifest>,
+}
+
+impl<'de> Deserialize<'de> for PolicyManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyManifest = deserialize_object(deserializer)?;
+        Ok(Self {
+            version: raw.version,
+            revision: raw.revision,
+            config_digest: raw.config_digest,
+            block_tag: raw.block_tag,
+            requires_default_proxy: raw.requires_default_proxy,
+            required_rule_sets: raw.required_rule_sets.unwrap_or_default(),
+            groups: raw.groups,
+            rules: raw.rules,
+            owners: raw.owners,
+        })
+    }
+}
+
+impl fmt::Debug for PolicyManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicyManifest(version={}, revision={}, requires_default_proxy={}, required_rule_sets={}, groups={}, rules={}, owners={})",
+            self.version,
+            self.revision,
+            self.requires_default_proxy,
+            self.required_rule_sets.len(),
+            self.groups.len(),
+            self.rules.len(),
+            self.owners.len()
+        )
+    }
+}
+
+/// One managed policy balancer and its ordered member slots (Go `xray.PolicyGroup`).
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyGroupManifest {
+    pub slot: u32,
+    pub balancer: String,
+    pub strategy: PolicyGroupStrategy,
+    pub members: Vec<PolicyMemberManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyGroupManifest {
+    slot: u32,
+    balancer: String,
+    strategy: PolicyGroupStrategy,
+    members: Vec<PolicyMemberManifest>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    selected: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for PolicyGroupManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyGroupManifest = deserialize_object(deserializer)?;
+        Ok(Self {
+            slot: raw.slot,
+            balancer: raw.balancer,
+            strategy: raw.strategy,
+            members: raw.members,
+            selected: raw.selected,
+        })
+    }
+}
+
+impl fmt::Debug for PolicyGroupManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicyGroupManifest(slot={}, strategy={:?}, members={}, selected={:?})",
+            self.slot,
+            self.strategy,
+            self.members.len(),
+            self.selected
+        )
+    }
+}
+
+/// One ordered member slot inside a [`PolicyGroupManifest`] (Go `xray.PolicyMember`).
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyMemberManifest {
+    pub slot: u32,
+    pub tag: String,
+    pub prepared: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyMemberManifest {
+    slot: u32,
+    tag: String,
+    prepared: bool,
+}
+
+impl<'de> Deserialize<'de> for PolicyMemberManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyMemberManifest = deserialize_object(deserializer)?;
+        Ok(Self {
+            slot: raw.slot,
+            tag: raw.tag,
+            prepared: raw.prepared,
+        })
+    }
+}
+
+impl fmt::Debug for PolicyMemberManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicyMemberManifest(slot={}, prepared={})",
+            self.slot, self.prepared
+        )
+    }
+}
+
+/// Maps one logical policy-group rule slot and its compiled Xray `ruleTag`s to a group slot
+/// (Go `xray.PolicyRule`).
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyRuleManifest {
+    pub slot: u32,
+    pub tags: Vec<String>,
+    pub group: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyRuleManifest {
+    slot: u32,
+    tags: Vec<String>,
+    group: u32,
+}
+
+impl<'de> Deserialize<'de> for PolicyRuleManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyRuleManifest = deserialize_object(deserializer)?;
+        Ok(Self {
+            slot: raw.slot,
+            tags: raw.tags,
+            group: raw.group,
+        })
+    }
+}
+
+impl fmt::Debug for PolicyRuleManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicyRuleManifest(slot={}, tags={}, group={})",
+            self.slot,
+            self.tags.len(),
+            self.group
+        )
+    }
+}
+
+/// Maps a placed policy group-member outbound tag back to one owning `(group, member)` slot pair
+/// (Go `xray.PolicyOwner`).
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyOwnerManifest {
+    pub tag: String,
+    pub group: u32,
+    pub member: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyOwnerManifest {
+    tag: String,
+    group: u32,
+    member: u32,
+}
+
+impl<'de> Deserialize<'de> for PolicyOwnerManifest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyOwnerManifest = deserialize_object(deserializer)?;
+        Ok(Self {
+            tag: raw.tag,
+            group: raw.group,
+            member: raw.member,
+        })
+    }
+}
+
+impl fmt::Debug for PolicyOwnerManifest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicyOwnerManifest(group={}, member={})",
+            self.group, self.member
+        )
+    }
+}
+
+/// Compact resource summary returned beside `policyManifest` in FFI compile responses (Plan §3.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyBudgetReport {
+    pub config_bytes: u64,
+    pub outbounds: u64,
+    pub policy_servers: u64,
+    pub policy_groups: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyBudgetReport {
+    config_bytes: u64,
+    outbounds: u64,
+    policy_servers: u64,
+    policy_groups: u64,
+}
+
+impl<'de> Deserialize<'de> for PolicyBudgetReport {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyBudgetReport = deserialize_object(deserializer)?;
+        Ok(Self {
+            config_bytes: raw.config_bytes,
+            outbounds: raw.outbounds,
+            policy_servers: raw.policy_servers,
+            policy_groups: raw.policy_groups,
+        })
+    }
+}
+
+/// Pre-serialization manifest draft carried through compilation until final config bytes
+/// and any `elarniRuleSets` names are finalized.
+#[derive(Clone)]
+pub(crate) struct PolicyManifestDraft {
+    pub(crate) revision: u64,
+    pub(crate) block_tag: String,
+    pub(crate) requires_default_proxy: bool,
+    pub(crate) groups: Vec<PolicyGroupManifest>,
+    pub(crate) rules: Vec<PolicyRuleManifest>,
+    pub(crate) owners: Vec<PolicyOwnerManifest>,
+}
+
+impl PolicyManifestDraft {
+    pub(crate) fn finalize(
+        self,
+        config_bytes: &[u8],
+        config: &Value,
+        policy_servers: u64,
+    ) -> Result<(PolicyManifest, PolicyBudgetReport), PolicyManifestError> {
+        let required_rule_sets: Vec<String> = config
+            .get(crate::rule_sets::RULE_SETS_KEY)
+            .and_then(|section| section.get("sets"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|set| set.get("name").and_then(Value::as_str))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let outbounds_count = config
+            .get("outbounds")
+            .and_then(Value::as_array)
+            .map_or(0u64, |items| items.len() as u64);
+        let policy_groups = self.groups.len() as u64;
+        let manifest = PolicyManifest {
+            version: POLICY_MANIFEST_VERSION,
+            revision: self.revision,
+            config_digest: sha256_hex(config_bytes),
+            block_tag: self.block_tag,
+            requires_default_proxy: self.requires_default_proxy,
+            required_rule_sets,
+            groups: self.groups,
+            rules: self.rules,
+            owners: self.owners,
+        };
+        manifest.validate_against_config(config_bytes)?;
+        let budget = PolicyBudgetReport {
+            config_bytes: config_bytes.len() as u64,
+            outbounds: outbounds_count,
+            policy_servers,
+            policy_groups,
+        };
+        Ok((manifest, budget))
+    }
+}
+
+impl PolicyManifest {
+    /// Strictly decodes and structurally validates a closed v1 [`PolicyManifest`] from UTF-8 JSON.
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, PolicyManifestError> {
+        if raw.len() > MAX_POLICY_MANIFEST_BYTES {
+            return Err(PolicyManifestError::Oversized {
+                max: MAX_POLICY_MANIFEST_BYTES,
+            });
+        }
+        // Reject duplicate keys anywhere in the JSON document first.
+        let unique: UniqueJsonValue =
+            serde_json::from_slice(raw).map_err(|_| PolicyManifestError::InvalidJson)?;
+        if !unique.0.is_object() {
+            return Err(PolicyManifestError::InvalidJson);
+        }
+        if let Some(ver) = unique
+            .0
+            .get("version")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            && ver != POLICY_MANIFEST_VERSION
+        {
+            return Err(PolicyManifestError::UnsupportedVersion(ver));
+        }
+        let manifest: Self =
+            serde_json::from_slice(raw).map_err(|_| PolicyManifestError::InvalidJson)?;
+        manifest.validate_structure()?;
+        Ok(manifest)
+    }
+
+    /// Validates all structural invariants of this manifest (mirroring PR 13 Go
+    /// `validatePolicyManifestStructure`).
+    pub fn validate_structure(&self) -> Result<(), PolicyManifestError> {
+        if self.version != POLICY_MANIFEST_VERSION {
+            return Err(PolicyManifestError::UnsupportedVersion(self.version));
+        }
+        if !is_lower_hex_sha256(&self.config_digest) {
+            return Err(PolicyManifestError::InvalidField("configDigest"));
+        }
+        if !is_valid_policy_owned_tag(&self.block_tag) {
+            return Err(PolicyManifestError::InvalidBlockTag);
+        }
+        if self.required_rule_sets.len() > MAX_MANIFEST_REQUIRED_RULE_SETS {
+            return Err(PolicyManifestError::InvalidField("requiredRuleSets"));
+        }
+        let mut seen_sets = BTreeSet::new();
+        for name in &self.required_rule_sets {
+            if !is_valid_tag(name) || !seen_sets.insert(name.as_str()) {
+                return Err(PolicyManifestError::InvalidField("requiredRuleSets"));
+            }
+        }
+        if self.groups.len() > MAX_MANIFEST_GROUPS {
+            return Err(PolicyManifestError::InvalidField("groups"));
+        }
+        let mut balancers = BTreeSet::new();
+        for (i, group) in self.groups.iter().enumerate() {
+            if group.slot as usize != i {
+                return Err(PolicyManifestError::InvalidField("groups.slot"));
+            }
+            if !is_valid_policy_owned_tag(&group.balancer)
+                || !balancers.insert(group.balancer.as_str())
+            {
+                return Err(PolicyManifestError::InvalidField("groups.balancer"));
+            }
+            if group.members.len() > MAX_MANIFEST_MEMBERS_PER_GROUP {
+                return Err(PolicyManifestError::InvalidField("groups.members"));
+            }
+            let mut seen_members = BTreeSet::new();
+            for (j, member) in group.members.iter().enumerate() {
+                if member.slot as usize != j {
+                    return Err(PolicyManifestError::InvalidField("members.slot"));
+                }
+                if !is_valid_policy_owned_tag(&member.tag)
+                    || !seen_members.insert(member.tag.as_str())
+                {
+                    return Err(PolicyManifestError::InvalidField("members.tag"));
+                }
+                if member.tag == self.block_tag {
+                    return Err(PolicyManifestError::ReservedTagCollision);
+                }
+            }
+            if group.strategy != PolicyGroupStrategy::Select && group.selected.is_some() {
+                return Err(PolicyManifestError::InvalidField("groups.selected"));
+            }
+            if group.strategy == PolicyGroupStrategy::Select
+                && let Some(idx) = group.selected
+            {
+                let Some(selected_member) = group.members.get(idx as usize) else {
+                    return Err(PolicyManifestError::InvalidField("groups.selected"));
+                };
+                if !selected_member.prepared {
+                    return Err(PolicyManifestError::InvalidField("groups.selected"));
+                }
+            }
+        }
+        if self.rules.len() > MAX_MANIFEST_RULES {
+            return Err(PolicyManifestError::InvalidField("rules"));
+        }
+        let mut seen_rule_tags = BTreeSet::new();
+        for (i, rule) in self.rules.iter().enumerate() {
+            if rule.slot as usize != i {
+                return Err(PolicyManifestError::InvalidField("rules.slot"));
+            }
+            if (rule.group as usize) >= self.groups.len() {
+                return Err(PolicyManifestError::InvalidField("rules.group"));
+            }
+            if rule.tags.is_empty() || rule.tags.len() > MAX_MANIFEST_RULES {
+                return Err(PolicyManifestError::InvalidField("rules.tags"));
+            }
+            for tag in &rule.tags {
+                if !is_valid_tag(tag) || !seen_rule_tags.insert(tag.as_str()) {
+                    return Err(PolicyManifestError::InvalidField("rules.tags"));
+                }
+            }
+        }
+        if self.owners.len() > MAX_MANIFEST_OWNERS {
+            return Err(PolicyManifestError::InvalidField("owners"));
+        }
+        let mut seen_owners = BTreeSet::new();
+        for owner in &self.owners {
+            if !is_valid_tag(&owner.tag) {
+                return Err(PolicyManifestError::InvalidField("owners.tag"));
+            }
+            let Some(group) = self.groups.get(owner.group as usize) else {
+                return Err(PolicyManifestError::OwnerMismatch);
+            };
+            let Some(member) = group.members.get(owner.member as usize) else {
+                return Err(PolicyManifestError::OwnerMismatch);
+            };
+            if member.tag != owner.tag || !seen_owners.insert((owner.group, owner.member)) {
+                return Err(PolicyManifestError::OwnerMismatch);
+            }
+        }
+        for group in &self.groups {
+            for member in &group.members {
+                if member.prepared && !seen_owners.contains(&(group.slot, member.slot)) {
+                    return Err(PolicyManifestError::OwnerMismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Independently validates this manifest against exact serialized compiled Xray config bytes,
+    /// mirroring PR 13's Go `ValidatePolicyManifestConfig` invariants:
+    /// - SHA-256 `configDigest` match over exact bytes
+    /// - Top-level `elarniPolicy` marker presence and version/revision/blockTag agreement
+    /// - `blockTag` present in `outbounds` as `blackhole` and disjoint from primary/recovery
+    /// - Disjoint reserved primary/recovery tags and balancers
+    /// - Member outbound existence & client-proxy protocol allowlist
+    /// - Exact `["elarni-exact:<blockTag>"]` initial selectors with no `fallbackTag` or `strategy`
+    /// - Non-policy balancer isolation across primary routing and every rule set
+    /// - Rule tags present and targeting exact declared group balancers
+    /// - Owner table completeness and consistency
+    pub fn validate_against_config(&self, config_bytes: &[u8]) -> Result<(), PolicyManifestError> {
+        self.validate_structure()?;
+        let actual_digest = sha256_hex(config_bytes);
+        if actual_digest != self.config_digest {
+            return Err(PolicyManifestError::DigestMismatch);
+        }
+        let unique: UniqueJsonValue =
+            serde_json::from_slice(config_bytes).map_err(|_| PolicyManifestError::InvalidJson)?;
+        if has_duplicate_folded_keys(&unique.0) {
+            return Err(PolicyManifestError::InvalidJson);
+        }
+        let Some(root) = unique.0.as_object() else {
+            return Err(PolicyManifestError::InvalidJson);
+        };
+        let graph = parse_compiled_graph(root)?;
+        let Some(marker_val) = graph.marker_value else {
+            return Err(PolicyManifestError::InvalidMarker);
+        };
+        validate_policy_marker(marker_val, self)?;
+        if self.requires_default_proxy && graph.outbound_count == 0 {
+            return Err(PolicyManifestError::InvalidField("requiresDefaultProxy"));
+        }
+        let Some(block_proto) = graph.outbounds.get(&self.block_tag) else {
+            return Err(PolicyManifestError::InvalidBlockTag);
+        };
+        if block_proto != "blackhole" {
+            return Err(PolicyManifestError::InvalidBlockTag);
+        }
+
+        let (reserved_tags, reserved_balancers) = collect_reserved_tags(&graph, &self.block_tag);
+        if self.requires_default_proxy
+            && !graph.first_outbound_tag.is_empty()
+            && self.block_tag == graph.first_outbound_tag
+        {
+            return Err(PolicyManifestError::InvalidBlockTag);
+        }
+        if graph.start_member == self.block_tag
+            || graph
+                .rule_sets
+                .iter()
+                .any(|rs| rs.members.iter().any(|m| m == &self.block_tag))
+        {
+            return Err(PolicyManifestError::InvalidBlockTag);
+        }
+
+        let mut declared_balancers: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut policy_owned_tags: BTreeSet<&str> = BTreeSet::new();
+        policy_owned_tags.insert(self.block_tag.as_str());
+
+        for group in &self.groups {
+            if reserved_balancers.contains(&group.balancer) {
+                return Err(PolicyManifestError::ReservedTagCollision);
+            }
+            declared_balancers.insert(group.balancer.as_str(), group.slot);
+            for member in &group.members {
+                policy_owned_tags.insert(member.tag.as_str());
+                if reserved_tags.contains(&member.tag) {
+                    return Err(PolicyManifestError::ReservedTagCollision);
+                }
+                let proto = graph.outbounds.get(&member.tag);
+                if member.prepared {
+                    let Some(proto) = proto else {
+                        return Err(PolicyManifestError::InvalidMemberOutbound);
+                    };
+                    if !is_client_protocol(proto) {
+                        return Err(PolicyManifestError::InvalidMemberOutbound);
+                    }
+                } else if let Some(proto) = proto
+                    && proto != "blackhole"
+                {
+                    return Err(PolicyManifestError::InvalidMemberOutbound);
+                }
+            }
+        }
+
+        validate_non_policy_balancer_isolation(
+            &graph.base_routing,
+            &declared_balancers,
+            &policy_owned_tags,
+        )?;
+        for rs in &graph.rule_sets {
+            if rs.routing.has_section {
+                validate_non_policy_balancer_isolation(
+                    &rs.routing,
+                    &declared_balancers,
+                    &policy_owned_tags,
+                )?;
+            }
+        }
+
+        validate_scope_routing(&graph.base_routing, self, &declared_balancers)?;
+        if !self.required_rule_sets.is_empty() {
+            let mut by_name: BTreeMap<&str, Vec<&CompiledRuleSet>> = BTreeMap::new();
+            for rs in &graph.rule_sets {
+                if !rs.name.is_empty() {
+                    by_name.entry(rs.name.as_str()).or_default().push(rs);
+                }
+            }
+            for req in &self.required_rule_sets {
+                let Some(entries) = by_name.get(req.as_str()) else {
+                    return Err(PolicyManifestError::InvalidRequiredRuleSet);
+                };
+                if entries.len() != 1 {
+                    return Err(PolicyManifestError::InvalidRequiredRuleSet);
+                }
+                validate_scope_routing(&entries[0].routing, self, &declared_balancers)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+struct CompiledBalancer {
+    selectors: Vec<String>,
+    selector_is_array: bool,
+    selector_invalid: bool,
+    fallback_tag: String,
+    has_explicit_strategy: bool,
+}
+
+struct CompiledRule {
+    rule_tag: String,
+    balancer_tag: String,
+    outbound_tag: String,
+}
+
+#[derive(Default)]
+struct CompiledRouting {
+    has_section: bool,
+    dup_balancer: bool,
+    balancers: BTreeMap<String, CompiledBalancer>,
+    rules: Vec<CompiledRule>,
+}
+
+struct CompiledRuleSet {
+    name: String,
+    members: Vec<String>,
+    routing: CompiledRouting,
+}
+
+struct CompiledGraph<'a> {
+    marker_value: Option<&'a Value>,
+    first_outbound_tag: String,
+    outbound_count: usize,
+    outbounds: BTreeMap<String, String>,
+    base_routing: CompiledRouting,
+    rule_sets: Vec<CompiledRuleSet>,
+    start_balancer: String,
+    start_member: String,
+}
+
+fn fold_key(key: &str) -> String {
+    key.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == '\u{17F}' { 's' } else { c })
+        .collect()
+}
+
+fn has_duplicate_folded_keys(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                let mut seen = BTreeSet::new();
+                for (key, child) in map {
+                    if !seen.insert(fold_key(key)) {
+                        return true;
+                    }
+                    stack.push(child);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn folded_entry<'a>(obj: &'a serde_json::Map<String, Value>, want: &str) -> Option<&'a Value> {
+    obj.iter()
+        .find(|(key, _)| fold_key(key) == want)
+        .map(|(_, val)| val)
+}
+
+fn folded_string(obj: &serde_json::Map<String, Value>, want: &str) -> String {
+    folded_entry(obj, want)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn parse_compiled_graph<'a>(
+    root: &'a serde_json::Map<String, Value>,
+) -> Result<CompiledGraph<'a>, PolicyManifestError> {
+    let mut graph = CompiledGraph {
+        marker_value: folded_entry(root, "elarnipolicy"),
+        first_outbound_tag: String::new(),
+        outbound_count: 0,
+        outbounds: BTreeMap::new(),
+        base_routing: CompiledRouting::default(),
+        rule_sets: Vec::new(),
+        start_balancer: String::new(),
+        start_member: String::new(),
+    };
+    if let Some(raw_outbounds) = folded_entry(root, "outbounds").and_then(Value::as_array) {
+        graph.outbound_count = raw_outbounds.len();
+        for (i, item) in raw_outbounds.iter().enumerate() {
+            let Some(ob) = item.as_object() else {
+                continue;
+            };
+            let tag = folded_string(ob, "tag");
+            let proto = folded_string(ob, "protocol").to_ascii_lowercase();
+            if i == 0 {
+                graph.first_outbound_tag.clone_from(&tag);
+            }
+            if !tag.is_empty() && graph.outbounds.insert(tag, proto).is_some() {
+                return Err(PolicyManifestError::InvalidJson);
+            }
+        }
+    }
+    if let Some(routing_obj) = folded_entry(root, "routing").and_then(Value::as_object) {
+        graph.base_routing = parse_compiled_routing(routing_obj);
+    }
+    if let Some(rs_section) = folded_entry(root, "elarnirulesets").and_then(Value::as_object) {
+        if let Some(raw_sets) = folded_entry(rs_section, "sets").and_then(Value::as_array) {
+            for item in raw_sets {
+                let Some(set_obj) = item.as_object() else {
+                    continue;
+                };
+                let name = folded_string(set_obj, "name");
+                let members: Vec<String> = folded_entry(set_obj, "members")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let routing = folded_entry(set_obj, "routing")
+                    .and_then(Value::as_object)
+                    .map(parse_compiled_routing)
+                    .unwrap_or_default();
+                graph.rule_sets.push(CompiledRuleSet {
+                    name,
+                    members,
+                    routing,
+                });
+            }
+        }
+        if let Some(raw_start) = folded_entry(rs_section, "start").and_then(Value::as_object) {
+            graph.start_balancer = folded_string(raw_start, "balancer");
+            graph.start_member = folded_string(raw_start, "member");
+        }
+    }
+    Ok(graph)
+}
+
+fn parse_compiled_routing(obj: &serde_json::Map<String, Value>) -> CompiledRouting {
+    let mut cr = CompiledRouting {
+        has_section: true,
+        dup_balancer: false,
+        balancers: BTreeMap::new(),
+        rules: Vec::new(),
+    };
+    if let Some(raw_balancers) = folded_entry(obj, "balancers").and_then(Value::as_array) {
+        for item in raw_balancers {
+            let Some(b_obj) = item.as_object() else {
+                continue;
+            };
+            let tag = folded_string(b_obj, "tag");
+            if tag.is_empty() {
+                continue;
+            }
+            if cr.balancers.contains_key(&tag) {
+                cr.dup_balancer = true;
+            }
+            let fallback_tag = folded_string(b_obj, "fallbacktag");
+            let mut selectors = Vec::new();
+            let mut selector_is_array = false;
+            let mut selector_invalid = false;
+            match folded_entry(b_obj, "selector") {
+                Some(Value::Array(items)) => {
+                    selector_is_array = true;
+                    for el in items {
+                        if let Some(s) = el.as_str() {
+                            selectors.push(s.to_owned());
+                        } else {
+                            selector_invalid = true;
+                            break;
+                        }
+                    }
+                }
+                Some(Value::String(s)) => {
+                    selectors.extend(s.split(',').map(str::to_owned));
+                }
+                _ => {
+                    selector_invalid = true;
+                }
+            }
+            let has_explicit_strategy =
+                if let Some(raw_strat) = folded_entry(b_obj, "strategy").filter(|v| !v.is_null()) {
+                    if let Some(strat_obj) = raw_strat.as_object() {
+                        !folded_string(strat_obj, "type").is_empty()
+                            || folded_entry(strat_obj, "settings").is_some_and(|v| !v.is_null())
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+            cr.balancers.insert(
+                tag,
+                CompiledBalancer {
+                    selectors,
+                    selector_is_array,
+                    selector_invalid,
+                    fallback_tag,
+                    has_explicit_strategy,
+                },
+            );
+        }
+    }
+    if let Some(raw_rules) = folded_entry(obj, "rules").and_then(Value::as_array) {
+        for item in raw_rules {
+            let Some(r_obj) = item.as_object() else {
+                continue;
+            };
+            cr.rules.push(CompiledRule {
+                rule_tag: folded_string(r_obj, "ruletag"),
+                balancer_tag: folded_string(r_obj, "balancertag"),
+                outbound_tag: folded_string(r_obj, "outboundtag"),
+            });
+        }
+    }
+    cr
+}
+
+fn validate_policy_marker(
+    val: &Value,
+    manifest: &PolicyManifest,
+) -> Result<(), PolicyManifestError> {
+    if let Some(flag) = val.as_bool() {
+        return flag.then_some(()).ok_or(PolicyManifestError::InvalidMarker);
+    }
+    let Some(obj) = val.as_object() else {
+        return Err(PolicyManifestError::InvalidMarker);
+    };
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "version" | "revision" | "blockTag") {
+            return Err(PolicyManifestError::InvalidMarker);
+        }
+    }
+    let Some(ver) = obj
+        .get("version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+    else {
+        return Err(PolicyManifestError::InvalidMarker);
+    };
+    if ver != manifest.version {
+        return Err(PolicyManifestError::InvalidMarker);
+    }
+    if let Some(rev_val) = obj.get("revision") {
+        let Some(rev) = rev_val.as_u64() else {
+            return Err(PolicyManifestError::InvalidMarker);
+        };
+        if rev != manifest.revision {
+            return Err(PolicyManifestError::InvalidMarker);
+        }
+    }
+    if let Some(bt_val) = obj.get("blockTag") {
+        let Some(bt) = bt_val.as_str().filter(|s| is_valid_tag(s)) else {
+            return Err(PolicyManifestError::InvalidMarker);
+        };
+        if bt != manifest.block_tag {
+            return Err(PolicyManifestError::InvalidMarker);
+        }
+    }
+    Ok(())
+}
+
+fn collect_reserved_tags(
+    graph: &CompiledGraph<'_>,
+    block_tag: &str,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut tags = BTreeSet::new();
+    let mut balancers = BTreeSet::new();
+    tags.insert(block_tag.to_owned());
+    balancers.insert(PRIMARY_FAILOVER_BALANCER.to_owned());
+    if !graph.first_outbound_tag.is_empty() {
+        tags.insert(graph.first_outbound_tag.clone());
+    }
+    if !graph.start_member.is_empty() {
+        tags.insert(graph.start_member.clone());
+    }
+    if !graph.start_balancer.is_empty() {
+        balancers.insert(graph.start_balancer.clone());
+    }
+    for rs in &graph.rule_sets {
+        for mem in &rs.members {
+            tags.insert(mem.clone());
+        }
+    }
+    (tags, balancers)
+}
+
+fn validate_non_policy_balancer_isolation(
+    rt: &CompiledRouting,
+    declared_balancers: &BTreeMap<&str, u32>,
+    policy_owned_tags: &BTreeSet<&str>,
+) -> Result<(), PolicyManifestError> {
+    if rt.dup_balancer {
+        return Err(PolicyManifestError::InvalidManagedBalancer);
+    }
+    for (btag, bal) in &rt.balancers {
+        if declared_balancers.contains_key(btag.as_str()) {
+            continue;
+        }
+        if bal.selector_invalid {
+            return Err(PolicyManifestError::BalancerIsolationViolation);
+        }
+        for sel in &bal.selectors {
+            for policy_tag in policy_owned_tags {
+                if xray_selector_matches(policy_tag, sel) {
+                    return Err(PolicyManifestError::BalancerIsolationViolation);
+                }
+            }
+        }
+        if !bal.fallback_tag.is_empty() && policy_owned_tags.contains(bal.fallback_tag.as_str()) {
+            return Err(PolicyManifestError::BalancerIsolationViolation);
+        }
+    }
+    Ok(())
+}
+
+fn validate_scope_routing(
+    rt: &CompiledRouting,
+    manifest: &PolicyManifest,
+    declared_balancers: &BTreeMap<&str, u32>,
+) -> Result<(), PolicyManifestError> {
+    if !rt.has_section || rt.dup_balancer {
+        return Err(PolicyManifestError::InvalidManagedBalancer);
+    }
+    let want_selector = format!("{EXACT_SELECTOR_PREFIX}{}", manifest.block_tag);
+    for group in &manifest.groups {
+        let Some(bal) = rt.balancers.get(&group.balancer) else {
+            return Err(PolicyManifestError::InvalidManagedBalancer);
+        };
+        if bal.selector_invalid
+            || !bal.selector_is_array
+            || bal.selectors.len() != 1
+            || bal.selectors[0] != want_selector
+            || !bal.fallback_tag.is_empty()
+            || bal.has_explicit_strategy
+        {
+            return Err(PolicyManifestError::InvalidManagedBalancer);
+        }
+    }
+    for btag in rt.balancers.keys() {
+        if has_policy_prefix_fold(btag) && !declared_balancers.contains_key(btag.as_str()) {
+            return Err(PolicyManifestError::UndeclaredPolicyBalancer);
+        }
+    }
+    let mut rule_targets: BTreeMap<&str, Vec<&CompiledRule>> = BTreeMap::new();
+    for rule in &rt.rules {
+        if !rule.rule_tag.is_empty() {
+            rule_targets
+                .entry(rule.rule_tag.as_str())
+                .or_default()
+                .push(rule);
+        }
+    }
+    for pr in &manifest.rules {
+        let want_balancer = &manifest.groups[pr.group as usize].balancer;
+        for tag in &pr.tags {
+            let Some(matched) = rule_targets.get(tag.as_str()) else {
+                return Err(PolicyManifestError::RuleTargetMismatch);
+            };
+            for cr in matched {
+                if !cr.outbound_tag.is_empty() || cr.balancer_tag != *want_balancer {
+                    return Err(PolicyManifestError::RuleTargetMismatch);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn xray_selector_matches(tag: &str, selector: &str) -> bool {
+    selector
+        .strip_prefix(EXACT_SELECTOR_PREFIX)
+        .map_or_else(|| tag.starts_with(selector), |exact| tag == exact)
+}
+
+fn is_valid_tag(tag: &str) -> bool {
+    !tag.is_empty() && !tag.chars().any(char::is_control)
+}
+
+fn is_lower_hex_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}

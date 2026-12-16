@@ -321,7 +321,6 @@ impl fmt::Debug for PolicyServerTarget {
 }
 
 /// Reachable policy server-group runtime entry in [`PolicyRoutingRuntime::groups`] (Plan §3.2).
-/// Group compilation lands in PR 09; non-empty groups are rejected cleanly in PR 08.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyGroupRuntime {
@@ -361,6 +360,8 @@ impl<'de> Deserialize<'de> for PolicyGroupRuntime {
 #[serde(rename_all = "camelCase")]
 pub struct PolicyRoutingRuntime {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
     pub budget_class: DeviceClass,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<PolicyServerTarget>,
@@ -372,6 +373,8 @@ pub struct PolicyRoutingRuntime {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawPolicyRoutingRuntime {
     version: u32,
+    #[serde(default, deserialize_with = "some_non_null")]
+    revision: Option<u64>,
     budget_class: DeviceClass,
     #[serde(default)]
     servers: Vec<PolicyServerTarget>,
@@ -384,6 +387,7 @@ impl<'de> Deserialize<'de> for PolicyRoutingRuntime {
         let raw: RawPolicyRoutingRuntime = deserialize_object(deserializer)?;
         Ok(Self {
             version: raw.version,
+            revision: raw.revision,
             budget_class: raw.budget_class,
             servers: raw.servers,
             groups: raw.groups,
@@ -395,8 +399,9 @@ impl fmt::Debug for PolicyRoutingRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PolicyRoutingRuntime(version={}, budget_class={:?}, servers={}, groups={})",
+            "PolicyRoutingRuntime(version={}, revision={:?}, budget_class={:?}, servers={}, groups={})",
             self.version,
+            self.revision,
             self.budget_class,
             self.servers.len(),
             self.groups.len()

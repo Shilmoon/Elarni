@@ -10,6 +10,7 @@ pub mod outbound_registry;
 pub mod parser;
 pub mod policy;
 pub mod policy_budget;
+pub mod policy_manifest;
 pub mod policy_references;
 pub mod profile;
 pub mod routing;

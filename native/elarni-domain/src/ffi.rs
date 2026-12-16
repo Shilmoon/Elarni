@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::compiler::{
-    CompileError, compile_xray_config, compile_xray_config_v2, compile_xray_outbound_config_v2,
-    compile_xray_outbound_config_with_options,
+    CompileError, compile_xray_config, compile_xray_config_v2_with_manifest,
+    compile_xray_outbound_config_v2_with_manifest, compile_xray_outbound_config_with_options,
 };
 use crate::model::{
     CompileRequest, PacketBackend, PreferredIp, RouteModel, RouteModelV2, RuntimeOptions,
@@ -753,9 +753,15 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             explained(crate::routing_explain::routing_describe(&payload))
         }
         "compileHy2Uri" => match compiled_hy2_uri(request, envelope.payload) {
-            Ok((config, endpoint_host, policy_version)) => (
+            Ok((config, endpoint_host, policy_version, manifest, budget)) => (
                 ELARNI_STATUS_OK,
-                outbound_response(&config, &endpoint_host, policy_version),
+                outbound_response(
+                    &config,
+                    &endpoint_host,
+                    policy_version,
+                    manifest.as_ref(),
+                    budget,
+                ),
             ),
             Err(refused) => refused,
         },
@@ -767,9 +773,15 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "compileOutbound" => match compiled_outbound_request(request, envelope.payload) {
-            Ok((config, endpoint_host, policy_version)) => (
+            Ok((config, endpoint_host, policy_version, manifest, budget)) => (
                 ELARNI_STATUS_OK,
-                outbound_response(&config, &endpoint_host, policy_version),
+                outbound_response(
+                    &config,
+                    &endpoint_host,
+                    policy_version,
+                    manifest.as_ref(),
+                    budget,
+                ),
             ),
             Err(refused) => refused,
         },
@@ -927,12 +939,24 @@ fn profile_response(
     if let Some(version) = policy_version {
         response["policyVersion"] = json!(version);
     }
+    if let Some(manifest) = &result.policy_manifest {
+        response["policyManifest"] = json!(manifest);
+    }
+    if let Some(budget) = result.budget {
+        response["budget"] = json!(budget);
+    }
     response
 }
 
 /// What `compileOutbound` and `compileHy2Uri` answer for [config], compiled for the server at
 /// [endpoint_host], preserving the exact v1 shape when [policy_version] is `None`.
-fn outbound_response(config: &[u8], endpoint_host: &str, policy_version: Option<u32>) -> Value {
+fn outbound_response(
+    config: &[u8],
+    endpoint_host: &str,
+    policy_version: Option<u32>,
+    policy_manifest: Option<&crate::policy_manifest::PolicyManifest>,
+    budget: Option<crate::policy_manifest::PolicyBudgetReport>,
+) -> Value {
     let mut response = json!({
         "schemaVersion": 1,
         "configUtf8": String::from_utf8_lossy(config),
@@ -940,6 +964,12 @@ fn outbound_response(config: &[u8], endpoint_host: &str, policy_version: Option<
     });
     if let Some(version) = policy_version {
         response["policyVersion"] = json!(version);
+    }
+    if let Some(manifest) = policy_manifest {
+        response["policyManifest"] = json!(manifest);
+    }
+    if let Some(budget) = budget {
+        response["budget"] = json!(budget);
     }
     response
 }
@@ -1030,7 +1060,16 @@ fn policy_compile_error_response(error: &CompileError) -> (ElarniStatus, Value) 
     }
 }
 
-type CompiledOutboundResult = Result<(Vec<u8>, String, Option<u32>), (ElarniStatus, Value)>;
+type CompiledOutboundResult = Result<
+    (
+        Vec<u8>,
+        String,
+        Option<u32>,
+        Option<crate::policy_manifest::PolicyManifest>,
+        Option<crate::policy_manifest::PolicyBudgetReport>,
+    ),
+    (ElarniStatus, Value),
+>;
 type CompiledProfileResult =
     Result<(crate::profile::CompiledProfile, bool, Option<u32>), (ElarniStatus, Value)>;
 
@@ -1133,7 +1172,7 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
                 json!({"error": error.to_string()}),
             )
         })?;
-        return Ok((config, endpoint_host, None));
+        return Ok((config, endpoint_host, None, None, None));
     }
 
     probe_policy_compile_request(raw_request)?;
@@ -1191,7 +1230,7 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
         value: parsed.authentication,
     };
     let compiled = if let Some(routes_v2) = req.routes_v2 {
-        compile_xray_config_v2(
+        compile_xray_config_v2_with_manifest(
             &parsed.endpoint,
             &authentication,
             obfuscation_password.as_ref(),
@@ -1201,6 +1240,7 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
             req.tun_mtu,
             &runtime,
         )
+        .map(|c| (c.config, Some(c.policy_manifest), Some(c.budget)))
     } else {
         compile_xray_config(&CompileRequest {
             endpoint: parsed.endpoint,
@@ -1212,9 +1252,18 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
             tun_mtu: req.tun_mtu,
             runtime,
         })
+        .map(|config| (config, None, None))
     };
     compiled
-        .map(|config| (config, endpoint_host, Some(policy_version)))
+        .map(|(config, manifest, budget)| {
+            (
+                config,
+                endpoint_host,
+                Some(policy_version),
+                manifest,
+                budget,
+            )
+        })
         .map_err(|error| policy_compile_error_response(&error))
 }
 
@@ -1276,7 +1325,7 @@ fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfi
 
 fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutboundResult {
     if !payload_requests_policy_compilation(&payload) {
-        return compiled_outbound(payload).map(|(config, host)| (config, host, None));
+        return compiled_outbound(payload).map(|(config, host)| (config, host, None, None, None));
     }
     probe_policy_compile_request(raw_request)?;
     let Ok(typed) =
@@ -1306,7 +1355,7 @@ fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutb
         ));
     }
     let compiled = if let Some(routes_v2) = req.routes_v2 {
-        compile_xray_outbound_config_v2(
+        compile_xray_outbound_config_v2_with_manifest(
             req.outbound.0,
             &routes_v2,
             req.socks_port,
@@ -1314,6 +1363,7 @@ fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutb
             req.tun_mtu,
             &runtime,
         )
+        .map(|(c, host)| (c.config, host, Some(c.policy_manifest), Some(c.budget)))
     } else {
         compile_xray_outbound_config_with_options(
             req.outbound.0,
@@ -1323,9 +1373,12 @@ fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutb
             req.tun_mtu,
             &runtime,
         )
+        .map(|(config, host)| (config, host, None, None))
     };
     compiled
-        .map(|(config, host)| (config, host, Some(policy_version)))
+        .map(|(config, host, manifest, budget)| {
+            (config, host, Some(policy_version), manifest, budget)
+        })
         .map_err(|error| policy_compile_error_response(&error))
 }
 
@@ -1410,7 +1463,7 @@ fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
         })
     } else {
         compiled_outbound(payload).map(|(config, endpoint_host)| {
-            let response = outbound_response(&config, &endpoint_host, None);
+            let response = outbound_response(&config, &endpoint_host, None, None, None);
             let prefix = crate::direct_sources::OUTBOUND_PREFIX.to_owned();
             (response, config, prefix)
         })

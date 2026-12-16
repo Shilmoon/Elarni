@@ -1405,7 +1405,9 @@ impl OutboundRegistry {
                     // Legacy Per-App outbounds do not inherit tunnel `preferred_ip`.
                     PreferredIp::Automatic,
                 )
-            } else if tag.starts_with(&policy_fixed_prefix) {
+            } else if tag.starts_with(&policy_fixed_prefix)
+                || tag.starts_with("elarni-policy-fixed-")
+            {
                 (
                     OwnershipDomain::PolicyFixed,
                     LogicalOwner::PolicyFixed {
@@ -1414,7 +1416,9 @@ impl OutboundRegistry {
                     },
                     preferred_ip,
                 )
-            } else if tag.starts_with(&policy_group_prefix) {
+            } else if tag.starts_with(&policy_group_prefix)
+                || tag.starts_with("elarni-policy-group-")
+            {
                 (
                     OwnershipDomain::PolicyGroup,
                     LogicalOwner::PolicyGroupMember {
@@ -1807,7 +1811,7 @@ impl OutboundRegistry {
         }) {
             return Ok(existing.tag.clone());
         }
-        let tag = self.allocate_named_tag(POLICY_BLOCK_SUFFIX, &BTreeSet::new())?;
+        let tag = self.allocate_named_tag_for_policy(POLICY_BLOCK_SUFFIX, &BTreeSet::new())?;
         self.insert_explicit_entry(
             tag.clone(),
             OwnershipDomain::Helper,
@@ -1818,6 +1822,22 @@ impl OutboundRegistry {
             Vec::new(),
             false,
         )?;
+        Ok(tag)
+    }
+
+    /// Allocates a collision-free managed policy group balancer tag (`elarni-policy-group-<slot>`),
+    /// avoiding all provider/Recovery balancer tags, wildcards, occupied strings, and outbound tags,
+    /// and marks the allocated tag occupied in the registry namespace.
+    pub fn allocate_policy_balancer_tag(
+        &mut self,
+        group_slot: u32,
+    ) -> Result<String, OutboundRegistryError> {
+        let mut blocked = BTreeSet::new();
+        blocked.insert(crate::policy_manifest::PRIMARY_FAILOVER_BALANCER.to_owned());
+        blocked.insert(format!("{}failover", self.base_prefix));
+        let suffix = format!("{POLICY_GROUP_ROLE_SEGMENT}{group_slot}");
+        let tag = self.allocate_named_tag_for_policy(&suffix, &blocked)?;
+        self.namespace.add_occupied(tag.clone());
         Ok(tag)
     }
 
@@ -2569,7 +2589,14 @@ impl OutboundRegistry {
             return Ok(entry.tag.clone());
         }
 
-        let tag = self.allocate_hashed_tag(role_segment, sanitized_hash, blocked_tags)?;
+        let tag = if matches!(
+            domain,
+            OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+        ) {
+            self.allocate_hashed_tag_for_policy(role_segment, sanitized_hash, blocked_tags)?
+        } else {
+            self.allocate_hashed_tag(role_segment, sanitized_hash, blocked_tags)?
+        };
         self.insert_entry_with_hash(
             tag.clone(),
             domain,
@@ -2691,6 +2718,32 @@ impl OutboundRegistry {
         prefixes
     }
 
+    /// Policy-owned tags (`elarni-policy-*`) prefer `DEFAULT_NAMESPACE_PREFIX` ("elarni-") first
+    /// so they stay inside the reserved `elarni-policy-` namespace required by Go `PolicyManifest`
+    /// validation even when an unrelated provider outbound (e.g. `elarni-custom`) escalated
+    /// `base_prefix` to `elarni1-`, while still escaping any wildcard matching `elarni-policy-`.
+    fn candidate_prefixes_for_policy(&self) -> Vec<String> {
+        let mut prefixes =
+            Vec::with_capacity(2 + MAX_ELARNI_PREFIX_INDEX + FALLBACK_NAMESPACE_ROOTS.len());
+        prefixes.push(DEFAULT_NAMESPACE_PREFIX.to_owned());
+        if self.base_prefix != DEFAULT_NAMESPACE_PREFIX {
+            prefixes.push(self.base_prefix.clone());
+        }
+        for index in 1..=MAX_ELARNI_PREFIX_INDEX {
+            let p = format!("elarni{index}-");
+            if p != self.base_prefix {
+                prefixes.push(p);
+            }
+        }
+        for root in FALLBACK_NAMESPACE_ROOTS {
+            let p = format!("{root}-");
+            if p != self.base_prefix {
+                prefixes.push(p);
+            }
+        }
+        prefixes
+    }
+
     fn allocate_hashed_tag(
         &self,
         role_segment: &str,
@@ -2701,8 +2754,39 @@ impl OutboundRegistry {
         self.allocate_named_tag(&suffix, blocked_tags)
     }
 
+    fn allocate_hashed_tag_for_policy(
+        &self,
+        role_segment: &str,
+        sanitized_hash: u64,
+        blocked_tags: &BTreeSet<String>,
+    ) -> Result<String, OutboundRegistryError> {
+        let suffix = format!("{role_segment}{sanitized_hash:016x}");
+        self.allocate_named_tag_for_policy(&suffix, blocked_tags)
+    }
+
     fn allocate_named_tag(
         &self,
+        suffix_name: &str,
+        blocked_tags: &BTreeSet<String>,
+    ) -> Result<String, OutboundRegistryError> {
+        self.allocate_named_tag_with_prefixes(&self.candidate_prefixes(), suffix_name, blocked_tags)
+    }
+
+    fn allocate_named_tag_for_policy(
+        &self,
+        suffix_name: &str,
+        blocked_tags: &BTreeSet<String>,
+    ) -> Result<String, OutboundRegistryError> {
+        self.allocate_named_tag_with_prefixes(
+            &self.candidate_prefixes_for_policy(),
+            suffix_name,
+            blocked_tags,
+        )
+    }
+
+    fn allocate_named_tag_with_prefixes(
+        &self,
+        prefixes: &[String],
         suffix_name: &str,
         blocked_tags: &BTreeSet<String>,
     ) -> Result<String, OutboundRegistryError> {
@@ -2710,7 +2794,7 @@ impl OutboundRegistry {
             return Err(OutboundRegistryError::WildcardCapturesNamespace);
         }
         let mut saw_wildcard = false;
-        for ns_prefix in self.candidate_prefixes() {
+        for ns_prefix in prefixes {
             let base = format!("{ns_prefix}{suffix_name}");
             if base.len() > MAX_TAG_BYTES {
                 continue;
@@ -2795,6 +2879,9 @@ pub(crate) fn classify_helper_kind(
     }
     if tag.starts_with("elarni-apps-") {
         return HelperOwnerKind::PerAppReentry;
+    }
+    if tag == "elarni-policy-block" || tag.starts_with("elarni-policy-block-") {
+        return HelperOwnerKind::PolicyBlock;
     }
     match outbound["protocol"].as_str() {
         Some("freedom") => HelperOwnerKind::Direct,

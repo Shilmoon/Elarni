@@ -2376,22 +2376,22 @@ pub(crate) fn validate_policy_server_dns_hosts(
     Ok(())
 }
 
-/// Validates a v2 effective route model and optional fixed-target [`crate::model::PolicyRoutingRuntime`]
-/// closure before standalone server extraction and placement (Plan §§2.2, 3.2, 4.3 PR 08).
-pub fn validate_fixed_policy_routing(
+/// Validates a v2 effective route model and optional [`crate::model::PolicyRoutingRuntime`]
+/// closure (fixed server targets and reachable policy server groups) before target extraction,
+/// placement, and manifest generation (Plan §§2.2, 3.2, 4.3 PRs 08–09).
+pub fn validate_policy_routing(
     routes: &RouteModelV2,
     runtime: Option<&crate::model::PolicyRoutingRuntime>,
 ) -> Result<(), PolicyError> {
-    let mut slots = BTreeSet::new();
+    let mut server_slots = BTreeSet::new();
+    let mut groups_by_slot: BTreeMap<u32, &crate::model::PolicyGroupRuntime> = BTreeMap::new();
+    let mut limits = None;
     if let Some(rt) = runtime {
         if rt.version != ROUTING_POLICY_VERSION {
             return Err(PolicyError::UnsupportedVersion {
                 field: "policyRouting.version",
                 version: rt.version,
             });
-        }
-        if !rt.groups.is_empty() {
-            return Err(PolicyError::Code(PolicyErrorCode::PolicyRuntimeUnsupported));
         }
         routes.validate_for_device_class(rt.budget_class, true)?;
         ensure_limit(
@@ -2400,7 +2400,7 @@ pub fn validate_fixed_policy_routing(
             crate::policy_budget::COMMON_MAX_OUTBOUNDS,
         )?;
         for target in &rt.servers {
-            if !slots.insert(target.slot) {
+            if !server_slots.insert(target.slot) {
                 return Err(PolicyError::InvalidField("servers"));
             }
             if !target.server.is_object() {
@@ -2408,16 +2408,56 @@ pub fn validate_fixed_policy_routing(
             }
             validate_policy_server_dns_hosts(&target.dns_hosts)?;
         }
+        ensure_limit("groups", rt.groups.len(), MAX_POLICY_GROUPS)?;
+        for group in &rt.groups {
+            if groups_by_slot.insert(group.slot, group).is_some() {
+                return Err(PolicyError::InvalidField("groups.slot"));
+            }
+            ensure_limit(
+                "groupMembers",
+                group.members.len(),
+                MAX_POLICY_GROUP_MEMBERS,
+            )?;
+            let mut seen_members = BTreeSet::new();
+            for &member_server_slot in &group.members {
+                if !server_slots.contains(&member_server_slot) {
+                    return Err(PolicyError::ReferenceMissing("server"));
+                }
+                if !seen_members.insert(member_server_slot) {
+                    return Err(PolicyError::InvalidField("groups.members"));
+                }
+            }
+            match group.strategy {
+                PolicyGroupStrategy::Select => {
+                    if let Some(selected_idx) = group.selected
+                        && (selected_idx as usize) >= group.members.len()
+                    {
+                        return Err(PolicyError::InvalidField("groups.selected"));
+                    }
+                }
+                PolicyGroupStrategy::Fallback | PolicyGroupStrategy::UrlTest => {
+                    if group.selected.is_some() {
+                        return Err(PolicyError::InvalidField("groups.selected"));
+                    }
+                }
+            }
+        }
+        limits = Some(rt.budget_class.policy_limits());
     } else {
         routes.validate()?;
     }
+
+    let mut reachable_groups = BTreeSet::new();
     for rule in &routes.rules {
         match rule.target {
-            EffectiveTarget::Group { .. } => {
-                return Err(PolicyError::Code(PolicyErrorCode::PolicyRuntimeUnsupported));
-            }
-            EffectiveTarget::Server { slot } if !slots.contains(&slot) => {
+            EffectiveTarget::Server { slot } if !server_slots.contains(&slot) => {
                 return Err(PolicyError::ReferenceMissing("server"));
+            }
+            EffectiveTarget::Group { slot } => {
+                if !groups_by_slot.contains_key(&slot) {
+                    return Err(PolicyError::ReferenceMissing("group"));
+                }
+                reachable_groups.insert(slot);
             }
             EffectiveTarget::Block
             | EffectiveTarget::Direct
@@ -2426,5 +2466,31 @@ pub fn validate_fixed_policy_routing(
             | EffectiveTarget::Unavailable { .. } => {}
         }
     }
+
+    // Enforce contiguous 0..k manifest group slots for the reachable closure (Plan §3.2, Go
+    // validatePolicyManifestStructure) so host slot maps and PolicyManifest.groups stay aligned.
+    for (idx, &slot) in reachable_groups.iter().enumerate() {
+        if slot as usize != idx {
+            return Err(PolicyError::InvalidField("groups.slot"));
+        }
+    }
+
+    if let Some(limits) = limits {
+        let max_groups = usize::try_from(limits.reachable_policy_groups).unwrap_or(usize::MAX);
+        ensure_limit("reachablePolicyGroups", reachable_groups.len(), max_groups)?;
+        let max_members = usize::try_from(limits.members_per_reachable_group).unwrap_or(usize::MAX);
+        for slot in &reachable_groups {
+            let group = groups_by_slot[slot];
+            ensure_limit("membersPerReachableGroup", group.members.len(), max_members)?;
+        }
+    }
     Ok(())
+}
+
+/// Backward-compatible alias for [`validate_policy_routing`].
+pub fn validate_fixed_policy_routing(
+    routes: &RouteModelV2,
+    runtime: Option<&crate::model::PolicyRoutingRuntime>,
+) -> Result<(), PolicyError> {
+    validate_policy_routing(routes, runtime)
 }

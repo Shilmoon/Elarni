@@ -39,6 +39,10 @@ pub struct CompiledProfile {
     pub failover: Option<ProfileFailover>,
     /// The failover candidates that do not stand in, each with the reason.
     pub left_out: Vec<FailoverLeftOut>,
+    /// Supplemental policy manifest emitted whenever policy routing (`RouteModelV2`) is compiled.
+    pub policy_manifest: Option<crate::policy_manifest::PolicyManifest>,
+    /// Finalized resource budget summary paired with `policy_manifest`.
+    pub budget: Option<crate::policy_manifest::PolicyBudgetReport>,
     /// The prefix of the tags that are Elarni's in `config` (`Tunnel::prefix`).
     pub(crate) prefix: String,
     /// Exact compiled ownership snapshot for F4 retained-name reconciliation.
@@ -304,6 +308,8 @@ pub(crate) struct Tunnel {
     pub(crate) registry: crate::outbound_registry::OutboundRegistry,
     /// Committed combined input bytes accounted against the active device-class input budget.
     pub(crate) input_bytes: usize,
+    /// Un-digested policy manifest draft carried from v2 compilation until final JSON bytes exist.
+    pub(crate) policy_draft: Option<crate::policy_manifest::PolicyManifestDraft>,
 }
 
 impl Tunnel {
@@ -814,8 +820,9 @@ pub fn compile_profile(
     .map(|compiled| compiled.profile)
 }
 
-/// Compiles a profile with a v2 effective route model and optional fixed-server
-/// [`crate::model::PolicyRoutingRuntime`] (Plan §§2.2, 3.2, 3.5, 4.3 PR 08).
+/// Compiles a profile with a v2 effective route model and optional
+/// [`crate::model::PolicyRoutingRuntime`] (fixed targets and policy groups;
+/// Plan §§2.2, 3.2, 3.5, 4.3 PRs 08–09).
 pub fn compile_profile_v2(
     profile: Value,
     routes_v2: &RouteModelV2,
@@ -904,7 +911,7 @@ fn compile_profile_internal(
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<CompiledProfileReconciled, CompileError> {
     if let Some(v2) = routes_v2 {
-        crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
+        crate::policy::validate_policy_routing(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
         if let Some(pr) = &runtime.policy_routing {
             crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
@@ -913,6 +920,8 @@ fn compile_profile_internal(
         return Err(CompileError::InvalidPolicy("routesV2"));
     }
     let prefix;
+    let policy_draft;
+    let policy_servers;
     let (config, failover, left_out, next_retained, reconciliation) =
         if runtime.failover_candidates.is_empty() {
             let (tunnel, restart_reasons) = compile_tunnel_internal(
@@ -930,6 +939,14 @@ fn compile_profile_internal(
                 .registry
                 .finalize_reconciliation(retained, &restart_reasons);
             let next_retained = tunnel.retained_outbounds();
+            let summary = tunnel
+                .registry
+                .budget_summary()
+                .map_err(crate::compiler::budget_error_to_compile)?;
+            policy_servers = summary
+                .policy_fixed_outbounds
+                .saturating_add(summary.policy_group_outbounds);
+            policy_draft = tunnel.policy_draft;
             prefix = tunnel.prefix;
             (
                 tunnel.config,
@@ -968,7 +985,7 @@ fn compile_profile_internal(
                         )
                     })
                 });
-            let (tunnel, restart_reasons) = compile_tunnel_internal(
+            let (mut tunnel, restart_reasons) = compile_tunnel_internal(
                 profile,
                 routes,
                 routes_v2,
@@ -979,6 +996,10 @@ fn compile_profile_internal(
                 preferred_ip,
                 retained,
             )?;
+            policy_draft = tunnel.policy_draft.take();
+            let has_policy_groups = policy_draft
+                .as_ref()
+                .is_some_and(|draft| !draft.groups.is_empty());
             prefix = tunnel.prefix.clone();
             own.failover_servers.clear();
             let mut v1_candidate_own = own.clone();
@@ -997,10 +1018,18 @@ fn compile_profile_internal(
                         candidate_preferred_ip
                     };
                     if same_routes {
-                        compile_tunnel_internal(
-                            server, routes, routes_v2, socks_port, backend, mtu, &own, eff_ip,
-                            retained,
-                        )
+                        if has_policy_groups {
+                            // Until PR 10 composes Recovery rule sets with managed policy
+                            // balancers, exclude `sameRoutes: true` Recovery candidates when
+                            // policy groups are active so no backup rule set can bypass or omit
+                            // managed policy balancers.
+                            Err(CompileError::UnsupportedPolicyTarget)
+                        } else {
+                            compile_tunnel_internal(
+                                server, routes, routes_v2, socks_port, backend, mtu, &own, eff_ip,
+                                retained,
+                            )
+                        }
                     } else if policy_active {
                         // Until PR 10 composes Recovery rule sets with policy rules, exclude
                         // `sameRoutes: false` candidates rather than admitting a rule set that
@@ -1022,16 +1051,34 @@ fn compile_profile_internal(
                     .map(|(candidate_tunnel, _)| candidate_tunnel)
                 },
             );
+            let summary = registry
+                .budget_summary()
+                .map_err(crate::compiler::budget_error_to_compile)?;
+            policy_servers = summary
+                .policy_fixed_outbounds
+                .saturating_add(summary.policy_group_outbounds);
             let next_retained = registry.retained_snapshot();
             (config, failover, left_out, next_retained, reconciliation)
         };
     let endpoints = profile_endpoints(&config)?;
+    let config_bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?;
+    let (policy_manifest, budget) = match policy_draft {
+        Some(draft) => {
+            let (manifest, report) = draft
+                .finalize(&config_bytes, &config, policy_servers)
+                .map_err(|_| CompileError::InvalidPolicy("policyManifest"))?;
+            (Some(manifest), Some(report))
+        }
+        None => (None, None),
+    };
     Ok(CompiledProfileReconciled {
         profile: CompiledProfile {
-            config: serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?,
+            config: config_bytes,
             endpoints,
             failover,
             left_out,
+            policy_manifest,
+            budget,
             prefix,
             retained: next_retained.clone(),
         },
@@ -1103,7 +1150,7 @@ fn compile_tunnel_internal(
 ) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
     let mut used_input_bytes = 0usize;
     let policy_limits = if let Some(v2) = routes_v2 {
-        crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
+        crate::policy::validate_policy_routing(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
         if let Some(pr) = &runtime.policy_routing {
             used_input_bytes =
@@ -1528,7 +1575,7 @@ fn compile_tunnel_internal(
                 .as_array()
                 .is_some_and(|servers| !servers.is_empty())
         });
-    let dns_proxy = effective_dns_proxy(&profile, &outbounds, led);
+    let mut dns_proxy = effective_dns_proxy(&profile, &outbounds, led);
     let dns_proxy_protocol = dns_proxy
         .as_ref()
         .map_or("http", DnsProxyTarget::protocol_hint);
@@ -1571,7 +1618,9 @@ fn compile_tunnel_internal(
     if let Some(strategy) = routes.and_then(|routes| routes.domain_strategy) {
         routing_object.insert("domainStrategy".into(), json!(strategy));
     }
-    let mut balancer_tags = BTreeSet::new();
+    let mut original_balancer_tags = BTreeSet::new();
+    let mut final_balancer_tags = BTreeSet::new();
+    let mut renamed_balancers: BTreeMap<String, String> = BTreeMap::new();
     if let Some(balancers) = routing_object
         .get("balancers")
         .filter(|value| !value.is_null())
@@ -1579,9 +1628,11 @@ fn compile_tunnel_internal(
         for balancer in balancers.as_array().ok_or(CompileError::InvalidRoute)? {
             let tag = balancer["tag"]
                 .as_str()
-                .filter(|tag| !tag.is_empty())
+                .filter(|tag| {
+                    !tag.is_empty() && tag.len() <= 256 && !tag.chars().any(char::is_control)
+                })
                 .ok_or(CompileError::InvalidRoute)?;
-            if !balancer_tags.insert(tag.to_owned()) {
+            if !original_balancer_tags.insert(tag.to_owned()) {
                 return Err(CompileError::InvalidRoute);
             }
             if let Some(fallback) = balancer
@@ -1592,6 +1643,34 @@ fn compile_tunnel_internal(
                 return Err(CompileError::InvalidRoute);
             }
         }
+    }
+    final_balancer_tags.extend(original_balancer_tags.iter().cloned());
+    if let Some(balancers) = routing_object
+        .get_mut("balancers")
+        .filter(|value| !value.is_null())
+    {
+        for balancer in balancers.as_array_mut().ok_or(CompileError::InvalidRoute)? {
+            let tag = balancer["tag"].as_str().unwrap().to_owned();
+            // Untrusted provider balancers may never occupy the reserved `elarni-policy-*`
+            // namespace (which PolicyManifest validation reserves exclusively for managed
+            // Elarni policy groups). Rename colliding provider balancers cleanly and update
+            // referencing provider rules below.
+            if crate::policy_manifest::has_policy_prefix_fold(&tag) {
+                let mut renamed = format!("provider-{tag}");
+                while final_balancer_tags.contains(&renamed) || tags.contains(&renamed) {
+                    renamed.push('-');
+                }
+                final_balancer_tags.remove(&tag);
+                final_balancer_tags.insert(renamed.clone());
+                balancer["tag"] = json!(renamed);
+                renamed_balancers.insert(tag, renamed);
+            }
+        }
+    }
+    if let Some(DnsProxyTarget::Balancer { ref mut tag, .. }) = dns_proxy
+        && let Some(new_tag) = renamed_balancers.get(tag.as_str())
+    {
+        *tag = new_tag.clone();
     }
     let mut provider_rules = match routing_object.remove("rules") {
         None | Some(Value::Null) => Vec::new(),
@@ -1610,7 +1689,7 @@ fn compile_tunnel_internal(
         // bypass default-owned Recovery rewrites.
         if let Some(tag) = rule.get("ruleTag").and_then(Value::as_str).filter(|tag| {
             tag.starts_with(crate::compiler::PER_APP_RULE_PREFIX)
-                || tag.starts_with(crate::outbound_registry::POLICY_RULE_PREFIX)
+                || crate::policy_manifest::has_policy_prefix_fold(tag)
         }) {
             let mut renamed = format!("provider-{tag}");
             while !rule_tags.insert(renamed.clone()) {
@@ -1634,9 +1713,12 @@ fn compile_tunnel_internal(
             .and_then(Value::as_str)
             .filter(|tag| !tag.is_empty());
         if !matches!((outbound, balancer), (Some(tag), None) if tags.contains(tag))
-            && !matches!((outbound, balancer), (None, Some(tag)) if balancer_tags.contains(tag))
+            && !matches!((outbound, balancer), (None, Some(tag)) if original_balancer_tags.contains(tag))
         {
             return Err(CompileError::InvalidRoute);
+        }
+        if let Some(new_balancer) = balancer.and_then(|tag| renamed_balancers.get(tag)).cloned() {
+            rule.insert("balancerTag".into(), json!(new_balancer));
         }
         if let Some(inbound_tags) = rule.get("inboundTag") {
             let inbound_tags = inbound_tags.as_array().ok_or(CompileError::InvalidRoute)?;
@@ -1669,11 +1751,17 @@ fn compile_tunnel_internal(
     }
     provider_rules.retain(|rule| rule != &json!({}));
     // Expand selectors against provider members before app helper outbounds are added.
-    if let Some(balancers) = routing_object.get_mut("balancers") {
+    if let Some(balancers) = routing_object
+        .get_mut("balancers")
+        .filter(|value| !value.is_null())
+    {
         for balancer in balancers.as_array_mut().ok_or(CompileError::InvalidRoute)? {
             let selectors = balancer["selector"]
                 .as_array()
                 .ok_or(CompileError::InvalidRoute)?;
+            if selectors.iter().any(|selector| !selector.is_string()) {
+                return Err(CompileError::InvalidRoute);
+            }
             let members: Vec<&String> = tags
                 .iter()
                 .filter(|tag| {
@@ -1815,16 +1903,71 @@ fn compile_tunnel_internal(
     let mut policy_outbounds = Vec::new();
     let mut policy_hosts = serde_json::Map::new();
     let mut policy_strategies = serde_json::Map::new();
+    let mut policy_marker = None;
+    let mut policy_draft = None;
+    let mut policy_reachable_groups = 0usize;
+    let mut policy_max_members_per_group = 0usize;
     if let Some(v2) = routes_v2 {
         for helper in &helper_outbounds {
             if let Some(tag) = helper["tag"].as_str() {
                 registry.namespace_mut().add_occupied(tag.to_owned());
             }
         }
+        for bal_tag in &final_balancer_tags {
+            registry.namespace_mut().add_occupied(bal_tag.clone());
+        }
+        let provider_graph_has_client = {
+            let provider_client_tags: BTreeSet<&str> = outbounds[..provider_outbound_count]
+                .iter()
+                .filter(|ob| ob["protocol"].as_str().is_some_and(is_client_protocol))
+                .filter_map(|ob| ob["tag"].as_str())
+                .collect();
+            if outbounds[0]["protocol"]
+                .as_str()
+                .is_some_and(is_client_protocol)
+            {
+                true
+            } else if provider_client_tags.is_empty() {
+                false
+            } else {
+                let client_balancers: BTreeSet<&str> = routing_object
+                    .get("balancers")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|bal| {
+                        bal.get("fallbackTag")
+                            .and_then(Value::as_str)
+                            .is_some_and(|tag| provider_client_tags.contains(tag))
+                            || bal
+                                .get("selector")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .any(|sel| {
+                                    provider_client_tags
+                                        .iter()
+                                        .any(|tag| selector_matches(tag, sel))
+                                })
+                    })
+                    .filter_map(|bal| bal["tag"].as_str())
+                    .collect();
+                provider_rules.iter().any(|rule| {
+                    rule.get("outboundTag")
+                        .and_then(Value::as_str)
+                        .is_some_and(|tag| provider_client_tags.contains(tag))
+                        || rule
+                            .get("balancerTag")
+                            .and_then(Value::as_str)
+                            .is_some_and(|tag| client_balancers.contains(tag))
+                })
+            }
+        };
         let direct_tag = format!("{prefix}direct");
         let block_tag = format!("{prefix}block");
         let finalized_tunnel_hosts = owned["dns"]["hosts"].clone();
-        let layer = crate::compiler::compile_policy_fixed_layer(
+        let layer = crate::compiler::compile_policy_layer(
             v2,
             runtime.policy_routing.as_ref(),
             runtime,
@@ -1839,6 +1982,8 @@ fn compile_tunnel_internal(
                 // Always close the ingress overlay with a loopback fallback into provider routing
                 // so a provider MATCH / catch-all rule can never hijack pass-2 IP rules on ingress.
                 fallback_when_none: &proxy_tag,
+                fallback_when_none_uses_proxy: true,
+                default_graph_has_client: provider_graph_has_client,
             },
         )?;
         let mut overlay = layer.routes.xray_rules();
@@ -1846,6 +1991,18 @@ fn compile_tunnel_internal(
             rule["inboundTag"] = json!(ingress);
         }
         rules.extend(overlay);
+        if !layer.balancers.is_empty() {
+            let balancers = routing_object
+                .entry("balancers")
+                .or_insert_with(|| json!([]));
+            if balancers.is_null() {
+                *balancers = json!([]);
+            }
+            balancers
+                .as_array_mut()
+                .ok_or(CompileError::InvalidRoute)?
+                .extend(layer.balancers);
+        }
         policy_outbounds = layer
             .extra_outbounds
             .into_iter()
@@ -1853,6 +2010,10 @@ fn compile_tunnel_internal(
             .collect();
         policy_hosts = layer.policy_hosts;
         policy_strategies = layer.policy_strategies;
+        policy_marker = Some(layer.policy_marker);
+        policy_draft = Some(layer.manifest_draft);
+        policy_reachable_groups = layer.reachable_groups;
+        policy_max_members_per_group = layer.max_members_per_group;
     } else if let Some(routes) = routes {
         let mut overlay = compile_routes(&routes.rules, routes.fallback_action)?;
         if routes.fallback_action.is_none() {
@@ -1902,6 +2063,9 @@ fn compile_tunnel_internal(
     }
     if !policy_strategies.is_empty() {
         owned[POLICY_STRATEGIES_KEY] = Value::Object(policy_strategies);
+    }
+    if let Some(marker) = policy_marker {
+        owned[crate::policy_manifest::POLICY_MARKER_KEY] = marker;
     }
     for section in [
         "observatory",
@@ -2046,7 +2210,13 @@ fn compile_tunnel_internal(
     )?;
     crate::compiler::block_tun_own_subnets(&mut owned, &format!("{prefix}block"), backend);
     if let Some(pr) = &runtime.policy_routing {
-        crate::compiler::enforce_policy_compile_budget(&registry, &owned, pr.budget_class)?;
+        crate::compiler::enforce_policy_compile_budget(
+            &registry,
+            &owned,
+            pr.budget_class,
+            policy_reachable_groups,
+            policy_max_members_per_group,
+        )?;
     } else if owned["outbounds"]
         .as_array()
         .is_none_or(|items| items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS)
@@ -2065,6 +2235,7 @@ fn compile_tunnel_internal(
             preferred_ip,
             registry,
             input_bytes: used_input_bytes,
+            policy_draft,
         },
         restart_reasons,
     ))

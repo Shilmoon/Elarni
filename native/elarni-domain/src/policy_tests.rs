@@ -10054,3 +10054,338 @@ mod pr06_policy_budget_tests {
         assert_eq!(resp.counts.input_bytes, expected_escaped_bytes);
     }
 }
+
+mod pr09_policy_manifest_tests {
+    use serde_json::{Value, json};
+
+    use crate::catalog::sha256_hex;
+    use crate::model::{PolicyGroupRuntime, PolicyRoutingRuntime};
+    use crate::policy::PolicyGroupStrategy;
+    use crate::policy_manifest::{
+        MAX_POLICY_MANIFEST_BYTES, PolicyBudgetReport, PolicyGroupManifest, PolicyManifest,
+        PolicyManifestError, PolicyMemberManifest, PolicyOwnerManifest, PolicyRuleManifest,
+    };
+
+    fn sample_config_and_manifest() -> (Value, PolicyManifest) {
+        let cfg = json!({
+            "elarniPolicy": {"version": 1, "revision": 42, "blockTag": "elarni-policy-block"},
+            "outbounds": [
+                {"tag": "proxy", "protocol": "vless", "settings": {"address": "p.test", "port": 443, "id": "u0", "encryption": "none"}},
+                {"tag": "elarni-policy-block", "protocol": "blackhole", "settings": {"response": {"type": "none"}}},
+                {"tag": "elarni-policy-group-aaaa1111bbbb2222", "protocol": "vless", "settings": {"address": "a.test", "port": 443, "id": "u1", "encryption": "none"}},
+                {"tag": "elarni-policy-group-cccc3333dddd4444", "protocol": "trojan", "settings": {"servers": [{"address": "b.test", "port": 443, "password": "pw"}]}}
+            ],
+            "routing": {
+                "balancers": [
+                    {"tag": "elarni-policy-group-0", "selector": ["elarni-exact:elarni-policy-block"]}
+                ],
+                "rules": [
+                    {"type": "field", "ruleTag": "elarni-policy-group-rule-0-domain", "domain": ["full:media.test"], "balancerTag": "elarni-policy-group-0"}
+                ]
+            }
+        });
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let manifest = PolicyManifest {
+            version: 1,
+            revision: 42,
+            config_digest: sha256_hex(&bytes),
+            block_tag: "elarni-policy-block".into(),
+            requires_default_proxy: true,
+            required_rule_sets: Vec::new(),
+            groups: vec![PolicyGroupManifest {
+                slot: 0,
+                balancer: "elarni-policy-group-0".into(),
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![
+                    PolicyMemberManifest {
+                        slot: 0,
+                        tag: "elarni-policy-group-aaaa1111bbbb2222".into(),
+                        prepared: true,
+                    },
+                    PolicyMemberManifest {
+                        slot: 1,
+                        tag: "elarni-policy-group-cccc3333dddd4444".into(),
+                        prepared: true,
+                    },
+                ],
+                selected: Some(0),
+            }],
+            rules: vec![PolicyRuleManifest {
+                slot: 0,
+                tags: vec!["elarni-policy-group-rule-0-domain".into()],
+                group: 0,
+            }],
+            owners: vec![
+                PolicyOwnerManifest {
+                    tag: "elarni-policy-group-aaaa1111bbbb2222".into(),
+                    group: 0,
+                    member: 0,
+                },
+                PolicyOwnerManifest {
+                    tag: "elarni-policy-group-cccc3333dddd4444".into(),
+                    group: 0,
+                    member: 1,
+                },
+            ],
+        };
+        (cfg, manifest)
+    }
+
+    #[test]
+    fn manifest_closed_json_roundtrip_and_strict_decode_rejections() {
+        let (cfg, manifest) = sample_config_and_manifest();
+        let cfg_bytes = serde_json::to_vec(&cfg).unwrap();
+        manifest
+            .validate_against_config(&cfg_bytes)
+            .expect("valid manifest");
+
+        let raw = serde_json::to_vec(&manifest).unwrap();
+        let decoded = PolicyManifest::from_json_bytes(&raw).expect("round-trip decode");
+        assert_eq!(decoded, manifest);
+        let as_json: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(as_json.get("requiredRuleSets").is_none());
+
+        // Unsupported version & oversized manifest
+        let mut bad_ver = as_json.clone();
+        bad_ver["version"] = json!(2);
+        assert_eq!(
+            PolicyManifest::from_json_bytes(&serde_json::to_vec(&bad_ver).unwrap()),
+            Err(PolicyManifestError::UnsupportedVersion(2))
+        );
+        let oversized = vec![b' '; MAX_POLICY_MANIFEST_BYTES + 1];
+        assert_eq!(
+            PolicyManifest::from_json_bytes(&oversized),
+            Err(PolicyManifestError::Oversized {
+                max: MAX_POLICY_MANIFEST_BYTES
+            })
+        );
+
+        // Unknown field, explicit null, positional array, duplicate key, bad strategy
+        let mut unknown = as_json.clone();
+        unknown["extra"] = json!(true);
+        let mut null_sel = as_json.clone();
+        null_sel["groups"][0]["selected"] = Value::Null;
+        let mut null_sets = as_json.clone();
+        null_sets["requiredRuleSets"] = Value::Null;
+        let mut bad_strat = as_json.clone();
+        bad_strat["groups"][0]["strategy"] = json!("load-balance");
+        let dup_key = format!(
+            r#"{{"version":1,"version":1,"revision":1,"configDigest":"{}","blockTag":"elarni-policy-block","requiresDefaultProxy":true,"groups":[],"rules":[],"owners":[]}}"#,
+            "a".repeat(64)
+        );
+        for raw_bad in [
+            serde_json::to_string(&unknown).unwrap(),
+            serde_json::to_string(&null_sel).unwrap(),
+            serde_json::to_string(&null_sets).unwrap(),
+            serde_json::to_string(&bad_strat).unwrap(),
+            dup_key,
+            "[1,0,\"\",\"elarni-policy-block\",true,[],[],[]]".into(),
+        ] {
+            assert_eq!(
+                PolicyManifest::from_json_bytes(raw_bad.as_bytes()),
+                Err(PolicyManifestError::InvalidJson),
+                "must reject {raw_bad}"
+            );
+        }
+
+        // Closed PolicyGroupRuntime / PolicyRoutingRuntime / PolicyBudgetReport
+        for bad_rt in [
+            r#"{"version":1,"revision":null,"budgetClass":"desktop"}"#,
+            r#"{"version":1,"budgetClass":"desktop","groups":[{"slot":0,"strategy":"select","members":[],"selected":null}]}"#,
+            r#"{"version":1,"budgetClass":"desktop","groups":[{"slot":0,"strategy":"random","members":[]}]}"#,
+            r#"{"version":1,"budgetClass":"desktop","groups":[[0,"select",[],null]]}"#,
+            r#"{"version":1,"budgetClass":"desktop","groups":[{"slot":0,"slot":0,"strategy":"select","members":[]}]}"#,
+            r#"{"version":1,"budgetClass":"desktop","extra":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<PolicyRoutingRuntime>(bad_rt).is_err(),
+                "must reject {bad_rt}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<PolicyGroupRuntime>(
+                r#"{"slot":0,"strategy":"select","members":[],"extra":true}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<PolicyBudgetReport>(
+                r#"{"configBytes":1,"outbounds":1,"policyServers":0,"policyGroups":0,"extra":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn manifest_self_validator_enforces_all_pr13_go_invariants() {
+        let (base_cfg, base_manifest) = sample_config_and_manifest();
+
+        // Helper re-digests modified config to test each semantic check independently.
+        let check = |cfg: &Value, manifest: &PolicyManifest| {
+            let bytes = serde_json::to_vec(cfg).unwrap();
+            let mut m = manifest.clone();
+            m.config_digest = sha256_hex(&bytes);
+            m.validate_against_config(&bytes)
+        };
+
+        // 1. Digest mismatch
+        let mut tampered = base_cfg.clone();
+        tampered["elarniPolicy"]["revision"] = json!(99);
+        assert_eq!(
+            base_manifest.validate_against_config(&serde_json::to_vec(&tampered).unwrap()),
+            Err(PolicyManifestError::DigestMismatch)
+        );
+
+        // 2. Missing marker, wrong revision, unknown marker key, duplicate folded marker key
+        let mut no_marker = base_cfg.clone();
+        no_marker.as_object_mut().unwrap().remove("elarniPolicy");
+        assert_eq!(
+            check(&no_marker, &base_manifest),
+            Err(PolicyManifestError::InvalidMarker)
+        );
+        assert_eq!(
+            check(&tampered, &base_manifest),
+            Err(PolicyManifestError::InvalidMarker)
+        );
+        let mut bad_marker = base_cfg.clone();
+        bad_marker["elarniPolicy"]["extra"] = json!(true);
+        assert_eq!(
+            check(&bad_marker, &base_manifest),
+            Err(PolicyManifestError::InvalidMarker)
+        );
+        let folded_dup =
+            r#"{"elarniPolicy":true,"ELARNIPOLICY":true,"outbounds":[],"routing":{"rules":[]}}"#;
+        let mut m_dup = base_manifest.clone();
+        m_dup.config_digest = sha256_hex(folded_dup.as_bytes());
+        assert_eq!(
+            m_dup.validate_against_config(folded_dup.as_bytes()),
+            Err(PolicyManifestError::InvalidJson)
+        );
+
+        // 3. BlockTag missing or non-blackhole
+        let mut freedom_block = base_cfg.clone();
+        freedom_block["outbounds"][1]["protocol"] = json!("freedom");
+        assert_eq!(
+            check(&freedom_block, &base_manifest),
+            Err(PolicyManifestError::InvalidBlockTag)
+        );
+
+        // 4. Managed balancer selector not exact blackhole, or carries fallbackTag / strategy
+        let mut prefix_sel = base_cfg.clone();
+        prefix_sel["routing"]["balancers"][0]["selector"] = json!(["elarni-policy-block"]);
+        assert_eq!(
+            check(&prefix_sel, &base_manifest),
+            Err(PolicyManifestError::InvalidManagedBalancer)
+        );
+        let mut with_fallback = base_cfg.clone();
+        with_fallback["routing"]["balancers"][0]["fallbackTag"] = json!("proxy");
+        assert_eq!(
+            check(&with_fallback, &base_manifest),
+            Err(PolicyManifestError::InvalidManagedBalancer)
+        );
+        let mut with_strategy = base_cfg.clone();
+        with_strategy["routing"]["balancers"][0]["strategy"] = json!({"type": "random"});
+        assert_eq!(
+            check(&with_strategy, &base_manifest),
+            Err(PolicyManifestError::InvalidManagedBalancer)
+        );
+
+        // 5. Undeclared elarni-policy-* balancer (case-insensitive)
+        let mut undeclared = base_cfg.clone();
+        undeclared["routing"]["balancers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"tag": "ELARNI-POLICY-spoof", "selector": ["elarni-exact:proxy"]}));
+        assert_eq!(
+            check(&undeclared, &base_manifest),
+            Err(PolicyManifestError::UndeclaredPolicyBalancer)
+        );
+
+        // 6. Non-policy balancer isolation (wildcard "", prefix, fallbackTag)
+        for bad_bal in [
+            json!({"tag": "prov-wild", "selector": [""]}),
+            json!({"tag": "prov-prefix", "selector": ["elarni-policy-"]}),
+            json!({"tag": "prov-fb", "selector": ["elarni-exact:proxy"], "fallbackTag": "elarni-policy-block"}),
+        ] {
+            let mut iso = base_cfg.clone();
+            iso["routing"]["balancers"]
+                .as_array_mut()
+                .unwrap()
+                .push(bad_bal);
+            assert_eq!(
+                check(&iso, &base_manifest),
+                Err(PolicyManifestError::BalancerIsolationViolation)
+            );
+        }
+
+        // 7. Member using non-client protocol or colliding with reserved tag
+        let mut non_client = base_cfg.clone();
+        non_client["outbounds"][2]["protocol"] = json!("freedom");
+        assert_eq!(
+            check(&non_client, &base_manifest),
+            Err(PolicyManifestError::InvalidMemberOutbound)
+        );
+        let mut rec_collision = base_cfg.clone();
+        rec_collision["elarniRuleSets"] = json!({
+            "sets": [{
+                "name": "s1",
+                "members": ["elarni-policy-group-aaaa1111bbbb2222"],
+                "routing": {"rules": []}
+            }]
+        });
+        assert_eq!(
+            check(&rec_collision, &base_manifest),
+            Err(PolicyManifestError::ReservedTagCollision)
+        );
+
+        // 8. Rule tag pointing to outboundTag instead of balancerTag
+        let mut bad_rule = base_cfg.clone();
+        bad_rule["routing"]["rules"][0] = json!({
+            "type": "field",
+            "ruleTag": "elarni-policy-group-rule-0-domain",
+            "domain": ["full:media.test"],
+            "outboundTag": "proxy"
+        });
+        assert_eq!(
+            check(&bad_rule, &base_manifest),
+            Err(PolicyManifestError::RuleTargetMismatch)
+        );
+
+        // 9. Missing owner, automatic group with selected, out-of-bounds selected, non-contiguous slot
+        let mut missing_owner = base_manifest.clone();
+        missing_owner.owners.pop();
+        assert_eq!(
+            check(&base_cfg, &missing_owner),
+            Err(PolicyManifestError::OwnerMismatch)
+        );
+        let mut auto_selected = base_manifest.clone();
+        auto_selected.groups[0].strategy = PolicyGroupStrategy::Fallback;
+        assert_eq!(
+            check(&base_cfg, &auto_selected),
+            Err(PolicyManifestError::InvalidField("groups.selected"))
+        );
+        let mut oob_selected = base_manifest.clone();
+        oob_selected.groups[0].selected = Some(9);
+        assert_eq!(
+            check(&base_cfg, &oob_selected),
+            Err(PolicyManifestError::InvalidField("groups.selected"))
+        );
+        let mut bad_slot = base_manifest.clone();
+        bad_slot.groups[0].slot = 1;
+        assert_eq!(
+            check(&base_cfg, &bad_slot),
+            Err(PolicyManifestError::InvalidField("groups.slot"))
+        );
+
+        // 10. Redacted Debug contains no tag names or digest strings
+        let dbg = format!(
+            "{base_manifest:?} {:?} {:?} {:?} {:?}",
+            base_manifest.groups[0],
+            base_manifest.groups[0].members[0],
+            base_manifest.rules[0],
+            base_manifest.owners[0]
+        );
+        assert!(!dbg.contains("aaaa1111bbbb2222"));
+        assert!(!dbg.contains(&base_manifest.config_digest));
+    }
+}
