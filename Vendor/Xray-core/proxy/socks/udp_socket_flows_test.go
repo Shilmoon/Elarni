@@ -5,6 +5,7 @@ import (
 	"io"
 	stdnet "net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -754,6 +755,259 @@ func TestSocksUDPRemoteProxyRealIPReplyMapsBackToFirstFakeDNS(t *testing.T) {
 					t.Fatalf("IPv6 FakeDNS gotFake=%v gotUnsolicited=%v, want both", gotFake, gotUnsolicited)
 				}
 			})
+		})
+	}
+}
+
+// A secondary port (8443) for the first FakeDNS destination replying from a different remote IP
+// (192.0.2.2) BEFORE the original port (443) receives its genuine reply (142.250.1.1) must NOT
+// capture remoteFirst for port 443: both ports must restore the FakeDNS address independently,
+// while same-port unsolicited packets from other IPs still retain their real source addresses.
+func TestSocksUDPRemoteProxySecondaryPortBeforeFirstReplyDoesNotCaptureFirstIdentity(t *testing.T) {
+	ip443 := stdnet.ParseIP("142.250.1.1").To4()
+	ip8443 := stdnet.ParseIP("192.0.2.2").To4()
+	unsolicitedIP := stdnet.ParseIP("198.51.100.9").To4()
+
+	startHeldPort443Proxy := func(t *testing.T) (port int, release443 func()) {
+		t.Helper()
+		tcpLn, err := stdnet.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		udpRelay, err := stdnet.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			tcpLn.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			tcpLn.Close()
+			udpRelay.Close()
+		})
+		relayAddr := udpRelay.LocalAddr().(*stdnet.UDPAddr)
+
+		go func() {
+			for {
+				conn, err := tcpLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(c stdnet.Conn) {
+					defer c.Close()
+					hdr := make([]byte, 2)
+					if _, err := io.ReadFull(c, hdr); err != nil {
+						return
+					}
+					if _, err := io.ReadFull(c, make([]byte, hdr[1])); err != nil {
+						return
+					}
+					_, _ = c.Write([]byte{5, 0})
+					req := make([]byte, 4)
+					if _, err := io.ReadFull(c, req); err != nil {
+						return
+					}
+					switch req[3] {
+					case 1:
+						_, _ = io.ReadFull(c, make([]byte, 6))
+					case 4:
+						_, _ = io.ReadFull(c, make([]byte, 18))
+					case 3:
+						var l [1]byte
+						_, _ = io.ReadFull(c, l[:])
+						_, _ = io.ReadFull(c, make([]byte, int(l[0])+2))
+					}
+					rep := append([]byte{5, 0, 0, 1}, relayAddr.IP.To4()...)
+					rep = binary.BigEndian.AppendUint16(rep, uint16(relayAddr.Port))
+					_, _ = c.Write(rep)
+					_, _ = io.Copy(io.Discard, c)
+				}(conn)
+			}
+		}()
+
+		releaseCh := make(chan struct{})
+		var releaseOnce sync.Once
+		gotFirst443 := make(chan struct{})
+		var gotFirstOnce sync.Once
+
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, client, err := udpRelay.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				if n < 4 || buf[3] != 3 {
+					continue
+				}
+				rest := buf[4:n]
+				dlen := int(rest[0])
+				dstPort := binary.BigEndian.Uint16(rest[1+dlen : 3+dlen])
+				payload := append([]byte(nil), rest[3+dlen:]...)
+
+				replyIP := ip443
+				if dstPort == 8443 {
+					replyIP = ip8443
+				}
+				pkt := append([]byte{0, 0, 0, 1}, replyIP...)
+				pkt = binary.BigEndian.AppendUint16(pkt, dstPort)
+				pkt = append(pkt, payload...)
+
+				if dstPort == 443 && string(payload) == "hold-443" {
+					gotFirstOnce.Do(func() { close(gotFirst443) })
+					go func(dst stdnet.Addr, p []byte) {
+						<-releaseCh
+						_, _ = udpRelay.WriteTo(p, dst)
+					}(client, pkt)
+					continue
+				}
+				_, _ = udpRelay.WriteTo(pkt, client)
+				if string(payload) == "probe-unsolicited" {
+					upkt := append([]byte{0, 0, 0, 1}, unsolicitedIP...)
+					upkt = binary.BigEndian.AppendUint16(upkt, dstPort)
+					upkt = append(upkt, "unsolicited-other"...)
+					_, _ = udpRelay.WriteTo(upkt, client)
+				}
+			}
+		}()
+
+		return tcpLn.Addr().(*stdnet.TCPAddr).Port, func() {
+			<-gotFirst443
+			releaseOnce.Do(func() { close(releaseCh) })
+		}
+	}
+
+	modes := []struct {
+		name        string
+		socketFlows bool
+	}{
+		{name: "AppleBridge_UdpSocketFlows", socketFlows: true},
+		{name: "StandardSOCKS5_UDPDispatcher", socketFlows: false},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, family := range []string{"IPv4FakeDNS", "IPv6FakeDNS"} {
+				t.Run(family, func(t *testing.T) {
+					remotePort, release443 := startHeldPort443Proxy(t)
+					inboundPort := freeTCPPort(t)
+					instance, err := core.New(&core.Config{
+						App: []*serial.TypedMessage{
+							serial.ToTypedMessage(&applog.Config{}),
+							serial.ToTypedMessage(&dispatcher.Config{}),
+							serial.ToTypedMessage(&proxyman.InboundConfig{}),
+							serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+							serial.ToTypedMessage(&dnsapp.Config{}),
+							serial.ToTypedMessage(&fakedns.FakeDnsPoolMulti{Pools: []*fakedns.FakeDnsPool{
+								{IpPool: "198.18.0.0/15", LruSize: 65535},
+								{IpPool: "fc00::/18", LruSize: 65535},
+							}}),
+							serial.ToTypedMessage(&router.Config{}),
+						},
+						Inbound: []*core.InboundHandlerConfig{{
+							Tag: "bridge",
+							ReceiverSettings: serial.ToTypedMessage(&proxyman.ReceiverConfig{
+								PortList: &net.PortList{Range: []*net.PortRange{net.SinglePortRange(net.Port(inboundPort))}},
+								Listen:   net.NewIPOrDomain(net.LocalHostIP),
+								SniffingSettings: &proxyman.SniffingConfig{
+									Enabled:             true,
+									DestinationOverride: []string{"fakedns", "http", "tls", "quic"},
+									RouteOnly:           true,
+								},
+							}),
+							ProxySettings: serial.ToTypedMessage(&socks.ServerConfig{AuthType: socks.AuthType_NO_AUTH, UdpEnabled: true, UdpSocketFlows: mode.socketFlows}),
+						}},
+						Outbound: []*core.OutboundHandlerConfig{{
+							Tag: "proxy",
+							SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+								TargetStrategy: internet.DomainStrategy_AS_IS,
+							}),
+							ProxySettings: serial.ToTypedMessage(&socks.ClientConfig{
+								Server: &protocol.ServerEndpoint{
+									Address: net.NewIPOrDomain(net.LocalHostIP),
+									Port:    uint32(remotePort),
+								},
+							}),
+						}},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := instance.Start(); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { instance.Close() })
+
+					engine := instance.GetFeature((*featuredns.FakeDNSEngine)(nil)).(featuredns.FakeDNSEngine)
+					fakeIPs := engine.GetFakeIPForDomain("secondary-port.example.test")
+					var fakeAddr net.Address
+					for _, ip := range fakeIPs {
+						if (family == "IPv4FakeDNS" && ip.Family().IsIPv4()) ||
+							(family == "IPv6FakeDNS" && ip.Family().IsIPv6()) {
+							fakeAddr = ip
+						}
+					}
+					if fakeAddr == nil {
+						t.Fatalf("missing fake IP for %s in %v", family, fakeIPs)
+					}
+					dst443 := net.UDPDestination(fakeAddr, 443)
+					dst8443 := net.UDPDestination(fakeAddr, 8443)
+					unsolicited443 := net.UDPDestination(net.IPAddress(unsolicitedIP), 443)
+					unsolicited8443 := net.UDPDestination(net.IPAddress(unsolicitedIP), 8443)
+
+					app := associate(t, stdnet.JoinHostPort("127.0.0.1", strconv.Itoa(inboundPort)))
+
+					// 1. Send on original port 443 (held at remote proxy).
+					app.send(t, dst443, "hold-443")
+
+					// 2. Send on secondary port 8443; remote replies from 192.0.2.2:8443 FIRST.
+					app.send(t, dst8443, "probe-unsolicited")
+					got8443, gotUnsol8443 := false, false
+					for range 2 {
+						from, payload := app.receive(t)
+						switch {
+						case from == dst8443 && payload == "probe-unsolicited":
+							got8443 = true
+						case from == unsolicited8443 && payload == "unsolicited-other":
+							gotUnsol8443 = true
+						default:
+							t.Fatalf("port 8443 unexpected reply (%v, %q)", from, payload)
+						}
+					}
+					if !got8443 || !gotUnsol8443 {
+						t.Fatalf("port 8443 got8443=%v gotUnsol8443=%v, want both", got8443, gotUnsol8443)
+					}
+
+					// 3. Release genuine port-443 reply from 142.250.1.1:443 -> MUST still restore dst443.
+					release443()
+					from, payload := app.receive(t)
+					if from != dst443 || payload != "hold-443" {
+						t.Fatalf("port 443 first reply = (%v, %q), want (%v, %q)", from, payload, dst443, "hold-443")
+					}
+
+					// 4. Follow-up on port 443 must restore dst443 while unsolicited 443 keeps its real IP.
+					app.send(t, dst443, "probe-unsolicited")
+					got443, gotUnsol443 := false, false
+					for range 2 {
+						from, payload := app.receive(t)
+						switch {
+						case from == dst443 && payload == "probe-unsolicited":
+							got443 = true
+						case from == unsolicited443 && payload == "unsolicited-other":
+							gotUnsol443 = true
+						default:
+							t.Fatalf("port 443 follow-up unexpected reply (%v, %q)", from, payload)
+						}
+					}
+					if !got443 || !gotUnsol443 {
+						t.Fatalf("port 443 follow-up got443=%v gotUnsol443=%v, want both", got443, gotUnsol443)
+					}
+
+					// 5. Follow-up on port 8443 still restores dst8443 from 192.0.2.2.
+					app.send(t, dst8443, "after-443")
+					from, payload = app.receive(t)
+					if from != dst8443 || payload != "after-443" {
+						t.Fatalf("port 8443 follow-up = (%v, %q), want (%v, %q)", from, payload, dst8443, "after-443")
+					}
+				})
+			}
 		})
 	}
 }

@@ -47,6 +47,7 @@ type connEntry struct {
 	first       net.Destination
 	firstFake   bool
 	remoteFirst net.Address
+	remotePorts map[net.Port]net.Address
 	peers       map[net.Destination]struct{}
 	real        map[udpPeer]net.Address
 	fake        map[udpPeer]net.Address
@@ -243,36 +244,77 @@ func (v *Dispatcher) replySource(conn *connEntry, dest, peer net.Destination) ne
 			return peer
 		}
 	}
-	if remoteFirst && (peer.Port == dest.Port || conn.has(net.UDPDestination(dest.Address, peer.Port))) {
-		if conn.remoteFirst != nil {
-			match := peer.Address == conn.remoteFirst
+	if remoteFirst {
+		if peer.Port == dest.Port {
+			if conn.remoteFirst != nil {
+				match := peer.Address == conn.remoteFirst
+				v.RUnlock()
+				if match {
+					peer.Address = dest.Address
+				}
+				return peer
+			}
 			v.RUnlock()
+			v.Lock()
+			// Recheck secondary peer maps under write lock before latching remoteFirst.
+			if orig, ok := conn.fake[p]; ok {
+				v.Unlock()
+				peer.Address = orig
+				return peer
+			}
+			if _, ok := conn.literal[p]; ok || conn.has(peer) {
+				v.Unlock()
+				return peer
+			}
+			if conn.remoteFirst == nil {
+				conn.remoteFirst = peer.Address
+			}
+			match := peer.Address == conn.remoteFirst
+			v.Unlock()
 			if match {
 				peer.Address = dest.Address
 			}
 			return peer
 		}
-		v.RUnlock()
-		v.Lock()
-		// Recheck secondary peer maps under write lock before latching remoteFirst.
-		if orig, ok := conn.fake[p]; ok {
+		if conn.has(net.UDPDestination(dest.Address, peer.Port)) {
+			if portAddr, ok := conn.remotePorts[peer.Port]; ok {
+				match := peer.Address == portAddr
+				v.RUnlock()
+				if match {
+					peer.Address = dest.Address
+				}
+				return peer
+			}
+			v.RUnlock()
+			v.Lock()
+			if orig, ok := conn.fake[p]; ok {
+				v.Unlock()
+				peer.Address = orig
+				return peer
+			}
+			if _, ok := conn.literal[p]; ok || conn.has(peer) {
+				v.Unlock()
+				return peer
+			}
+			if conn.ended {
+				v.Unlock()
+				return peer
+			}
+			if conn.remotePorts == nil {
+				conn.remotePorts = make(map[net.Port]net.Address)
+			}
+			portAddr, ok := conn.remotePorts[peer.Port]
+			if !ok {
+				portAddr = peer.Address
+				conn.remotePorts[peer.Port] = portAddr
+			}
+			match := peer.Address == portAddr
 			v.Unlock()
-			peer.Address = orig
+			if match {
+				peer.Address = dest.Address
+			}
 			return peer
 		}
-		if _, ok := conn.literal[p]; ok || conn.has(peer) {
-			v.Unlock()
-			return peer
-		}
-		if conn.remoteFirst == nil {
-			conn.remoteFirst = peer.Address
-		}
-		match := peer.Address == conn.remoteFirst
-		v.Unlock()
-		if match {
-			peer.Address = dest.Address
-		}
-		return peer
 	}
 	v.RUnlock()
 	return peer
@@ -294,8 +336,13 @@ func (v *Dispatcher) Dispatch(ctx context.Context, destination net.Destination, 
 		payload.Release()
 		return
 	}
-	if translated.IsValid() && (payload.UDP == nil || *payload.UDP != translated) {
+	if translated.IsValid() {
+		// Always give the buffer its own Destination copy so downstream EndpointOverrideReader
+		// mutations cannot race with callers (e.g. SOCKS/Shadowsocks) reading their saved *dest.
 		payload.UDP = &translated
+	} else if payload.UDP != nil {
+		dstCopy := *payload.UDP
+		payload.UDP = &dstCopy
 	}
 	outputStream := conn.link.Writer
 	if outputStream == nil {

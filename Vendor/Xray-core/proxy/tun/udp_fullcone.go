@@ -289,7 +289,8 @@ func (c *udpConn) evict() {
 // keep their own set so they are noted even before the first name resolves and outside the fake-name cap.
 type fakeNames struct {
 	sync.Mutex
-	remoteFirst net.Address               // authoritative remote reply IP latched when FlowRoute.Resolved() is nil
+	remoteFirst net.Address               // authoritative remote reply IP latched on c.dst.Port when FlowRoute.Resolved() is nil
+	remotePorts map[net.Port]net.Address  // secondary port of c.dst.Address -> latched remote reply IP
 	real        map[udpPeer]net.Address   // fake/domain peer -> the address of its name
 	fake        map[udpPeer]net.Address   // that address and the port the app sent to -> the address it sent to
 	literal     map[udpPeer]struct{}      // literal address and port the app last sent to
@@ -387,12 +388,13 @@ func (c *udpConn) loadNames() *fakeNames {
 		return names
 	}
 	c.names.CompareAndSwap(nil, &fakeNames{
-		real:    make(map[udpPeer]net.Address),
-		fake:    make(map[udpPeer]net.Address),
-		literal: make(map[udpPeer]struct{}),
-		alike:   make(map[udpPeer]bool),
-		waiting: make(map[udpPeer][]*buf.Buffer),
-		peers:   make(map[udpPeer]struct{}),
+		remotePorts: make(map[net.Port]net.Address),
+		real:        make(map[udpPeer]net.Address),
+		fake:        make(map[udpPeer]net.Address),
+		literal:     make(map[udpPeer]struct{}),
+		alike:       make(map[udpPeer]bool),
+		waiting:     make(map[udpPeer][]*buf.Buffer),
+		peers:       make(map[udpPeer]struct{}),
 	})
 	return c.names.Load()
 }
@@ -646,14 +648,30 @@ func (c *udpConn) appPeer(peer net.Destination) net.Destination {
 				}
 			}
 		}
-		if remoteFirst && (peer.Port == c.dst.Port || names.alike[udpPeer{c.dst.Address, peer.Port}]) {
-			if names.remoteFirst == nil {
-				names.remoteFirst = peer.Address
+		if remoteFirst {
+			if peer.Port == c.dst.Port {
+				if names.remoteFirst == nil {
+					names.remoteFirst = peer.Address
+				}
+				if peer.Address == names.remoteFirst {
+					peer.Address = c.dst.Address
+				}
+				return peer
 			}
-			if peer.Address == names.remoteFirst {
-				peer.Address = c.dst.Address
+			if names.alike[udpPeer{c.dst.Address, peer.Port}] {
+				if names.remotePorts == nil {
+					names.remotePorts = make(map[net.Port]net.Address)
+				}
+				portAddr, ok := names.remotePorts[peer.Port]
+				if !ok {
+					portAddr = peer.Address
+					names.remotePorts[peer.Port] = portAddr
+				}
+				if peer.Address == portAddr {
+					peer.Address = c.dst.Address
+				}
+				return peer
 			}
-			return peer
 		}
 	}
 	if atFirst {

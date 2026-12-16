@@ -152,6 +152,33 @@ func (c *connEntry) authoritativeFirst() net.Address {
 	return nil
 }
 
+// authoritativeFirstForPort returns the authoritative IP of c.first on the specified port:
+// FlowRoute.Resolved() across all ports when present, c.remoteFirst on c.first.Port, or
+// c.remotePorts[port] on secondary ports, or nil while unknown. Caller holds v.Lock() or v.RLock().
+func (c *connEntry) authoritativeFirstForPort(port net.Port) net.Address {
+	if !c.isFirstNamed() {
+		if c.first.Address != nil && c.first.Address.Family().IsIP() {
+			return c.first.Address
+		}
+		return nil
+	}
+	if c.route != nil {
+		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
+			return resolved
+		}
+	}
+	if port == c.first.Port {
+		if c.remoteFirst != nil && c.remoteFirst.Family().IsIP() {
+			return c.remoteFirst
+		}
+		return nil
+	}
+	if portAddr := c.remotePorts[port]; portAddr != nil && portAddr.Family().IsIP() {
+		return portAddr
+	}
+	return nil
+}
+
 // addressFamily returns the authoritative IP family of the link when known, or AddressFamilyDomain
 // when the link started with a named destination whose authoritative outbound IP is not yet known.
 // Caller holds v.Lock() or v.RLock().
@@ -231,7 +258,7 @@ func (c *connEntry) noteLiteralLocked(peer net.Destination) {
 // (FlowRoute.Resolved() or latched remoteFirst), never speculative local DNS. Caller holds v.Lock().
 func (c *connEntry) conflictsWithLocked(peer net.Destination, real net.Address, isNamed bool) bool {
 	firstIsNamed := c.isFirstNamed()
-	firstAddr := c.authoritativeFirst()
+	firstAddr := c.authoritativeFirstForPort(peer.Port)
 	if isNamed {
 		if peer.Address == c.first.Address {
 			if firstAddr != nil {
@@ -325,6 +352,7 @@ func kept(head *connEntry) *connEntry {
 			link.real = nil
 			link.fake = nil
 			link.literal = nil
+			link.remotePorts = nil
 			continue
 		}
 		live = append(live, link)
@@ -346,6 +374,7 @@ func kept(head *connEntry) *connEntry {
 		victim.real = nil
 		victim.fake = nil
 		victim.literal = nil
+		victim.remotePorts = nil
 		victim.Close()
 	}
 	if len(live) == 0 {

@@ -96,6 +96,37 @@ func (c *udpConn) authoritativeFirstLocked(names *fakeNames) net.Address {
 	return nil
 }
 
+// authoritativeFirstForPortLocked returns the authoritative IP of the flow's first named
+// destination on the specified port: FlowRoute.Resolved() across all ports when present,
+// names.remoteFirst on c.dst.Port, or names.remotePorts[port] on secondary ports, or nil while
+// unknown. Caller holds names.Lock().
+func (c *udpConn) authoritativeFirstForPortLocked(names *fakeNames, port net.Port) net.Address {
+	if !c.isFirstNamed() {
+		if c.dst.Address != nil && c.dst.Address.Family().IsIP() {
+			return c.dst.Address
+		}
+		return nil
+	}
+	if c.route != nil {
+		if resolved := c.route.Resolved(); resolved != nil && resolved.Family().IsIP() {
+			return resolved
+		}
+	}
+	if names == nil {
+		return nil
+	}
+	if port == c.dst.Port {
+		if names.remoteFirst != nil && names.remoteFirst.Family().IsIP() {
+			return names.remoteFirst
+		}
+		return nil
+	}
+	if portAddr := names.remotePorts[port]; portAddr != nil && portAddr.Family().IsIP() {
+		return portAddr
+	}
+	return nil
+}
+
 // addressFamily returns the authoritative IP family of the flow when known, or AddressFamilyDomain
 // when the flow started with a named destination whose authoritative outbound IP is not yet known.
 func (c *udpConn) addressFamily() net.AddressFamily {
@@ -277,7 +308,7 @@ func (c *udpConn) peersFull() bool {
 // (FlowRoute.Resolved() or latched remoteFirst), never speculative local DNS. Caller holds names.Lock().
 func (c *udpConn) conflictsWithLocked(names *fakeNames, dst net.Destination, real net.Address, isNamed bool) bool {
 	firstIsNamed := c.isFirstNamed()
-	firstAddr := c.authoritativeFirstLocked(names)
+	firstAddr := c.authoritativeFirstForPortLocked(names, dst.Port)
 	if isNamed {
 		if dst.Address == c.dst.Address {
 			if firstAddr != nil {
