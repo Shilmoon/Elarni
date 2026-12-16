@@ -155,6 +155,11 @@ func (d *Domain) Show() string {
 	return fmt.Sprint(d.name, d.cap)
 }
 
+// Capacity is the payload a question carries, without the name a log must not show (Elarni).
+func (d *Domain) Capacity() int {
+	return d.cap
+}
+
 func (d *Domain) IsDomain(name dnsmessage.Name) bool {
 	if d.name.Length >= name.Length {
 		return false

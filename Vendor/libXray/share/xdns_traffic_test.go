@@ -263,67 +263,67 @@ func xdnsQuestion(domain string) func([]byte) bool {
 
 // TestXDNSCarriesVerifiedTraffic is the functional baseline: application TCP and
 // UDP cross VLESS, verified TLS, mKCP and XDNS to a direct authority intact. The
-// VLESS address is logical: a loopback socket that must receive nothing.
+// VLESS address is logical: no socket is opened toward it and it receives nothing.
 func TestXDNSCarriesVerifiedTraffic(t *testing.T) {
-	f := newXDNSFixture(t)
-	authority := trafficPort(t)
-	f.startServer("127.0.0.1", authority, true)
-	nominal, nominalReceived := countingUDP(t, anyDatagram)
-	host, rawPort, _ := net.SplitHostPort(nominal)
-	nominalPort, _ := strconv.Atoi(rawPort)
-	resolver := net.JoinHostPort("127.0.0.1", strconv.Itoa(authority))
-	dialed := recordUDPDials(t)
+	for _, family := range []string{"127.0.0.1", "::1"} {
+		t.Run(family, func(t *testing.T) {
+			f := newXDNSFixture(t)
+			authority := trafficPort(t, family)
+			f.startServer(family, authority, true)
+			nominal, nominalReceived := countingUDP(t, anyDatagram)
+			host, rawPort, _ := net.SplitHostPort(nominal)
+			nominalPort, _ := strconv.Atoi(rawPort)
+			resolver := net.JoinHostPort(family, strconv.Itoa(authority))
+			dialed := recordUDPDials(t)
 
-	client, _ := startTrafficCore(t, f.profile(xdnsClient{address: host, port: nominalPort, id: xdnsFixtureID,
-		serverName: xdnsFixtureName, resolvers: []string{"udp://" + resolver}}))
-	requireEcho(t, client, f.tcpEcho, 8192)
-	requireEcho(t, client, f.udpEcho, 768)
+			client, _ := startTrafficCore(t, f.profile(xdnsClient{address: host, port: nominalPort, id: xdnsFixtureID,
+				serverName: xdnsFixtureName, resolvers: []string{"udp://" + resolver}}))
+			requireEcho(t, client, f.tcpEcho, 8192)
+			requireEcho(t, client, f.udpEcho, 768)
 
-	if n := nominalReceived.Load(); n != 0 {
-		t.Errorf("the logical VLESS address received %d datagrams", n)
-	}
-	inventory := dialed()
-	resolverDials, nominalDials := 0, 0
-	for _, address := range inventory {
-		switch address {
-		case resolver:
-			resolverDials++
-		case nominal:
-			nominalDials++
-		}
-	}
-	if resolverDials == 0 {
-		t.Errorf("no UDP socket went through the socket controller to the resolver: %v", inventory)
-	}
-	// The authority's outbound reaches the echoes only.
-	other, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
-	var otherAccepted atomic.Int32
-	go func() {
-		for {
-			peer, err := other.Accept()
-			if err != nil {
-				return
+			if n := nominalReceived.Load(); n != 0 {
+				t.Errorf("the logical VLESS address received %d datagrams", n)
 			}
-			otherAccepted.Add(1)
-			peer.Close()
-		}
-	}()
-	// By address and by name.
-	byName := xnet.DestinationFromAddr(other.Addr())
-	byName.Address = xnet.DomainAddress("localhost")
-	for _, target := range []xnet.Destination{xnet.DestinationFromAddr(other.Addr()), byName} {
-		if _, reply, err := xdnsExchange(t, client, target, 16, 3*time.Second); err == nil || len(reply) > 0 || otherAccepted.Load() > 0 {
-			t.Errorf("%v was reached: %d bytes, %d connections (%v)", target, len(reply), otherAccepted.Load(), err)
-		}
+			inventory := dialed()
+			resolverDials, nominalDials := 0, 0
+			for _, address := range inventory {
+				switch address {
+				case resolver:
+					resolverDials++
+				case nominal:
+					nominalDials++
+				}
+			}
+			if resolverDials == 0 || nominalDials > 0 {
+				t.Errorf("UDP sockets through the socket controller: %d to the resolver, %d to the logical address: %v", resolverDials, nominalDials, inventory)
+			}
+			// The authority's outbound reaches the echoes only.
+			other, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			var otherAccepted atomic.Int32
+			go func() {
+				for {
+					peer, err := other.Accept()
+					if err != nil {
+						return
+					}
+					otherAccepted.Add(1)
+					peer.Close()
+				}
+			}()
+			// By address and by name.
+			byName := xnet.DestinationFromAddr(other.Addr())
+			byName.Address = xnet.DomainAddress("localhost")
+			for _, target := range []xnet.Destination{xnet.DestinationFromAddr(other.Addr()), byName} {
+				if _, reply, err := xdnsExchange(t, client, target, 16, 3*time.Second); err == nil || len(reply) > 0 || otherAccepted.Load() > 0 {
+					t.Errorf("%v was reached: %d bytes, %d connections (%v)", target, len(reply), otherAccepted.Load(), err)
+				}
+			}
+		})
 	}
-
-	// Evidence for the ownership fix (plan PR 02): stock FinalMask also opens a
-	// UDP socket toward the logical address, which XDNS never uses or closes.
-	t.Logf("UDP sockets through the controller: %d to the resolver, %d to the logical address", resolverDials, nominalDials)
 }
 
 // TestXDNSOrdinaryMKCPControl carries the same exchange over mKCP without the

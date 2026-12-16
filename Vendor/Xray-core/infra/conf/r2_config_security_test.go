@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/infra/conf/cfgcommon/duration"
 )
 
@@ -309,6 +312,30 @@ func TestR2SendThroughRejectsIPv4MappedIPv6CIDR(t *testing.T) {
 		}
 		if _, err := ob.Build(); err != nil {
 			t.Fatalf("expected valid sendThrough CIDR %q to succeed, got %v", ok, err)
+		}
+	}
+}
+
+// The tunnel suffix tells an observer of the logs which DNS tunnel a client uses.
+func TestXDNSBuildLogsNoTunnelSuffix(t *testing.T) {
+	var access sync.Mutex
+	var logged []string
+	log.SetTap(func(m log.Message) {
+		access.Lock()
+		defer access.Unlock()
+		logged = append(logged, m.String())
+	}, func() log.Severity { return log.Severity_Debug })
+	t.Cleanup(func() { log.SetTap(nil, nil) })
+	config := XDNS{Domains: []XDNSDomain{{Names: []string{"suffix-canary.example"}, Types: []int32{16}, Edns0: 1232}},
+		Resolvers: []XDNSResolver{{Addrs: []string{"udp://192.0.2.53:53"}}}}
+	if _, err := config.Build(); err != nil {
+		t.Fatal(err)
+	}
+	access.Lock()
+	defer access.Unlock()
+	for _, line := range logged {
+		if strings.Contains(line, "suffix-canary") {
+			t.Errorf("logged the tunnel suffix: %q", line)
 		}
 	}
 }

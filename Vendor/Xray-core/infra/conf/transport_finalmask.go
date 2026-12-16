@@ -901,7 +901,7 @@ func (c *XDNS) Build() (proto.Message, error) {
 			if err != nil {
 				return nil, err
 			}
-			errors.LogInfo(context.Background(), domain.Show())
+			errors.LogInfo(context.Background(), "xdns question capacity ", domain.Capacity())
 			domains = append(domains, &xdns.DomainProto{
 				Name:       c.Domains[i].Names[j],
 				LenLimit:   c.Domains[i].LenLimit,
