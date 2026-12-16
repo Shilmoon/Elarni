@@ -2434,14 +2434,12 @@ func trySendErr(ch chan error, err error) {
 	}
 }
 
+// clockTimeoutContext enforces timeout cancellation via an injected non-real ProbeClock
+// without overriding Deadline() with a synthetic virtual timestamp (which net.Dialer and
+// net/http would compare against real OS wall-clock time.Now()).
 type clockTimeoutContext struct {
 	context.Context
-	deadline time.Time
 	timedOut *atomic.Bool
-}
-
-func (c clockTimeoutContext) Deadline() (time.Time, bool) {
-	return c.deadline, true
 }
 
 func (c clockTimeoutContext) Err() error {
@@ -2458,7 +2456,6 @@ func withClockTimeout(parent context.Context, clock ProbeClock, d time.Duration,
 	if _, isReal := clock.(realProbeClock); isReal {
 		return context.WithTimeoutCause(parent, d, cause)
 	}
-	deadline := clock.Now().Add(d)
 	ctx, cancel := context.WithCancelCause(parent)
 	timedOut := &atomic.Bool{}
 	timer := clock.NewTimer(d)
@@ -2476,7 +2473,7 @@ func withClockTimeout(parent context.Context, clock ProbeClock, d time.Duration,
 		}
 	}()
 	var once sync.Once
-	wrapped := clockTimeoutContext{Context: ctx, deadline: deadline, timedOut: timedOut}
+	wrapped := clockTimeoutContext{Context: ctx, timedOut: timedOut}
 	return wrapped, func() {
 		once.Do(func() {
 			cancel(context.Canceled)

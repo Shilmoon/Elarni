@@ -718,6 +718,9 @@ func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, exp
 	if corePolicyFallback != nil {
 		corePolicyFallback.onReloadLocked(nextSession, postSnap, manager)
 	}
+	if corePolicyLatency != nil {
+		corePolicyLatency.onReloadLocked(nextSession, postSnap, manager)
+	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
 	if perAppRulesChanged(running, configJSON) {

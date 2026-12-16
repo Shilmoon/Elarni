@@ -684,6 +684,14 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 			return encodeInvokeNoDataResponse(err)
 		}
 	}
+	if request.PolicyLatency != nil {
+		if !hasPolicyManifest {
+			return encodeInvokeNoDataResponse(fmt.Errorf("%w: policyLatency requires policyManifest", xray.ErrPolicyInvalid))
+		}
+		if err := xray.ValidatePolicyLatencySpec(*request.PolicyLatency); err != nil {
+			return encodeInvokeNoDataResponse(err)
+		}
+	}
 	if hasPolicyManifest {
 		err = xray.RunXrayFromJSONWithPolicy(request.ConfigJSON, request.PolicyManifest)
 	} else {
@@ -703,6 +711,32 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 			if refused := xray.StartPolicyFallback(derived); refused != nil {
 				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 					Content: "Ordered policy fallback could not start: " + refused.Error()})
+			}
+		}
+	}
+	if err == nil && hasPolicyManifest && xray.ActivePolicyHasStrategy(xray.PolicyStrategyURLTest) {
+		if request.PolicyLatency != nil {
+			if ltErr := xray.StartPolicyLatency(*request.PolicyLatency); ltErr != nil {
+				_ = xray.StopXray()
+				return encodeInvokeNoDataResponse(ltErr)
+			}
+		} else if request.PolicyFallback != nil && len(request.PolicyFallback.Targets) > 0 {
+			derived := xray.PolicyLatencySpec{
+				Targets:   request.PolicyFallback.Targets,
+				Transfers: request.PolicyFallback.Transfers,
+			}
+			if refused := xray.StartPolicyLatency(derived); refused != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "Latency policy selection could not start: " + refused.Error()})
+			}
+		} else if request.Failover != nil && len(request.Failover.Targets) > 0 {
+			derived := xray.PolicyLatencySpec{
+				Targets:   request.Failover.Targets,
+				Transfers: request.Failover.Transfers,
+			}
+			if refused := xray.StartPolicyLatency(derived); refused != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "Latency policy selection could not start: " + refused.Error()})
 			}
 		}
 	}
@@ -1091,6 +1125,7 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 		configSpan         []byte
 		failoverSpan       []byte
 		policyFallbackSpan []byte
+		policyLatencySpan  []byte
 	)
 	err := scanStrictJSONObject(trimmed, "runXrayFromJson", errInvalidRunXrayPayload,
 		errTrailingRunXrayPayload,
@@ -1142,6 +1177,16 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 				}
 				policyFallbackSpan = trimmed[valStart:valEnd]
 				return valEnd, nil
+			case "policyLatency":
+				if trimmed[pos] != '{' {
+					return pos, fmt.Errorf("%w: policyLatency must be a JSON object", xray.ErrPolicyInvalid)
+				}
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				policyLatencySpan = trimmed[valStart:valEnd]
+				return valEnd, nil
 			case "memoryLimitMB", "logLevel", "streamMetrics", "recordDiagnostics", "assetRevision", "reuseSession":
 				// Wrapper options consumed by cmd/elarni-core before forwarding to InvokeRequest.
 				_, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
@@ -1169,20 +1214,27 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 		request.Failover = &spec
 	}
 	if len(policyFallbackSpan) > 0 {
-		spec, err := decodePolicyFallbackSpec(policyFallbackSpan)
+		targets, transfers, err := decodePolicyProbeSpec(policyFallbackSpan, "policyFallback")
 		if err != nil {
 			return request, false, err
 		}
-		request.PolicyFallback = &spec
+		request.PolicyFallback = &xray.PolicyFallbackSpec{Targets: targets, Transfers: transfers}
+	}
+	if len(policyLatencySpan) > 0 {
+		targets, transfers, err := decodePolicyProbeSpec(policyLatencySpan, "policyLatency")
+		if err != nil {
+			return request, false, err
+		}
+		request.PolicyLatency = &xray.PolicyLatencySpec{Targets: targets, Transfers: transfers}
 	}
 	return request, hasPolicyManifest, nil
 }
 
-func decodePolicyFallbackSpec(raw []byte) (xray.PolicyFallbackSpec, error) {
-	var spec xray.PolicyFallbackSpec
+func decodePolicyProbeSpec(raw []byte, label string) ([]xray.FailoverTarget, []xray.FailoverTarget, error) {
+	var targets, transfers []xray.FailoverTarget
 	trimmed := bytes.TrimSpace(raw)
-	invalidErr := fmt.Errorf("%w: invalid policyFallback", xray.ErrPolicyInvalid)
-	trailingErr := fmt.Errorf("%w: unexpected trailing token in policyFallback", xray.ErrPolicyInvalid)
+	invalidErr := fmt.Errorf("%w: invalid %s", xray.ErrPolicyInvalid, label)
+	trailingErr := fmt.Errorf("%w: unexpected trailing token in %s", xray.ErrPolicyInvalid, label)
 	decodeTargets := func(arr []byte) ([]xray.FailoverTarget, error) {
 		var elems []json.RawMessage
 		if err := json.Unmarshal(arr, &elems); err != nil {
@@ -1193,9 +1245,9 @@ func decodePolicyFallbackSpec(raw []byte) (xray.PolicyFallbackSpec, error) {
 			var target xray.FailoverTarget
 			var hasURL bool
 			elemTrimmed := bytes.TrimSpace(elem)
-			if err := scanStrictJSONObject(elemTrimmed, "policyFallback target", invalidErr, trailingErr, func(key string, pos int) (int, error) {
+			if err := scanStrictJSONObject(elemTrimmed, label+" target", invalidErr, trailingErr, func(key string, pos int) (int, error) {
 				if key != "url" {
-					return pos, fmt.Errorf("%w: unknown policyFallback target field", xray.ErrPolicyInvalid)
+					return pos, fmt.Errorf("%w: unknown %s target field", xray.ErrPolicyInvalid, label)
 				}
 				valStart, valEnd, _, err := scanJSONValueSpan(elemTrimmed, pos, 0)
 				if err != nil || valStart >= valEnd || elemTrimmed[valStart] != '"' {
@@ -1216,7 +1268,7 @@ func decodePolicyFallbackSpec(raw []byte) (xray.PolicyFallbackSpec, error) {
 		}
 		return out, nil
 	}
-	err := scanStrictJSONObject(trimmed, "policyFallback", invalidErr, trailingErr, func(key string, pos int) (int, error) {
+	err := scanStrictJSONObject(trimmed, label, invalidErr, trailingErr, func(key string, pos int) (int, error) {
 		switch key {
 		case "targets", "transfers":
 			if trimmed[pos] != '[' {
@@ -1231,19 +1283,19 @@ func decodePolicyFallbackSpec(raw []byte) (xray.PolicyFallbackSpec, error) {
 				return pos, err
 			}
 			if key == "targets" {
-				spec.Targets = parsed
+				targets = parsed
 			} else {
-				spec.Transfers = parsed
+				transfers = parsed
 			}
 			return valEnd, nil
 		default:
-			return pos, fmt.Errorf("%w: unknown policyFallback field", xray.ErrPolicyInvalid)
+			return pos, fmt.Errorf("%w: unknown %s field", xray.ErrPolicyInvalid, label)
 		}
 	})
 	if err != nil {
-		return spec, err
+		return nil, nil, err
 	}
-	return spec, nil
+	return targets, transfers, nil
 }
 
 func skipJSONWS(src []byte, pos int) int {

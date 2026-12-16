@@ -181,6 +181,9 @@ type RunXrayFromJSONRequest struct {
 	// PolicyFallback configures probe targets and optional 96,000-byte transfer URLs for
 	// installed PolicyStrategyFallback groups (xray/policy_fallback.go).
 	PolicyFallback *xray.PolicyFallbackSpec `json:"policyFallback,omitempty"`
+	// PolicyLatency configures probe targets and optional 96,000-byte transfer URLs for
+	// installed PolicyStrategyURLTest groups (xray/policy_latency.go).
+	PolicyLatency *xray.PolicyLatencySpec `json:"policyLatency,omitempty"`
 }
 
 // ReloadRoutingWithPolicyRequest carries a compiled config, its paired PolicyManifest, and the

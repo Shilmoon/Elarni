@@ -514,3 +514,55 @@ func TestPolicyFallbackLeavesSelectAndURLTestUntouched(t *testing.T) {
 		t.Fatalf("unexpectedly enabled unimplemented capabilities: %+v", caps)
 	}
 }
+
+func TestPolicyLatencyLeavesSelectAndFallbackUntouched(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+	cfg, manifest := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	// Strategy enforcement on CheckPolicyLatencyGroup: select and fallback are rejected.
+	if err := CheckPolicyLatencyGroup(0); !errors.Is(err, ErrPolicyStrategyUnsupported) {
+		t.Fatalf("CheckPolicyLatencyGroup(select) = %v, want ErrPolicyStrategyUnsupported", err)
+	}
+	if err := CheckPolicyLatencyGroup(2); !errors.Is(err, ErrPolicyStrategyUnsupported) {
+		t.Fatalf("CheckPolicyLatencyGroup(fallback) = %v, want ErrPolicyStrategyUnsupported", err)
+	}
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 18, 10, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	if err := startPolicyLatency(
+		PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/"}}},
+		testLatencyTimings(clock, sched),
+	); err != nil {
+		t.Fatalf("startPolicyLatency failed: %v", err)
+	}
+
+	// Only group 3 (url-test) transitions to ready on its prepared member 0; select (0, 1, 4)
+	// and fallback (2) keep exact initial generations and selections.
+	snap := waitPolicyGroupState(t, 3*time.Second, 3, "url-test group 3 ready", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+	if snap.Groups[0].Generation != initial.Groups[0].Generation || *snap.Groups[0].Active != 0 {
+		t.Fatalf("select group 0 mutated: %+v", snap.Groups[0])
+	}
+	if snap.Groups[1].Generation != initial.Groups[1].Generation || snap.Groups[1].State != PolicyGroupStateBlocked {
+		t.Fatalf("unselected select group 1 mutated: %+v", snap.Groups[1])
+	}
+	if snap.Groups[2].Generation != initial.Groups[2].Generation || snap.Groups[2].State != PolicyGroupStateBlocked || snap.Groups[2].Active != nil {
+		t.Fatalf("fallback group 2 mutated: %+v", snap.Groups[2])
+	}
+	if snap.Groups[4].Generation != initial.Groups[4].Generation || snap.Groups[4].Reason != "empty_group" {
+		t.Fatalf("empty group 4 mutated: %+v", snap.Groups[4])
+	}
+	if exitA.hits.Load() != 0 || freedomTrap.accepted.Load() != 0 {
+		t.Fatalf("unrelated exits received unexpected hits: exitA=%d freedom=%d", exitA.hits.Load(), freedomTrap.accepted.Load())
+	}
+	if caps := CurrentPolicyCapabilities(); caps.DNS != 0 || caps.ClashGroupImport != 0 {
+		t.Fatalf("unexpectedly enabled unimplemented capabilities: %+v", caps)
+	}
+}

@@ -1294,3 +1294,198 @@ func TestInvokeRunXrayFromJSONActivatesPolicyFallback(t *testing.T) {
 		}
 	}
 }
+
+func startInvokeDelayedCONNECTResponder(t *testing.T, delay time.Duration) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				n, err := c.Read(buf)
+				if err != nil || n == 0 {
+					return
+				}
+				if strings.HasPrefix(string(buf[:n]), "CONNECT ") {
+					_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+					n, err = c.Read(buf)
+					if err != nil || n == 0 {
+						return
+					}
+					if delay > 0 {
+						time.Sleep(delay)
+					}
+					_, _ = c.Write([]byte("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func makeInvokeURLTestFixture(t *testing.T, portA, portB, portPrimary, portBackup int) (string, json.RawMessage) {
+	t.Helper()
+	cfg := map[string]any{
+		"log":          map[string]any{"loglevel": "none"},
+		"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+		"outbounds": []any{
+			map[string]any{"tag": "primary-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portPrimary}},
+			map[string]any{"tag": "backup-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portBackup}},
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+			map[string]any{"tag": "elarni-policy-ut-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portA}},
+			map[string]any{"tag": "elarni-policy-ut-b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portB}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers": []any{
+				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary-fo", "elarni-exact:backup-fo"}},
+				map[string]any{"tag": "elarni-policy-ut", "selector": []string{"elarni-exact:elarni-policy-block"}},
+			},
+			"rules": []any{
+				map[string]any{"type": "field", "ruleTag": "elarni-rule-ut", "domain": []string{"full:latency.test"}, "balancerTag": "elarni-policy-ut"},
+				map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
+			},
+		},
+	}
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(cfgBytes)
+	manifest := map[string]any{
+		"version":              1,
+		"revision":             1,
+		"configDigest":         hex.EncodeToString(sum[:]),
+		"blockTag":             "elarni-policy-block",
+		"requiresDefaultProxy": true,
+		"groups": []any{
+			map[string]any{
+				"slot": 0, "balancer": "elarni-policy-ut", "strategy": "url-test",
+				"members": []any{
+					map[string]any{"slot": 0, "tag": "elarni-policy-ut-a", "prepared": true},
+					map[string]any{"slot": 1, "tag": "elarni-policy-ut-b", "prepared": true},
+				},
+			},
+		},
+		"rules": []any{
+			map[string]any{"slot": 0, "tags": []string{"elarni-rule-ut"}, "group": 0},
+		},
+		"owners": []any{
+			map[string]any{"tag": "elarni-policy-ut-a", "group": 0, "member": 0},
+			map[string]any{"tag": "elarni-policy-ut-b", "group": 0, "member": 1},
+		},
+	}
+	manifestBytes, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(cfgBytes), manifestBytes
+}
+
+func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	// Slot 0 is deliberately slower (80 ms) than slot 1 (0 ms) so url-test MUST pick slot 1!
+	portSlowA := startInvokeDelayedCONNECTResponder(t, 80*time.Millisecond)
+	portFastB := startInvokeCONNECTResponder(t)
+	portPrimary := startInvokeCONNECTResponder(t)
+	portBackup := startInvokeCONNECTResponder(t)
+	cfg, manifest := makeInvokeURLTestFixture(t, portSlowA, portFastB, portPrimary, portBackup)
+
+	// 1. Explicit policyLatency activates url-test automatically and picks faster slot 1.
+	startResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     cfg,
+		"policyManifest": manifest,
+		"policyLatency": map[string]any{
+			"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}},
+		},
+	})
+	if !startResp.Success {
+		t.Fatalf("runXrayFromJson with explicit policyLatency failed: %+v", startResp)
+	}
+	waitInvokePolicyGroupReady(t, 0, 1)
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. PolicyFallback-derived targets activate url-test automatically when policyLatency is omitted.
+	fbDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     cfg,
+		"policyManifest": manifest,
+		"policyFallback": map[string]any{
+			"targets": []any{map[string]any{"url": "http://probe.test/generate_204"}},
+		},
+	})
+	if !fbDerivedResp.Success {
+		t.Fatalf("runXrayFromJson with policyFallback-derived latency failed: %+v", fbDerivedResp)
+	}
+	waitInvokePolicyGroupReady(t, 0, 1)
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Failover-derived targets activate url-test automatically when both policyLatency and policyFallback are omitted.
+	foDerivedResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     cfg,
+		"policyManifest": manifest,
+		"failover": map[string]any{
+			"balancer": "elarni-failover",
+			"members":  []string{"primary-fo", "backup-fo"},
+			"targets":  []any{map[string]any{"url": "http://probe.test/generate_204"}},
+		},
+	})
+	if !foDerivedResp.Success {
+		t.Fatalf("runXrayFromJson with failover-derived latency failed: %+v", foDerivedResp)
+	}
+	waitInvokePolicyGroupReady(t, 0, 1)
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Without probe targets, url-test stays safely blocked on blackhole (PR 13/14 invariant).
+	noProbeResp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON":     cfg,
+		"policyManifest": manifest,
+	})
+	if !noProbeResp.Success {
+		t.Fatalf("runXrayFromJson without probe targets failed: %+v", noProbeResp)
+	}
+	readResp, readData := invokePolicyCall(t, "readPolicyGroups", map[string]any{})
+	var snap xray.PolicyGroupsSnapshot
+	if !readResp.Success || json.Unmarshal(readData, &snap) != nil {
+		t.Fatalf("readPolicyGroups failed: %+v", readResp)
+	}
+	if snap.Groups[0].State != xray.PolicyGroupStateBlocked || snap.Groups[0].Active != nil || snap.Groups[0].Reason != "unselected" {
+		t.Fatalf("url-test without probe targets = %+v, want blocked/unselected", snap.Groups[0])
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Invalid explicit policyLatency specs fail cleanly before starting the core (zero leaked core).
+	badPayloads := map[string]string{
+		"empty targets": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[]}}}`, cfg, manifest),
+		"bad url":       fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"ftp://bad.test"}]}}}`, cfg, manifest),
+		"unknown field": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":{"targets":[{"url":"http://probe.test/204"}],"extra":1}}}`, cfg, manifest),
+		"explicit null": fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyManifest":%s,"policyLatency":null}}`, cfg, manifest),
+		"no manifest":   fmt.Sprintf(`{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":%q,"policyLatency":{"targets":[{"url":"http://probe.test/204"}]}}}`, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom"}]}`),
+	}
+	for name, raw := range badPayloads {
+		resp, _ := invokePolicyCallRaw(t, raw)
+		if resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+			t.Fatalf("invalid policyLatency (%s) = %+v, want policy_invalid", name, resp)
+		}
+		if xray.GetXrayState() || xray.ActivePolicySession() != nil {
+			t.Fatalf("invalid policyLatency (%s) leaked running core/session", name)
+		}
+	}
+}

@@ -1868,6 +1868,11 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 	return snapshot, nil
 }
 
+type (
+	policyGroupOverlay  = policyFallbackGroupOverlay
+	policyMemberOverlay = policyFallbackMemberOverlay
+)
+
 func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.PolicyPinned, manager outbound.Manager) (PolicyGroupsSnapshot, error) {
 	if session == nil || snap == nil || !snap.HasPolicies() || manager == nil {
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: no active policy session", ErrPolicySessionChanged)
@@ -1875,6 +1880,10 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 	var fallback *policyFallbackController
 	if corePolicyFallback != nil && corePolicyFallback.sessionID == session.sessionID {
 		fallback = corePolicyFallback
+	}
+	var latency *policyLatencyController
+	if corePolicyLatency != nil && corePolicyLatency.sessionID == session.sessionID {
+		latency = corePolicyLatency
 	}
 	groups := make([]PolicyGroupStatus, len(session.manifest.Groups))
 	for i, g := range session.manifest.Groups {
@@ -1898,11 +1907,14 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 			}
 		}
 		var (
-			overlay    policyFallbackGroupOverlay
+			overlay    policyGroupOverlay
 			hasOverlay bool
 		)
-		if g.Strategy == PolicyStrategyFallback && fallback != nil {
+		switch {
+		case g.Strategy == PolicyStrategyFallback && fallback != nil:
 			overlay, hasOverlay = fallback.overlayForGroup(g.Slot)
+		case g.Strategy == PolicyStrategyURLTest && latency != nil:
+			overlay, hasOverlay = latency.overlayForGroup(g.Slot)
 		}
 		members := make([]PolicyMemberStatus, len(g.Members))
 		for j, m := range g.Members {

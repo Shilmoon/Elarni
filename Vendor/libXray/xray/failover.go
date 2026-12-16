@@ -446,6 +446,7 @@ func FailoverNetworkChanged() {
 	coreServerMu.Lock()
 	f := coreFailover
 	fb := corePolicyFallback
+	lt := corePolicyLatency
 	sched := coreProbeScheduler
 	coreServerMu.Unlock()
 	if f != nil {
@@ -459,6 +460,9 @@ func FailoverNetworkChanged() {
 	}
 	if fb != nil {
 		fb.notifyNetworkChanged(sched)
+	}
+	if lt != nil {
+		lt.notifyNetworkChanged(sched)
 	}
 }
 
