@@ -104,6 +104,16 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         data.put("settings", value)
         return true
     }
+    /** Clears a previously accepted legacy updateFeedURL (e.g. port 65536 or >2048 UTF-8 bytes within 2048 code units)
+     *  before [validate] so upgrades never lock the user out of connecting or editing settings. */
+    fun migrateUpdateFeed(): Boolean {
+        val value = data.optJSONObject("settings") ?: return false
+        val feed = value.string("updateFeedURL")
+        if (feed.isEmpty() || UpdateCheck.isHttps(feed) || !UpdateCheck.isLegacyPersistedFeed(feed)) return false
+        value.put("updateFeedURL", "")
+        data.put("settings", value)
+        return true
+    }
     /** Allowing other apps makes the key their broadcasts carry, once: turning it off and on keeps the apps working. */
     fun ensureControlKey(): Boolean {
         if (!settings.optBoolean("allowExternalControl") || data.string("externalControlKey").isNotEmpty()) return false

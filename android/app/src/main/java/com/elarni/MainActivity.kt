@@ -418,7 +418,7 @@ class MainActivity : ComponentActivity() {
     fun openURL(url: String, telegram: Boolean = false) {
         try {
             // A link that only opens, a provider's support page say, may have a fragment (D-9c).
-            if (Catalog.safeURL(url, fragment = true) == null && !(telegram && url.startsWith("tg://proxy?"))) throw AppFailure("invalid_target")
+            if (!UpdateCheck.canOpenBrowserUrl(url, telegram = telegram)) throw AppFailure("invalid_target")
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (_: Exception) { repository.report(AppFailure("link_unavailable")) }
     }

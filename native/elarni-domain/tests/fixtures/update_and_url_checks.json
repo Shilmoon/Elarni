@@ -1,0 +1,115 @@
+{
+  "about": "Shared update check policy, timing/retry/held-version schedule cases, and operation-scoped URL validation corpus across Go, Dart, Android JVM, and macOS Swift.",
+  "policy": {
+    "checkIntervalSeconds": 86400,
+    "retryIntervalSeconds": 3600,
+    "downloadRetrySeconds": 3600,
+    "maxUpdateUrlBytes": 2048,
+    "maxOpenUrlBytes": 16384,
+    "maxUpdateAssets": 200,
+    "maxExpiryReminderCount": 1024
+  },
+  "updateScheduleCases": [
+    {
+      "name": "empty feed disables update check",
+      "steps": [
+        {"atSeconds": 0, "feed": "", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 0, "expectAvailable": null, "expectInstallable": false}
+      ]
+    },
+    {
+      "name": "successful read skips recheck before 24h and rechecks at 24h",
+      "steps": [
+        {"atSeconds": 0, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 1, "expectAvailable": "0.8.0", "expectInstallable": true},
+        {"atSeconds": 86399, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.1", "url": "https://mirror.example/0.8.1", "newer": true, "assets": [{"name": "Elarni-0.8.1.pkg", "url": "https://mirror.example/Elarni-0.8.1.pkg"}]}, "expectFetches": 1, "expectAvailable": "0.8.0", "expectInstallable": true},
+        {"atSeconds": 86400, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.1", "url": "https://mirror.example/0.8.1", "newer": true, "assets": [{"name": "Elarni-0.8.1.pkg", "url": "https://mirror.example/Elarni-0.8.1.pkg"}]}, "expectFetches": 2, "expectAvailable": "0.8.1", "expectInstallable": true}
+      ]
+    },
+    {
+      "name": "failed read waits 1h before retrying",
+      "steps": [
+        {"atSeconds": 0, "feed": "https://mirror.example/feed.json", "fail": true, "expectFetches": 1, "expectAvailable": null, "expectInstallable": false},
+        {"atSeconds": 3599, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 1, "expectAvailable": null, "expectInstallable": false},
+        {"atSeconds": 3600, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 2, "expectAvailable": "0.8.0", "expectInstallable": true}
+      ]
+    },
+    {
+      "name": "invalid reply url counts as failed read and retries at 1h",
+      "steps": [
+        {"atSeconds": 0, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "http://mirror.example/0.8.0", "newer": true}, "expectFetches": 1, "expectAvailable": null, "expectInstallable": false},
+        {"atSeconds": 3599, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 1, "expectAvailable": null, "expectInstallable": false},
+        {"atSeconds": 3600, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 2, "expectAvailable": "0.8.0", "expectInstallable": true}
+      ]
+    },
+    {
+      "name": "changing feed bypasses 24h cooldown immediately",
+      "steps": [
+        {"atSeconds": 0, "feed": "https://mirror.example/feed-a.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 1, "expectAvailable": "0.8.0", "expectInstallable": true},
+        {"atSeconds": 60, "feed": "https://mirror.example/feed-b.json", "reply": {"version": "0.9.0", "url": "https://mirror.example/0.9.0", "newer": true, "assets": [{"name": "Elarni-0.9.0.pkg", "url": "https://mirror.example/Elarni-0.9.0.pkg"}]}, "expectFetches": 2, "expectAvailable": "0.9.0", "expectInstallable": true}
+      ]
+    },
+    {
+      "name": "not newer release clears prior available update",
+      "steps": [
+        {"atSeconds": 0, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 1, "expectAvailable": "0.8.0", "expectInstallable": true},
+        {"atSeconds": 86400, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": false}, "expectFetches": 2, "expectAvailable": null, "expectInstallable": false}
+      ]
+    },
+    {
+      "name": "release without assets stays link-only and not installable",
+      "steps": [
+        {"atSeconds": 0, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": []}, "expectFetches": 1, "expectAvailable": "0.8.0", "expectInstallable": false}
+      ]
+    },
+    {
+      "name": "failed version suppresses installability until a newer version arrives",
+      "failedVersion": "0.8.0",
+      "steps": [
+        {"atSeconds": 0, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true, "assets": [{"name": "Elarni-0.8.0.pkg", "url": "https://mirror.example/Elarni-0.8.0.pkg"}]}, "expectFetches": 1, "expectAvailable": "0.8.0", "expectInstallable": false},
+        {"atSeconds": 86400, "feed": "https://mirror.example/feed.json", "reply": {"version": "0.8.1", "url": "https://mirror.example/0.8.1", "newer": true, "assets": [{"name": "Elarni-0.8.1.pkg", "url": "https://mirror.example/Elarni-0.8.1.pkg"}]}, "expectFetches": 2, "expectAvailable": "0.8.1", "expectInstallable": true}
+      ]
+    }
+  ],
+  "urlCases": [
+    {"name": "https release feed", "url": "https://api.github.com/repos/Shilmoon/elarni/releases/latest", "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https with explicit port 443", "url": "https://mirror.example:443/elarni/feed.json", "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https with explicit port 8443", "url": "https://mirror.example:8443/elarni/release.pkg", "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https with port 1", "url": "https://mirror.example:1/feed.json", "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https with port 65535", "url": "https://mirror.example:65535/feed.json", "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https with IPv6 literal host", "url": "https://[2001:db8::1]:443/feed.json", "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https with query and at-sign in path", "url": "https://mirror.example/releases/@v1/feed.json?channel=stable", "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https exactly 2048 ASCII bytes", "urlSpec": {"prefix": "https://mirror.example/", "repeat": "a", "count": 2025}, "updateFeed": true, "updateFeedAndroid": true, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https 2049 ASCII bytes exceeds update cap", "urlSpec": {"prefix": "https://mirror.example/", "repeat": "a", "count": 2026}, "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https multibyte UTF-8 exceeding 2048 bytes within 2048 UTF-16 code units", "urlSpec": {"prefix": "https://mirror.example/", "repeat": "\u044f", "count": 1020}, "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https 16384 ASCII bytes within provider cap", "urlSpec": {"prefix": "https://mirror.example/", "repeat": "p", "count": 16361}, "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https 16385 ASCII bytes exceeds provider cap", "urlSpec": {"prefix": "https://mirror.example/", "repeat": "p", "count": 16362}, "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "uppercase HTTPS scheme kept strict on Android, macOS, and Windows/Linux native openURL while Dart forwards", "url": "HTTPS://mirror.example/feed.json", "updateFeed": true, "updateFeedAndroid": false, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateNative": false, "browserOpenUpdateMac": false, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "https fragment allowed for provider display links and kept rejected on Android UpdateCheck", "url": "https://mirror.example/releases#v0.8.0", "updateFeed": true, "updateFeedAndroid": false, "updateDownload": true, "browserOpenUpdate": true, "browserOpenUpdateMac": true, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "http scheme rejected for updates but allowed for provider links", "url": "http://mirror.example/support", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": true, "browserOpenTelegram": false},
+    {"name": "telegram proxy link allowed only for telegram open", "url": "tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": true},
+    {"name": "non-proxy telegram link rejected everywhere", "url": "tg://resolve?domain=elarni", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "javascript scheme rejected everywhere", "url": "javascript:alert(1)", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "file scheme rejected everywhere", "url": "file:///etc/passwd", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "empty string rejected everywhere", "url": "", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "empty host with port rejected everywhere", "url": "https://:443/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "empty host without port rejected everywhere", "url": "https:///feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "user and password credentials rejected everywhere", "url": "https://user:pass@mirror.example/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "username-only credentials rejected everywhere", "url": "https://user@mirror.example/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "empty userinfo bare at-sign rejected for updates", "url": "https://@mirror.example/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "double quote rejected for updates", "url": "https://mirror.example/a\"b", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "single quote rejected for updates", "url": "https://mirror.example/a'b", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "ASCII space rejected for updates", "url": "https://mirror.example/a b", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "tab control char rejected everywhere", "url": "https://mirror.example/a\tb", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "newline control char rejected everywhere", "url": "https://mirror.example/a\nb", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "carriage return control char rejected everywhere", "url": "https://mirror.example/a\rb", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "NUL control char rejected everywhere", "url": "https://mirror.example/a\u0000b", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "DEL 0x7f control char rejected everywhere", "url": "https://mirror.example/a\u007fb", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "port 0 rejected for updates", "url": "https://mirror.example:0/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "port 65536 rejected for updates", "url": "https://mirror.example:65536/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "port 99999 rejected for updates", "url": "https://mirror.example:99999/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "non-numeric port rejected everywhere", "url": "https://mirror.example:abc/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenProvider": false, "browserOpenTelegram": false},
+    {"name": "negative port rejected for updates", "url": "https://mirror.example:-1/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "overflow explicit port rejected without throwing", "url": "https://mirror.example:9999999999999999999999/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "hex explicit port rejected for updates", "url": "https://mirror.example:0x50/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false},
+    {"name": "signed plus explicit port rejected for updates", "url": "https://mirror.example:+80/feed.json", "updateFeed": false, "updateFeedAndroid": false, "updateDownload": false, "browserOpenUpdate": false, "browserOpenUpdateMac": false, "browserOpenTelegram": false}
+  ]
+}

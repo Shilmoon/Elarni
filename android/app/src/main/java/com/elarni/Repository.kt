@@ -397,9 +397,10 @@ class Repository(private val app: ElarniApplication) {
                 catalog = Catalog(saved.getJSONObject("committed"))
                 // Before validation, which derives the DNS flag from the mode and so hides the old pair.
                 val dnsMigrated = catalog.migrateDNS()
+                val feedMigrated = catalog.migrateUpdateFeed()
                 catalog.validate()
                 // A catalog that allowed external control before keys existed gets one, which Settings shows.
-                if (dnsMigrated or catalog.migrateSessionLimits() or catalog.ensureControlKey() or saved.has("pending")) persist(catalog)
+                if (dnsMigrated or feedMigrated or catalog.migrateSessionLimits() or catalog.ensureControlKey() or saved.has("pending")) persist(catalog)
             }
             automation = Automation(catalog.data.mapObject("automationEpisode"))
             automation.intent = catalog.data.optBoolean("connectionIntent")

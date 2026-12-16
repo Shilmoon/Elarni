@@ -240,9 +240,7 @@ final class DesktopProxy {
       _liveness != 'noTraffic' && _transferStalls >= 2 ? 'stalled' : _liveness;
   double _pathReadAt = -1000;
   final DateTime Function() _refreshClock;
-  static final _platform = MethodChannel(
-    Platform.isLinux ? 'com.elarni/linux' : 'com.elarni/windows',
-  );
+  static final _platform = desktopPlatformChannel(linux: Platform.isLinux);
   late final TunnelControl control = NativeTunnelControl(
     invoke: _invoke,
     importListener: (listener) => _listener = listener,

@@ -747,31 +747,44 @@ void main() {
     );
 
     test(
-      'a legacy credentialed feed URL clears itself without disabling preferences',
+      'legacy persisted feed URLs (userinfo, port 65536, multibyte >2048 bytes) clear cleanly without disabling preferences',
       () async {
-        stored = [
-          jsonEncode({
-            'language': 'ru',
-            'updateFeedURL': 'https://user@mirror.example/feed.json',
-          }),
-        ];
-        final desktop = await start();
-        expect(desktop.available, isTrue);
-        expect(desktop.error, isNull);
-        expect(desktop.language, 'ru');
-        expect(desktop.updateFeedURL, '');
-        expect(control.checkedFeeds, isEmpty);
-        await expectLater(
-          desktop.update(
-            updateFeedURL: 'https://user@mirror.example/feed.json',
-          ),
-          throwsArgumentError,
-        );
-        await desktop.update(updateFeedURL: feedURL);
-        await pumpEventQueue();
-        expect(desktop.updateFeedURL, feedURL);
-        expect(saved()['updateFeedURL'], feedURL);
-        expect(control.checkedFeeds, [(url: feedURL, held: null)]);
+        final multibyteFeed = 'https://mirror.example/${'\u044f' * 1020}';
+        expect(multibyteFeed.length, lessThanOrEqualTo(2048));
+        expect(utf8.encode(multibyteFeed).length, greaterThan(2048));
+        for (final legacyFeed in [
+          'https://user@mirror.example/feed.json',
+          'https://mirror.example:65536/feed.json',
+          multibyteFeed,
+        ]) {
+          stored = [
+            jsonEncode({
+              'language': 'ru',
+              'updateFeedURL': legacyFeed,
+            }),
+          ];
+          control.checkedFeeds.clear();
+          final desktop = await start();
+          expect(desktop.available, isTrue, reason: legacyFeed);
+          expect(desktop.error, isNull, reason: legacyFeed);
+          expect(desktop.language, 'ru', reason: legacyFeed);
+          expect(desktop.updateFeedURL, '', reason: legacyFeed);
+          expect(control.checkedFeeds, isEmpty, reason: legacyFeed);
+          await expectLater(
+            desktop.update(updateFeedURL: legacyFeed),
+            throwsArgumentError,
+            reason: legacyFeed,
+          );
+          await desktop.update(updateFeedURL: feedURL);
+          await pumpEventQueue();
+          expect(desktop.updateFeedURL, feedURL, reason: legacyFeed);
+          expect(saved()['updateFeedURL'], feedURL, reason: legacyFeed);
+          expect(
+            control.checkedFeeds,
+            [(url: feedURL, held: null)],
+            reason: legacyFeed,
+          );
+        }
       },
     );
 
@@ -1367,6 +1380,7 @@ void main() {
     );
     test('isHttpsURL rejects userinfo, whitespace, control characters, and quotes', () {
       expect(isHttpsURL('https://example.com/release.json'), isTrue);
+      expect(isHttpsURL('https://mirror.example:000443/feed.json'), isTrue);
       for (final bad in [
         'https://user:pass@example.com/release.json',
         'https://user@example.com/release.json',
@@ -1378,6 +1392,10 @@ void main() {
         "https://example.com/a'b",
         'https://example.com/a\x00b',
         'http://example.com/release.json',
+        r'https:/\mirror.example:65536/feed?next=https://host/',
+        r'https:/\mirror.example:+80/feed?next=https://host/',
+        r'https:/\mirror.example:0x50/feed?next=https://host/',
+        r'https://mirror.example\evil:443/feed.json',
       ]) {
         expect(isHttpsURL(bad), isFalse, reason: bad);
       }

@@ -4,6 +4,7 @@ import Foundation
 import NetworkExtension
 import Security
 import ServiceManagement
+import UserNotifications
 
 // Exercises the registered production handler, with no OS VPN preferences,
 // subscriptions, network observers or automation timers available to the fixture.
@@ -443,6 +444,8 @@ struct NativeControlChecks {
     await record("loginStartCheck") { try await loginStartCheck() }
     await record("routingDeepLinkInboxCheck") { try routingDeepLinkInboxCheck() }
     await record("diagnosticLogSyntheticParityCheck") { try diagnosticLogSyntheticParityCheck() }
+    await record("updateAndURLChecksFixtureCheck") { try await updateAndURLChecksFixtureCheck(defaults: defaults) }
+    await record("desktopTrayAndExpiryContractCheck") { try await desktopTrayAndExpiryContractCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -463,7 +466,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("44 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("46 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the
@@ -718,6 +721,262 @@ struct NativeControlChecks {
     }
     guard macCases > 0 else { throw Failure(message: "version_folder_cases.json had no macos cases") }
     print("PASS apps in version folders, such as Claude Code, match every version")
+  }
+
+  static func updateAndURLChecksFixtureCheck(defaults: UserDefaults) async throws {
+    let fromFile = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    let fixtureURL = FileManager.default.fileExists(atPath: fromFile.path)
+      ? fromFile
+      : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+          .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    let data = try Data(contentsOf: fixtureURL)
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let cases = root["urlCases"] as? [[String: Any]], !cases.isEmpty else {
+      throw Failure(message: "failed to parse update_and_url_checks.json")
+    }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-url-fixture-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    var fetchedURLs: [String] = []
+    var openedURLs: [String] = []
+    controller.checkUpdateFetcher = { url, _ in
+      fetchedURLs.append(url.absoluteString)
+      return ["version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true]
+    }
+    controller.openExternalURL = { url in
+      openedURLs.append(url.absoluteString)
+      return true
+    }
+
+    for tc in cases {
+      guard let name = tc["name"] as? String,
+            let wantFeed = tc["updateFeed"] as? Bool,
+            let wantOpenMac = tc["browserOpenUpdateMac"] as? Bool else {
+        throw Failure(message: "malformed urlCase: \(tc)")
+      }
+      let rawURL: String
+      if let spec = tc["urlSpec"] as? [String: Any],
+         let prefix = spec["prefix"] as? String,
+         let unit = spec["repeat"] as? String,
+         let count = spec["count"] as? Int {
+        rawURL = prefix + String(repeating: unit, count: count)
+      } else if let direct = tc["url"] as? String {
+        rawURL = direct
+      } else {
+        throw Failure(message: "missing url in case \(name)")
+      }
+
+      guard (TunnelMethodChannel.validUpdateFeedURL(rawURL) != nil) == wantFeed else {
+        throw Failure(message: "validUpdateFeedURL mismatch for \(name)")
+      }
+      fetchedURLs.removeAll()
+      if wantFeed {
+        _ = try await messenger.call("checkUpdate", arguments: ["url": rawURL])
+        guard fetchedURLs.count == 1 else { throw Failure(message: "checkUpdate did not invoke fetcher for \(name)") }
+      } else {
+        do {
+          _ = try await messenger.call("checkUpdate", arguments: ["url": rawURL])
+          throw Failure(message: "checkUpdate unexpectedly accepted \(name)")
+        } catch let failure as Failure where failure.message == "checkUpdate: invalid_url" {}
+        guard fetchedURLs.isEmpty else { throw Failure(message: "checkUpdate invoked fetcher for rejected \(name)") }
+      }
+
+      guard (TunnelMethodChannel.validUpdateOpenURL(rawURL) != nil) == wantOpenMac else {
+        throw Failure(message: "validUpdateOpenURL mismatch for \(name)")
+      }
+      openedURLs.removeAll()
+      if wantOpenMac {
+        let reply = try await messenger.call("openUpdateLink", arguments: ["url": rawURL])
+        guard reply["opened"] as? Bool == true, openedURLs.count == 1 else {
+          throw Failure(message: "openUpdateLink did not open \(name)")
+        }
+      } else {
+        do {
+          _ = try await messenger.call("openUpdateLink", arguments: ["url": rawURL])
+          throw Failure(message: "openUpdateLink unexpectedly accepted \(name)")
+        } catch let failure as Failure where failure.message == "openUpdateLink: invalid_url" {}
+        guard openedURLs.isEmpty else { throw Failure(message: "openUpdateLink invoked opener for rejected \(name)") }
+      }
+
+      if let wantProvider = tc["browserOpenProvider"] as? Bool {
+        guard (ProviderLinks.safeURL(rawURL) != nil) == wantProvider else {
+          throw Failure(message: "ProviderLinks.safeURL mismatch for \(name)")
+        }
+      }
+      if rawURL.hasPrefix("tg://"), let wantTelegram = tc["browserOpenTelegram"] as? Bool {
+        let parsed = (try? store.parseImport(Data(rawURL.utf8)).nodes) ?? []
+        let accepted = parsed.count == 1 && parsed[0].format == "telegram" && URL(string: rawURL) != nil
+        guard accepted == wantTelegram else {
+          throw Failure(message: "SubscriptionStore telegram parseImport mismatch for \(name)")
+        }
+      }
+    }
+    for (bad, label) in [
+      ("https:/\\mirror.example:65536/feed?next=https://host/", "backslash authority"),
+      ("https://mirror.example\\@evil.example/feed", "backslash before at"),
+      ("https://mirror.example:000000/feed", "zero-padded port 0"),
+      ("https://mirror.example:00065536/feed", "zero-padded overflow port"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(bad) == nil else {
+        throw Failure(message: "validUpdateFeedURL unexpectedly accepted \(label)")
+      }
+    }
+    for (good, label) in [
+      ("https://mirror.example:000443/feed", "zero-padded port 443"),
+      ("https://mirror.example:00065535/feed", "zero-padded port 65535"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(good) != nil else {
+        throw Failure(message: "validUpdateFeedURL rejected \(label)")
+      }
+    }
+    print("PASS shared update_and_url_checks.json urlCases replay against macOS checkUpdate, openUpdateLink, ProviderLinks, and telegramURL")
+  }
+
+  static func desktopTrayAndExpiryContractCheck() async throws {
+    let messenger = ControlMessenger()
+    let window = MainFlutterWindow()
+    var posted: [UNNotificationRequest] = []
+    window.postNotification = { request, completion in
+      posted.append(request)
+      completion(nil)
+    }
+    window.installDesktopChannel(messenger: messenger)
+
+    // Pre-startup native fallback titles are present before Flutter sends any status.
+    guard window.statusLabel.title == "Elarni",
+          window.showItem.title == String(localized: "Show Elarni"),
+          window.connectItem.title == String(localized: "Connect"),
+          window.disconnectItem.title == String(localized: "Disconnect"),
+          window.quitItem.title == String(localized: "Quit Elarni") else {
+      throw Failure(message: "pre-startup menu labels changed unexpectedly")
+    }
+
+    // Backward-compatible setStatus without stateLabel/labels preserves native fallback.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "connected, no traffic",
+      "canConnect": false,
+      "canDisconnect": true,
+      "language": "en",
+    ])
+    guard window.statusLabel.title == "Elarni — \(String(localized: "connected, no traffic"))",
+          !window.connectItem.isEnabled, window.disconnectItem.isEnabled,
+          window.showItem.title == String(localized: "Show Elarni") else {
+      throw Failure(message: "setStatus fallback behavior mismatch: \(window.statusLabel.title)")
+    }
+
+    // Flutter-localized stateLabel and labels override native menu titles cleanly.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "connected, transfers cut off",
+      "canConnect": true,
+      "canDisconnect": false,
+      "language": "ru",
+      "stateLabel": "подключено, передача обрывается",
+      "labels": [
+        "open": "Показать Elarni",
+        "connect": "Подключить",
+        "disconnect": "Отключить",
+        "quit": "Выйти из Elarni",
+      ],
+    ])
+    guard window.statusLabel.title == "Elarni — подключено, передача обрывается",
+          window.connectItem.isEnabled, !window.disconnectItem.isEnabled,
+          window.showItem.title == "Показать Elarni",
+          window.connectItem.title == "Подключить",
+          window.disconnectItem.title == "Отключить",
+          window.quitItem.title == "Выйти из Elarni" else {
+      throw Failure(message: "setStatus localized labels were not applied")
+    }
+
+    // Embedded NUL is rejected directly by validLocalizedText (StandardMethodCodec truncates UTF8String at NUL).
+    guard MainFlutterWindow.validLocalizedText("bad\u{0000}label", maxBytes: 64) == nil else {
+      throw Failure(message: "validLocalizedText accepted embedded NUL")
+    }
+    // Malformed stateLabel/labels (empty, control chars, oversized) fall back safely without error.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "disconnected",
+      "canConnect": true,
+      "canDisconnect": false,
+      "stateLabel": "bad\nline",
+      "labels": [
+        "open": "",
+        "connect": "bad\tlabel",
+        "disconnect": String(repeating: "x", count: 65),
+        "quit": "bad\u{007f}quit",
+      ],
+    ])
+    guard window.statusLabel.title == "Elarni — \(String(localized: "disconnected"))",
+          window.showItem.title == String(localized: "Show Elarni"),
+          window.connectItem.title == String(localized: "Connect"),
+          window.disconnectItem.title == String(localized: "Disconnect"),
+          window.quitItem.title == String(localized: "Quit Elarni") else {
+      throw Failure(message: "invalid localized tray overrides did not fall back to native labels")
+    }
+
+    // Invalid state codes are rejected with invalid_request.
+    for badState in ["", "Connected", "connected;rm", String(repeating: "a", count: 33)] {
+      do {
+        _ = try await messenger.callAny("setStatus", arguments: ["state": badState])
+        throw Failure(message: "setStatus accepted invalid state \(badState)")
+      } catch let failure as Failure where failure.message == "setStatus: invalid_request" {}
+    }
+
+    // showExpiryReminder validates count 1...1024 and rejects invalid counts.
+    for badArgs: [String: Any] in [[:], ["count": 0], ["count": -1], ["count": 1025], ["count": true], ["count": "1"]] {
+      do {
+        _ = try await messenger.callAny("showExpiryReminder", arguments: badArgs)
+        throw Failure(message: "showExpiryReminder accepted invalid args \(badArgs)")
+      } catch let failure as Failure where failure.message == "showExpiryReminder: invalid_request" {}
+    }
+
+    // Omitted or invalid title/body falls back to native wording at boundary counts 1 and 1024.
+    for count in [1, 1024] {
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "bad\ntitle",
+        "body": String(repeating: "b", count: 513),
+      ])
+      guard let last = posted.last?.content,
+            last.title == String(localized: "Subscription expires soon"),
+            last.body == String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.") else {
+        throw Failure(message: "showExpiryReminder fallback mismatch for count \(count)")
+      }
+    }
+
+    // Flutter-localized English and Russian plural strings pass through unchanged for 1, 2, 5, 11, 21, 22, 25.
+    for count in [1, 2, 5, 11, 21, 22, 25] {
+      let enBody = count == 1
+        ? "1 subscription expires within three days. Open Elarni for details."
+        : "\(count) subscriptions expire within three days. Open Elarni for details."
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "Subscription expires soon",
+        "body": enBody,
+      ])
+      guard posted.last?.content.title == "Subscription expires soon",
+            posted.last?.content.body == enBody else {
+        throw Failure(message: "showExpiryReminder EN plural mismatch for \(count)")
+      }
+      let ruWord = (count == 1 || count == 21) ? "подписка заканчивается"
+        : (count == 2 || count == 22) ? "подписки заканчиваются" : "подписок заканчиваются"
+      let ruBody = "\(count) \(ruWord) в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "Подписка скоро закончится",
+        "body": ruBody,
+      ])
+      guard posted.last?.content.title == "Подписка скоро закончится",
+            posted.last?.content.body == ruBody else {
+        throw Failure(message: "showExpiryReminder RU plural mismatch for \(count)")
+      }
+    }
+    print("PASS MainFlutterWindow setStatus and showExpiryReminder contracts preserve native fallbacks and accept localized labels/plurals")
   }
 
   private static func makeFixtureStore(in directory: URL) throws -> SubscriptionStore {
