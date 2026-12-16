@@ -1,11 +1,11 @@
 #ifndef ELARNI_LINUX_OPEN_URL_GUARD_H_
 #define ELARNI_LINUX_OPEN_URL_GUARD_H_
 
-#include <string_view>
+#include <string>
 
-inline bool desktop_host_valid_open_url(std::string_view url) {
+inline bool desktop_host_valid_open_url(const std::string& url) {
   if (url.empty() || url.size() > 16384) return false;
-  if (url.find_first_of(std::string_view("\r\n\t\0", 4)) != std::string_view::npos) {
+  if (url.find_first_of("\r\n\t\0", 0, 4) != std::string::npos) {
     return false;
   }
   return url.rfind("http://", 0) == 0 ||

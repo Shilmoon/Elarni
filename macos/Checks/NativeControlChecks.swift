@@ -709,6 +709,24 @@ struct NativeControlChecks {
         }
       }
     }
+    for (bad, label) in [
+      ("https:/\\mirror.example:65536/feed?next=https://host/", "backslash authority"),
+      ("https://mirror.example\\@evil.example/feed", "backslash before at"),
+      ("https://mirror.example:000000/feed", "zero-padded port 0"),
+      ("https://mirror.example:00065536/feed", "zero-padded overflow port"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(bad) == nil else {
+        throw Failure(message: "validUpdateFeedURL unexpectedly accepted \(label)")
+      }
+    }
+    for (good, label) in [
+      ("https://mirror.example:000443/feed", "zero-padded port 443"),
+      ("https://mirror.example:00065535/feed", "zero-padded port 65535"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(good) != nil else {
+        throw Failure(message: "validUpdateFeedURL rejected \(label)")
+      }
+    }
     print("PASS shared update_and_url_checks.json urlCases replay against macOS checkUpdate, openUpdateLink, ProviderLinks, and telegramURL")
   }
 

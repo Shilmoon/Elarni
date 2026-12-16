@@ -215,7 +215,6 @@ void main() {
     test(
       'native Windows and Linux C++ openURL guards match shared fixture browserOpenUpdateNative',
       () async {
-        final compiler = Platform.isMacOS ? 'clang++' : 'g++';
         final cases =
             (fixture['urlCases']! as List).cast<Map<String, Object?>>();
         final nativeCases = cases
@@ -225,32 +224,100 @@ void main() {
 
         final tmp = Directory.systemTemp.createTempSync('elarni-open-url-guard-');
         addTearDown(() => tmp.deleteSync(recursive: true));
+        final repoRoot = Directory.current.path.replaceAll('\\', '/');
         final harness = File('${tmp.path}/check_guards.cc');
-        final binary = '${tmp.path}/check_guards';
         harness.writeAsStringSync('''
 #include <iostream>
 #include <string>
-#include "${Directory.current.path}/windows/runner/open_url_guard.h"
-#include "${Directory.current.path}/linux/runner/open_url_guard.h"
+#include "windows/runner/open_url_guard.h"
+#include "linux/runner/open_url_guard.h"
+
+namespace {
+int hexVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+std::string decodeHex(const std::string& hex) {
+  std::string out;
+  out.reserve(hex.size() / 2);
+  for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+    int hi = hexVal(hex[i]);
+    int lo = hexVal(hex[i + 1]);
+    if (hi < 0 || lo < 0) break;
+    out.push_back(static_cast<char>((hi << 4) | lo));
+  }
+  return out;
+}
+}  // namespace
 
 int main() {
   std::string line;
   while (std::getline(std::cin, line)) {
-    std::cout << (elarni::IsValidWindowsOpenURL(line) ? '1' : '0')
-              << (desktop_host_valid_open_url(line) ? '1' : '0') << '\\n';
+    if (!line.empty() && line.back() == '\\r') line.pop_back();
+    const std::string url = decodeHex(line);
+    std::cout << (elarni::IsValidWindowsOpenURL(url) ? '1' : '0')
+              << (desktop_host_valid_open_url(url) ? '1' : '0') << '\\n';
   }
   return 0;
 }
 ''');
-        final build = await Process.run(compiler, [
-          '-std=c++17',
-          '-Wall',
-          '-Wextra',
-          harness.path,
-          '-o',
-          binary,
-        ]);
-        expect(build.exitCode, 0, reason: 'compile failed: ${build.stderr}');
+        late final String binary;
+        if (Platform.isWindows) {
+          final cmakeLists = File('${tmp.path}/CMakeLists.txt');
+          cmakeLists.writeAsStringSync('''
+cmake_minimum_required(VERSION 3.14)
+project(check_guards LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_executable(check_guards check_guards.cc)
+target_include_directories(check_guards PRIVATE "$repoRoot")
+''');
+          final buildDir = '${tmp.path}/build';
+          final configure = await Process.run('cmake', [
+            '-S',
+            tmp.path,
+            '-B',
+            buildDir,
+          ]);
+          expect(
+            configure.exitCode,
+            0,
+            reason: 'cmake configure failed: ${configure.stderr}\n${configure.stdout}',
+          );
+          final build = await Process.run('cmake', [
+            '--build',
+            buildDir,
+            '--config',
+            'Release',
+          ]);
+          expect(
+            build.exitCode,
+            0,
+            reason: 'cmake build failed: ${build.stderr}\n${build.stdout}',
+          );
+          final releaseExe = File('$buildDir/Release/check_guards.exe');
+          binary = releaseExe.existsSync()
+              ? releaseExe.path
+              : '$buildDir/check_guards.exe';
+        } else {
+          final compiler = Platform.isMacOS ? 'clang++' : 'g++';
+          binary = '${tmp.path}/check_guards';
+          final build = await Process.run(compiler, [
+            '-std=c++14',
+            '-Wall',
+            '-Wextra',
+            '-Werror',
+            '-I',
+            repoRoot,
+            harness.path,
+            '-o',
+            binary,
+          ]);
+          expect(build.exitCode, 0, reason: 'compile failed: ${build.stderr}');
+        }
 
         final probeUrls = <(String, String, bool, bool)>[
           for (final tc in nativeCases)
@@ -282,12 +349,18 @@ int main() {
 
         final proc = await Process.start(binary, const []);
         for (final (_, url, _, _) in probeUrls) {
-          proc.stdin.writeln(url);
+          final bytes = utf8.encode(url);
+          final hex = StringBuffer();
+          for (final b in bytes) {
+            hex.write(b.toRadixString(16).padLeft(2, '0'));
+          }
+          proc.stdin.writeln(hex.toString());
         }
         await proc.stdin.close();
-        final out = (await proc.stdout.transform(utf8.decoder).join())
-            .trim()
-            .split('\n');
+        final out = const LineSplitter()
+            .convert(await proc.stdout.transform(utf8.decoder).join())
+            .where((line) => line.isNotEmpty)
+            .toList();
         expect(await proc.exitCode, 0);
         expect(out.length, probeUrls.length);
         for (var i = 0; i < probeUrls.length; i++) {
