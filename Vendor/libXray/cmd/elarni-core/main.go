@@ -81,8 +81,12 @@ func dispatch(raw string) (result response) {
 		code = "invalid_settings"
 	case "subscriptionDeviceID":
 		code = "invalid_target"
-	case "sealCatalogBackup", "openCatalogBackup", "validateCatalogBackup":
+	case "sealCatalogBackup", "openCatalogBackup", "validateCatalogBackup",
+		libxray.LibXrayMethodSanitizeCatalogBackupV2, libxray.LibXrayMethodSealCatalogBackupV2,
+		libxray.LibXrayMethodOpenCatalogBackupV2, libxray.LibXrayMethodValidateCatalogBackupV2:
 		code = "invalid_backup"
+	case libxray.LibXrayMethodPolicyCapabilities:
+		code = "policy_runtime_unsupported"
 	case libxray.LibXrayMethodCheckProcessRules:
 		code = "invalid_rules"
 	case libxray.LibXrayMethodRunXrayFromJson:
@@ -118,6 +122,9 @@ func dispatch(raw string) (result response) {
 	if json.Unmarshal([]byte(result.text), &reply) != nil || !reply.Success {
 		// The one import failure whose reason the user can act on keeps its own code.
 		if code == "unsupported_profile" && reply.Error == "unencrypted_server" {
+			code = reply.Error
+		}
+		if code == "invalid_backup" && reply.Error == "invalid_backup_password" {
 			code = reply.Error
 		}
 		// Clash and WireGuard refusals keep a fixed category the apps word apart, never the core's text.

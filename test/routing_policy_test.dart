@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_automation.dart';
 import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_policy.dart';
 import 'package:elarni/src/generated/elarni_ffi.g.dart';
@@ -629,6 +630,296 @@ void main() {
         }),
         'ineligible',
       );
+    });
+
+    test('resolveRoutingPolicy fails closed on missing managed lists but allows validated empty lists', () {
+      final profile = <String, Object?>{
+        'Name': 'ManagedPolicy',
+        'GlobalProxy': 'true',
+        'RouteOrder': 'block-proxy-direct',
+        'ManagedSources': [
+          {
+            'id': 'm1',
+            'url': 'https://lists.example/corp.txt',
+            'destination': 'block',
+            'matchMode': 'domain',
+          },
+        ],
+      };
+      final policy = RoutingPolicy.fromMap({
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'managed',
+            'sourceId': 'm1',
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+            },
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      });
+      final n2 = _vlessNode('n2');
+      final servers = [
+        {
+          'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+          'hidden': false,
+          'eligibility': 'eligible',
+        },
+      ];
+      final serverConfigs = {
+        const ServerRef(subscriptionId: 's2', nodeId: 'n2'): catalogMap(
+          n2['config'],
+        ),
+      };
+      CatalogMap overviewDomain(String op, CatalogMap payload) => switch (op) {
+        'routingOverview' => {
+          'policyVersion': 1,
+          'schemaVersion': 1,
+          'warnings': const <Object?>[],
+          'overlaps': const <Object?>[],
+          'assets': const <String, Object?>{},
+        },
+        _ => const {},
+      };
+
+      // Missing managed list (absent key) MUST fail closed with policy_assets_missing.
+      expect(
+        () => RoutingPolicyBridge.resolveRoutingPolicy(
+          overviewDomain,
+          profile: profile,
+          baseRouteModel: const {'rules': <Object?>[], 'fallbackAction': 'proxy'},
+          policy: policy,
+          revision: 1,
+          groups: const [],
+          servers: servers,
+          serverConfigs: serverConfigs,
+          serverIpPreferences: const {},
+          managedLists: const {},
+        ),
+        throwsPolicyCode('policy_assets_missing'),
+      );
+
+      // Validated empty list (present key with []) succeeds and emits no rule.
+      final emptyResolved = RoutingPolicyBridge.resolveRoutingPolicy(
+        overviewDomain,
+        profile: profile,
+        baseRouteModel: const {'rules': <Object?>[], 'fallbackAction': 'proxy'},
+        policy: policy,
+        revision: 1,
+        groups: const [],
+        servers: servers,
+        serverConfigs: serverConfigs,
+        serverIpPreferences: const {},
+        managedLists: const {'m1': <Object?>[]},
+      );
+      expect(catalogList(catalogMap(emptyResolved['routesV2'])['rules']), isEmpty);
+
+      // Validated non-empty list resolves the protected managed rule onto slot 0.
+      final readyResolved = RoutingPolicyBridge.resolveRoutingPolicy(
+        overviewDomain,
+        profile: profile,
+        baseRouteModel: const {'rules': <Object?>[], 'fallbackAction': 'proxy'},
+        policy: policy,
+        revision: 1,
+        groups: const [],
+        servers: servers,
+        serverConfigs: serverConfigs,
+        serverIpPreferences: const {},
+        managedLists: const {'m1': ['domain:corp.example']},
+      );
+      final rules = catalogList(catalogMap(readyResolved['routesV2'])['rules']);
+      expect(rules, hasLength(1));
+      expect(rules.single['id'], 'managed:m1');
+      expect(rules.single['target'], {'kind': 'server', 'slot': 0});
+    });
+
+    test('sanitizeHappProfileMap and exportRoutingProfile strip nulls and managed list revisions', () {
+      final dirty = <String, Object?>{
+        'Name': null,
+        'LastUpdated': null,
+        'GlobalProxy': 'true',
+        'RouteOrder': 'block-proxy-direct',
+        'ManagedSources': [
+          {
+            'id': 'm1',
+            'url': 'https://lists.example/a.txt',
+            'destination': 'block',
+            'matchMode': 'domain',
+            'extraNull': null,
+          },
+        ],
+        'DnsLookups': {
+          'Version': 1,
+          'SystemDomains': null,
+          'Resolvers': [
+            {'Type': 'DoU', 'Address': '1.1.1.1', 'Name': null},
+          ],
+        },
+        'DnsHosts': {'example.com': '1.2.3.4', 'bad.example': null},
+      };
+      final clean = sanitizeHappProfileMap(dirty);
+      expect(clean.containsKey('Name'), isFalse);
+      expect(clean.containsKey('LastUpdated'), isFalse);
+      expect(catalogList(clean['ManagedSources']).single.containsKey('extraNull'), isFalse);
+      expect(catalogMap(clean['DnsLookups']).containsKey('SystemDomains'), isFalse);
+      expect(
+        catalogList(catalogMap(clean['DnsLookups'])['Resolvers']).single.containsKey('Name'),
+        isFalse,
+      );
+      expect(catalogMap(clean['DnsHosts']), {'example.com': '1.2.3.4'});
+
+      CatalogMap? capturedPayload;
+      RoutingPolicyBridge.exportRoutingProfile(
+        (op, payload) {
+          capturedPayload = copyCatalog(payload);
+          return {'policyVersion': 1, 'status': 'exact', 'representable': true};
+        },
+        profile: dirty,
+        managedLists: {
+          'm1': {
+            'state': 'ready',
+            'domains': ['domain:a.example'],
+            'revision': 'abc123',
+          },
+        },
+      );
+      final sentProfile = catalogMap(capturedPayload!['profile']);
+      expect(sentProfile.containsKey('Name'), isFalse);
+      expect(sentProfile.containsKey('LastUpdated'), isFalse);
+      final sentManaged = catalogMap(capturedPayload!['managedLists']);
+      expect(sentManaged['m1'], {
+        'state': 'ready',
+        'domains': ['domain:a.example'],
+      });
+      expect(catalogMap(sentManaged['m1']).containsKey('revision'), isFalse);
+    });
+
+    test('policy compilation asserts policyVersion == 1 and fails closed when missing or mismatched', () {
+      CatalogMap buildCatalog({required bool withPolicy}) => {
+        ...DesktopCatalog.empty(),
+        if (withPolicy) ...{
+          'version': 2,
+          'revision': 1,
+          'policyGroups': const <Object?>[],
+          'policyBindings': const <Object?>[],
+        },
+        'selectedNodeId': 'n1',
+        'subscriptions': [
+          {
+            'id': 's1',
+            'name': 'S1',
+            'nodes': [_vlessNode('n1')],
+          },
+          {
+            'id': 's2',
+            'name': 'S2',
+            'nodes': [_vlessNode('n2', host: 'b.example')],
+          },
+        ],
+        'profiles': [
+          {
+            'id': 'p1',
+            'name': 'P1',
+            'enabled': true,
+            'profile': {'Name': 'P1', 'GlobalProxy': 'true', 'RouteOrder': 'block-proxy-direct'},
+            'routeModel': {'rules': const <Object?>[], 'fallbackAction': 'proxy'},
+            if (withPolicy)
+              'policy': {
+                'version': 1,
+                'rules': [
+                  {'kind': 'builtin', 'action': 'block'},
+                  {
+                    'kind': 'custom',
+                    'id': 'c1',
+                    'domains': ['domain:work.example'],
+                    'ips': const <String>[],
+                    'target': {
+                      'kind': 'server',
+                      'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+                    },
+                  },
+                  {'kind': 'builtin', 'action': 'proxy'},
+                  {'kind': 'builtin', 'action': 'direct'},
+                ],
+              },
+          },
+        ],
+        'assignments': {'s1': 'p1'},
+      };
+
+      CatalogMap mockDomain(
+        String op,
+        CatalogMap payload, {
+        Object? compilePolicyVersion,
+      }) {
+        if (op == 'routingOverview') {
+          return {
+            'policyVersion': 1,
+            'schemaVersion': 1,
+            'warnings': const <Object?>[],
+            'overlaps': const <Object?>[],
+            'assets': const <String, Object?>{},
+          };
+        }
+        if (op == 'compileProfile') {
+          return {
+            'configUtf8': '{"outbounds":[]}',
+            if (compilePolicyVersion != null)
+              'policyVersion': compilePolicyVersion,
+          };
+        }
+        return const {};
+      }
+
+      // Policy compile missing policyVersion -> fails closed with policy_runtime_unsupported.
+      final catPolicyMissing = DesktopCatalog(
+        buildCatalog(withPolicy: true),
+        (_, _) async => {},
+        (op, p) => mockDomain(op, p),
+      );
+      expect(
+        () => DesktopProxy.compileProfileForTest(
+          (op, p) => mockDomain(op, p),
+          catPolicyMissing,
+          catPolicyMissing.node('n1'),
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+
+      // Policy compile returning wrong policyVersion (2) -> fails closed.
+      expect(
+        () => DesktopProxy.compileProfileForTest(
+          (op, p) => mockDomain(op, p, compilePolicyVersion: 2),
+          catPolicyMissing,
+          catPolicyMissing.node('n1'),
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+
+      // Policy compile returning policyVersion == 1 -> succeeds.
+      final okReply = DesktopProxy.compileProfileForTest(
+        (op, p) => mockDomain(op, p, compilePolicyVersion: 1),
+        catPolicyMissing,
+        catPolicyMissing.node('n1'),
+      );
+      expect(okReply['policyVersion'], 1);
+
+      // Non-policy v1 compile without policyVersion marker still succeeds.
+      final catV1 = DesktopCatalog(
+        buildCatalog(withPolicy: false),
+        (_, _) async => {},
+        (op, p) => mockDomain(op, p),
+      );
+      final v1Reply = DesktopProxy.compileProfileForTest(
+        (op, p) => mockDomain(op, p),
+        catV1,
+        catV1.node('n1'),
+      );
+      expect(v1Reply['configUtf8'], '{"outbounds":[]}');
     });
   });
 }

@@ -909,3 +909,271 @@ func TestImportRefusalCategories(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyCapabilitiesAndBackupV2Dispatch(t *testing.T) {
+	capsReq := `{"apiVersion":1,"method":"policyCapabilities","payload":{}}`
+	capsRes := dispatch(capsReq)
+	var capsReply struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Manifest         int `json:"manifest"`
+			Selection        int `json:"selection"`
+			Reload           int `json:"reload"`
+			DNS              int `json:"dns"`
+			ClashGroupImport int `json:"clashGroupImport"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(capsRes.text), &capsReply); err != nil || !capsReply.Success {
+		t.Fatalf("policyCapabilities dispatch failed: %s", capsRes.text)
+	}
+	if capsReply.Data.Manifest != 1 || capsReply.Data.ClashGroupImport != 0 {
+		t.Fatalf("unexpected policyCapabilities vector: %+v", capsReply.Data)
+	}
+	badCaps := dispatch(`{"apiVersion":1,"method":"policyCapabilities","payload":{"extra":true}}`)
+	if badCaps.text != `{"success":false,"error":"policy_runtime_unsupported"}` {
+		t.Fatalf("unexpected invalid policyCapabilities reply: %s", badCaps.text)
+	}
+
+	catalog := map[string]any{
+		"version":        2,
+		"selectedNodeId": "n1",
+		"subscriptions": []any{
+			map[string]any{
+				"id":   "s1",
+				"name": "Local",
+				"nodes": []any{
+					map[string]any{
+						"id":     "n1",
+						"name":   "One",
+						"format": "xrayProfile",
+						"config": map[string]any{
+							"outbounds": []any{
+								map[string]any{
+									"tag":      "proxy",
+									"protocol": "vless",
+									"settings": map[string]any{
+										"vnext": []any{
+											map[string]any{
+												"address": "example.org",
+												"port":    443,
+												"users":   []any{map[string]any{"id": "11111111-1111-1111-1111-111111111111", "encryption": "none"}},
+											},
+										},
+									},
+									"streamSettings": map[string]any{"network": "tcp", "security": "tls"},
+								},
+							},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"id":            "s2",
+				"name":          "Restricted",
+				"url":           "https://restricted.example/sub",
+				"hideURL":       true,
+				"sharingStatus": "sharing_disabled",
+				"confirmed":     false,
+				"nodes": []any{
+					map[string]any{
+						"id":      "n2",
+						"name":    "Hidden",
+						"format":  "xrayProfile",
+						"hideURL": true,
+						"config": map[string]any{
+							"outbounds": []any{
+								map[string]any{
+									"tag":      "proxy",
+									"protocol": "vless",
+									"settings": map[string]any{
+										"vnext": []any{
+											map[string]any{
+												"address": "restricted.example",
+												"port":    443,
+												"users":   []any{map[string]any{"id": "22222222-2222-2222-2222-222222222222", "encryption": "none"}},
+											},
+										},
+									},
+									"streamSettings": map[string]any{"network": "tcp", "security": "tls"},
+								},
+							},
+						},
+					},
+				},
+			},
+			map[string]any{
+				"id":            "s3",
+				"name":          "EligibleRemote",
+				"url":           "https://eligible.example/sub",
+				"sharingStatus": "eligible",
+				"confirmed":     true,
+				"nodes": []any{
+					map[string]any{
+						"id":     "n3",
+						"name":   "Remote",
+						"format": "xrayProfile",
+						"config": map[string]any{
+							"outbounds": []any{
+								map[string]any{
+									"tag":      "proxy",
+									"protocol": "vless",
+									"settings": map[string]any{
+										"vnext": []any{
+											map[string]any{
+												"address": "eligible.example",
+												"port":    443,
+												"users":   []any{map[string]any{"id": "33333333-3333-3333-3333-333333333333", "encryption": "none"}},
+											},
+										},
+									},
+									"streamSettings": map[string]any{"network": "tcp", "security": "tls"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		"routes": []any{
+			map[string]any{
+				"id":      "r1",
+				"profile": map[string]any{"Name": "Work", "GlobalProxy": "true", "RouteOrder": "block-proxy-direct"},
+				"enabled": true,
+				"edited":  true,
+				"policy": map[string]any{
+					"version": 1,
+					"rules": []any{
+						map[string]any{"kind": "builtin", "action": "block"},
+						map[string]any{
+							"kind":    "custom",
+							"id":      "c1",
+							"domains": []any{"domain:work.example"},
+							"ips":     []any{},
+							"target": map[string]any{
+								"kind":   "server",
+								"server": map[string]any{"subscriptionId": "s2", "nodeId": "n2"},
+							},
+						},
+						map[string]any{"kind": "builtin", "action": "proxy"},
+						map[string]any{"kind": "builtin", "action": "direct"},
+					},
+				},
+			},
+		},
+		"assignments":  map[string]any{"s1": "r1"},
+		"policyGroups": []any{},
+	}
+
+	sanReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     "sanitizeCatalogBackupV2",
+		"payload":    map[string]any{"catalog": catalog, "policyGroupImportVersion": 0},
+	})
+	var sanReply struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Version  int            `json:"version"`
+			Catalog  map[string]any `json:"catalog"`
+			Excluded struct {
+				SharingDisabledSources int `json:"sharingDisabledSources"`
+			} `json:"excluded"`
+		} `json:"data"`
+	}
+	sanRes := dispatch(string(sanReq))
+	if err := json.Unmarshal([]byte(sanRes.text), &sanReply); err != nil || !sanReply.Success || sanReply.Data.Version != 2 {
+		t.Fatalf("sanitizeCatalogBackupV2 failed: %s", sanRes.text)
+	}
+	if sanReply.Data.Excluded.SharingDisabledSources != 1 {
+		t.Fatalf("expected 1 sharingDisabledSources, got %+v", sanReply.Data.Excluded)
+	}
+
+	shortPwReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     "sealCatalogBackupV2",
+		"payload":    map[string]any{"catalog": sanReply.Data.Catalog, "password": "short", "policyGroupImportVersion": 0},
+	})
+	if got := dispatch(string(shortPwReq)).text; got != `{"success":false,"error":"invalid_backup_password"}` {
+		t.Fatalf("expected invalid_backup_password, got %s", got)
+	}
+
+	// Mirror desktop_proxy_commands.dart exportCatalogBackup v2: mark surviving
+	// remote subscriptions eligible+confirmed before sealing so Go keeps them
+	// and strips the transient flags before encrypting.
+	sealCatalog := map[string]any{}
+	for k, v := range sanReply.Data.Catalog {
+		sealCatalog[k] = v
+	}
+	if rawSubs, ok := sealCatalog["subscriptions"].([]any); ok {
+		marked := make([]any, 0, len(rawSubs))
+		for _, item := range rawSubs {
+			sub := map[string]any{}
+			for k, v := range item.(map[string]any) {
+				sub[k] = v
+			}
+			if sub["url"] != nil {
+				sub["sharingStatus"] = "eligible"
+				sub["confirmed"] = true
+			}
+			marked = append(marked, sub)
+		}
+		sealCatalog["subscriptions"] = marked
+	}
+
+	sealReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     "sealCatalogBackupV2",
+		"payload":    map[string]any{"catalog": sealCatalog, "password": "correct-horse-battery", "policyGroupImportVersion": 0},
+	})
+	var sealReply struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Version int    `json:"version"`
+			Text    string `json:"text"`
+		} `json:"data"`
+	}
+	sealRes := dispatch(string(sealReq))
+	if err := json.Unmarshal([]byte(sealRes.text), &sealReply); err != nil || !sealReply.Success || sealReply.Data.Version != 2 || sealReply.Data.Text == "" {
+		t.Fatalf("sealCatalogBackupV2 failed: %s", sealRes.text)
+	}
+
+	openReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     "openCatalogBackupV2",
+		"payload":    map[string]any{"text": sealReply.Data.Text, "password": "correct-horse-battery", "policyGroupImportVersion": 0, "remapIds": true},
+	})
+	var openReply struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Version int            `json:"version"`
+			Catalog map[string]any `json:"catalog"`
+			Remap   map[string]any `json:"remap"`
+			Repair  map[string]any `json:"repair"`
+		} `json:"data"`
+	}
+	openRes := dispatch(string(openReq))
+	if err := json.Unmarshal([]byte(openRes.text), &openReply); err != nil || !openReply.Success || openReply.Data.Version != 2 || openReply.Data.Remap == nil {
+		t.Fatalf("openCatalogBackupV2 failed: %s", openRes.text)
+	}
+	if subs, ok := openReply.Data.Catalog["subscriptions"].([]any); !ok || len(subs) != 2 {
+		t.Fatalf("expected local + eligible remote subscriptions to survive sealing, got %s", openRes.text)
+	}
+	if strings.Contains(openRes.text, "sharingStatus") || strings.Contains(openRes.text, "confirmed") {
+		t.Fatalf("sealed backup leaked transient eligibility markers: %s", openRes.text)
+	}
+
+	valReq, _ := json.Marshal(map[string]any{
+		"apiVersion": 1,
+		"method":     "validateCatalogBackupV2",
+		"payload":    map[string]any{"catalog": openReply.Data.Catalog, "policyGroupImportVersion": 0},
+	})
+	var valReply struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Version int `json:"version"`
+		} `json:"data"`
+	}
+	valRes := dispatch(string(valReq))
+	if err := json.Unmarshal([]byte(valRes.text), &valReply); err != nil || !valReply.Success || valReply.Data.Version != 2 {
+		t.Fatalf("validateCatalogBackupV2 failed: %s", valRes.text)
+	}
+}

@@ -287,6 +287,11 @@ final class DesktopCatalog {
         : null;
   }
 
+  bool _sourceIsRestrictedForBackup(CatalogMap source) =>
+      _backupExclusionReason(source) != null ||
+      (source['url'] != null &&
+          const {'pending', 'needsApproval'}.contains(source['status']));
+
   /// What a backup carries: every subscription and its routing, minus
   /// providers that forbid sharing (`hideURL`) or have not been refreshed
   /// since Elarni checked that flag. Excluded subscriptions are named in
@@ -303,12 +308,32 @@ final class DesktopCatalog {
         included.add(source);
       }
     }
+    final includedIds = {for (final source in included) source['id']};
+    bool routeExcluded(CatalogMap route) {
+      if (route['hideURL'] == true) return true;
+      if (left.contains(route['providerSubscriptionId'])) return true;
+      if (route['derivedFromSubscriptionIds'] case final List deps) {
+        for (final dep in deps) {
+          if (left.contains(dep) || !includedIds.contains(dep)) return true;
+        }
+      }
+      return false;
+    }
+
     final kept = [
       for (final route in routes)
-        if (!left.contains(route['providerSubscriptionId'])) route,
+        if (!routeExcluded(route)) route,
     ];
-    if (excluded.isNotEmpty && included.isEmpty && kept.isEmpty)
-      throw desktopError(excluded.first['reason']! as String);
+    final hadRestrictedRoute = routes.any(routeExcluded);
+    if ((excluded.isNotEmpty || hadRestrictedRoute) &&
+        included.isEmpty &&
+        kept.isEmpty) {
+      throw desktopError(
+        excluded.isNotEmpty
+            ? excluded.first['reason']! as String
+            : 'sharing_disabled',
+      );
+    }
     final keptRoutes = {for (final route in kept) route['id']};
     final document = {
       'version': 1,
@@ -365,86 +390,109 @@ final class DesktopCatalog {
   /// Pre-sanitization backup v2 catalog input carrying local sharing/eligibility
   /// metadata for Rust `sanitizeCatalogBackupV2`. Never includes private
   /// credentials, approvals, bindings, runtime choices, or downloaded assets.
-  CatalogMap backupV2Input() => {
-    'version': catalogBackupVersionV2,
-    if (selected != null) 'selectedNodeId': selected,
-    'subscriptions': [
+  CatalogMap backupV2Input() {
+    final presentSourceIds = {
       for (final source in sources)
-        () {
-          final metadata = catalogMap(source['metadata'] ?? const {});
-          final remote = source['url'] != null;
-          final reason = _backupExclusionReason(source);
-          final unconfirmed =
-              remote &&
-              reason == null &&
-              const {'pending', 'needsApproval'}.contains(source['status']);
-          final rawFetch = source['fetchOptions'];
-          final fetchOptions = rawFetch is Map
-              ? <String, String>{
-                  for (final MapEntry(:key, :value) in rawFetch.entries)
-                    if (key is String && value != null) key: '$value',
-                }
-              : const <String, String>{};
-          return <String, Object?>{
-            for (final key in [
-              'id',
-              'name',
-              'url',
-              'shareLink',
-              'fallbackHosts',
-              'manualRouting',
-            ])
-              if (source[key] != null) key: source[key],
-            if (fetchOptions.isNotEmpty) 'fetchOptions': fetchOptions,
-            'nodes': [
-              for (final node in catalogList(source['nodes']))
-                {
-                  ...backupNode(node),
-                  if (node['hideURL'] == true) 'hideURL': true,
-                },
-            ],
-            if (catalogList(source['hiddenNodes'] ?? const []).isNotEmpty)
-              'hiddenNodes': [
-                for (final node in catalogList(
-                  source['hiddenNodes'] ?? const [],
-                ))
+        if (source['id'] case final String sid) sid,
+    };
+    return {
+      'version': catalogBackupVersionV2,
+      if (selected != null) 'selectedNodeId': selected,
+      'subscriptions': [
+        for (final source in sources)
+          () {
+            final metadata = catalogMap(source['metadata'] ?? const {});
+            final remote = source['url'] != null;
+            final reason = _backupExclusionReason(source);
+            final unconfirmed =
+                remote &&
+                reason == null &&
+                const {'pending', 'needsApproval'}.contains(source['status']);
+            final rawFetch = source['fetchOptions'];
+            final fetchOptions = rawFetch is Map
+                ? <String, String>{
+                    for (final MapEntry(:key, :value) in rawFetch.entries)
+                      if (key is String && value != null) key: '$value',
+                  }
+                : const <String, String>{};
+            return <String, Object?>{
+              for (final key in [
+                'id',
+                'name',
+                'url',
+                'shareLink',
+                'fallbackHosts',
+                'manualRouting',
+              ])
+                if (source[key] != null) key: source[key],
+              if (fetchOptions.isNotEmpty) 'fetchOptions': fetchOptions,
+              'nodes': [
+                for (final node in catalogList(source['nodes']))
                   {
                     ...backupNode(node),
                     if (node['hideURL'] == true) 'hideURL': true,
                   },
               ],
-            if (metadata['hideURL'] == true) 'hideURL': true,
-            'sharingStatus':
-                reason ?? (unconfirmed ? 'unconfirmed' : 'eligible'),
-            'confirmed': !unconfirmed && reason == null,
-          };
-        }(),
-    ],
-    'routes': [
-      for (final route in routes)
-        <String, Object?>{
-          'id': route['id'],
-          'profile': route['profile'],
-          'enabled': route['enabled'] == true,
-          'edited': route['edited'] == true,
-          if (route['providerSubscriptionId'] != null)
-            'providerSubscriptionId': route['providerSubscriptionId'],
-          if (route['providerSubscriptionId'] != null &&
-              route['original'] != null)
-            'providerProfile': route['original'],
-          if (route['policy'] is Map) 'policy': route['policy'],
-          if (route['hideURL'] == true) 'hideURL': true,
-          if (route['derivedFromSubscriptionIds'] case final List deps
-              when deps.isNotEmpty)
-            'derivedFromSubscriptionIds': List<String>.from(deps),
-        },
-    ],
-    'assignments': {
-      for (final MapEntry(:key, :value) in assignments.entries)
-        if (value is String) key: value,
-    },
-    'policyGroups': [for (final group in policyGroups) copyCatalog(group)],
-  };
+              if (catalogList(source['hiddenNodes'] ?? const []).isNotEmpty)
+                'hiddenNodes': [
+                  for (final node in catalogList(
+                    source['hiddenNodes'] ?? const [],
+                  ))
+                    {
+                      ...backupNode(node),
+                      if (node['hideURL'] == true) 'hideURL': true,
+                    },
+                ],
+              if (metadata['hideURL'] == true) 'hideURL': true,
+              'sharingStatus':
+                  reason ?? (unconfirmed ? 'unconfirmed' : 'eligible'),
+              'confirmed': !unconfirmed && reason == null,
+            };
+          }(),
+      ],
+      'routes': [
+        for (final route in routes)
+          () {
+            final rawDeps = route['derivedFromSubscriptionIds'] is List
+                ? [
+                    for (final dep
+                        in route['derivedFromSubscriptionIds'] as List)
+                      if (dep is String && dep.isNotEmpty) dep,
+                  ]
+                : const <String>[];
+            final presentDeps = [
+              for (final dep in rawDeps)
+                if (presentSourceIds.contains(dep)) dep,
+            ];
+            final hideUrl =
+                route['hideURL'] == true ||
+                rawDeps.any((dep) => !presentSourceIds.contains(dep));
+            return <String, Object?>{
+              'id': route['id'],
+              'profile': sanitizeHappProfileMap(catalogMap(route['profile'])),
+              'enabled': route['enabled'] == true,
+              'edited': route['edited'] == true,
+              if (route['providerSubscriptionId'] != null)
+                'providerSubscriptionId': route['providerSubscriptionId'],
+              if (route['providerSubscriptionId'] != null &&
+                  route['original'] != null)
+                'providerProfile': sanitizeHappProfileMap(
+                  catalogMap(route['original']),
+                ),
+              if (route['policy'] is Map) 'policy': route['policy'],
+              if (hideUrl) 'hideURL': true,
+              if (presentDeps.isNotEmpty)
+                'derivedFromSubscriptionIds': presentDeps,
+            };
+          }(),
+      ],
+      'assignments': {
+        for (final MapEntry(:key, :value) in assignments.entries)
+          if (value is String) key: value,
+      },
+      'policyGroups': [for (final group in policyGroups) copyCatalog(group)],
+    };
+  }
 
   /// Produces a v1 backup when the catalog has no v2 policy state, or a
   /// Rust-sanitized, normalized v2 backup DTO plus local exclusion reports
@@ -482,10 +530,13 @@ final class DesktopCatalog {
     );
     final normalized = catalogMap(sanitized['catalog']);
     final counts = catalogMap(sanitized['excluded']);
-    if (excluded.isNotEmpty &&
+    final hadRestrictedRoute = routes.any((r) => r['hideURL'] == true);
+    if ((excluded.isNotEmpty || hadRestrictedRoute) &&
         catalogList(normalized['subscriptions']).isEmpty &&
         catalogList(normalized['routes']).isEmpty) {
-      final first = excluded.first['reason']! as String;
+      final first = excluded.isNotEmpty
+          ? excluded.first['reason']! as String
+          : 'sharing_disabled';
       throw desktopError(
         first == 'unconfirmed' ? 'approval_required' : first,
       );
@@ -632,6 +683,13 @@ final class DesktopCatalog {
           )['profile'],
         );
       }
+      if (route['policy'] is Map) {
+        final restoredPolicy = RoutingPolicy.fromMap(
+          catalogMap(route['policy']),
+        );
+        profile['RouteOrder'] = restoredPolicy.routeOrder;
+        syncManagedDestinations(profile, restoredPolicy);
+      }
       putRoute({
         'id': route['id']! as String,
         'name': display(profile['Name']) ?? 'Routing profile',
@@ -673,13 +731,42 @@ final class DesktopCatalog {
 
     data['assignments'] = catalogMap(normalized['assignments']);
     data['selectedNodeId'] = normalized['selectedNodeId'];
+    CatalogMap? budgetPreview;
     if (hasPolicy) {
       data['policyGroups'] = [for (final g in restoredGroups) copyCatalog(g)];
       rebuildPolicyBindings();
+      final unactivatableRoutes = <CatalogMap>[];
+      for (final item in routes) {
+        if (item['enabled'] != true || item['policy'] is! Map) continue;
+        final routeBudget = policyBudget(routeId: item['id']! as String);
+        if (routeBudget['admitted'] != true) {
+          unactivatableRoutes.add({
+            'profileId': item['id']! as String,
+            'name': item['name'],
+            if (routeBudget['exceeded'] != null)
+              'exceeded': routeBudget['exceeded'],
+            if (routeBudget['error'] != null) 'error': routeBudget['error'],
+          });
+        }
+      }
+      final selectedBudget = selected != null
+          ? policyBudget(selectedNodeId: selected)
+          : null;
+      budgetPreview = {
+        'admitted':
+            (selectedBudget == null || selectedBudget['admitted'] == true) &&
+            unactivatableRoutes.isEmpty,
+        if (selectedBudget != null) 'selected': selectedBudget,
+        'unactivatableRoutes': unactivatableRoutes,
+      };
     }
+    final visibleNodeIds = {
+      for (final source in sources)
+        for (final node in catalogList(source['nodes'])) node['id']! as String,
+    };
     _remapPerAppAfterRestore(previous, {
       for (final MapEntry(:key, :value) in nodeRemap.entries)
-        if (value is String) key: value,
+        if (value is String && visibleNodeIds.contains(value)) key: value,
     });
     data.remove('automation');
     data.remove('automationEpisode');
@@ -688,6 +775,7 @@ final class DesktopCatalog {
       'version': catalogBackupVersionV2,
       'remap': effectiveRemap,
       'repair': effectiveRepair,
+      if (budgetPreview != null) 'budget': budgetPreview,
     };
   }
 
@@ -1776,8 +1864,14 @@ final class DesktopCatalog {
 
   /// Rebuilds `policyBindings` from current policies and groups while
   /// preserving existing trusted evidence and pending confirmations for
-  /// unchanged locators.
-  void rebuildPolicyBindings() {
+  /// unchanged locators. Absent member bindings are dropped for any group in
+  /// [dropAbsentMembersForGroups] or specific locator keys in
+  /// [dropAbsentMemberKeys] so intentional user removals never resurface on
+  /// reconciliation.
+  void rebuildPolicyBindings({
+    Set<String> dropAbsentMembersForGroups = const {},
+    Set<String> dropAbsentMemberKeys = const {},
+  }) {
     if (!isV2) return;
     final existing = <String, CatalogMap>{
       for (final b in policyBindings) _locatorKey(catalogMap(b['locator'])): b,
@@ -1851,13 +1945,17 @@ final class DesktopCatalog {
           memberIndex: i,
         );
       }
-      // Keep unavailable/removed member bindings that still track repair state.
-      for (final b in policyBindings) {
-        final loc = catalogMap(b['locator']);
-        if (loc['kind'] == 'groupMember' &&
-            loc['groupId'] == group.id &&
-            !group.members.any((m) => m.id == loc['memberId'])) {
-          updated.add(copyCatalog(b));
+      // Keep unavailable/removed member bindings that still track genuine
+      // repair state, but never retain members intentionally removed by user edits.
+      if (!dropAbsentMembersForGroups.contains(group.id)) {
+        for (final b in policyBindings) {
+          final loc = catalogMap(b['locator']);
+          if (loc['kind'] == 'groupMember' &&
+              loc['groupId'] == group.id &&
+              !group.members.any((m) => m.id == loc['memberId']) &&
+              !dropAbsentMemberKeys.contains(_locatorKey(loc))) {
+            updated.add(copyCatalog(b));
+          }
         }
       }
     }
@@ -1932,16 +2030,27 @@ final class DesktopCatalog {
     final activeNodeId = selectedNodeId ?? selected;
     CatalogMap? activeRoute;
     CatalogMap? baseConfig;
-    if (routeId != null) {
-      activeRoute = route(routeId);
-    } else if (activeNodeId != null) {
+    if (activeNodeId != null) {
       final found = findNodeById(activeNodeId);
       if (found != null) {
         baseConfig = catalogMap(found.node['config']);
-        final assignedId = assignments[found.subscriptionId] as String?;
-        if (assignedId != null) activeRoute = route(assignedId);
+        if (routeId == null) {
+          final assignedId = assignments[found.subscriptionId] as String?;
+          if (assignedId != null) activeRoute = route(assignedId);
+        }
       }
     }
+    if (routeId != null) {
+      activeRoute = route(routeId);
+    }
+    final budgetBaseConfig = baseConfig == null
+        ? null
+        : <String, Object?>{'kind': 'json', 'value': baseConfig};
+    final primaryConfig = baseConfig == null
+        ? null
+        : <String, Object?>{
+            'payload': {'kind': 'json', 'value': baseConfig},
+          };
     if (activeRoute == null ||
         activeRoute['enabled'] != true ||
         activeRoute['policy'] is! Map) {
@@ -1949,7 +2058,8 @@ final class DesktopCatalog {
         domain,
         deviceClass: deviceClass,
         policyActive: false,
-        baseConfig: baseConfig,
+        primaryConfig: primaryConfig,
+        baseConfig: budgetBaseConfig,
       );
     }
     final policy = RoutingPolicy.fromMap(catalogMap(activeRoute['policy']));
@@ -1965,18 +2075,42 @@ final class DesktopCatalog {
       ...directServers,
       for (final g in refGroups) ...g.members.map((m) => m.server),
     };
+    final effectiveRouteModel = activeRoute['routeModel'] is Map
+        ? <String, Object?>{
+            'payload': {
+              'kind': 'json',
+              'value': catalogMap(activeRoute['routeModel']),
+            },
+          }
+        : null;
     return RoutingPolicyBridge.routingPolicyBudget(
       domain,
       deviceClass: deviceClass,
       policyActive: true,
+      primaryConfig: primaryConfig,
+      effectiveRouteModel: effectiveRouteModel,
       directPolicyServers: [for (final s in directServers) s.toMap()],
-      reachableGroups: [for (final g in refGroups) g.toMap()],
+      reachableGroups: [
+        for (final g in refGroups)
+          {
+            'groupId': g.id,
+            'members': [for (final m in g.members) m.server.toMap()],
+          },
+      ],
       policyServers: [
         for (final s in allServers)
           if (findServer(s) case final found?)
-            {'server': s.toMap(), 'config': catalogMap(found.node['config'])},
+            {
+              'server': s.toMap(),
+              'config': {
+                'payload': {
+                  'kind': 'json',
+                  'value': catalogMap(found.node['config']),
+                },
+              },
+            },
       ],
-      baseConfig: baseConfig,
+      baseConfig: budgetBaseConfig,
     );
   }
 
@@ -2083,7 +2217,9 @@ final class DesktopCatalog {
     );
     _ensureV2();
     data['policyGroups'] = [for (final g in validated) g.toMap()];
-    rebuildPolicyBindings();
+    rebuildPolicyBindings(
+      dropAbsentMembersForGroups: members != null ? {groupId} : const {},
+    );
     bumpRevision();
     return validated[index].toMap();
   }
@@ -2118,8 +2254,9 @@ final class DesktopCatalog {
       strategy: group.strategy,
       members: group.members,
       selectedMemberId: memberId,
-      blockedReason: group.blockedReason,
+      blockedReason: null,
     );
+    updated.validate(PolicyValidationMode.trustedRepair, nodes: catalogNodeIndex());
     final next = [
       for (var i = 0; i < groups.length; i++)
         i == index ? updated.toMap() : groups[i],
@@ -2163,6 +2300,52 @@ final class DesktopCatalog {
     return impact;
   }
 
+  /// Synchronizes non-DNS `ManagedSources[].destination` on [profile] with
+  /// [policy]'s managed rule targets (`direct` -> `direct`, `proxy` -> `proxy`,
+  /// and `block` / `server` / `group` / `unavailable` -> fail-closed `block`),
+  /// matching Rust `portable_managed_destination`. Returns whether any source
+  /// destination changed.
+  static bool syncManagedDestinations(
+    CatalogMap profile,
+    RoutingPolicy policy,
+  ) {
+    final managed = catalogList(profile['ManagedSources']);
+    if (managed.isEmpty) return false;
+    final targetBySourceId = <String, PolicyTarget>{
+      for (final rule in policy.rules)
+        if (rule.kind == 'managed' &&
+            rule.sourceId != null &&
+            rule.target != null)
+          rule.sourceId!: rule.target!,
+    };
+    var changed = false;
+    final updated = <CatalogMap>[];
+    for (final src in managed) {
+      final copy = copyCatalog(src);
+      final dest = copy['destination'] as String?;
+      final sid = copy['id'] as String?;
+      if (dest != 'dns' && sid != null) {
+        final target = targetBySourceId[sid];
+        if (target != null) {
+          final nextDest = switch (target.kind) {
+            'direct' => 'direct',
+            'proxy' => 'proxy',
+            _ => 'block',
+          };
+          if (copy['destination'] != nextDest) {
+            copy['destination'] = nextDest;
+            changed = true;
+          }
+        }
+      }
+      updated.add(copy);
+    }
+    if (changed) {
+      profile['ManagedSources'] = updated;
+    }
+    return changed;
+  }
+
   /// Saves a validated profile-local [RoutingPolicy], lazily migrating v1 -> v2.
   CatalogMap updateRoutingPolicy(
     String routeId,
@@ -2179,6 +2362,8 @@ final class DesktopCatalog {
     );
     final lists = catalogMap(item['lists'] ?? const {});
     final revs = catalogMap(item['managedRevisions'] ?? const {});
+    profile['RouteOrder'] = policy.routeOrder;
+    syncManagedDestinations(profile, policy);
     final managedInput = <String, CatalogMap>{
       for (final src in catalogList(profile['ManagedSources']))
         if (src['id'] case final String sid)
@@ -2190,7 +2375,6 @@ final class DesktopCatalog {
                 }
               : const {'state': 'missing'},
     };
-    profile['RouteOrder'] = policy.routeOrder;
     final validation = RoutingPolicyBridge.validateRoutingPolicy(
       domain,
       profile: profile,
@@ -2212,6 +2396,16 @@ final class DesktopCatalog {
       'policy': policy.toMap(),
       'edited': true,
     });
+    // Protect subscriptions currently assigned to this policy-bearing route
+    // from silent removal or replacement by background provider directives.
+    for (final src in sources) {
+      final sid = src['id'] as String?;
+      if (sid != null &&
+          assignments[sid] == routeId &&
+          src['manualRouting'] != true) {
+        putSource({...src, 'manualRouting': true});
+      }
+    }
     rebuildPolicyBindings();
     bumpRevision();
     return {
@@ -2305,17 +2499,28 @@ final class DesktopCatalog {
           ),
         );
       }
+      final nextPolicy = RoutingPolicy(
+        version: policy.version,
+        rules: newRules,
+      );
+      final profile = copyCatalog(catalogMap(item['profile']));
+      final destChanged = syncManagedDestinations(profile, nextPolicy);
       putRoute({
         ...item,
-        'policy': RoutingPolicy(
-          version: policy.version,
-          rules: newRules,
-        ).toMap(),
+        if (destChanged) ...{
+          'profile': profile,
+          'routeModel': domain('mergeManagedRouting', {
+            'profile': profile,
+            'lists': catalogMap(item['lists'] ?? const {}),
+          })['routeModel'],
+        },
+        'policy': nextPolicy.toMap(),
       });
     }
 
     // Update affected policy groups (replace member server or preserve repair
     // state when removing a referenced member).
+    final dropAbsentMemberKeys = <String>{};
     if (server != null || removedSubscriptionId != null) {
       final nextGroups = <CatalogMap>[];
       for (final rawGroup in policyGroups) {
@@ -2333,7 +2538,23 @@ final class DesktopCatalog {
               nextMembers.add(
                 PolicyGroupMember(id: m.id, server: replacement!.server!),
               );
+            } else {
+              dropAbsentMemberKeys.add(
+                _locatorKey({
+                  'kind': 'groupMember',
+                  'groupId': group.id,
+                  'memberId': m.id,
+                }),
+              );
             }
+          } else if (action != 'repair') {
+            dropAbsentMemberKeys.add(
+              _locatorKey({
+                'kind': 'groupMember',
+                'groupId': group.id,
+                'memberId': m.id,
+              }),
+            );
           }
         }
         if (!changed) {
@@ -2366,7 +2587,7 @@ final class DesktopCatalog {
       }
       data['policyGroups'] = nextGroups;
     }
-    rebuildPolicyBindings();
+    rebuildPolicyBindings(dropAbsentMemberKeys: dropAbsentMemberKeys);
   }
 
   /// Reconciles local policy bindings & shared groups via Rust
@@ -2422,7 +2643,21 @@ final class DesktopCatalog {
     for (final r in routes) {
       final pid = r['id']! as String;
       if (updatedById.containsKey(pid)) {
-        putRoute({...r, 'policy': updatedById[pid]});
+        final nextPolicyMap = updatedById[pid]!;
+        final nextPolicy = RoutingPolicy.fromMap(nextPolicyMap);
+        final profile = copyCatalog(catalogMap(r['profile']));
+        final destChanged = syncManagedDestinations(profile, nextPolicy);
+        putRoute({
+          ...r,
+          if (destChanged) ...{
+            'profile': profile,
+            'routeModel': domain('mergeManagedRouting', {
+              'profile': profile,
+              'lists': catalogMap(r['lists'] ?? const {}),
+            })['routeModel'],
+          },
+          'policy': nextPolicyMap,
+        });
       }
     }
     data['policyGroups'] = catalogList(reply['policyGroups']);
@@ -2507,34 +2742,41 @@ final class DesktopCatalog {
     bool allowManagedSnapshot = false,
   }) {
     final item = route(routeId);
-    final profile = catalogMap(item['profile']);
+    final profile = sanitizeHappProfileMap(catalogMap(item['profile']));
     final lists = catalogMap(item['lists'] ?? const {});
-    final revs = catalogMap(item['managedRevisions'] ?? const {});
     final managedInput = <String, CatalogMap>{
       for (final src in catalogList(profile['ManagedSources']))
         if (src['id'] case final String sid)
           sid: lists[sid] is List
-              ? {
-                  'state': 'ready',
-                  'domains': lists[sid],
-                  if (revs[sid] is String) 'revision': revs[sid],
-                }
+              ? {'state': 'ready', 'domains': lists[sid]}
               : const {'state': 'missing'},
     };
     var hideUrl = item['hideURL'] == true;
-    final restrictedUrls = <String>[];
+    final provenanceIds = <String>{
+      if (item['providerSubscriptionId'] case final String pid when pid.isNotEmpty)
+        pid,
+      if (item['derivedFromSubscriptionIds'] case final List deps)
+        for (final dep in deps)
+          if (dep is String && dep.isNotEmpty) dep,
+    };
+    final sourceById = <String, CatalogMap>{
+      for (final src in sources)
+        if (src['id'] case final String sid) sid: src,
+    };
+    for (final pid in provenanceIds) {
+      final src = sourceById[pid];
+      if (src == null || _sourceIsRestrictedForBackup(src)) {
+        hideUrl = true;
+      }
+    }
+    final restrictedUrls = <String>{};
     for (final src in sources) {
-      final meta = catalogMap(src['metadata'] ?? const {});
-      final restricted =
-          meta['hideURL'] == true ||
-          catalogList(src['nodes']).any((n) => n['hideURL'] == true) ||
-          catalogList(
-            src['hiddenNodes'] ?? const [],
-          ).any((n) => n['hideURL'] == true);
-      if (restricted) {
-        if (src['id'] == item['providerSubscriptionId']) hideUrl = true;
+      if (_sourceIsRestrictedForBackup(src)) {
         if (src['url'] case final String u when u.isNotEmpty) {
           restrictedUrls.add(u);
+        }
+        if (src['shareLink'] case final String s when s.isNotEmpty) {
+          restrictedUrls.add(s);
         }
       }
     }
@@ -2548,7 +2790,7 @@ final class DesktopCatalog {
       acceptLoss: acceptLoss,
       allowManagedSnapshot: allowManagedSnapshot,
       hideUrl: hideUrl,
-      restrictedUrls: restrictedUrls,
+      restrictedUrls: restrictedUrls.toList()..sort(),
     );
   }
 
@@ -2584,6 +2826,23 @@ final class DesktopCatalog {
       duplicatedPolicy = cloned.policy.toMap();
       customRuleIdRemap.addAll(cloned.ruleIdMap);
     }
+    final derived = <String>{
+      if (old['providerSubscriptionId'] case final String pid when pid.isNotEmpty)
+        pid,
+      if (old['derivedFromSubscriptionIds'] case final List deps)
+        for (final dep in deps)
+          if (dep is String && dep.isNotEmpty) dep,
+    };
+    final sourceById = <String, CatalogMap>{
+      for (final src in sources)
+        if (src['id'] case final String sid) sid: src,
+    };
+    final derivedHideUrl =
+        old['hideURL'] == true ||
+        derived.any((sid) {
+          final src = sourceById[sid];
+          return src == null || _backupExclusionReason(src) == 'sharing_disabled';
+        });
     final created = <String, Object?>{
       ...copyCatalog(old),
       'id': copyId,
@@ -2593,6 +2852,9 @@ final class DesktopCatalog {
       'source': 'local',
       'providerSubscriptionId': null,
       'edited': false,
+      if (derived.isNotEmpty)
+        'derivedFromSubscriptionIds': (derived.toList()..sort()),
+      if (derivedHideUrl) 'hideURL': true,
       if (duplicatedPolicy != null) 'policy': duplicatedPolicy,
     };
     putRoute(created);
@@ -3037,15 +3299,35 @@ final class DesktopCatalog {
       for (final node in catalogList(current['hiddenNodes'] ?? const []))
         node['id']! as String,
     ]);
+    final deletedRestricted = _sourceIsRestrictedForBackup(current);
     final removedRoutes = [
       for (final item in routes)
         if (item['providerSubscriptionId'] == id) item['id']! as String,
     ];
     data['subscriptions'] = sources.where((item) => item['id'] != id).toList();
     data['assignments'] = assignments..remove(id);
-    data['profiles'] = routes
-        .where((item) => item['providerSubscriptionId'] != id)
-        .toList();
+    data['profiles'] = [
+      for (final item in routes)
+        if (item['providerSubscriptionId'] != id)
+          () {
+            final rawDeps = item['derivedFromSubscriptionIds'];
+            if (rawDeps is! List || !rawDeps.contains(id)) return item;
+            final nextDeps = [
+              for (final dep in rawDeps)
+                if (dep is String && dep.isNotEmpty && dep != id) dep,
+            ];
+            final updated = copyCatalog(item);
+            if (nextDeps.isEmpty) {
+              updated.remove('derivedFromSubscriptionIds');
+            } else {
+              updated['derivedFromSubscriptionIds'] = nextDeps;
+            }
+            if (deletedRestricted) {
+              updated['hideURL'] = true;
+            }
+            return updated;
+          }(),
+    ];
     final validRoutes = routes.map((item) => item['id']).toSet();
     data['assignments'] = assignments
       ..removeWhere((_, value) => !validRoutes.contains(value));
@@ -3419,13 +3701,29 @@ final class DesktopCatalog {
         },
       };
     }
-    final imported = await native('importClientProfiles', {
-      'text': feed['body']! as String,
-      'sourceURL': url,
-      // The core reads what the provider said (headers, body directives).
-      'headers': catalogMap(feed['headers'] ?? {}),
-      'policyGroupImportVersion': policyGroupImportVersion,
-    });
+    final body = feed['body']! as String;
+    final feedHeaders = catalogMap(feed['headers'] ?? {});
+    final CatalogMap imported;
+    try {
+      imported = await native('importClientProfiles', {
+        'text': body,
+        'sourceURL': url,
+        // The core reads what the provider said (headers, body directives).
+        'headers': feedHeaders,
+        'policyGroupImportVersion': policyGroupImportVersion,
+      });
+    } on PlatformException catch (error) {
+      if (error.code == 'unsupported_profile' &&
+          policyGroupImportVersion < policyGroupImportV1 &&
+          looksLikeDisabledClashPolicyGroupInput(body, headers: feedHeaders)) {
+        throw PlatformException(
+          code: 'unsupported_profile',
+          message: error.message ?? desktopError('unsupported_profile').message,
+          details: policyGroupImportRefusalMarker,
+        );
+      }
+      rethrow;
+    }
     for (final item in catalogList(imported['profiles'])) {
       validateImportedPolicyGroups(
         item['config'],
@@ -3865,11 +4163,21 @@ final class DesktopCatalog {
     throw desktopError('invalid_profile');
   }
 
-  // Once the user assigns a subscription's routing, the provider's directives
-  // no longer change it; refreshes still update the provider's own profile.
+  // Once the user assigns a subscription's routing, or attaches a local policy
+  // to its assigned profile, the provider's directives no longer change it;
+  // refreshes still update the provider's own profile.
   void assignRouting(String sourceID, String? routeID, {bool byUser = true}) {
     final current = source(sourceID);
-    if (!byUser && current['manualRouting'] == true) return;
+    if (!byUser) {
+      if (current['manualRouting'] == true) return;
+      final existingRouteId = assignments[sourceID];
+      if (existingRouteId is String && existingRouteId != routeID) {
+        final existingRoute = routes
+            .where((item) => item['id'] == existingRouteId)
+            .firstOrNull;
+        if (existingRoute != null && existingRoute['policy'] is Map) return;
+      }
+    }
     data['assignments'] = routeID == null
         ? (assignments..remove(sourceID))
         : (assignments..[sourceID] = routeID);
@@ -3989,6 +4297,7 @@ final class DesktopCatalog {
           dnsManagedIds: dnsIds,
         );
         profile['RouteOrder'] = existingPolicy.routeOrder;
+        syncManagedDestinations(profile, existingPolicy);
         keptPolicy = existingPolicy.toMap();
       } else if (overwritePolicy) {
         keptPolicy = null;
@@ -4006,6 +4315,7 @@ final class DesktopCatalog {
       if (oldSources.any(
             (old) => [
               'id',
+              'url',
               'destination',
               'matchMode',
             ].every((key) => old[key] == item[key]),
@@ -4043,7 +4353,6 @@ final class DesktopCatalog {
       'profile': profile,
       'original': provider != null ? profile : previous?['original'] ?? profile,
       'lists': retained,
-      if (retainedRevs.isNotEmpty) 'managedRevisions': retainedRevs,
       'managedApprovalRequired': retainedApproval,
       'routeModel': routeModel,
       'geofileStatus':
@@ -4062,6 +4371,11 @@ final class DesktopCatalog {
         if (retainedApproval.isEmpty) 'managedFailures': 0,
       },
     };
+    if (retainedRevs.isNotEmpty) {
+      nextRoute['managedRevisions'] = retainedRevs;
+    } else {
+      nextRoute.remove('managedRevisions');
+    }
     if (keptPolicy != null) {
       nextRoute['policy'] = keptPolicy;
     } else {

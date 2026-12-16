@@ -520,8 +520,9 @@ extension _ProxyCatalog on DesktopProxy {
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
       _validateSettings(candidate.settings);
-      // Background refreshes must never silently downgrade a v2 catalog or
-      // drop a profile's local routing policy.
+      // Background refreshes must never silently downgrade a v2 catalog,
+      // drop a profile's local routing policy, or strip active policy
+      // protection from any subscription or the selected server.
       if (automatic) {
         if (before.isV2 && !candidate.isV2) {
           throw desktopError('policy_revision_conflict');
@@ -535,6 +536,43 @@ extension _ProxyCatalog on DesktopProxy {
                 candidateRoutes.containsKey(r['id']) &&
                 candidateRoutes[r['id']]?['policy'] is! Map) {
               throw desktopError('policy_revision_conflict');
+            }
+          }
+          bool hasActiveAssignedPolicy(DesktopCatalog cat, String subId) {
+            final rid = cat.assignments[subId];
+            if (rid is! String) return false;
+            final assigned = cat.routes
+                .where((r) => r['id'] == rid)
+                .firstOrNull;
+            return assigned != null &&
+                assigned['enabled'] == true &&
+                assigned['policy'] is Map;
+          }
+
+          final candidateSubIds = {
+            for (final s in candidate.sources) s['id'],
+          };
+          for (final s in before.sources) {
+            final subId = s['id'] as String?;
+            if (subId != null &&
+                candidateSubIds.contains(subId) &&
+                hasActiveAssignedPolicy(before, subId) &&
+                !hasActiveAssignedPolicy(candidate, subId)) {
+              throw desktopError('policy_revision_conflict');
+            }
+          }
+          if (before.selected case final String beforeSelectedId) {
+            final beforeNode = before.findNodeById(beforeSelectedId);
+            if (beforeNode != null &&
+                hasActiveAssignedPolicy(before, beforeNode.subscriptionId)) {
+              final candSelectedId = candidate.selected;
+              final candNode = candSelectedId == null
+                  ? null
+                  : candidate.findNodeById(candSelectedId);
+              if (candNode != null &&
+                  !hasActiveAssignedPolicy(candidate, candNode.subscriptionId)) {
+                throw desktopError('policy_revision_conflict');
+              }
             }
           }
         }
@@ -1173,12 +1211,28 @@ extension _ProxyCatalog on DesktopProxy {
       ? _domainIO(operation, payload)
       : DesktopProxy._domainOff(domainPath, operation, payload);
 
+  static bool _nodeHasActivePolicy(DesktopCatalog catalog, CatalogMap node) {
+    final found = catalog.findNodeById(node['id']! as String);
+    if (found == null) return false;
+    final routeId = catalog.assignments[found.subscriptionId];
+    if (routeId is! String) return false;
+    final assigned = catalog.routes
+        .where((r) => r['id'] == routeId)
+        .firstOrNull;
+    return assigned != null &&
+        assigned['enabled'] == true &&
+        assigned['policy'] is Map;
+  }
+
   Future<String> _compile(DesktopCatalog catalog, CatalogMap node) async {
     if (_domainIO case final io?) {
       final reply = await io('compileProfile', {
         'nodeId': node['id']! as String,
         'catalog': catalog.data,
       });
+      if (_nodeHasActivePolicy(catalog, node)) {
+        assertPolicyVersion(reply);
+      }
       return reply['configUtf8']! as String;
     }
     return DesktopProxy._compileOff(
@@ -1209,6 +1263,9 @@ extension _ProxyCatalog on DesktopProxy {
             node['id']! as String,
             backups,
           );
+    if (_domainIO != null && _nodeHasActivePolicy(catalog, node)) {
+      assertPolicyVersion(reply);
+    }
     return (raw: reply['configUtf8']! as String, failover: reply['failover']);
   }
 }

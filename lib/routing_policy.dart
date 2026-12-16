@@ -160,6 +160,117 @@ int intersectPolicyGroupImportVersion({
   return min(effective, policyGroupImportV1);
 }
 
+const String policyGroupImportRefusalMarker = 'policy_group_import_disabled';
+
+/// Whether [error] represents a capability-disabled F7 Clash policy group
+/// refusal that must leave persisted catalog state completely untouched.
+bool isPolicyGroupImportRefusal(PlatformException error) =>
+    error.code == 'unsupported_profile' &&
+    error.details == policyGroupImportRefusalMarker;
+
+PlatformException _policyGroupImportRefused() => PlatformException(
+  code: 'unsupported_profile',
+  message: desktopError('unsupported_profile').message,
+  details: policyGroupImportRefusalMarker,
+);
+
+/// Best-effort detection of disabled F7 automatic Clash policy-group or forged
+/// capability payloads in raw (or base64-encoded) feed text and headers when
+/// `importClientProfiles` refuses it.
+bool looksLikeDisabledClashPolicyGroupInput(
+  String text, {
+  CatalogMap? headers,
+}) {
+  bool matchesText(String raw) {
+    final lower = raw.toLowerCase();
+    if (lower.contains('policygroupimportversion') ||
+        lower.contains('allowbuiltinprobesubstitution') ||
+        lower.contains('clashgroupimport')) {
+      return true;
+    }
+    final hasAutoType =
+        RegExp(r'''\b(url-test|fallback)\b''').hasMatch(lower);
+    if (!hasAutoType) return false;
+    return lower.contains('proxy-groups') || lower.contains('elarnigroups');
+  }
+
+  if (headers != null) {
+    for (final MapEntry(:key, :value) in headers.entries) {
+      final lk = key.toLowerCase();
+      if (lk.contains('policygroupimportversion') ||
+          lk.contains('allowbuiltinprobesubstitution') ||
+          lk.contains('clashgroupimport')) {
+        return true;
+      }
+      if (value is String && matchesText(value)) return true;
+    }
+  }
+  if (matchesText(text)) return true;
+  final trimmed = text.trim();
+  if (trimmed.length >= 16 &&
+      RegExp(r'^[A-Za-z0-9+/_-]+=*$').hasMatch(trimmed)) {
+    try {
+      final padded = trimmed.replaceAll('-', '+').replaceAll('_', '/');
+      final rem = padded.length % 4;
+      final normalized = rem == 0 ? padded : '$padded${'=' * (4 - rem)}';
+      final decoded = utf8.decode(base64.decode(normalized), allowMalformed: true);
+      if (matchesText(decoded)) return true;
+    } on Object {
+      // Not valid base64 text.
+    }
+  }
+  return false;
+}
+
+/// Strips null optional fields from a decoded Happ routing profile so it
+/// matches Rust `ExportProfileInput` and Backup v2 closed profile schemas.
+CatalogMap sanitizeHappProfileMap(CatalogMap raw) {
+  final out = <String, Object?>{};
+  for (final MapEntry(:key, :value) in raw.entries) {
+    if (value == null) continue;
+    if (key == 'ManagedSources' && value is List) {
+      out[key] = [
+        for (final item in value)
+          if (item is Map)
+            <String, Object?>{
+              for (final MapEntry(key: mk, value: mv) in item.entries)
+                if (mk is String && mv != null) mk: mv,
+            }
+          else
+            item,
+      ];
+    } else if (key == 'DnsLookups' && value is Map) {
+      final lookups = <String, Object?>{};
+      for (final MapEntry(key: lk, value: lv) in value.entries) {
+        if (lk is! String || lv == null) continue;
+        if (lk == 'Resolvers' && lv is List) {
+          lookups[lk] = [
+            for (final row in lv)
+              if (row is Map)
+                <String, Object?>{
+                  for (final MapEntry(key: rk, value: rv) in row.entries)
+                    if (rk is String && rv != null) rk: rv,
+                }
+              else
+                row,
+          ];
+        } else {
+          lookups[lk] = lv;
+        }
+      }
+      out[key] = lookups;
+    } else if (key == 'DnsHosts' && value is Map) {
+      out[key] = <String, Object?>{
+        for (final MapEntry(key: hk, value: hv) in value.entries)
+          if (hk is String && hv != null) hk: hv,
+      };
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
 /// Validates provider-local `elarniGroups` against the host-computed trusted F7
 /// capability (`policyGroupImportVersion`). Rejects automatic Clash group types
 /// (`fallback`/`url-test`) while disabled (`0`) and any unknown group type.
@@ -201,7 +312,7 @@ void validateImportedPolicyGroups(
     return false;
   }
 
-  if (hasForgedKey(config)) throw desktopError('unsupported_profile');
+  if (hasForgedKey(config)) throw _policyGroupImportRefused();
   if (!config.containsKey('elarniGroups')) return;
   final rawGroups = config['elarniGroups'];
   if (rawGroups == null) return;
@@ -213,7 +324,7 @@ void validateImportedPolicyGroups(
     if (type == 'select') continue;
     if (type == 'fallback' || type == 'url-test') {
       if (policyGroupImportVersion < policyGroupImportV1) {
-        throw desktopError('unsupported_profile');
+        throw _policyGroupImportRefused();
       }
       continue;
     }
@@ -1184,6 +1295,13 @@ abstract final class RoutingPolicyBridge {
       managedLists: managedInput,
       mode: mode,
     );
+    // Fail closed when any declared managed source lacks validated list data
+    // (distinct from a validated empty list, which is present in managedLists).
+    for (final src in catalogList(profile['ManagedSources'])) {
+      if (src['id'] case final String sid when !managedLists.containsKey(sid)) {
+        throw desktopError('policy_assets_missing');
+      }
+    }
     final groupById = {for (final g in groups) g.id: g};
     final serverSlots = <ServerRef>[];
     final serverSlotByRef = <ServerRef, int>{};
@@ -1265,7 +1383,10 @@ abstract final class RoutingPolicyBridge {
           });
         case 'managed':
           final sid = rule.sourceId!;
-          final domains = List<String>.from(managedLists[sid] ?? const []);
+          if (!managedLists.containsKey(sid)) {
+            throw desktopError('policy_assets_missing');
+          }
+          final domains = List<String>.from(managedLists[sid]!);
           if (domains.isEmpty) continue;
           v2Rules.add({
             'id': 'managed:$sid',
@@ -1381,6 +1502,8 @@ abstract final class RoutingPolicyBridge {
     DomainRequest domain, {
     String deviceClass = 'desktop',
     bool policyActive = true,
+    CatalogMap? primaryConfig,
+    CatalogMap? effectiveRouteModel,
     List<CatalogMap> directPolicyServers = const [],
     List<CatalogMap> reachableGroups = const [],
     List<CatalogMap> policyServers = const [],
@@ -1393,6 +1516,9 @@ abstract final class RoutingPolicyBridge {
       'policyVersion': routingPolicyVersion,
       'deviceClass': deviceClass,
       'policyActive': policyActive,
+      if (primaryConfig != null) 'primaryConfig': primaryConfig,
+      if (effectiveRouteModel != null)
+        'effectiveRouteModel': effectiveRouteModel,
       if (directPolicyServers.isNotEmpty)
         'directPolicyServers': directPolicyServers,
       if (reachableGroups.isNotEmpty) 'reachableGroups': reachableGroups,
@@ -1425,11 +1551,17 @@ abstract final class RoutingPolicyBridge {
     bool hideUrl = false,
     List<String> restrictedUrls = const [],
   }) {
+    final sanitizedManaged = <String, CatalogMap>{
+      for (final MapEntry(:key, :value) in managedLists.entries)
+        key: value['state'] == 'ready' && value['domains'] is List
+            ? {'state': 'ready', 'domains': value['domains']}
+            : const {'state': 'missing'},
+    };
     final reply = domain('exportRoutingProfile', {
       'policyVersion': routingPolicyVersion,
-      'profile': profile,
+      'profile': sanitizeHappProfileMap(profile),
       if (policy != null) 'policy': policy,
-      if (managedLists.isNotEmpty) 'managedLists': managedLists,
+      if (sanitizedManaged.isNotEmpty) 'managedLists': sanitizedManaged,
       'mode': mode,
       'format': format,
       'acceptLoss': acceptLoss,

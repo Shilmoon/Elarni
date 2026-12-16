@@ -1065,7 +1065,14 @@ final class DesktopProxy {
     CatalogMap node,
   ) {
     try {
-      return request('compileProfile', {...context, 'profile': node['config']});
+      final reply = request('compileProfile', {
+        ...context,
+        'profile': node['config'],
+      });
+      if (context['policyVersion'] != null) {
+        assertPolicyVersion(reply);
+      }
+      return reply;
     } on PlatformException catch (error) {
       if (error.code != 'per_app_target_chained') rethrow;
       throw desktopError(
@@ -1076,6 +1083,14 @@ final class DesktopProxy {
       );
     }
   }
+
+  /// Exposes [_compileWith] for contract tests covering policy compilation.
+  static CatalogMap compileProfileForTest(
+    DomainRequest request,
+    DesktopCatalog catalog,
+    CatalogMap node, {
+    List<String> backups = const [],
+  }) => _compileWith(request, catalog, node, backups: backups);
 
   // Everything a compile takes besides the server's own config.
   static CatalogMap _compileContext(

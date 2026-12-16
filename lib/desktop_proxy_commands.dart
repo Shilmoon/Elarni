@@ -464,9 +464,25 @@ extension _ProxyCommands on DesktopProxy {
         final CatalogMap sealed;
         try {
           if (backup.version == catalogBackupVersionV2) {
+            // Go's sealCatalogBackupV2 re-runs SanitizeCatalogBackupV2 and
+            // treats remote subscriptions without confirmed/sharingStatus as
+            // unconfirmed; mark the already Rust-sanitized surviving remote
+            // subscriptions as eligible+confirmed so Go seals them intact and
+            // strips those transient flags before encrypting.
+            final sealInput = copyCatalog(backup.document);
+            sealInput['subscriptions'] = [
+              for (final sub in catalogList(sealInput['subscriptions']))
+                sub['url'] != null
+                    ? {
+                        ...sub,
+                        'sharingStatus': 'eligible',
+                        'confirmed': true,
+                      }
+                    : sub,
+            ];
             sealed = await RoutingPolicyBridge.sealCatalogBackupV2(
               _native,
-              catalog: backup.document,
+              catalog: sealInput,
               password: args['password']! as String,
               policyGroupImportVersion: _trustedPolicyGroupImportVersion(),
             );
@@ -546,6 +562,7 @@ extension _ProxyCommands on DesktopProxy {
                 'backupVersion': catalogBackupVersionV2,
                 'remap': v2Result['remap'],
                 'repair': v2Result['repair'],
+                if (v2Result['budget'] != null) 'budget': v2Result['budget'],
               };
             }
             final opened = await _native('openCatalogBackup', {
@@ -732,6 +749,7 @@ extension _ProxyCommands on DesktopProxy {
         final profile = copyCatalog(catalogMap(route['profile']));
         final policy = RoutingPolicy.fromMap(catalogMap(args['policy']));
         profile['RouteOrder'] = policy.routeOrder;
+        DesktopCatalog.syncManagedDestinations(profile, policy);
         final lists = catalogMap(route['lists'] ?? const {});
         final revs = catalogMap(route['managedRevisions'] ?? const {});
         return RoutingPolicyBridge.validateRoutingPolicy(
@@ -1006,6 +1024,7 @@ extension _ProxyCommands on DesktopProxy {
             published = id;
           }
         } on PlatformException catch (error) {
+          if (isPolicyGroupImportRefusal(error)) rethrow;
           candidate.data
             ..clear()
             ..addAll(beforeRefresh);
