@@ -600,4 +600,26 @@ final class RoutingDraftTests: XCTestCase {
     let saved = try draft.validated()
     XCTAssertEqual(saved["Name"] as? String, "Provider rules Copy")
   }
+
+  func testUndoUnrelatedChangePreservesPendingTextAcrossImplicitToExplicitPlacement() throws {
+    var draft = RoutingDraft(nil)
+    let before = draft.composed()
+    XCTAssertTrue(draft.addSource(url: "https://lists.example/a.txt", destination: "dns"))
+    // Raw rows remain general while Rust implicitly places the DNS list on the second 1.1.1.1 resolver.
+    XCTAssertTrue(draft.dns.rows.allSatisfy(\.general))
+    XCTAssertFalse(draft.dnsRows[1].general)
+    draft.setDNSField(1, \.pending, "pending.example")
+    draft.system = ["nas.lan"]
+    draft["FakeDNS"] = "true"
+
+    let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
+    let fakeDNSChange = try XCTUnwrap(changes.first { $0.text.contains("Keep domain identity") })
+    draft.load(fakeDNSChange.revert())
+
+    // Materialized DnsLookups now holds row 1 explicitly scoped with the DNS list, while pending text survives.
+    XCTAssertTrue(draft.dns.rows[0].general)
+    XCTAssertFalse(draft.dns.rows[1].general)
+    XCTAssertEqual(draft.dnsField(0, \.pending), "")
+    XCTAssertEqual(draft.dnsField(1, \.pending), "pending.example")
+  }
 }

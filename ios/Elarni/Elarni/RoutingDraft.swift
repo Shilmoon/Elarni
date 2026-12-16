@@ -395,9 +395,16 @@ struct RoutingDraft {
     let ip: String
   }
 
-  /// Restores local `stash` and `pending` text from `previous` rows into `nextRows`: exact `(type, url, ip, domains,
-  /// lists)` groups first, then unique `(type, url, ip)` among remaining unmatched rows — never by regenerated row IDs.
-  private static func restoreLocalRowState(from previous: [DNSRow], into nextRows: inout [DNSRow]) {
+  /// Restores local `stash` and `pending` text from `previous` rows into `nextRows`: matches using Rust-placed
+  /// identities (`previousPlaced` vs `nextPlaced`) for exact `(type, url, ip, domains, lists)` groups first, then
+  /// unique `(type, url, ip)` among remaining unmatched rows — never by regenerated row IDs — while retaining raw
+  /// `nextRows` for composition.
+  private static func restoreLocalRowState(
+    from previous: [DNSRow],
+    previousPlaced: [DNSRow],
+    into nextRows: inout [DNSRow],
+    nextPlaced: [DNSRow]
+  ) {
     var matchedOld = Set<Int>()
     var matchedNew = Set<Int>()
     func copyLocal(_ old: Int, to new: Int) {
@@ -407,12 +414,14 @@ struct RoutingDraft {
       nextRows[new].stash = nextRows[new].domains ?? previous[old].stash
     }
     if !previous.isEmpty && !nextRows.isEmpty {
+      let oldKeys = previousPlaced.count == previous.count ? previousPlaced : previous
+      let newKeys = nextPlaced.count == nextRows.count ? nextPlaced : nextRows
       var oldExact: [RowExactKey: [Int]] = [:]
       var newExact: [RowExactKey: [Int]] = [:]
-      for (index, row) in previous.enumerated() {
+      for (index, row) in oldKeys.enumerated() {
         oldExact[RowExactKey(type: row.type, url: row.url, ip: row.ip, domains: row.domains, lists: row.lists), default: []].append(index)
       }
-      for (index, row) in nextRows.enumerated() {
+      for (index, row) in newKeys.enumerated() {
         newExact[RowExactKey(type: row.type, url: row.url, ip: row.ip, domains: row.domains, lists: row.lists), default: []].append(index)
       }
       for (key, oldIndices) in oldExact {
@@ -422,10 +431,10 @@ struct RoutingDraft {
       }
       var oldEndpoint: [RowEndpointKey: [Int]] = [:]
       var newEndpoint: [RowEndpointKey: [Int]] = [:]
-      for (index, row) in previous.enumerated() where !matchedOld.contains(index) {
+      for (index, row) in oldKeys.enumerated() where !matchedOld.contains(index) {
         oldEndpoint[RowEndpointKey(type: row.type, url: row.url, ip: row.ip), default: []].append(index)
       }
-      for (index, row) in nextRows.enumerated() where !matchedNew.contains(index) {
+      for (index, row) in newKeys.enumerated() where !matchedNew.contains(index) {
         newEndpoint[RowEndpointKey(type: row.type, url: row.url, ip: row.ip), default: []].append(index)
       }
       for (key, oldIndices) in oldEndpoint where oldIndices.count == 1 {
@@ -447,6 +456,7 @@ struct RoutingDraft {
       originalDNS = Self.cloneJSONObject(object)
     }
     let previous = dns.rows
+    let previousPlaced = previous.isEmpty ? [] : dnsRows
     profile = object
     do {
       let response = try DNSDomain.draft(profile: object)
@@ -457,7 +467,12 @@ struct RoutingDraft {
       }
       profile["FakeDNS"] = profile["FakeDNS"] ?? profile["FakeDns"] ?? (response.fakeDNS ? "true" : "false")
       var nextRows = response.rows
-      Self.restoreLocalRowState(from: previous, into: &nextRows)
+      Self.restoreLocalRowState(
+        from: previous,
+        previousPlaced: previousPlaced,
+        into: &nextRows,
+        nextPlaced: response.placedRows
+      )
       dns = DNSLookupsDraft(
         rows: nextRows,
         system: response.system,
@@ -715,17 +730,20 @@ struct RoutingDraft {
   }
 
   mutating func setDNSSites(_ index: Int, _ sites: [String]) {
-    guard dnsRows.indices.contains(index), !dnsRows[index].general else { return }
-    editRows { $0[index].domains = sites; $0[index].stash = sites }
+    var rows = dnsRows
+    guard rows.indices.contains(index), !rows[index].general else { return }
+    rows[index].domains = sites
+    rows[index].stash = sites
+    dns.rows = rows
   }
 
   /// DNS list `id` is answered by resolver `to`, which has sites of its own.
   mutating func moveDNSList(_ id: String, to: Int) {
-    guard dnsRows.indices.contains(to), !dnsRows[to].general else { return }
-    editRows { rows in
-      for index in rows.indices { rows[index].lists.removeAll { $0 == id } }
-      rows[to].lists.append(id)
-    }
+    var rows = dnsRows
+    guard rows.indices.contains(to), !rows[to].general else { return }
+    for index in rows.indices { rows[index].lists.removeAll { $0 == id } }
+    rows[to].lists.append(id)
+    dns.rows = rows
   }
 
   /// Tokenizes `text` and validates/deduplicates it into System DNS via Rust `dnsCompose(deduplicateSystem: true)`.
