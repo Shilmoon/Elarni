@@ -238,13 +238,18 @@ pub fn dns_compose(req: DnsComposeRequest) -> Result<Value, &'static str> {
         if let Some(names) = &system {
             check_system(names, &mut issues);
         }
-        let dns_targets = placed
+        let raw_domains = placed
             .iter()
             .filter_map(|r| r.domains.as_ref())
             .map(Vec::len)
+            .sum::<usize>();
+        let dns_targets = placed
+            .iter()
+            .filter_map(|r| r.domains.as_ref())
+            .map(|d| crate::routing::canonical_sites(d).len())
             .sum::<usize>()
             + system.as_ref().map_or(0, Vec::len);
-        if dns_targets > MAX_ROUTING_TARGETS {
+        if raw_domains > MAX_ROUTING_TARGETS || dns_targets > MAX_ROUTING_TARGETS {
             push(&mut issues, "tooManyDnsTargets", None, None);
         }
         if let Some(hosts) = req.hosts {

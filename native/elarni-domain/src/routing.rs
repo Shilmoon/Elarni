@@ -650,14 +650,6 @@ impl HappRoutingProfile {
                 vec![]
             },
         };
-        let sites = |domains: &Vec<String>| {
-            deduplicate(
-                &domains
-                    .iter()
-                    .map(|site| punycode_site(site))
-                    .collect::<Vec<_>>(),
-            )
-        };
         let (dns_servers, dns_policy) = if let Some(lookups) = &self.dns_lookups {
             let rows: Vec<crate::model::DnsLookup> = lookups
                 .resolvers
@@ -668,7 +660,7 @@ impl HappRoutingProfile {
                     crate::model::DnsLookup {
                         address,
                         bootstrap_ips: resolved.bootstrap_ips,
-                        domains: row.domains.as_ref().map(sites),
+                        domains: row.domains.as_ref().map(|d| canonical_sites(d)),
                         lists: row.lists.clone(),
                     }
                 })
@@ -707,7 +699,10 @@ impl HappRoutingProfile {
             let policy = crate::model::DnsPolicy {
                 remote: resolver(&dns_servers[0], remote_ip, self.remote_dns_type),
                 domestic: resolver(&dns_servers[1], domestic_ip, self.domestic_dns_type),
-                domestic_domains: self.domestic_dns_domains.as_ref().map(sites),
+                domestic_domains: self
+                    .domestic_dns_domains
+                    .as_ref()
+                    .map(|d| canonical_sites(d)),
                 lookups: Vec::new(),
                 system_domains: Vec::new(),
             };
@@ -1112,6 +1107,15 @@ fn dns_server(kind: DnsType, domain: &str, ip: &str) -> String {
 
 fn preferred_ip<'a>(current: &'a str, legacy: &'a str) -> &'a str {
     if current.is_empty() { legacy } else { current }
+}
+
+pub(crate) fn canonical_sites(domains: &[String]) -> Vec<String> {
+    deduplicate(
+        &domains
+            .iter()
+            .map(|site| punycode_site(site))
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn deduplicate(values: &[String]) -> Vec<String> {

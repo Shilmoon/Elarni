@@ -494,6 +494,18 @@ fn compiler_invariants_reject_invalid_and_accept_boundaries() {
         ],
         "system": ["s.lan"]
     }));
+    // Canonicalized duplicate IDN/punycode pairs at MAX_ROUTING_TARGETS raw domains + 1 System DNS name.
+    let mut canonical_boundary = make_domains("d", MAX_ROUTING_TARGETS - 2);
+    canonical_boundary.push("b\u{fc}cher.example".to_owned());
+    canonical_boundary.push("xn--bcher-kva.example".to_owned());
+    accept_all(json!({
+        "original": {},
+        "rows": [
+            {"type": "DoU", "ip": "1.1.1.1"},
+            {"type": "DoU", "ip": "8.8.8.8", "domains": canonical_boundary}
+        ],
+        "system": ["s.lan"]
+    }));
 
     // 5. Wildcard fixed host >253-byte canonical key (fresh & imported) vs 253-byte boundary.
     let too_long = wildcard(254);
