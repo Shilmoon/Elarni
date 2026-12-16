@@ -11,6 +11,7 @@ enum RoutingStoreError: Error {
   // Selectors whose codes the geofiles lack although a Proxy rule or another reference needs them.
   case missingGeodata([String])
   case routeModelTooLarge
+  case responseTooLarge
   // A geofile the core would load whole is over 64 MiB.
   case geofileTooLarge
 }
@@ -563,32 +564,11 @@ final class RoutingStore {
     return profile
   }
 
-  /// The lists of the geofiles a profile's rules and its servers' own name, as its files' preparation reports one it
-  /// left empty ("geosite:cn" in `skippedGeodata`), and whether any rule or host key names an external selector
-  /// ("ext:", "ext-ip:", "ext-site:", "ext-domain:"), which reads lists that reduced geofiles drop. The servers' are
-  /// the ones the last preparation read.
-  private nonisolated static func geodataLists(routeModel: Data, servers: [String]) -> (lists: Set<String>, external: Bool) {
-    var lists: Set<String> = []
-    var external = false
-    func collect(_ value: Any) {
-      if let values = value as? [String: Any] {
-        for (key, item) in values { collect(key); collect(item) }
-      } else if let values = value as? [Any] { values.forEach(collect) }
-      else if let value = value as? String {
-        let bare = value.lowercased().drop(while: { $0 == "!" })
-        if ["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: bare.hasPrefix) {
-          external = true
-          return
-        }
-        for file in ["geoip:", "geosite:"] where bare.hasPrefix(file) {
-          let code = bare.dropFirst(file.count).drop(while: { $0 == "!" }).split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-          if !code.isEmpty { lists.insert(file + code) }
-        }
-      }
+  private nonisolated static func decodeRouteModel(_ data: Data) throws -> [String: Any] {
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw RoutingStoreError.invalidImport
     }
-    if let model = try? JSONSerialization.jsonObject(with: routeModel) { collect(model) }
-    collect(servers)
-    return (lists, external)
+    return object
   }
 
   /// Whether the rules of a server of `subscriptionID` find in the geofiles of `own`'s tunnel what they find in their
@@ -609,9 +589,13 @@ final class RoutingStore {
     // only after one changed, as a preparation reads them (prepareAssets).
     guard serverRefs(assignedSubscriptions(its.id)) == (its.serverGeodataRefs ?? []) ||
           (try? serverSelectors(its.id)) == (its.serverGeodata ?? []) else { return false }
-    let named = Self.geodataLists(routeModel: its.routeModel, servers: its.serverGeodata ?? [])
+    guard let named = try? RoutingDomainDecoder.geodataRequirements(
+      routeModel: Self.decodeRouteModel(its.routeModel),
+      servers: its.serverGeodata ?? [],
+      includeRelated: false
+    ) else { return false }
     // Without lists to read its rules find the same in any files, and in none.
-    if !named.external && named.lists.isEmpty { return true }
+    if !named.hasExternal && named.lists.isEmpty { return true }
     // The files `own`'s tunnel has: made for the rules it has now, and when reduced, holding the lists they were made
     // for and no other, which are the profile's own and the other profiles' of that time.
     guard let held, held.geofileStatus == "ready" else { return false }
@@ -630,10 +614,14 @@ final class RoutingStore {
               }) else { return false }
       }
     }
-    if held.reductionStatus == "ready",
-       named.external ||
-       !named.lists.isSubset(of: Self.geodataLists(routeModel: held.routeModel, servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? [])).lists) {
-      return false
+    if held.reductionStatus == "ready" {
+      if named.hasExternal { return false }
+      guard let heldRequirements = try? RoutingDomainDecoder.geodataRequirements(
+        routeModel: Self.decodeRouteModel(held.routeModel),
+        servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? []),
+        includeRelated: false
+      ) else { return false }
+      if !named.lists.isSubset(of: heldRequirements.lists) { return false }
     }
     // The lists only one of the two profiles' files have.
     return named.lists.isDisjoint(with: Set(held.skippedGeodata ?? []).symmetricDifference(its.skippedGeodata ?? []))
@@ -642,14 +630,22 @@ final class RoutingStore {
   /// The lists the other profiles that are on name over the geofile links of profile `id`: its files keep them, for
   /// the servers of those profiles that a core under this one holds behind its own (`sameLists`). None of them is
   /// needed here, and each is asked for by its name alone: a preparation refuses files that lack a list a rule
-  /// negates, and this profile's must not fail for another's rule.
+  /// negates, and this profile's must not fail for another's rule. Each related profile is queried individually so
+  /// large multi-profile catalogs stay well below `elarni-domain`'s 64 MiB request limit.
   private func otherSelectors(_ id: String) -> [String] {
 #if os(macOS)
     guard let record = catalog.profiles.first(where: { $0.id == id }), record.enabled else { return [] }
+    let links = [record.geoipURL ?? "", record.geositeURL ?? ""]
     var lists: Set<String> = []
-    for other in catalog.profiles where other.enabled && other.id != id &&
-      [other.geoipURL ?? "", other.geositeURL ?? ""] == [record.geoipURL ?? "", record.geositeURL ?? ""] {
-      lists.formUnion(Self.geodataLists(routeModel: other.routeModel, servers: other.serverGeodata ?? []).lists)
+    for other in catalog.profiles where other.enabled && other.id != record.id &&
+      [other.geoipURL ?? "", other.geositeURL ?? ""] == links {
+      guard let model = try? Self.decodeRouteModel(other.routeModel),
+            let req = try? RoutingDomainDecoder.geodataRequirements(
+              routeModel: model,
+              servers: other.serverGeodata ?? [],
+              includeRelated: false
+            ) else { continue }
+      lists.formUnion(req.lists)
     }
     return lists.sorted()
 #else
@@ -870,16 +866,13 @@ final class RoutingStore {
   }
 
   private func serverSelectors(_ id: String) throws -> [String] {
-    func selectors(_ value: Any) -> Set<String> {
-      if let values = value as? [String: Any] {
-        return values.reduce(into: []) { $0.formUnion(selectors($1.key)); $0.formUnion(selectors($1.value)) }
-      }
-      if let values = value as? [Any] { return values.reduce(into: []) { $0.formUnion(selectors($1)) } }
-      // Xray reads a leading ! on an IP rule like one before the code, and matches prefixes case-insensitively.
-      guard let value = value as? String, ["geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: String(value.lowercased().drop(while: { $0 == "!" })).hasPrefix) else { return [] }
-      return [value]
-    }
-    return try serverConfigs(assignedSubscriptions(id)).reduce(into: Set<String>()) { $0.formUnion(selectors($1)) }.sorted()
+    let configs = try serverConfigs(assignedSubscriptions(id))
+    guard !configs.isEmpty else { return [] }
+    return try RoutingDomainDecoder.geodataRequirements(
+      routeModel: [:],
+      servers: configs,
+      includeRelated: false
+    ).selectors
   }
 
   private func assignedSubscriptions(_ id: String) -> [String] {
@@ -1012,7 +1005,13 @@ final class RoutingStore {
         let refs = serverRefs(assignedSubscriptions(id))
         let servers = try serverSelectors(id)
         let others = otherSelectors(id)
-        let collected = try Self.collectAssetSelectors(routes: previous.routeModel, servers: servers, others: others)
+        let related: [[String: Any]] = others.isEmpty ? [] : [["routeModel": [:] as [String: Any], "servers": others]]
+        let collected = try RoutingDomainDecoder.geodataRequirements(
+          routeModel: Self.decodeRouteModel(previous.routeModel),
+          servers: servers,
+          relatedProfiles: related,
+          includeRelated: !others.isEmpty
+        )
 
         var previousHex = "", seededLegacy = false
         if let legacyBase = previous.originalAssetRevision ?? previous.assetRevision {
@@ -1434,65 +1433,6 @@ final class RoutingStore {
     }) else { throw CancellationError() }
   }
 
-  // Collects required (`selectors`) and skippable (`optional`) geodata references for libXray/geo.
-  // Direct and Block rules, domestic DNS domains, and `others` (`otherSelectors`) are optional so missing codes
-  // become empty records; Proxy rules, server configs, and negated selectors are required.
-  private nonisolated static func collectAssetSelectors(routes: Data, servers: [String],
-    others: [String] = []) throws -> (selectors: [String], optional: [String]) {
-    var selectors: Set<String> = []
-    var optional: Set<String> = []
-    func collect(_ value: Any, skippable: Bool = false) {
-      if let values = value as? [String: Any] {
-        for (key, value) in values { collect(key, skippable: skippable); collect(value, skippable: skippable) }
-      } else if let values = value as? [Any] { for value in values { collect(value, skippable: skippable) } }
-      else if let value = value as? String {
-        // Xray reads a leading ! on an IP rule like one before the code.
-        let bare = String(value.drop(while: { $0 == "!" }))
-        let lowered = bare.lowercased()
-        // Xray reads ext-site: and ext-domain: from the named file as it does ext:.
-        if ["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: lowered.hasPrefix) {
-          let leading = String(value.prefix(while: { $0 == "!" }))
-          selectors.insert(leading + lowered)
-          return
-        }
-        for kind in ["geoip", "geosite"] where lowered.hasPrefix(kind + ":") {
-          let selector = bare.dropFirst(kind.count + 1)
-          let code = selector.split(separator: "@", maxSplits: 1).first
-            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "!")) } ?? ""
-          guard !code.isEmpty else { continue }
-          // An empty record would make a negated selector match everything.
-          if skippable && bare == value && !selector.hasPrefix("!") {
-            optional.insert("\(kind):\(code.lowercased())")
-          } else {
-            selectors.insert(value)
-          }
-        }
-      }
-    }
-    var model = try JSONSerialization.jsonObject(with: routes) as? [String: Any] ?? [:]
-    for rule in model.removeValue(forKey: "rules") as? [Any] ?? [] {
-      collect(rule, skippable: ["direct", "block"].contains((rule as? [String: Any])?["action"] as? String ?? ""))
-    }
-    if var dns = model["dnsPolicy"] as? [String: Any] {
-      collect(dns.removeValue(forKey: "domesticDomains") ?? [], skippable: true)
-      // A resolver's own sites, as the direct one's: a list missing from the files only leaves it fewer names.
-      if let lookups = dns["lookups"] as? [[String: Any]] {
-        dns["lookups"] = lookups.map { lookup in
-          var lookup = lookup
-          collect(lookup.removeValue(forKey: "domains") ?? [], skippable: true)
-          return lookup
-        }
-      }
-      model["dnsPolicy"] = dns
-    }
-    collect(model)
-    collect(servers)
-    for list in others {
-      optional.insert(list)
-    }
-    return (selectors.sorted(), optional.sorted())
-  }
-
   /// Resolves the complete original geofile as `<rev>/<name>.original.dat` when present,
   /// falling back to the legacy `<orig>/<name>.dat` layout.
   private func originalAssetURL(for profile: RoutingRecord, name: String) -> URL? {
@@ -1646,6 +1586,47 @@ enum RoutingDomainDecoder {
     return try decodePerAppTargetEligibility(response)
   }
 
+  struct GeodataRequirements: Equatable {
+    let selectors: [String]
+    let optional: [String]
+    let lists: Set<String>
+    let hasExternal: Bool
+    let digest: String
+  }
+
+  /// Computes canonical geodata requirements via Rust `elarni-domain` (schema v1).
+  static func geodataRequirements(
+    routeModel: [String: Any],
+    servers: [Any],
+    relatedProfiles: [[String: Any]] = [],
+    includeRelated: Bool = false
+  ) throws -> GeodataRequirements {
+    let payload: [String: Any] = [
+      "routeModel": routeModel,
+      "servers": servers,
+      "relatedProfiles": includeRelated ? relatedProfiles : [],
+      "includeRelated": includeRelated,
+      "includeRelatedExternal": false,
+      "preserveExternalCase": false,
+    ]
+    let response = try request("geodataRequirements", payload: payload)
+    guard response["schemaVersion"] as? Int == 1,
+          let selectors = response["selectors"] as? [String],
+          let optional = response["optional"] as? [String],
+          let lists = response["lists"] as? [String],
+          let hasExternal = response["hasExternal"] as? Bool,
+          let digest = response["digest"] as? String, !digest.isEmpty else {
+      throw RoutingStoreError.invalidImport
+    }
+    return GeodataRequirements(
+      selectors: selectors,
+      optional: optional,
+      lists: Set(lists),
+      hasExternal: hasExternal,
+      digest: digest
+    )
+  }
+
   /// `keepSystemDns` keeps the names a profile asks the network's own resolver for: only for the user's own saves, as
   /// an imported or provider profile cannot send lookups outside the tunnel.
   static func decode(_ content: String, keepSystemDns: Bool = false) throws -> Result {
@@ -1671,6 +1652,7 @@ enum RoutingDomainDecoder {
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
+    if reply.status == ELARNI_STATUS_RESPONSE_TOO_LARGE { throw RoutingStoreError.responseTooLarge }
     guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { throw RoutingStoreError.invalidImport }
     return response
   }
@@ -1680,11 +1662,12 @@ enum RoutingDomainDecoder {
   private static let explainQueue = DispatchQueue(label: "elarni.mac.routing-explain", qos: .userInitiated)
 
   enum ExplainError: Error, Equatable, Sendable {
-    case invalidRouting, notAListRule, nativeUnavailable
+    case invalidRouting, notAListRule, responseTooLarge, nativeUnavailable
     var code: String {
       switch self {
       case .invalidRouting: "invalid_routing"
       case .notAListRule: "not_a_list_rule"
+      case .responseTooLarge: "response_too_large"
       case .nativeUnavailable: "native_unavailable"
       }
     }
@@ -1724,6 +1707,9 @@ enum RoutingDomainDecoder {
   }
 
   static func explainFailure(operation: String, status: ElarniStatus, response: [String: Any]?) -> ExplainError {
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE && operation == "routingDraft" {
+      return .responseTooLarge
+    }
     guard status == ELARNI_STATUS_PARSE_ERROR else { return .nativeUnavailable }
     let code = response?["code"] as? String
     switch operation {

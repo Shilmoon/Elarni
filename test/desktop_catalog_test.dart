@@ -1532,30 +1532,30 @@ void main() {
 
   // A resolver's own sites only choose who answers a name, as the domestic
   // resolver's do: a file that lacks their lists is read as empty ones.
-  test('resolver sites are skipped geodata, as domestic DNS domains', () {
+  test('resolver sites are passed through to geodataRequirements', () {
+    CatalogMap? captured;
+    final routeModel = {
+      'rules': [{'action': 'proxy', 'domains': ['geosite:youtube'], 'ips': <String>[]}],
+      'dnsPolicy': {
+        'remote': {'address': '1.1.1.1'},
+        'domestic': {'address': '8.8.8.8'},
+        'lookups': [{'address': '1.1.1.1'}, {'address': '8.8.8.8', 'domains': ['geosite:category-ru']}],
+      },
+    };
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
-    );
-    final names = DesktopAutomation.geodataNames(catalog, {
-      'id': 'r',
-      'routeModel': {
-        'rules': [
-          {'action': 'proxy', 'domains': ['geosite:youtube'], 'ips': <String>[]},
-        ],
-        'dnsPolicy': {
-          'remote': {'address': '1.1.1.1'},
-          'domestic': {'address': '8.8.8.8'},
-          'lookups': [
-            {'address': '1.1.1.1'},
-            {'address': '8.8.8.8', 'domains': ['geosite:category-ru']},
-          ],
-        },
+      (operation, payload) {
+        expect(operation, 'geodataRequirements');
+        captured = payload;
+        return {'schemaVersion': 1, 'selectors': ['geosite:youtube'], 'optional': ['geosite:category-ru'], 'lists': ['geosite:category-ru', 'geosite:youtube'], 'hasExternal': false, 'digest': 'resolver-lookups-digest'};
       },
-    });
-    expect(names.needed, {'geosite:youtube'});
-    expect(names.skipped, {'geosite:category-ru'});
+    );
+    final req = DesktopAutomation.geodataRequirements(catalog, {'id': 'r', 'enabled': true, 'routeModel': routeModel});
+    expect(captured?['routeModel'], routeModel);
+    expect(captured?['includeRelated'], isFalse);
+    expect(req.selectors, ['geosite:youtube']);
+    expect(req.optional, ['geosite:category-ru']);
   });
 
   // Only the user turns System DNS on: their own save of a profile keeps its

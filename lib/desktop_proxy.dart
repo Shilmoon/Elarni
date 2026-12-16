@@ -1529,7 +1529,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
     error is ElarniDomainFailure && error.parseError
         ? 'not_a_list_rule'
         : 'native_unavailable',
-  'routingLists' || 'routingDescribe' || 'routePlan' => 'native_unavailable',
+  'routingLists' || 'routingDescribe' || 'routePlan' || 'dnsDraft' || 'dnsCompose' || 'routingPresets' || 'routingDraft' => 'native_unavailable',
   'perAppRouting' => 'invalid_settings',
   'settingsPlan' => 'invalid_settings',
   _ => 'invalid_routing',

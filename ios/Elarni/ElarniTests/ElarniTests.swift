@@ -4318,6 +4318,102 @@ final class ElarniTests: XCTestCase {
     }
   }
 
+  // Routing presets and Custom DNS defaults match both the Rust golden fixture and the live FFI operation.
+  func testRoutingPresetsMatchDomainFixtureAndLiveFFI() throws {
+    let repoRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let fixtureURL = repoRoot.appendingPathComponent("native/elarni-domain/tests/fixtures/routing_presets.json")
+    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any])
+    let live = try RoutingDomainDecoder.request("routingPresets", payload: [:])
+    XCTAssertEqual(
+      try JSONSerialization.data(withJSONObject: live, options: [.sortedKeys]),
+      try JSONSerialization.data(withJSONObject: fixture, options: [.sortedKeys]),
+      "live routingPresets response drifted from golden fixture"
+    )
+    XCTAssertEqual(
+      try RoutingDomainDecoder.requestStatus("routingPresets", payload: ["unexpected": 1]).status,
+      ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT)
+    )
+
+    let loaded = try RoutingPresets.load()
+    let defaultDraft = RoutingDraft.draft(nil)
+    XCTAssertTrue(RoutingDraft(nil).proxyFallback)
+    XCTAssertEqual(defaultDraft["GlobalProxy"] as? String, "true")
+    for (source, response) in [("fixture", fixture), ("live", live)] {
+      let decoded = try RoutingPresets.decode(response)
+      XCTAssertEqual(response["schemaVersion"] as? Int, 1, source)
+      let presets = try XCTUnwrap(response["presets"] as? [String: Any], source)
+      let expectedSites = try XCTUnwrap(presets["russianSites"] as? [String], source)
+      XCTAssertEqual(expectedSites.count, 38, source)
+      XCTAssertEqual(decoded.russianSites, expectedSites, source)
+      XCTAssertEqual(loaded.russianSites, expectedSites, source)
+      XCTAssertEqual(RoutingDraft.russianSitesPreset, expectedSites, source)
+
+      let defaults = try XCTUnwrap(response["defaults"] as? [String: Any], source)
+      let expectedFields = try XCTUnwrap(defaults["customDnsFields"] as? [String], source)
+      XCTAssertEqual(Set(expectedFields).count, expectedFields.count, source)
+      XCTAssertEqual(decoded.customDNSFieldOrder, expectedFields, source)
+      XCTAssertEqual(RoutingDraft.customDNSFields, Set(expectedFields), source)
+      let expectedCustomDNS = try XCTUnwrap(defaults["customDns"] as? [String: String], source)
+      XCTAssertEqual(decoded.customDNSDefaults as? [String: String], expectedCustomDNS, source)
+      XCTAssertEqual(RoutingDraft.newCustomDNS as? [String: String], expectedCustomDNS, source)
+
+      let expectedProfile = try XCTUnwrap(defaults["profile"] as? [String: String], source)
+      for (key, value) in expectedProfile {
+        XCTAssertEqual(decoded.profileDefaults[key] as? String, value, "\(source): \(key)")
+        XCTAssertEqual(defaultDraft[key] as? String, value, "\(source): \(key)")
+      }
+    }
+
+    let validPresets = try XCTUnwrap(fixture["presets"] as? [String: Any])
+    let validDefaults = try XCTUnwrap(fixture["defaults"] as? [String: Any])
+    let malformed: [[String: Any]] = [
+      ["schemaVersion": 2, "presets": validPresets, "defaults": validDefaults],
+      ["schemaVersion": "1", "presets": validPresets, "defaults": validDefaults],
+      ["schemaVersion": true, "presets": validPresets, "defaults": validDefaults],
+      ["presets": validPresets, "defaults": validDefaults],
+      ["schemaVersion": 1, "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": ["russianSites": [String]()], "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": ["russianSites": ["domain:ru", ""]], "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": ["russianSites": [123]], "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": validPresets],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["customDns": validDefaults["customDns"]!, "customDnsFields": validDefaults["customDnsFields"]!]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": validDefaults["profile"]!, "customDnsFields": validDefaults["customDnsFields"]!]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": validDefaults["profile"]!, "customDns": validDefaults["customDns"]!, "customDnsFields": [String]()]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": validDefaults["profile"]!, "customDns": validDefaults["customDns"]!, "customDnsFields": ["FakeDNS", ""]]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": "bad", "customDns": validDefaults["customDns"]!, "customDnsFields": validDefaults["customDnsFields"]!]],
+    ]
+    for bad in malformed {
+      XCTAssertThrowsError(try RoutingPresets.decode(bad), "Expected RoutingPresets.decode to reject \(bad)") { error in
+        XCTAssertEqual(error as? RoutingPresets.Failure, .invalidResponse)
+      }
+    }
+
+    var emptyDraft = RoutingDraft(nil)
+    try emptyDraft.addRussianSites()
+    XCTAssertEqual(emptyDraft.lines("DirectSites"), RoutingDraft.russianSitesPreset)
+
+    var draft = RoutingDraft(nil)
+    draft.setText(.direct, network: false, " domain:example.test \n\n domain:vk.com\r\nfull:a.example")
+    try draft.addRussianSites()
+    let expectedApplied = ["domain:example.test", "domain:vk.com", "full:a.example"]
+      + RoutingDraft.russianSitesPreset.filter { $0 != "domain:vk.com" }
+    XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "user entries must stay first without duplicates")
+    try draft.addRussianSites()
+    XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "re-applying the preset must be idempotent")
+
+    RoutingPresets.setLoaderForTest { throw RoutingPresets.Failure.invalidResponse }
+    defer { RoutingPresets.setLoaderForTest(nil) }
+    var failingDraft = RoutingDraft(object: ["DirectSites": ["domain:example.test"]])
+    XCTAssertThrowsError(try failingDraft.addRussianSites()) { error in
+      XCTAssertEqual(error as? RoutingPresets.Failure, .invalidResponse)
+    }
+    XCTAssertEqual(failingDraft.lines("DirectSites"), ["domain:example.test"])
+  }
+
   // A routing link that turns a profile on needs a selected server, and says so.
   func testRoutingLinkWithoutSelectedServerAsksForOne() async throws {
     let model = IOSAppModel()

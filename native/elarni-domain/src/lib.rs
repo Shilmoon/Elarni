@@ -3,6 +3,7 @@ pub mod cidr;
 pub mod client_input;
 pub mod compiler;
 mod direct_sources;
+pub mod dns_editor;
 pub mod dns_names;
 pub mod ffi;
 pub mod geodata;
@@ -13,6 +14,7 @@ mod per_app;
 pub mod profile;
 pub mod recovery;
 pub mod routing;
+pub mod routing_draft;
 pub mod routing_explain;
 mod rule_sets;
 pub mod server_location;
@@ -83,3 +85,9 @@ mod settings_tests;
 
 #[cfg(test)]
 mod link_action_tests;
+
+#[cfg(test)]
+mod dns_editor_tests;
+
+#[cfg(test)]
+mod routing_draft_tests;

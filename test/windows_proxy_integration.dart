@@ -8264,8 +8264,8 @@ else:
     );
     asked(
       'geosite:two',
-      ['geosite:two'],
-      ['geoip:!ru', 'geosite:mine', 'geosite:one', 'geosite:theirs'],
+      ['geoip:ru', 'geosite:two'],
+      ['geosite:mine', 'geosite:one', 'geosite:theirs'],
     );
     asked('geosite:three', ['geosite:three'], []);
     // A profile that is off runs no server.
@@ -12140,10 +12140,10 @@ else:
       final imported = await backend.control.importRouting(jsonEncode(route));
       CatalogMap lastRequest() =>
           catalogMap(jsonDecode(requests.readAsLinesSync().last));
-      expect(lastRequest()['selectors'], ['geosite:proxied']);
-      // The core decides that a negated selector still needs its code.
+      // Negated Direct/Block selectors still need their code, so Rust marks
+      // geoip:cn required alongside Proxy rules.
+      expect(lastRequest()['selectors'], ['geoip:cn', 'geosite:proxied']);
       expect(lastRequest()['optional'], [
-        'geoip:!cn',
         'geoip:ru',
         'geosite:ads',
         'geosite:domestic',
@@ -12161,7 +12161,11 @@ else:
           'ProxyIp': ['geoip:ru'],
         }),
       );
-      expect(lastRequest()['selectors'], ['geoip:ru', 'geosite:proxied']);
+      expect(lastRequest()['selectors'], [
+        'geoip:cn',
+        'geoip:ru',
+        'geosite:proxied',
+      ]);
       final failed = moved.profiles.single;
       expect(failed.geofileStatus, 'failed');
       expect(
@@ -12199,8 +12203,11 @@ else:
     );
     // Xray reads these from the file too, so the reduction must keep it whole.
     final request = catalogMap(jsonDecode(requests.readAsLinesSync().last));
-    expect(request['selectors'], contains('ext-site:geosite.dat:cn'));
-    expect(request['optional'], contains('ext-domain:geosite.dat:private'));
+    expect(
+      request['selectors'],
+      containsAll(['ext-site:geosite.dat:cn', 'ext-domain:geosite.dat:private']),
+    );
+    expect(request['optional'], isEmpty);
   });
 
   // Xray reads a leading ! on an IP rule like one before the code; server JSON
@@ -12270,7 +12277,7 @@ else:
       final request = catalogMap(jsonDecode(requests.readAsLinesSync().last));
       expect(
         request['selectors'],
-        containsAll(['!geoip:ru', '!ext:geoip.dat:by', 'geoip:us']),
+        containsAll(['geoip:ru', 'ext:geoip.dat:by', 'geoip:us']),
       );
     },
   );

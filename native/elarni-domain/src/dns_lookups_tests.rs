@@ -624,3 +624,185 @@ fn the_overview_lists_every_resolver_with_its_sites_and_the_system_names() {
     );
     assert!(shown.dns.hosts[0].wildcard);
 }
+
+const EDITOR_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/dns_editor.json"
+);
+
+pub(crate) fn compile_editor_dns(
+    profile: &Value,
+    lists: &BTreeMap<String, Vec<String>>,
+) -> Result<Value, RoutingError> {
+    let (stored, _) = decoded(profile)?;
+    let routes = merge_managed_routing(&stored, lists)?;
+    let config = compiled(&routes, &RuntimeOptions::default());
+    let outbounds: Vec<Value> = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["tag"].as_str().is_some_and(|tag| tag.contains("dns")))
+        .cloned()
+        .collect();
+    Ok(json!({
+        "dns": config["dns"],
+        "rules": config["routing"]["rules"],
+        "outbounds": outbounds,
+        "fakeDns": config.get("fakeDns"),
+    }))
+}
+
+fn push_json_lines(out: &mut String, key: &str, items: &[Value], trailing_comma: bool) {
+    out.push_str(&format!(" \"{key}\": [\n"));
+    for (index, item) in items.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(item).unwrap());
+        if index + 1 < items.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(if trailing_comma { " ],\n" } else { " ]\n" });
+}
+
+fn format_editor_fixture(
+    about: &str,
+    custom_fields: &Value,
+    name_checks: &[Value],
+    cases: &[Value],
+) -> String {
+    let mut out = format!(
+        "{{\n \"about\": {},\n \"customDnsFields\": {},\n",
+        serde_json::to_string(about).unwrap(),
+        serde_json::to_string(custom_fields).unwrap(),
+    );
+    push_json_lines(&mut out, "nameChecks", name_checks, true);
+    push_json_lines(&mut out, "cases", cases, false);
+    out.push_str("}\n");
+    out
+}
+
+#[test]
+fn dns_editor_fixture_matches_compiler_and_format() {
+    let committed_text = std::fs::read_to_string(EDITOR_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain dns_editor_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    let about = committed["about"].as_str().unwrap();
+    let custom_fields = &committed["customDnsFields"];
+    assert_eq!(custom_fields, &json!(crate::compiler::CUSTOM_DNS_FIELDS));
+
+    let name_checks = committed["nameChecks"].as_array().unwrap();
+    assert!(!name_checks.is_empty());
+    for entry in name_checks {
+        let input = entry["input"].as_str().unwrap();
+        let actual = parse_dns_name(input).map(|name| name.key());
+        assert_eq!(actual.as_deref(), entry["rust"].as_str(), "{input:?}");
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut updated_cases = Vec::new();
+    for committed_case in committed["cases"].as_array().unwrap() {
+        let mut case = committed_case.clone();
+        let name = case["name"].as_str().unwrap().to_owned();
+        assert!(seen.insert(name.clone()), "duplicate case: {name}");
+        assert!(matches!(case["mode"].as_str(), Some("helper" | "editor")));
+        let lists: BTreeMap<String, Vec<String>> = case
+            .get("managedLists")
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .map(|(id, domains)| {
+                        let items = domains
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|item| item.as_str().unwrap().to_owned())
+                            .collect();
+                        (id.clone(), items)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let default_compiled = if case["outcome"]["ok"].as_bool().unwrap() {
+            let saved = &case["outcome"]["saved"];
+            if case.get("rustDecodeOk").and_then(Value::as_bool) == Some(false) {
+                assert!(decode_routing(&saved.to_string()).is_err(), "{name}");
+                case.as_object_mut().unwrap().remove("compiledDns");
+                None
+            } else {
+                let dns = compile_editor_dns(saved, &lists).expect(&name);
+                if case.get("unchangedLegacy").and_then(Value::as_bool) == Some(true) {
+                    let init_dns = compile_editor_dns(&case["initial"], &lists).expect(&name);
+                    assert_eq!(init_dns, dns, "{name}: unchanged legacy drifted");
+                }
+                case.as_object_mut()
+                    .unwrap()
+                    .insert("compiledDns".to_owned(), dns.clone());
+                Some(dns)
+            }
+        } else {
+            assert!(case.get("compiledDns").is_none(), "{name}");
+            None
+        };
+
+        if let Some(divs) = case.get_mut("divergences").and_then(Value::as_object_mut) {
+            for (host, div) in divs.iter_mut() {
+                assert!(matches!(host.as_str(), "dart" | "kotlin" | "swift"));
+                assert!(!div["reason"].as_str().unwrap_or("").trim().is_empty());
+                if div["outcome"]["ok"].as_bool() == Some(true) {
+                    let saved = &div["outcome"]["saved"];
+                    if div.get("rustDecodeOk").and_then(Value::as_bool) == Some(false) {
+                        assert!(decode_routing(&saved.to_string()).is_err(), "{name}/{host}");
+                        div.as_object_mut().unwrap().remove("compiledDns");
+                    } else {
+                        let dns = compile_editor_dns(saved, &lists).expect(&name);
+                        if default_compiled.as_ref() == Some(&dns) {
+                            div.as_object_mut().unwrap().remove("compiledDns");
+                        } else {
+                            div.as_object_mut()
+                                .unwrap()
+                                .insert("compiledDns".to_owned(), dns);
+                        }
+                    }
+                }
+            }
+        }
+
+        if case.get("projectCustomDns").and_then(Value::as_bool) == Some(true) {
+            let custom = &case["expectedCustomDns"];
+            assert!(
+                custom
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .all(|key| crate::compiler::CUSTOM_DNS_FIELDS.contains(&key.as_str()))
+            );
+            crate::compiler::validate_custom_dns(custom).expect(&name);
+        }
+        updated_cases.push(case);
+    }
+
+    let expected_text = format_editor_fixture(about, custom_fields, name_checks, &updated_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(EDITOR_FIXTURE, &expected_text).unwrap();
+    }
+
+    let reread_text = std::fs::read_to_string(EDITOR_FIXTURE).unwrap();
+    let reread: Value = serde_json::from_str(&reread_text).unwrap();
+    for (actual, expected) in reread["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&updated_cases)
+    {
+        let name = expected["name"].as_str().unwrap();
+        assert_eq!(actual, expected, "stale fixture case '{name}'");
+    }
+    assert_eq!(
+        reread_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain dns_editor_fixture"
+    );
+}

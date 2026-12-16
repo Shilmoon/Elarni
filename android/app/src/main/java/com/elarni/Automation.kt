@@ -5,6 +5,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 
+/** Canonical geodata requirements computed by `elarni-domain`'s v1 `geodataRequirements` operation. */
+data class GeodataRequirements(val selectors: List<String>, val optional: List<String>, val lists: List<String>, val hasExternal: Boolean, val digest: String)
+
 /** Monotonic recovery episodes match the desktop policy, independent of Activity lifetime. */
 class Automation(
     saved: JSONObject,
@@ -501,83 +504,61 @@ class Automation(
         }
         /** The links a routing profile takes its geofiles from; a server without a profile that is on has none. */
         fun geofileLinks(route: JSONObject?) = listOf("Geoipurl", "Geositeurl").map { route?.mapObject("profile")?.string(it).orEmpty() }
-        /** The lists of the geofiles that a routing profile ([route]) and the [servers] under it name, as their rules write
-         *  them: first the ones its Proxy rules and its servers need, then the ones Direct and Block rules and domestic DNS
-         *  domains name, which the files may lack and the core then reads as empty ones. */
-        fun geodataNames(route: JSONObject, servers: List<JSONObject>): Pair<Set<String>, Set<String>> {
-            val needed = mutableSetOf<String>(); val skipped = mutableSetOf<String>()
-            fun collect(value: Any?, into: MutableSet<String> = needed) {
-                when (value) {
-                    // Xray reads a leading ! on an IP rule like one before the code, and matches prefixes case-insensitively.
-                    is String -> if (listOf("geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:").any { value.lowercase().trimStart('!').startsWith(it) }) into.add(value)
-                    is JSONObject -> value.keys().forEach { collect(it, into); collect(value.get(it), into) }
-                    is JSONArray -> (0 until value.length()).forEach { collect(value.get(it), into) }
-                }
-            }
-            // Read where it is: a route model may be megabytes.
-            val model = route.mapObject("routeModel")
-            model.keys().forEach { key ->
-                when (key) {
-                    "rules" -> model.objects(key).forEach { collect(it, if (it.string("action") in setOf("direct", "block")) skipped else needed) }
-                    // A resolver's own sites, as the domestic resolver's, only choose who answers a name.
-                    "dnsPolicy" -> model.optJSONObject(key)?.let { policy -> policy.keys().forEach { name ->
-                        when (name) {
-                            "domesticDomains" -> collect(policy.get(name), skipped)
-                            "lookups" -> policy.objects(name).forEach { lookup -> lookup.keys().forEach { collect(lookup.get(it), if (it == "domains") skipped else needed) } }
-                            else -> collect(policy.get(name), needed)
-                        }
-                    } } ?: collect(model.get(key))
-                    else -> collect(model.get(key))
-                }
-            }
-            // The servers' own configurations; compiling them would also add this route's rules, Direct and Block ones included.
-            servers.forEach { collect(it.opt("config")) }
-            return needed to skipped
-        }
-        /** The list of a geofile that a rule's [selector] names, as the files' preparation reports one it left empty
-         *  ("geoip:ru" in a profile's "skippedGeodata"); null for a selector that names a file whole. */
-        fun geodataList(selector: String): String? {
-            val bare = selector.lowercase().trimStart('!')
-            for (file in listOf("geoip:", "geosite:")) {
-                if (!bare.startsWith(file)) continue
-                val code = bare.removePrefix(file).trimStart('!').substringBefore('@')
-                return if (code.isEmpty()) null else file + code
-            }
-            return null
-        }
         private fun serversUnder(sources: List<JSONObject>, assignments: JSONObject, route: String) =
             sources.filter { assignments.string(it.string("id")) == route }.flatMap { it.objects("nodes") }.filter { it.string("format") == "xrayProfile" }
-        /** What the geofiles of routing profile [id] are reduced to: the lists that must be in them, then the ones they may
-         *  lack. The core of a server under this profile may hold servers of other profiles behind it, each with its own rules
-         *  ([coreCandidates]), and reads this profile's files for them when theirs come from the same links. Their lists stay
-         *  in the files. None of them is needed here, and each is asked for by its name alone: the preparation refuses files
-         *  that lack a list a rule negates, and this profile's must not fail for another's rule. The profile whose rule it is
-         *  fails its own, and its servers then do not stand in. */
-        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Pair<Set<String>, Set<String>> {
+        /** Builds the v1 `geodataRequirements` domain payload for routing profile [id]. */
+        fun geodataRequirementsPayload(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String, includeRelated: Boolean = false): JSONObject {
             val route = routes.first { it.string("id") == id }
             val enabled = route.optBoolean("enabled", true)
-            // A profile that is off is nobody's: its servers run without it.
-            val (needed, skipped) = geodataNames(route, if (enabled) serversUnder(sources, assignments, id) else emptyList())
-            val optional = skipped.toMutableSet()
-            if (enabled) routes.forEach { other ->
-                if (!other.optBoolean("enabled", true) || other.string("id") == id || geofileLinks(other) != geofileLinks(route)) return@forEach
-                val (theirs, missing) = geodataNames(other, serversUnder(sources, assignments, other.string("id")))
-                (theirs + missing).forEach { optional.add(geodataList(it) ?: it) }
+            val withRelated = includeRelated && enabled
+            fun serverConfigs(routeId: String) = JSONArray().apply {
+                serversUnder(sources, assignments, routeId).forEach { it.opt("config")?.takeIf { cfg -> cfg != JSONObject.NULL }?.let(::put) }
             }
-            return needed to optional
+            val related = JSONArray().apply {
+                if (withRelated) {
+                    val links = geofileLinks(route)
+                    routes.forEach { other ->
+                        if (!other.optBoolean("enabled", true) || other.string("id") == id || geofileLinks(other) != links) return@forEach
+                        put(obj("routeModel" to other.mapObject("routeModel"), "servers" to serverConfigs(other.string("id"))))
+                    }
+                }
+            }
+            return obj("routeModel" to route.mapObject("routeModel"), "servers" to if (enabled) serverConfigs(id) else JSONArray(),
+                "relatedProfiles" to related, "includeRelated" to withRelated, "includeRelatedExternal" to true, "preserveExternalCase" to true)
         }
-        /** Names the lists files were reduced to ([assetSelectors]), which a routing profile keeps with them ("assetLists"). */
-        fun assetLists(lists: Pair<Set<String>, Set<String>>): String =
-            java.security.MessageDigest.getInstance("SHA-256").digest(Catalog.canonical(obj("needed" to JSONArray(lists.first.sorted()), "optional" to JSONArray(lists.second.sorted()))).toByteArray())
-                .joinToString("") { "%02x".format(it) }
+        /** Decodes and validates a v1 `geodataRequirements` domain response. */
+        fun decodeGeodataRequirements(reply: JSONObject): GeodataRequirements {
+            if (reply.optInt("schemaVersion", -1) != 1) throw AppFailure("invalid_input")
+            fun list(key: String): List<String> {
+                val array = reply.optJSONArray(key) ?: throw AppFailure("invalid_input")
+                return (0 until array.length()).map { (array.opt(it) as? String) ?: throw AppFailure("invalid_input") }
+            }
+            val hasExternal = reply.opt("hasExternal") as? Boolean ?: throw AppFailure("invalid_input")
+            val digest = reply.string("digest").takeIf(String::isNotEmpty) ?: throw AppFailure("invalid_input")
+            return GeodataRequirements(list("selectors"), list("optional"), list("lists"), hasExternal, digest)
+        }
+        /** Computes canonical geodata requirements for routing profile [id] via `elarni-domain`. */
+        fun geodataRequirements(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String, includeRelated: Boolean = false,
+            domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): GeodataRequirements =
+            decodeGeodataRequirements(domain(geodataRequirementsPayload(sources, routes, assignments, id, includeRelated)))
+        /** What the geofiles of routing profile [id] are reduced to: required selectors and optional lists (including enabled
+         *  profiles over the same links so this profile's preparation never fails for another's rule). */
+        fun assetSelectors(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
+            domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): GeodataRequirements =
+            geodataRequirements(sources, routes, assignments, id, includeRelated = routes.first { it.string("id") == id }.optBoolean("enabled", true), domain = domain)
         /** Whether the reduced files routing profile [id] has were made for other lists than it is reduced to now
          *  ([assetSelectors]): another profile over the same links came, went or names other lists. A start reduces them
          *  again, from the download it has. Files from before the lists were kept with them were made for the profile's own. */
-        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String): Boolean {
+        fun assetsStale(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, id: String,
+            domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): Boolean {
             val route = routes.first { it.string("id") == id }
             if (geofileLinks(route).all(String::isEmpty)) return false
-            val made = route.string("assetLists").ifEmpty { assetLists(geodataNames(route, if (route.optBoolean("enabled", true)) serversUnder(sources, assignments, id) else emptyList())) }
-            return made != assetLists(assetSelectors(sources, routes, assignments, id))
+            val enabled = route.optBoolean("enabled", true)
+            val current = assetSelectors(sources, routes, assignments, id, domain)
+            val made = route.string("assetLists").ifEmpty {
+                if (!enabled) current.digest else geodataRequirements(sources, routes, assignments, id, includeRelated = false, domain = domain).digest
+            }
+            return made != current.digest
         }
         /** The most those servers may weigh together, as the compiler's request writes them ([coreCandidates]). A routing
          *  profile with managed lists is megabytes, and the request writes it again for each server under it; the compiler
@@ -608,8 +589,9 @@ class Automation(
          *  when both take them from the same links, its own preparation found the ones it needs, and each list its rules name
          *  is in both profiles' files or in neither: the held files keep its lists ([assetSelectors]), with an empty one for a
          *  list the link's file lacked, where a rule matches nothing and a negated one everything. */
-        fun coreCandidates(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, selected: String, backups: List<String>): List<JSONObject> =
-            coreMembers(sources, routes, assignments, settings, selected, backups).map { (node, route, preference, same) ->
+        fun coreCandidates(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, selected: String, backups: List<String>,
+            domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): List<JSONObject> =
+            coreMembers(sources, routes, assignments, settings, selected, backups, domain).map { (node, route, preference, same) ->
                 obj("server" to node.opt("config"), "sameGeofiles" to same).apply {
                     route?.let { put("routes", it.opt("routeModel")) }
                     preference?.let { put("preferredIp", it) }
@@ -635,7 +617,8 @@ class Automation(
         }
         /** Each of [ids] as its own start compiles it, and whether its rules read the lists of the files of the tunnel that the
          *  server [started] starts ([coreCandidates]). */
-        private fun coreMembers(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, ids: Collection<String>): List<CoreMember> {
+        private fun coreMembers(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, ids: Collection<String>,
+            domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): List<CoreMember> {
             val runs = coreRunnable(sources, routes, assignments)
             val own = runs[started]?.second
             val ownDigests = geofileDigests(own)
@@ -658,8 +641,8 @@ class Automation(
                     // profile may have megabytes of.
                     val apart = (empty(own) - empty(route)) + (empty(route) - empty(own))
                     if (apart.isEmpty()) return@getOrPut true
-                    val (needed, skipped) = geodataNames(route, serversUnder(sources, assignments, route.string("id")))
-                    (needed + skipped).none { geodataList(it) in apart }
+                    val req = geodataRequirements(sources, routes, assignments, route.string("id"), includeRelated = false, domain = domain)
+                    req.lists.none { it in apart }
                 }
             }
             return ids.map { id ->
@@ -672,8 +655,9 @@ class Automation(
          *  its rules read the lists of the files the core holds. A tunnel whose catalog gives another value starts again. A
          *  config a refresh brought does not change it ([coreServersChanged] says when one does); empty for a server that is
          *  gone, which that also says. */
-        fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>): String {
-            val members = try { coreMembers(sources, routes, assignments, settings, started, running) } catch (_: AppFailure) { return "" }
+        fun coreRules(sources: List<JSONObject>, routes: List<JSONObject>, assignments: JSONObject, settings: JSONObject, started: String, running: Collection<String>,
+            domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }): String {
+            val members = try { coreMembers(sources, routes, assignments, settings, started, running, domain) } catch (_: AppFailure) { return "" }
             // A route model may be megabytes: each is written once, whichever of the servers run under it.
             val models = JSONObject()
             members.forEach { member -> member.route?.let { models.put(it.string("id"), it.opt("routeModel")) } }

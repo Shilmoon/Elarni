@@ -136,7 +136,7 @@ class RoutingPathTest {
     }
 
     @Test fun editorViewAndChipMeaningKeepSameTextSiteAndIpRulesSeparate() {
-        val draft = RoutingDraft.load(JSONObject("""{"RouteOrder":"block-direct-proxy","DirectSites":["192.0.2.1"],"ProxyIp":["192.0.2.1"]}"""))
+        val draft = RoutingDraft.load(JSONObject("""{"RouteOrder":"block-direct-proxy","DirectSites":["192.0.2.1"],"ProxyIp":["192.0.2.1"]}"""), domain = DnsReplayFixture.domain)
         val sameTextOverview = RoutingExplain.overview(JSONObject("""{
             "schemaVersion": 1,
             "groups": [

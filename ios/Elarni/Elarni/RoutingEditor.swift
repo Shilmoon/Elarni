@@ -13,6 +13,8 @@ struct RoutingEditor: View {
   var inSheet = false
   /// Settings › DNS's Custom DNS: the DNS tab alone, for every server, saved into the settings.
   private var custom = false
+  /// True when opening a new profile or Custom DNS failed to load Rust defaults.
+  private let presetsLoadFailed: Bool
 
   @State private var draft: RoutingDraft
   @State private var baseline: [String: Any]
@@ -39,6 +41,7 @@ struct RoutingEditor: View {
     self.profile = profile
     self.backTitle = backTitle
     self.inSheet = inSheet
+    presetsLoadFailed = profile == nil && (try? RoutingPresets.load()) == nil
     let draft = RoutingDraft(profile)
     _draft = State(initialValue: draft)
     _baseline = State(initialValue: draft.composed())
@@ -51,7 +54,8 @@ struct RoutingEditor: View {
     backTitle = String(localized: "Settings")
     inSheet = true
     custom = true
-    let draft = RoutingDraft(object: fields ?? RoutingDraft.newCustomDNS)
+    presetsLoadFailed = fields == nil && (try? RoutingPresets.load()) == nil
+    let draft = RoutingDraft(object: fields ?? RoutingDraft.newCustomDNS, customDNS: true)
     _draft = State(initialValue: draft)
     _baseline = State(initialValue: draft.composed())
     _section = State(initialValue: "dns")
@@ -65,8 +69,11 @@ struct RoutingEditor: View {
   private var files: RoutingFiles { profile?.explainFiles ?? RoutingFiles() }
   private var serverCarriesUdp: Bool { model.selected?.protocolName.uppercased() != "HTTP" }
   private var composed: [String: Any] { draft.composed() }
-  private var changes: [RoutingChange] { RoutingChanges.describe(baseline, composed, name: ruleName) }
-  private var dirty: Bool { !changes.isEmpty || !RoutingChanges.same(baseline, composed) }
+  private static func sameJSON(_ a: [String: Any], _ b: [String: Any]) -> Bool {
+    guard let left = try? JSONSerialization.data(withJSONObject: a, options: [.sortedKeys]),
+          let right = try? JSONSerialization.data(withJSONObject: b, options: [.sortedKeys]) else { return false }
+    return left == right
+  }
   private var title: String {
     if custom { return String(localized: "Custom DNS") }
     let name = draft.string("Name").trimmingCharacters(in: .whitespaces)
@@ -74,7 +81,14 @@ struct RoutingEditor: View {
   }
 
   var body: some View {
-    let changes = changes
+    let current = composed
+    let changesResult = RoutingChanges.describeResult(baseline, current, name: ruleName)
+    let changes = (try? changesResult.get()) ?? []
+    let describeFailed: Bool = {
+      if case .failure = changesResult { return true }
+      return false
+    }()
+    let dirty = !changes.isEmpty || !Self.sameJSON(baseline, current)
     AppForm {
       if custom {
         // Its scope, before Save: every server, while it is chosen.
@@ -96,6 +110,9 @@ struct RoutingEditor: View {
       }
     }
     .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+    .onAppear {
+      if presetsLoadFailed { model.launch { throw IOSAppError.invalidSettings } }
+    }
     .navigationBarBackButtonHidden(inSheet || dirty)
     .interactiveDismissDisabled(inSheet && (dirty || model.busy))
     .toolbar {
@@ -109,17 +126,21 @@ struct RoutingEditor: View {
       ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.editor.save") }
     }
     .safeAreaInset(edge: .bottom) {
-      if !changes.isEmpty {
+      if !changes.isEmpty || (dirty && describeFailed) {
         Button { showChanges = true } label: {
           HStack {
-            Text("\(changes.count) changes").font(.subheadline.weight(.semibold))
+            if describeFailed {
+              Text("Couldn’t complete the operation").font(.subheadline.weight(.semibold))
+            } else {
+              Text("\(changes.count) changes").font(.subheadline.weight(.semibold))
+            }
             Spacer()
             Text("Show").font(.subheadline)
             Image(systemName: "chevron.up").font(.footnote.weight(.semibold))
           }
           .padding(.horizontal, 16).padding(.vertical, 12)
           .foregroundStyle(AppPalette.onAccent)
-          .background(appFill(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
+          .background(describeFailed ? AppPalette.danger : appFill(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
           .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8)
@@ -151,7 +172,13 @@ struct RoutingEditor: View {
       }
     }
     .sheet(isPresented: $showChanges) {
-      RoutingChangesSheet(changes: changes, undo: { draft.load($0.revert()) }, discard: { draft.load(baseline) }, save: save)
+      RoutingChangesSheet(
+        changes: changes,
+        describeFailed: describeFailed,
+        undo: { draft.load($0.revert()) },
+        discard: { draft.load(baseline) },
+        save: save
+      )
     }
     .task(id: OverviewInput(json: draft.json, files: files, udp: serverCarriesUdp)) { await loadOverview() }
     .task(id: files) { lists = await RoutingListsCache.shared.lists(files) }
@@ -183,10 +210,13 @@ struct RoutingEditor: View {
   }
 
   /// How a rule reads in a chip or a change line: its name, with a list's size.
-  private func ruleName(_ rule: String) -> String {
-    guard let view = labels[RuleViewKey(field: "sites", text: rule)] ?? labels[RuleViewKey(field: "ips", text: rule)] else { return rule }
+  private func ruleName(_ rule: String, network: Bool = false) -> String {
+    let primary = network ? "ips" : "sites"
+    let fallback = network ? "sites" : "ips"
+    guard let view = labels[RuleViewKey(field: primary, text: rule)] ?? labels[RuleViewKey(field: fallback, text: rule)] else { return rule }
     return RoutingWords.name(view)
   }
+  private func ruleName(_ rule: String) -> String { ruleName(rule, network: false) }
 
   /// The lists the profile has in a group already, by rule.
   private var usedLists: [String: RuleAction] {
@@ -287,7 +317,9 @@ struct RoutingEditor: View {
             Button("Move down", systemImage: "arrow.down") { draft.shift(action, by: 1) }.disabled(order.last == action)
             Button("Edit as text", systemImage: "text.alignleft") { asText = GroupSelection(action: action) }
             if action == .direct {
-              Button { draft.addRussianSites() } label: { Text("Russian sites direct"); Text(".ru, .рф, .su and these services' other domains") }
+              Button {
+                model.launch { try draft.addRussianSites() }
+              } label: { Text("Russian sites direct"); Text(".ru, .рф, .su and these services' other domains") }
             }
           } label: {
             Image(systemName: "ellipsis.circle").imageScale(.large).frame(width: 36, height: 30).contentShape(Rectangle())
@@ -343,6 +375,10 @@ struct RoutingEditor: View {
       (source["id"] as? String).map { ($0, (source["url"] as? String ?? "").trimmingCharacters(in: .whitespaces)) }
     }, uniquingKeysWith: { first, _ in first })
     Section {
+      if let unsupported = draft.dnsUnsupportedProblem {
+        Text(unsupported).font(.footnote).foregroundStyle(AppPalette.danger)
+          .accessibilityIdentifier("routing.editor.dns.unsupported")
+      }
       if let names = draft.system { systemDNS(names) }
       ForEach(Array(rows.enumerated()), id: \.offset) { index, row in resolver(index, row, rows: rows, dnsLists: dnsLists) }
       if !dnsLists.isEmpty && rows.allSatisfy(\.general) {
@@ -350,7 +386,7 @@ struct RoutingEditor: View {
           .accessibilityIdentifier("routing.editor.dns.listsUnused")
       }
       Menu {
-        Button("Resolver") { draft.addDNSRow() }.disabled(rows.count >= DNSLookups.maxRows).accessibilityIdentifier("routing.editor.dns.addResolver")
+        Button("Resolver") { draft.addDNSRow() }.disabled(rows.count >= RoutingDraft.maxDNSRows).accessibilityIdentifier("routing.editor.dns.addResolver")
         Button { draft.system = [] } label: {
           Text("System DNS"); Text("Only these domains · DNS goes directly to your network")
         }.disabled(draft.system != nil).accessibilityIdentifier("routing.editor.dns.addSystem")
@@ -358,7 +394,7 @@ struct RoutingEditor: View {
         // The whole row opens it, and it takes the tint of the other add rows (AppActionRow).
         Label("Add lookup", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
       }
-        .appActionTint().disabled(model.busy).accessibilityIdentifier("routing.editor.dns.addLookup")
+        .appActionTint().disabled(model.busy || draft.isDNSUnsupported).accessibilityIdentifier("routing.editor.dns.addLookup")
     } header: {
       HStack(spacing: 6) { Text("Lookups"); Text("asked in this order").foregroundStyle(AppPalette.secondary) }.textCase(nil)
     } footer: { Text("On: it answers only these sites and its DNS lists, and no later resolver is asked for them. Off: it is asked for every other site, in turn.") }
@@ -411,13 +447,11 @@ struct RoutingEditor: View {
   /// System DNS: the names the network's own resolver is asked for first, before the resolvers.
   private func systemDNS(_ names: [String]) -> some View {
     func add() {
-      var next = names
-      var keys = Set(names.compactMap(DNSLookups.nameKey))
-      for item in systemAdd.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init) {
-        guard let key = DNSLookups.nameKey(item) else { systemInvalid = item; return }
-        if keys.insert(key).inserted { next.append(item) }
+      if let problem = draft.addSystemNames(systemAdd) {
+        systemInvalid = problem
+        return
       }
-      draft.system = next; systemAdd = ""; systemInvalid = nil
+      systemAdd = ""; systemInvalid = nil
     }
     return VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 8) {
@@ -448,12 +482,12 @@ struct RoutingEditor: View {
       }
       HStack {
         TextField("Add a name, like *.internal.lan", text: $systemAdd).onSubmit(add)
-          .onChange(of: systemAdd) { if systemInvalid != nil && systemAdd != systemInvalid { systemInvalid = nil } }
+          .onChange(of: systemAdd) { systemInvalid = nil }
           .accessibilityIdentifier("routing.editor.dns.system.add")
         Button("Add", action: add).buttonStyle(.borderless).disabled(systemAdd.trimmingCharacters(in: .whitespaces).isEmpty)
       }
       if let systemInvalid {
-        Text("“\(systemInvalid)” is not a site name: use one like nas.home.arpa or *.internal.lan.").font(.footnote).foregroundStyle(AppPalette.danger)
+        Text(systemInvalid).font(.footnote).foregroundStyle(AppPalette.danger)
       }
     }
     .padding(.vertical, 4)
@@ -472,7 +506,7 @@ struct RoutingEditor: View {
     default: String(localized: "Asked for these sites only")
     }
     let route = overview?.dns.resolvers.indices.contains(index) == true ? overview?.dns.resolvers[index].route : nil
-    let type = Binding(get: { draft.dnsRows.indices.contains(index) ? draft.dnsRows[index].type ?? "DoU" : "DoU" }, set: { draft.setDNSType(index, $0) })
+    let type = Binding(get: { draft.dns.rows.indices.contains(index) ? draft.dns.rows[index].type ?? "DoU" : "DoU" }, set: { draft.setDNSType(index, $0) })
     func field(_ key: WritableKeyPath<DNSRow, String>) -> Binding<String> {
       Binding(get: { draft.dnsField(index, key) }, set: { draft.setDNSField(index, key, $0) })
     }
@@ -658,7 +692,9 @@ extension RoutingEditor {
   /// settings change. A refusal keeps the page open with the error and the working settings as they were.
   fileprivate func saveCustomDNS() {
     model.launch {
-      let fields = try draft.validated().filter { RoutingDraft.customDNSFields.contains($0.key) }
+      let allowed = try RoutingPresets.load().customDNSFields
+      guard !allowed.isEmpty else { throw IOSAppError.invalidSettings }
+      let fields = try draft.validated().filter { allowed.contains($0.key) }
       guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw IOSAppError.invalidSettings }
       var next = model.settings
       next.customDNS = text

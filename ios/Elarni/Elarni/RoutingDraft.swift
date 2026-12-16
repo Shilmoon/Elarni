@@ -1,8 +1,294 @@
 import Foundation
 
 // The routing profile as the rules editor edits it, and what saving it would change. Ported from the desktop's
-// lib/routing_editor.dart (_compose) and lib/routing_rules_editor.dart (describeChanges, ChangeLine); the profile is
-// saved as the previous iOS editor saved it, so every key it kept, and every key a provider added, stays.
+// lib/routing_editor.dart and lib/routing_rules_editor.dart (describeChanges, ChangeLine); DNS draft/placement/
+// validation/composition run live through Rust `elarni-domain`'s `dnsDraft` and `dnsCompose` FFI operations, while
+// every key the profile kept and every key a provider added stay intact.
+
+/// One resolver, in the order the core asks them.
+struct DNSRow: Equatable {
+  /// Stable local row identity (`r0`, `r1`, ...) tracked across reorder/edit for Rust `implicitOwnerId`.
+  var id: String = ""
+  /// "DoH", "DoU", or nil when the profile names neither.
+  var type: String?
+  /// A DoH URL; kept as typed while the row is DoU.
+  var url = ""
+  /// A DoU address, or a DoH bootstrap address (empty for none).
+  var ip = ""
+  /// Nil while it answers every name no resolver has as its own; else only these sites and its `lists`' sites.
+  var domains: [String]?
+  /// The downloaded DNS lists (ManagedSources ids) whose sites it answers.
+  var lists: [String] = []
+  /// Its sites while it answers every name, back when it answers only some.
+  var stash: [String] = []
+  var pending = ""
+
+  var general: Bool { domains == nil }
+
+  /// Wire payload for Rust `dnsCompose` (`DraftRow`, which uses `deny_unknown_fields`).
+  var wire: [String: Any] {
+    var value: [String: Any] = ["id": id, "url": url, "ip": ip, "lists": lists]
+    if let type { value["type"] = type }
+    if let domains { value["domains"] = domains }
+    return value
+  }
+}
+
+/// A profile's resolvers and the names its network is asked for first (`system`, nil when System DNS is off).
+struct DNSLookupsDraft: Equatable {
+  var rows: [DNSRow]
+  var system: [String]?
+  /// The profile named a Remote and a Domestic resolver without DomesticDNSDomains.
+  var domesticDomainsAbsent = false
+  /// Stable row id that implicitly owns DNS lists while `domesticDomainsAbsent` is true.
+  var implicitOwnerID: String?
+  /// True when `DnsLookups` uses an unsupported future schema/version or failed to decode via Rust FFI.
+  var unsupported = false
+}
+
+/// Fixed host entry wire DTO for Rust `dnsDraft` / `dnsCompose` (`DnsHostEntry`).
+struct DNSHostWire: Equatable {
+  let host: String
+  let address: String
+}
+
+/// Validation issue reported by Rust `dnsCompose` (`DnsIssue`).
+struct DNSIssue: Equatable {
+  let code: String
+  let rowIndex: Int?
+  let value: String?
+}
+
+/// Decoded response of Rust v1 `dnsDraft`.
+struct DNSDraftResponse {
+  let rows: [DNSRow]
+  let placedRows: [DNSRow]
+  let system: [String]?
+  let hosts: [DNSHostWire]
+  let importedHosts: [String]
+  let fakeDNS: Bool
+  let domesticDomainsAbsent: Bool
+  let implicitOwnerID: String?
+  let unsupported: Bool
+}
+
+/// Decoded response of Rust v1 `dnsCompose`.
+struct DNSComposeResponse {
+  let ok: Bool
+  let placedRows: [DNSRow]
+  let issues: [DNSIssue]
+  let set: [String: Any]
+  let remove: [String]
+  let previewSet: [String: Any]?
+  let previewRemove: [String]?
+  let normalizedSystem: [String]?
+}
+
+enum DNSDomainError: Error, Equatable {
+  case invalidResponse
+}
+
+/// Typed synchronous bridge to Rust `elarni-domain`'s `dnsDraft` and `dnsCompose` operations.
+enum DNSDomain {
+  /// The most resolvers a profile lists (`MAX_DNS_LOOKUPS` in `native/elarni-domain/src/routing.rs`).
+  static let maxRows = 4
+  /// The most names the network's own resolver is asked for first (`MAX_SYSTEM_DNS_NAMES`).
+  static let maxSystemNames = 1024
+
+  /// The ids of `profile`'s downloaded lists whose sites a resolver answers.
+  static func listIDs(_ profile: [String: Any]) -> [String] {
+    (profile["ManagedSources"] as? [Any] ?? []).compactMap { item in
+      guard let source = item as? [String: Any], source["destination"] as? String == "dns" else { return nil }
+      return source["id"] as? String
+    }
+  }
+
+  /// Calls Rust v1 `"dnsDraft"` synchronously via `RoutingDomainDecoder.request`.
+  static func draft(profile: [String: Any], managedListIDs: [String]? = nil) throws -> DNSDraftResponse {
+    var payload: [String: Any] = ["profile": profile]
+    if let managedListIDs { payload["managedListIds"] = managedListIDs }
+    let response = try RoutingDomainDecoder.request("dnsDraft", payload: payload)
+    return try decodeDraftResponse(response)
+  }
+
+  /// Calls Rust v1 `"dnsCompose"` synchronously via `RoutingDomainDecoder.request`.
+  static func compose(
+    original: [String: Any],
+    rows: [DNSRow],
+    system: [String]?,
+    hosts: [DNSHostWire]? = nil,
+    importedHosts: [String]? = nil,
+    fakeDNS: Bool? = nil,
+    managedListIDs: [String]? = nil,
+    domesticDomainsAbsent: Bool = false,
+    implicitOwnerID: String? = nil,
+    unsupported: Bool = false,
+    customDNS: Bool = false,
+    previewPatch: Bool = false,
+    deduplicateSystem: Bool = false
+  ) throws -> DNSComposeResponse {
+    var payload: [String: Any] = [
+      "original": original,
+      "rows": rows.map(\.wire),
+      "domesticDomainsAbsent": domesticDomainsAbsent,
+      "unsupported": unsupported,
+      "customDns": customDNS,
+      "previewPatch": previewPatch,
+      "deduplicateSystem": deduplicateSystem,
+    ]
+    if let system { payload["system"] = system }
+    if let hosts { payload["hosts"] = hosts.map { ["host": $0.host, "address": $0.address] } }
+    if let importedHosts { payload["importedHosts"] = importedHosts }
+    if let fakeDNS { payload["fakeDns"] = fakeDNS }
+    if let managedListIDs { payload["managedListIds"] = managedListIDs }
+    if let implicitOwnerID { payload["implicitOwnerId"] = implicitOwnerID }
+    let response = try RoutingDomainDecoder.request("dnsCompose", payload: payload)
+    return try decodeComposeResponse(response)
+  }
+
+  /// Applies a `dnsCompose` (`set`, `remove`) or (`previewSet`, `previewRemove`) patch onto `target`.
+  static func applyPatch(_ target: inout [String: Any], set: [String: Any], remove: [String]) {
+    for key in remove { target.removeValue(forKey: key) }
+    for (key, value) in set { target[key] = value }
+  }
+
+  static func decodeDraftResponse(_ response: [String: Any]) throws -> DNSDraftResponse {
+    guard intValue(response["schemaVersion"]) == 1,
+          let rawRows = response["rows"] as? [Any],
+          let rawPlaced = response["placedRows"] as? [Any],
+          let rawHosts = response["hosts"] as? [Any],
+          let importedHosts = stringArray(response["importedHosts"]),
+          let fakeDNS = boolValue(response["fakeDns"]),
+          let domesticDomainsAbsent = boolValue(response["domesticDomainsAbsent"]),
+          let unsupported = boolValue(response["unsupported"]) else {
+      throw DNSDomainError.invalidResponse
+    }
+    return DNSDraftResponse(
+      rows: try rawRows.map(decodeRow),
+      placedRows: try rawPlaced.map(decodeRow),
+      system: try optionalStringArray(response["system"]),
+      hosts: try rawHosts.map(decodeHost),
+      importedHosts: importedHosts,
+      fakeDNS: fakeDNS,
+      domesticDomainsAbsent: domesticDomainsAbsent,
+      implicitOwnerID: try optionalString(response["implicitOwnerId"]),
+      unsupported: unsupported
+    )
+  }
+
+  static func decodeComposeResponse(_ response: [String: Any]) throws -> DNSComposeResponse {
+    guard intValue(response["schemaVersion"]) == 1,
+          let ok = boolValue(response["ok"]),
+          let rawPlaced = response["placedRows"] as? [Any],
+          let rawIssues = response["issues"] as? [Any],
+          let set = response["set"] as? [String: Any],
+          let remove = stringArray(response["remove"]) else {
+      throw DNSDomainError.invalidResponse
+    }
+    let previewSet = try optionalObject(response["previewSet"])
+    let previewRemove = try optionalStringArray(response["previewRemove"])
+    let normalizedSystem = try optionalStringArray(response["normalizedSystem"])
+    return DNSComposeResponse(
+      ok: ok,
+      placedRows: try rawPlaced.map(decodeRow),
+      issues: try rawIssues.map(decodeIssue),
+      set: set,
+      remove: remove,
+      previewSet: previewSet,
+      previewRemove: previewRemove,
+      normalizedSystem: normalizedSystem
+    )
+  }
+
+  private static func boolValue(_ value: Any?) -> Bool? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+    return number.boolValue
+  }
+
+  private static func intValue(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+    let double = number.doubleValue
+    guard double.isFinite, floor(double) == double, double >= Double(Int.min), double <= Double(Int.max) else { return nil }
+    return number.intValue
+  }
+
+  private static func optionalString(_ value: Any?) throws -> String? {
+    switch value {
+    case nil, is NSNull: return nil
+    case let text as String: return text
+    default: throw DNSDomainError.invalidResponse
+    }
+  }
+
+  private static func optionalObject(_ value: Any?) throws -> [String: Any]? {
+    switch value {
+    case nil, is NSNull: return nil
+    case let object as [String: Any]: return object
+    default: throw DNSDomainError.invalidResponse
+    }
+  }
+
+  private static func stringArray(_ value: Any?) -> [String]? {
+    guard let raw = value as? [Any] else { return nil }
+    var items: [String] = []
+    items.reserveCapacity(raw.count)
+    for element in raw {
+      guard let text = element as? String else { return nil }
+      items.append(text)
+    }
+    return items
+  }
+
+  private static func optionalStringArray(_ value: Any?) throws -> [String]? {
+    switch value {
+    case nil, is NSNull: return nil
+    default:
+      guard let items = stringArray(value) else { throw DNSDomainError.invalidResponse }
+      return items
+    }
+  }
+
+  private static func decodeRow(_ raw: Any) throws -> DNSRow {
+    guard let item = raw as? [String: Any],
+          let id = item["id"] as? String,
+          let url = item["url"] as? String,
+          let ip = item["ip"] as? String,
+          let lists = stringArray(item["lists"]) else {
+      throw DNSDomainError.invalidResponse
+    }
+    return DNSRow(
+      id: id,
+      type: try optionalString(item["type"]),
+      url: url,
+      ip: ip,
+      domains: try optionalStringArray(item["domains"]),
+      lists: lists
+    )
+  }
+
+  private static func decodeHost(_ raw: Any) throws -> DNSHostWire {
+    guard let item = raw as? [String: Any],
+          let host = item["host"] as? String,
+          let address = item["address"] as? String else {
+      throw DNSDomainError.invalidResponse
+    }
+    return DNSHostWire(host: host, address: address)
+  }
+
+  private static func decodeIssue(_ raw: Any) throws -> DNSIssue {
+    guard let item = raw as? [String: Any], let code = item["code"] as? String else {
+      throw DNSDomainError.invalidResponse
+    }
+    let rowIndex: Int?
+    if let rawIndex = item["rowIndex"], !(rawIndex is NSNull) {
+      guard let index = intValue(rawIndex) else { throw DNSDomainError.invalidResponse }
+      rowIndex = index
+    } else {
+      rowIndex = nil
+    }
+    return DNSIssue(code: code, rowIndex: rowIndex, value: try optionalString(item["value"]))
+  }
+}
 
 /// A row of the DNS tab's fixed addresses.
 struct DNSHostDraft: Identifiable, Equatable {
@@ -11,45 +297,425 @@ struct DNSHostDraft: Identifiable, Equatable {
   var address: String
 }
 
+/// Canonical routing presets and default profile/Custom DNS values owned by Rust `elarni-domain`.
+struct RoutingPresets {
+  enum Failure: Error, Equatable {
+    case invalidResponse
+  }
+
+  let russianSites: [String]
+  let profileDefaults: [String: Any]
+  let customDNSDefaults: [String: Any]
+  let customDNSFields: Set<String>
+  let customDNSFieldOrder: [String]
+
+  private final class Cache: @unchecked Sendable {
+    let lock = NSLock()
+    var value: RoutingPresets?
+    var loader: (() throws -> [String: Any])?
+  }
+
+  private static let cache = Cache()
+
+  static func setLoaderForTest(_ loader: (() throws -> [String: Any])?) {
+    cache.lock.lock()
+    defer { cache.lock.unlock() }
+    cache.value = nil
+    cache.loader = loader
+  }
+
+  private static func exactInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          let intValue = value as? Int,
+          Double(intValue) == number.doubleValue else { return nil }
+    return intValue
+  }
+
+  /// Strictly decodes a v1 `routingPresets` reply from `elarni-domain`.
+  static func decode(_ response: [String: Any]) throws -> RoutingPresets {
+    guard exactInt(response["schemaVersion"]) == 1,
+          let presets = response["presets"] as? [String: Any],
+          let russianSites = presets["russianSites"] as? [String],
+          !russianSites.isEmpty,
+          russianSites.allSatisfy({ !$0.isEmpty }),
+          let defaults = response["defaults"] as? [String: Any],
+          let profileDefaults = defaults["profile"] as? [String: Any],
+          let customDNSDefaults = defaults["customDns"] as? [String: Any],
+          let fieldList = defaults["customDnsFields"] as? [String],
+          !fieldList.isEmpty,
+          fieldList.allSatisfy({ !$0.isEmpty }) else {
+      throw Failure.invalidResponse
+    }
+    return RoutingPresets(
+      russianSites: russianSites,
+      profileDefaults: profileDefaults,
+      customDNSDefaults: customDNSDefaults,
+      customDNSFields: Set(fieldList),
+      customDNSFieldOrder: fieldList
+    )
+  }
+
+  /// Loads and caches presets from Rust `routingPresets` on first successful decode; never caches failures.
+  static func load() throws -> RoutingPresets {
+    cache.lock.lock()
+    defer { cache.lock.unlock() }
+    if let cached = cache.value { return cached }
+    let raw = try (cache.loader ?? { try RoutingDomainDecoder.request("routingPresets", payload: [:]) })()
+    let decoded = try decode(raw)
+    cache.value = decoded
+    return decoded
+  }
+}
+
+/// Resolver row descriptor passed to Rust `routingDraft` `op: "matchPending"`.
+struct PendingResolverRow: Equatable {
+  let type: String?
+  let ip: String
+  let url: String
+  let domains: [String]?
+  let lists: [String]
+
+  init(type: String?, ip: String = "", url: String = "", domains: [String]? = nil, lists: [String] = []) {
+    self.type = type
+    self.ip = ip
+    self.url = url
+    self.domains = domains
+    self.lists = lists
+  }
+
+  init(_ row: DNSRow) {
+    type = row.type
+    ip = row.ip
+    url = row.url
+    domains = row.domains
+    lists = row.lists
+  }
+
+  var wire: [String: Any] {
+    var value: [String: Any] = ["ip": ip, "url": url, "lists": lists]
+    if let type { value["type"] = type } else { value["type"] = NSNull() }
+    if let domains { value["domains"] = domains } else { value["domains"] = NSNull() }
+    return value
+  }
+}
+
+/// Decoded response of Rust `routingDraft` `op: "normalize"`.
+struct RoutingDraftNormalizeResponse {
+  let profile: [String: Any]
+  let routeOrder: [RuleAction]
+  let proxyFallback: Bool?
+}
+
+/// One decoded change item from Rust `routingDraft` `op: "describe"`.
+struct RoutingDraftChange: Equatable {
+  enum Detail: Equatable {
+    case ruleAdded(rule: String, to: RuleAction, network: Bool)
+    case ruleMoved(rule: String, from: RuleAction, to: RuleAction, network: Bool)
+    case ruleRemoved(rule: String, from: RuleAction, network: Bool)
+    case sourceAdded(sourceID: String, host: String, to: String)
+    case sourceMoved(sourceID: String, host: String, from: String, to: String)
+    case sourceEdited(sourceID: String, host: String)
+    case sourceRemoved(sourceID: String, host: String, from: String)
+    case managedSourcesOrder(orderHosts: [String])
+    case order([RuleAction])
+    case fallback(proxy: Bool)
+    case setting(settingID: String, rawKey: Bool)
+  }
+
+  let id: String
+  let sign: String
+  let detail: Detail
+}
+
+enum RoutingDraftDomainError: Error, Equatable {
+  case invalidResponse
+}
+
+/// Typed synchronous bridge to Rust `elarni-domain` `"routingDraft"` v1 with strict `schemaVersion == 1` validation.
+enum RoutingDraftDomain {
+  private static let destinations: Set<String> = ["block", "direct", "proxy", "dns"]
+
+  /// Injectable in unit tests to verify `schemaVersion != 1` and malformed response handling.
+  static var requestDomain: (String, [String: Any]) throws -> [String: Any] = RoutingDomainDecoder.request
+
+  static func normalize(_ profile: [String: Any]) throws -> RoutingDraftNormalizeResponse {
+    let response = try requestDomain("routingDraft", ["op": "normalize", "profile": profile])
+    return try decodeNormalize(response)
+  }
+
+  struct DescribePage {
+    let changes: [RoutingDraftChange]
+    let total: Int
+    let hasMore: Bool
+  }
+
+  static func describe(before: [String: Any], after: [String: Any]) throws -> [RoutingDraftChange] {
+    do {
+      let response = try requestDomain("routingDraft", ["op": "describe", "before": before, "after": after])
+      return try decodeDescribe(response)
+    } catch RoutingStoreError.responseTooLarge {
+      return try describePaged(before: before, after: after)
+    }
+  }
+
+  private static func describePaged(before: [String: Any], after: [String: Any]) throws -> [RoutingDraftChange] {
+    var changes: [RoutingDraftChange] = []
+    var offset = 0
+    var limit = 10_000
+    while true {
+      let page: DescribePage
+      do {
+        let response = try requestDomain("routingDraft", [
+          "op": "describe",
+          "before": before,
+          "after": after,
+          "offset": offset,
+          "limit": limit,
+        ])
+        page = try decodeDescribePage(response)
+      } catch RoutingStoreError.responseTooLarge where limit > 1 {
+        limit /= 2
+        continue
+      }
+      if page.changes.isEmpty && page.hasMore {
+        throw RoutingDraftDomainError.invalidResponse
+      }
+      changes.append(contentsOf: page.changes)
+      offset += page.changes.count
+      if !page.hasMore { break }
+    }
+    return changes
+  }
+
+  static func undo(before: [String: Any], after: [String: Any], changeID: String) throws -> [String: Any] {
+    let response = try requestDomain("routingDraft", [
+      "op": "undo",
+      "before": before,
+      "after": after,
+      "changeId": changeID,
+    ])
+    return try decodeUndo(response)
+  }
+
+  static func matchPending(previous: [PendingResolverRow], next: [PendingResolverRow]) throws -> [Int?] {
+    let response = try requestDomain("routingDraft", [
+      "op": "matchPending",
+      "previous": previous.map(\.wire),
+      "next": next.map(\.wire),
+    ])
+    return try decodeMatchPending(response, previousCount: previous.count)
+  }
+
+  static func decodeNormalize(_ response: [String: Any]) throws -> RoutingDraftNormalizeResponse {
+    guard intValue(response["schemaVersion"]) == 1,
+          let profile = response["profile"] as? [String: Any],
+          let routeOrder = decodeRouteOrder(response["routeOrder"]) else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    let fallback: Bool?
+    if let raw = response["proxyFallback"], !(raw is NSNull) {
+      guard let flag = boolValue(raw) else { throw RoutingDraftDomainError.invalidResponse }
+      fallback = flag
+    } else {
+      fallback = nil
+    }
+    return RoutingDraftNormalizeResponse(profile: profile, routeOrder: routeOrder, proxyFallback: fallback)
+  }
+
+  static func decodeDescribe(_ response: [String: Any]) throws -> [RoutingDraftChange] {
+    guard intValue(response["schemaVersion"]) == 1,
+          let rawChanges = response["changes"] as? [Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return try rawChanges.map(decodeChange)
+  }
+
+  static func decodeDescribePage(_ response: [String: Any]) throws -> DescribePage {
+    guard intValue(response["schemaVersion"]) == 1,
+          let total = intValue(response["total"]), total >= 0,
+          let hasMore = boolValue(response["hasMore"]),
+          let rawChanges = response["changes"] as? [Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return DescribePage(changes: try rawChanges.map(decodeChange), total: total, hasMore: hasMore)
+  }
+
+  static func decodeUndo(_ response: [String: Any]) throws -> [String: Any] {
+    guard intValue(response["schemaVersion"]) == 1,
+          let profile = response["profile"] as? [String: Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return profile
+  }
+
+  static func decodeMatchPending(_ response: [String: Any], previousCount: Int) throws -> [Int?] {
+    guard intValue(response["schemaVersion"]) == 1,
+          let rawMatches = response["matches"] as? [Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return try rawMatches.map { item in
+      if item is NSNull { return nil }
+      guard let idx = intValue(item), (0..<previousCount).contains(idx) else {
+        throw RoutingDraftDomainError.invalidResponse
+      }
+      return idx
+    }
+  }
+
+  private static func decodeChange(_ raw: Any) throws -> RoutingDraftChange {
+    guard let obj = raw as? [String: Any],
+          let id = obj["id"] as? String,
+          let sign = obj["sign"] as? String,
+          let kind = obj["kind"] as? String else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    let detail: RoutingDraftChange.Detail
+    switch kind {
+    case "ruleAdded":
+      guard let rule = obj["rule"] as? String,
+            let to = (obj["to"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let network = boolValue(obj["network"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .ruleAdded(rule: rule, to: to, network: network)
+    case "ruleMoved":
+      guard let rule = obj["rule"] as? String,
+            let from = (obj["from"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let to = (obj["to"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let network = boolValue(obj["network"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .ruleMoved(rule: rule, from: from, to: to, network: network)
+    case "ruleRemoved":
+      guard let rule = obj["rule"] as? String,
+            let from = (obj["from"] as? String).flatMap(RuleAction.init(rawValue:)),
+            let network = boolValue(obj["network"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .ruleRemoved(rule: rule, from: from, network: network)
+    case "sourceAdded":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String,
+            let to = obj["to"] as? String, destinations.contains(to) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceAdded(sourceID: sourceID, host: host, to: to)
+    case "sourceMoved":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String,
+            let from = obj["from"] as? String, destinations.contains(from),
+            let to = obj["to"] as? String, destinations.contains(to) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceMoved(sourceID: sourceID, host: host, from: from, to: to)
+    case "sourceEdited":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceEdited(sourceID: sourceID, host: host)
+    case "sourceRemoved":
+      guard let sourceID = obj["sourceId"] as? String,
+            let host = obj["host"] as? String,
+            let from = obj["from"] as? String, destinations.contains(from) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .sourceRemoved(sourceID: sourceID, host: host, from: from)
+    case "managedSourcesOrder":
+      guard let hosts = stringArray(obj["orderHosts"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .managedSourcesOrder(orderHosts: hosts)
+    case "order":
+      guard let order = decodeRouteOrder(obj["order"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .order(order)
+    case "fallback":
+      guard let proxy = boolValue(obj["proxy"]) else { throw RoutingDraftDomainError.invalidResponse }
+      detail = .fallback(proxy: proxy)
+    case "setting":
+      guard let settingID = obj["settingId"] as? String else { throw RoutingDraftDomainError.invalidResponse }
+      let rawKey: Bool
+      if let raw = obj["rawKey"], !(raw is NSNull) {
+        guard let flag = boolValue(raw) else { throw RoutingDraftDomainError.invalidResponse }
+        rawKey = flag
+      } else {
+        rawKey = false
+      }
+      detail = .setting(settingID: settingID, rawKey: rawKey)
+    default:
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return RoutingDraftChange(id: id, sign: sign, detail: detail)
+  }
+
+  private static func decodeRouteOrder(_ raw: Any?) -> [RuleAction]? {
+    guard let names = stringArray(raw), names.count == 3 else { return nil }
+    let actions = names.compactMap(RuleAction.init(rawValue:))
+    return actions.count == 3 && Set(actions).count == 3 ? actions : nil
+  }
+
+  private static func stringArray(_ raw: Any?) -> [String]? {
+    guard let items = raw as? [Any] else { return nil }
+    var out: [String] = []
+    out.reserveCapacity(items.count)
+    for item in items {
+      guard let text = item as? String else { return nil }
+      out.append(text)
+    }
+    return out
+  }
+
+  private static func boolValue(_ raw: Any?) -> Bool? {
+    guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+    return number.boolValue
+  }
+
+  private static func intValue(_ raw: Any?) -> Int? {
+    guard let number = raw as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number) else { return nil }
+    var value: Int64 = 0
+    guard CFNumberGetValue(number, .sInt64Type, &value) else { return nil }
+    return Int(exactly: value)
+  }
+}
+
 struct RoutingDraft {
-  /// Russian national zones and the other domains these services use (v2fly domain-list-community); the desktop
-  /// editor has the same list.
-  static let russianSitesPreset = [
-    "domain:ru", "domain:xn--p1ai", "domain:su",
-    "domain:ozon.com", "domain:ozonusercontent.com", "domain:ozon.kz",
-    "domain:wbstatic.net", "domain:wbcontent.net", "domain:wb.kz", "domain:paywb.com",
-    "domain:yandex.net", "domain:yandex.com", "domain:yastatic.net", "domain:yastat.net", "domain:yandexcloud.net",
-    "domain:yandex.cloud", "domain:ya.cc", "domain:yadi.sk", "domain:naydex.net",
-    "domain:vk.com", "domain:vk.me", "domain:userapi.com", "domain:vkuser.net", "domain:vk-cdn.net", "domain:vkuseraudio.net",
-    "domain:vkuservideo.net", "domain:vkuserlive.net", "domain:vkcache.com", "domain:mycdn.me", "domain:mvk.com",
-    "domain:sberbank.com", "domain:tbank-online.com", "domain:tinkoff-group.com", "domain:tinkoffmobile.com",
-    "domain:vtb.com", "domain:vtb-direct.com", "domain:alfa.me", "domain:alfabank.st",
-  ]
+  /// Russian national zones and the other domains these services use (owned by Rust `elarni-domain`).
+  static var russianSitesPreset: [String] { (try? RoutingPresets.load().russianSites) ?? [] }
   /// The most downloaded lists the decoder accepts.
   static let maxSources = 125
-  /// The fields Custom DNS keeps of the DNS tab, as the domain's customDns reads them (compiler.rs CUSTOM_DNS_FIELDS).
-  static let customDNSFields: Set<String> = ["DnsLookups", "RemoteDNSType", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSType",
-    "DomesticDNSDomain", "DomesticDNSIP", "DomesticDNSDomains", "DnsHosts", "FakeDNS"]
-  /// What Custom DNS starts with: the app's default resolver.
-  static let newCustomDNS: [String: Any] = ["RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU",
-    "DomesticDNSIP": "1.1.1.1", "FakeDNS": "false"]
+  /// The most resolvers a profile lists (`MAX_DNS_LOOKUPS`).
+  static let maxDNSRows = DNSDomain.maxRows
+  /// The most names the network's own resolver is asked for first (`MAX_SYSTEM_DNS_NAMES`).
+  static let maxSystemDNSNames = DNSDomain.maxSystemNames
+  /// The fields Custom DNS keeps of the DNS tab (owned by Rust `elarni-domain`).
+  static var customDNSFields: Set<String> { (try? RoutingPresets.load().customDNSFields) ?? [] }
+  /// All profile keys owned by Rust `dnsDraft` / `dnsCompose` (including legacy aliases stripped on compose).
+  static var dnsOwnedFields: Set<String> {
+    customDNSFields.union(["RemoteDNSIp", "RemoteDns", "DomesticDNSIp", "DomesticDns", "FakeDns"])
+  }
+  /// What Custom DNS starts with: the app's default resolver (owned by Rust `elarni-domain`).
+  static var newCustomDNS: [String: Any] { (try? RoutingPresets.load().customDNSDefaults) ?? [:] }
   /// The flags the decoder reads as true or false, written either way.
   static let flags: [String: Bool] = ["GlobalProxy": true, "UseChunkFiles": true, "FakeDNS": false]
 
+  private static let unsupportedDNSMessage = String(localized: "This profile uses a newer DNS lookups format that this version of Elarni cannot edit.")
+
   private(set) var profile: [String: Any] = [:]
-  /// The resolvers and System DNS names, written into the profile on Save (`DNSLookups.write`).
+  /// Original DNS snapshot captured on initial load; never mutated on rejected Save.
+  private var originalDNS: [String: Any] = [:]
+  /// The resolvers and System DNS names, composed via Rust `dnsDraft` / `dnsCompose`.
   private(set) var dns = DNSLookupsDraft(rows: [])
   var hosts: [DNSHostDraft] = []
   private var importedHosts = Set<String>()
+  private var hasLoaded = false
+  /// True when editing Settings › DNS › Custom DNS (`dnsCompose(customDns: true)`).
+  let customDNS: Bool
+  /// Next unique local row id suffix (`r0`, `r1`, ...).
+  private var nextRowID = 0
+  /// True when Rust `dnsDraft` failed on load (fail-closed rather than fabricating empty rows).
+  private(set) var dnsBridgeFailed = false
 
-  init(_ profile: RoutingProfile?) { load(Self.draft(profile)) }
-  init(object: [String: Any]) { load(object) }
+  init(_ profile: RoutingProfile?, customDNS: Bool = false) {
+    self.customDNS = customDNS
+    load(Self.draft(profile))
+  }
+  init(object: [String: Any], customDNS: Bool = false) {
+    self.customDNS = customDNS
+    load(object)
+  }
 
-  /// The profile's keys as the editor shows them: a new profile's defaults, Fake DNS under its current key, and the
-  /// resolver addresses a stored profile may keep under a legacy key.
+  /// The profile's keys as the editor shows them, normalized via Rust `routingDraft` `op: "normalize"`.
   static func draft(_ profile: RoutingProfile?) -> [String: Any] {
-    var object = profile.flatMap { try? JSONSerialization.jsonObject(with: Data($0.json.utf8)) as? [String: Any] } ??
-      ["Name": "My routing", "GlobalProxy": true, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "1.1.1.1", "RouteOrder": "block-direct-proxy", "DomainStrategy": "AsIs", "UseChunkFiles": "true"]
+    let raw = profile.flatMap { try? JSONSerialization.jsonObject(with: Data($0.json.utf8)) as? [String: Any] } ??
+      ((try? RoutingPresets.load().profileDefaults) ?? [:])
+    var object = (try? RoutingDraftDomain.normalize(raw).profile) ?? raw
     object["FakeDNS"] = object["FakeDNS"] ?? object["FakeDns"] ?? "false"
     // A stored profile carries an empty current key beside the legacy one it was imported with.
     for keys in [["RemoteDNSIP", "RemoteDNSIp", "RemoteDns"], ["DomesticDNSIP", "DomesticDNSIp", "DomesticDns"]] {
@@ -59,36 +725,76 @@ struct RoutingDraft {
     return object
   }
 
-  /// Shows `object` in the editor: as it opened, or as an undo leaves it. A resolver keeps the sites it had while it
-  /// answered every name, as the same row did before.
+  private static func cloneJSONObject(_ object: [String: Any]) -> [String: Any] {
+    guard JSONSerialization.isValidJSONObject(object),
+          let data = try? JSONSerialization.data(withJSONObject: object),
+          let cloned = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return object
+    }
+    return cloned
+  }
+
+  /// Shows `object` in the editor: as it opened, or as an undo leaves it. DNS rows come from Rust `dnsDraft`,
+  /// while resolver pending text and stashed sites are matched onto reloaded placed rows by Rust `routingDraft`
+  /// `op: "matchPending"`. `importedHosts` and `originalDNS` stay pinned across reloads/undo.
   mutating func load(_ object: [String: Any]) {
-    if profile.isEmpty { importedHosts = Set((object["DnsHosts"] as? [String: String] ?? [:]).keys) }
+    let firstLoad = !hasLoaded
+    if originalDNS.isEmpty && !object.isEmpty {
+      originalDNS = Self.cloneJSONObject(object)
+    }
     let previous = dns.rows
+    let previousPlaced = previous.isEmpty ? [] : dnsRows
     profile = object
-    profile["FakeDNS"] = profile["FakeDNS"] ?? profile["FakeDns"] ?? "false"
-    dns = DNSLookups.read(object)
-    // Reserve matching scopes first. One previous row can supply at most one draft.
-    var available = Set(previous.indices)
-    var restored = Set<Int>()
-    for exact in [true, false] {
-      for index in dns.rows.indices where !restored.contains(index) {
-        let row = dns.rows[index]
-        let matches = previous.indices.filter { old in
-          available.contains(old) && previous[old].type == row.type &&
-            previous[old].ip == row.ip && previous[old].url == row.url &&
-            (!exact || (previous[old].domains == row.domains && previous[old].lists == row.lists))
-        }
-        guard let match = matches.contains(index) ? index : matches.first else { continue }
-        available.remove(match)
-        restored.insert(index)
-        dns.rows[index].pending = previous[match].pending
-        dns.rows[index].stash = row.domains ?? previous[match].stash
+    do {
+      let response = try DNSDomain.draft(profile: object)
+      dnsBridgeFailed = false
+      if firstLoad {
+        importedHosts = Set(response.importedHosts)
+        hasLoaded = true
       }
+      profile["FakeDNS"] = profile["FakeDNS"] ?? profile["FakeDns"] ?? (response.fakeDNS ? "true" : "false")
+      var nextRows = response.rows
+      let oldMatchRows = previousPlaced.count == previous.count ? previousPlaced : previous
+      let newMatchRows = response.placedRows.count == nextRows.count ? response.placedRows : nextRows
+      if !previous.isEmpty && !nextRows.isEmpty,
+         let matches = try? RoutingDraftDomain.matchPending(
+           previous: oldMatchRows.map(PendingResolverRow.init),
+           next: newMatchRows.map(PendingResolverRow.init)
+         ) {
+        for index in nextRows.indices {
+          if index < matches.count, let match = matches[index], previous.indices.contains(match) {
+            nextRows[index].pending = previous[match].pending
+            nextRows[index].stash = nextRows[index].domains ?? previous[match].stash
+          } else {
+            nextRows[index].stash = nextRows[index].domains ?? []
+          }
+        }
+      } else {
+        for index in nextRows.indices {
+          nextRows[index].stash = nextRows[index].domains ?? []
+        }
+      }
+      dns = DNSLookupsDraft(
+        rows: nextRows,
+        system: response.system,
+        domesticDomainsAbsent: response.domesticDomainsAbsent,
+        implicitOwnerID: response.implicitOwnerID,
+        unsupported: response.unsupported
+      )
+      let maxExisting = nextRows.compactMap { row -> Int? in
+        row.id.hasPrefix("r") ? Int(row.id.dropFirst()) : nil
+      }.max() ?? -1
+      nextRowID = max(nextRowID, maxExisting + 1, nextRows.count)
+      hosts = response.hosts.map { DNSHostDraft(host: $0.host, address: $0.address) }
+    } catch {
+      dnsBridgeFailed = true
+      if firstLoad {
+        importedHosts = []
+        hasLoaded = true
+      }
+      dns = DNSLookupsDraft(rows: [], system: nil, domesticDomainsAbsent: false, implicitOwnerID: nil, unsupported: true)
+      hosts = []
     }
-    for index in dns.rows.indices where !restored.contains(index) {
-      dns.rows[index].stash = dns.rows[index].domains ?? []
-    }
-    hosts = (object["DnsHosts"] as? [String: String] ?? [:]).sorted { $0.key < $1.key }.map { DNSHostDraft(host: $0.key, address: $0.value) }
   }
 
   // MARK: Fields
@@ -101,13 +807,15 @@ struct RoutingDraft {
   func string(_ key: String, default fallback: String = "") -> String { profile[key] as? String ?? fallback }
 
   /// A flag as the decoder reads it: true, "true", false or "false"; else its default.
-  func flag(_ key: String) -> Bool {
+  static func flag(_ key: String, in profile: [String: Any]) -> Bool {
     switch profile[key] {
-    case let value as Bool: value
+    case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID(): value.boolValue
     case let value as String where value == "true" || value == "false": value == "true"
     default: Self.flags[key] ?? false
     }
   }
+
+  func flag(_ key: String) -> Bool { Self.flag(key, in: profile) }
 
   // MARK: Rule groups
 
@@ -173,14 +881,15 @@ struct RoutingDraft {
   func text(_ action: RuleAction, network: Bool) -> String { lines(Self.key(action, network: network)).joined(separator: "\n") }
   mutating func setText(_ action: RuleAction, network: Bool, _ text: String) { write(Self.key(action, network: network), Elarni.lines(text)) }
 
-  /// Adds the preset after the group's own rules, each once.
-  mutating func addRussianSites() { write("DirectSites", lines("DirectSites") + Self.russianSitesPreset) }
+  /// Loads the Rust preset and appends it after the group's own rules, each once, throwing if presets cannot be loaded.
+  mutating func addRussianSites() throws {
+    let sites = try RoutingPresets.load().russianSites
+    write("DirectSites", lines("DirectSites") + sites)
+  }
 
-  /// The groups in the order the profile checks them, as its RouteOrder names them, else the decoder's default.
+  /// The groups in the order the profile checks them, resolved by Rust `routingDraft` `op: "normalize"`.
   static func order(_ profile: [String: Any]) -> [RuleAction] {
-    let names = (profile["RouteOrder"] as? String ?? "").lowercased().split(separator: "-").map(String.init)
-    let actions = names.compactMap(RuleAction.init(rawValue:))
-    return actions.count == 3 && Set(actions).count == 3 && names.count == 3 ? actions : [.block, .proxy, .direct]
+    (try? RoutingDraftDomain.normalize(profile).routeOrder) ?? [.block, .proxy, .direct]
   }
   var order: [RuleAction] { Self.order(profile) }
 
@@ -193,7 +902,7 @@ struct RoutingDraft {
   }
 
   var proxyFallback: Bool {
-    get { flag("GlobalProxy") }
+    get { (try? RoutingDraftDomain.normalize(profile).proxyFallback) ?? true }
     set { profile["GlobalProxy"] = newValue }
   }
 
@@ -221,8 +930,47 @@ struct RoutingDraft {
 
   // MARK: DNS lookups
 
-  /// The resolvers in the order the core asks them, their DNS lists placed as Save writes them.
-  var dnsRows: [DNSRow] { DNSLookups.place(dns, DNSLookups.listIDs(profile)) }
+  /// True when the profile's DNS lookups use an unsupported format or could not be decoded by Rust `elarni-domain`.
+  var isDNSUnsupported: Bool { dnsBridgeFailed || dns.unsupported }
+
+  /// Localized message shown when DNS lookups cannot be edited safely; nil when supported.
+  var dnsUnsupportedProblem: String? { isDNSUnsupported ? Self.unsupportedDNSMessage : nil }
+
+  private func composeDNS(
+    systemOverride: [String]? = nil,
+    previewPatch: Bool = true,
+    deduplicateSystem: Bool = false
+  ) throws -> DNSComposeResponse {
+    try DNSDomain.compose(
+      original: originalDNS,
+      rows: dns.rows,
+      system: systemOverride ?? dns.system,
+      hosts: hosts.map { DNSHostWire(host: $0.host, address: $0.address) },
+      importedHosts: Array(importedHosts).sorted(),
+      fakeDNS: flag("FakeDNS"),
+      managedListIDs: DNSDomain.listIDs(profile),
+      domesticDomainsAbsent: dns.domesticDomainsAbsent,
+      implicitOwnerID: dns.implicitOwnerID,
+      unsupported: dns.unsupported,
+      customDNS: customDNS,
+      previewPatch: previewPatch,
+      deduplicateSystem: deduplicateSystem
+    )
+  }
+
+  /// The resolvers in the order the core asks them, their DNS lists placed by Rust `dnsCompose` (`previewPatch: true`)
+  /// with local `stash` and `pending` merged by row `id`.
+  var dnsRows: [DNSRow] {
+    guard !dnsBridgeFailed, let response = try? composeDNS(previewPatch: true) else { return dns.rows }
+    let localByID = Dictionary(dns.rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    return response.placedRows.map { placed in
+      guard let local = localByID[placed.id] else { return placed }
+      var merged = local
+      merged.domains = placed.domains
+      merged.lists = placed.lists
+      return merged
+    }
+  }
 
   /// The names the network's own resolver is asked for first; nil turns System DNS off.
   var system: [String]? {
@@ -247,8 +995,10 @@ struct RoutingDraft {
 
   /// One more resolver (DoU, no address yet), asked after the others; false when no more fit.
   @discardableResult mutating func addDNSRow() -> Bool {
-    guard dns.rows.count < DNSLookups.maxRows else { return false }
-    editRows { $0.append(DNSRow(type: "DoU")) }
+    guard dns.rows.count < Self.maxDNSRows else { return false }
+    let id = "r\(nextRowID)"
+    nextRowID += 1
+    editRows { $0.append(DNSRow(id: id, type: "DoU")) }
     return true
   }
 
@@ -267,82 +1017,143 @@ struct RoutingDraft {
   /// Resolver `index` answers only its sites (`on`) or every name no resolver has as its own; its sites stay kept
   /// while off.
   mutating func setDNSScope(_ index: Int, _ on: Bool) {
-    guard dnsRows.indices.contains(index), on == dnsRows[index].general else { return }
+    var rows = dnsRows
+    guard rows.indices.contains(index), on == rows[index].general else { return }
     dns.domesticDomainsAbsent = false
-    editRows { rows in
-      if on { rows[index].domains = rows[index].stash } else { rows[index].stash = rows[index].domains ?? []; rows[index].domains = nil; rows[index].lists = [] }
+    dns.implicitOwnerID = nil
+    if on {
+      rows[index].domains = rows[index].stash
+    } else {
+      rows[index].stash = rows[index].domains ?? []
+      rows[index].domains = nil
+      rows[index].lists = []
     }
+    dns.rows = rows
   }
 
   mutating func setDNSSites(_ index: Int, _ sites: [String]) {
-    guard dnsRows.indices.contains(index), !dnsRows[index].general else { return }
-    editRows { $0[index].domains = sites; $0[index].stash = sites }
+    var rows = dnsRows
+    guard rows.indices.contains(index), !rows[index].general else { return }
+    rows[index].domains = sites
+    rows[index].stash = sites
+    dns.rows = rows
   }
 
   /// DNS list `id` is answered by resolver `to`, which has sites of its own.
   mutating func moveDNSList(_ id: String, to: Int) {
-    guard dnsRows.indices.contains(to), !dnsRows[to].general else { return }
-    editRows { rows in
-      for index in rows.indices { rows[index].lists.removeAll { $0 == id } }
-      rows[to].lists.append(id)
+    var rows = dnsRows
+    guard rows.indices.contains(to), !rows[to].general else { return }
+    for index in rows.indices { rows[index].lists.removeAll { $0 == id } }
+    rows[to].lists.append(id)
+    dns.rows = rows
+  }
+
+  /// Tokenizes `text` and validates/deduplicates it into System DNS via Rust `dnsCompose(deduplicateSystem: true)`.
+  /// Returns a localized error without mutating `dns.system` on rejection, or `nil` on success.
+  mutating func addSystemNames(_ text: String) -> String? {
+    guard let current = dns.system else { return nil }
+    let tokens = text.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
+    if tokens.isEmpty { return nil }
+    if dnsBridgeFailed { return Self.unsupportedDNSMessage }
+    guard let response = try? composeDNS(
+      systemOverride: current + tokens,
+      previewPatch: false,
+      deduplicateSystem: true
+    ) else {
+      return IOSAppError.nativeFailure.localizedDescription
+    }
+    let blocking: Set<String> = ["invalidSystemName", "tooManySystemNames", "unsupportedDnsLookups"]
+    for issue in response.issues where blocking.contains(issue.code) {
+      return Self.dnsProblemMessage(for: issue) ?? Self.unsupportedDNSMessage
+    }
+    guard let normalized = response.normalizedSystem else {
+      return IOSAppError.nativeFailure.localizedDescription
+    }
+    dns.system = normalized
+    return nil
+  }
+
+  private static func dnsProblemMessage(for issue: DNSIssue) -> String? {
+    switch issue.code {
+    case "unsupportedDnsLookups":
+      Self.unsupportedDNSMessage
+    case "noGeneralResolver", "emptyResolvers":
+      String(localized: "Keep one resolver for every other site: add another before removing this one or giving it only some sites.")
+    case "emptySystemNames":
+      String(localized: "System DNS needs at least one name.")
+    case "tooManySystemNames":
+      String(localized: "System DNS takes at most \(Self.maxSystemDNSNames) names.")
+    case "invalidSystemName", "duplicateSystemName":
+      String(localized: "“\(issue.value ?? "")” is not a site name: use one like nas.home.arpa or *.internal.lan.")
+    default:
+      nil
     }
   }
 
-  /// Why Save cannot write the resolvers and System DNS as they are; nil when it can. The decoder checks each
-  /// resolver's type and addresses.
+  /// Why Save cannot write the resolvers and System DNS as they are; nil when it can. Derived from Rust `dnsCompose`.
   var dnsProblem: String? {
-    if !dns.rows.contains(where: \.general) {
-      return String(localized: "Keep one resolver for every other site: add another before removing this one or giving it only some sites.")
-    }
-    guard let names = dns.system else { return nil }
-    if names.isEmpty { return String(localized: "System DNS needs at least one name.") }
-    if names.count > DNSLookups.maxSystemNames { return String(localized: "System DNS takes at most \(DNSLookups.maxSystemNames) names.") }
-    var seen = Set<String>()
-    if let bad = names.first(where: { name in DNSLookups.nameKey(name).map { !seen.insert($0).inserted } ?? true }) {
-      return String(localized: "“\(bad)” is not a site name: use one like nas.home.arpa or *.internal.lan.")
+    if dnsBridgeFailed { return Self.unsupportedDNSMessage }
+    guard let response = try? composeDNS(previewPatch: true) else { return Self.unsupportedDNSMessage }
+    for issue in response.issues {
+      if let message = Self.dnsProblemMessage(for: issue) { return message }
     }
     return nil
   }
 
   // MARK: Save
 
-  /// The profile as Save writes it, before its checks: the resolvers' addresses and sites trimmed, their sites once each.
-  func composed() -> [String: Any] {
+  /// Non-DNS fields of `profile`, with DNS-owned keys reset to `originalDNS` so a `dnsCompose` patch applies cleanly.
+  private func baseProfile() -> [String: Any] {
     var saved = profile
-    let entries = hosts.map { ($0.host.trimmingCharacters(in: .whitespacesAndNewlines), $0.address.trimmingCharacters(in: .whitespacesAndNewlines)) }
-    saved["DnsHosts"] = Dictionary(entries, uniquingKeysWith: { first, _ in first })
-    for alias in ["FakeDns", "RemoteDNSIp", "DomesticDNSIp", "RemoteDns", "DomesticDns"] { saved.removeValue(forKey: alias) }
-    var lookups = dns
-    lookups.rows = dns.rows.map { row in
-      var row = row
-      row.url = row.url.trimmingCharacters(in: .whitespacesAndNewlines)
-      row.ip = row.ip.trimmingCharacters(in: .whitespacesAndNewlines)
-      row.domains = row.domains.map { Elarni.lines($0.joined(separator: "\n")) }
-      return row
+    for key in Self.dnsOwnedFields {
+      if let value = originalDNS[key] { saved[key] = value } else { saved.removeValue(forKey: key) }
     }
-    lookups.system = dns.system?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-    DNSLookups.write(&saved, lookups)
     return saved
   }
 
-  /// The profile Save writes: a resolver for every other site, System DNS names that are names, and each DNS host with
-  /// a hostname (once, ignoring case and a final dot; a "*." name that is one) and an address. The store checks the rest.
+  /// The profile as Save writes it, before its checks: composed via Rust `dnsCompose` (`previewPatch: true`).
+  func composed() -> [String: Any] {
+    if dnsBridgeFailed {
+      return customDNS ? originalDNS.filter { Self.customDNSFields.contains($0.key) } : baseProfile()
+    }
+    guard let response = try? composeDNS(previewPatch: true) else {
+      return customDNS ? originalDNS.filter { Self.customDNSFields.contains($0.key) } : baseProfile()
+    }
+    if customDNS {
+      if response.ok { return response.set }
+      if let previewSet = response.previewSet { return previewSet }
+      return originalDNS.filter { Self.customDNSFields.contains($0.key) }
+    }
+    var saved = baseProfile()
+    if response.ok {
+      DNSDomain.applyPatch(&saved, set: response.set, remove: response.remove)
+    } else if let previewSet = response.previewSet, let previewRemove = response.previewRemove {
+      DNSDomain.applyPatch(&saved, set: previewSet, remove: previewRemove)
+    }
+    return saved
+  }
+
+  /// The profile Save writes, validated and composed through Rust `dnsCompose`.
   func validated() throws -> [String: Any] {
-    if let dnsProblem { throw IOSAppError.invalidDNS(dnsProblem) }
-    for row in dns.rows {
-      if row.type == "DoH" && row.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-        row.type == "DoU" && row.ip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        throw IOSAppError.invalidSettings
+    if dnsBridgeFailed { throw IOSAppError.invalidDNS(Self.unsupportedDNSMessage) }
+    let response: DNSComposeResponse
+    do {
+      response = try composeDNS(previewPatch: true)
+    } catch {
+      throw IOSAppError.nativeFailure
+    }
+    if !response.ok {
+      for issue in response.issues {
+        if let message = Self.dnsProblemMessage(for: issue) {
+          throw IOSAppError.invalidDNS(message)
+        }
       }
+      throw IOSAppError.invalidSettings
     }
-    var seen = Set<String>()
-    for host in hosts {
-      let name = host.host.trimmingCharacters(in: .whitespacesAndNewlines)
-      let parsed = importedHosts.contains(name) ? DNSLookups.hostKey(name) : DNSLookups.nameKey(name)
-      guard let key = parsed, seen.insert(key).inserted,
-            !host.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw IOSAppError.invalidSettings }
-    }
-    return composed()
+    if customDNS { return response.set }
+    var saved = baseProfile()
+    DNSDomain.applyPatch(&saved, set: response.set, remove: response.remove)
+    return saved
   }
 
   /// The composed profile as text, for the explanations.
@@ -351,237 +1162,95 @@ struct RoutingDraft {
 
 // MARK: - Changes
 
-/// A change Save makes: "+" added, "−" removed, "→" moved, "~" changed; `revert` gives the profile with this change
-/// alone undone.
+/// A change Save makes: "+" added, "−" removed, "→" moved, "~" changed; `revert` delegates to Rust `routingDraft`
+/// `op: "undo"` for `changeID`.
 struct RoutingChange: Identifiable {
   let id: Int
+  let changeID: String
   let sign: String
   let text: String
   let revert: () -> [String: Any]
 }
 
 enum RoutingChanges {
-  /// Keys whose changes are said rule by rule, not as a setting.
-  private static let ruleKeys: Set<String> = ["BlockSites", "BlockIp", "DirectSites", "DirectIp", "ProxySites", "ProxyIp", "RouteOrder", "GlobalProxy", "ManagedSources"]
-  /// The keys a profile's resolvers are written in: with DnsLookups on either side, one change, undone together.
-  private static let dnsKeys = ["RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain", "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain", "DomesticDNSDomains", "DnsLookups"]
+  private static func destinationLabel(_ value: String) -> String {
+    RuleAction(rawValue: value).map(RoutingWords.action) ?? String(localized: "Direct DNS")
+  }
 
-  static func settingLabel(_ key: String) -> String {
-    switch key {
-    case "Name": String(localized: "Profile name")
-    case "RemoteDNSType", "RemoteDNSIP", "RemoteDNSDomain": String(localized: "Remote DNS")
-    case "DomesticDNSType", "DomesticDNSIP", "DomesticDNSDomain": String(localized: "Direct DNS")
-    case "DomesticDNSDomains": String(localized: "Domains using direct DNS")
-    case "DnsLookups": String(localized: "Lookups")
-    case "FakeDNS": String(localized: "Keep domain identity for routing")
-    case "DnsHosts": String(localized: "Static DNS hosts")
-    case "DomainStrategy": String(localized: "Resolve domains for routing")
-    case "UseChunkFiles": String(localized: "Reduce routing-data size")
-    case "Geoipurl", "GeoipUrl": String(localized: "GeoIP URL")
-    case "Geositeurl", "GeositeUrl": String(localized: "GeoSite URL")
-    default: key
+  static func settingLabel(_ settingID: String) -> String {
+    switch settingID {
+    case "profileName": String(localized: "Profile name")
+    case "remoteDns": String(localized: "Remote DNS")
+    case "directDns": String(localized: "Direct DNS")
+    case "domainsUsingDirectDns": String(localized: "Domains using direct DNS")
+    case "dnsLookups": String(localized: "Lookups")
+    case "keepDomainIdentity": String(localized: "Keep domain identity for routing")
+    case "staticDnsHosts": String(localized: "Static DNS hosts")
+    case "resolveDomainsForRouting": String(localized: "Resolve domains for routing")
+    case "reduceRoutingDataSize": String(localized: "Reduce routing-data size")
+    case "geoipUrl": String(localized: "GeoIP URL")
+    case "geositeUrl": String(localized: "GeoSite URL")
+    default: settingID
     }
   }
 
-  /// Whether two values save the same: JSON-equal, a flag written as text equal to the same flag as a Bool.
-  static func same(_ a: Any?, _ b: Any?) -> Bool {
-    func canonical(_ value: Any?) -> Any {
-      switch value {
-      case nil: return NSNull()
-      case let text as String where text == "true" || text == "false": return text == "true"
-      case let value?: return value
-      }
+  /// Formats a Rust `routingDraft` change into localized text, respecting `rawKey: true` so colliding provider keys
+  /// are never mislocalized.
+  static func format(_ change: RoutingDraftChange, name: (String, Bool) -> String) -> String {
+    switch change.detail {
+    case .ruleAdded(let rule, let to, let network):
+      return String(localized: "\(name(rule, network)), in \(RoutingWords.action(to))")
+    case .ruleMoved(let rule, let from, let to, let network):
+      return String(localized: "\(name(rule, network)): \(RoutingWords.action(from)) to \(RoutingWords.action(to))")
+    case .ruleRemoved(let rule, let from, let network):
+      return String(localized: "\(name(rule, network)), from \(RoutingWords.action(from))")
+    case .sourceAdded(_, let host, let to):
+      return String(localized: "\(host), in \(destinationLabel(to))")
+    case .sourceMoved(_, let host, let from, let to):
+      return String(localized: "\(host): \(destinationLabel(from)) to \(destinationLabel(to))")
+    case .sourceEdited(_, let host):
+      return String(localized: "\(host) changed")
+    case .sourceRemoved(_, let host, let from):
+      return String(localized: "\(host), from \(destinationLabel(from))")
+    case .managedSourcesOrder(let hosts):
+      let label = hosts.map { $0.isEmpty ? String(localized: "downloaded list") : $0 }.joined(separator: " → ")
+      return String(localized: "Downloaded lists order: \(label)")
+    case .order(let order):
+      return String(localized: "Order: \(order.map(RoutingWords.action).joined(separator: " → "))")
+    case .fallback(let proxy):
+      return String(localized: "Everything else: \(proxy ? String(localized: "Use proxy") : String(localized: "Connect directly"))")
+    case .setting(let settingID, let rawKey):
+      let label = rawKey ? settingID : settingLabel(settingID)
+      return String(localized: "\(label) changed")
     }
-    let options: JSONSerialization.WritingOptions = [.sortedKeys, .fragmentsAllowed]
-    let left = try? JSONSerialization.data(withJSONObject: [canonical(a)], options: options)
-    let right = try? JSONSerialization.data(withJSONObject: [canonical(b)], options: options)
-    return left != nil && left == right
   }
 
-  private static func copy(_ profile: [String: Any]) -> [String: Any] {
-    (try? JSONSerialization.data(withJSONObject: profile)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? profile
-  }
-
-  private struct Placed: Hashable { let rule: String; let key: String; let action: RuleAction }
-
-  /// Each rule in each list that holds it: one rule may be in several groups.
-  private static func placed(_ profile: [String: Any]) -> [Placed] {
-    RuleAction.allCases.flatMap { action in
-      [false, true].flatMap { network -> [Placed] in
-        let key = RoutingDraft.key(action, network: network)
-        var seen = Set<String>()
-        return (profile[key] as? [String] ?? []).filter { seen.insert($0).inserted }.map { Placed(rule: $0, key: key, action: action) }
-      }
+  /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, preserving
+  /// failures so callers distinguish a failed description from an empty change list.
+  static func describeResult(_ before: [String: Any], _ after: [String: Any], name: (String, Bool) -> String) -> Result<[RoutingChange], Error> {
+    do {
+      let items = try RoutingDraftDomain.describe(before: before, after: after)
+      return .success(items.enumerated().map { offset, item in
+        RoutingChange(
+          id: offset,
+          changeID: item.id,
+          sign: item.sign,
+          text: format(item, name: name),
+          revert: { (try? RoutingDraftDomain.undo(before: before, after: after, changeID: item.id)) ?? after }
+        )
+      })
+    } catch {
+      return .failure(error)
     }
   }
 
-  private static func host(_ url: String) -> String { URL(string: url)?.host.flatMap { $0.isEmpty ? nil : $0 } ?? url }
+  /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, each with independent
+  /// undo via Rust `routingDraft` `op: "undo"`. `name` reads a rule as its chip does, disambiguated by `network`.
+  static func describe(_ before: [String: Any], _ after: [String: Any], name: (String, Bool) -> String) -> [RoutingChange] {
+    (try? describeResult(before, after, name: name).get()) ?? []
+  }
 
-  /// What saving `after` changes in `before`, both as the editor saves a profile, in words, each with how to undo it.
-  /// `name` reads a rule as its chip does.
   static func describe(_ before: [String: Any], _ after: [String: Any], name: (String) -> String) -> [RoutingChange] {
-    var lines: [(String, String, () -> [String: Any])] = []
-    // `after` with `edit` made to a copy of it.
-    func undo(_ edit: @escaping (inout [String: Any]) -> Void) -> () -> [String: Any] {
-      { var profile = copy(after); edit(&profile); return profile }
-    }
-    // Puts `rule` back into `key` where `before` had it.
-    func restore(_ profile: inout [String: Any], _ key: String, _ rule: String) {
-      var rules = profile[key] as? [String] ?? []
-      let at = (before[key] as? [String] ?? []).firstIndex(of: rule) ?? 0
-      rules.insert(rule, at: min(max(at, 0), rules.count))
-      profile[key] = rules
-    }
-    func drop(_ profile: inout [String: Any], _ key: String, _ rule: String) {
-      guard var rules = profile[key] as? [String] else { return }
-      if let at = rules.firstIndex(of: rule) { rules.remove(at: at) }
-      profile[key] = rules
-    }
-    let was = placed(before), now = placed(after)
-    let wasSet = Set(was), nowSet = Set(now)
-    let added = now.filter { !wasSet.contains($0) }
-    let removed = was.filter { !nowSet.contains($0) }
-    // Index removed entries by rule text so move detection stays O(N) on large profiles.
-    var removedByRule: [String: [Int]] = [:]
-    removedByRule.reserveCapacity(removed.count)
-    for (index, item) in removed.enumerated() { removedByRule[item.rule, default: []].append(index) }
-    var matched = Array(repeating: false, count: removed.count)
-    for to in added {
-      // Taken out of one group and put into another: a move.
-      guard let at = removedByRule[to.rule]?.first(where: { !matched[$0] && removed[$0].action != to.action }) else {
-        lines.append(("+", String(localized: "\(name(to.rule)), in \(RoutingWords.action(to.action))"),
-          undo { drop(&$0, to.key, to.rule) }))
-        continue
-      }
-      matched[at] = true
-      let from = removed[at]
-      lines.append(("→", String(localized: "\(name(to.rule)): \(RoutingWords.action(from.action)) to \(RoutingWords.action(to.action))"),
-        undo { drop(&$0, to.key, to.rule); restore(&$0, from.key, from.rule) }))
-    }
-    for (index, from) in removed.enumerated() where !matched[index] {
-      lines.append(("−", String(localized: "\(name(from.rule)), from \(RoutingWords.action(from.action))"),
-        undo { restore(&$0, from.key, from.rule) }))
-    }
-    // Downloaded lists, by their id.
-    func sources(_ profile: [String: Any]) -> [[String: Any]] { profile["ManagedSources"] as? [[String: Any]] ?? [] }
-    func destination(_ value: Any?) -> String {
-      (value as? String).flatMap(RuleAction.init(rawValue:)).map(RoutingWords.action) ?? String(localized: "Direct DNS")
-    }
-    func id(_ source: [String: Any]) -> String { "\(source["id"] ?? "")" }
-    // The downloaded lists of `profile` with `key`'s as `before` had it, or without it when `before` had none.
-    func putBack(_ profile: inout [String: Any], _ key: String) {
-      var items = sources(profile)
-      let old = sources(before).firstIndex(where: { id($0) == key })
-      if let current = items.firstIndex(where: { id($0) == key }) {
-        if let old { items[current] = sources(before)[old] } else { items.remove(at: current) }
-      } else if let old {
-        items.insert(sources(before)[old], at: min(old, items.count))
-      }
-      profile["ManagedSources"] = items
-      let previous = DNSLookups.read(before).rows
-      guard let owner = previous.firstIndex(where: { $0.lists.contains(key) }),
-            var lookups = profile["DnsLookups"] as? [String: Any],
-            var rows = lookups["Resolvers"] as? [[String: Any]],
-            !rows.contains(where: { ($0["Lists"] as? [String] ?? []).contains(key) }) else { return }
-      let oldRow = previous[owner]
-      // A sibling that did not change cannot be the edited owner, even
-      // when the two resolvers previously had the same address.
-      var available = rows.indices.filter { rows[$0]["Domains"] != nil }
-      func endpoint(_ index: Int, _ row: DNSRow) -> Bool {
-        rows[index]["Type"] as? String == row.type &&
-          (rows[index]["IP"] as? String ?? "") == row.ip && (rows[index]["Url"] as? String ?? "") == row.url
-      }
-      for sibling in previous.indices where sibling != owner {
-        let row = previous[sibling]
-        let unchanged = available.filter {
-          endpoint($0, row) && rows[$0]["Domains"] as? [String] == row.domains &&
-            (rows[$0]["Lists"] as? [String] ?? []) == row.lists
-        }
-        if unchanged.count == 1 { available.removeAll { $0 == unchanged[0] } }
-      }
-      let matches = available.filter { endpoint($0, oldRow) }
-      let possible = matches.isEmpty ? available : matches
-      let related = possible.filter { (rows[$0]["Lists"] as? [String] ?? []) == oldRow.lists.filter { $0 != key } }
-      let scoped = related.isEmpty ? possible : related
-      let same = scoped.filter { rows[$0]["Domains"] as? [String] == oldRow.domains }
-      let candidates = same.isEmpty ? scoped : same
-      guard let index = candidates.contains(owner) ? owner : candidates.first else { return }
-      var lists = rows[index]["Lists"] as? [String] ?? []
-      lists.insert(key, at: min(oldRow.lists.firstIndex(of: key) ?? lists.count, lists.count))
-      rows[index]["Lists"] = lists
-      lookups["Resolvers"] = rows
-      profile["DnsLookups"] = lookups
-    }
-    let oldSources = Dictionary(sources(before).map { (id($0), $0) }, uniquingKeysWith: { first, _ in first })
-    var seenSources = Set<String>()
-    for source in sources(after) where seenSources.insert(id(source)).inserted {
-      let key = id(source), host = host(source["url"] as? String ?? "")
-      let revert = undo { putBack(&$0, key) }
-      if let old = oldSources[key] {
-        if !same(old["destination"], source["destination"]) {
-          lines.append(("→", String(localized: "\(host): \(destination(old["destination"])) to \(destination(source["destination"]))"), revert))
-        } else if !same(old, source) {
-          lines.append(("~", String(localized: "\(host) changed"), revert))
-        }
-      } else {
-        lines.append(("+", String(localized: "\(host), in \(destination(source["destination"]))"), revert))
-      }
-    }
-    let newIDs = Set(sources(after).map(id))
-    for source in sources(before) where !newIDs.contains(id(source)) {
-      let key = id(source)
-      lines.append(("−", String(localized: "\(host(source["url"] as? String ?? "")), from \(destination(source["destination"]))"), undo { putBack(&$0, key) }))
-    }
-    func uniqueIDs(_ items: [[String: Any]]) -> [String] {
-      var seen = Set<String>()
-      return items.map(id).filter { seen.insert($0).inserted }
-    }
-    let commonBefore = uniqueIDs(sources(before)).filter { newIDs.contains($0) }
-    let commonAfter = uniqueIDs(sources(after)).filter { oldSources[$0] != nil }
-    if commonBefore != commonAfter {
-      let orderLabel = sources(after).filter { oldSources[id($0)] != nil }.map { source in
-        let text = host(source["url"] as? String ?? "")
-        return text.isEmpty ? String(localized: "downloaded list") : text
-      }.joined(separator: " → ")
-      lines.append(("~", String(localized: "Downloaded lists order: \(orderLabel)"), undo { profile in
-        let current = sources(profile)
-        let byID = Dictionary(current.map { (id($0), $0) }, uniquingKeysWith: { first, _ in first })
-        let ordered = commonBefore.compactMap { byID[$0] }
-        let originalIDs = Set(commonBefore)
-        var nextOriginal = ordered.makeIterator()
-        profile["ManagedSources"] = current.compactMap { item in
-          originalIDs.contains(id(item)) ? nextOriginal.next() : item
-        }
-      }))
-    }
-    // Sets `keys` of a copy of `after` as `before` has them.
-    func reset(_ keys: [String]) -> () -> [String: Any] {
-      undo { profile in
-        for key in keys {
-          if let value = before[key] { profile[key] = copy(["v": value])["v"] } else { profile.removeValue(forKey: key) }
-        }
-      }
-    }
-    // All three groups, empty or not: the order is saved as it is shown.
-    let to = RoutingDraft.order(after)
-    if RoutingDraft.order(before) != to {
-      lines.append(("~", String(localized: "Order: \(to.map(RoutingWords.action).joined(separator: " → "))"),
-        reset(["RouteOrder"])))
-    }
-    let fallback = RoutingDraft(object: after).proxyFallback
-    if RoutingDraft(object: before).proxyFallback != fallback {
-      lines.append(("~", String(localized: "Everything else: \(fallback ? String(localized: "Use proxy") : String(localized: "Connect directly"))"), reset(["GlobalProxy"])))
-    }
-    // Settings changed, by their name: one name may cover several keys.
-    var settings: [(String, [String])] = []
-    let lookups = before["DnsLookups"] != nil || after["DnsLookups"] != nil
-    for key in Set(before.keys).union(after.keys).sorted() where !ruleKeys.contains(key) && !same(before[key], after[key]) {
-      let label = lookups && dnsKeys.contains(key) ? settingLabel("DnsLookups") : settingLabel(key)
-      if let at = settings.firstIndex(where: { $0.0 == label }) { settings[at].1.append(key) } else { settings.append((label, [key])) }
-    }
-    for (label, keys) in settings {
-      lines.append(("~", String(localized: "\(label) changed"), reset(lookups && keys.contains(where: dnsKeys.contains) ? dnsKeys : keys)))
-    }
-    return lines.enumerated().map { RoutingChange(id: $0.offset, sign: $0.element.0, text: $0.element.1, revert: $0.element.2) }
+    describe(before, after, name: { rule, _ in name(rule) })
   }
 }

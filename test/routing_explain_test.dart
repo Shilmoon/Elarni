@@ -257,8 +257,12 @@ void main() {
     expect(domainFailureCode('routingLists', parse), 'native_unavailable');
     expect(domainFailureCode('routingDescribe', parse), 'native_unavailable');
     expect(domainFailureCode('routePlan', parse), 'native_unavailable');
+    expect(domainFailureCode('dnsDraft', parse), 'native_unavailable');
+    expect(domainFailureCode('dnsCompose', parse), 'native_unavailable');
+    expect(domainFailureCode('routingPresets', parse), 'native_unavailable');
+    expect(domainFailureCode('routingDraft', parse), 'native_unavailable');
 
-    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'routePlan']) {
+    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'routePlan', 'dnsDraft', 'dnsCompose', 'routingPresets', 'routingDraft']) {
       for (final err in const <Object>[invalidArg, panic, FormatException('bad')]) {
         expect(domainFailureCode(op, err), 'native_unavailable', reason: '$op $err');
       }
@@ -283,8 +287,15 @@ void main() {
           return RoutePlanFixture.shared.lookup(payload) ??
               (throw PlatformException(code: 'native_unavailable'));
         }
+        if (operation == 'routingPresets' && payload.isEmpty) {
+          return routingPresetsFixture;
+        }
+        if (operation == 'routingDraft') {
+          return RoutingChangesFixture.shared.lookup(operation, payload) ??
+              (throw PlatformException(code: 'native_unavailable'));
+        }
         return fixture.lookup(operation, payload) ??
-            (throw PlatformException(code: 'native_unavailable'));
+            DnsDomainReplay.shared.call(operation, payload);
       },
     );
     addTearDown(proxy.dispose);
@@ -294,11 +305,17 @@ void main() {
     final plan = await proxy.control.routePlan(platform: 'windows', includedRoutes: const ['10.0.0.0/8']);
     expect(plan.ok, isTrue);
     expect(plan.preview!.included, const ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30']);
+    expect(await proxy.control.routingPresets(), RoutingPresetsData.fromMap(routingPresetsFixture));
+    final draftNorm = RoutingChangesFixture.shared.cases.firstWhere((c) => c.payload['op'] == 'normalize');
+    final normResult = await proxy.control.routingDraftNormalize(
+      Map<String, Object?>.from(draftNorm.payload['profile']! as Map),
+    );
+    expect(normResult.routeOrder, [RuleAction.direct, RuleAction.block, RuleAction.proxy]);
     await expectLater(
       proxy.control.routingOverview(profile: '{bad'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
     );
-    expect(calls, ['routingDescribe', 'routingEntries', 'routePlan', 'routingOverview']);
+    expect(calls, ['routingDescribe', 'routingEntries', 'routePlan', 'routingPresets', 'routingDraft', 'routingOverview']);
   });
 
   test('DTO decoders reject unsupported schemaVersion or malformed shapes', () {

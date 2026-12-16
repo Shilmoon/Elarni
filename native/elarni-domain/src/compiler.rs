@@ -787,6 +787,27 @@ pub(crate) const CUSTOM_DNS_FIELDS: [&str; 10] = [
     "FakeDNS",
 ];
 
+/// Whether a compiled `DnsHosts` key satisfies Xray's static-host key bounds.
+pub(crate) fn valid_static_host_key(domain: &str) -> bool {
+    !domain.is_empty() && domain.len() <= 253 && domain.is_ascii()
+}
+
+/// The unbracketed host of an HTTPS DoH URL, matching the key pinned in `static_hosts`.
+pub(crate) fn doh_url_host(url: &url::Url) -> Option<&str> {
+    (url.scheme() == "https")
+        .then(|| url.host_str())
+        .flatten()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+}
+
+/// Whether a site rule references an external or built-in geodata list, which Custom DNS forbids.
+pub(crate) fn is_geodata_site(site: &str) -> bool {
+    let s = site.trim_start_matches('!').to_ascii_lowercase();
+    "geosite: geoip: ext: ext-ip: ext-site: ext-domain:"
+        .split_whitespace()
+        .any(|p| s.starts_with(p))
+}
+
 /// Custom DNS read as a routing profile's DNS fields are, with their defaults and checks. It holds
 /// DNS fields only, and neither its sites nor its fixed names refer to a geodata list: no profile's
 /// files stand behind them. A fixed name is checked as Xray reads a site rule.
@@ -794,27 +815,15 @@ pub(crate) fn custom_dns_route_model(
     custom: &Value,
 ) -> Result<crate::model::RouteModel, CompileError> {
     let fields = custom.as_object().ok_or(CompileError::InvalidDns)?;
-    let geodata = |site: &str| {
-        let site = site.trim_start_matches('!').to_ascii_lowercase();
-        [
-            "geosite:",
-            "geoip:",
-            "ext:",
-            "ext-ip:",
-            "ext-site:",
-            "ext-domain:",
-        ]
-        .iter()
-        .any(|prefix| site.starts_with(prefix))
-    };
-    let site = |site: &str| geodata(site) || unreadable_geodata(site) || invalid_regexp(site);
+    let site =
+        |site: &str| is_geodata_site(site) || unreadable_geodata(site) || invalid_regexp(site);
     if fields
         .keys()
         .any(|key| !CUSTOM_DNS_FIELDS.contains(&key.as_str()))
         || fields
             .get("DomesticDNSDomains")
             .and_then(Value::as_array)
-            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(is_geodata_site))
         // Ordered lookups' resolvers: no downloaded list and no geodata site either.
         || fields
             .get("DnsLookups")
@@ -829,7 +838,9 @@ pub(crate) fn custom_dns_route_model(
                         || resolver
                             .get("Domains")
                             .and_then(Value::as_array)
-                            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+                            .is_some_and(|sites| {
+                                sites.iter().filter_map(Value::as_str).any(is_geodata_site)
+                            })
                 })
             })
         || fields
@@ -945,12 +956,7 @@ pub(crate) fn compile_owned_config(
         .static_hosts
         .iter()
         .map(|(domain, addresses)| {
-            if domain.is_empty()
-                || domain.len() > 253
-                || !domain.is_ascii()
-                || addresses.is_empty()
-                || addresses.len() > 4
-            {
+            if !valid_static_host_key(domain) || addresses.is_empty() || addresses.len() > 4 {
                 return Err(CompileError::InvalidStaticHost);
             }
             let addresses = addresses
@@ -1016,9 +1022,7 @@ pub(crate) fn compile_owned_config(
             if !resolver.bootstrap_ips.is_empty() || named_doh {
                 let host = url
                     .as_ref()
-                    .filter(|url| url.scheme() == "https")
-                    .and_then(|url| url.host_str())
-                    .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+                    .and_then(doh_url_host)
                     .ok_or(CompileError::InvalidDns)?;
                 let port = url
                     .as_ref()
@@ -1085,11 +1089,9 @@ pub(crate) fn compile_owned_config(
                             "ip": [resolver.address], "outboundTag": "elarni-proxy"
                         }),
                     );
-                } else if let Some(url) = url.as_ref().filter(|url| url.scheme() == "https")
-                    && let Some(host) = url
-                        .host_str()
-                        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
-                        .filter(|host| host.parse::<IpAddr>().is_ok())
+                } else if let Some(url) = url.as_ref()
+                    && let Some(host) =
+                        doh_url_host(url).filter(|host| host.parse::<IpAddr>().is_ok())
                     && let Some(port) = url.port_or_known_default()
                 {
                     if resolver.bootstrap_ips.is_empty() {

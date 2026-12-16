@@ -2182,6 +2182,93 @@ struct NativeControlChecks {
       throw Failure(message: "routePlan reply mismatch: \(plan)")
     }
 
+    let dnsDraft = try await messenger.call("dnsDraft", arguments: ["profile": profileObject])
+    guard dnsDraft["schemaVersion"] as? Int == 1,
+          let draftRows = dnsDraft["rows"] as? [[String: Any]], draftRows.count == 2,
+          draftRows[0]["ip"] as? String == "1.1.1.1",
+          draftRows[1]["ip"] as? String == "8.8.8.8" else {
+      throw Failure(message: "dnsDraft reply mismatch: \(dnsDraft)")
+    }
+
+    let dnsCompose = try await messenger.call("dnsCompose", arguments: [
+      "original": profileObject,
+      "rows": [
+        ["id": "r0", "type": "DoU", "ip": "1.1.1.1"],
+        ["id": "r1", "type": "DoU", "ip": "8.8.8.8"],
+      ],
+      "system": ["*.internal.lan", "*.Internal.LAN."],
+      "deduplicateSystem": true,
+      "previewPatch": true,
+    ])
+    guard dnsCompose["schemaVersion"] as? Int == 1,
+          dnsCompose["ok"] as? Bool == true,
+          dnsCompose["normalizedSystem"] as? [String] == ["*.internal.lan"],
+          let composeSet = dnsCompose["set"] as? [String: Any],
+          let lookups = composeSet["DnsLookups"] as? [String: Any],
+          lookups["SystemDomains"] as? [String] == ["*.internal.lan"] else {
+      throw Failure(message: "dnsCompose reply mismatch: \(dnsCompose)")
+    }
+
+    let presetsReply = try await messenger.call("routingPresets", arguments: [:])
+    let presets = presetsReply["presets"] as? [String: Any]
+    let russianSites = presets?["russianSites"] as? [String] ?? []
+    let presetDefaults = presetsReply["defaults"] as? [String: Any]
+    let customDnsFields = presetDefaults?["customDnsFields"] as? [String] ?? []
+    guard presetsReply["schemaVersion"] as? Int == 1,
+          russianSites.count == 38,
+          Array(russianSites.prefix(3)) == ["domain:ru", "domain:xn--p1ai", "domain:su"],
+          customDnsFields.count == 10,
+          (presetDefaults?["profile"] as? [String: Any])?["Name"] as? String == "My routing",
+          (presetDefaults?["customDns"] as? [String: Any])?["FakeDNS"] as? String == "false" else {
+      throw Failure(message: "routingPresets reply mismatch: \(presetsReply)")
+    }
+
+    let draftNormalized = try await messenger.call("routingDraft", arguments: [
+      "op": "normalize",
+      "profile": ["RouteOrder": "DIRECT-BLOCK-PROXY", "GlobalProxy": "false", "DirectSites": [" domain:ru ", "domain:ru"]],
+    ])
+    guard draftNormalized["schemaVersion"] as? Int == 1,
+          draftNormalized["routeOrder"] as? [String] == ["direct", "block", "proxy"],
+          draftNormalized["proxyFallback"] as? Bool == false,
+          (draftNormalized["profile"] as? [String: Any])?["DirectSites"] as? [String] == ["domain:ru"] else {
+      throw Failure(message: "routingDraft normalize reply mismatch: \(draftNormalized)")
+    }
+
+    let draftBefore: [String: Any] = ["Name": "Before", "DirectSites": ["domain:ru"]]
+    let draftAfter: [String: Any] = ["Name": "After", "DirectSites": ["domain:ru", "domain:example.org"]]
+    let draftDescribed = try await messenger.call("routingDraft", arguments: [
+      "op": "describe", "before": draftBefore, "after": draftAfter,
+    ])
+    let draftChanges = draftDescribed["changes"] as? [[String: Any]] ?? []
+    guard draftDescribed["schemaVersion"] as? Int == 1,
+          draftChanges.count == 2,
+          draftChanges[0]["id"] as? String == "rule:add:DirectSites:domain:example.org",
+          draftChanges[1]["id"] as? String == "setting:profileName" else {
+      throw Failure(message: "routingDraft describe reply mismatch: \(draftDescribed)")
+    }
+
+    let draftUndone = try await messenger.call("routingDraft", arguments: [
+      "op": "undo", "before": draftBefore, "after": draftAfter,
+      "changeId": "rule:add:DirectSites:domain:example.org",
+    ])
+    guard draftUndone["schemaVersion"] as? Int == 1,
+          (draftUndone["profile"] as? [String: Any])?["DirectSites"] as? [String] == ["domain:ru"],
+          (draftUndone["profile"] as? [String: Any])?["Name"] as? String == "After" else {
+      throw Failure(message: "routingDraft undo reply mismatch: \(draftUndone)")
+    }
+
+    let draftMatched = try await messenger.call("routingDraft", arguments: [
+      "op": "matchPending",
+      "previous": [["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l1"]],
+                   ["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l2"]]],
+      "next": [["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l2"]],
+               ["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l1"]]],
+    ])
+    guard draftMatched["schemaVersion"] as? Int == 1,
+          draftMatched["matches"] as? [Int] == [1, 0] else {
+      throw Failure(message: "routingDraft matchPending reply mismatch: \(draftMatched)")
+    }
+
     for (method, args, expectedCode) in [
       ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
       ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
@@ -2189,13 +2276,18 @@ struct NativeControlChecks {
       ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routePlan", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("dnsDraft", ["profile": "not-an-object"] as [String: Any], "native_unavailable"),
+      ("dnsCompose", ["original": profileObject] as [String: Any], "native_unavailable"),
+      ("routingPresets", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("routingDraft", ["op": "unknown"] as [String: Any], "native_unavailable"),
+      ("routingDraft", ["op": "undo", "before": [:], "after": [:], "changeId": "missing"] as [String: Any], "native_unavailable"),
     ] {
       do {
         _ = try await messenger.call(method, arguments: args)
         throw Failure(message: "\(method) unexpectedly succeeded for error case \(expectedCode)")
       } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
     }
-    print("PASS macOS routing explain channel runs all five elarni-domain operations without catalog and maps errors")
+    print("PASS macOS routing explain channel runs all nine elarni-domain operations without catalog and maps errors")
   }
 
   // directSources answers for the selected server under the saved settings and the routing of its subscription,

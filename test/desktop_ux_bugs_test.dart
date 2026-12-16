@@ -389,23 +389,33 @@ void main() {
     );
 
     test(
-      'describeChanges handles ManagedSources reorder and undo without phantom dirty state',
-      () {
+      'routingDraft handles ManagedSources reorder and undo without phantom dirty state',
+      () async {
+        final client = RoutingExplainClient(
+          StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+        );
         final before = _managedProfileJson();
         final reordered = _managedProfileJson();
         final list = (reordered['ManagedSources'] as List).cast<Map>();
         reordered['ManagedSources'] = [list[1], list[0]];
 
-        final changes = describeChanges(before, reordered);
+        final changes = formatRoutingDraftChanges(
+          (await client.routingDraftDescribe(before: before, after: reordered))
+              .changes,
+        );
         expect(changes, hasLength(1));
         expect(changes.single.toString(), '~ Downloaded lists order changed');
-        final reverted = changes.single.revert();
-        expect(jsonEncode(reverted), jsonEncode(before));
+        final reverted = (await client.routingDraftUndo(
+          before: before,
+          after: reordered,
+          changeId: changes.single.id,
+        )).profile;
+        expect(reverted, equals(before));
 
         // Adding a source when before had no ManagedSources key: undo removes key.
-        final withoutKey = Map<String, dynamic>.from(before)
+        final withoutKey = Map<String, Object?>.from(before)
           ..remove('ManagedSources');
-        final withOne = Map<String, dynamic>.from(withoutKey)
+        final withOne = Map<String, Object?>.from(withoutKey)
           ..['ManagedSources'] = [
             {
               'id': 'added-1',
@@ -414,11 +424,20 @@ void main() {
               'matchMode': 'exact',
             },
           ];
-        final addChanges = describeChanges(withoutKey, withOne);
+        final addChanges = formatRoutingDraftChanges(
+          (await client.routingDraftDescribe(
+            before: withoutKey,
+            after: withOne,
+          )).changes,
+        );
         expect(addChanges, hasLength(1));
-        final afterUndo = addChanges.single.revert();
+        final afterUndo = (await client.routingDraftUndo(
+          before: withoutKey,
+          after: withOne,
+          changeId: addChanges.single.id,
+        )).profile;
         expect(afterUndo.containsKey('ManagedSources'), isFalse);
-        expect(jsonEncode(afterUndo), jsonEncode(withoutKey));
+        expect(afterUndo, equals(withoutKey));
       },
     );
   });

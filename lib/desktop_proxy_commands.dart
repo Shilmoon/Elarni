@@ -164,8 +164,12 @@ extension _ProxyCommands on DesktopProxy {
       'routingDescribe',
       'routePlan',
       'perAppRouting',
+      'dnsDraft',
+      'dnsCompose',
+      'routingPresets',
+      'routingDraft',
     }.contains(method)) {
-      // Routing explanations, route planning, and per-app routing checks are pure domain ops.
+      // Routing explanations, route planning, per-app checks, presets, DNS editor, and routing draft are pure domain operations.
       return _domainOffCall(method, arguments ?? const <String, Object?>{});
     }
     final readOnly = {

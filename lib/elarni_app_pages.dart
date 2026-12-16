@@ -1845,6 +1845,7 @@ extension _HomePages on _ElarniHomeState {
               refreshFailed: _failedRefreshes.containsKey(group.id),
               onOpen: () => _set(() {
                 _shownSubscription = group.id;
+                _routingOpenEpoch++;
                 _page = DesktopPage.subscriptions;
               }),
             ),

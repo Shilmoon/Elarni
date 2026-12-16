@@ -268,12 +268,18 @@ struct RoutingChangesSheet: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(IOSAppModel.self) private var model
   let changes: [RoutingChange]
+  var describeFailed: Bool = false
   let undo: (RoutingChange) -> Void
   let discard: () -> Void
   let save: () -> Void
   var body: some View {
     NavigationStack {
       AppList {
+        if describeFailed {
+          Text("Couldn’t complete the operation")
+            .foregroundStyle(AppPalette.danger)
+            .accessibilityIdentifier("routing.changes.error")
+        }
         ForEach(changes) { change in
           HStack(spacing: 10) {
             Text("\(change.sign) \(change.text)")
@@ -285,13 +291,13 @@ struct RoutingChangesSheet: View {
           .accessibilityElement(children: .contain).accessibilityIdentifier("routing.change.\(change.id)")
         }
       }
-      .navigationTitle(Text("\(changes.count) changes")).navigationBarTitleDisplayMode(.inline)
+      .navigationTitle(describeFailed ? Text("Couldn’t complete the operation") : Text("\(changes.count) changes")).navigationBarTitleDisplayMode(.inline)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) { Button("Discard", role: .destructive) { discard(); dismiss() }.foregroundStyle(AppPalette.danger).accessibilityIdentifier("routing.changes.discard") }
         ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.changes.save") }
       }
       // The last change undone leaves nothing to show.
-      .onChange(of: changes.isEmpty) { _, empty in if empty { dismiss() } }
+      .onChange(of: changes.isEmpty && !describeFailed) { _, empty in if empty { dismiss() } }
     }
     .presentationDetents([.medium, .large])
     .presentationBackground(AppPalette.inset)

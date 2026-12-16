@@ -728,6 +728,14 @@ void main() {
     expect(calls.last.method, 'routingDescribe');
     expect(calls.last.arguments, {'rule': 'ext-ip:custom.dat:ru', 'files': wireFiles});
     expect(meaning, const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks));
+
+    reply = codecize(routingPresetsFixture);
+    final presets = await control.routingPresets();
+    expect(calls.last.method, 'routingPresets');
+    expect(calls.last.arguments, const <String, Object?>{});
+    expect(presets, RoutingPresetsData.fromMap(routingPresetsFixture));
+    expect(presets.russianSites, hasLength(38));
+    expect(presets.customDnsFields, hasLength(10));
   });
 
   test('routing explain errors map not_a_list_rule to null and propagate others', () async {
@@ -750,6 +758,35 @@ void main() {
       control.routingDescribe('domain:ru'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
     );
+    await expectLater(
+      control.routingPresets(),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+  });
+
+  test('RoutingPresetsData.fromMap rejects unsupported schemaVersion and malformed replies', () async {
+    final valid = Map<String, Object?>.from(routingPresetsFixture);
+    final presets = Map<String, Object?>.from(valid['presets']! as Map);
+    final defaults = Map<String, Object?>.from(valid['defaults']! as Map);
+    for (final bad in <Map<String, Object?>>[
+      {...valid, 'schemaVersion': 2},
+      {...valid, 'schemaVersion': '1'},
+      {...valid}..remove('presets'),
+      {...valid, 'presets': {'russianSites': const <String>[]}},
+      {...valid, 'presets': {'russianSites': ['domain:ru', '']}},
+      {...valid, 'presets': {'russianSites': [123]}},
+      {...valid}..remove('defaults'),
+      {...valid, 'defaults': {...defaults}..remove('profile')},
+      {...valid, 'defaults': {...defaults}..remove('customDns')},
+      {...valid, 'defaults': {...defaults, 'customDnsFields': const <String>[]}},
+      {...valid, 'defaults': {...defaults, 'customDnsFields': ['FakeDNS', '']}},
+      {...valid, 'defaults': {...defaults, 'profile': 'not-a-map'}},
+      {...valid, 'defaults': {...defaults, 'customDns': 42}},
+    ]) {
+      expect(() => RoutingPresetsData.fromMap(bad), throwsFormatException, reason: '$bad');
+    }
+    reply = {'schemaVersion': 2, 'presets': presets, 'defaults': defaults};
+    await expectLater(control.routingPresets(), throwsFormatException);
   });
 
   test('canonicalJsonEncode and SubscriptionSnapshot.signature ignore map key order', () {
@@ -874,5 +911,81 @@ void main() {
     calls.clear();
     expect(await NativeTunnelControl(macOS: false).directSources(), isNull);
     expect(calls, isEmpty);
+  });
+
+  test('dnsDraft and dnsCompose serialize payloads, decode nested replies, and reject malformed responses', () async {
+    Object? codecize(Object? value) => switch (value) {
+      final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
+      final List list => [for (final item in list) codecize(item)],
+      _ => value,
+    };
+    final dnsFixture = DnsDomainReplay.load(const ['native/elarni-domain/tests/fixtures/dns_domain_ops.json']);
+    Map<String, Object?> responseOf(String name) =>
+        dnsFixture.cases.singleWhere((c) => c.name == name).response;
+
+    reply = codecize(responseOf('draft: legacy aliases and hosts'));
+    final draft = await control.dnsDraft(
+      profile: {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
+      managedListIds: const ['a'],
+    );
+    expect(calls.last.method, 'dnsDraft');
+    expect(calls.last.arguments, {
+      'profile': {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
+      'managedListIds': ['a'],
+    });
+    expect(draft.rows.length, 2);
+    expect(draft.hosts.map((h) => h.host), ['a.lan', 'z.lan']);
+    expect(draft.fakeDns, isTrue);
+
+    reply = codecize(responseOf('compose: upgrade v1 with list owner fallback'));
+    const input = DnsComposeInput(
+      original: {'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1'},
+      rows: [DnsDraftRow(id: 'r0', type: 'DoU', ip: '1.1.1.1')],
+      system: ['*.internal.lan'],
+      hosts: [DnsHostRow(host: '*.internal.lan', address: '192.0.2.11')],
+      fakeDns: false,
+      managedListIds: ['a'],
+      previewPatch: true,
+      deduplicateSystem: true,
+    );
+    final composed = await control.dnsCompose(input);
+    expect(calls.last.method, 'dnsCompose');
+    expect(calls.last.arguments, input.toMap());
+    expect(composed.ok, isTrue);
+    expect(composed.set['DnsLookups'], isA<Map<String, Object?>>());
+    expect(composed.remove, contains('FakeDns'));
+
+    // Malformed replies throw FormatException.
+    for (final bad in [
+      {'schemaVersion': 2, 'rows': [], 'placedRows': [], 'hosts': [], 'importedHosts': [], 'fakeDns': false, 'domesticDomainsAbsent': false, 'unsupported': false},
+      {'schemaVersion': 1, 'rows': 'not-a-list'},
+      null,
+    ]) {
+      reply = bad;
+      await expectLater(control.dnsDraft(profile: const {}), throwsFormatException);
+    }
+    for (final bad in [
+      {'schemaVersion': 2, 'ok': true, 'issues': [], 'placedRows': [], 'set': {}, 'remove': []},
+      {'schemaVersion': 1, 'ok': 'yes', 'issues': [], 'placedRows': [], 'set': {}, 'remove': []},
+      {'schemaVersion': 1, 'ok': true, 'issues': [], 'placedRows': [], 'set': {1: 'non-string'}, 'remove': []},
+      null,
+    ]) {
+      reply = bad;
+      await expectLater(control.dnsCompose(input), throwsFormatException);
+    }
+
+    // Channel errors propagate cleanly.
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => throw PlatformException(code: 'native_unavailable'),
+    );
+    await expectLater(
+      control.dnsDraft(profile: const {}),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+    await expectLater(
+      control.dnsCompose(input),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
   });
 }

@@ -1108,16 +1108,6 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
 }
 
-/** Russian national zones and the other domains these services use (v2fly domain-list-community); desktop and iPhone add the same list. */
-val RUSSIAN_SITES = listOf("domain:ru", "domain:xn--p1ai", "domain:su",
-    "domain:ozon.com", "domain:ozonusercontent.com", "domain:ozon.kz",
-    "domain:wbstatic.net", "domain:wbcontent.net", "domain:wb.kz", "domain:paywb.com",
-    "domain:yandex.net", "domain:yandex.com", "domain:yastatic.net", "domain:yastat.net", "domain:yandexcloud.net",
-    "domain:yandex.cloud", "domain:ya.cc", "domain:yadi.sk", "domain:naydex.net",
-    "domain:vk.com", "domain:vk.me", "domain:userapi.com", "domain:vkuser.net", "domain:vk-cdn.net", "domain:vkuseraudio.net",
-    "domain:vkuservideo.net", "domain:vkuserlive.net", "domain:vkcache.com", "domain:mycdn.me", "domain:mvk.com",
-    "domain:sberbank.com", "domain:tbank-online.com", "domain:tinkoff-group.com", "domain:tinkoffmobile.com",
-    "domain:vtb.com", "domain:vtb-direct.com", "domain:alfa.me", "domain:alfabank.st")
 /** The lines of [text], then each of [sites] it lacks, as the desktop adds a preset: the user's lines stay first. */
 fun withSites(text: String, sites: List<String>): String {
     val current = text.lines().map(String::trim).filter(String::isNotEmpty)
@@ -1129,8 +1119,19 @@ internal fun prettyJson(value: JSONObject): String =
 
 /** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
 @Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
-    val original = record?.mapObject("profile") ?: RoutingDraft.DEFAULTS
-    val id = record?.string("id") ?: ""
+    val existing = record?.mapObject("profile")
+    val original = if (existing != null) existing else {
+        val presetsState by rememberRoutingPresets()
+        val presets = (presetsState as? PresetsState.Ready)?.data ?: run {
+            PresetsFallback(presetsState)
+            return
+        }
+        presets.profileDefaults
+    }
+    RoutingJsonEditorContent(original, record?.string("id") ?: "", busy, activity, done)
+}
+
+@Composable private fun RoutingJsonEditorContent(original: JSONObject, id: String, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
     val dirty = raw != openedText

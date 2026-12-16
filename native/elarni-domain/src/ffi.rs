@@ -130,6 +130,23 @@ fn default_tun_mtu() -> u16 {
     1500
 }
 
+fn dns_editor_reply<Req: serde::de::DeserializeOwned>(
+    payload: Value,
+    array_object_keys: &[&str],
+    run: impl FnOnce(Req) -> Result<Value, &'static str>,
+) -> (ElarniStatus, Value) {
+    let res = crate::dns_editor::check_object_shape(&payload, array_object_keys)
+        .and_then(|()| serde_json::from_value(payload).map_err(|_| "invalid DNS editor payload"))
+        .and_then(run);
+    match res {
+        Ok(reply) => (ELARNI_STATUS_OK, reply),
+        Err(err) => (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"code": "invalidPayload", "error": err}),
+        ),
+    }
+}
+
 /// A routing explanation's response object with "schemaVersion": 1.
 fn explained(response: impl serde::Serialize) -> (ElarniStatus, Value) {
     match serde_json::to_value(response) {
@@ -600,6 +617,39 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(_) => (ELARNI_STATUS_PARSE_ERROR, json!({"code": "invalidDns"})),
             }
         }
+        "dnsDraft" => dns_editor_reply(envelope.payload, &[], crate::dns_editor::dns_draft),
+        "dnsCompose" => dns_editor_reply(
+            envelope.payload,
+            &["rows", "hosts"],
+            crate::dns_editor::dns_compose,
+        ),
+        "routingPresets" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Payload {}
+            if !envelope.payload.is_object()
+                || serde_json::from_value::<Payload>(envelope.payload).is_err()
+            {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid routing presets payload"}),
+                );
+            }
+            (
+                ELARNI_STATUS_OK,
+                json!({
+                    "schemaVersion": 1,
+                    "presets": {
+                        "russianSites": crate::routing::RUSSIAN_SITES_PRESET.as_slice(),
+                    },
+                    "defaults": {
+                        "profile": crate::routing::default_routing_profile(),
+                        "customDns": crate::routing::default_custom_dns(),
+                        "customDnsFields": crate::compiler::CUSTOM_DNS_FIELDS.as_slice(),
+                    },
+                }),
+            )
+        }
         "decodeRouting" => {
             let payload: RoutingRequest = match serde_json::from_value(envelope.payload) {
                 Ok(payload) => payload,
@@ -756,6 +806,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             };
             explained(crate::routing_explain::routing_describe(&payload))
         }
+        "routingDraft" => routing_draft(envelope.payload),
         "compileHy2Uri" => {
             let payload: CompileUriRequest = match serde_json::from_value(envelope.payload) {
                 Ok(payload) => payload,
@@ -885,6 +936,21 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
         }
         "perAppRouting" => per_app_routing_request(envelope.payload),
         "settingsPlan" => settings_plan(envelope.payload),
+        "geodataRequirements" => {
+            let Ok(payload) = serde_json::from_value(envelope.payload) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid geodata requirements payload"}),
+                );
+            };
+            match crate::geodata::geodata_requirements(&payload) {
+                Ok(result) => explained(result),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": error}),
+                ),
+            }
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
@@ -1253,5 +1319,145 @@ fn per_app_routing_request(payload: Value) -> (ElarniStatus, Value) {
     match crate::per_app::per_app_routing(&op, payload) {
         Ok(response) => (ELARNI_STATUS_OK, response),
         Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+    }
+}
+
+/// `routingDraft`: profile normalization, change diffing, independent per-change undo, and
+/// pending-text resolver matching (routing_draft.rs).
+fn routing_draft(payload: Value) -> (ElarniStatus, Value) {
+    let invalid = || {
+        (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({"code": "invalidPayload", "error": "invalid routingDraft payload"}),
+        )
+    };
+    let Some(obj) = payload.as_object() else {
+        return invalid();
+    };
+    let Some(op) = obj.get("op").and_then(Value::as_str) else {
+        return invalid();
+    };
+    match op {
+        "normalize" => {
+            if !obj.get("profile").is_some_and(Value::is_object) {
+                return invalid();
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Payload {
+                #[serde(rename = "op")]
+                _op: String,
+                profile: serde_json::Map<String, Value>,
+            }
+            let Ok(request) = serde_json::from_value::<Payload>(payload) else {
+                return invalid();
+            };
+            explained(crate::routing_draft::normalize_profile(&request.profile))
+        }
+        "describe" => {
+            if !obj.get("before").is_some_and(Value::is_object)
+                || !obj.get("after").is_some_and(Value::is_object)
+            {
+                return invalid();
+            }
+            if obj.contains_key("offset") && !obj.contains_key("limit") {
+                return invalid();
+            }
+            if let Some(raw_offset) = obj.get("offset")
+                && raw_offset.as_u64().is_none()
+            {
+                return invalid();
+            }
+            if let Some(raw_limit) = obj.get("limit")
+                && !raw_limit.as_u64().is_some_and(|n| n > 0)
+            {
+                return invalid();
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Payload {
+                #[serde(rename = "op")]
+                _op: String,
+                before: serde_json::Map<String, Value>,
+                after: serde_json::Map<String, Value>,
+                #[serde(default)]
+                offset: Option<usize>,
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let Ok(request) = serde_json::from_value::<Payload>(payload) else {
+                return invalid();
+            };
+            if let Some(limit) = request.limit {
+                explained(crate::routing_draft::describe_changes_paged(
+                    &request.before,
+                    &request.after,
+                    request.offset.unwrap_or(0),
+                    limit,
+                ))
+            } else {
+                explained(crate::routing_draft::describe_changes(
+                    &request.before,
+                    &request.after,
+                ))
+            }
+        }
+        "undo" => {
+            if !obj.get("before").is_some_and(Value::is_object)
+                || !obj.get("after").is_some_and(Value::is_object)
+                || !obj.get("changeId").is_some_and(Value::is_string)
+            {
+                return invalid();
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Payload {
+                #[serde(rename = "op")]
+                _op: String,
+                before: serde_json::Map<String, Value>,
+                after: serde_json::Map<String, Value>,
+                change_id: String,
+            }
+            let Ok(request) = serde_json::from_value::<Payload>(payload) else {
+                return invalid();
+            };
+            match crate::routing_draft::undo_change(
+                &request.before,
+                &request.after,
+                &request.change_id,
+            ) {
+                Ok(response) => explained(response),
+                Err(crate::routing_draft::RoutingDraftError::UnknownChangeId) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "unknownChangeId", "error": "unknown changeId"}),
+                ),
+            }
+        }
+        "matchPending" => {
+            let valid_rows = |key: &str| {
+                obj.get(key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|rows| rows.iter().all(Value::is_object))
+            };
+            if !valid_rows("previous") || !valid_rows("next") {
+                return invalid();
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct Payload {
+                #[serde(rename = "op")]
+                _op: String,
+                previous: Vec<crate::routing_draft::PendingResolverRow>,
+                next: Vec<crate::routing_draft::PendingResolverRow>,
+            }
+            let Ok(request) = serde_json::from_value::<Payload>(payload) else {
+                return invalid();
+            };
+            explained(crate::routing_draft::match_pending(
+                &request.previous,
+                &request.next,
+            ))
+        }
+        _ => invalid(),
     }
 }

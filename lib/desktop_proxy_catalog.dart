@@ -541,33 +541,17 @@ extension _ProxyCatalog on DesktopProxy {
 
   // Direct and Block rules and domestic DNS domains may name codes the geofiles
   // lack, which the core then skips; Proxy rules and servers need their codes.
+  // The core of a server under this profile may hold servers of other profiles
+  // behind it (DesktopAutomation.coreCandidates) and reads this profile's files
+  // for them when theirs come from the same links, so related profiles' lists
+  // stay optional here.
   CatalogMap _assetSelectors(DesktopCatalog catalog, CatalogMap route) {
-    final (:needed, :skipped) = DesktopAutomation.geodataNames(catalog, route);
-    final optional = {...skipped};
-    // The core of a server under this profile may hold servers of other
-    // profiles behind it, each with its own rules
-    // (DesktopAutomation.coreCandidates), and reads this profile's files for
-    // them when theirs come from the same links. Their codes stay in the
-    // files. None of them is needed here, and each is asked for by its name
-    // alone: the preparation refuses files that lack a code a rule negates,
-    // and this profile's must not fail for another's rule. The profile whose
-    // rule it is fails its own, and its servers then do not stand in.
-    final links = jsonEncode(DesktopAutomation.geofileLinks(route));
-    for (final other in catalog.routes) {
-      if (route['enabled'] != true ||
-          other['enabled'] != true ||
-          other['id'] == route['id'] ||
-          jsonEncode(DesktopAutomation.geofileLinks(other)) != links)
-        continue;
-      final theirs = DesktopAutomation.geodataNames(catalog, other);
-      for (final name in [...theirs.needed, ...theirs.skipped]) {
-        optional.add(DesktopAutomation.geodataList(name) ?? name);
-      }
-    }
-    return {
-      'selectors': needed.toList()..sort(),
-      'optional': optional.toList()..sort(),
-    };
+    final req = DesktopAutomation.geodataRequirements(
+      catalog,
+      route,
+      includeRelated: route['enabled'] == true,
+    );
+    return {'selectors': req.selectors, 'optional': req.optional};
   }
 
   Future<CatalogMap> _mutate(
@@ -639,11 +623,17 @@ extension _ProxyCatalog on DesktopProxy {
           'Geoipurl',
           'Geositeurl',
         ].any((key) => profile[key] != oldProfile[key]);
+        final hasGeofileLinks = DesktopAutomation.geofileLinks(
+          route,
+        ).any((link) => link is String && link.isNotEmpty);
         // Skipped codes depend on the rules with complete files too.
         final assetInputsChanged =
-            profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
-            jsonEncode(_assetSelectors(candidate, route)) !=
-                jsonEncode(old == null ? {} : _assetSelectors(before, old));
+            old != null &&
+            !changedURLs &&
+            (profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
+                (hasGeofileLinks &&
+                    jsonEncode(_assetSelectors(candidate, route)) !=
+                        jsonEncode(_assetSelectors(before, old))));
         final needsSelectedAssets = route['id'] == selectedMissingGeo;
         final pendingURLMismatch =
             old != null &&

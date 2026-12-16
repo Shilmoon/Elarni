@@ -2273,6 +2273,7 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _editRouting(RoutingProfile profile) async {
+    _routingOpenEpoch++;
     final controller = TextEditingController(text: profile.json);
     String? error;
     await _showEditorDialog<void>(
@@ -2332,6 +2333,21 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
+  Future<RoutingPresetsData?> _loadRoutingPresets({required int open}) async {
+    final cached = _explainClient.peekPresets();
+    if (cached != null) return cached;
+    try {
+      final loaded = await _explainClient.routingPresets();
+      if (!mounted || _routingOpenEpoch != open) return null;
+      return loaded;
+    } on Object {
+      if (mounted && _routingOpenEpoch == open) {
+        _set(() => _message = l10n.routingChangeFailed);
+      }
+      return null;
+    }
+  }
+
   /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
   /// go back to the view it was opened from. Without a profile it is the new
   /// one Settings > DNS offers: a draft with the defaults Android and iOS
@@ -2341,13 +2357,25 @@ extension _HomeEditors on _ElarniHomeState {
     RoutingProfile? profile, {
     int initialSection = 0,
   }) async {
-    if (!await _leaveRoutingView() || !mounted) return;
+    final open = ++_routingOpenEpoch;
+    if (!await _leaveRoutingView() || !mounted || _routingOpenEpoch != open) {
+      return;
+    }
+    final String initialJson;
+    if (profile != null) {
+      initialJson = profile.json;
+    } else {
+      final presets = await _loadRoutingPresets(open: open);
+      if (presets == null || !mounted || _routingOpenEpoch != open) return;
+      initialJson = jsonEncode(presets.profileDefaults);
+    }
     _set(() {
+      _routingOpenEpoch++;
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
         id: profile?.id,
         name: profile?.name ?? l10n.newRoutingProfile,
-        json: profile?.json ?? jsonEncode(_newRoutingProfile),
+        json: initialJson,
         section: initialSection,
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
@@ -2366,13 +2394,25 @@ extension _HomeEditors on _ElarniHomeState {
   /// them and chooses Custom DNS; Cancel and Save go back to the view it was
   /// opened from.
   Future<void> _editCustomDns() async {
-    if (!await _leaveRoutingView() || !mounted) return;
+    final open = ++_routingOpenEpoch;
+    if (!await _leaveRoutingView() || !mounted || _routingOpenEpoch != open) {
+      return;
+    }
+    final Map<String, Object?> initial;
+    if (_settings.customDNS case final saved?) {
+      initial = saved;
+    } else {
+      final presets = await _loadRoutingPresets(open: open);
+      if (presets == null || !mounted || _routingOpenEpoch != open) return;
+      initial = presets.customDnsDefaults;
+    }
     _set(() {
+      _routingOpenEpoch++;
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
         id: null,
         name: l10n.customDns,
-        json: jsonEncode(_settings.customDNS ?? newCustomDns),
+        json: jsonEncode(initial),
         section: 1,
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
@@ -2549,6 +2589,7 @@ extension _HomeEditors on _ElarniHomeState {
   /// Shows what the editor [editing] was opened from: a Routing view, or
   /// Settings with Routing as it was.
   void _closeRoutingEditor(_RoutingEditing editing) {
+    _routingOpenEpoch++;
     _routingTab = editing.back;
     _routingEditing = null;
     _page = editing.from;
