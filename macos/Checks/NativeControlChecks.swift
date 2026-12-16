@@ -441,6 +441,7 @@ struct NativeControlChecks {
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
+    await record("routingDeepLinkInboxCheck") { try routingDeepLinkInboxCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -461,7 +462,7 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("43 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("44 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the
@@ -553,6 +554,43 @@ struct NativeControlChecks {
     try expect(false, "a registration without hidden after a removal")
     guard registrations == 6 else { throw Failure(message: "\(registrations) of 6 registrations ran") }
     print("PASS the hidden start is stored only after macOS took the change, and cleared with the login item")
+  }
+
+  static func routingDeepLinkInboxCheck() throws {
+    _ = RoutingDeepLinkInbox.takeAll()
+    defer { _ = RoutingDeepLinkInbox.takeAll() }
+    var notifications = 0
+    let observer = NotificationCenter.default.addObserver(
+      forName: RoutingDeepLinkInbox.notification, object: nil, queue: nil
+    ) { _ in notifications += 1 }
+    defer { NotificationCenter.default.removeObserver(observer) }
+
+    let maxBytes = 4 * 1024 * 1024, prefix = "vless://a#", bodyBytes = maxBytes - prefix.utf8.count
+    let atLimit = prefix + String(repeating: "中", count: bodyBytes / 3) + String(repeating: "a", count: bodyBytes % 3)
+    let overLimit = atLimit + "a"
+    guard atLimit.utf8.count == maxBytes, atLimit.utf16.count < maxBytes,
+          overLimit.utf8.count == maxBytes + 1, overLimit.utf16.count < maxBytes else {
+      throw Failure(message: "unexpected UTF-8 fixture sizes")
+    }
+    RoutingDeepLinkInbox.push(overLimit)
+    guard notifications == 0, RoutingDeepLinkInbox.takeAll().isEmpty else {
+      throw Failure(message: "RoutingDeepLinkInbox accepted link exceeding 4 MiB UTF-8")
+    }
+    RoutingDeepLinkInbox.push(atLimit)
+    guard notifications == 1, RoutingDeepLinkInbox.takeAll() == [atLimit], RoutingDeepLinkInbox.takeAll().isEmpty else {
+      throw Failure(message: "RoutingDeepLinkInbox rejected 4 MiB UTF-8 link or did not drain")
+    }
+    notifications = 0
+    let expected = (0..<16).map { "vless://127.0.0.1:443#\($0)" }
+    for index in 0..<18 { RoutingDeepLinkInbox.push("vless://127.0.0.1:443#\(index)") }
+    guard notifications == 16, RoutingDeepLinkInbox.takeAll() == expected else {
+      throw Failure(message: "RoutingDeepLinkInbox did not enforce 16-link queue cap (notifications=\(notifications))")
+    }
+    RoutingDeepLinkInbox.push("elarni://connect")
+    guard notifications == 17, RoutingDeepLinkInbox.takeAll() == ["elarni://connect"] else {
+      throw Failure(message: "RoutingDeepLinkInbox did not accept links after draining")
+    }
+    print("PASS RoutingDeepLinkInbox enforces 4 MiB UTF-8 byte and 16-link queue bounds")
   }
 
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
