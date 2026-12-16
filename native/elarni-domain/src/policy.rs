@@ -2383,7 +2383,7 @@ pub fn validate_policy_routing(
     routes: &RouteModelV2,
     runtime: Option<&crate::model::PolicyRoutingRuntime>,
 ) -> Result<(), PolicyError> {
-    let mut server_slots = BTreeSet::new();
+    let mut servers_by_slot: BTreeMap<u32, &crate::model::PolicyServerTarget> = BTreeMap::new();
     let mut groups_by_slot: BTreeMap<u32, &crate::model::PolicyGroupRuntime> = BTreeMap::new();
     let mut limits = None;
     if let Some(rt) = runtime {
@@ -2400,13 +2400,12 @@ pub fn validate_policy_routing(
             crate::policy_budget::COMMON_MAX_OUTBOUNDS,
         )?;
         for target in &rt.servers {
-            if !server_slots.insert(target.slot) {
+            if servers_by_slot.insert(target.slot, target).is_some() {
                 return Err(PolicyError::InvalidField("servers"));
             }
             if !target.server.is_object() {
                 return Err(PolicyError::InvalidField("server"));
             }
-            validate_policy_server_dns_hosts(&target.dns_hosts)?;
         }
         ensure_limit("groups", rt.groups.len(), MAX_POLICY_GROUPS)?;
         for group in &rt.groups {
@@ -2420,7 +2419,7 @@ pub fn validate_policy_routing(
             )?;
             let mut seen_members = BTreeSet::new();
             for &member_server_slot in &group.members {
-                if !server_slots.contains(&member_server_slot) {
+                if !servers_by_slot.contains_key(&member_server_slot) {
                     return Err(PolicyError::ReferenceMissing("server"));
                 }
                 if !seen_members.insert(member_server_slot) {
@@ -2448,23 +2447,31 @@ pub fn validate_policy_routing(
     }
 
     let mut reachable_groups = BTreeSet::new();
+    let mut reachable_servers = BTreeSet::new();
     for rule in &routes.rules {
         match rule.target {
-            EffectiveTarget::Server { slot } if !server_slots.contains(&slot) => {
-                return Err(PolicyError::ReferenceMissing("server"));
+            EffectiveTarget::Server { slot } => {
+                if !servers_by_slot.contains_key(&slot) {
+                    return Err(PolicyError::ReferenceMissing("server"));
+                }
+                reachable_servers.insert(slot);
             }
             EffectiveTarget::Group { slot } => {
-                if !groups_by_slot.contains_key(&slot) {
+                let Some(group) = groups_by_slot.get(&slot) else {
                     return Err(PolicyError::ReferenceMissing("group"));
-                }
+                };
                 reachable_groups.insert(slot);
+                reachable_servers.extend(group.members.iter().copied());
             }
             EffectiveTarget::Block
             | EffectiveTarget::Direct
             | EffectiveTarget::Proxy
-            | EffectiveTarget::Server { .. }
             | EffectiveTarget::Unavailable { .. } => {}
         }
+    }
+
+    for slot in &reachable_servers {
+        validate_policy_server_dns_hosts(&servers_by_slot[slot].dns_hosts)?;
     }
 
     // Enforce contiguous 0..k manifest group slots for the reachable closure (Plan §3.2, Go

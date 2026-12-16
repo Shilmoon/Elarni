@@ -4022,4 +4022,93 @@ mod policy_composition_tests {
             Some(1)
         );
     }
+
+    #[test]
+    fn optional_only_dns_hosts_failures_exclude_only_offending_backup() {
+        let primary = json!({"outbounds": [vless("primary", "p.dns.test", "00000000-0000-4000-8000-0000000000a0")]});
+        let s0 = json!({"outbounds": [vless("s0", "s0.dns.test", "00000000-0000-4000-8000-0000000000a1")]});
+        let s1 = json!({"outbounds": [vless("s1", "s1.dns.test", "00000000-0000-4000-8000-0000000000a2")]});
+        let primary_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:s0.site.test"],
+                &[],
+            )],
+            &["8.8.8.8"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let slot1_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 1 },
+                &["full:s1.site.test"],
+                &[],
+            )],
+            &["8.8.8.8"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let b0 = json!({"outbounds": [vless("b0", "b0.dns.test", "00000000-0000-4000-8000-0000000000a3")]});
+        let b1 = json!({"outbounds": [vless("b1", "b1.dns.test", "00000000-0000-4000-8000-0000000000a4")]});
+
+        // Case A: optional-only slot 1 has conflicting `s1.test` and `full:s1.test` DNS host mappings.
+        // Primary (using only slot 0) MUST succeed and subsequent valid backup 1 MUST be admitted.
+        let mut conflicting_hosts = BTreeMap::new();
+        conflicting_hosts.insert("s1.test".to_owned(), vec!["198.51.100.1".to_owned()]);
+        conflicting_hosts.insert("full:s1.test".to_owned(), vec!["198.51.100.2".to_owned()]);
+        let rt_conflict = policy_runtime(
+            DeviceClass::Desktop,
+            vec![
+                server_target(0, s0.clone(), None, BTreeMap::new()),
+                server_target(1, s1.clone(), None, conflicting_hosts),
+            ],
+            vec![],
+            vec![
+                cand(b0.clone(), false, Some(slot1_routes.clone()), None, true),
+                cand(b1.clone(), true, None, None, true),
+            ],
+        );
+        let (comp_conflict, _, _) =
+            compile_v2(primary.clone(), &primary_routes, &rt_conflict, None);
+        assert_eq!(
+            left_out_map(&comp_conflict),
+            BTreeMap::from([(0, "policy")])
+        );
+        assert_eq!(comp_conflict.failover.as_ref().unwrap().members.len(), 2);
+        assert_eq!(
+            comp_conflict.failover.as_ref().unwrap().members[1].candidate,
+            Some(1)
+        );
+
+        // Case B: optional-only slot 1 has 4,097 DNS hosts (> 4,096 per-target cap).
+        // Primary MUST succeed, backup 0 MUST be excluded with "budget", and backup 1 MUST be admitted.
+        let mut oversized_hosts = BTreeMap::new();
+        for i in 0..4097 {
+            oversized_hosts.insert(format!("h{i}.s1.test"), vec!["198.51.100.9".to_owned()]);
+        }
+        let rt_oversized = policy_runtime(
+            DeviceClass::Desktop,
+            vec![
+                server_target(0, s0, None, BTreeMap::new()),
+                server_target(1, s1, None, oversized_hosts),
+            ],
+            vec![],
+            vec![
+                cand(b0, false, Some(slot1_routes), None, true),
+                cand(b1, true, None, None, true),
+            ],
+        );
+        let (comp_oversized, _, _) = compile_v2(primary, &primary_routes, &rt_oversized, None);
+        assert_eq!(
+            left_out_map(&comp_oversized),
+            BTreeMap::from([(0, "budget")])
+        );
+        assert_eq!(comp_oversized.failover.as_ref().unwrap().members.len(), 2);
+        assert_eq!(
+            comp_oversized.failover.as_ref().unwrap().members[1].candidate,
+            Some(1)
+        );
+    }
 }
