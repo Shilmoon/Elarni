@@ -21,7 +21,7 @@ class ComposeServerContractTest {
         val iter = keys()
         while (iter.hasNext()) {
             val key = iter.next()
-            put(key, get(key))
+            put(key, this@toValueMap.get(key))
         }
     }
 
@@ -69,6 +69,7 @@ class ComposeServerContractTest {
                 }
                 val actual = newServerFields(draft)
                 val actualMap = actual.toValueMap()
+                assertTrue("$name produced only null values", actualMap.values.any { it != null })
                 assertTrue("$name emitted unknown keys: ${actualMap.keys - fieldIds}", actualMap.keys.all { it in fieldIds })
                 assertEquals(name, expected.toValueMap(), actualMap)
                 seenKeys.addAll(actualMap.keys)
