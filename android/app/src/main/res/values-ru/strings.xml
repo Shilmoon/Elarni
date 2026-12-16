@@ -1272,6 +1272,7 @@
     <string name="dns_move_up">Выше</string>
     <string name="dns_move_down">Ниже</string>
     <string name="dns_keep_one_general">Нужен резолвер для всех остальных сайтов: добавьте другой, прежде чем удалить этот или оставить ему только некоторые сайты.</string>
+    <string name="dns_lookups_unsupported">Эта версия настроек DNS не поддерживается для редактирования и сохранения в этой версии Elarni.</string>
     <string name="dns_move_lists_first">Сначала передайте его DNS-списки другому резолверу или удалите их в разделе «Дополнительно».</string>
     <string name="dns_remove_resolver">Удалить резолвер</string>
     <string name="dns_list_answered_by">Отвечает резолвер %1$d</string>

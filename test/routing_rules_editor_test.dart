@@ -1134,15 +1134,17 @@ void main() {
         null,
         false,
       );
-      // Before the settle window elapses: raw rule texts, no overlap, 0 calls.
-      expect(editor.fake.explainCalls, isEmpty);
+      List<({String operation, Map<String, Object?> payload})> overviewCalls() =>
+          editor.fake.explainCalls.where((c) => c.operation == 'routingOverview').toList();
+      // Before the settle window elapses: raw rule texts, no overlap, 0 overview calls.
+      expect(overviewCalls(), isEmpty);
       expect(_inLane('proxy', 'geosite:youtube'), findsOneWidget);
       expect(find.byType(OverlapBadge), findsNothing);
 
       // Advance past settle: golden fixture DTO populates chips, overlap, DNS.
       await tester.pump(const Duration(milliseconds: 150));
       await tester.pump();
-      expect(editor.fake.explainCalls, hasLength(1));
+      expect(overviewCalls(), hasLength(1));
       expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
       expect(_inLane('direct', 'All .ru sites'), findsOneWidget);
       expect(_inLane('direct', 'lkfl2.nalog.ru · contains'), findsOneWidget);
@@ -1161,12 +1163,12 @@ void main() {
         'Edit 2',
       );
       await tester.pump(const Duration(milliseconds: 60));
-      expect(editor.fake.explainCalls, hasLength(1));
+      expect(overviewCalls(), hasLength(1));
       await tester.pump(const Duration(milliseconds: 150));
       await tester.pump();
-      expect(editor.fake.explainCalls, hasLength(2));
+      expect(overviewCalls(), hasLength(2));
       expect(
-        (jsonDecode(editor.fake.explainCalls.last.payload['profile']! as String)
+        (jsonDecode(overviewCalls().last.payload['profile']! as String)
             as Map)['Name'],
         'Edit 2',
       );
@@ -1228,10 +1230,15 @@ void main() {
         'Geositeurl': 'https://a.example/geosite.dat',
         'Geoipurl': 'https://a.example/geoip.dat',
       });
-      expect(editor.fake.explainCalls.last.payload['files'], {
-        'sites': '@sites',
-        'networks': '@networks',
-      });
+      expect(
+        editor.fake.explainCalls
+            .lastWhere((c) => c.operation == 'routingOverview')
+            .payload['files'],
+        {
+          'sites': '@sites',
+          'networks': '@networks',
+        },
+      );
       expect(_inLane('proxy', 'YouTube · 5 sites'), findsOneWidget);
 
       await tester.tap(_tab('Advanced'));
@@ -1242,9 +1249,14 @@ void main() {
       );
       await tester.pumpAndSettle();
       // Only networks stays in files; geosite count drops to generic "sites".
-      expect(editor.fake.explainCalls.last.payload['files'], {
-        'networks': '@networks',
-      });
+      expect(
+        editor.fake.explainCalls
+            .lastWhere((c) => c.operation == 'routingOverview')
+            .payload['files'],
+        {
+          'networks': '@networks',
+        },
+      );
       await tester.tap(_tab('Rules'));
       await tester.pumpAndSettle();
       expect(_inLane('proxy', 'YouTube · sites'), findsOneWidget);

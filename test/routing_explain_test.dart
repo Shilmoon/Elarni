@@ -255,8 +255,10 @@ void main() {
     expect(domainFailureCode('routingEntries', parse), 'not_a_list_rule');
     expect(domainFailureCode('routingLists', parse), 'native_unavailable');
     expect(domainFailureCode('routingDescribe', parse), 'native_unavailable');
+    expect(domainFailureCode('dnsDraft', parse), 'native_unavailable');
+    expect(domainFailureCode('dnsCompose', parse), 'native_unavailable');
 
-    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe']) {
+    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'dnsDraft', 'dnsCompose']) {
       for (final err in const <Object>[invalidArg, panic, FormatException('bad')]) {
         expect(domainFailureCode(op, err), 'native_unavailable', reason: '$op $err');
       }
@@ -278,7 +280,7 @@ void main() {
           throw PlatformException(code: 'invalid_routing');
         }
         return fixture.lookup(operation, payload) ??
-            (throw PlatformException(code: 'native_unavailable'));
+            DnsDomainReplay.shared.call(operation, payload);
       },
     );
     addTearDown(proxy.dispose);
@@ -289,7 +291,82 @@ void main() {
       proxy.control.routingOverview(profile: '{bad'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
     );
-    expect(calls, ['routingDescribe', 'routingEntries', 'routingOverview']);
+    final dnsFixture = DnsDomainReplay.load(const ['native/elarni-domain/tests/fixtures/dns_domain_ops.json']);
+    final draftCase = dnsFixture.cases.firstWhere((c) => c.operation == 'dnsDraft');
+    final draft = await proxy.control.dnsDraft(
+      profile: Map<String, Object?>.from(draftCase.payload['profile']! as Map),
+    );
+    expect(draft, DnsDraftData.fromMap(draftCase.response));
+    final compose = await proxy.control.dnsCompose(
+      const DnsComposeInput(
+        original: {'DomesticDNSIP': '8.8.8.8', 'DomesticDNSType': 'DoU', 'Extra': 1, 'RemoteDNSIP': '1.1.1.1', 'RemoteDNSType': 'DoU'},
+        rows: [
+          DnsDraftRow(id: 'r0', type: 'DoU', ip: '1.1.1.1'),
+          DnsDraftRow(id: 'r1', type: 'DoU', ip: '8.8.8.8'),
+        ],
+        hosts: [],
+        domesticDomainsAbsent: true,
+      ),
+    );
+    expect(compose.ok, isTrue);
+    expect(calls, ['routingDescribe', 'routingEntries', 'routingOverview', 'dnsDraft', 'dnsCompose']);
+  });
+
+  test('all 24 dns_domain_ops.json cases decode cleanly, client caches by epoch, and applyDnsPatch isolates cached maps', () async {
+    final dnsOps = DnsDomainReplay.load(const ['native/elarni-domain/tests/fixtures/dns_domain_ops.json']);
+    expect(dnsOps.cases.length, 24);
+    for (final entry in dnsOps.cases) {
+      if (entry.operation == 'dnsDraft') {
+        expect(DnsDraftData.fromMap(entry.response).rows, isNotEmpty, reason: entry.name);
+      } else {
+        expect(entry.operation, 'dnsCompose');
+        final decoded = DnsComposeData.fromMap(entry.response);
+        if (!decoded.ok) {
+          expect(decoded.set, isEmpty, reason: entry.name);
+          expect(decoded.remove, isEmpty, reason: entry.name);
+        }
+      }
+    }
+
+    var failNext = true;
+    final fake = StandaloneFakeRoutingExplain(
+      handler: (op, _) => failNext ? (throw PlatformException(code: 'native_unavailable')) : null,
+    );
+    final client = RoutingExplainClient(fake);
+    final draftProfile = Map<String, Object?>.from(
+      dnsOps.cases.firstWhere((c) => c.operation == 'dnsDraft').payload['profile']! as Map,
+    );
+    await expectLater(
+      client.dnsDraft(profile: draftProfile),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+    expect(client.peekDnsDraft(profile: draftProfile), isNull);
+
+    failNext = false;
+    final draft = await client.dnsDraft(profile: draftProfile);
+    expect(client.peekDnsDraft(profile: draftProfile), draft);
+    expect(fake.explainCalls.where((c) => c.operation == 'dnsDraft').length, 2);
+    // Cached hit makes no additional call until cacheEpoch clears.
+    expect(await client.dnsDraft(profile: draftProfile), draft);
+    expect(fake.explainCalls.where((c) => c.operation == 'dnsDraft').length, 2);
+    client.clearCache();
+    expect(client.peekDnsDraft(profile: draftProfile), isNull);
+
+    final patchSet = <String, Object?>{
+      'DnsHosts': <String, Object?>{'a.lan': '192.0.2.1', 'z.lan': '192.0.2.2'},
+      'RemoteDNSIP': '9.9.9.9',
+    };
+    final target = <String, dynamic>{
+      'Extra': 'keep',
+      'RemoteDns': '1.1.1.1',
+      'DnsHosts': <String, dynamic>{'z.lan': '192.0.2.2', 'a.lan': '192.0.2.1'},
+    };
+    applyDnsPatch(target, patchSet, const ['RemoteDns']);
+    expect(target['Extra'], 'keep');
+    expect(target.containsKey('RemoteDns'), isFalse);
+    expect(target['RemoteDNSIP'], '9.9.9.9');
+    // Unchanged DnsHosts preserves existing key order.
+    expect((target['DnsHosts'] as Map).keys.toList(), ['z.lan', 'a.lan']);
   });
 
   test('DTO decoders reject unsupported schemaVersion or malformed shapes', () {

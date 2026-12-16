@@ -1032,19 +1032,48 @@ struct NativeControlChecks {
       throw Failure(message: "routingDescribe reply mismatch: \(described)")
     }
 
+    let dnsDraft = try await messenger.call("dnsDraft", arguments: ["profile": profileObject])
+    guard dnsDraft["schemaVersion"] as? Int == 1,
+          let draftRows = dnsDraft["rows"] as? [[String: Any]], draftRows.count == 2,
+          draftRows[0]["ip"] as? String == "1.1.1.1",
+          draftRows[1]["ip"] as? String == "8.8.8.8" else {
+      throw Failure(message: "dnsDraft reply mismatch: \(dnsDraft)")
+    }
+
+    let dnsCompose = try await messenger.call("dnsCompose", arguments: [
+      "original": profileObject,
+      "rows": [
+        ["id": "r0", "type": "DoU", "ip": "1.1.1.1"],
+        ["id": "r1", "type": "DoU", "ip": "8.8.8.8"],
+      ],
+      "system": ["*.internal.lan", "*.Internal.LAN."],
+      "deduplicateSystem": true,
+      "previewPatch": true,
+    ])
+    guard dnsCompose["schemaVersion"] as? Int == 1,
+          dnsCompose["ok"] as? Bool == true,
+          dnsCompose["normalizedSystem"] as? [String] == ["*.internal.lan"],
+          let composeSet = dnsCompose["set"] as? [String: Any],
+          let lookups = composeSet["DnsLookups"] as? [String: Any],
+          lookups["SystemDomains"] as? [String] == ["*.internal.lan"] else {
+      throw Failure(message: "dnsCompose reply mismatch: \(dnsCompose)")
+    }
+
     for (method, args, expectedCode) in [
       ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
       ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
       ("routingEntries", ["rule": "domain:ru"] as [String: Any], "not_a_list_rule"),
       ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("dnsDraft", ["profile": "not-an-object"] as [String: Any], "native_unavailable"),
+      ("dnsCompose", ["original": profileObject] as [String: Any], "native_unavailable"),
     ] {
       do {
         _ = try await messenger.call(method, arguments: args)
         throw Failure(message: "\(method) unexpectedly succeeded for error case \(expectedCode)")
       } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
     }
-    print("PASS macOS routing explain channel runs all five elarni-domain operations without catalog and maps errors")
+    print("PASS macOS routing explain channel runs all seven elarni-domain operations without catalog and maps errors")
   }
 
   // directSources answers for the selected server under the saved settings and the routing of its subscription,

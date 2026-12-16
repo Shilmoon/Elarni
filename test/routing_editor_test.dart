@@ -1,5 +1,7 @@
+import 'dart:async' show Completer;
 import 'dart:convert';
 import 'package:elarni/elarni_widgets.dart';
+import 'package:elarni/platform_services.dart' show PlatformException;
 import 'package:elarni/routing_explain.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -251,7 +253,7 @@ void main() {
     await tester.tap(find.text('Validate and save'));
     await tester.pumpAndSettle();
     final result = jsonDecode(saved!) as Map;
-    expect(result['RemoteDNSIP'], '');
+    expect(result.containsKey('RemoteDNSIP'), isFalse);
     expect(result['DomesticDNSIP'], '8.8.8.8');
     expect(result.containsKey('RemoteDns'), isFalse);
     expect(result.containsKey('DomesticDns'), isFalse);
@@ -962,6 +964,290 @@ void main() {
       await type(tester, 'routing-host-address:1', '192.0.2.10');
       final result = await save(tester, () => saved);
       expect(result['DnsHosts'], {'*.internal.lan': '192.0.2.11', 'db.internal.lan': '192.0.2.10'});
+    });
+
+    testWidgets('preview and Save reuse the cached dnsCompose result, Undo preserves stash/pending text, and native_unavailable stays open', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      var failCompose = false;
+      final fake = StandaloneFakeRoutingExplain(
+        handler: (op, payload) {
+          if (op == 'dnsCompose' && failCompose) {
+            throw PlatformException(code: 'native_unavailable');
+          }
+          return editorDraftOverview(op, payload);
+        },
+      );
+      final explain = RoutingExplainClient(fake);
+      String? saved;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RoutingEditor(
+              json: jsonEncode(profile()..['DomesticDNSDomains'] = ['domain:example.cn']),
+              explain: explain,
+              initialSection: 1,
+              overviewSettle: Duration.zero,
+              onSave: (content) async {
+                saved = content;
+                return true;
+              },
+              onClose: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Type pending text in row 1's site adder, stash row 1's sites by turning scope off,
+      // then toggle FakeDNS and undo FakeDNS: pending text and stash survive Undo reload.
+      await type(tester, 'routing-field:dns-add:1', 'pending.example');
+      final ipCtrl1 = tester.widget<TextField>(find.byKey(const ValueKey('routing-dns-ip:1'))).controller!;
+      final addCtrl1 = tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!;
+      await tapShown(
+        tester,
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-dns-explicit:1')),
+          matching: find.byType(ElarniSwitch),
+        ),
+      );
+      await tapShown(tester, find.byKey(const Key('routing-fake-dns')));
+      final undoFake = find.descendant(
+        of: find
+            .ancestor(
+              of: find.descendant(
+                of: find.byKey(const Key('routing-changes')),
+                matching: find.textContaining('Keep domain identity'),
+              ),
+              matching: find.byType(Row),
+            )
+            .first,
+        matching: find.byType(IconButton),
+      );
+      await tapShown(tester, undoFake);
+      expect(identical(tester.widget<TextField>(find.byKey(const ValueKey('routing-dns-ip:1'))).controller, ipCtrl1), isTrue);
+      await tapShown(
+        tester,
+        find.descendant(
+          of: find.byKey(const ValueKey('routing-dns-explicit:1')),
+          matching: find.byType(ElarniSwitch),
+        ),
+      );
+      expect(identical(tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller, addCtrl1), isTrue);
+      expect(find.byKey(const ValueKey('routing-dns-site:1:domain:example.cn')), findsOneWidget);
+      expect(
+        tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+        'pending.example',
+      );
+
+      // Reorder and removal before Undo keep controllers/stash/add attached to 8.8.8.8.
+      TextEditingController ctrl(String k) => tester.widget<TextField>(find.byKey(ValueKey(k))).controller!;
+      Finder scope(int i) => find.descendant(of: find.byKey(ValueKey('routing-dns-explicit:$i')), matching: find.byType(ElarniSwitch));
+      Finder undoBy(String t) => find.descendant(
+        of: find.ancestor(of: find.descendant(of: find.byKey(const Key('routing-changes')), matching: find.textContaining(t)), matching: find.byType(Row)).first,
+        matching: find.byType(IconButton),
+      );
+      await tapShown(tester, scope(1));
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:1')));
+      final movedCtrl = ctrl('routing-dns-ip:0');
+      await tapShown(tester, find.byKey(const Key('routing-fake-dns')));
+      await tapShown(tester, undoFake);
+      expect(identical(ctrl('routing-dns-ip:0'), movedCtrl), isTrue);
+      await tapShown(tester, scope(0));
+      expect(find.byKey(const ValueKey('routing-dns-site:0:domain:example.cn')), findsOneWidget);
+      expect((ctrl('routing-field:dns-add:0').text, ctrl('routing-dns-ip:1').text), ('pending.example', '1.1.1.1'));
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-remove:0:domain:example.cn')));
+      await tapShown(tester, undoBy('Lookups'));
+      expect((ctrl('routing-dns-ip:0').text, ctrl('routing-dns-ip:1').text, ctrl('routing-field:dns-add:1').text), ('1.1.1.1', '8.8.8.8', 'pending.example'));
+
+      await addLookup(tester, 'routing-dns-add-resolver');
+      await type(tester, 'routing-dns-ip:2', '9.9.9.9');
+      await tapShown(tester, scope(1));
+      await tapShown(tester, find.byKey(const ValueKey('routing-dns-remove:0')));
+      await tapShown(tester, find.byKey(const Key('routing-fake-dns')));
+      await tapShown(tester, undoFake);
+      await tapShown(tester, scope(0));
+      expect(find.byKey(const ValueKey('routing-dns-site:0:domain:example.cn')), findsOneWidget);
+      expect((ctrl('routing-field:dns-add:0').text, ctrl('routing-dns-ip:1').text), ('pending.example', '9.9.9.9'));
+      await tapShown(tester, undoBy('Lookups'));
+      expect((ctrl('routing-dns-ip:0').text, ctrl('routing-dns-ip:1').text, ctrl('routing-field:dns-add:1').text), ('1.1.1.1', '8.8.8.8', 'pending.example'));
+
+      // Save reuses the exact cached preview dnsCompose result (0 additional dnsCompose calls).
+      final composeCallsBeforeSave = fake.explainCalls.where((c) => c.operation == 'dnsCompose').length;
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(saved, isNotNull);
+      expect(fake.explainCalls.where((c) => c.operation == 'dnsCompose').length, composeCallsBeforeSave);
+
+      // On native_unavailable during Save (uncached edit), editor stays open with routingChangeFailed.
+      saved = null;
+      explain.clearCache();
+      failCompose = true;
+      await type(tester, 'routing-dns-ip:0', '9.9.9.9');
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(saved, isNull);
+      expect(find.text('Routing change failed. The last working profile was kept.'), findsOneWidget);
+      expect(find.byType(RoutingEditor), findsOneWidget);
+    });
+
+    Future<({RoutingEditorDraft draft, String? Function() saved, ({bool closed, String? value}) Function() closed})> mountDirect(
+      WidgetTester t, {
+      Map<String, Object?>? value, int initialSection = 1, Duration settleDelay = Duration.zero,
+      RoutingExplainHandler? handler, Future<void> Function(String, Map<String, Object?>)? gate, bool settle = true,
+    }) async {
+      await t.binding.setSurfaceSize(const Size(1100, 800));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      final draft = RoutingEditorDraft();
+      String? saved;
+      var closed = (closed: false, value: null as String?);
+      await t.pumpWidget(MaterialApp(home: Scaffold(body: RoutingEditor(
+        key: UniqueKey(), json: jsonEncode(value ?? profile()), draft: draft, initialSection: initialSection,
+        overviewSettle: settleDelay, explain: RoutingExplainClient(StandaloneFakeRoutingExplain(handler: handler ?? editorDraftOverview, gate: gate)),
+        onSave: (c) async { saved = c; return true; }, onClose: (v) => closed = (closed: true, value: v),
+      ))));
+      if (settle) await t.pumpAndSettle();
+      return (draft: draft, saved: () => saved, closed: () => closed);
+    }
+    TextEditingController fieldCtrl(WidgetTester t, String k) => t.widget<TextField>(find.byKey(ValueKey(k))).controller!;
+    FilledButton saveBtn(WidgetTester t) => t.widget<FilledButton>(find.ancestor(of: find.text('Validate and save'), matching: find.byType(FilledButton)));
+    TextButton cancelBtn(WidgetTester t) => t.widget<TextButton>(find.ancestor(of: find.text('Cancel'), matching: find.byType(TextButton)));
+    Finder undoFor(String text) => find.descendant(
+      of: find.ancestor(of: find.descendant(of: find.byKey(const Key('routing-changes')), matching: find.textContaining(text)), matching: find.byType(Row)).first,
+      matching: find.byType(IconButton),
+    );
+
+    testWidgets('pending addSystem blocks Save, marks dirty, and preserves newer typed text', (tester) async {
+      Completer<void>? systemGate;
+      final ed = await mountDirect(tester, gate: (op, p) async {
+        if (op == 'dnsCompose' && p['deduplicateSystem'] == true && systemGate != null) await systemGate.future;
+      });
+      await addLookup(tester, 'routing-dns-add-system');
+      systemGate = Completer<void>();
+      await type(tester, 'routing-field:dns-system-add', 'first.lan');
+      await tester.tap(find.byKey(const ValueKey('routing-dns-system-add')));
+      await tester.pump();
+      expect(ed.draft.dirty, isTrue);
+      expect(saveBtn(tester).onPressed, isNull);
+      await tester.tap(find.text('Validate and save'), warnIfMissed: false);
+      await tester.pump();
+      expect(ed.saved(), isNull);
+      await tester.enterText(find.byKey(const ValueKey('routing-field:dns-system-add')), 'second.lan');
+      await tester.pump();
+      expect(tester.widget<FilledButton>(find.byKey(const ValueKey('routing-dns-system-add'))).onPressed, isNull);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.tap(find.byKey(const ValueKey('routing-dns-system-add')), warnIfMissed: false);
+      await tester.pump();
+      systemGate.complete();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('routing-dns-system:first.lan')), findsOneWidget);
+      expect(fieldCtrl(tester, 'routing-field:dns-system-add').text, 'second.lan');
+      expect(saveBtn(tester).onPressed, isNotNull);
+      systemGate = Completer<void>();
+      await tester.tap(find.byKey(const ValueKey('routing-dns-system-add')));
+      await tester.pump();
+      expect(saveBtn(tester).onPressed, isNull);
+      systemGate.complete();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('routing-dns-system:second.lan')), findsOneWidget);
+      expect(fieldCtrl(tester, 'routing-field:dns-system-add').text, isEmpty);
+      expect(((await save(tester, ed.saved))['DnsLookups'] as Map)['SystemDomains'], ['first.lan', 'second.lan']);
+    });
+
+    testWidgets('Undo is withheld while DNS preview settles or fails', (tester) async {
+      var failCompose = false;
+      final ed = await mountDirect(tester, initialSection: 2, settleDelay: const Duration(milliseconds: 150), handler: (op, p) {
+        if (op == 'dnsCompose' && failCompose) throw PlatformException(code: 'native_unavailable');
+        return editorDraftOverview(op, p);
+      });
+      await type(tester, 'routing-field:Name', 'Renamed');
+      expect(undoFor('Profile name'), findsOneWidget);
+      await section(tester, 'DNS');
+      await tester.enterText(find.byKey(const ValueKey('routing-dns-ip:0')), '9.9.9.9');
+      await tester.pump();
+      expect(find.byKey(const ValueKey('routing-undo:0')), findsNothing);
+      expect(ed.draft.dirty, isTrue);
+      await tester.pump(const Duration(milliseconds: 160));
+      await tester.pumpAndSettle();
+      await tapShown(tester, undoFor('Profile name'));
+      expect(fieldCtrl(tester, 'routing-dns-ip:0').text, '9.9.9.9');
+      await section(tester, 'Advanced');
+      expect(fieldCtrl(tester, 'routing-field:Name').text, 'Fixture');
+      await type(tester, 'routing-field:Name', 'Again');
+      await section(tester, 'DNS');
+      failCompose = true;
+      await tester.enterText(find.byKey(const ValueKey('routing-dns-ip:0')), '4.2.2.1');
+      await tester.pump(const Duration(milliseconds: 160));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('routing-undo:0')), findsNothing);
+      expect(find.byKey(const Key('routing-dns-unreadable')), findsOneWidget);
+      expect(ed.draft.dirty, isTrue);
+    });
+
+    testWidgets('initial dnsDraft/dnsCompose and Undo reload block edits while keeping Cancel enabled', (tester) async {
+      final draftGate = Completer<void>();
+      final first = await mountDirect(tester, initialSection: 2, settle: false, gate: (op, _) async {
+        if (op == 'dnsDraft') await draftGate.future;
+      });
+      await tester.pump();
+      expect(find.byKey(const Key('routing-editor-loading')), findsOneWidget);
+      expect(find.byKey(const ValueKey('routing-field:Name')), findsNothing);
+      expect(saveBtn(tester).onPressed, isNull);
+      expect(cancelBtn(tester).onPressed, isNotNull);
+      await tester.tap(find.text('Cancel'));
+      await tester.pump();
+      expect(first.closed(), (closed: true, value: null));
+      draftGate.complete();
+      await tester.pumpAndSettle();
+
+      final initComposeGate = Completer<void>();
+      var blockInit = true;
+      Completer<void>? undoGate;
+      final ed = await mountDirect(tester, initialSection: 1, settle: false, gate: (op, _) async {
+        if (op == 'dnsCompose' && blockInit) { blockInit = false; await initComposeGate.future; }
+        else if (op == 'dnsDraft' && undoGate != null) { final g = undoGate!; undoGate = null; await g.future; }
+      });
+      await tester.pump();
+      await tester.pump();
+      expect(find.byKey(const Key('routing-editor-loading')), findsOneWidget);
+      expect(find.byKey(const ValueKey('routing-dns-ip:0')), findsNothing);
+      expect(saveBtn(tester).onPressed, isNull);
+      expect(cancelBtn(tester).onPressed, isNotNull);
+      initComposeGate.complete();
+      await tester.pumpAndSettle();
+      expect(fieldCtrl(tester, 'routing-dns-ip:0').text, '1.1.1.1');
+      expect(ed.draft.dirty, isFalse);
+
+      await type(tester, 'routing-dns-ip:0', '9.9.9.9');
+      await section(tester, 'Advanced');
+      await type(tester, 'routing-field:Name', 'Renamed');
+      await section(tester, 'DNS');
+      final pendingUndo = Completer<void>();
+      undoGate = pendingUndo;
+      await tester.tap(undoFor('Profile name'));
+      await tester.pump();
+      expect(saveBtn(tester).onPressed, isNull);
+      expect(cancelBtn(tester).onPressed, isNotNull);
+      expect(find.byKey(const ValueKey('routing-undo:0')), findsNothing);
+      await tester.tap(find.byKey(const Key('routing-fake-dns')), warnIfMissed: false);
+      await tester.pump();
+      pendingUndo.complete();
+      await tester.pumpAndSettle();
+      expect(fieldCtrl(tester, 'routing-dns-ip:0').text, '9.9.9.9');
+      expect(tester.widget<ElarniSwitch>(find.byKey(const Key('routing-fake-dns'))).value, isFalse);
+      expect(ed.draft.dirty, isTrue);
+    });
+
+    testWidgets('swapping two identical resolvers clears dirty once settled', (tester) async {
+      final ed = await mountDirect(tester, value: profile()..['DomesticDNSIP'] = '1.1.1.1', settleDelay: const Duration(milliseconds: 150));
+      expect(ed.draft.dirty, isFalse);
+      await tester.tap(find.byKey(const ValueKey('routing-dns-down:0')));
+      await tester.pump();
+      expect(ed.draft.dirty, isTrue);
+      await tester.pump(const Duration(milliseconds: 160));
+      await tester.pumpAndSettle();
+      expect(ed.draft.dirty, isFalse);
+      expect(find.byKey(const ValueKey('routing-undo:0')), findsNothing);
     });
   });
 }

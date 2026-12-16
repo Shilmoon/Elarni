@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:elarni/desktop_proxy.dart' show domainFailureCode;
+import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_rules_editor.dart' show validIpTarget;
@@ -51,6 +53,129 @@ final class RoutingExplainFixture {
       _byKey[canonicalExplainRequestKey(operation, payload)]?.response;
 }
 
+final _hex64 = RegExp(r'^[0-9a-f]{64}$');
+
+/// Replays Rust-verified `dnsDraft`/`dnsCompose` fixtures (`dns_domain_ops.json`
+/// + `dns_flutter_replay.json`), or calls live Rust FFI when `ELARNI_TEST_DOMAIN` is set.
+final class DnsDomainReplay {
+  DnsDomainReplay._(this.cases, this._byKey);
+  static final DnsDomainReplay shared = DnsDomainReplay.load();
+  static ElarniDomainFfi? _liveFfi;
+  static String? _liveFfiPath;
+
+  factory DnsDomainReplay.load([
+    List<String> paths = const [
+      'native/elarni-domain/tests/fixtures/dns_domain_ops.json',
+      'native/elarni-domain/tests/fixtures/dns_flutter_replay.json',
+    ],
+  ]) {
+    final cases = <RoutingExplainFixtureCase>[];
+    final byKey = <String, RoutingExplainFixtureCase>{};
+    for (final path in paths) {
+      final file = File(path);
+      if (!file.existsSync()) continue;
+      final decoded = jsonDecode(file.readAsStringSync()) as Map<String, Object?>;
+      for (final raw in decoded['cases']! as List<Object?>) {
+        final item = raw! as Map<String, Object?>;
+        final entry = (
+          name: item['name']! as String,
+          operation: item['operation']! as String,
+          payload: Map<String, Object?>.from(item['payload']! as Map),
+          response: Map<String, Object?>.from(item['response']! as Map),
+        );
+        cases.add(entry);
+        byKey.putIfAbsent(canonicalExplainRequestKey(entry.operation, entry.payload), () => entry);
+      }
+    }
+    return DnsDomainReplay._(List.unmodifiable(cases), byKey);
+  }
+
+  final List<RoutingExplainFixtureCase> cases;
+  final Map<String, RoutingExplainFixtureCase> _byKey;
+
+  static ElarniDomainFfi? _openLive() {
+    final path = Platform.environment['ELARNI_TEST_DOMAIN'];
+    if (path == null || path.isEmpty) return null;
+    if (_liveFfi == null || _liveFfiPath != path) {
+      _liveFfi?.dispose();
+      _liveFfi = ElarniDomainFfi.openLibrary(path);
+      _liveFfiPath = path;
+    }
+    return _liveFfi;
+  }
+
+  Map<String, Object?> call(String operation, Map<String, Object?> payload) {
+    final live = _openLive();
+    if (live != null) {
+      final Map<String, Object?> response;
+      try {
+        response = live.request({'schemaVersion': 1, 'operation': operation, 'payload': payload});
+      } on Object catch (error) {
+        throw PlatformException(code: domainFailureCode(operation, error));
+      }
+      final recordPath = Platform.environment['ELARNI_RECORD_DNS_REPLAY'];
+      if (recordPath != null && recordPath.isNotEmpty) {
+        final (:normalized, :forward, reverse: _) = _alphaRenamePayload(payload);
+        final normResp = forward.isEmpty ? response : _replaceStrings(response, forward)! as Map<String, Object?>;
+        File('$recordPath.$pid').writeAsStringSync(
+          '${jsonEncode({'operation': operation, 'payload': normalized, 'response': normResp})}\n',
+          mode: FileMode.append,
+        );
+      }
+      return response;
+    }
+    final (:normalized, :forward, :reverse) = _alphaRenamePayload(payload);
+    final hit = _byKey[canonicalExplainRequestKey(operation, normalized)]?.response;
+    if (hit == null) {
+      throw StateError('Unexpected DNS domain request: $operation ${jsonEncode(normalized)}');
+    }
+    return forward.isEmpty
+        ? Map<String, Object?>.from(jsonDecode(jsonEncode(hit)) as Map)
+        : _replaceStrings(hit, reverse)! as Map<String, Object?>;
+  }
+
+  static ({Map<String, Object?> normalized, Map<String, String> forward, Map<String, String> reverse})
+      _alphaRenamePayload(Map<String, Object?> payload) {
+    final forward = <String, String>{}, reverse = <String, String>{};
+    void reg(Object? v) {
+      if (v is String && _hex64.hasMatch(v) && !forward.containsKey(v)) {
+        final alias = '${forward.length + 1}'.padLeft(64, '0');
+        forward[v] = alias;
+        reverse[alias] = v;
+      }
+    }
+    void scan(Object? obj) {
+      if (obj is! Map) return;
+      for (final s in obj['ManagedSources'] as List? ?? const []) {
+        if (s is Map) reg(s['id']);
+      }
+      for (final r in (obj['DnsLookups'] as Map?)?['Resolvers'] as List? ?? const []) {
+        if (r is Map) (r['Lists'] as List?)?.forEach(reg);
+      }
+    }
+    scan(payload['profile']);
+    scan(payload['original']);
+    (payload['managedListIds'] as List?)?.forEach(reg);
+    for (final r in payload['rows'] as List? ?? const []) {
+      if (r is Map) (r['lists'] as List?)?.forEach(reg);
+    }
+    return (
+      normalized: forward.isEmpty ? payload : _replaceStrings(payload, forward)! as Map<String, Object?>,
+      forward: forward,
+      reverse: reverse,
+    );
+  }
+
+  static Object? _replaceStrings(Object? value, Map<String, String> map) => switch (value) {
+    final String s => map[s] ?? s,
+    final List list => [for (final item in list) _replaceStrings(item, map)],
+    final Map obj => <String, Object?>{
+      for (final MapEntry(:key, :value) in obj.entries) '$key': _replaceStrings(value, map),
+    },
+    _ => value,
+  };
+}
+
 typedef RoutingExplainHandler =
     FutureOr<Map<String, Object?>?> Function(String operation, Map<String, Object?> payload);
 
@@ -68,6 +193,9 @@ mixin FakeRoutingExplain implements RoutingExplain {
     if (explainHandler case final handler?) {
       final handled = await handler(operation, payload);
       if (handled != null) return handled;
+    }
+    if (operation == 'dnsDraft' || operation == 'dnsCompose') {
+      return DnsDomainReplay.shared.call(operation, payload);
     }
     return explainFixture.lookup(operation, payload) ??
         (throw StateError('Unexpected routing explain request: $operation ${jsonEncode(payload)}'));
@@ -117,6 +245,18 @@ mixin FakeRoutingExplain implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
       RuleMeaning.fromMap(await _explain('routingDescribe', routingDescribePayload(rule, files)));
+
+  @override
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) async => DnsDraftData.fromMap(
+    await _explain('dnsDraft', dnsDraftPayload(profile: profile, managedListIds: managedListIds)),
+  );
+
+  @override
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input) async =>
+      DnsComposeData.fromMap(await _explain('dnsCompose', input.toMap()));
 }
 
 /// Standalone [RoutingExplain] fake for widgets and tests built without [FakeTunnelControl].
@@ -167,6 +307,34 @@ String canonicalExplainRequestKey(String operation, Map<String, Object?> payload
       }
     case 'routingEntries':
       normalized.putIfAbsent('limit', () => 4);
+    case 'dnsDraft':
+      if (normalized['managedListIds'] == null) normalized.remove('managedListIds');
+    case 'dnsCompose':
+      for (final key in const [
+        'system', 'hosts', 'importedHosts', 'fakeDns', 'managedListIds', 'implicitOwnerId',
+      ]) {
+        if (normalized[key] == null) normalized.remove(key);
+      }
+      for (final key in const [
+        'domesticDomainsAbsent', 'unsupported', 'customDns', 'previewPatch', 'deduplicateSystem',
+      ]) {
+        if (normalized[key] == false) normalized.remove(key);
+      }
+      if (normalized['rows'] case final List rawRows) {
+        normalized['rows'] = [
+          for (final item in rawRows)
+            if (item is Map)
+              <String, Object?>{
+                for (final MapEntry(:key, :value) in item.entries)
+                  if (!((key == 'id' || key == 'url' || key == 'ip') && (value == '' || value == null)) &&
+                      !((key == 'type' || key == 'domains') && value == null) &&
+                      !(key == 'lists' && value is List && value.isEmpty))
+                    '$key': value,
+              }
+            else
+              item,
+        ];
+      }
   }
   return jsonEncode([operation, _sortKeys(normalized)]);
 }

@@ -857,4 +857,80 @@ void main() {
     expect(await NativeTunnelControl(macOS: false).directSources(), isNull);
     expect(calls, isEmpty);
   });
+
+  test('dnsDraft and dnsCompose serialize payloads, decode nested replies, and reject malformed responses', () async {
+    Object? codecize(Object? value) => switch (value) {
+      final Map map => <Object?, Object?>{for (final e in map.entries) e.key: codecize(e.value)},
+      final List list => [for (final item in list) codecize(item)],
+      _ => value,
+    };
+    final dnsFixture = DnsDomainReplay.load(const ['native/elarni-domain/tests/fixtures/dns_domain_ops.json']);
+    Map<String, Object?> responseOf(String name) =>
+        dnsFixture.cases.singleWhere((c) => c.name == name).response;
+
+    reply = codecize(responseOf('draft: legacy aliases and hosts'));
+    final draft = await control.dnsDraft(
+      profile: {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
+      managedListIds: const ['a'],
+    );
+    expect(calls.last.method, 'dnsDraft');
+    expect(calls.last.arguments, {
+      'profile': {'RemoteDNSType': 'DoH', 'RemoteDNSIp': '192.0.2.9'},
+      'managedListIds': ['a'],
+    });
+    expect(draft.rows.length, 2);
+    expect(draft.hosts.map((h) => h.host), ['a.lan', 'z.lan']);
+    expect(draft.fakeDns, isTrue);
+
+    reply = codecize(responseOf('compose: upgrade v1 with list owner fallback'));
+    const input = DnsComposeInput(
+      original: {'RemoteDNSType': 'DoU', 'RemoteDNSIP': '1.1.1.1'},
+      rows: [DnsDraftRow(id: 'r0', type: 'DoU', ip: '1.1.1.1')],
+      system: ['*.internal.lan'],
+      hosts: [DnsHostRow(host: '*.internal.lan', address: '192.0.2.11')],
+      fakeDns: false,
+      managedListIds: ['a'],
+      previewPatch: true,
+      deduplicateSystem: true,
+    );
+    final composed = await control.dnsCompose(input);
+    expect(calls.last.method, 'dnsCompose');
+    expect(calls.last.arguments, input.toMap());
+    expect(composed.ok, isTrue);
+    expect(composed.set['DnsLookups'], isA<Map<String, Object?>>());
+    expect(composed.remove, contains('FakeDns'));
+
+    // Malformed replies throw FormatException.
+    for (final bad in [
+      {'schemaVersion': 2, 'rows': [], 'placedRows': [], 'hosts': [], 'importedHosts': [], 'fakeDns': false, 'domesticDomainsAbsent': false, 'unsupported': false},
+      {'schemaVersion': 1, 'rows': 'not-a-list'},
+      null,
+    ]) {
+      reply = bad;
+      await expectLater(control.dnsDraft(profile: const {}), throwsFormatException);
+    }
+    for (final bad in [
+      {'schemaVersion': 2, 'ok': true, 'issues': [], 'placedRows': [], 'set': {}, 'remove': []},
+      {'schemaVersion': 1, 'ok': 'yes', 'issues': [], 'placedRows': [], 'set': {}, 'remove': []},
+      {'schemaVersion': 1, 'ok': true, 'issues': [], 'placedRows': [], 'set': {1: 'non-string'}, 'remove': []},
+      null,
+    ]) {
+      reply = bad;
+      await expectLater(control.dnsCompose(input), throwsFormatException);
+    }
+
+    // Channel errors propagate cleanly.
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => throw PlatformException(code: 'native_unavailable'),
+    );
+    await expectLater(
+      control.dnsDraft(profile: const {}),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+    await expectLater(
+      control.dnsCompose(input),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+  });
 }

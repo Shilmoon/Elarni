@@ -920,6 +920,21 @@ final class NativeTunnelControl implements TunnelControl {
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
 
   @override
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) async => DnsDraftData.fromMap(
+    await _mapResult(
+      'dnsDraft',
+      dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+    ),
+  );
+
+  @override
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input) async =>
+      DnsComposeData.fromMap(await _mapResult('dnsCompose', input.toMap()));
+
+  @override
   Future<List<DirectSource>?> directSources() async {
     if (!_macOS) return null;
     try {
