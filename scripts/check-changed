@@ -109,6 +109,8 @@ def select(paths):
             hits.add('ios')
             if path.endswith(('.xcstrings', '.strings')):
                 hits.add('flutter')
+        if path == 'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt':
+            hits.add('android')
         if path == 'scripts/check-tests':
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':

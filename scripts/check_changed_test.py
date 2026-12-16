@@ -118,6 +118,10 @@ class CheckChangedSelection(unittest.TestCase):
             sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
             if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
         )
+        (self.root / path).unlink()
+        test_path = 'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt'
+        self.write(test_path)
+        self.assertEqual(self.selection(), (['android'], ''))
 
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
