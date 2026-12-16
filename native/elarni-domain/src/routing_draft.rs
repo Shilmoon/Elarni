@@ -1083,8 +1083,9 @@ fn remove_dns_list_owner(profile: &mut Map<String, Value>, id: &str) {
         let Some(lists) = map.get_mut("Lists").and_then(Value::as_array_mut) else {
             continue;
         };
+        let before_len = lists.len();
         lists.retain(|entry| entry.as_str() != Some(id));
-        if lists.is_empty() {
+        if lists.len() != before_len && lists.is_empty() {
             map.remove("Lists");
         }
     }

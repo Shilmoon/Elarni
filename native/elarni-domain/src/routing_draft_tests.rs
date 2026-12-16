@@ -1004,22 +1004,7 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
             "payload": {"content": content}
         }))
         .unwrap();
-        let mut out = ElarniBuffer {
-            data: std::ptr::null_mut(),
-            len: 0,
-            capacity: 0,
-        };
-        let status = unsafe { elarni_request(handle.0, req.as_ptr(), req.len(), &mut out) };
-        let body = if !out.data.is_null() && out.len > 0 {
-            let text = String::from_utf8(
-                unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec(),
-            )
-            .unwrap();
-            unsafe { elarni_buffer_free(out) };
-            text
-        } else {
-            String::new()
-        };
+        let (status, body) = handle.call_raw(&req);
         assert_eq!(
             status, ELARNI_STATUS_OK,
             "{label}: decodeRouting failed ({status}): {body}"
@@ -1133,6 +1118,24 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
             .unwrap()
             .get("Lists")
             .is_none()
+    );
+
+    // 1c. Unrelated pre-existing empty Lists: [] stays intact when undoing a non-DNS source.
+    let empty_lists_before = json!({
+        "ManagedSources": [],
+        "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1", "Domains": ["domain:a.example"], "Lists": []}]}
+    });
+    let empty_lists_after = json!({
+        "ManagedSources": [{"id": "b1", "url": "https://lists.example/b1.txt", "destination": "block", "matchMode": "exact"}],
+        "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1", "Domains": ["domain:a.example"], "Lists": []}]}
+    });
+    let (status, undo_unrelated) = handle.call(json!({
+        "op": "undo", "before": empty_lists_before, "after": empty_lists_after, "changeId": "source:add:b1"
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(
+        undo_unrelated["profile"]["DnsLookups"]["Resolvers"][0]["Lists"],
+        json!([])
     );
 
     // 2. Provider keys colliding with built-in setting IDs stay distinct and undo independently.
