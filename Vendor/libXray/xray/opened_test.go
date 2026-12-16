@@ -21,6 +21,7 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/routing"
 )
 
 // An opened-before test starts copies of the test binary, other programs, which hold a
@@ -916,4 +917,141 @@ func TestMoveOpenedConnectionsAbortsOnMidPassReplacementReloadAndStaleGeneration
 	if outside != nil {
 		t.Fatalf("expected nil outside after mid-pass gate reload, got %+v", outside)
 	}
+}
+
+func TestPolicySwitchAndOwnerScopedHealthReapKeepOtherOwnersAlive(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	shared := newSharedOwnedHTTPProxy(t)
+	exitA := newSharedOwnedHTTPProxy(t)
+	directSrv := newFailoverServer(t, "direct")
+	socksPort := freePort(t)
+
+	httpOutbound := func(tag string, port int, owner string) map[string]any {
+		return map[string]any{
+			"tag": tag, "protocol": "http",
+			"settings": map[string]any{"address": "127.0.0.1", "port": port, "headers": map[string]string{"X-Owner": owner}},
+		}
+	}
+	cfg := map[string]any{
+		"log":          map[string]any{"loglevel": "none"},
+		"elarniPolicy": map[string]any{"version": 1, "revision": 7, "blockTag": "elarni-policy-block"},
+		"policy":       map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
+		"inbounds": []any{
+			map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": directSrv.address}},
+			httpOutbound("elarni-policy-client-b", shared.port, "pol-b"),
+			httpOutbound("elarni-policy-client-a", exitA.port, "pol-a"),
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers": []any{
+				map[string]any{"tag": "elarni-policy-g1", "selector": []string{"elarni-exact:elarni-policy-block"}},
+				map[string]any{"tag": "elarni-policy-g2", "selector": []string{"elarni-exact:elarni-policy-block"}},
+			},
+			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:g1.test"}, "balancerTag": "elarni-policy-g1", "ruleTag": "r-g1"},
+				map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:g2.test"}, "balancerTag": "elarni-policy-g2", "ruleTag": "r-g2"},
+				map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:direct.test"}, "outboundTag": "direct"},
+			},
+		},
+	}
+	manifest := map[string]any{
+		"version": 1, "revision": 7, "blockTag": "elarni-policy-block", "requiresDefaultProxy": false,
+		"groups": []any{
+			map[string]any{"slot": 0, "balancer": "elarni-policy-g1", "strategy": "select", "selected": 0,
+				"members": []any{
+					map[string]any{"slot": 0, "tag": "elarni-policy-client-b", "prepared": true},
+					map[string]any{"slot": 1, "tag": "elarni-policy-client-a", "prepared": true},
+				}},
+			map[string]any{"slot": 1, "balancer": "elarni-policy-g2", "strategy": "select", "selected": 0,
+				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-b", "prepared": true}}},
+		},
+		"rules": []any{
+			map[string]any{"slot": 0, "tags": []string{"r-g1"}, "group": 0},
+			map[string]any{"slot": 1, "tags": []string{"r-g2"}, "group": 1},
+		},
+		"owners": []any{
+			map[string]any{"tag": "elarni-policy-client-b", "group": 0, "member": 0},
+			map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 1},
+			map[string]any{"tag": "elarni-policy-client-b", "group": 1, "member": 0},
+		},
+	}
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	// Enable passive health tracking on the shared policy outbound handler before opening flows.
+	if _, ok := PolicyGroupHealthView("elarni-policy-g1", "elarni-policy-client-b", time.Time{}); !ok {
+		t.Fatal("PolicyGroupHealthView(g1, client-b) returned false")
+	}
+
+	gen := CurrentTunnelGeneration()
+	g1Flow := holdThroughSOCKS(t, socksPort, "g1.test")
+	g2Flow := holdThroughSOCKS(t, socksPort, "g2.test")
+	directFlow := holdThroughSOCKS(t, socksPort, "direct.test")
+
+	// Switching G1 leaves healthy existing G1/G2/Direct flows open and keeps tunnel generation active.
+	if _, err := SelectPolicyMember(PolicySelectRequest{
+		Session: initial.Session, Revision: 7, ExpectedGroupGeneration: 1,
+		RequestID: "switch-g1-to-a", Group: 0, Member: 1,
+	}); err != nil {
+		t.Fatalf("SelectPolicyMember: %v", err)
+	}
+	if !gen.Active() {
+		t.Fatal("policy switch invalidated CurrentTunnelGeneration")
+	}
+	for name, flow := range map[string]*held{"g1Flow": g1Flow, "g2Flow": g2Flow, "directFlow": directFlow} {
+		if !flow.echoes() {
+			t.Fatalf("%s closed during normal G1 switch", name)
+		}
+	}
+	g1New := holdThroughSOCKS(t, socksPort, "g1.test")
+	if g1New.server != "pol-a" || !g1New.echoes() {
+		t.Fatalf("new G1 flow = %q, want pol-a", g1New.server)
+	}
+
+	// Send an unanswered write ("nop\n") ONLY on g1Flow (which shares outbound handler
+	// "elarni-policy-client-b" with g2Flow). Owner-scoped health view and stalled reap for G1
+	// must see and close ONLY g1Flow without touching g2Flow.
+	if _, err := g1Flow.connection.Write([]byte("nop\n")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v1, ok1 := PolicyGroupHealthView("elarni-policy-g1", "elarni-policy-client-b", time.Time{})
+		if ok1 && !v1.Asked.IsZero() {
+			v2, ok2 := PolicyGroupHealthView("elarni-policy-g2", "elarni-policy-client-b", time.Time{})
+			if !ok2 || !v2.Asked.IsZero() {
+				t.Fatalf("G1 unanswered write leaked into G2 health view: ok=%v view=%+v", ok2, v2)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for G1 unanswered write in PolicyGroupHealthView: ok=%v view=%+v", ok1, v1)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if closed := ClosePolicyGroupStalledConnections("elarni-policy-g1", "elarni-policy-client-b", time.Now().Add(time.Second), 0, false); closed != 1 {
+		t.Fatalf("ClosePolicyGroupStalledConnections(g1) = %d, want 1", closed)
+	}
+	g1Flow.ended()
+	for name, flow := range map[string]*held{"g2Flow": g2Flow, "g1New": g1New, "directFlow": directFlow} {
+		if !flow.echoes() {
+			t.Fatalf("%s was unexpectedly closed by G1 stalled-connection reap", name)
+		}
+	}
+
+	// Direct (freedom) traffic is classified as FlowOwnerDirect, never FlowOwnerFixed.
+	if closed := ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerFixed}); closed != 0 {
+		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerFixed) closed %d connections, want 0 (must spare Direct)", closed)
+	}
+	if !directFlow.echoes() {
+		t.Fatal("Direct flow was unexpectedly closed by FlowOwnerFixed reap")
+	}
+	if closed := ClosePolicyOwnerConnections(routing.FlowOwnerFilter{Role: routing.FlowOwnerDirect}); closed != 1 {
+		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerDirect) = %d, want 1", closed)
+	}
+	directFlow.ended()
 }

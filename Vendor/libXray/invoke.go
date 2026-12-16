@@ -1,17 +1,21 @@
 package libXray
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	stdlog "log"
 	"net"
 	"net/netip"
 	"os"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/nodep"
@@ -57,9 +61,24 @@ func Invoke(requestJSON string) (response string) {
 	if len(requestJSON) > maxInvokeJSONBytes {
 		return encodeInvokeResponse(nil, errors.New(invokeJSONSizeLimitMessage("request")))
 	}
+	if len(requestJSON) > 0 {
+		// Read-only zero-copy byte view of requestJSON so policy requests enforce strict closed
+		// outer envelopes and MaxPolicyManifestBytes before copying or materializing payload bytes.
+		src := unsafe.Slice(unsafe.StringData(requestJSON), len(requestJSON))
+		if req, handled, err := scanPolicyInvokeEnvelope(src); handled {
+			if err != nil {
+				return encodeInvokeResponse(nil, err)
+			}
+			return InvokeRequest(req)
+		}
+	}
 	var request LibXrayInvokeRequest
 	if err := json.Unmarshal([]byte(requestJSON), &request); err != nil {
 		return encodeInvokeResponse(nil, err)
+	}
+	if isStrictPolicyMethod(request.Method) ||
+		(request.Method == LibXrayMethodRunXrayFromJson && payloadHasPolicyManifestKey(request.Payload)) {
+		return encodeInvokeResponse(nil, errInvalidPolicyEnvelope)
 	}
 	return InvokeRequest(request)
 }
@@ -76,7 +95,11 @@ func InvokeRequest(request LibXrayInvokeRequest) (response string) {
 }
 
 func invokeRequest(request LibXrayInvokeRequest) string {
-	if err := validateAPIVersion(request.APIVersion); err != nil {
+	if isStrictPolicyMethod(request.Method) {
+		if request.APIVersion != 1 {
+			return encodeInvokeResponse(nil, fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid))
+		}
+	} else if err := validateAPIVersion(request.APIVersion); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}
 
@@ -243,7 +266,7 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		catalog, err := share.ValidateCatalogBackup(payload.Catalog)
 		return encodeInvokeResponse(map[string]any{"catalog": catalog}, err)
 	case LibXrayMethodRunXrayFromJson:
-		return invokeRunXrayFromJSON(request.Payload)
+		return invokeRunXrayFromJSON(request.APIVersion, request.Payload)
 	case LibXrayMethodStopXray:
 		return encodeInvokeNoDataResponse(xray.StopXray())
 	case LibXrayMethodXrayVersion:
@@ -303,6 +326,18 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 			response.Running, response.Status = true, &status
 		}
 		return encodeInvokeResponse(response, nil)
+	case LibXrayMethodPolicyCapabilities:
+		return invokePolicyCapabilities(request.Payload)
+	case LibXrayMethodReadPolicyGroups:
+		return invokeReadPolicyGroups(request.Payload)
+	case LibXrayMethodSelectPolicyMember:
+		return invokeSelectPolicyMember(request.Payload)
+	case LibXrayMethodReloadRoutingWithPolicy:
+		return invokeReloadRoutingWithPolicy(request.Payload)
+	case LibXrayMethodReserveProbeStart:
+		return invokeReserveProbeStart(request.Payload)
+	case LibXrayMethodReleaseProbeStart:
+		return invokeReleaseProbeStart(request.Payload)
 	default:
 		return encodeInvokeResponse(nil, errors.New("unknown method"))
 	}
@@ -512,7 +547,17 @@ func invokePing(payload json.RawMessage) string {
 	} else {
 		limit = nodep.ProbeLimit(request.Timeout, request.Samples, request.Mode)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if request.RunningCore {
+		// Running-core probes run through coreProbeScheduler, which separates admission wait from
+		// the per-request network timeout / transfer limits started strictly after admission.
+		ctx, cancel = context.WithCancel(context.Background())
+	} else {
+		ctx, cancel = context.WithTimeout(context.Background(), limit)
+	}
 	defer cancel()
 	if request.OperationID != "" {
 		probeOperations.Lock()
@@ -623,12 +668,78 @@ func packetProbeFailure(err error) (string, string) {
 	return "target_request", probe.Code(err)
 }
 
-func invokeRunXrayFromJSON(payload json.RawMessage) string {
-	request, err := decodePayload[RunXrayFromJSONRequest](payload)
+func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
+	request, hasPolicyManifest, err := decodeRunXrayFromJSONPayload(payload)
 	if err != nil {
 		return encodeInvokeNoDataResponse(err)
 	}
-	err = xray.RunXrayFromJSON(request.ConfigJSON)
+	if hasPolicyManifest && apiVersion != 1 {
+		return encodeInvokeNoDataResponse(fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid))
+	}
+	if request.PolicyFallback != nil {
+		if !hasPolicyManifest {
+			return encodeInvokeNoDataResponse(fmt.Errorf("%w: policyFallback requires policyManifest", xray.ErrPolicyInvalid))
+		}
+		if err := xray.ValidatePolicyFallbackSpec(*request.PolicyFallback); err != nil {
+			return encodeInvokeNoDataResponse(err)
+		}
+	}
+	if request.PolicyLatency != nil {
+		if !hasPolicyManifest {
+			return encodeInvokeNoDataResponse(fmt.Errorf("%w: policyLatency requires policyManifest", xray.ErrPolicyInvalid))
+		}
+		if err := xray.ValidatePolicyLatencySpec(*request.PolicyLatency); err != nil {
+			return encodeInvokeNoDataResponse(err)
+		}
+	}
+	if hasPolicyManifest {
+		err = xray.RunXrayFromJSONWithPolicy(request.ConfigJSON, request.PolicyManifest)
+	} else {
+		err = xray.RunXrayFromJSON(request.ConfigJSON)
+	}
+	if err == nil && hasPolicyManifest && xray.ActivePolicyHasStrategy(xray.PolicyStrategyFallback) {
+		if request.PolicyFallback != nil {
+			if fbErr := xray.StartPolicyFallback(*request.PolicyFallback); fbErr != nil {
+				_ = xray.StopXray()
+				return encodeInvokeNoDataResponse(fbErr)
+			}
+		} else if request.Failover != nil && len(request.Failover.Targets) > 0 {
+			derived := xray.PolicyFallbackSpec{
+				Targets:   request.Failover.Targets,
+				Transfers: request.Failover.Transfers,
+			}
+			if refused := xray.StartPolicyFallback(derived); refused != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "Ordered policy fallback could not start: " + refused.Error()})
+			}
+		}
+	}
+	if err == nil && hasPolicyManifest && xray.ActivePolicyHasStrategy(xray.PolicyStrategyURLTest) {
+		if request.PolicyLatency != nil {
+			if ltErr := xray.StartPolicyLatency(*request.PolicyLatency); ltErr != nil {
+				_ = xray.StopXray()
+				return encodeInvokeNoDataResponse(ltErr)
+			}
+		} else if request.PolicyFallback != nil && len(request.PolicyFallback.Targets) > 0 {
+			derived := xray.PolicyLatencySpec{
+				Targets:   request.PolicyFallback.Targets,
+				Transfers: request.PolicyFallback.Transfers,
+			}
+			if refused := xray.StartPolicyLatency(derived); refused != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "Latency policy selection could not start: " + refused.Error()})
+			}
+		} else if request.Failover != nil && len(request.Failover.Targets) > 0 {
+			derived := xray.PolicyLatencySpec{
+				Targets:   request.Failover.Targets,
+				Transfers: request.Failover.Transfers,
+			}
+			if refused := xray.StartPolicyLatency(derived); refused != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "Latency policy selection could not start: " + refused.Error()})
+			}
+		}
+	}
 	if err == nil && request.Failover != nil {
 		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
 		// why, and the app, which then reads no status, changes servers as it did before.
@@ -638,4 +749,974 @@ func invokeRunXrayFromJSON(payload json.RawMessage) string {
 		}
 	}
 	return encodeInvokeNoDataResponse(err)
+}
+
+const maxRunXrayJSONDepth = 128
+
+var (
+	errInvalidRunXrayPayload       = errors.New("invalid runXrayFromJson payload")
+	errTrailingRunXrayPayload      = errors.New("unexpected trailing token in runXrayFromJson payload")
+	errInvalidPolicyEnvelope       = fmt.Errorf("%w: invalid invoke envelope", xray.ErrPolicyInvalid)
+	errTrailingPolicyEnvelope      = fmt.Errorf("%w: unexpected trailing token in invoke envelope", xray.ErrPolicyInvalid)
+	errUnsupportedPolicyAPIVersion = fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid)
+	errJSONNestingDepthExceeded    = fmt.Errorf("%w: JSON nesting depth exceeds limit", xray.ErrPolicyInvalid)
+	errInvalidReloadPolicyPayload  = fmt.Errorf("%w: invalid reloadRoutingWithPolicy payload", xray.ErrPolicyInvalid)
+	errTrailingReloadPolicyPayload = fmt.Errorf("%w: unexpected trailing token in reloadRoutingWithPolicy payload", xray.ErrPolicyInvalid)
+)
+
+func isStrictPolicyMethod(method LibXrayMethod) bool {
+	switch method {
+	case LibXrayMethodPolicyCapabilities,
+		LibXrayMethodReadPolicyGroups,
+		LibXrayMethodSelectPolicyMember,
+		LibXrayMethodReloadRoutingWithPolicy,
+		LibXrayMethodReserveProbeStart,
+		LibXrayMethodReleaseProbeStart:
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeInvokeMethodSpan(valSlice []byte) (LibXrayMethod, bool) {
+	if len(valSlice) < 2 || valSlice[0] != '"' || valSlice[len(valSlice)-1] != '"' {
+		return "", false
+	}
+	switch {
+	case bytes.Equal(valSlice, []byte(`"policyCapabilities"`)):
+		return LibXrayMethodPolicyCapabilities, true
+	case bytes.Equal(valSlice, []byte(`"readPolicyGroups"`)):
+		return LibXrayMethodReadPolicyGroups, true
+	case bytes.Equal(valSlice, []byte(`"selectPolicyMember"`)):
+		return LibXrayMethodSelectPolicyMember, true
+	case bytes.Equal(valSlice, []byte(`"reloadRoutingWithPolicy"`)):
+		return LibXrayMethodReloadRoutingWithPolicy, true
+	case bytes.Equal(valSlice, []byte(`"reserveProbeStart"`)):
+		return LibXrayMethodReserveProbeStart, true
+	case bytes.Equal(valSlice, []byte(`"releaseProbeStart"`)):
+		return LibXrayMethodReleaseProbeStart, true
+	case bytes.Equal(valSlice, []byte(`"runXrayFromJson"`)):
+		return LibXrayMethodRunXrayFromJson, true
+	case bytes.IndexByte(valSlice, '\\') >= 0:
+		var s string
+		if err := json.Unmarshal(valSlice, &s); err != nil {
+			return "", false
+		}
+		return LibXrayMethod(s), true
+	default:
+		return "", true
+	}
+}
+
+// payloadHasPolicyManifestKey scans a JSON object zero-copy to detect whether any top-level key
+// matches or folds to "policymanifest" without scanning or copying its value bytes.
+func payloadHasPolicyManifestKey(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	pos := skipJSONWS(trimmed, 1)
+	if pos >= len(trimmed) || trimmed[pos] == '}' {
+		return false
+	}
+	for {
+		if pos >= len(trimmed) || trimmed[pos] != '"' {
+			return false
+		}
+		keyStart := pos
+		keyEnd, _, err := scanJSONString(trimmed, pos)
+		if err != nil {
+			return false
+		}
+		keyRaw := trimmed[keyStart:keyEnd]
+		if bytes.Equal(keyRaw, []byte(`"policyManifest"`)) {
+			return true
+		}
+		needsFoldCheck := bytes.IndexByte(keyRaw, '\\') >= 0 || len(keyRaw) == len(`"policyManifest"`)
+		if !needsFoldCheck {
+			for i := 1; i < len(keyRaw)-1; i++ {
+				if keyRaw[i] >= 0x80 {
+					needsFoldCheck = true
+					break
+				}
+			}
+		}
+		if needsFoldCheck {
+			var key string
+			if json.Unmarshal(keyRaw, &key) == nil {
+				if folded, _ := share.FoldJSONKey(key); folded == "policymanifest" {
+					return true
+				}
+			}
+		}
+		pos = skipJSONWS(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return false
+		}
+		pos = skipJSONWS(trimmed, pos+1)
+		_, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+		if err != nil {
+			return false
+		}
+		pos = skipJSONWS(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			return false
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONWS(trimmed, pos+1)
+			continue
+		}
+		return false
+	}
+}
+
+// scanPolicyInvokeEnvelope performs a zero-copy scan of Invoke's outer JSON envelope.
+// When the request targets a policy method (or runXrayFromJson carrying policyManifest), it
+// enforces closed outer keys (no duplicate, case/Unicode-folded, or unknown keys), explicit
+// apiVersion == 1, and returns a zero-copy Payload slice so downstream policy decoders enforce
+// MaxPolicyManifestBytes before any payload copy. Unrelated legacy requests return handled=false.
+func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
+	trimmed := bytes.TrimSpace(src)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	pos := skipJSONWS(trimmed, 1)
+	if pos >= len(trimmed) || trimmed[pos] == '}' {
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	var (
+		seenAPIVersion, seenMethod, seenPayload bool
+		hasExactAPIVersion, apiVersionIsOne     bool
+		hasExactMethod                          bool
+		method                                  LibXrayMethod
+		payloadSlice                            json.RawMessage
+		sawPolicyMethod                         bool
+		sawRunXray                              bool
+		sawPolicyManifest                       bool
+		strictErr                               error
+	)
+	recordStrict := func(err error) {
+		if strictErr == nil {
+			strictErr = err
+		}
+	}
+	syntaxFail := func() (LibXrayInvokeRequest, bool, error) {
+		if sawPolicyMethod || (sawRunXray && sawPolicyManifest) {
+			return LibXrayInvokeRequest{}, true, errInvalidPolicyEnvelope
+		}
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	for {
+		if pos >= len(trimmed) || trimmed[pos] != '"' {
+			return syntaxFail()
+		}
+		keyStart := pos
+		keyEnd, _, err := scanJSONString(trimmed, pos)
+		if err != nil {
+			return syntaxFail()
+		}
+		keyRaw := trimmed[keyStart:keyEnd]
+		var (
+			key       string
+			folded    string
+			ambiguous bool
+		)
+		switch {
+		case bytes.Equal(keyRaw, []byte(`"apiVersion"`)):
+			key, folded = "apiVersion", "apiversion"
+		case bytes.Equal(keyRaw, []byte(`"method"`)):
+			key, folded = "method", "method"
+		case bytes.Equal(keyRaw, []byte(`"payload"`)):
+			key, folded = "payload", "payload"
+		default:
+			if err := json.Unmarshal(keyRaw, &key); err != nil {
+				return syntaxFail()
+			}
+			folded, ambiguous = share.FoldJSONKey(key)
+		}
+		if ambiguous {
+			recordStrict(fmt.Errorf("%w: ambiguous invoke envelope field", xray.ErrPolicyInvalid))
+		}
+		switch folded {
+		case "apiversion":
+			if seenAPIVersion {
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field", xray.ErrPolicyInvalid))
+			}
+			seenAPIVersion = true
+			if key != "apiVersion" {
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
+			}
+		case "method":
+			if seenMethod {
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field", xray.ErrPolicyInvalid))
+			}
+			seenMethod = true
+			if key != "method" {
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
+			}
+		case "payload":
+			if seenPayload {
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field", xray.ErrPolicyInvalid))
+			}
+			seenPayload = true
+			if key != "payload" {
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
+			}
+		default:
+			recordStrict(fmt.Errorf("%w: unknown invoke envelope field", xray.ErrPolicyInvalid))
+		}
+
+		pos = skipJSONWS(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return syntaxFail()
+		}
+		pos = skipJSONWS(trimmed, pos+1)
+		if pos >= len(trimmed) {
+			return syntaxFail()
+		}
+		valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+		if err != nil {
+			if errors.Is(err, errJSONNestingDepthExceeded) {
+				return LibXrayInvokeRequest{}, true, err
+			}
+			return syntaxFail()
+		}
+		valSlice := trimmed[valStart:valEnd]
+		switch folded {
+		case "apiversion":
+			if key == "apiVersion" {
+				hasExactAPIVersion = true
+				apiVersionIsOne = bytes.Equal(valSlice, []byte("1"))
+			}
+		case "method":
+			if m, ok := decodeInvokeMethodSpan(valSlice); ok {
+				if isStrictPolicyMethod(m) {
+					sawPolicyMethod = true
+				} else if m == LibXrayMethodRunXrayFromJson {
+					sawRunXray = true
+				}
+				if key == "method" {
+					hasExactMethod = true
+					method = m
+				}
+			}
+		case "payload":
+			if !sawPolicyMethod && payloadHasPolicyManifestKey(valSlice) {
+				sawPolicyManifest = true
+			}
+			if key == "payload" {
+				payloadSlice = valSlice
+			}
+		}
+
+		pos = skipJSONWS(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			return syntaxFail()
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONWS(trimmed, pos+1)
+			continue
+		}
+		if trimmed[pos] == '}' {
+			if skipJSONWS(trimmed, pos+1) != len(trimmed) {
+				recordStrict(errTrailingPolicyEnvelope)
+			}
+			break
+		}
+		return syntaxFail()
+	}
+
+	if !sawPolicyMethod && !(sawRunXray && sawPolicyManifest) {
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	if strictErr != nil {
+		return LibXrayInvokeRequest{}, true, strictErr
+	}
+	if !hasExactAPIVersion || !apiVersionIsOne {
+		return LibXrayInvokeRequest{}, true, errUnsupportedPolicyAPIVersion
+	}
+	if !hasExactMethod {
+		return LibXrayInvokeRequest{}, true, errInvalidPolicyEnvelope
+	}
+	return LibXrayInvokeRequest{
+		APIVersion: 1,
+		Method:     method,
+		Payload:    payloadSlice,
+	}, true, nil
+}
+
+// scanStrictJSONObject walks a closed top-level JSON object zero-copy, rejecting duplicate,
+// case-folded, or Unicode-folded keys and trailing tokens while delegating each value span to onField.
+func scanStrictJSONObject(trimmed []byte, fieldLabel string, invalidErr, trailingErr error, onField func(key string, valPos int) (int, error)) error {
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return invalidErr
+	}
+	pos := skipJSONWS(trimmed, 1)
+	if pos >= len(trimmed) {
+		return invalidErr
+	}
+	if trimmed[pos] == '}' {
+		if skipJSONWS(trimmed, pos+1) != len(trimmed) {
+			return trailingErr
+		}
+		return nil
+	}
+	seen := map[string]bool{}
+	for {
+		if pos >= len(trimmed) || trimmed[pos] != '"' {
+			return invalidErr
+		}
+		keyStart := pos
+		keyEnd, _, err := scanJSONString(trimmed, pos)
+		if err != nil {
+			return invalidErr
+		}
+		var key string
+		if err := json.Unmarshal(trimmed[keyStart:keyEnd], &key); err != nil {
+			return invalidErr
+		}
+		folded, ambiguous := share.FoldJSONKey(key)
+		if seen[folded] || ambiguous {
+			return fmt.Errorf("%w: duplicate or ambiguous %s field", xray.ErrPolicyInvalid, fieldLabel)
+		}
+		seen[folded] = true
+		pos = skipJSONWS(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return invalidErr
+		}
+		pos = skipJSONWS(trimmed, pos+1)
+		if pos >= len(trimmed) {
+			return invalidErr
+		}
+		pos, err = onField(key, pos)
+		if err != nil {
+			return err
+		}
+		pos = skipJSONWS(trimmed, pos)
+		if pos >= len(trimmed) {
+			return invalidErr
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONWS(trimmed, pos+1)
+			continue
+		}
+		if trimmed[pos] == '}' {
+			if skipJSONWS(trimmed, pos+1) != len(trimmed) {
+				return trailingErr
+			}
+			return nil
+		}
+		return invalidErr
+	}
+}
+
+// decodeRunXrayFromJSONPayload decodes runXrayFromJson's top-level payload strictly: rejecting
+// duplicate, case-folded, Unicode-folded, or unknown keys, trailing tokens, explicit null
+// policyManifest values, and oversized policyManifest payloads (enforced during scanning before
+// copying or decoding the manifest) while preserving existing elarni-core passthrough options.
+func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONRequest, bool, error) {
+	var request RunXrayFromJSONRequest
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return request, false, nil
+	}
+	var (
+		hasPolicyManifest  bool
+		configSpan         []byte
+		failoverSpan       []byte
+		policyFallbackSpan []byte
+		policyLatencySpan  []byte
+	)
+	err := scanStrictJSONObject(trimmed, "runXrayFromJson", errInvalidRunXrayPayload,
+		errTrailingRunXrayPayload,
+		func(key string, pos int) (int, error) {
+			switch key {
+			case "configJSON":
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				valSlice := trimmed[valStart:valEnd]
+				if bytes.Equal(valSlice, []byte("null")) {
+					return pos, errors.New("invalid runXrayFromJson configJSON")
+				}
+				configSpan = valSlice
+				return valEnd, nil
+			case "failover":
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				valSlice := trimmed[valStart:valEnd]
+				if !bytes.Equal(valSlice, []byte("null")) {
+					failoverSpan = valSlice
+				}
+				return valEnd, nil
+			case "policyManifest":
+				hasPolicyManifest = true
+				if trimmed[pos] != '{' {
+					return pos, fmt.Errorf("%w: policyManifest must be a JSON object", xray.ErrPolicyInvalid)
+				}
+				valStart, valEnd, exceeded, err := scanJSONValueSpan(trimmed, pos, xray.MaxPolicyManifestBytes)
+				if exceeded {
+					return pos, fmt.Errorf("%w: %w: manifest exceeds %d bytes",
+						xray.ErrPolicyInvalid, xray.ErrPolicyManifestOversized, xray.MaxPolicyManifestBytes)
+				}
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				request.PolicyManifest = trimmed[valStart:valEnd]
+				return valEnd, nil
+			case "policyFallback":
+				if trimmed[pos] != '{' {
+					return pos, fmt.Errorf("%w: policyFallback must be a JSON object", xray.ErrPolicyInvalid)
+				}
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				policyFallbackSpan = trimmed[valStart:valEnd]
+				return valEnd, nil
+			case "policyLatency":
+				if trimmed[pos] != '{' {
+					return pos, fmt.Errorf("%w: policyLatency must be a JSON object", xray.ErrPolicyInvalid)
+				}
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				policyLatencySpan = trimmed[valStart:valEnd]
+				return valEnd, nil
+			case "memoryLimitMB", "logLevel", "streamMetrics", "recordDiagnostics", "assetRevision", "reuseSession":
+				// Wrapper options consumed by cmd/elarni-core before forwarding to InvokeRequest.
+				_, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				return valEnd, nil
+			default:
+				return pos, fmt.Errorf("%w: unknown runXrayFromJson field", xray.ErrPolicyInvalid)
+			}
+		})
+	if err != nil {
+		return request, false, err
+	}
+	if len(configSpan) > 0 {
+		if err := json.Unmarshal(configSpan, &request.ConfigJSON); err != nil {
+			return request, false, err
+		}
+	}
+	if len(failoverSpan) > 0 {
+		var spec xray.FailoverSpec
+		if err := json.Unmarshal(failoverSpan, &spec); err != nil {
+			return request, false, err
+		}
+		request.Failover = &spec
+	}
+	if len(policyFallbackSpan) > 0 {
+		targets, transfers, err := decodePolicyProbeSpec(policyFallbackSpan, "policyFallback")
+		if err != nil {
+			return request, false, err
+		}
+		request.PolicyFallback = &xray.PolicyFallbackSpec{Targets: targets, Transfers: transfers}
+	}
+	if len(policyLatencySpan) > 0 {
+		targets, transfers, err := decodePolicyProbeSpec(policyLatencySpan, "policyLatency")
+		if err != nil {
+			return request, false, err
+		}
+		request.PolicyLatency = &xray.PolicyLatencySpec{Targets: targets, Transfers: transfers}
+	}
+	return request, hasPolicyManifest, nil
+}
+
+func decodePolicyProbeSpec(raw []byte, label string) ([]xray.FailoverTarget, []xray.FailoverTarget, error) {
+	var targets, transfers []xray.FailoverTarget
+	trimmed := bytes.TrimSpace(raw)
+	invalidErr := fmt.Errorf("%w: invalid %s", xray.ErrPolicyInvalid, label)
+	trailingErr := fmt.Errorf("%w: unexpected trailing token in %s", xray.ErrPolicyInvalid, label)
+	decodeTargets := func(arr []byte) ([]xray.FailoverTarget, error) {
+		var elems []json.RawMessage
+		if err := json.Unmarshal(arr, &elems); err != nil {
+			return nil, invalidErr
+		}
+		out := make([]xray.FailoverTarget, 0, len(elems))
+		for _, elem := range elems {
+			var target xray.FailoverTarget
+			var hasURL bool
+			elemTrimmed := bytes.TrimSpace(elem)
+			if err := scanStrictJSONObject(elemTrimmed, label+" target", invalidErr, trailingErr, func(key string, pos int) (int, error) {
+				if key != "url" {
+					return pos, fmt.Errorf("%w: unknown %s target field", xray.ErrPolicyInvalid, label)
+				}
+				valStart, valEnd, _, err := scanJSONValueSpan(elemTrimmed, pos, 0)
+				if err != nil || valStart >= valEnd || elemTrimmed[valStart] != '"' {
+					return pos, invalidErr
+				}
+				if err := json.Unmarshal(elemTrimmed[valStart:valEnd], &target.URL); err != nil {
+					return pos, invalidErr
+				}
+				hasURL = true
+				return valEnd, nil
+			}); err != nil {
+				return nil, err
+			}
+			if !hasURL {
+				return nil, invalidErr
+			}
+			out = append(out, target)
+		}
+		return out, nil
+	}
+	err := scanStrictJSONObject(trimmed, label, invalidErr, trailingErr, func(key string, pos int) (int, error) {
+		switch key {
+		case "targets", "transfers":
+			if trimmed[pos] != '[' {
+				return pos, invalidErr
+			}
+			valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+			if err != nil {
+				return pos, invalidErr
+			}
+			parsed, err := decodeTargets(trimmed[valStart:valEnd])
+			if err != nil {
+				return pos, err
+			}
+			if key == "targets" {
+				targets = parsed
+			} else {
+				transfers = parsed
+			}
+			return valEnd, nil
+		default:
+			return pos, fmt.Errorf("%w: unknown %s field", xray.ErrPolicyInvalid, label)
+		}
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return targets, transfers, nil
+}
+
+func skipJSONWS(src []byte, pos int) int {
+	for pos < len(src) {
+		switch src[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func scanJSONValueSpan(src []byte, start int, maxLen int) (int, int, bool, error) {
+	window := src
+	hasLimit := false
+	if maxLen > 0 && start+maxLen < len(src) {
+		window = src[:start+maxLen]
+		hasLimit = true
+	}
+	end, truncated, err := scanJSONValue(window, start, 0)
+	if err != nil {
+		if truncated && hasLimit {
+			return start, end, true, nil
+		}
+		return start, end, false, err
+	}
+	return start, end, false, nil
+}
+
+func scanJSONValue(window []byte, pos int, depth int) (int, bool, error) {
+	if depth > maxRunXrayJSONDepth {
+		return pos, false, errJSONNestingDepthExceeded
+	}
+	if pos >= len(window) {
+		return pos, true, io.ErrUnexpectedEOF
+	}
+	switch window[pos] {
+	case '{':
+		if depth >= maxRunXrayJSONDepth {
+			return pos, false, errJSONNestingDepthExceeded
+		}
+		pos = skipJSONWS(window, pos+1)
+		if pos >= len(window) {
+			return pos, true, io.ErrUnexpectedEOF
+		}
+		if window[pos] == '}' {
+			return pos + 1, false, nil
+		}
+		for {
+			if window[pos] != '"' {
+				return pos, false, errInvalidRunXrayPayload
+			}
+			var (
+				truncated bool
+				err       error
+			)
+			pos, truncated, err = scanJSONString(window, pos)
+			if err != nil {
+				return pos, truncated, err
+			}
+			pos = skipJSONWS(window, pos)
+			if pos >= len(window) {
+				return pos, true, io.ErrUnexpectedEOF
+			}
+			if window[pos] != ':' {
+				return pos, false, errInvalidRunXrayPayload
+			}
+			pos = skipJSONWS(window, pos+1)
+			pos, truncated, err = scanJSONValue(window, pos, depth+1)
+			if err != nil {
+				return pos, truncated, err
+			}
+			pos = skipJSONWS(window, pos)
+			if pos >= len(window) {
+				return pos, true, io.ErrUnexpectedEOF
+			}
+			if window[pos] == ',' {
+				pos = skipJSONWS(window, pos+1)
+				if pos >= len(window) {
+					return pos, true, io.ErrUnexpectedEOF
+				}
+				continue
+			}
+			if window[pos] == '}' {
+				return pos + 1, false, nil
+			}
+			return pos, false, errInvalidRunXrayPayload
+		}
+	case '[':
+		if depth >= maxRunXrayJSONDepth {
+			return pos, false, errJSONNestingDepthExceeded
+		}
+		pos = skipJSONWS(window, pos+1)
+		if pos >= len(window) {
+			return pos, true, io.ErrUnexpectedEOF
+		}
+		if window[pos] == ']' {
+			return pos + 1, false, nil
+		}
+		for {
+			var (
+				truncated bool
+				err       error
+			)
+			pos, truncated, err = scanJSONValue(window, pos, depth+1)
+			if err != nil {
+				return pos, truncated, err
+			}
+			pos = skipJSONWS(window, pos)
+			if pos >= len(window) {
+				return pos, true, io.ErrUnexpectedEOF
+			}
+			if window[pos] == ',' {
+				pos = skipJSONWS(window, pos+1)
+				if pos >= len(window) {
+					return pos, true, io.ErrUnexpectedEOF
+				}
+				continue
+			}
+			if window[pos] == ']' {
+				return pos + 1, false, nil
+			}
+			return pos, false, errInvalidRunXrayPayload
+		}
+	case '"':
+		return scanJSONString(window, pos)
+	case 't':
+		return scanJSONLiteral(window, pos, "true")
+	case 'f':
+		return scanJSONLiteral(window, pos, "false")
+	case 'n':
+		return scanJSONLiteral(window, pos, "null")
+	default:
+		if window[pos] == '-' || (window[pos] >= '0' && window[pos] <= '9') {
+			return scanJSONNumber(window, pos)
+		}
+		return pos, false, errInvalidRunXrayPayload
+	}
+}
+
+func scanJSONString(window []byte, pos int) (int, bool, error) {
+	if pos >= len(window) || window[pos] != '"' {
+		return pos, pos >= len(window), errInvalidRunXrayPayload
+	}
+	pos++
+	for pos < len(window) {
+		c := window[pos]
+		if c == '"' {
+			return pos + 1, false, nil
+		}
+		if c < 0x20 {
+			return pos, false, errInvalidRunXrayPayload
+		}
+		if c == '\\' {
+			pos++
+			if pos >= len(window) {
+				return pos, true, io.ErrUnexpectedEOF
+			}
+			switch window[pos] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				pos++
+			case 'u':
+				for i := 1; i <= 4; i++ {
+					if pos+i >= len(window) {
+						return pos + i, true, io.ErrUnexpectedEOF
+					}
+					if !isASCIIHex(window[pos+i]) {
+						return pos + i, false, errInvalidRunXrayPayload
+					}
+				}
+				pos += 5
+			default:
+				return pos, false, errInvalidRunXrayPayload
+			}
+			continue
+		}
+		pos++
+	}
+	return pos, true, io.ErrUnexpectedEOF
+}
+
+func scanJSONLiteral(window []byte, pos int, lit string) (int, bool, error) {
+	for i := 0; i < len(lit); i++ {
+		if pos+i >= len(window) {
+			return pos + i, true, io.ErrUnexpectedEOF
+		}
+		if window[pos+i] != lit[i] {
+			return pos + i, false, errInvalidRunXrayPayload
+		}
+	}
+	return pos + len(lit), false, nil
+}
+
+func scanJSONNumber(window []byte, pos int) (int, bool, error) {
+	if pos < len(window) && window[pos] == '-' {
+		pos++
+		if pos >= len(window) {
+			return pos, true, io.ErrUnexpectedEOF
+		}
+	}
+	if window[pos] == '0' {
+		pos++
+	} else if window[pos] >= '1' && window[pos] <= '9' {
+		pos++
+		for pos < len(window) && window[pos] >= '0' && window[pos] <= '9' {
+			pos++
+		}
+	} else {
+		return pos, false, errInvalidRunXrayPayload
+	}
+	if pos < len(window) && window[pos] == '.' {
+		pos++
+		if pos >= len(window) {
+			return pos, true, io.ErrUnexpectedEOF
+		}
+		if window[pos] < '0' || window[pos] > '9' {
+			return pos, false, errInvalidRunXrayPayload
+		}
+		for pos < len(window) && window[pos] >= '0' && window[pos] <= '9' {
+			pos++
+		}
+	}
+	if pos < len(window) && (window[pos] == 'e' || window[pos] == 'E') {
+		pos++
+		if pos >= len(window) {
+			return pos, true, io.ErrUnexpectedEOF
+		}
+		if window[pos] == '+' || window[pos] == '-' {
+			pos++
+			if pos >= len(window) {
+				return pos, true, io.ErrUnexpectedEOF
+			}
+		}
+		if window[pos] < '0' || window[pos] > '9' {
+			return pos, false, errInvalidRunXrayPayload
+		}
+		for pos < len(window) && window[pos] >= '0' && window[pos] <= '9' {
+			pos++
+		}
+	}
+	return pos, false, nil
+}
+
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func validateEmptyPolicyPayload(payload json.RawMessage, method string) error {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if len(trimmed) > 1024 {
+		return fmt.Errorf("%w: %s accepts no payload fields", xray.ErrPolicyInvalid, method)
+	}
+	val, err := share.DecodeStrictJSONNumbers(trimmed)
+	if err != nil {
+		return fmt.Errorf("%w: invalid JSON payload", xray.ErrPolicyInvalid)
+	}
+	obj, ok := val.(map[string]any)
+	if !ok || len(obj) != 0 {
+		return fmt.Errorf("%w: %s accepts no payload fields", xray.ErrPolicyInvalid, method)
+	}
+	return nil
+}
+
+func invokePolicyCapabilities(payload json.RawMessage) string {
+	if err := validateEmptyPolicyPayload(payload, string(LibXrayMethodPolicyCapabilities)); err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	caps := xray.CurrentPolicyCapabilities()
+	return encodeInvokeResponse(&caps, nil)
+}
+
+func invokeReadPolicyGroups(payload json.RawMessage) string {
+	if err := validateEmptyPolicyPayload(payload, string(LibXrayMethodReadPolicyGroups)); err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	snap, err := xray.ReadPolicyGroups()
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	return encodeInvokeResponse(&snap, nil)
+}
+
+func invokeSelectPolicyMember(payload json.RawMessage) string {
+	req, err := xray.DecodePolicySelectRequest(payload)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	snap, err := xray.SelectPolicyMember(req)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	return encodeInvokeResponse(&snap, nil)
+}
+
+func invokeReloadRoutingWithPolicy(payload json.RawMessage) string {
+	req, err := decodeReloadRoutingWithPolicyPayload(payload)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	snap, err := xray.ReloadRoutingWithPolicy(req.ConfigJSON, req.PolicyManifest, req.Session, req.ExpectedRevision)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	return encodeInvokeResponse(&snap, nil)
+}
+
+func invokeReserveProbeStart(payload json.RawMessage) string {
+	req, err := xray.DecodeProbeReserveRequest(payload)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	res, err := xray.ReserveProbeStart(context.Background(), req)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	return encodeInvokeResponse(&res, nil)
+}
+
+func invokeReleaseProbeStart(payload json.RawMessage) string {
+	req, err := xray.DecodeProbeReleaseRequest(payload)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	res, err := xray.ReleaseProbeStart(req)
+	if err != nil {
+		return encodeInvokeResponse(nil, err)
+	}
+	return encodeInvokeResponse(&res, nil)
+}
+
+// decodeReloadRoutingWithPolicyPayload strictly decodes reloadRoutingWithPolicy's closed payload
+// using the zero-copy JSON scanner to enforce MaxPolicyManifestBytes before copying or decoding.
+func decodeReloadRoutingWithPolicyPayload(payload json.RawMessage) (ReloadRoutingWithPolicyRequest, error) {
+	var request ReloadRoutingWithPolicyRequest
+	trimmed := bytes.TrimSpace(payload)
+	var (
+		hasConfig, hasManifest, hasSession, hasRevision bool
+		configSpan, sessionSpan, revisionSpan           []byte
+	)
+	err := scanStrictJSONObject(trimmed, "reloadRoutingWithPolicy", errInvalidReloadPolicyPayload, errTrailingReloadPolicyPayload,
+		func(key string, pos int) (int, error) {
+			switch key {
+			case "configJSON":
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil || valStart >= valEnd || trimmed[valStart] != '"' {
+					return pos, fmt.Errorf("%w: configJSON must be a string", xray.ErrPolicyInvalid)
+				}
+				configSpan = trimmed[valStart:valEnd]
+				hasConfig = true
+				return valEnd, nil
+			case "policyManifest":
+				if trimmed[pos] != '{' {
+					return pos, fmt.Errorf("%w: policyManifest must be a JSON object", xray.ErrPolicyInvalid)
+				}
+				valStart, valEnd, exceeded, err := scanJSONValueSpan(trimmed, pos, xray.MaxPolicyManifestBytes)
+				if exceeded {
+					return pos, fmt.Errorf("%w: %w: manifest exceeds %d bytes",
+						xray.ErrPolicyInvalid, xray.ErrPolicyManifestOversized, xray.MaxPolicyManifestBytes)
+				}
+				if err != nil {
+					return pos, fmt.Errorf("%w: invalid policyManifest", xray.ErrPolicyInvalid)
+				}
+				request.PolicyManifest = trimmed[valStart:valEnd]
+				hasManifest = true
+				return valEnd, nil
+			case "session":
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil || valStart >= valEnd || trimmed[valStart] != '"' {
+					return pos, fmt.Errorf("%w: session must be a string", xray.ErrPolicyInvalid)
+				}
+				sessionSpan = trimmed[valStart:valEnd]
+				hasSession = true
+				return valEnd, nil
+			case "expectedRevision":
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, fmt.Errorf("%w: invalid expectedRevision", xray.ErrPolicyInvalid)
+				}
+				revisionSpan = trimmed[valStart:valEnd]
+				hasRevision = true
+				return valEnd, nil
+			default:
+				return pos, fmt.Errorf("%w: unknown reloadRoutingWithPolicy field", xray.ErrPolicyInvalid)
+			}
+		})
+	if err != nil {
+		return request, err
+	}
+	if !hasConfig || !hasManifest || !hasSession || !hasRevision {
+		return request, fmt.Errorf("%w: reloadRoutingWithPolicy payload missing required fields", xray.ErrPolicyInvalid)
+	}
+	rev, err := parseStrictUint64Bytes(revisionSpan)
+	if err != nil {
+		return request, fmt.Errorf("%w: expectedRevision must be an unsigned integer", xray.ErrPolicyInvalid)
+	}
+	request.ExpectedRevision = rev
+	if err := json.Unmarshal(sessionSpan, &request.Session); err != nil || request.Session == "" {
+		return request, fmt.Errorf("%w: session must be a non-empty string", xray.ErrPolicyInvalid)
+	}
+	if err := json.Unmarshal(configSpan, &request.ConfigJSON); err != nil || request.ConfigJSON == "" {
+		return request, fmt.Errorf("%w: configJSON must be a non-empty string", xray.ErrPolicyInvalid)
+	}
+	return request, nil
+}
+
+func parseStrictUint64Bytes(raw []byte) (uint64, error) {
+	if len(raw) == 0 {
+		return 0, errors.New("empty")
+	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return 0, errors.New("leading zero")
+	}
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return 0, errors.New("not unsigned integer")
+		}
+	}
+	return strconv.ParseUint(string(raw), 10, 64)
 }

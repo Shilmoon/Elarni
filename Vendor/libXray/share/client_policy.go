@@ -23,9 +23,109 @@ type clientPolicyOptions struct {
 	rejectReverse             bool
 	strictObservatoryWildcard bool
 	ignoreTopLevelInbounds    bool
+	allowInternalPolicyMarker bool
+	nested                    bool
 }
 
-const maxJSONNestingDepth = 128
+// IsClientProxyProtocol reports whether protocol is an allowed client proxy outbound protocol.
+func IsClientProxyProtocol(protocol string) bool {
+	return clientProxyProtocols[strings.ToLower(protocol)]
+}
+
+// DecodeStrictJSON decodes raw JSON bytes while rejecting duplicate, case-folded, or
+// Unicode-folded object keys, excessive nesting depth, and trailing tokens.
+func DecodeStrictJSON(raw []byte) (any, error) {
+	return decodeStrictJSON(raw)
+}
+
+// DecodeStrictJSONNumbers decodes raw JSON bytes like DecodeStrictJSON while preserving
+// json.Number values for exact integer decoding.
+func DecodeStrictJSONNumbers(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	val, err := decodeStrictJSONValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing JSON token")
+	}
+	return val, nil
+}
+
+// FoldJSONKey folds key using encoding/json's Unicode SimpleFold rules and reports whether
+// a non-ASCII key folds to ASCII (ambiguous under encoding/json).
+func FoldJSONKey(key string) (folded string, ambiguous bool) {
+	folded = jsonKey(key)
+	return folded, !isASCII(key) && isASCII(folded)
+}
+
+// ValidateClientFileAccessWithPolicy guards trusted compiled configurations that carry
+// an internal policy marker alongside a separately validated PolicyManifest.
+func ValidateClientFileAccessWithPolicy(raw []byte) error {
+	value, err := decodeStrictJSON(raw)
+	if err != nil {
+		return err
+	}
+	return validateClientPolicy(value, "", clientPolicyOptions{
+		requireNoKernelTunTrue:    true,
+		strictObservatoryWildcard: true,
+		allowInternalPolicyMarker: true,
+	})
+}
+
+const (
+	maxJSONNestingDepth     = 128
+	reservedPolicyTagPrefix = "elarni-policy-"
+	exactSelectorPrefix     = "elarni-exact:"
+)
+
+func isReservedPolicyTag(tag string) bool {
+	return len(tag) >= len(reservedPolicyTagPrefix) && strings.EqualFold(tag[:len(reservedPolicyTagPrefix)], reservedPolicyTagPrefix)
+}
+
+func selectorItemHasReservedPolicyTag(selector string) bool {
+	if len(selector) >= len(exactSelectorPrefix) && strings.EqualFold(selector[:len(exactSelectorPrefix)], exactSelectorPrefix) {
+		selector = selector[len(exactSelectorPrefix):]
+	}
+	return isReservedPolicyTag(selector)
+}
+
+func stringListHasReservedPolicyTag(val any) bool {
+	switch list := val.(type) {
+	case string:
+		for _, part := range strings.Split(list, ",") {
+			if isReservedPolicyTag(part) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok && isReservedPolicyTag(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func selectorHasReservedPolicyTag(val any) bool {
+	switch sel := val.(type) {
+	case string:
+		for _, part := range strings.Split(sel, ",") {
+			if selectorItemHasReservedPolicyTag(part) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range sel {
+			if s, ok := item.(string); ok && selectorItemHasReservedPolicyTag(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // decodeStrictJSON decodes raw JSON bytes using a token stream so duplicate object keys
 // (identical, case-folded, or Unicode-folded) are rejected before Go map or typed struct
@@ -670,6 +770,28 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			}
 			text, _ := child.(string)
 			switch folded {
+			case "elarnipolicymanifest", "policymanifest", "elarnipolicygroups", "elarnipolicyrouting":
+				return fmt.Errorf("internal policy field %q is not allowed", key)
+			case "elarnipolicy":
+				if !opts.allowInternalPolicyMarker || opts.nested {
+					return fmt.Errorf("internal policy field %q is not allowed", key)
+				}
+			case "elarnirulesets":
+				if opts.ignoreTopLevelInbounds || opts.nested {
+					return fmt.Errorf("internal field %q is not allowed", key)
+				}
+			case "tag", "ruletag", "outboundtag", "balancertag", "fallbacktag", "dialerproxy":
+				if !opts.allowInternalPolicyMarker && isReservedPolicyTag(text) {
+					return fmt.Errorf("reserved policy tag %q is not allowed", text)
+				}
+			case "inboundtag":
+				if !opts.allowInternalPolicyMarker && stringListHasReservedPolicyTag(child) {
+					return fmt.Errorf("reserved policy tag in %q is not allowed", key)
+				}
+			case "selector", "subjectselector":
+				if !opts.allowInternalPolicyMarker && selectorHasReservedPolicyTag(child) {
+					return fmt.Errorf("reserved policy tag in %q is not allowed", key)
+				}
 			case "masterkeylog":
 				if child != nil && child != "" {
 					return fmt.Errorf("client profiles cannot enable TLS key logging")
@@ -769,7 +891,9 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 					childField = field
 				}
 			}
-			if err := validateClientPolicy(child, childField, opts); err != nil {
+			childOpts := opts
+			childOpts.nested = true
+			if err := validateClientPolicy(child, childField, childOpts); err != nil {
 				return err
 			}
 		}

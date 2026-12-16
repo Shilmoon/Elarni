@@ -18,7 +18,9 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
 	"github.com/xtls/xray-core/common/utils"
+	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
 )
 
@@ -44,6 +46,8 @@ type DNS struct {
 	// which is their parent (views.go). Under the mutex, with started and closed.
 	views   map[string]*DNS
 	parent  *DNS
+	pool    *contextPool
+	ohm     outbound.Manager
 	started bool
 	closed  bool
 }
@@ -218,8 +222,16 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		checkSystem:            checkSystem,
 		script:                 script,
 		system:                 system,
+		pool:                   newContextPool(),
 	}
 	server.ctx = context.WithValue(ctx, ownLinkKey{}, server)
+	if core.FromContext(ctx) != nil {
+		_ = core.RequireFeatures(ctx, func(ohm outbound.Manager) {
+			server.Lock()
+			server.ohm = ohm
+			server.Unlock()
+		})
+	}
 	return server, nil
 }
 
@@ -244,6 +256,9 @@ func (s *DNS) Start() error {
 				server.retire(grace)
 			}
 		}
+		if s.parent == nil {
+			s.retireOnPathChange(grace)
+		}
 	})
 	// Elarni: and the DNS of every other rule set, each with its own connections to retire.
 	s.Lock()
@@ -259,11 +274,20 @@ func (s *DNS) Start() error {
 
 // Close implements common.Closable.
 func (s *DNS) Close() error {
-	// Elarni: with the DNS of every other rule set.
+	// Elarni: with the DNS of every other rule set and every isolated F5 context.
 	s.Lock()
 	views := s.views
+	pool := s.pool
+	parent := s.parent
 	s.views, s.closed = nil, true
 	s.Unlock()
+	if pool != nil {
+		if parent == nil {
+			pool.closeAll()
+		} else {
+			pool.closeView(s)
+		}
+	}
 	for _, view := range views {
 		view.Close()
 	}
@@ -325,6 +349,13 @@ func (s *DNS) LookupIP(domain string, option dns.IPOption) ([]net.IP, uint32, er
 
 // lookupIP is LookupIP; an answer that no app is given is not recorded as one (Elarni: Standby).
 func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result []net.IP, ttl uint32, lookupErr error) {
+	return s.lookupIPWith(s.ctx, s.clients, domain, option, record)
+}
+
+func (s *DNS) lookupIPWith(ctx context.Context, clients []*Client, domain string, option dns.IPOption, record bool) (result []net.IP, ttl uint32, lookupErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if flightrecorder.Enabled() {
 		id, started := flightrecorder.NextID(), time.Now()
 		flightrecorder.Record(flightrecorder.Event{Name: "dns_start", Connection: id})
@@ -340,10 +371,10 @@ func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result 
 			given.record(asked, result, ttl)
 		}
 	}(domain)
-	target := probe.IsTarget(s.ctx, domain)
+	target := probe.IsTarget(ctx, domain)
 	if target {
-		probe.Emit(s.ctx, "target_dns_start", nil, 0)
-		defer func() { probe.Emit(s.ctx, "target_dns_done", lookupErr, 0) }()
+		probe.Emit(ctx, "target_dns_start", nil, 0)
+		defer func() { probe.Emit(ctx, "target_dns_done", lookupErr, 0) }()
 	}
 	if domain == "" {
 		return nil, 0, errors.New("empty domain name")
@@ -366,16 +397,16 @@ func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result 
 	case len(addrs) == 0: // Domain recorded, but no valid IP returned (e.g. IPv4 address with only IPv6 enabled)
 		return nil, 0, dns.ErrEmptyResponse
 	case len(addrs) == 1 && addrs[0].Family().IsDomain(): // Domain replacement
-		errors.LogInfo(s.ctx, "domain replaced: ", domain, " -> ", addrs[0].Domain())
+		errors.LogInfo(ctx, "domain replaced: ", domain, " -> ", addrs[0].Domain())
 		domain = addrs[0].Domain()
 	default: // Successfully found ip records in static host
-		errors.LogInfo(s.ctx, "returning ", len(addrs), " IP(s) for domain ", domain, " -> ", addrs)
+		errors.LogInfo(ctx, "returning ", len(addrs), " IP(s) for domain ", domain, " -> ", addrs)
 		ips, err := toNetIP(addrs)
 		if err != nil {
 			return nil, 0, err
 		}
 		if target {
-			probe.Emit(s.ctx, "target_dns_hosts", nil, 0)
+			probe.Emit(ctx, "target_dns_hosts", nil, 0)
 		}
 		return ips, 10, nil // Hosts ttl is 10
 	}
@@ -383,30 +414,30 @@ func (s *DNS) lookupIP(domain string, option dns.IPOption, record bool) (result 
 	// Elarni: System DNS for a name listed for it, before any name server; without a usable answer
 	// the lookup goes on as if the step were absent (system.go).
 	if s.system != nil && s.system.covers(domain) {
-		ips, ttl, ok := s.system.lookupIP(s.ctx, domain, option)
-		if err := s.ctx.Err(); err != nil {
+		ips, ttl, ok := s.system.lookupIP(ctx, domain, option)
+		if err := ctx.Err(); err != nil {
 			return nil, 0, err
 		}
 		if s.system.currentPath() == nil {
 			return nil, 0, context.Canceled
 		}
 		if ok {
-			errors.LogInfo(s.ctx, "System DNS returning ", len(ips), " IP(s) for domain ", domain, " -> ", ips)
+			errors.LogInfo(ctx, "System DNS returning ", len(ips), " IP(s) for domain ", domain, " -> ", ips)
 			return ips, ttl, nil
 		}
 	}
 
 	// Name servers lookup
 	if target {
-		probe.Emit(s.ctx, "target_dns_resolver", nil, 0)
+		probe.Emit(ctx, "target_dns_resolver", nil, 0)
 	}
 	if s.script != nil {
 		return s.script.query(domain, option)
 	}
 	if s.enableParallelQuery {
-		return s.parallelQuery(domain, option)
+		return s.parallelQueryWith(ctx, clients, domain, option)
 	} else {
-		return s.serialQuery(domain, option)
+		return s.serialQueryWith(ctx, clients, domain, option)
 	}
 }
 
@@ -471,9 +502,13 @@ func (s *DNS) allowedFamilies(option dns.IPOption) dns.IPOption {
 }
 
 func (s *DNS) sortClients(domain string) []*Client {
-	clients := make([]*Client, 0, len(s.clients))
-	clientUsed := make([]bool, len(s.clients))
-	clientNames := make([]string, 0, len(s.clients))
+	return s.sortClientsWith(s.ctx, s.clients, domain)
+}
+
+func (s *DNS) sortClientsWith(ctx context.Context, allClients []*Client, domain string) []*Client {
+	clients := make([]*Client, 0, len(allClients))
+	clientUsed := make([]bool, len(allClients))
+	clientNames := make([]string, 0, len(allClients))
 	domainRules := []string{}
 
 	// Priority domain matching
@@ -485,7 +520,7 @@ func (s *DNS) sortClients(domain string) []*Client {
 		})
 		for _, match := range matchSlice {
 			info := s.matcherInfos[match]
-			client := s.clients[info.clientIdx]
+			client := allClients[info.clientIdx]
 			domainRule := info.domainRule
 			domainRules = append(domainRules, fmt.Sprintf("%s(DNS idx:%d)", domainRule, info.clientIdx))
 			if clientUsed[info.clientIdx] {
@@ -496,7 +531,7 @@ func (s *DNS) sortClients(domain string) []*Client {
 			clientNames = append(clientNames, client.Name())
 			hasMatch = true
 			if client.finalQuery {
-				logDecision(s.ctx, domain, domainRules, clientNames)
+				logDecision(ctx, domain, domainRules, clientNames)
 				return clients
 			}
 		}
@@ -504,7 +539,7 @@ func (s *DNS) sortClients(domain string) []*Client {
 
 	if !(s.disableFallback || s.disableFallbackIfMatch && hasMatch) {
 		// Default round-robin query
-		for idx, client := range s.clients {
+		for idx, client := range allClients {
 			if clientUsed[idx] || client.skipFallback {
 				continue
 			}
@@ -512,21 +547,21 @@ func (s *DNS) sortClients(domain string) []*Client {
 			clients = append(clients, client)
 			clientNames = append(clientNames, client.Name())
 			if client.finalQuery {
-				logDecision(s.ctx, domain, domainRules, clientNames)
+				logDecision(ctx, domain, domainRules, clientNames)
 				return clients
 			}
 		}
 	}
 
-	logDecision(s.ctx, domain, domainRules, clientNames)
+	logDecision(ctx, domain, domainRules, clientNames)
 
 	if len(clients) == 0 {
-		if len(s.clients) > 0 {
-			clients = append(clients, s.clients[0])
-			clientNames = append(clientNames, s.clients[0].Name())
-			errors.LogWarning(s.ctx, "domain ", domain, " will use the first DNS: ", clientNames)
+		if len(allClients) > 0 {
+			clients = append(clients, allClients[0])
+			clientNames = append(clientNames, allClients[0].Name())
+			errors.LogWarning(ctx, "domain ", domain, " will use the first DNS: ", clientNames)
 		} else {
-			errors.LogError(s.ctx, "no DNS clients available for domain ", domain, " and no default clients configured")
+			errors.LogError(ctx, "no DNS clients available for domain ", domain, " and no default clients configured")
 		}
 	}
 
@@ -567,20 +602,24 @@ func mergeQueryErrors(domain string, errs []error) error {
 }
 
 func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	return s.serialQueryWith(s.ctx, s.clients, domain, option)
+}
+
+func (s *DNS) serialQueryWith(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
 	var errs []error
-	for _, client := range s.sortClients(domain) {
+	for _, client := range s.sortClientsWith(ctx, allClients, domain) {
 		if !option.FakeEnable && strings.EqualFold(client.Name(), "FakeDNS") {
-			errors.LogDebug(s.ctx, "skip DNS resolution for domain ", domain, " at server ", client.Name())
+			errors.LogDebug(ctx, "skip DNS resolution for domain ", domain, " at server ", client.Name())
 			continue
 		}
 
-		ips, ttl, answeredEmpty, err := client.queryIP(s.ctx, domain, option)
+		ips, ttl, answeredEmpty, err := client.queryIP(ctx, domain, option)
 
 		if len(ips) > 0 {
 			return ips, ttl, nil
 		}
 
-		errors.LogInfoInner(s.ctx, err, "failed to lookup ip for domain ", domain, " at server ", client.Name(), " in serial query mode")
+		errors.LogInfoInner(ctx, err, "failed to lookup ip for domain ", domain, " at server ", client.Name(), " in serial query mode")
 		// Elarni: a resolver that answered an AAAA query without records said the name has no IPv6
 		// address; the next one would give the same answer or, often without an IPv6 route itself,
 		// none until its timeout.
@@ -596,10 +635,14 @@ func (s *DNS) serialQuery(domain string, option dns.IPOption) ([]net.IP, uint32,
 }
 
 func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint32, error) {
-	var errs []error
-	clients := s.sortClients(domain)
+	return s.parallelQueryWith(s.ctx, s.clients, domain, option)
+}
 
-	resultsChan := asyncQueryAll(domain, option, clients, s.ctx)
+func (s *DNS) parallelQueryWith(ctx context.Context, allClients []*Client, domain string, option dns.IPOption) ([]net.IP, uint32, error) {
+	var errs []error
+	clients := s.sortClientsWith(ctx, allClients, domain)
+
+	resultsChan := asyncQueryAll(domain, option, clients, ctx)
 
 	groups, groupOf := makeGroups( /*s.ctx,*/ clients)
 	results := make([]*queryResult, len(clients))
@@ -649,7 +692,7 @@ func (s *DNS) parallelQuery(domain string, option dns.IPOption) ([]net.IP, uint3
 				if e == nil {
 					e = dns.ErrEmptyResponse
 				}
-				errors.LogInfoInner(s.ctx, e, "failed to lookup ip for domain ", domain, " at server ", clients[j].Name(), " in parallel query mode")
+				errors.LogInfoInner(ctx, e, "failed to lookup ip for domain ", domain, " at server ", clients[j].Name(), " in parallel query mode")
 				errs = append(errs, e)
 			}
 			nextGroup++

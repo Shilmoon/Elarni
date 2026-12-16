@@ -16,11 +16,19 @@ import (
 	"testing"
 	"time"
 
+	app_policy "github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/proxyman"
+	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
 	xtls "github.com/xtls/xray-core/transport/internet/tls"
 	"golang.org/x/net/http2"
 )
@@ -151,7 +159,7 @@ func TestProbeHTTP2DoesNotShareOrResetAppConnections(t *testing.T) {
 		t.Fatalf("probe 1 failed: %v", err)
 	}
 	client.cachedH2Mutex.Lock()
-	_, published := client.cachedH2Conns[dest]
+	_, published := client.cachedH2Conns[h2CacheKey{dest: dest}]
 	client.cachedH2Mutex.Unlock()
 	if published {
 		t.Fatal("probe published its connection into cachedH2Conns")
@@ -332,7 +340,7 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 	// 2b. Dropping/breaking the underlying cached connection causes connectHTTP2 to fail with a
 	// transport error, evicts the dead entry, and forces the next call to dial a fresh H2 conn.
 	clientA.cachedH2Mutex.Lock()
-	deadRaw := clientA.cachedH2Conns[dest].rawConn
+	deadRaw := clientA.cachedH2Conns[h2CacheKey{dest: dest}].rawConn
 	clientA.cachedH2Mutex.Unlock()
 	_ = deadRaw.Close()
 	// Either this call fails on the dead conn and evicts it (then the next call dials fresh), or
@@ -358,6 +366,117 @@ func TestHTTP2CacheIsolationEvictionAndPathChange(t *testing.T) {
 	defer connA4.Close()
 	if dialerA.dials.Load() != 3 {
 		t.Fatalf("expected SocketPathChanged to retire cached H2 conn (3 dials), got %d", dialerA.dials.Load())
+	}
+}
+
+// Elarni: G1 and G2 sharing one HTTP/2 proxy outbound handler must keep partitioned cached H2
+// carriers so owner-scoped idle/stalled health reaping of G1 never closes G2's live streams.
+func TestHTTP2OwnerIsolationOnOwnerScopedHealthReap(t *testing.T) {
+	dest, _ := startTestH2ProxyServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		_, _ = io.Copy(flushWriter{w}, r.Body)
+	})
+
+	instance, err := core.New(&core.Config{
+		App: []*serial.TypedMessage{
+			serial.ToTypedMessage(&app_policy.Config{}),
+			serial.ToTypedMessage(&proxyman.OutboundConfig{}),
+		},
+		Outbound: []*core.OutboundHandlerConfig{
+			{
+				Tag: "shared-h2",
+				SenderSettings: serial.ToTypedMessage(&proxyman.SenderConfig{
+					StreamSettings: &internet.StreamConfig{
+						ProtocolName: "tcp",
+						SecurityType: serial.GetMessageType(&xtls.Config{}),
+						SecuritySettings: []*serial.TypedMessage{
+							serial.ToTypedMessage(&xtls.Config{
+								AllowInsecure: true,
+								NextProtocol:  []string{"h2"},
+							}),
+						},
+					},
+				}),
+				ProxySettings: serial.ToTypedMessage(&ClientConfig{
+					Server: &protocol.ServerEndpoint{
+						Address: net.NewIPOrDomain(dest.Address),
+						Port:    uint32(dest.Port),
+					},
+				}),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = instance.Close() })
+	handler := instance.GetFeature(outbound.ManagerType()).(outbound.Manager).GetHandler("shared-h2").(*proxyman_outbound.Handler)
+	health := handler.Health()
+
+	client := &Client{server: protocol.NewServerSpec(dest, nil)}
+	t.Cleanup(func() { _ = client.Close() })
+
+	g1Owner := proxyman_outbound.PolicyGroupHealthOwner("elarni-policy-g1")
+	g2Owner := proxyman_outbound.PolicyGroupHealthOwner("elarni-policy-g2")
+	g1Ctx := routing.ContextWithFlowOwner(context.Background(), g1Owner)
+	g2Ctx := routing.ContextWithFlowOwner(context.Background(), g2Owner)
+
+	// G1 opens and finishes a stream, leaving its cached H2 carrier idle.
+	g1Conn, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1.test:443", nil, handler, nil, nil)
+	if err != nil {
+		t.Fatalf("G1 H2 CONNECT failed: %v", err)
+	}
+	if _, err := g1Conn.Write([]byte("g1ok")); err != nil {
+		t.Fatalf("G1 write failed: %v", err)
+	}
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(g1Conn, reply); err != nil || string(reply) != "g1ok" {
+		t.Fatalf("G1 echo = (%q, %v), want g1ok", reply, err)
+	}
+	_ = g1Conn.Close()
+
+	// G2 opens a long-lived echo stream through the exact same HTTP/2 proxy handler.
+	g2Conn, err := client.setUpHTTPTunnel(g2Ctx, dest, "g2.test:443", nil, handler, nil, nil)
+	if err != nil {
+		t.Fatalf("G2 H2 CONNECT failed: %v", err)
+	}
+	defer g2Conn.Close()
+	if _, err := g2Conn.Write([]byte("g2up")); err != nil {
+		t.Fatalf("G2 initial write failed: %v", err)
+	}
+	if _, err := io.ReadFull(g2Conn, reply); err != nil || string(reply) != "g2up" {
+		t.Fatalf("G2 initial echo = (%q, %v), want g2up", reply, err)
+	}
+
+	// Owner-scoped idle reap of G1 closes ONLY G1's cached H2 carrier; G2's live stream continues
+	// echoing cleanly without io: read/write on closed pipe.
+	if closed := health.CloseStalledOlderThanForOwner(g1Owner, time.Now().Add(time.Second), 0, true); closed != 1 {
+		t.Fatalf("CloseStalledOlderThanForOwner(G1) = %d, want 1", closed)
+	}
+	if _, err := g2Conn.Write([]byte("live")); err != nil {
+		t.Fatalf("G2 write failed after G1 reap: %v", err)
+	}
+	if _, err := io.ReadFull(g2Conn, reply); err != nil || string(reply) != "live" {
+		t.Fatalf("G2 echo after G1 reap = (%q, %v), want live", reply, err)
+	}
+
+	// G1 can cleanly dial a fresh H2 carrier after its old carrier was evicted.
+	if c, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1-retry.test:443", nil, handler, nil, nil); err == nil {
+		_ = c.Close()
+	}
+	g1Next, err := client.setUpHTTPTunnel(g1Ctx, dest, "g1-next.test:443", nil, handler, nil, nil)
+	if err != nil {
+		t.Fatalf("G1 reconnect after reap failed: %v", err)
+	}
+	defer g1Next.Close()
+	if _, err := g1Next.Write([]byte("next")); err != nil {
+		t.Fatalf("G1 reconnect write failed: %v", err)
+	}
+	if _, err := io.ReadFull(g1Next, reply); err != nil || string(reply) != "next" {
+		t.Fatalf("G1 reconnect echo = (%q, %v), want next", reply, err)
 	}
 }
 

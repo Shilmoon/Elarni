@@ -1072,6 +1072,14 @@ func reloadLinuxTunnel(running *linuxCommand, next linuxCommand) error {
 	if next.Network != running.Network || !sameSession(running.Request, next.Request, strip) {
 		return xray.ErrRestartNeeded
 	}
+	// Config-only VPN reload applies strictly to legacy (non-policy) sessions; policy sessions
+	// require manifest-paired ReloadRoutingWithPolicy and fail closed here until desktop policy IPC lands.
+	if xray.ActivePolicySession() != nil {
+		return xray.ErrPolicyManifestRequired
+	}
+	if marked, err := xray.HasPolicyMarker(next.Request.Config); err == nil && marked {
+		return xray.ErrPolicyManifestRequired
+	}
 	config, err := linuxTunnelConfig([]byte(next.Request.Config), running.Network, next.Request.RoutePolicy)
 	if err != nil {
 		return err

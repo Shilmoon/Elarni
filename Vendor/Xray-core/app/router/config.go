@@ -35,6 +35,14 @@ func (r *Rule) GetTag() (string, error) {
 	return r.Tag, nil
 }
 
+// BalancingTag returns the tag of the rule's balancer, or "" for a direct outbound rule (Elarni).
+func (r *Rule) BalancingTag() string {
+	if r.Balancer != nil {
+		return r.Balancer.tag
+	}
+	return ""
+}
+
 // Apply checks rule matching of current routing context.
 func (r *Rule) Apply(ctx routing.Context) bool {
 	return r.Condition.Apply(ctx) && (r.skip == nil || !r.skip(ctx))

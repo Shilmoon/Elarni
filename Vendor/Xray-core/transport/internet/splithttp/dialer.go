@@ -27,6 +27,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/net/cnc"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/common/signal/done"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/browser_dialer"
@@ -982,6 +983,9 @@ func preDial(ctx context.Context, conn XmuxConn) *done.Instance {
 const hedgeDelay = time.Second
 
 func hedgedDial(ctx context.Context, dial func(context.Context) (net.Conn, error)) (net.Conn, error) {
+	if session.IsProbe(ctx) || session.ProbeDialObserverFromContext(ctx) != nil {
+		return dial(ctx)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	type attempt struct {
 		conn net.Conn

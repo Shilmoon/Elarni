@@ -389,10 +389,11 @@ func TestUDPLiteralPeerBeforeFirstNameResolvesKeepsLiteralAddress(t *testing.T) 
 		t.Run(strategy.name, func(t *testing.T) {
 			stun, _ := reflector(t, "127.0.0.1")
 			relay, _ := reflector(t, "127.0.0.1")
+			relayAfter, _ := reflector(t, "127.0.0.1")
 			f := newFakeNameCoreWithStrategy(t, strategy.strategy, map[string]string{"stun.test": "127.0.0.1"})
 
 			// Hold flow dispatch until both datagrams have been submitted to HandlePacket,
-			// guaranteeing the literal peer is noted before FlowRoute.Resolve runs.
+			// guaranteeing the literal peer is submitted before FlowRoute.Resolve runs.
 			release := make(chan struct{})
 			origHandle := f.udp.handleConnection
 			f.udp.handleConnection = func(conn net.Conn, dst net.Destination) {
@@ -406,29 +407,32 @@ func TestUDPLiteralPeerBeforeFirstNameResolvesKeepsLiteralAddress(t *testing.T) 
 			f.udp.HandlePacket(src, relay, buf.FromBytes([]byte("relay")))
 			close(release)
 
-			seen := map[net.Destination]bool{}
-			ports := map[string]bool{}
+			seen := map[net.Destination]string{}
 			for range 2 {
 				select {
 				case r := <-f.replies:
-					seen[r.from] = true
 					_, port, err := stdnet.SplitHostPort(r.reported)
 					if err != nil {
 						t.Fatalf("unexpected reply %q from %v", r.reported, r.from)
 					}
-					ports[port] = true
+					seen[r.from] = port
 				case <-time.After(5 * time.Second):
 					t.Fatalf("timed out waiting for replies; got %v", seen)
 				}
 			}
-			if !seen[first] || !seen[relay] {
+			if seen[first] == "" || seen[relay] == "" {
 				t.Errorf("got replies from %v, want both %v and %v", seen, first, relay)
 			}
-			if len(ports) != 1 {
-				t.Errorf("servers saw ports %v, want one port", ports)
+			// Once FlowRoute.Resolve has published stun.test's authoritative IPv4 family, a
+			// compatible IPv4 literal peer on another port must share an existing flow's port
+			// without opening a new flow.
+			flowsBefore := len(f.started)
+			afterPort := f.ask(t, src, relayAfter)
+			if afterPort != seen[first] && afterPort != seen[relay] {
+				t.Errorf("post-resolution literal peer used port %s, want shared port %s or %s", afterPort, seen[first], seen[relay])
 			}
-			if n := len(f.started); n != 1 {
-				t.Errorf("%d flows started, want 1", n)
+			if len(f.started) != flowsBefore {
+				t.Errorf("post-resolution compatible literal peer opened an extra flow (%d -> %d)", flowsBefore, len(f.started))
 			}
 		})
 	}

@@ -86,12 +86,29 @@ type movingRules interface {
 	SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool
 }
 
+type routeRules interface {
+	RouteGeneration() uint64
+	InUseRoute(ctx context.Context) (context.Context, uint64)
+}
+
+type fakeDNSRules interface {
+	FakeDNSDomain(ctx context.Context, address net.Address) (string, bool)
+}
+
 // Moves is the number of the tunnel's last move, 0 for a dispatcher that tells of none.
 func (s *Server) Moves() uint64 {
 	if rules, ok := s.dispatcher.(movingRules); ok {
 		return rules.Moves()
 	}
 	return 0
+}
+
+// RouteGeneration is the router's F5 routeGeneration, falling back to Moves when unavailable.
+func (s *Server) RouteGeneration() uint64 {
+	if rules, ok := s.dispatcher.(routeRules); ok {
+		return rules.RouteGeneration()
+	}
+	return s.Moves()
 }
 
 // InUse returns ctx with what a flow that entered now would be routed by, and that move's number.
@@ -102,6 +119,14 @@ func (s *Server) InUse(ctx context.Context) (context.Context, uint64) {
 	return ctx, 0
 }
 
+// InUseRoute returns ctx repinned to the current routing snapshot and its F5 routeGeneration.
+func (s *Server) InUseRoute(ctx context.Context) (context.Context, uint64) {
+	if rules, ok := s.dispatcher.(routeRules); ok {
+		return rules.InUseRoute(ctx)
+	}
+	return s.InUse(ctx)
+}
+
 // SharesOutbound reports whether the rules ctx is pinned to send target to the outbound the
 // connection kept in flow ended at. A dispatcher that tells of no move is not asked: its
 // connections take what comes.
@@ -110,6 +135,14 @@ func (s *Server) SharesOutbound(ctx context.Context, flow *routing_session.FlowR
 		return rules.SharesOutbound(ctx, flow, original, target)
 	}
 	return true
+}
+
+// FakeDNSDomain forwards FakeDNS pool lookup to the underlying dispatcher when supported.
+func (s *Server) FakeDNSDomain(ctx context.Context, address net.Address) (string, bool) {
+	if rules, ok := s.dispatcher.(fakeDNSRules); ok {
+		return rules.FakeDNSDomain(ctx, address)
+	}
+	return "", false
 }
 
 // Start implements common.Runnable.

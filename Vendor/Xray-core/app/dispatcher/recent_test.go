@@ -2,14 +2,21 @@ package dispatcher
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common"
+	c "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
+	"github.com/xtls/xray-core/transport/pipe"
 )
 
 type recentHandler struct {
@@ -142,5 +149,85 @@ func TestRecentConnectionsKeepTheNewest(t *testing.T) {
 	}
 	if len(recent.reentered) != recentCapacity-2 {
 		t.Fatalf("%d wait to be routed again", len(recent.reentered))
+	}
+}
+
+// Policy ownership is recorded immutably at dispatch time (including across loopback re-entry),
+// internal balancer tags never serialize to JSON, and probe traffic is strictly excluded from
+// recent connection history.
+func TestRecentConnectionsCapturePolicyOwnershipAndExcludeProbes(t *testing.T) {
+	f := newOpenFixture(t)
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+	f.handlers.handlers["elarni-policy-client-a"] = recentHandler{"elarni-policy-client-a", nil}
+	f.handlers.handlers["elarni-policy-client-b"] = recentHandler{"elarni-policy-client-b", nil}
+	f.handlers.handlers["elarni-policy-block"] = recentHandler{"elarni-policy-block", &serial.TypedMessage{Type: "xray.proxy.blackhole.Config"}}
+	cfg := &router.Config{
+		BalancingRule: []*router.BalancingRule{
+			{Tag: "elarni-policy-g1-secret", OutboundSelector: []string{"none"}},
+			{Tag: "elarni-policy-g2-blocked", OutboundSelector: []string{"none"}},
+		},
+		Rule: []*router.RoutingRule{
+			fromPort("elarni-per-app-listed-0", 52001, "elarni-apps-0"),
+			fromPortBalancer("r-g1-reentry", 52001, "elarni-policy-g1-secret"),
+			fromPortBalancer("r-g2-blocked", 52002, "elarni-policy-g2-blocked"),
+		},
+	}
+	common.Must(f.router.ReloadRules(cfg, false))
+	common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 42,
+		BlockTag: "elarni-policy-block",
+		Groups: []router.PolicyGroupConfig{
+			{Balancer: "elarni-policy-g1-secret", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
+			{Balancer: "elarni-policy-g2-blocked", Member: "", Members: []string{"elarni-policy-client-a"}},
+		},
+	}))
+
+	dispatchOne := func(port net.Port, probe bool) {
+		ctx := c.ContextWithID(context.Background(), session.NewID())
+		ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, port)})
+		if probe {
+			ctx = session.ContextWithProbe(ctx)
+		}
+		uR, uW := pipe.New(pipe.WithoutSizeLimit())
+		dR, dW := pipe.New(pipe.WithoutSizeLimit())
+		common.Interrupt(uW)
+		common.Interrupt(dR)
+		common.Must(f.d.DispatchLink(ctx, openTarget, &transport.Link{Reader: uR, Writer: dW}))
+	}
+
+	// Flow 1: loopback re-entry into G1 (gen 1 -> client-a), then switch G1 -> client-b (gen 2),
+	// then Flow 2 (G1 gen 2), Flow 3 (blocked G2), and a probe (must be excluded).
+	dispatchOne(52001, false)
+	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1-secret", "elarni-policy-client-b"))
+	dispatchOne(52001, false)
+	dispatchOne(52002, false)
+	dispatchOne(52001, true) // probe: excluded!
+
+	_, _, entries := f.d.RecentConnections(0)
+	if len(entries) != 3 {
+		t.Fatalf("got %d recent entries, want 3 (probe excluded): %+v", len(entries), entries)
+	}
+	first, second, blocked := entries[0], entries[1], entries[2]
+	if first.Outbound != "elarni-policy-client-a" || first.PolicyGroup != "elarni-policy-g1-secret" ||
+		first.PolicyGroupGeneration != 1 || first.PolicyRevision != 42 || first.PolicyRuleTag != "r-g1-reentry" ||
+		first.FlowRole != routing.FlowOwnerPolicyGroup || len(first.Rules) != 2 ||
+		first.Rules[0] != "elarni-per-app-listed-0" || first.Rules[1] != "r-g1-reentry" {
+		t.Fatalf("first entry lost immutable dispatch ownership: %+v", first)
+	}
+	if second.Outbound != "elarni-policy-client-b" || second.PolicyGroupGeneration != 2 || second.PolicyRevision != 42 ||
+		second.PolicyRouteGeneration <= first.PolicyRouteGeneration {
+		t.Fatalf("second entry unexpected: %+v", second)
+	}
+	if blocked.Outbound != "elarni-policy-block" || blocked.Kind != "block" ||
+		blocked.PolicyGroup != "elarni-policy-g2-blocked" || blocked.PolicyGroupGeneration != 1 || blocked.PolicyRevision != 42 {
+		t.Fatalf("blocked entry unexpected: %+v", blocked)
+	}
+
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "elarni-policy-g1-secret") || strings.Contains(string(raw), "elarni-policy-g2-blocked") {
+		t.Fatalf("RecentConnection JSON leaked internal PolicyGroup balancer tag: %s", raw)
 	}
 }

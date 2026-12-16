@@ -73,7 +73,7 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
 	// Connection to the outbound server.
 	var conn stat.Connection
 
-	if err := retry.ExponentialBackoff(5, 100).On(func() error {
+	if err := retry.ExponentialBackoff(5, 100).OnContext(ctx, func() error {
 		rawConn, err := dialer.Dial(ctx, dest)
 		if err != nil {
 			return err

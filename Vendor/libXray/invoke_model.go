@@ -47,6 +47,12 @@ const (
 	LibXrayMethodMoveOpenedConnections       LibXrayMethod = "moveOpenedConnections"
 	LibXrayMethodSocketPathChanged           LibXrayMethod = "socketPathChanged"
 	LibXrayMethodReadFailover                LibXrayMethod = "readFailover"
+	LibXrayMethodPolicyCapabilities          LibXrayMethod = "policyCapabilities"
+	LibXrayMethodReadPolicyGroups            LibXrayMethod = "readPolicyGroups"
+	LibXrayMethodSelectPolicyMember          LibXrayMethod = "selectPolicyMember"
+	LibXrayMethodReloadRoutingWithPolicy     LibXrayMethod = "reloadRoutingWithPolicy"
+	LibXrayMethodReserveProbeStart           LibXrayMethod = "reserveProbeStart"
+	LibXrayMethodReleaseProbeStart           LibXrayMethod = "releaseProbeStart"
 )
 
 type LibXrayInvokeRequest struct {
@@ -169,6 +175,24 @@ type RunXrayFromJSONRequest struct {
 	ConfigJSON string `json:"configJSON,omitempty"`
 	// The servers the core changes between by itself (xray/failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+	// PolicyManifest is the trusted compiled policy manifest to validate and install
+	// strictly before opening listeners (xray/policy.go). Omit when no policy is active.
+	PolicyManifest json.RawMessage `json:"policyManifest,omitempty"`
+	// PolicyFallback configures probe targets and optional 96,000-byte transfer URLs for
+	// installed PolicyStrategyFallback groups (xray/policy_fallback.go).
+	PolicyFallback *xray.PolicyFallbackSpec `json:"policyFallback,omitempty"`
+	// PolicyLatency configures probe targets and optional 96,000-byte transfer URLs for
+	// installed PolicyStrategyURLTest groups (xray/policy_latency.go).
+	PolicyLatency *xray.PolicyLatencySpec `json:"policyLatency,omitempty"`
+}
+
+// ReloadRoutingWithPolicyRequest carries a compiled config, its paired PolicyManifest, and the
+// expected active policy session and revision for an atomic live routing reload.
+type ReloadRoutingWithPolicyRequest struct {
+	ConfigJSON       string          `json:"configJSON"`
+	PolicyManifest   json.RawMessage `json:"policyManifest"`
+	Session          string          `json:"session"`
+	ExpectedRevision uint64          `json:"expectedRevision"`
 }
 
 // ReadFailoverResponse is the selector of the running core; Running is false without one.

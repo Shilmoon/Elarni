@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	go_errors "errors"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -49,9 +50,13 @@ func init() {
 				// Elarni: a router that holds the rules of several tunnels tells which is in use
 				// for each query, and the tunnel of any of them may ask for the IPv6 check
 				// (rule_sets.go).
+				h.router = router
+				h.handlers = handlers
 				h.pinner, _ = router.(routing.Pinner)
 				h.newIPv6 = func() *ipv6Check {
-					return newIPv6Check(dialThrough(instance), routeThrough(router, handlers), ownRouteThrough(router, handlers, net.FindProcess), publicIPv6Services())
+					c := newIPv6Check(dialThrough(instance), routeThrough(router, handlers), ownRouteThrough(router, handlers, net.FindProcess), publicIPv6Services())
+					c.routePinned = routePinnedThrough(router, handlers)
+					return c
 				}
 				if config.(*Config).CheckIpv6 {
 					h.ipv6 = h.newIPv6()
@@ -107,13 +112,37 @@ type Handler struct {
 	// Elarni: the router, where it holds the rules of several tunnels, and what the tunnels of
 	// the other rule sets set for this outbound, by the set's name (rule_sets.go). The IPv6 check
 	// is made for a set that asks for it also when the tunnel's own settings do not.
+	router       routing.Router
+	handlers     outbound.Manager
 	pinner       routing.Pinner
 	setsMu       sync.Mutex
 	sets         map[string]*settings
 	newIPv6      func() *ipv6Check
 	ownSkipsIPv6 bool
-	// the last move a query's AAAA answer was checked under
+	// the last move a default/Recovery query's AAAA answer was checked under
 	checkedMove atomic.Uint64
+	// optional upper bound on active per-link forwarded/scoped upstreams (0 uses safe default)
+	maxUpstreams int
+}
+
+// SetMaxUpstreams bounds active per-link forwarded and scoped DNS upstreams (0 restores defaults).
+func (h *Handler) SetMaxUpstreams(limit int) {
+	h.setsMu.Lock()
+	h.maxUpstreams = limit
+	h.setsMu.Unlock()
+}
+
+func (h *Handler) upstreamLimit(scoped bool, hasPolicies bool) int {
+	h.setsMu.Lock()
+	limit := h.maxUpstreams
+	h.setsMu.Unlock()
+	if limit > 0 {
+		return limit
+	}
+	if scoped && !hasPolicies {
+		return maxScopedUpstreams
+	}
+	return defaultMaxUpstreams
 }
 
 func (h *Handler) Init(config *Config, dnsClient dns.Client, policyManager policy.Manager) error {
@@ -263,15 +292,28 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	// Elarni: the connections to the resolvers queries are sent on to, one for each state of the
-	// tunnel such a query came under (rule_sets.go).
-	ended := make(chan error, 1)
-	sent := &upstreams{target: ob.Target, dialer: d, ended: func(err error) {
-		select {
-		case ended <- err:
-		default:
+	hasPolicies := false
+	if pp, ok := h.pinner.(routing.PolicyPinner); ok {
+		if snap := pp.Snapshot(); snap != nil && snap.HasPolicies() {
+			hasPolicies = true
 		}
-	}}
+	} else if snap := routing.PolicyPinnedFromContext(flow); snap != nil && snap.HasPolicies() {
+		hasPolicies = true
+	}
+	// Elarni: the connections to the resolvers queries are sent on to, keyed by compact F5
+	// routing.DNSContextKey (rule_sets.go).
+	ended := make(chan error, 1)
+	sent := &upstreams{
+		target: ob.Target,
+		dialer: d,
+		limit:  h.upstreamLimit(false, hasPolicies),
+		ended: func(err error) {
+			select {
+			case ended <- err:
+			default:
+			}
+		},
+	}
 	terminate := func() {
 		cancel()
 		sent.close()
@@ -285,21 +327,37 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 
 	// Elarni: a query for a name that the DNS client's domain rules give a server other than dest
 	// goes to that server, over an upstream of its own that the link makes on first use.
-	scoped := &scopedUpstreams{}
+	scoped := &scopedUpstreams{limit: h.upstreamLimit(true, hasPolicies)}
 	defer scoped.closeAll()
 	// A dial through a dialer proxy is dispatched on a goroutine of its own, which writes its detour
-	// into the context's access message and appends to the context's outbounds. A scoped dial may run
-	// beside the default upstream's, so it gets its own copy of the message as it is here, before any
-	// dial, and outbounds that an append copies.
+	// into the context's access message and appends to the context's outbounds. Concurrent F5
+	// owner dials may run beside each other, so each gets its own copy of the message, clipped
+	// outbounds, compact F5 DNSContextKey, FlowOwner, and pinned egress when applicable.
 	var accessMessage *log.AccessMessage
 	if message := log.AccessMessageFromContext(ctx); message != nil {
 		snapshot := *message
 		accessMessage = &snapshot
 	}
-	scopedDialContext := func(now context.Context) context.Context {
+	dialContext := func(now context.Context, key routing.DNSContextKey) context.Context {
 		dialCtx := ctx
 		if pinned := routing.PinnedFromContext(now); pinned != nil {
 			dialCtx = routing.ContextWithPinned(dialCtx, pinned)
+		}
+		if !key.IsZero() {
+			dialCtx = routing.ContextWithDNSContext(dialCtx, key)
+		}
+		if !key.Owner.IsZero() {
+			dialCtx = routing.ContextWithFlowOwner(dialCtx, key.Owner)
+		}
+		if (key.PinEgress() || routing.DNSEgressPinnedFromContext(now)) && key.Member != "" {
+			if orig := session.ContentFromContext(dialCtx); orig != nil {
+				copied := *orig
+				copied.Attributes = maps.Clone(orig.Attributes)
+				dialCtx = session.ContextWithContent(dialCtx, &copied)
+			} else {
+				dialCtx = session.ContextWithContent(dialCtx, &session.Content{})
+			}
+			dialCtx = session.SetForcedOutboundTagToContext(dialCtx, key.Member)
 		}
 		if accessMessage != nil {
 			own := *accessMessage
@@ -373,17 +431,18 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 		}
 	}
-	// scopedFor returns the upstream for a query for domain, its server, and whether domain matched
-	// a scoped resolver distinct from the default upstream. When matched is true, the caller must
-	// never fall back to the default upstream even if the scoped pool has closed.
-	scopedFor := func(now context.Context, set *settings, domain string) (net.Destination, *scopedUpstream, bool) {
+	// scopedFor returns the upstream for a query for domain, its server, whether domain matched
+	// a scoped resolver distinct from the default upstream, and any admission error. When matched
+	// is true, the caller must never fall back to the default upstream even if the scoped pool is
+	// exhausted or closed.
+	scopedFor := func(now context.Context, set *settings, domain string, dnsKey routing.DNSContextKey) (net.Destination, *scopedUpstream, bool, error) {
 		lookup, ok := h.resolver(now).(dns.ServerLookup)
 		if !ok {
-			return net.Destination{}, nil, false
+			return net.Destination{}, nil, false, nil
 		}
 		server, ok := lookup.ServerFor(domain)
 		if !ok {
-			return net.Destination{}, nil, false
+			return net.Destination{}, nil, false, nil
 		}
 		if server.Network == net.Network_Unknown {
 			server.Network = srcNetwork
@@ -399,38 +458,51 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			dest.Port = set.rewriteServer.Port
 		}
 		if server == dest {
-			return net.Destination{}, nil, false
+			return net.Destination{}, nil, false, nil
 		}
-		key := scopedKey{pinned: routing.PinnedFromContext(now), server: server}
-		u, made := scoped.get(key, func() *scopedUpstream {
+		key := scopedKey{pinned: dnsKey, server: server}
+		u, made, err := scoped.getWithError(key, recoverySequenceFromContext(now), func() *scopedUpstream {
+			dialCtx, dialCancel := context.WithCancel(dialContext(now, dnsKey))
 			upstream := &scopedUpstream{
 				conn: &outboundConn{
 					dialer: func() (stat.Connection, error) {
-						return d.Dial(scopedDialContext(now), server)
+						return d.Dial(dialCtx, server)
 					},
 					connReady: make(chan struct{}, 1),
 				},
-				send: make(chan scopedQuery, scopedSendQueueSize),
+				cancel: dialCancel,
+				send:   make(chan scopedQuery, scopedSendQueueSize),
 			}
 			upstream.reader, upstream.writer = upstreamMessages(upstream.conn, server.Network)
 			return upstream
 		})
+		if err != nil {
+			return server, nil, true, err
+		}
 		if made {
 			errors.LogInfo(ctx, "handling DNS traffic for ", domain, " to ", server)
 			go sendLoop(key, u)
 			go pump(key, u)
 		}
-		return server, u, true
+		return server, u, true, nil
 	}
 
 	// forward sends b, a query for domain that the rules let through, on to its resolver: the
 	// scoped one its domain rules name, or the default upstream. forwardMu keeps the request loop
 	// and a query System DNS did not answer (systemOrForward) from writing to one at once.
 	var forwardMu sync.Mutex
-	forward := func(now context.Context, set *settings, b *buf.Buffer, domain string, id uint16, ednsSize uint16) error {
+	forward := func(now context.Context, set *settings, b *buf.Buffer, qType dnsmessage.Type, domain string, id uint16, ednsSize uint16) error {
 		forwardMu.Lock()
 		defer forwardMu.Unlock()
-		if server, upstream, matched := scopedFor(now, set, domain); matched {
+		dnsKey, _ := h.dnsContextFor(now, inboundTag, domain)
+		if server, upstream, matched, err := scopedFor(now, set, domain, dnsKey); matched {
+			if err != nil {
+				b.Release()
+				if go_errors.Is(err, dns.ErrContextLimitExceeded) || go_errors.Is(err, dns.ErrStaleContext) {
+					return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+				}
+				return nil
+			}
 			if upstream == nil {
 				b.Release()
 				return nil
@@ -441,26 +513,42 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 			q := scopedQuery{msg: b, domain: domain, id: id, limit: limit}
 			if !upstream.enqueue(q) {
-				if server, upstream, matched = scopedFor(now, set, domain); matched && upstream != nil {
+				if server, upstream, matched, err = scopedFor(now, set, domain, dnsKey); matched && err == nil && upstream != nil {
 					if !upstream.enqueue(q) {
 						b.Release()
 					}
 				} else {
 					b.Release()
+					if go_errors.Is(err, dns.ErrContextLimitExceeded) || go_errors.Is(err, dns.ErrStaleContext) {
+						return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+					}
 				}
 			}
 			return nil
 		}
-		up, err := sent.of(now, set)
-		if err == nil {
-			err = up.writer.WriteMessage(b)
+		up, err := sent.of(now, dnsKey, set, dialContext)
+		if err != nil {
+			b.Release()
+			if go_errors.Is(err, dns.ErrContextLimitExceeded) || go_errors.Is(err, dns.ErrStaleContext) {
+				return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+			}
+			return err
 		}
-		return err
+		up.noteQuery(id)
+		if err := up.writer.WriteMessage(b); err != nil {
+			up.doneQuery(id)
+			if dnsKey.PinEgress() || hasPolicies {
+				sent.drop(up)
+				return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+			}
+			return err
+		}
+		return nil
 	}
 	// systemOrForward asks System DNS b, a query for a name listed for it, off the request loop
 	// (Elarni: app/dns/system.go). A usable answer is the reply; without one the query goes on
 	// as it would have without the step, with its own question and ID.
-	systemOrForward := func(lookup dns.SystemLookup, now context.Context, set *settings, b *buf.Buffer, domain string, id uint16, ednsSize uint16) {
+	systemOrForward := func(lookup dns.SystemLookup, now context.Context, set *settings, b *buf.Buffer, qType dnsmessage.Type, domain string, id uint16, ednsSize uint16) {
 		if reply, ok := lookup.SystemExchange(ctx, domain, b.Bytes()); ok {
 			b.Release()
 			timer.Update()
@@ -473,7 +561,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			b.Release()
 			return
 		}
-		if err := forward(now, set, b, domain, id, ednsSize); err != nil {
+		if err := forward(now, set, b, qType, domain, id, ednsSize); err != nil {
 			errors.LogInfoInner(ctx, err, "failed to forward a DNS query for ", domain)
 		}
 	}
@@ -492,10 +580,16 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			timer.Update()
 
 			if h.isOwnLink(ctx) {
-				// A query of the core's own DNS that the rules sent here: on, by its own rule set.
-				up, err := sent.of(flow, h.settingsOf(flow))
+				// A query of the core's own DNS that the rules sent here: on, by its own F5 context.
+				ownKey, _ := h.dnsContextFor(flow, inboundTag, "")
+				up, err := sent.of(flow, ownKey, h.settingsOf(flow), dialContext)
 				if err == nil {
+					if b.Len() >= 2 {
+						up.noteQuery(binary.BigEndian.Uint16(b.Bytes()[:2]))
+					}
 					err = up.writer.WriteMessage(b)
+				} else {
+					b.Release()
 				}
 				if err != nil {
 					return err
@@ -548,10 +642,10 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 				}
 			case RuleAction_Direct:
 				if lookup, ok := h.resolver(now).(dns.SystemLookup); ok && lookup.UsesSystemDNS(domain) && singleSystemQuestion(b.Bytes()) {
-					go systemOrForward(lookup, now, set, b, domain, id, ednsSize)
+					go systemOrForward(lookup, now, set, b, qType, domain, id, ednsSize)
 					continue
 				}
-				if err := forward(now, set, b, domain, id, ednsSize); err != nil {
+				if err := forward(now, set, b, qType, domain, id, ednsSize); err != nil {
 					return err
 				}
 			default:
@@ -642,23 +736,35 @@ func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsm
 
 	lookup := func() {
 		client, set := h.resolver(now), h.settingsOf(now)
+		dnsKey, useCtx := h.dnsContextFor(now, inboundTag, domain)
+		runLookup := func(opt dns.IPOption) ([]net.IP, uint32, error) {
+			if useCtx {
+				if cc, ok := client.(dns.ContextClient); ok {
+					qctx := routing.ContextWithDNSContext(now, dnsKey)
+					if !dnsKey.Owner.IsZero() {
+						qctx = routing.ContextWithFlowOwner(qctx, dnsKey.Owner)
+					}
+					return cc.LookupIPContext(qctx, domain, opt)
+				}
+			}
+			return client.LookupIP(domain, opt)
+		}
 		switch qType {
 		case dnsmessage.TypeA:
-			ips, ttl, err = client.LookupIP(domain, dns.IPOption{
+			ips, ttl, err = runLookup(dns.IPOption{
 				IPv4Enable: true,
 				IPv6Enable: false,
 				FakeEnable: true,
 			})
 		case dnsmessage.TypeAAAA:
-			ips, ttl, err = client.LookupIP(domain, dns.IPOption{
+			ips, ttl, err = runLookup(dns.IPOption{
 				IPv4Enable: false,
 				IPv6Enable: true,
 				FakeEnable: true,
 			})
 			// The static hosts are what the user or the provider set on purpose: they stay as written.
 			if set.checkIPv6 && !fromHosts(client, domain) {
-				h.checkedUnder(now)
-				ips = h.ipv6.reachable(inboundTag, domain, ips, asker)
+				ips = h.checkIPv6(now, inboundTag, domain, ips, asker, dnsKey)
 			}
 		}
 	}
@@ -671,8 +777,9 @@ func (h *Handler) answerIPQuery(flow, now context.Context, id uint16, qType dnsm
 	// Elarni: a lookup fails while the server in use is failing, seconds before the failover moves the
 	// traffic. Its SERVFAIL would be the last word on the name for as long as the asker keeps a failed
 	// answer, about a minute on macOS, after everything else works again: once the traffic moved, the
-	// lookup is made once more, through the server that works.
-	if failed() && RetryFailedLookup(asked) {
+	// lookup is made once more, through the server that works. Admission/stale failures fail closed
+	// immediately without waiting for global Recovery failover.
+	if failed() && !go_errors.Is(err, dns.ErrContextLimitExceeded) && !go_errors.Is(err, dns.ErrStaleContext) && RetryFailedLookup(asked) {
 		// The move may have been to a server with another DNS: the lookup made again is a new one,
 		// by what is in use now.
 		now = h.fresh(flow)
@@ -862,10 +969,11 @@ type scopedUpstream struct {
 	conn        *outboundConn
 	reader      dns_proto.MessageReader
 	writer      dns_proto.MessageWriter
+	cancel      context.CancelFunc
 	mu          sync.Mutex
 	closed      bool
 	retired     bool
-	retireTimer *time.Timer
+	retireTimer *retireTimerHandle
 	onClose     func()
 	send        chan scopedQuery
 	limits      map[uint16]int
@@ -967,7 +1075,7 @@ func (u *scopedUpstream) retire(grace time.Duration) {
 		return
 	}
 	if u.retireTimer == nil {
-		u.retireTimer = time.AfterFunc(grace, u.close)
+		u.retireTimer = newRetireTimer(grace, u.close)
 	}
 	u.mu.Unlock()
 }
@@ -980,16 +1088,19 @@ func (u *scopedUpstream) close() {
 	}
 	u.closed = true
 	u.retired = true
-	if u.retireTimer != nil {
-		u.retireTimer.Stop()
-		u.retireTimer = nil
-	}
+	retireTimer := u.retireTimer
+	u.retireTimer = nil
 	onClose := u.onClose
 	u.onClose = nil
 	u.pending = nil
 	u.limits = nil
+	cancel := u.cancel
 	close(u.send)
 	u.mu.Unlock()
+	retireTimer.cancel()
+	if cancel != nil {
+		cancel()
+	}
 	u.conn.Close()
 	if onClose != nil {
 		onClose()
@@ -1037,19 +1148,32 @@ type scopedKey struct {
 	server net.Destination
 }
 
-// scopedUpstreams are the scoped upstreams of a link keyed by routing pin and server: its request
-// loop adds them, and the answer pump of each drops it when it ends.
+// scopedUpstreams are the scoped upstreams of a link keyed by compact F5 DNSContextKey and
+// server: its request loop adds them, and the answer pump of each drops it when it ends.
 type scopedUpstreams struct {
-	access   sync.Mutex
-	byServer map[scopedKey]*scopedUpstream
-	order    []scopedKey
-	retired  map[*scopedUpstream]struct{}
-	closed   bool
+	limit         int
+	access        sync.Mutex
+	byServer      map[scopedKey]*scopedUpstream
+	order         []scopedKey
+	retired       map[*scopedUpstream]struct{}
+	retiredOrder  []*scopedUpstream
+	hasRuleSet    bool
+	latestRuleSet string
+	latestRecSeq  uint64
+	closed        bool
+}
+
+func (s *scopedUpstreams) effectiveLimitLocked() int {
+	if s.limit > 0 {
+		return s.limit
+	}
+	return maxScopedUpstreams
 }
 
 func (s *scopedUpstreams) forgetRetired(u *scopedUpstream) {
 	s.access.Lock()
 	delete(s.retired, u)
+	s.retiredOrder = slices.DeleteFunc(s.retiredOrder, func(other *scopedUpstream) bool { return other == u })
 	s.access.Unlock()
 }
 
@@ -1071,6 +1195,33 @@ func (s *scopedUpstreams) removeOrderLocked(key scopedKey) {
 			return
 		}
 	}
+}
+
+func (s *scopedUpstreams) retireKeyLocked(victimKey scopedKey, toRetire *[]*scopedUpstream) {
+	evicted := s.byServer[victimKey]
+	delete(s.byServer, victimKey)
+	s.removeOrderLocked(victimKey)
+	if evicted != nil {
+		if s.retired == nil {
+			s.retired = map[*scopedUpstream]struct{}{}
+		}
+		if _, already := s.retired[evicted]; !already {
+			s.retired[evicted] = struct{}{}
+			s.retiredOrder = append(s.retiredOrder, evicted)
+		}
+		*toRetire = append(*toRetire, evicted)
+	}
+}
+
+func (s *scopedUpstreams) trimRetiringLocked() []*scopedUpstream {
+	var forceClose []*scopedUpstream
+	for len(s.retiredOrder) > maxRetiringUpstreams {
+		victim := s.retiredOrder[0]
+		s.retiredOrder = s.retiredOrder[1:]
+		delete(s.retired, victim)
+		forceClose = append(forceClose, victim)
+	}
+	return forceClose
 }
 
 // pickEvictionVictimLocked chooses the best scoped upstream to evict from s.order (LRU order):
@@ -1102,35 +1253,112 @@ func (s *scopedUpstreams) pickEvictionVictimLocked(currentPin any) int {
 	return 0
 }
 
-// get returns the upstream for key, made with create when there is none yet; if the pool is at
-// maxScopedUpstreams, it retires an older entry (preferring stale-pin and idle entries) so
-// active in-flight answers can finish draining instead of being dropped. Returns nil only when
-// the link has ended.
+// pickSameOwnerVictimLocked chooses an eviction victim belonging to ownerSlot alone (preferring
+// idle entries first), returning -1 when all active entries belong to other distinct owners.
+func (s *scopedUpstreams) pickSameOwnerVictimLocked(ownerSlot routing.DNSOwnerSlot) int {
+	busySameOwner := -1
+	for i, k := range s.order {
+		ctxKey, ok := k.pinned.(routing.DNSContextKey)
+		if !ok || upstreamSlotOf(ctxKey) != ownerSlot {
+			continue
+		}
+		u := s.byServer[k]
+		if u == nil || u.idle() {
+			return i
+		}
+		if busySameOwner < 0 {
+			busySameOwner = i
+		}
+	}
+	return busySameOwner
+}
+
+// get returns the upstream for key, made with create when there is none yet.
 func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *scopedUpstream, made bool) {
+	u, made, _ = s.getWithError(key, 0, create)
+	return u, made
+}
+
+// getWithError returns the upstream for key, superseding prior generations in the same F5 owner
+// slot (including departed rule-set views) and failing closed with dns.ErrContextLimitExceeded
+// when the pool is full of other distinct active owners in the current rule set.
+func (s *scopedUpstreams) getWithError(key scopedKey, recSeq uint64, create func() *scopedUpstream) (u *scopedUpstream, made bool, err error) {
 	s.access.Lock()
 	if s.closed {
 		s.access.Unlock()
-		return nil, false
+		return nil, false, nil
 	}
-	if existing := s.byServer[key]; existing != nil {
-		s.touchLocked(key)
-		s.access.Unlock()
-		return existing, false
-	}
-	var evicted *scopedUpstream
-	if len(s.byServer) >= maxScopedUpstreams && len(s.order) > 0 {
-		victimIdx := s.pickEvictionVictimLocked(key.pinned)
-		victimKey := s.order[victimIdx]
-		s.order = append(s.order[:victimIdx], s.order[victimIdx+1:]...)
-		evicted = s.byServer[victimKey]
-		delete(s.byServer, victimKey)
-		if evicted != nil {
-			if s.retired == nil {
-				s.retired = map[*scopedUpstream]struct{}{}
-			}
-			s.retired[evicted] = struct{}{}
+	if incomingCtx, isF5 := key.pinned.(routing.DNSContextKey); isF5 {
+		if s.hasRuleSet && recSeq < s.latestRecSeq && incomingCtx.RuleSet != s.latestRuleSet {
+			s.access.Unlock()
+			return nil, false, dns.ErrStaleContext
 		}
 	}
+	if existing := s.byServer[key]; existing != nil {
+		if incomingCtx, isF5 := key.pinned.(routing.DNSContextKey); isF5 {
+			if !s.hasRuleSet || recSeq > s.latestRecSeq {
+				s.hasRuleSet = true
+				s.latestRuleSet = incomingCtx.RuleSet
+				s.latestRecSeq = recSeq
+			}
+		}
+		s.touchLocked(key)
+		s.access.Unlock()
+		return existing, false, nil
+	}
+
+	limit := s.effectiveLimitLocked()
+	var toRetire []*scopedUpstream
+
+	if incomingCtx, isF5 := key.pinned.(routing.DNSContextKey); isF5 {
+		slot := upstreamSlotOf(incomingCtx)
+		// Check staleness before retiring anything so a stale request never mutates active state.
+		for existingKey := range s.byServer {
+			existingCtx, ok := existingKey.pinned.(routing.DNSContextKey)
+			if ok && upstreamSlotOf(existingCtx) == slot && isStaleDNSContextKey(incomingCtx, existingCtx) {
+				s.access.Unlock()
+				return nil, false, dns.ErrStaleContext
+			}
+		}
+		ruleSetChanged := s.hasRuleSet && recSeq > s.latestRecSeq && incomingCtx.RuleSet != s.latestRuleSet
+		for existingKey := range s.byServer {
+			existingCtx, ok := existingKey.pinned.(routing.DNSContextKey)
+			if !ok {
+				continue
+			}
+			if existingCtx.NetworkGeneration < incomingCtx.NetworkGeneration || (ruleSetChanged && existingCtx.RuleSet != incomingCtx.RuleSet) {
+				s.retireKeyLocked(existingKey, &toRetire)
+				continue
+			}
+			if upstreamSlotOf(existingCtx) == slot && existingCtx != incomingCtx {
+				s.retireKeyLocked(existingKey, &toRetire)
+			}
+		}
+		if !s.hasRuleSet || recSeq > s.latestRecSeq {
+			s.hasRuleSet = true
+			s.latestRuleSet = incomingCtx.RuleSet
+			s.latestRecSeq = recSeq
+		}
+		if len(s.byServer) >= limit && len(s.order) > 0 {
+			victimIdx := s.pickSameOwnerVictimLocked(slot)
+			if victimIdx < 0 {
+				forceClose := s.trimRetiringLocked()
+				s.access.Unlock()
+				for _, old := range forceClose {
+					old.close()
+				}
+				for _, evicted := range toRetire {
+					evicted.retire(scopedRetireTimeout)
+				}
+				return nil, false, dns.ErrContextLimitExceeded
+			}
+			s.retireKeyLocked(s.order[victimIdx], &toRetire)
+		}
+	} else if len(s.byServer) >= limit && len(s.order) > 0 {
+		victimIdx := s.pickEvictionVictimLocked(key.pinned)
+		s.retireKeyLocked(s.order[victimIdx], &toRetire)
+	}
+
 	if s.byServer == nil {
 		s.byServer = map[scopedKey]*scopedUpstream{}
 	}
@@ -1138,11 +1366,15 @@ func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *
 	u.onClose = func() { s.forgetRetired(u) }
 	s.byServer[key] = u
 	s.order = append(s.order, key)
+	forceClose := s.trimRetiringLocked()
 	s.access.Unlock()
-	if evicted != nil {
+	for _, old := range forceClose {
+		old.close()
+	}
+	for _, evicted := range toRetire {
 		evicted.retire(scopedRetireTimeout)
 	}
-	return u, true
+	return u, true, nil
 }
 
 // drop removes u, the upstream for key, unless another has taken its place, and closes it.
@@ -1153,6 +1385,7 @@ func (s *scopedUpstreams) drop(key scopedKey, u *scopedUpstream) {
 		s.removeOrderLocked(key)
 	}
 	delete(s.retired, u)
+	s.retiredOrder = slices.DeleteFunc(s.retiredOrder, func(other *scopedUpstream) bool { return other == u })
 	s.access.Unlock()
 	u.close()
 }
@@ -1162,7 +1395,7 @@ func (s *scopedUpstreams) closeAll() {
 	s.access.Lock()
 	all := s.byServer
 	retiring := s.retired
-	s.byServer, s.order, s.retired, s.closed = nil, nil, nil, true
+	s.byServer, s.order, s.retired, s.retiredOrder, s.closed = nil, nil, nil, nil, true
 	s.access.Unlock()
 	for _, u := range all {
 		u.close()

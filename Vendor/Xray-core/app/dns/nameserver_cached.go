@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/routing"
 )
 
 type CachedNameserver interface {
@@ -52,6 +53,8 @@ func queryIP(ctx context.Context, s CachedNameserver, domain string, option dns.
 func pull(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) {
 	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 	defer cancel()
+	stop := context.AfterFunc(s.getCacheController().context(), cancel)
+	defer stop()
 
 	fetch(nctx, s, fqdn, option)
 }
@@ -77,7 +80,11 @@ func fetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOp
 		key = key + "6"
 	}
 
-	key += "#" + strconv.FormatUint(asks.Load(), 10)
+	// Elarni F5: policy-group lookups run inside isolated per-context CacheControllers, so global
+	// Recovery AskAnew() must not split an unrelated policy group's in-flight coalescing.
+	if dnsKey, ok := routing.DNSContextFromContext(ctx); !ok || dnsKey.Owner.Role != routing.FlowOwnerPolicyGroup {
+		key += "#" + strconv.FormatUint(asks.Load(), 10)
+	}
 
 	v, _, _ := s.getCacheController().requestGroup.Do(key, func() (any, error) {
 		return doFetch(ctx, s, fqdn, option), nil
@@ -94,10 +101,12 @@ type result struct {
 }
 
 func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IPOption) result {
-	sub4, sub6 := s.getCacheController().registerSubscribers(fqdn, option)
+	cache := s.getCacheController()
+	sub4, sub6 := cache.registerSubscribers(fqdn, option)
 	defer closeSubscribers(sub4, sub6)
 
 	noResponseErrCh := make(chan error, 2)
+	cacheDone := cache.done()
 	onEvent := func(sub *pubsub.Subscriber) (*IPRecord, error) {
 		if sub == nil {
 			return nil, nil
@@ -105,6 +114,8 @@ func doFetch(ctx context.Context, s CachedNameserver, fqdn string, option dns.IP
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-cacheDone:
+			return nil, context.Canceled
 		case err := <-noResponseErrCh:
 			return nil, err
 		case msg := <-sub.Wait():

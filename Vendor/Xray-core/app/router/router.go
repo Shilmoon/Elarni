@@ -34,15 +34,24 @@ type Router struct {
 	ownerPrefetch bool
 	// Elarni: the programs that serve the loopback proxies process rules send programs to.
 	ownProxies *proxyGuard
-	// Elarni: the rules of other tunnels, by name, under mu, and the server in use with the rule
-	// set it is used under (rule_sets.go). Nil before the first move: the router's own rules, and
-	// each balancer's own choice.
-	sets    map[string]*ruleSet
-	current atomic.Pointer[selection]
-	// Elarni: the last move that named the router's own rules.
-	ownLatest atomic.Pointer[selection]
+	// Elarni: the rules of other tunnels, by name, under mu.
+	sets map[string]*ruleSet
+	// Elarni: single atomic publication of current snapshot, routeGeneration, immutable rule
+	// slices, and per-rule-set latest/pinned snapshots (rule_sets.go).
+	state atomic.Pointer[routerState]
+	// Elarni: highest F5 groupGeneration ever assigned per policy balancer tag, under mu, so
+	// re-installing a previously removed group never reuses an earlier generation.
+	lastGroupGen map[string]uint64
+	// Elarni: true once Init finishes its initial ReloadRules, under mu.
+	initialized bool
+	// Elarni: unregisters the outbound handler change listener installed in Init, under mu.
+	unregisterHandlerListener func()
 	// Elarni: a rule of some set matches processes.
 	processRules atomic.Bool
+}
+
+type handlerChangeNotifier interface {
+	AddHandlerChangeListener(fn func()) func()
 }
 
 // holdOwnerPrefetch keeps the socket-owner prefetch on while rules match processes. Holds r.mu.
@@ -59,15 +68,25 @@ func (r *Router) holdOwnerPrefetch(rules []*Rule) {
 	}
 }
 
-// Route is an implementation of routing.Route.
+// Route is an implementation of routing.Route and routing.PolicyRoute.
 type Route struct {
 	routing.Context
 	outboundGroupTags []string
 	outboundTag       string
 	ruleTag           string
-	// Elarni: the rule that took this decision has a process condition.
+	// Elarni: the rule that took this decision has a process or domain condition.
 	matchedProcess bool
+	matchedDomain  bool
+	// Elarni: the balancer tag of the matched rule ("" for static tag rules), the managed policy
+	// group and pinned generation when resolved through a policy balancer, and the snapshot's
+	// F5 routeGeneration.
+	balancerTag     string
+	policyGroup     string
+	groupGeneration uint64
+	routeGeneration uint64
 }
+
+var _ routing.PolicyRoute = (*Route)(nil)
 
 // HasProcessRules reports whether a rule matches the process that owns a connection's socket
 // (Elarni: the DNS outbound's IPv6 check looks up the owner of a query's socket only then).
@@ -94,14 +113,33 @@ func (r *Router) Init(ctx context.Context, config *Config, d dns.Client, ohm out
 		r.script = script
 	}
 
-	r.rules.Store(new([]*Rule))
+	emptyRules := []*Rule{}
+	r.rules.Store(&emptyRules)
 	r.balancers.Store(&map[string]*Balancer{})
-	return r.ReloadRules(config, false)
+	r.state.Store(&routerState{ownRules: emptyRules})
+	if err := r.ReloadRules(config, false); err != nil {
+		return err
+	}
+	var unregister func()
+	if notifier, ok := ohm.(handlerChangeNotifier); ok {
+		unregister = notifier.AddHandlerChangeListener(func() {
+			_, _ = r.ReconcilePolicyAvailability()
+		})
+	}
+	r.mu.Lock()
+	oldUnregister := r.unregisterHandlerListener
+	r.unregisterHandlerListener = unregister
+	r.initialized = true
+	r.mu.Unlock()
+	if oldUnregister != nil {
+		oldUnregister()
+	}
+	return nil
 }
 
 // PickRoute implements routing.Router.
 func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
-	route, rule, err := r.matchRoute(ctx)
+	route, rule, err := r.matchRoute(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -113,35 +151,59 @@ func (r *Router) PickRoute(ctx routing.Context) (routing.Route, error) {
 
 // MatchRoute is the route PickRoute gives ctx, without telling the rule's webhook (Elarni): the
 // dispatcher asks it again for a connection that is already open, after a change of the rules,
-// and that is no new connection.
+// and that is no new connection. It evaluates the rule set's current rules while keeping the
+// flow's pinned server and policy selections (app/dispatcher/open_connections.go).
 func (r *Router) MatchRoute(ctx routing.Context) (routing.Route, error) {
-	route, _, err := r.matchRoute(ctx)
+	route, _, err := r.matchRoute(ctx, true)
+	return route, err
+}
+
+// MatchPinnedRoute is the route PickRoute gives ctx from ctx's pinned snapshot (evaluating both
+// pinned rules and pinned selections coherently from the same atomic snapshot), without telling
+// the rule's webhook (Elarni: app/dispatcher/flow_route.go).
+func (r *Router) MatchPinnedRoute(ctx routing.Context) (routing.Route, error) {
+	route, _, err := r.matchRoute(ctx, false)
 	return route, err
 }
 
 // matchRoute picks the rule and the outbound of ctx; the rule is nil for a routing script's
-// decision.
-func (r *Router) matchRoute(ctx routing.Context) (routing.Route, *Rule, error) {
+// decision. When currentRules is false (PickRoute), pinned snapshots evaluate their own immutable
+// rules slice so concurrent reloads cannot combine new rules with old selections.
+func (r *Router) matchRoute(ctx routing.Context, currentRules bool) (routing.Route, *Rule, error) {
 	if r.script != nil {
 		route, err := r.script.pickRoute(ctx)
 		return route, nil, err
 	}
 
-	// Elarni: the server, the rules and the DNS of the flow, or for one that has none those in
-	// use, read once, here.
-	chosen := r.pinnedOf(ctx)
+	// Elarni: the published state and the flow's pinned snapshot (if any) are read once, here.
+	st := r.loadState()
+	chosen := r.pinnedOf(ctx, st)
 	if decisionPinned != nil {
 		decisionPinned()
 	}
-	rule, ctx, err := r.pickRouteInternal(ctx, chosen)
+	rule, ctx, err := r.pickRouteInternal(ctx, st, chosen, currentRules)
 	if err != nil {
 		return nil, nil, err
 	}
-	tag, err := chosen.tag(rule)
+	tag, policyGroup, groupGen, err := r.resolveTag(chosen, rule)
 	if err != nil {
 		return nil, nil, err
 	}
-	return &Route{Context: ctx, outboundTag: tag, ruleTag: rule.RuleTag, matchedProcess: rule.matchesProcess}, rule, nil
+	routeGen := st.routeGen
+	if !currentRules && chosen != nil {
+		routeGen = chosen.routeGen
+	}
+	return &Route{
+		Context:         ctx,
+		outboundTag:     tag,
+		ruleTag:         rule.RuleTag,
+		matchedProcess:  rule.matchesProcess,
+		matchedDomain:   rule.matchesDomain,
+		balancerTag:     rule.BalancingTag(),
+		policyGroup:     policyGroup,
+		groupGeneration: groupGen,
+		routeGeneration: routeGen,
+	}, rule, nil
 }
 
 // AddRule implements routing.Router.
@@ -168,14 +230,39 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 		return errors.New("rules are not added to one of several rule sets")
 	}
 
-	oldRules := *r.rules.Load()
+	st := r.loadState()
+	oldRules := st.ownRules
 	newRules, newBalancers, err := r.build(config, oldRules, *r.balancers.Load(), shouldAppend)
 	if err != nil {
 		return err
 	}
+	if !shouldAppend {
+		if chosen := st.current; chosen != nil {
+			if chosen.balancer != "" && chosen.set == nil {
+				if _, kept := newBalancers[chosen.balancer]; !kept {
+					closeWebhooks(newRules)
+					return errors.New("the rules lose the balancer of the server in use")
+				}
+			}
+			if chosen.hasPolicies {
+				allBalancers := make([]map[string]*Balancer, 0, 1+len(r.sets))
+				allBalancers = append(allBalancers, newBalancers)
+				for _, set := range r.sets {
+					allBalancers = append(allBalancers, *set.balancers.Load())
+				}
+				for btag := range chosen.policies {
+					if !balancerExistsIn(allBalancers, btag) {
+						closeWebhooks(newRules)
+						return errors.New("the rules lose the policy balancer ", btag)
+					}
+				}
+			}
+		}
+	}
 
 	r.balancers.Store(&newBalancers)
 	r.rules.Store(&newRules)
+	r.commitRulesReloadLocked(st, newRules, nil, r.initialized)
 	r.holdOwnerPrefetch(r.everyRule())
 	if !shouldAppend {
 		closeWebhooks(oldRules)
@@ -187,7 +274,11 @@ func (r *Router) ReloadRules(config *Config, shouldAppend bool) error {
 // each rule set). A balancer that takes the place of one of oldBalancers keeps its override; with
 // shouldAppend the new rules follow oldRules, beside oldBalancers. Holds r.mu.
 func (r *Router) build(config *Config, oldRules []*Rule, oldBalancers map[string]*Balancer, shouldAppend bool) ([]*Rule, map[string]*Balancer, error) {
-	var newRules []*Rule
+	capHint := len(config.Rule)
+	if shouldAppend {
+		capHint += len(oldRules)
+	}
+	newRules := make([]*Rule, 0, capHint)
 	newBalancers := make(map[string]*Balancer)
 	existTags := make(map[string]bool, len(oldRules)+len(config.Rule))
 	if shouldAppend {
@@ -279,7 +370,8 @@ func (r *Router) RemoveRule(tag string) error {
 		return errors.New("rules are not taken from one of several rule sets")
 	}
 
-	oldRules := *r.rules.Load()
+	st := r.loadState()
+	oldRules := st.ownRules
 	newRules := make([]*Rule, 0, len(oldRules))
 	var removed []*Rule
 	for _, rule := range oldRules {
@@ -290,6 +382,7 @@ func (r *Router) RemoveRule(tag string) error {
 		}
 	}
 	r.rules.Store(&newRules)
+	r.commitRulesReloadLocked(st, newRules, nil, len(removed) > 0 && r.initialized)
 	r.holdOwnerPrefetch(newRules)
 	closeWebhooks(removed)
 	return nil
@@ -308,10 +401,10 @@ func (r *Router) ListRule() []routing.Route {
 	return ruleList
 }
 
-func (r *Router) pickRouteInternal(ctx routing.Context, chosen *selection) (*Rule, routing.Context, error) {
+func (r *Router) pickRouteInternal(ctx routing.Context, st *routerState, chosen *selection, currentRules bool) (*Rule, routing.Context, error) {
 	// Elarni: the rules, the way names are resolved and the DNS of the server this decision began
 	// under (rule_sets.go).
-	rules, domainStrategy, client := r.content(chosen)
+	rules, domainStrategy, client := r.content(st, chosen, currentRules)
 
 	// SkipDNSResolve is set from DNS module.
 	// the DOH remote server maybe a domain name,
@@ -426,14 +519,27 @@ func (r *Router) guardOwnProxies() {
 		}
 		return rules, true
 	}
-	if rules, changed := guarded(*r.rules.Load()); changed {
+	st := r.loadState()
+	ownRules := st.ownRules
+	anyChanged := false
+	if rules, changed := guarded(ownRules); changed {
+		ownRules = rules
 		r.rules.Store(&rules)
+		anyChanged = true
 	}
 	// Elarni: and of every rule set, in use or not.
-	for _, set := range r.sets {
-		if rules, changed := guarded(*set.rules.Load()); changed {
-			set.rules.Store(&rules)
+	var updatedSets map[string][]*Rule
+	for name, entry := range st.sets {
+		if rules, changed := guarded(entry.rules); changed {
+			if updatedSets == nil {
+				updatedSets = make(map[string][]*Rule)
+			}
+			updatedSets[name] = rules
+			anyChanged = true
 		}
+	}
+	if anyChanged {
+		r.commitRulesReloadLocked(st, ownRules, updatedSets, false)
 	}
 }
 
@@ -465,9 +571,14 @@ func (r *Router) Close() error {
 		r.script.close()
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	unregister := r.unregisterHandlerListener
+	r.unregisterHandlerListener = nil
 	closeWebhooks(r.everyRule())
 	r.holdOwnerPrefetch(nil)
+	r.mu.Unlock()
+	if unregister != nil {
+		unregister()
+	}
 	return nil
 }
 
@@ -494,6 +605,33 @@ func (r *Route) GetRuleTag() string {
 // (Elarni): only such a rule tells the route of one program from that of every other.
 func (r *Route) MatchedProcess() bool {
 	return r.matchedProcess
+}
+
+// MatchedDomain reports whether the rule that took this decision matched a domain condition
+// (Elarni): distinguishes domain-pinned fixed exits from generic catch-all rules without synthetic
+// baseline probes.
+func (r *Route) MatchedDomain() bool {
+	return r.matchedDomain
+}
+
+// BalancerTag implements routing.PolicyRoute.
+func (r *Route) BalancerTag() string {
+	return r.balancerTag
+}
+
+// PolicyGroup implements routing.PolicyRoute.
+func (r *Route) PolicyGroup() string {
+	return r.policyGroup
+}
+
+// GroupGeneration implements routing.PolicyRoute.
+func (r *Route) GroupGeneration() uint64 {
+	return r.groupGeneration
+}
+
+// RouteGeneration implements routing.PolicyRoute.
+func (r *Route) RouteGeneration() uint64 {
+	return r.routeGeneration
 }
 
 func init() {

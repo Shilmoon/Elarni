@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,12 +14,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common/geodata"
 	"github.com/xtls/xray-core/common/platform"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport"
 	"golang.org/x/net/proxy"
 	"google.golang.org/protobuf/proto"
 )
@@ -489,5 +496,867 @@ func TestReloadRoutingAndStartCoreSerializeWithAssetScope(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func makePolicyReloadFixture(socksPort, portA, portB int, freedomAddr string, rev uint64, extraOutbounds []any, extraRules []any) (string, []byte) {
+	cfg, manifest := makePolicyFixture(socksPort, portA, portB, freedomAddr)
+	cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"}
+	manifest["revision"] = rev
+	cfg["outbounds"] = append(cfg["outbounds"].([]any),
+		map[string]any{"tag": "primary-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portA}},
+		map[string]any{"tag": "backup-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": portB}},
+	)
+	cfg["outbounds"] = append(cfg["outbounds"].([]any), extraOutbounds...)
+	rt := cfg["routing"].(map[string]any)
+	rt["balancers"] = append(rt["balancers"].([]any),
+		map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary-fo", "elarni-exact:backup-fo"}},
+	)
+	rt["rules"] = append(extraRules, rt["rules"].([]any)...)
+	cfgBytes, _ := json.Marshal(cfg)
+	manifest["configDigest"] = policySHA256(string(cfgBytes))
+	manifestBytes, _ := json.Marshal(manifest)
+	return string(cfgBytes), manifestBytes
+}
+
+func TestReloadRoutingWithPolicyPerAppChangesPreserveLiveChoice(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	appExit := newPolicyHTTPExit(t, "exit-app")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	cfg42, manifest42 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 42, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg42, manifest42); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
+	}
+	if err := StartFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"primary-fo", "backup-fo"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}); err != nil {
+		t.Fatalf("StartFailover failed: %v", err)
+	}
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatalf("ReadPolicyGroups failed: %v", err)
+	}
+
+	// Switch group 0 live from initial member 0 (exit-A) to member 1 (exit-B).
+	switched, err := SelectPolicyMember(PolicySelectRequest{
+		Session: initial.Session, Revision: 42, ExpectedGroupGeneration: 1,
+		RequestID: "pre-reload-switch", Group: 0, Member: 1,
+	})
+	if err != nil || switched.Groups[0].Active == nil || *switched.Groups[0].Active != 1 {
+		t.Fatalf("pre-reload switch failed: %+v err=%v", switched, err)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("pre-reload selected.test = (%q, %v), want exit-B", got, err)
+	}
+
+	// Keep a raw TCP connection open on the SOCKS listener across reloads.
+	held, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	// 1. Add a Per-App outbound and routing rule via ReloadRoutingWithPolicy (revision 42 -> 43).
+	// Notice manifest43 still compiles group 0 selected=0; live selection 1 MUST be preserved.
+	appOutbound := []any{
+		map[string]any{"tag": "elarni-app-live", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}},
+	}
+	appRule := []any{
+		map[string]any{"type": "field", "ruleTag": "elarni-per-app-listed-0", "domain": []string{"full:app.test"}, "outboundTag": "elarni-app-live"},
+	}
+	cfg43, manifest43 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 43, appOutbound, appRule)
+	afterAdd, err := ReloadRoutingWithPolicy(cfg43, manifest43, initial.Session, 42)
+	if err != nil {
+		t.Fatalf("ReloadRoutingWithPolicy (add per-app) failed: %v", err)
+	}
+	if afterAdd.Session != initial.Session || afterAdd.Revision != 43 {
+		t.Fatalf("unexpected session/revision after add reload: %+v", afterAdd)
+	}
+	if afterAdd.Groups[0].Active == nil || *afterAdd.Groups[0].Active != 1 || afterAdd.Groups[0].Generation != switched.Groups[0].Generation {
+		t.Fatalf("live manual choice was lost across add reload: %+v", afterAdd.Groups[0])
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("selected.test after add reload = (%q, %v), want exit-B", got, err)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "app.test", 3*time.Second); err != nil || got != "exit-app" {
+		t.Fatalf("app.test after add reload = (%q, %v), want exit-app", got, err)
+	}
+	if status, running := ReadFailover(); !running || status.Active != "primary-fo" {
+		t.Fatalf("failover state disturbed by policy reload: (%+v, %v)", status, running)
+	}
+
+	// 2. Remove the Per-App outbound and routing rule via ReloadRoutingWithPolicy (revision 43 -> 44).
+	cfg44, manifest44 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 44, nil, nil)
+	afterRemove, err := ReloadRoutingWithPolicy(cfg44, manifest44, initial.Session, 43)
+	if err != nil {
+		t.Fatalf("ReloadRoutingWithPolicy (remove per-app) failed: %v", err)
+	}
+	if afterRemove.Session != initial.Session || afterRemove.Revision != 44 {
+		t.Fatalf("unexpected session/revision after remove reload: %+v", afterRemove)
+	}
+	if afterRemove.Groups[0].Active == nil || *afterRemove.Groups[0].Active != 1 {
+		t.Fatalf("live manual choice was lost across remove reload: %+v", afterRemove.Groups[0])
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("selected.test after remove reload = (%q, %v), want exit-B", got, err)
+	}
+	coreServerMu.Lock()
+	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	removedHandler := manager.GetHandler("elarni-app-live")
+	coreServerMu.Unlock()
+	if removedHandler != nil {
+		t.Fatal("removed Per-App outbound handler still registered after reload")
+	}
+
+	// Listener stayed open throughout both reloads.
+	if _, err := held.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatalf("reloads closed held listener connection: %v", err)
+	}
+	reply := make([]byte, 2)
+	_ = held.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(held, reply); err != nil || reply[0] != 5 {
+		t.Fatalf("held listener connection broken after reloads: %v %v", reply, err)
+	}
+
+	// 3. Config-only ReloadRouting MUST fail closed on an active policy session without mutation.
+	if err := ReloadRouting(cfg44); !errors.Is(err, ErrPolicyManifestRequired) {
+		t.Fatalf("legacy ReloadRouting on active policy session = %v, want ErrPolicyManifestRequired", err)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("legacy ReloadRouting refusal disturbed active routing: (%q, %v)", got, err)
+	}
+
+	// 4. Config-only ReloadRouting on a legacy session MUST reject policy-marked configs.
+	if err := StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	legacyCfg := `{"log":{"loglevel":"none"},"outbounds":[{"tag":"direct","protocol":"freedom"}],"routing":{"domainStrategy":"AsIs","rules":[]}}`
+	if err := RunXrayFromJSON(legacyCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReloadRouting(cfg44); !errors.Is(err, ErrPolicyManifestRequired) {
+		t.Fatalf("legacy ReloadRouting with policy-marked config = %v, want ErrPolicyManifestRequired", err)
+	}
+}
+
+func TestReloadRoutingWithPolicyAtomicRejectionsLeaveStateUntouched(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitC := newPolicyHTTPExit(t, "exit-C")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	cfg42, manifest42 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 42, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg42, manifest42); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
+	}
+	if err := StartFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"primary-fo", "backup-fo"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}); err != nil {
+		t.Fatalf("StartFailover failed: %v", err)
+	}
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	switched, err := SelectPolicyMember(PolicySelectRequest{
+		Session: initial.Session, Revision: 42, ExpectedGroupGeneration: 1,
+		RequestID: "keep-b", Group: 0, Member: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildMutated := func(rev uint64, mutate func(cfg, m map[string]any)) (string, []byte) {
+		cfg, m := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
+		cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"}
+		m["revision"] = rev
+		cfg["outbounds"] = append(cfg["outbounds"].([]any),
+			map[string]any{"tag": "primary-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
+			map[string]any{"tag": "backup-fo", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB.port}},
+		)
+		rt := cfg["routing"].(map[string]any)
+		rt["balancers"] = append(rt["balancers"].([]any),
+			map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary-fo", "elarni-exact:backup-fo"}},
+		)
+		m["configDigest"] = "__AUTO__"
+		mutate(cfg, m)
+		cfgBytes, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m["configDigest"] == "__AUTO__" {
+			m["configDigest"] = policySHA256(string(cfgBytes))
+		}
+		mBytes, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(cfgBytes), mBytes
+	}
+
+	cases := []struct {
+		name     string
+		session  string
+		expRev   uint64
+		rev      uint64
+		mutate   func(cfg, m map[string]any)
+		wantErr  error
+		wantPref string
+	}{
+		{
+			name:    "changed retained outbound settings",
+			session: initial.Session, expRev: 42, rev: 43,
+			mutate: func(cfg, _ map[string]any) {
+				cfg["outbounds"].([]any)[2].(map[string]any)["settings"].(map[string]any)["port"] = exitC.port
+			},
+			wantErr: ErrRestartNeeded,
+		},
+		{
+			name:    "changed first outbound order",
+			session: initial.Session, expRev: 42, rev: 43,
+			mutate: func(cfg, _ map[string]any) {
+				obs := cfg["outbounds"].([]any)
+				obs[0], obs[5] = obs[5], obs[0]
+			},
+			wantErr: ErrRestartNeeded,
+		},
+		{
+			name:    "added declared policy group member",
+			session: initial.Session, expRev: 42, rev: 43,
+			mutate: func(cfg, m map[string]any) {
+				cfg["outbounds"] = append(cfg["outbounds"].([]any),
+					map[string]any{"tag": "elarni-policy-client-c", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitC.port}},
+				)
+				g0 := m["groups"].([]any)[0].(map[string]any)
+				g0["members"] = append(g0["members"].([]any), map[string]any{"slot": 2, "tag": "elarni-policy-client-c", "prepared": true})
+				m["owners"] = append(m["owners"].([]any), map[string]any{"tag": "elarni-policy-client-c", "group": 0, "member": 2})
+			},
+			wantErr: ErrRestartNeeded,
+		},
+		{
+			name:    "changed declared policy group strategy",
+			session: initial.Session, expRev: 42, rev: 43,
+			mutate: func(_, m map[string]any) {
+				g0 := m["groups"].([]any)[0].(map[string]any)
+				g0["strategy"] = "fallback"
+				delete(g0, "selected")
+			},
+			wantErr: ErrRestartNeeded,
+		},
+		{
+			name:    "removed active failover member outbound",
+			session: initial.Session, expRev: 42, rev: 43,
+			mutate: func(cfg, _ map[string]any) {
+				obs := cfg["outbounds"].([]any)
+				cfg["outbounds"] = obs[:len(obs)-1]
+			},
+			wantErr: ErrRestartNeeded,
+		},
+		{
+			name:    "stale expectedRevision",
+			session: initial.Session, expRev: 41, rev: 43,
+			mutate:  func(_, _ map[string]any) {},
+			wantErr: ErrPolicyRevisionConflict,
+		},
+		{
+			name:    "regressed manifest revision",
+			session: initial.Session, expRev: 42, rev: 41,
+			mutate:  func(_, _ map[string]any) {},
+			wantErr: ErrPolicyRevisionConflict,
+		},
+		{
+			name:    "stale expectedSession",
+			session: "00000000deadbeef", expRev: 42, rev: 43,
+			mutate:  func(_, _ map[string]any) {},
+			wantErr: ErrPolicySessionChanged,
+		},
+		{
+			name:    "mismatched configDigest",
+			session: initial.Session, expRev: 42, rev: 43,
+			mutate: func(_, m map[string]any) {
+				m["configDigest"] = strings.Repeat("0", 64)
+			},
+			wantErr: ErrPolicyInvalid,
+		},
+		{
+			name:    "broken routing rule rolls back added outbound",
+			session: initial.Session, expRev: 42, rev: 43,
+			mutate: func(cfg, _ map[string]any) {
+				cfg["outbounds"] = append(cfg["outbounds"].([]any),
+					map[string]any{"tag": "elarni-app-rollback", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitC.port}},
+				)
+				rt := cfg["routing"].(map[string]any)
+				rt["rules"] = append(rt["rules"].([]any),
+					map[string]any{"type": "field", "domain": []string{"regexp:[unclosed"}, "outboundTag": "elarni-app-rollback"},
+				)
+			},
+			wantPref: "xray_reload_failed:",
+		},
+	}
+
+	assertUntouched := func(t *testing.T, label string) {
+		t.Helper()
+		if sess := ActivePolicySession(); sess == nil || sess.SessionID() != initial.Session || sess.Revision() != 42 {
+			t.Fatalf("%s mutated ActivePolicySession: %+v", label, sess)
+		}
+		snap, err := ReadPolicyGroups()
+		if err != nil {
+			t.Fatalf("%s broke ReadPolicyGroups: %v", label, err)
+		}
+		if snap.Revision != 42 || snap.PolicySequence != switched.PolicySequence ||
+			snap.Groups[0].Active == nil || *snap.Groups[0].Active != 1 || snap.Groups[0].Generation != switched.Groups[0].Generation {
+			t.Fatalf("%s mutated group state: got %+v, want %+v", label, snap, switched)
+		}
+		coreServerMu.Lock()
+		manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+		leaked := manager.GetHandler("elarni-app-rollback")
+		coreServerMu.Unlock()
+		if leaked != nil {
+			t.Fatalf("%s leaked added outbound handler elarni-app-rollback", label)
+		}
+		if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+			t.Fatalf("%s disturbed live routing: (%q, %v)", label, got, err)
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgRaw, mRaw := buildMutated(tc.rev, tc.mutate)
+			_, err := ReloadRoutingWithPolicy(cfgRaw, mRaw, tc.session, tc.expRev)
+			if err == nil {
+				t.Fatalf("%s unexpectedly succeeded", tc.name)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s err = %v, want errors.Is(..., %v)", tc.name, err, tc.wantErr)
+			}
+			if tc.wantPref != "" && !strings.HasPrefix(err.Error(), tc.wantPref) {
+				t.Fatalf("%s err = %v, want prefix %q", tc.name, err, tc.wantPref)
+			}
+			assertUntouched(t, tc.name)
+		})
+	}
+
+	// Prove rolled-back outbound tag was cleanly removed and can now be added by a valid reload.
+	okCfg, okManifest := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 43,
+		[]any{map[string]any{"tag": "elarni-app-rollback", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitC.port}}},
+		[]any{map[string]any{"type": "field", "domain": []string{"full:ok.test"}, "outboundTag": "elarni-app-rollback"}},
+	)
+	if _, err := ReloadRoutingWithPolicy(okCfg, okManifest, initial.Session, 42); err != nil {
+		t.Fatalf("valid reload after rollback failed: %v", err)
+	}
+
+	if err := StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReloadRoutingWithPolicy(okCfg, okManifest, initial.Session, 43); !errors.Is(err, ErrPolicySessionChanged) {
+		t.Fatalf("ReloadRoutingWithPolicy after StopXray = %v, want ErrPolicySessionChanged", err)
+	}
+}
+
+func TestReloadRoutingWithPolicyValidatesRequiredRuleSets(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	appExit := newPolicyHTTPExit(t, "exit-app")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	build := func(rev uint64, extraOutbounds, extraPrimaryRules, setRules []any) (string, []byte) {
+		cfg, m := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
+		cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
+		cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"}
+		m["revision"] = rev
+		m["requiredRuleSets"] = []string{"req-backup"}
+		cfg["outbounds"] = append(cfg["outbounds"].([]any),
+			map[string]any{"tag": "backup-1", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB.port}},
+		)
+		cfg["outbounds"] = append(cfg["outbounds"].([]any), extraOutbounds...)
+		rt := cfg["routing"].(map[string]any)
+		rt["rules"] = append(extraPrimaryRules, rt["rules"].([]any)...)
+		if setRules == nil {
+			setRules = rt["rules"].([]any)
+		}
+		cfg["elarniRuleSets"] = map[string]any{
+			"sets": []any{map[string]any{
+				"name":    "req-backup",
+				"members": []string{"backup-1"},
+				"routing": map[string]any{
+					"domainStrategy": "AsIs",
+					"balancers":      rt["balancers"],
+					"rules":          setRules,
+				},
+			}},
+		}
+		cfgBytes, _ := json.Marshal(cfg)
+		m["configDigest"] = policySHA256(string(cfgBytes))
+		mBytes, _ := json.Marshal(m)
+		return string(cfgBytes), mBytes
+	}
+
+	cfg1, m1 := build(1, nil, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg1, m1); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy with requiredRuleSets failed: %v", err)
+	}
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SelectPolicyMember(PolicySelectRequest{
+		Session: initial.Session, Revision: 1, ExpectedGroupGeneration: 1,
+		RequestID: "rs-to-b", Group: 0, Member: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reload that omits protected policy rules in required rule set must fail closed without mutation.
+	badCfg, badM := build(2, nil, nil, []any{
+		map[string]any{"type": "field", "domain": []string{"full:other.test"}, "outboundTag": "first-freedom"},
+	})
+	if _, err := ReloadRoutingWithPolicy(badCfg, badM, initial.Session, 1); !errors.Is(err, ErrPolicyInvalid) {
+		t.Fatalf("reload omitting protected rule in requiredRuleSets = %v, want ErrPolicyInvalid", err)
+	}
+
+	// Valid reload updating both primary and required rule set succeeds and preserves live choice 1.
+	appOut := []any{map[string]any{"tag": "elarni-app-rs", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}}
+	appRule := []any{map[string]any{"type": "field", "ruleTag": "elarni-per-app-listed-0", "domain": []string{"full:apprs.test"}, "outboundTag": "elarni-app-rs"}}
+	okCfg, okM := build(2, appOut, appRule, nil)
+	reloaded, err := ReloadRoutingWithPolicy(okCfg, okM, initial.Session, 1)
+	if err != nil {
+		t.Fatalf("valid reload with requiredRuleSets failed: %v", err)
+	}
+	if reloaded.Revision != 2 || reloaded.Groups[0].Active == nil || *reloaded.Groups[0].Active != 1 {
+		t.Fatalf("unexpected state after requiredRuleSets reload: %+v", reloaded)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("selected.test = (%q, %v), want exit-B", got, err)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "apprs.test", 3*time.Second); err != nil || got != "exit-app" {
+		t.Fatalf("apprs.test = (%q, %v), want exit-app", got, err)
+	}
+}
+
+// Finding 1 regression: changed configs/manifests cannot reuse the installed revision, exact
+// retries at the same revision return the live snapshot idempotently without republishing, and
+// revision advancement invalidates pre-reload requestId replays.
+func TestReloadRoutingWithPolicyRevisionMonotonicityAndIdempotentRetry(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	policyTold := &atomic.Int32{}
+	SetPolicyListener(func() { policyTold.Add(1) })
+	t.Cleanup(func() { SetPolicyListener(nil) })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	appExit := newPolicyHTTPExit(t, "exit-app")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	cfg42, manifest42 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 42, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg42, manifest42); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
+	}
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req42 := PolicySelectRequest{
+		Session: initial.Session, Revision: 42, ExpectedGroupGeneration: 1,
+		RequestID: "rev42-to-b", Group: 0, Member: 1,
+	}
+	switched, err := SelectPolicyMember(req42)
+	if err != nil {
+		t.Fatalf("SelectPolicyMember failed: %v", err)
+	}
+	waitTold(t, "after initial select", policyTold, 1)
+
+	coreServerMu.Lock()
+	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	beforeRouteGen := routes.RouteGeneration()
+	coreServerMu.Unlock()
+	beforeTold := policyTold.Load()
+
+	// 1. Equal revision (42) with a changed config/outbound must fail with ErrPolicyRevisionConflict.
+	cfg42Mut, manifest42Mut := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 42,
+		[]any{map[string]any{"tag": "elarni-app-same-rev", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}},
+		[]any{map[string]any{"type": "field", "domain": []string{"full:samerev.test"}, "outboundTag": "elarni-app-same-rev"}},
+	)
+	if _, err := ReloadRoutingWithPolicy(cfg42Mut, manifest42Mut, initial.Session, 42); !errors.Is(err, ErrPolicyRevisionConflict) {
+		t.Fatalf("equal-revision changed config = %v, want ErrPolicyRevisionConflict", err)
+	}
+
+	// 2. Equal revision (42) with identical config but mutated manifest field must also fail.
+	var mObj map[string]any
+	if err := json.Unmarshal(manifest42, &mObj); err != nil {
+		t.Fatal(err)
+	}
+	mObj["groups"].([]any)[0].(map[string]any)["selected"] = 1
+	mMutBytes, _ := json.Marshal(mObj)
+	if _, err := ReloadRoutingWithPolicy(cfg42, mMutBytes, initial.Session, 42); !errors.Is(err, ErrPolicyRevisionConflict) {
+		t.Fatalf("equal-revision mutated manifest = %v, want ErrPolicyRevisionConflict", err)
+	}
+
+	// 3. Exact retry of identical installed config+manifest at revision 42 returns current live
+	// snapshot idempotently without republishing or bumping counters.
+	retried, err := ReloadRoutingWithPolicy(cfg42, manifest42, initial.Session, 42)
+	if err != nil {
+		t.Fatalf("exact idempotent reload retry failed: %v", err)
+	}
+	if retried.Revision != 42 || retried.PolicySequence != switched.PolicySequence ||
+		retried.Groups[0].Active == nil || *retried.Groups[0].Active != 1 || retried.Groups[0].Generation != switched.Groups[0].Generation {
+		t.Fatalf("idempotent retry altered snapshot: got %+v, want %+v", retried, switched)
+	}
+	if routes.RouteGeneration() != beforeRouteGen {
+		t.Fatalf("idempotent retry bumped routeGeneration: %d -> %d", beforeRouteGen, routes.RouteGeneration())
+	}
+	time.Sleep(25 * time.Millisecond)
+	if policyTold.Load() != beforeTold {
+		t.Fatalf("idempotent retry spuriously fired policyListener: %d -> %d", beforeTold, policyTold.Load())
+	}
+
+	// 4. Publishing the changed config at strictly newer revision 43 succeeds and invalidates
+	// pre-reload requestId replays from revision 42.
+	cfg43, manifest43 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 43,
+		[]any{map[string]any{"tag": "elarni-app-same-rev", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}},
+		[]any{map[string]any{"type": "field", "domain": []string{"full:samerev.test"}, "outboundTag": "elarni-app-same-rev"}},
+	)
+	if _, err := ReloadRoutingWithPolicy(cfg43, manifest43, initial.Session, 42); err != nil {
+		t.Fatalf("strictly newer revision 43 reload failed: %v", err)
+	}
+	if _, err := SelectPolicyMember(req42); !errors.Is(err, ErrPolicyRevisionConflict) {
+		t.Fatalf("pre-reload requestId replay after rev 43 = %v, want ErrPolicyRevisionConflict", err)
+	}
+	req43ReusedID := req42
+	req43ReusedID.Revision = 43
+	if _, err := SelectPolicyMember(req43ReusedID); !errors.Is(err, ErrPolicyInvalid) {
+		t.Fatalf("reused requestId with new revision 43 = %v, want ErrPolicyInvalid", err)
+	}
+}
+
+// Finding 2 regression: live reload refuses to stage any added outbound whose tag matches an
+// existing non-policy balancer selector (primary or installed rule set) before commit.
+func TestReloadRoutingRejectsStagedOutboundMatchingNonPolicyBalancerSelector(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	appExit := newPolicyHTTPExit(t, "exit-app")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	build := func(rev uint64, primaryBal, setBal []any, extraOut, extraRules []any) (string, []byte) {
+		cfg, m := makePolicyFixture(socksPort, exitA.port, exitB.port, freedomTrap.address)
+		cfg["dns"] = map[string]any{"servers": []string{"192.0.2.53"}}
+		cfg["elarniPolicy"] = map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"}
+		m["revision"] = rev
+		m["requiredRuleSets"] = []string{"req-backup"}
+		cfg["outbounds"] = append(cfg["outbounds"].([]any),
+			map[string]any{"tag": "backup-1", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB.port}},
+			map[string]any{"tag": "elarni-app-seed", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
+		)
+		cfg["outbounds"] = append(cfg["outbounds"].([]any), extraOut...)
+		rt := cfg["routing"].(map[string]any)
+		baseBals := append([]any{}, rt["balancers"].([]any)...)
+		rt["balancers"] = append(append([]any{}, baseBals...), primaryBal...)
+		rt["rules"] = append(extraRules, rt["rules"].([]any)...)
+		cfg["elarniRuleSets"] = map[string]any{
+			"sets": []any{map[string]any{
+				"name":    "req-backup",
+				"members": []string{"backup-1"},
+				"routing": map[string]any{
+					"domainStrategy": "AsIs",
+					"balancers":      append(append([]any{}, baseBals...), setBal...),
+					"rules":          rt["rules"],
+				},
+			}},
+		}
+		cfgBytes, _ := json.Marshal(cfg)
+		m["configDigest"] = policySHA256(string(cfgBytes))
+		mBytes, _ := json.Marshal(m)
+		return string(cfgBytes), mBytes
+	}
+
+	primaryPrefixBal := []any{map[string]any{"tag": "custom-prefix-primary", "selector": []string{"elarni-app-"}}}
+	setPrefixBal := []any{map[string]any{"tag": "custom-prefix-set", "selector": []string{"elarni-setapp-"}}}
+
+	cfg1, m1 := build(1, primaryPrefixBal, setPrefixBal, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg1, m1); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
+	}
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Adding an outbound matching primary non-policy prefix selector "elarni-app-" -> ErrRestartNeeded.
+	matchPrimaryOut := []any{map[string]any{"tag": "elarni-app-staged", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}}
+	matchPrimaryRule := []any{map[string]any{"type": "field", "domain": []string{"full:staged.test"}, "outboundTag": "elarni-app-staged"}}
+	cfgPrimary, mPrimary := build(2, primaryPrefixBal, setPrefixBal, matchPrimaryOut, matchPrimaryRule)
+	if _, err := ReloadRoutingWithPolicy(cfgPrimary, mPrimary, initial.Session, 1); !errors.Is(err, ErrRestartNeeded) {
+		t.Fatalf("staged outbound matching primary prefix balancer = %v, want ErrRestartNeeded", err)
+	}
+
+	// 2. Adding an outbound matching installed rule set's non-policy prefix selector "elarni-setapp-" -> ErrRestartNeeded.
+	matchSetOut := []any{map[string]any{"tag": "elarni-setapp-staged", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}}
+	matchSetRule := []any{map[string]any{"type": "field", "domain": []string{"full:stagedset.test"}, "outboundTag": "elarni-setapp-staged"}}
+	cfgSet, mSet := build(2, primaryPrefixBal, setPrefixBal, matchSetOut, matchSetRule)
+	if _, err := ReloadRoutingWithPolicy(cfgSet, mSet, initial.Session, 1); !errors.Is(err, ErrRestartNeeded) {
+		t.Fatalf("staged outbound matching rule-set prefix balancer = %v, want ErrRestartNeeded", err)
+	}
+
+	coreServerMu.Lock()
+	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	h1, h2 := manager.GetHandler("elarni-app-staged"), manager.GetHandler("elarni-setapp-staged")
+	coreServerMu.Unlock()
+	if h1 != nil || h2 != nil {
+		t.Fatalf("rejected staged handlers leaked into outbound.Manager: %v %v", h1, h2)
+	}
+
+	// 3. Adding a disjoint tag not matched by either non-policy selector succeeds cleanly.
+	safeOut := []any{map[string]any{"tag": "elarni-safe-extra", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}}}
+	safeRule := []any{map[string]any{"type": "field", "domain": []string{"full:safe.test"}, "outboundTag": "elarni-safe-extra"}}
+	cfgSafe, mSafe := build(2, primaryPrefixBal, setPrefixBal, safeOut, safeRule)
+	if _, err := ReloadRoutingWithPolicy(cfgSafe, mSafe, initial.Session, 1); err != nil {
+		t.Fatalf("disjoint staged outbound reload failed: %v", err)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "safe.test", 3*time.Second); err != nil || got != "exit-app" {
+		t.Fatalf("safe.test = (%q, %v), want exit-app", got, err)
+	}
+}
+
+type sentinelDynamicOutbound struct {
+	tag    string
+	closed atomic.Bool
+}
+
+func (s *sentinelDynamicOutbound) Tag() string                               { return s.tag }
+func (s *sentinelDynamicOutbound) Dispatch(context.Context, *transport.Link) {}
+func (s *sentinelDynamicOutbound) SenderSettings() *serial.TypedMessage      { return nil }
+func (s *sentinelDynamicOutbound) ProxySettings() *serial.TypedMessage       { return nil }
+func (s *sentinelDynamicOutbound) Start() error                              { return nil }
+func (s *sentinelDynamicOutbound) Close() error                              { s.closed.Store(true); return nil }
+
+// Finding 3 regression: staging rollback must never remove or close a handler already registered
+// in outbound.Manager before the reload began (e.g., dynamically added handlers absent from JSON).
+func TestReloadRoutingRollbackPreservesPreExistingDynamicHandler(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	appExit := newPolicyHTTPExit(t, "exit-app")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	cfg42, manifest42 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 42, nil, nil)
+	if err := RunXrayFromJSONWithPolicy(cfg42, manifest42); err != nil {
+		t.Fatalf("RunXrayFromJSONWithPolicy failed: %v", err)
+	}
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dyn := &sentinelDynamicOutbound{tag: "elarni-dynamic-live"}
+	coreServerMu.Lock()
+	manager := coreServer.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	if err := manager.AddHandler(context.Background(), dyn); err != nil {
+		coreServerMu.Unlock()
+		t.Fatalf("AddHandler dynamic sentinel failed: %v", err)
+	}
+	coreServerMu.Unlock()
+
+	// Reload adds BOTH a brand-new tag ("elarni-app-before-collision") and the already-registered
+	// dynamic tag ("elarni-dynamic-live"). Staging must fail cleanly without touching dyn or leaking
+	// the brand-new tag.
+	cfg43, manifest43 := makePolicyReloadFixture(socksPort, exitA.port, exitB.port, freedomTrap.address, 43,
+		[]any{
+			map[string]any{"tag": "elarni-app-before-collision", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}},
+			map[string]any{"tag": "elarni-dynamic-live", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": appExit.port}},
+		},
+		[]any{map[string]any{"type": "field", "domain": []string{"full:dyn.test"}, "outboundTag": "elarni-dynamic-live"}},
+	)
+	if _, err := ReloadRoutingWithPolicy(cfg43, manifest43, initial.Session, 42); err == nil || !strings.HasPrefix(err.Error(), "xray_reload_failed:") {
+		t.Fatalf("colliding reload = %v, want xray_reload_failed:", err)
+	}
+
+	coreServerMu.Lock()
+	kept := manager.GetHandler("elarni-dynamic-live")
+	leaked := manager.GetHandler("elarni-app-before-collision")
+	coreServerMu.Unlock()
+	if kept != dyn {
+		t.Fatalf("pre-existing dynamic handler was removed or replaced: got %#v, want %#v", kept, dyn)
+	}
+	if dyn.closed.Load() {
+		t.Fatal("pre-existing dynamic handler was closed during rollback")
+	}
+	if leaked != nil {
+		t.Fatal("staged outbound elarni-app-before-collision leaked after collision refusal")
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-A" {
+		t.Fatalf("active routing broken after colliding reload: (%q, %v)", got, err)
+	}
+}
+
+// Finding 4 regression: transient prepared=false unavailability of a manually selected member
+// blocks the group without discarding the intended choice; restoring prepared=true in a later
+// compatible reload automatically restores that choice unless superseded by a newer SelectPolicyMember.
+func TestReloadRoutingWithPolicyPreservesManualChoiceAcrossTransientUnavailability(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newPolicyHTTPExit(t, "exit-A")
+	exitB := newPolicyHTTPExit(t, "exit-B")
+	exitC := newPolicyHTTPExit(t, "exit-C")
+	freedomTrap := newFailoverServer(t, "freedom-trap")
+	socksPort := freePort(t)
+
+	build := func(rev uint64, bPrepared bool) (string, []byte) {
+		outbounds := []any{
+			map[string]any{"tag": "first-freedom", "protocol": "freedom", "settings": map[string]any{"redirect": freedomTrap.address}},
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+			map[string]any{"tag": "elarni-policy-client-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
+			map[string]any{"tag": "elarni-policy-client-c", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitC.port}},
+		}
+		if bPrepared {
+			outbounds = append(outbounds, map[string]any{"tag": "elarni-policy-client-b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB.port}})
+		}
+		cfg := map[string]any{
+			"log":          map[string]any{"loglevel": "none"},
+			"elarniPolicy": map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"},
+			"inbounds": []any{
+				map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
+			},
+			"outbounds": outbounds,
+			"routing": map[string]any{
+				"domainStrategy": "AsIs",
+				"balancers": []any{
+					map[string]any{"tag": "elarni-policy-manual", "selector": []string{"elarni-exact:elarni-policy-block"}},
+				},
+				"rules": []any{
+					map[string]any{"type": "field", "ruleTag": "r-manual", "domain": []string{"full:selected.test"}, "balancerTag": "elarni-policy-manual"},
+				},
+			},
+		}
+		owners := []any{
+			map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 0},
+			map[string]any{"tag": "elarni-policy-client-c", "group": 0, "member": 2},
+		}
+		if bPrepared {
+			owners = append(owners, map[string]any{"tag": "elarni-policy-client-b", "group": 0, "member": 1})
+		}
+		cfgBytes, _ := json.Marshal(cfg)
+		manifest := map[string]any{
+			"version":              1,
+			"revision":             rev,
+			"configDigest":         policySHA256(string(cfgBytes)),
+			"blockTag":             "elarni-policy-block",
+			"requiresDefaultProxy": true,
+			"groups": []any{
+				map[string]any{
+					"slot": 0, "balancer": "elarni-policy-manual", "strategy": "select", "selected": 0,
+					"members": []any{
+						map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true},
+						map[string]any{"slot": 1, "tag": "elarni-policy-client-b", "prepared": bPrepared},
+						map[string]any{"slot": 2, "tag": "elarni-policy-client-c", "prepared": true},
+					},
+				},
+			},
+			"rules":  []any{map[string]any{"slot": 0, "tags": []string{"r-manual"}, "group": 0}},
+			"owners": owners,
+		}
+		mBytes, _ := json.Marshal(manifest)
+		return string(cfgBytes), mBytes
+	}
+
+	// Start with A active, then manually select B (slot 1).
+	cfg1, m1 := build(1, true)
+	if err := RunXrayFromJSONWithPolicy(cfg1, m1); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	selB, err := SelectPolicyMember(PolicySelectRequest{
+		Session: initial.Session, Revision: 1, ExpectedGroupGeneration: 1,
+		RequestID: "choose-b", Group: 0, Member: 1,
+	})
+	if err != nil || selB.Groups[0].Active == nil || *selB.Groups[0].Active != 1 {
+		t.Fatalf("select B failed: %+v err=%v", selB, err)
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("selected.test = (%q, %v), want exit-B", got, err)
+	}
+
+	// Compatible reload rev 2: B becomes transiently unprepared -> group blocks (no fallback to A!).
+	cfg2, m2 := build(2, false)
+	blockedSnap, err := ReloadRoutingWithPolicy(cfg2, m2, initial.Session, 1)
+	if err != nil {
+		t.Fatalf("reload rev 2 (B unprepared) failed: %v", err)
+	}
+	if blockedSnap.Groups[0].State != PolicyGroupStateBlocked || blockedSnap.Groups[0].Active != nil || blockedSnap.Groups[0].Reason != "member_unavailable" {
+		t.Fatalf("expected group 0 blocked with member_unavailable, got %+v", blockedSnap.Groups[0])
+	}
+	if body, dialErr := policyDialThroughSOCKS(socksPort, "selected.test", 2*time.Second); dialErr == nil {
+		t.Fatalf("selected.test leaked to %q while B was unprepared", body)
+	}
+
+	// Compatible reload rev 3: B returns prepared -> group automatically restores B as active!
+	cfg3, m3 := build(3, true)
+	restoredSnap, err := ReloadRoutingWithPolicy(cfg3, m3, initial.Session, 2)
+	if err != nil {
+		t.Fatalf("reload rev 3 (B restored) failed: %v", err)
+	}
+	if restoredSnap.Groups[0].State != PolicyGroupStateReady || restoredSnap.Groups[0].Active == nil || *restoredSnap.Groups[0].Active != 1 {
+		t.Fatalf("expected group 0 to restore B (slot 1), got %+v", restoredSnap.Groups[0])
+	}
+	if restoredSnap.Groups[0].Generation <= blockedSnap.Groups[0].Generation {
+		t.Fatalf("restoring B did not advance groupGeneration: %d -> %d", blockedSnap.Groups[0].Generation, restoredSnap.Groups[0].Generation)
+	}
+	coreServerMu.Lock()
+	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	coreServerMu.Unlock()
+	if routes.RecoverySequence() != 0 {
+		t.Fatalf("policy restoration unexpectedly advanced recoverySequence to %d", routes.RecoverySequence())
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-B" {
+		t.Fatalf("selected.test after B restored = (%q, %v), want exit-B", got, err)
+	}
+
+	// Superseding selection: B goes unprepared again (rev 4), user switches to C (slot 2), then B
+	// returns prepared (rev 5) -> group MUST stay on C.
+	cfg4, m4 := build(4, false)
+	blockedAgain, err := ReloadRoutingWithPolicy(cfg4, m4, initial.Session, 3)
+	if err != nil {
+		t.Fatalf("reload rev 4 failed: %v", err)
+	}
+	selC, err := SelectPolicyMember(PolicySelectRequest{
+		Session: initial.Session, Revision: 4, ExpectedGroupGeneration: blockedAgain.Groups[0].Generation,
+		RequestID: "supersede-c", Group: 0, Member: 2,
+	})
+	if err != nil || selC.Groups[0].Active == nil || *selC.Groups[0].Active != 2 {
+		t.Fatalf("superseding select C failed: %+v err=%v", selC, err)
+	}
+	cfg5, m5 := build(5, true)
+	keptC, err := ReloadRoutingWithPolicy(cfg5, m5, initial.Session, 4)
+	if err != nil {
+		t.Fatalf("reload rev 5 failed: %v", err)
+	}
+	if keptC.Groups[0].State != PolicyGroupStateReady || keptC.Groups[0].Active == nil || *keptC.Groups[0].Active != 2 {
+		t.Fatalf("superseding choice C was overwritten when B returned: %+v", keptC.Groups[0])
+	}
+	if got, err := policyDialThroughSOCKS(socksPort, "selected.test", 3*time.Second); err != nil || got != "exit-C" {
+		t.Fatalf("selected.test after B returned with C selected = (%q, %v), want exit-C", got, err)
 	}
 }

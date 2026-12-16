@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
@@ -32,6 +33,38 @@ func IsProbe(ctx context.Context) bool {
 	return session.IsProbe(ctx)
 }
 
+// RecoveryHealthOwner returns the logical health owner key for a global Recovery balancer.
+func RecoveryHealthOwner(balancer string) routing.FlowOwnerKey {
+	return routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: balancer}
+}
+
+// PolicyGroupHealthOwner returns the logical health owner key for a managed policy group balancer.
+func PolicyGroupHealthOwner(balancer string) routing.FlowOwnerKey {
+	return routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: balancer}
+}
+
+// inFlightDial records one non-probe dial currently in flight along with its logical owner.
+type inFlightDial struct {
+	began int64
+	owner routing.FlowOwnerKey
+}
+
+// ownerHealth keeps per-logical-owner counters so two owners sharing an outbound tag (for example
+// two policy groups sharing one client handler) never leak health or stall signals across owners.
+type ownerHealth struct {
+	heard    atomic.Int64
+	used     atomic.Int64
+	gaveUp   atomic.Pointer[givenUp]
+	failures int   // under Health.mu
+	failedAt int64 // under Health.mu
+}
+
+func (o *ownerHealth) left(began int64) {
+	if waited, longest := healthNow()-began, o.gaveUp.Load(); longest == nil || waited > longest.waited {
+		o.gaveUp.Store(&givenUp{asked: began, waited: waited})
+	}
+}
+
 // Health is what an outbound's connections to its server say about the server.
 type Health struct {
 	// When the server last sent bytes, on any connection, in Unix nanoseconds; 0 before the first.
@@ -46,9 +79,10 @@ type Health struct {
 
 	mu sync.Mutex
 	// The dials in flight, by the time each began, and the open connections; none of a probe.
-	dialing map[uint64]int64
+	dialing map[uint64]inFlightDial
 	next    uint64
 	open    map[*watched]struct{}
+	owners  map[routing.FlowOwnerKey]*ownerHealth
 	// The dials that failed in a row, and when the first of them failed.
 	failures int
 	failedAt int64
@@ -60,6 +94,8 @@ type givenUp struct{ asked, waited int64 }
 // watched is one open connection to the server.
 type watched struct {
 	health     *Health
+	owner      routing.FlowOwnerKey
+	ownerState *ownerHealth
 	connection stat.Connection
 	probe      bool
 	// Protects waiting and readSeq so a write completion that runs after the peer's reply has
@@ -132,8 +168,8 @@ func (h *Health) View(after time.Time) HealthView {
 		}
 	}
 	h.mu.Lock()
-	for _, began := range h.dialing {
-		oldest(began)
+	for _, entry := range h.dialing {
+		oldest(entry.began)
 	}
 	for connection := range h.open {
 		if waiting := connection.waitingTicks(); waiting != 0 {
@@ -149,22 +185,101 @@ func (h *Health) View(after time.Time) HealthView {
 	return view
 }
 
+// ViewOwner reads the account scoped strictly to observations attributed to filter. When filter is
+// zero it returns the handler-wide View.
+func (h *Health) ViewOwner(filter routing.FlowOwnerKey, after time.Time) HealthView {
+	if filter.IsZero() {
+		return h.View(after)
+	}
+	var seen, asked, failedAt, heard, used int64
+	var dialFailures int
+	var bestLeft *givenUp
+	if !after.IsZero() {
+		seen = healthTicks(after)
+	}
+	oldest := func(began int64) {
+		if began != 0 && began > seen && (asked == 0 || began < asked) {
+			asked = began
+		}
+	}
+	h.mu.Lock()
+	for _, entry := range h.dialing {
+		if filter.Matches(entry.owner) {
+			oldest(entry.began)
+		}
+	}
+	for connection := range h.open {
+		if !filter.Matches(connection.owner) {
+			continue
+		}
+		if waiting := connection.waitingTicks(); waiting != 0 {
+			oldest(waiting)
+		}
+	}
+	for owner, os := range h.owners {
+		if !filter.Matches(owner) {
+			continue
+		}
+		dialFailures += os.failures
+		if os.failedAt != 0 && (failedAt == 0 || os.failedAt < failedAt) {
+			failedAt = os.failedAt
+		}
+		if left := os.gaveUp.Load(); left != nil && left.asked != 0 && left.asked > seen {
+			if bestLeft == nil || left.waited > bestLeft.waited {
+				bestLeft = left
+			}
+		}
+		if t := os.heard.Load(); t > heard {
+			heard = t
+		}
+		if t := os.used.Load(); t > used {
+			used = t
+		}
+	}
+	h.mu.Unlock()
+	view := HealthView{
+		Asked:        moment(asked),
+		DialFailures: dialFailures,
+		FailedAt:     moment(failedAt),
+		Heard:        moment(heard),
+		Used:         moment(used),
+	}
+	if bestLeft != nil {
+		view.Left, view.LeftFor = moment(bestLeft.asked), time.Duration(bestLeft.waited)
+	}
+	return view
+}
+
 // CloseStalled closes the open connections that wait for an answer since before since and, with
 // idle set, those that received nothing since. It returns how many.
 func (h *Health) CloseStalled(since time.Time, idle bool) int {
-	return h.closeStalledCutoff(healthTicks(since), idle)
+	return h.closeStalledCutoff(routing.FlowOwnerKey{}, healthTicks(since), idle)
 }
 
 // CloseStalledOlderThan closes open connections waiting or idle longer than olderThan relative
 // to now, keeping the comparison on the monotonic clock even when now-olderThan precedes boot.
 func (h *Health) CloseStalledOlderThan(now time.Time, olderThan time.Duration, idle bool) int {
-	return h.closeStalledCutoff(healthTicks(now)-int64(olderThan), idle)
+	return h.closeStalledCutoff(routing.FlowOwnerKey{}, healthTicks(now)-int64(olderThan), idle)
 }
 
-func (h *Health) closeStalledCutoff(cutoff int64, idle bool) int {
+// CloseStalledForOwner closes stalled (and optionally idle) open connections attributed strictly
+// to filter, leaving connections owned by any other logical owner untouched.
+func (h *Health) CloseStalledForOwner(filter routing.FlowOwnerKey, since time.Time, idle bool) int {
+	return h.closeStalledCutoff(filter, healthTicks(since), idle)
+}
+
+// CloseStalledOlderThanForOwner is CloseStalledOlderThan scoped strictly to filter.
+func (h *Health) CloseStalledOlderThanForOwner(filter routing.FlowOwnerKey, now time.Time, olderThan time.Duration, idle bool) int {
+	return h.closeStalledCutoff(filter, healthTicks(now)-int64(olderThan), idle)
+}
+
+func (h *Health) closeStalledCutoff(filter routing.FlowOwnerKey, cutoff int64, idle bool) int {
 	var stalled []*watched
 	h.mu.Lock()
 	for connection := range h.open {
+		if !filter.IsZero() && !filter.Matches(connection.owner) {
+			continue
+		}
 		waiting := connection.waitingTicks()
 		heard := connection.heard.Load()
 		if waiting != 0 && waiting < cutoff || idle && heard != 0 && heard < cutoff {
@@ -180,6 +295,32 @@ func (h *Health) closeStalledCutoff(cutoff int64, idle bool) int {
 	return len(stalled)
 }
 
+func (h *Health) ownerStateLocked(owner routing.FlowOwnerKey) *ownerHealth {
+	if h.owners == nil {
+		h.owners = map[routing.FlowOwnerKey]*ownerHealth{}
+	}
+	state := h.owners[owner]
+	if state == nil {
+		state = &ownerHealth{}
+		h.owners[owner] = state
+	}
+	return state
+}
+
+// noteDispatch marks the outbound handler (and the flow's logical owner) as used for non-probe traffic.
+func (h *Health) noteDispatch(ctx context.Context) {
+	if session.IsProbe(ctx) {
+		return
+	}
+	now := healthNow()
+	h.used.Store(now)
+	owner, _ := routing.FlowOwnerFromContext(ctx)
+	h.mu.Lock()
+	os := h.ownerStateLocked(owner)
+	h.mu.Unlock()
+	os.used.Store(now)
+}
+
 // left notes a wait that was given up, under mu.
 func (h *Health) left(began int64) {
 	if waited, longest := healthNow()-began, h.gaveUp.Load(); longest == nil || waited > longest.waited {
@@ -190,38 +331,66 @@ func (h *Health) left(began int64) {
 // dialBegan puts a dial among the ones in flight and returns its name there; 0 for a probe's,
 // which is not put there.
 func (h *Health) dialBegan(probe bool) uint64 {
+	return h.dialBeganCtx(context.Background(), probe)
+}
+
+func (h *Health) dialBeganCtx(ctx context.Context, probe bool) uint64 {
 	if probe {
 		return 0
 	}
+	owner, _ := routing.FlowOwnerFromContext(ctx)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.dialing == nil {
-		h.dialing = map[uint64]int64{}
+		h.dialing = map[uint64]inFlightDial{}
 	}
 	h.next++
-	h.dialing[h.next] = healthNow()
+	h.dialing[h.next] = inFlightDial{began: healthNow(), owner: owner}
 	return h.next
 }
 
 // dialEnded takes a dial out of the ones in flight. said is false for a dial its own connection
 // gave up, which says nothing about the server but how long it was waited for.
 func (h *Health) dialEnded(dial uint64, said, connected bool) {
+	h.dialEndedCtx(context.Background(), dial, said, connected)
+}
+
+func (h *Health) dialEndedCtx(ctx context.Context, dial uint64, said, connected bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	began := h.dialing[dial] // 0 for a probe's
+	entry := h.dialing[dial] // zero for a probe's
 	delete(h.dialing, dial)
+	began := entry.began
+	// Active probes never mutate passive per-owner health observations (ViewOwner).
+	var os *ownerHealth
+	if dial != 0 && !session.IsProbe(ctx) {
+		os = h.ownerStateLocked(entry.owner)
+	}
 	switch {
 	case !said:
 		if began != 0 {
 			h.left(began)
+			if os != nil {
+				os.left(began)
+			}
 		}
 	case connected:
 		h.failures, h.failedAt = 0, 0
+		if os != nil {
+			os.failures, os.failedAt = 0, 0
+		}
 	default:
+		now := healthNow()
 		if h.failures == 0 {
-			h.failedAt = healthNow()
+			h.failedAt = now
 		}
 		h.failures++
+		if os != nil {
+			if os.failures == 0 {
+				os.failedAt = now
+			}
+			os.failures++
+		}
 	}
 }
 
@@ -230,18 +399,24 @@ func (h *Health) dialEnded(dial uint64, said, connected bool) {
 // counters. For a probe, the physical connection is also bound to ctx so an expiring probe closes
 // a stalled outbound handshake (such as an HTTP CONNECT that never replies).
 func (h *Health) watch(ctx context.Context, connection stat.Connection, downlink, uplink stats.Counter, probe bool) stat.Connection {
-	state := &watched{health: h, connection: connection, probe: probe}
+	owner, _ := routing.FlowOwnerFromContext(ctx)
+	h.mu.Lock()
+	var os *ownerHealth
+	if !probe {
+		os = h.ownerStateLocked(owner)
+	}
+	state := &watched{health: h, owner: owner, ownerState: os, connection: connection, probe: probe}
 	state.heard.Store(healthNow())
-	var release func() bool
-	if probe {
-		release = context.AfterFunc(ctx, func() { _ = connection.Close() })
-	} else {
-		h.mu.Lock()
+	if !probe {
 		if h.open == nil {
 			h.open = map[*watched]struct{}{}
 		}
 		h.open[state] = struct{}{}
-		h.mu.Unlock()
+	}
+	h.mu.Unlock()
+	var release func() bool
+	if probe {
+		release = context.AfterFunc(ctx, func() { _ = connection.Close() })
 	}
 	return &stat.CounterConnection{
 		Connection:   connection,
@@ -269,6 +444,9 @@ func (w *watched) closed() {
 	delete(h.open, w)
 	if waiting := w.waitingTicks(); waiting != 0 {
 		h.left(waiting)
+		if w.ownerState != nil {
+			w.ownerState.left(waiting)
+		}
 	}
 }
 
@@ -311,6 +489,15 @@ func (c heardCounter) Add(bytes int64) int64 {
 		}
 		if health.gaveUp.Load() != nil {
 			health.gaveUp.Store(nil)
+		}
+		if !c.connection.probe {
+			if os := c.connection.ownerState; os != nil {
+				os.heard.Store(now)
+				os.used.Store(now)
+				if os.gaveUp.Load() != nil {
+					os.gaveUp.Store(nil)
+				}
+			}
 		}
 	}
 	if c.next == nil {

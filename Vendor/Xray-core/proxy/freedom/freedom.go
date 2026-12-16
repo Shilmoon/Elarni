@@ -24,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
@@ -350,6 +351,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 					ips, err := internet.LookupForIPContext(ctx, dialDest.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
+						if dns.IsTerminalContextError(err) {
+							return err
+						}
 						if strategy.ForceIP() {
 							return retry.Again(err) // retry
 						}
@@ -394,6 +398,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 
 		rawConn, err := dialer.Dial(ctx, dialDest)
 		if err != nil {
+			if dns.IsTerminalContextError(err) {
+				return err
+			}
 			// A TUN flow keeps its IPv6 destination under route-only sniffing; on a
 			// host without IPv6 the app already has a connection, so retry the
 			// sniffed domain over IPv4 instead of resetting it, when the domain is a
@@ -407,6 +414,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 					destination.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 					errors.LogInfo(ctx, "IPv6 dial failed, retrying ", ob.RouteTarget.Address, " at ", destination.Address)
 					return retry.Again(err) // even a timed-out or refused IPv6 dial
+				} else if dns.IsTerminalContextError(lookupErr) {
+					return lookupErr
 				}
 			}
 			return err
@@ -700,8 +709,8 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
 						ips, err := internet.LookupForIPContext(lookupCtx, b.UDP.Address.Domain(), strategy, w.OutGateway)
 						if err != nil {
-							// drop packet if resolve failed when forceIP
-							if strategy.ForceIP() {
+							// drop packet if resolve failed when forceIP or on terminal F5 context error
+							if strategy.ForceIP() || dns.IsTerminalContextError(err) {
 								b.Release()
 								continue
 							}
