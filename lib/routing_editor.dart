@@ -179,7 +179,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
   bool _dnsReady = false;
   bool _loadingDns = false;
   DnsComposeInput? _baselineDnsInput;
-  late Map<String, dynamic> _initialBase;
   String? _error;
   bool _saving = false;
   final _pendingAdds = <void Function({bool notify})>{};
@@ -314,10 +313,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
           ? value.join('\n')
           : value?.toString() ?? '';
     }
-    if (initial) {
-      _initialBase = _composeBase();
-      _baseline = _cloneProfile(_initialBase);
-    }
+    if (initial) _baseline = _composeBase();
     _loadDns(profile, initial: initial);
   }
 
@@ -452,7 +448,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
     _loadingDns = false;
     if (initial) {
       _baselineDnsInput = input;
-      _baseline = _applyComposed(_cloneProfile(_initialBase), composed);
+      _baseline = _applyComposed(_cloneProfile(_baseline), composed);
       _dnsReady = true;
     }
     final built = _composeWith(composed);
@@ -1030,6 +1026,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       required TextEditingController field,
       required String hint,
       required void Function(String text) onAdd,
+      bool busy = false,
       Widget? extra,
     }) => LayoutBuilder(
       builder: (context, constraints) {
@@ -1038,14 +1035,14 @@ class _RoutingEditorState extends State<RoutingEditor> {
           name: hint,
           controller: field,
           hint: hint,
-          onSubmitted: onAdd,
+          onSubmitted: busy ? null : onAdd,
           fieldKey: ValueKey('routing-field:$key'),
         );
         final add = ValueListenableBuilder<TextEditingValue>(
           valueListenable: field,
           builder: (context, value, child) => FilledButton.tonal(
             key: ValueKey('routing-$key'),
-            onPressed: value.text.trim().isEmpty
+            onPressed: busy || value.text.trim().isEmpty
                 ? null
                 : () => onAdd(field.text),
             child: child,
@@ -1367,7 +1364,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
     Future<void> addSystem(String text) async {
       final current = _system;
-      if (current == null || !_dnsReady || _loadingDns) return;
+      if (current == null || !_dnsReady || _loadingDns || _pendingSystemAdd != null) return;
       final tokens = text.split(RegExp(r'[\s,]+')).where((s) => s.isNotEmpty).toList();
       if (tokens.isEmpty) {
         setState(() { _cancelPendingSystemAdd(); if (_systemAdd.text == text) _systemAdd.clear(); _error = null; });
@@ -1484,6 +1481,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
                       key: 'dns-system-add',
                       field: _systemAdd,
                       hint: l10n.dnsSystemAddHint,
+                      busy: _pendingSystemAdd != null,
                       onAdd: (text) => unawaited(addSystem(text)),
                     ),
                   ],
@@ -1896,14 +1894,17 @@ class _RoutingEditorState extends State<RoutingEditor> {
     builder: (context, _) => _page(context),
   );
 
-  Widget _blockEdits(bool blocked, Widget child) => !blocked
-      ? child
-      : AbsorbPointer(
-          child: Focus(
-            canRequestFocus: false, descendantsAreFocusable: false, descendantsAreTraversable: false,
-            child: ExcludeSemantics(child: Opacity(opacity: 0.6, child: child)),
+  Widget _blockEdits(bool blocked, Widget child) => AbsorbPointer(
+        absorbing: blocked,
+        child: Focus(
+          canRequestFocus: false, skipTraversal: true,
+          descendantsAreFocusable: !blocked, descendantsAreTraversable: !blocked,
+          child: ExcludeSemantics(
+            excluding: blocked,
+            child: Opacity(opacity: blocked ? 0.6 : 1, child: child),
           ),
-        );
+        ),
+      );
 
   Widget _page(BuildContext context) {
     final dnsInput = _dnsReady && !_loadingDns ? _dnsComposeInput() : null;

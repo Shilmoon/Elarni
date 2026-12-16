@@ -1134,6 +1134,10 @@ void main() {
       expect(ed.saved(), isNull);
       await tester.enterText(find.byKey(const ValueKey('routing-field:dns-system-add')), 'second.lan');
       await tester.pump();
+      expect(tester.widget<FilledButton>(find.byKey(const ValueKey('routing-dns-system-add'))).onPressed, isNull);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.tap(find.byKey(const ValueKey('routing-dns-system-add')), warnIfMissed: false);
+      await tester.pump();
       systemGate.complete();
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('routing-dns-system:first.lan')), findsOneWidget);
