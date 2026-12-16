@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/libxray/nodep"
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
 	"github.com/xtls/xray-core/common/errors"
@@ -817,4 +818,140 @@ func freePort(t *testing.T) int {
 	}
 	t.Fatal("no free port below the ephemeral range")
 	return 0
+}
+
+// Replays the shared probe_schedule.json contract fixture against Go's probe
+// budget calculation (nodep.ProbeLimit) and invokePing / prepareProbe limit guards.
+func TestProbeScheduleAndRequestLimitContract(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "native", "elarni-domain", "tests", "fixtures", "probe_schedule.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		SchemaVersion int `json:"schemaVersion"`
+		ScheduleCases []struct {
+			Name  string `json:"name"`
+			Kind  string `json:"kind"`
+			Cases []struct {
+				Timeout       int    `json:"timeout"`
+				Samples       int    `json:"samples"`
+				Mode          string `json:"mode"`
+				ExpectSeconds int    `json:"expectSeconds"`
+				ExpectLimitMs int    `json:"expectLimitMs"`
+			} `json:"cases"`
+		} `json:"scheduleCases"`
+		RequestLimitCases []struct {
+			Name     string         `json:"name"`
+			Caller   string         `json:"caller"`
+			Protocol string         `json:"protocol"`
+			Request  map[string]any `json:"request"`
+			Accepted bool           `json:"accepted"`
+			Error    string         `json:"error"`
+		} `json:"requestLimitCases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.SchemaVersion != 1 {
+		t.Fatalf("schemaVersion = %d, want 1", fixture.SchemaVersion)
+	}
+	budgetChecked := 0
+	for _, sc := range fixture.ScheduleCases {
+		if sc.Kind != "budget" {
+			continue
+		}
+		for _, tc := range sc.Cases {
+			got := nodep.ProbeLimit(tc.Timeout, tc.Samples, tc.Mode)
+			want := time.Duration(tc.ExpectLimitMs) * time.Millisecond
+			if got != want {
+				t.Errorf("%s timeout=%d samples=%d mode=%q: ProbeLimit=%v, want %v",
+					sc.Name, tc.Timeout, tc.Samples, tc.Mode, got, want)
+			}
+			budgetChecked++
+		}
+	}
+	if budgetChecked == 0 {
+		t.Fatal("no budget cases replayed from probe_schedule.json")
+	}
+
+	goCases := 0
+	for _, tc := range fixture.RequestLimitCases {
+		if tc.Caller != "go" {
+			continue
+		}
+		goCases++
+		t.Run(tc.Name, func(t *testing.T) {
+			req := map[string]any{
+				"runningCore": true,
+				"url":         "https://example.test/check",
+			}
+			for key, value := range tc.Request {
+				switch key {
+				case "omitExpectedBody":
+					// Explicitly leave expectedBody absent so PingRequest.ExpectedBody stays nil.
+				case "expectedBodyRepeat":
+					req["expectedBody"] = strings.Repeat("a", int(value.(float64)))
+				default:
+					req[key] = value
+				}
+			}
+			payload, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response struct {
+				Success bool   `json:"success"`
+				Error   string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(invokePing(payload)), &response); err != nil {
+				t.Fatal(err)
+			}
+			if tc.Accepted {
+				// RunningCore without a live core stops right after passing invoke.go's request validator.
+				if response.Success || response.Error != "not_connected" {
+					t.Fatalf("accepted request failed validation: success=%v error=%q (want not_connected)", response.Success, response.Error)
+				}
+			} else {
+				if response.Success || response.Error != tc.Error {
+					t.Fatalf("rejected request got success=%v error=%q, want error=%q", response.Success, response.Error, tc.Error)
+				}
+			}
+		})
+	}
+	if goCases == 0 {
+		t.Fatal("no Go requestLimitCases replayed from probe_schedule.json")
+	}
+
+	// Pin prepareProbe admission bounds (timeout 1..=15, samples 0..=5, transfer rejects samples != 0).
+	for _, adm := range []struct {
+		name     string
+		payload  map[string]any
+		accepted bool
+	}{
+		{"timeout_0", map[string]any{"operationId": "00000000-0000-4000-8000-000000000201", "timeout": 0, "samples": 0}, false},
+		{"timeout_1", map[string]any{"operationId": "00000000-0000-4000-8000-000000000202", "timeout": 1, "samples": 0}, true},
+		{"timeout_15_samples_5", map[string]any{"operationId": "00000000-0000-4000-8000-000000000203", "timeout": 15, "samples": 5}, true},
+		{"timeout_16", map[string]any{"operationId": "00000000-0000-4000-8000-000000000204", "timeout": 16, "samples": 0}, false},
+		{"samples_neg1", map[string]any{"operationId": "00000000-0000-4000-8000-000000000205", "timeout": 5, "samples": -1}, false},
+		{"samples_6", map[string]any{"operationId": "00000000-0000-4000-8000-000000000206", "timeout": 5, "samples": 6}, false},
+		{"transfer_with_samples", map[string]any{"operationId": "00000000-0000-4000-8000-000000000207", "timeout": 5, "samples": 1, "transfer": true}, false},
+		{"transfer_no_samples", map[string]any{"operationId": "00000000-0000-4000-8000-000000000208", "timeout": 5, "samples": 0, "transfer": true}, true},
+	} {
+		t.Run("prepareProbe_"+adm.name, func(t *testing.T) {
+			rawPayload, _ := json.Marshal(adm.payload)
+			var resp invokeResponse
+			if err := json.Unmarshal([]byte(invokeProbeOperation(LibXrayMethodPrepareProbe, rawPayload)), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if resp.Success {
+				defer invokeProbeOperation(LibXrayMethodReleaseProbe, rawPayload)
+			}
+			if resp.Success != adm.accepted {
+				t.Fatalf("prepareProbe %s: success=%v err=%q, want accepted=%v", adm.name, resp.Success, resp.Err, adm.accepted)
+			}
+			if !adm.accepted && resp.Err != "probe_admission_failed" {
+				t.Fatalf("prepareProbe %s: err=%q, want probe_admission_failed", adm.name, resp.Err)
+			}
+		})
+	}
 }
