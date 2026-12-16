@@ -227,6 +227,41 @@ struct NativeControlChecks {
     defaults.set(keptIntent, forKey: "ElarniConnectionIntentV1")
     print("PASS a Shortcuts Connect without a selected server fails instead of reporting success")
 
+    currentCheck = "classifyLinkActionFixture"
+    do {
+      let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/link_actions.json")
+      let cases = (try JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any])?["cases"] as? [[String: Any]] ?? []
+      guard cases.count >= 40 else { throw Failure(message: "missing link_actions.json golden cases") }
+      var seenActions = Set<String>(), nonCommands = 0
+      for item in cases {
+        let name = item["name"] as? String ?? "unnamed"
+        guard item["operation"] as? String == "classifyLinkAction",
+              let link = (item["payload"] as? [String: Any])?["link"] as? String,
+              let response = item["response"] as? [String: Any], let kind = response["kind"] as? String else {
+          throw Failure(message: "malformed link_actions.json case \(name)")
+        }
+        let expected: String? = kind == "action" ? response["action"] as? String : nil
+        if let expected { seenActions.insert(expected) } else { nonCommands += 1 }
+        guard RoutingDomainDecoder.classifyLinkAction(link) == expected else {
+          throw Failure(message: "classifyLinkAction mismatch for \(name)")
+        }
+      }
+      guard seenActions == ["connect", "disconnect", "toggle", "status"], nonCommands >= 15 else {
+        throw Failure(message: "incomplete link_actions.json coverage")
+      }
+      for bad: [String: Any] in [
+        [:], ["schemaVersion": 2, "kind": "action", "action": "connect"], ["schemaVersion": true, "kind": "action", "action": "connect"],
+        ["schemaVersion": 1.0, "kind": "action", "action": "connect"], ["schemaVersion": "1", "kind": "action", "action": "connect"],
+        ["schemaVersion": 1, "kind": "other", "action": NSNull()], ["schemaVersion": 1, "kind": "action", "action": NSNull()],
+        ["schemaVersion": 1, "kind": "action", "action": "open"], ["schemaVersion": 1, "kind": "action", "action": "unknown"],
+        ["schemaVersion": 1, "kind": "nonCommand", "action": "connect"],
+      ] where RoutingDomainDecoder.decodeLinkAction(bad) != nil {
+        throw Failure(message: "decodeLinkAction accepted malformed reply \(bad)")
+      }
+      print("PASS macOS classifyLinkAction matches shared link_actions.json fixture and rejects malformed replies")
+    }
+
     currentCheck = "startStopCancellation"
     let startingMessenger = ControlMessenger()
     var pendingLoad: CheckedContinuation<[NETunnelProviderManager], Error>?

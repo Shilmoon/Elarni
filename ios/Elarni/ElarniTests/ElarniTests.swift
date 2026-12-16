@@ -5287,6 +5287,33 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(ToggleConnectionIntent.authenticationPolicy, .requiresLocalDeviceAuthentication)
   }
 
+  func testClassifyLinkActionMatchesSharedFixture() throws {
+    let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/link_actions.json")
+    let root = try XCTUnwrap(JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any])
+    let cases = try XCTUnwrap(root["cases"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(cases.count, 40)
+    var seenActions = Set<String>(), nonCommands = 0
+    for item in cases {
+      let name = try XCTUnwrap(item["name"] as? String)
+      XCTAssertEqual(item["operation"] as? String, "classifyLinkAction", name)
+      let link = try XCTUnwrap((item["payload"] as? [String: Any])?["link"] as? String)
+      let response = try XCTUnwrap(item["response"] as? [String: Any])
+      let expected: String? = try XCTUnwrap(response["kind"] as? String) == "action" ? try XCTUnwrap(response["action"] as? String) : nil
+      if let expected { seenActions.insert(expected) } else { nonCommands += 1 }
+      XCTAssertEqual(RoutingDomainDecoder.classifyLinkAction(link), expected, name)
+    }
+    XCTAssertEqual(seenActions, ["connect", "disconnect", "toggle", "status"])
+    XCTAssertGreaterThanOrEqual(nonCommands, 15)
+    for bad: [String: Any] in [
+      [:], ["schemaVersion": 2, "kind": "action", "action": "connect"], ["schemaVersion": true, "kind": "action", "action": "connect"],
+      ["schemaVersion": 1.0, "kind": "action", "action": "connect"], ["schemaVersion": "1", "kind": "action", "action": "connect"],
+      ["schemaVersion": 1, "kind": "other", "action": NSNull()], ["schemaVersion": 1, "kind": "action", "action": NSNull()],
+      ["schemaVersion": 1, "kind": "action", "action": "open"], ["schemaVersion": 1, "kind": "action", "action": "unknown"],
+      ["schemaVersion": 1, "kind": "nonCommand", "action": "connect"],
+    ] { XCTAssertNil(RoutingDomainDecoder.decodeLinkAction(bad), "\(bad)") }
+  }
+
   func testExternalConnectionURLsRequireConfirmation() async throws {
     let model = IOSAppModel()
     await model.start()

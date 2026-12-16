@@ -1920,7 +1920,7 @@ final class IOSAppModel {
     Task {
       await start()
       guard loaded else { return }
-    if let action = TunnelCommandCoordinator.connectionAction(from: url.absoluteString) {
+    if let action = RoutingDomainDecoder.classifyLinkAction(url.absoluteString) {
         // Links come from web pages and other apps; ContentView confirms state changes and imports.
         switch action {
         case "connect": linkConnectRequested = true

@@ -1026,7 +1026,7 @@ final class TunnelMethodChannel {
     for value in values {
       do {
         try Task.checkCancellation()
-        if let action = TunnelCommandCoordinator.connectionAction(from: value) {
+        if let action = RoutingDomainDecoder.classifyLinkAction(value) {
           try await performConnectionAction(action, confirm: true)
           continue
         }
@@ -1054,7 +1054,7 @@ final class TunnelMethodChannel {
   }
 
   /// Runs a connection link's action ("connect", "disconnect", "toggle" or "status", as
-  /// `TunnelCommandCoordinator.connectionAction` names them) and the Shortcuts actions. A link
+  /// `RoutingDomainDecoder.classifyLinkAction` names them) and the Shortcuts actions. A link
   /// confirms connect/disconnect state changes first; an authenticated Shortcuts action does not.
   @MainActor
   func performConnectionAction(_ action: String, confirm: Bool) async throws {

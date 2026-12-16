@@ -16,23 +16,23 @@ enum ConnectionAction {
   toggle,
   status;
 
-  static ConnectionAction? fromLink(String value) {
-    final uri = Uri.tryParse(value);
-    if (value != value.trim() ||
-        uri == null ||
-        !{'elarni', 'incy', 'happ'}.contains(uri.scheme.toLowerCase()) ||
-        uri.userInfo.isNotEmpty ||
-        uri.hasPort ||
-        uri.hasQuery ||
-        uri.hasFragment ||
-        (uri.path.isNotEmpty && uri.path != '/'))
-      return null;
-    return switch (uri.host.toLowerCase()) {
-      'connect' || 'open' => connect,
-      'disconnect' || 'close' => disconnect,
-      'toggle' => toggle,
-      'status' => status,
-      _ => null,
+  static ConnectionAction? decode(Map<String, Object?> reply) {
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw const FormatException('Unsupported link action schema version.');
+    }
+    return switch (reply['kind']) {
+      'nonCommand' => reply['action'] == null
+          ? null
+          : throw const FormatException('Unexpected action for nonCommand link.'),
+      'action' => switch (reply['action']) {
+        'connect' => connect,
+        'disconnect' => disconnect,
+        'toggle' => toggle,
+        'status' => status,
+        _ => throw const FormatException('Unknown link action.'),
+      },
+      _ => throw const FormatException('Invalid link action kind.'),
     };
   }
 }
