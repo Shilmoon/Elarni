@@ -170,11 +170,22 @@ func StartPolicyLatency(spec PolicyLatencySpec) error {
 // StopPolicyLatency stops the active latency selection controller without disturbing
 // unrelated policy groups, Recovery, or open listeners.
 func StopPolicyLatency() {
+	notify := false
 	coreServerMu.Lock()
 	lt := corePolicyLatency
 	corePolicyLatency = nil
+	if lt != nil && coreServer == lt.server && coreServer != nil && coreServer.IsHealthy() &&
+		corePolicy != nil && corePolicy.sessionID == lt.sessionID && lt.routes != nil {
+		beforeSeq := lt.routes.PolicySequence()
+		if afterSnap, err := lt.routes.AdvancePolicySequence(); err == nil && afterSnap != nil && afterSnap.PolicySequence() != beforeSeq {
+			notify = true
+		}
+	}
 	coreServerMu.Unlock()
 	lt.stop()
+	if notify {
+		policyChanged()
+	}
 }
 
 // CheckPolicyLatencyGroup requests an immediate coalesced latency check of one installed
@@ -290,6 +301,7 @@ func startPolicyLatency(spec PolicyLatencySpec, timings policyLatencyTimings) er
 	if err != nil {
 		return err
 	}
+	base.probeType = ProbeTypeLatency
 	ctrl := &policyLatencyController{
 		policyFallbackController: base,
 		sweepInterval:            timings.sweepInterval,
@@ -526,8 +538,12 @@ func (c *policyLatencyController) onReloadLocked(nextSession *PolicySession, pos
 			continue
 		}
 		hadEligible, prevActive := c.anyEligibleLocked(lg), lg.active
+		prevActiveStalled := prevActive >= 0 && prevActive < len(lg.members) && lg.members[prevActive].stalled
 		anyEligible, anyNewlyPrepared := c.syncLatencyGroupMembersLocked(lg, meta, mg.Members, postSnap, manager, now, nowReal)
 		if lg.active < 0 {
+			if prevActiveStalled {
+				lg.requireTransferOnRecovery = true
+			}
 			lg.resetActiveTransient()
 			meta.selectedAt, meta.nextSweepAt, meta.forceFreshSweep = time.Time{}, time.Time{}, false
 			if anyEligible {
@@ -686,7 +702,7 @@ func (c *policyLatencyController) probeCandidatesOnTarget(
 	probeOne := func(idx int, cand fallbackCandidate) {
 		bypass := forceBypassCache || cand.failed || cand.stalled
 		began := c.healthNow()
-		res := c.runOneProbe(ctx, groupSlot, cand.slot, targetURL, ProbeTypeOrdinary, priority, bypass, bypass)
+		res := c.runOneProbe(ctx, groupSlot, cand.slot, targetURL, ProbeTypeLatency, priority, bypass, false)
 		results[idx] = latencyProbeOutcome{cand: cand, res: res, probeBeganReal: began}
 	}
 	if len(cands) <= 1 {
@@ -787,14 +803,24 @@ func (c *policyLatencyController) selectLowestLatencyCandidate(
 }
 
 func (c *policyLatencyController) runInitialSweep(g *fallbackGroupState, ep fallbackEpoch) {
+	now := c.now()
 	c.mu.Lock()
-	cands := c.eligibleCandidatesLocked(g, -1, -1, time.Time{}, false)
+	cands := c.eligibleCandidatesLocked(g, -1, -1, now, true)
+	anyEligible := c.anyEligibleLocked(g)
 	requireTransfer := g.requireTransferOnRecovery
 	c.mu.Unlock()
 	if len(cands) == 0 {
-		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, _ time.Time) bool {
-			changed := g.checking || g.needsInitialSweep || g.exhausted
-			g.checking, g.needsInitialSweep, g.exhausted = false, false, false
+		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, commitNow time.Time) bool {
+			if !anyEligible {
+				changed := g.checking || g.needsInitialSweep || g.exhausted
+				g.checking, g.needsInitialSweep, g.exhausted = false, false, false
+				return changed
+			}
+			changed := g.checking || g.needsInitialSweep || !g.exhausted
+			g.active, g.needsInitialSweep, g.exhausted, g.checking = -1, false, true, false
+			meta := c.meta[g.slot]
+			meta.selectedAt, meta.nextSweepAt = time.Time{}, time.Time{}
+			g.nextRetryAt = c.computeNextRetryAtLocked(g, commitNow)
 			return changed
 		})
 		return
@@ -838,11 +864,23 @@ func (c *policyLatencyController) runBlockedRecoveryPass(g *fallbackGroupState, 
 	if selected || !c.epochValid(ep) {
 		return
 	}
-	c.mu.Lock()
-	if c.epochMatchesLocked(ep) && g.active < 0 {
-		g.nextRetryAt = c.nextRetryDueLocked(g, c.now(), sawNonFailure)
-	}
-	c.mu.Unlock()
+	c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, doneNow time.Time) bool {
+		if g.active >= 0 {
+			return false
+		}
+		anyFailed := false
+		for _, m := range g.members {
+			if c.isMemberEligible(m) && (!m.failedAt.IsZero() || m.stalled) {
+				anyFailed = true
+				break
+			}
+		}
+		wantChecking := !anyFailed
+		changed := g.checking != wantChecking || !g.exhausted
+		g.checking, g.exhausted = wantChecking, true
+		g.nextRetryAt = c.nextRetryDueLocked(g, doneNow, sawNonFailure)
+		return changed
+	})
 }
 
 func (c *policyLatencyController) stepActiveGroup(g *fallbackGroupState, ep fallbackEpoch) {
@@ -993,6 +1031,9 @@ func (c *policyLatencyController) failoverRound(g *fallbackGroupState, ep fallba
 		}
 		m.probedAt = now
 		m.recordFailure(reason, stalledFailure, doubtedReal, oldGen, now)
+	}
+	if stalledFailure {
+		g.requireTransferOnRecovery = true
 	}
 	cands := c.eligibleCandidatesLocked(g, failedIdx, -1, now, true)
 	c.mu.Unlock()

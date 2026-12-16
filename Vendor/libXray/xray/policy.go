@@ -2346,7 +2346,7 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 	if req.ProbeType == "" {
 		req.ProbeType = ProbeTypeOrdinary
 	}
-	if req.ProbeType != ProbeTypeOrdinary && req.ProbeType != ProbeTypeTransfer {
+	if req.ProbeType != ProbeTypeOrdinary && req.ProbeType != ProbeTypeLatency && req.ProbeType != ProbeTypeTransfer {
 		return ProbeResult{}, fmt.Errorf("%w: unsupported probe type", ErrPolicyInvalid)
 	}
 	parsedURL, err := url.Parse(req.TargetURL)
@@ -2507,7 +2507,8 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 			return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: err}
 		}
 		var runRes ProbeRunResult
-		if req.ProbeType == ProbeTypeTransfer {
+		switch req.ProbeType {
+		case ProbeTypeTransfer:
 			tr := nodep.TransferHTTPRequestWithHeaderTimeout(dialCtx, dialClient(dialCtx, nil, adm.DialObserver()), req.TargetURL, headerTimeout, limits)
 			switch tr.Verdict {
 			case nodep.TransferOK:
@@ -2517,7 +2518,33 @@ func probePolicyMember(ctx context.Context, schedOverride *ProbeScheduler, req P
 			default:
 				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, TransferVerdict: tr.Verdict, TransferBytes: tr.Bytes, Err: tr.Err}
 			}
-		} else {
+		case ProbeTypeLatency:
+			httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
+			if err != nil {
+				runRes = ProbeRunResult{Outcome: ProbeOutcomeInconclusive, Err: err}
+			} else {
+				resp, err := dialClient(dialCtx, nil, adm.DialObserver()).Do(httpReq)
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				switch {
+				case err == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 400:
+					runRes = ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+				case err == nil:
+					status := 0
+					if resp != nil {
+						status = resp.StatusCode
+					}
+					runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: fmt.Errorf("unexpected HTTP status %d", status)}
+				default:
+					if mapped, nonFailure := ClassifyProbeSchedulerError(err); nonFailure {
+						runRes = ProbeRunResult{Outcome: mapped, Err: err}
+					} else {
+						runRes = ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+					}
+				}
+			}
+		default:
 			var heard atomic.Bool
 			httpReq, err := http.NewRequestWithContext(dialCtx, http.MethodGet, req.TargetURL, nil)
 			if err != nil {

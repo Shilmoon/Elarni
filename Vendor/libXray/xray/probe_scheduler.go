@@ -174,11 +174,13 @@ func parseProbePriority(raw string) (ProbePriority, bool) {
 	}
 }
 
-// ProbeType distinguishes ordinary probes from 96,000-byte stall-confirmation transfer checks.
+// ProbeType distinguishes ordinary reachability probes, strict valid-response latency probes,
+// and 96,000-byte stall-confirmation transfer checks.
 type ProbeType string
 
 const (
 	ProbeTypeOrdinary ProbeType = "ordinary"
+	ProbeTypeLatency  ProbeType = "latency"
 	ProbeTypeTransfer ProbeType = "transfer"
 )
 
@@ -237,7 +239,7 @@ type ProbeCompatibility struct {
 func (c ProbeCompatibility) isCacheable() bool {
 	return c.EffectiveServerIdentity != "" &&
 		c.ProbeTarget != "" &&
-		(c.ProbeType == ProbeTypeOrdinary || c.ProbeType == ProbeTypeTransfer)
+		(c.ProbeType == ProbeTypeOrdinary || c.ProbeType == ProbeTypeLatency || c.ProbeType == ProbeTypeTransfer)
 }
 
 // ProbeRequest describes one core-owned probe scheduled through ProbeScheduler.

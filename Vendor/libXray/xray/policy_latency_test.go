@@ -1,13 +1,16 @@
 package xray
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1461,6 +1464,764 @@ func TestPolicyLatencyDelayedPassiveDialFailureAndStalledChallengerSweep(t *test
 		}
 		if snap.Groups[0].Members[1].State != PolicyMemberStateUnavailable || snap.Groups[0].Members[1].Reason != "stalled" {
 			t.Fatalf("B should remain stalled after failed transfer confirmation: %+v", snap.Groups[0].Members[1])
+		}
+	})
+}
+
+// latencyRawCONNECTExit is a loopback HTTP CONNECT proxy that replies with arbitrary raw bytes
+// inside the tunnel (used to pin malformed HTTP, TLS failure after raw bytes, and 5xx rejections).
+type latencyRawCONNECTExit struct {
+	port     int
+	rawReply string
+	hits     atomic.Int64
+	ln       net.Listener
+}
+
+func newLatencyRawCONNECTExit(t *testing.T, rawReply string) *latencyRawCONNECTExit {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &latencyRawCONNECTExit{port: ln.Addr().(*net.TCPAddr).Port, rawReply: rawReply, ln: ln}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				first, err := br.ReadString('\n')
+				if err != nil || !strings.HasPrefix(first, "CONNECT ") {
+					return
+				}
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" || line == "\n" {
+						break
+					}
+				}
+				if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+					return
+				}
+				buf := make([]byte, 1024)
+				if _, err := br.Read(buf); err != nil {
+					return
+				}
+				e.hits.Add(1)
+				_, _ = io.WriteString(c, e.rawReply)
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return e
+}
+
+// Round 1 Finding 1 (P1): Invalid responses (malformed HTTP, TLS error after raw bytes, HTTP 500)
+// MUST NEVER win latency selection, and loose ProbeTypeOrdinary cached samples MUST NOT leak into url-test.
+func TestPolicyLatencyRejectsInvalidResponsesAndIsolatesOrdinarySamples(t *testing.T) {
+	t.Run("malformed_http_and_500_lose_to_valid_204_and_ordinary_cache_isolated", func(t *testing.T) {
+		t.Cleanup(func() { _ = StopXray() })
+		malformedA := newLatencyRawCONNECTExit(t, "NOT_HTTP_GARBAGE\r\n\r\n")
+		status500B := newLatencyRawCONNECTExit(t, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		validC := newFallbackTestExit(t, "valid-C")
+		defaultObs := newFallbackTestExit(t, "default-obs")
+		directObs := newFallbackTestExit(t, "direct-obs")
+		socksPort := freePort(t)
+
+		cfg := map[string]any{
+			"log":          map[string]any{"loglevel": "none"},
+			"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+			"inbounds": []any{
+				map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "default-proxy", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": defaultObs.port}},
+				map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": directObs.address}},
+				map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+				map[string]any{"tag": "elarni-policy-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": malformedA.port}},
+				map[string]any{"tag": "elarni-policy-b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": status500B.port}},
+				map[string]any{"tag": "elarni-policy-c", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": validC.port}},
+			},
+			"routing": map[string]any{
+				"domainStrategy": "AsIs",
+				"balancers": []any{
+					map[string]any{"tag": "elarni-policy-ut", "selector": []string{"elarni-exact:elarni-policy-block"}},
+				},
+				"rules": []any{
+					map[string]any{"type": "field", "ruleTag": "r-ut", "domain": []string{"full:latency.test"}, "balancerTag": "elarni-policy-ut"},
+					map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "default-proxy"},
+				},
+			},
+		}
+		manifest := map[string]any{
+			"version": 1, "revision": 1, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+			"groups": []any{
+				map[string]any{
+					"slot": 0, "balancer": "elarni-policy-ut", "strategy": "url-test",
+					"members": []any{
+						map[string]any{"slot": 0, "tag": "elarni-policy-a", "prepared": true},
+						map[string]any{"slot": 1, "tag": "elarni-policy-b", "prepared": true},
+						map[string]any{"slot": 2, "tag": "elarni-policy-c", "prepared": true},
+					},
+				},
+			},
+			"rules": []any{map[string]any{"slot": 0, "tags": []string{"r-ut"}, "group": 0}},
+			"owners": []any{
+				map[string]any{"tag": "elarni-policy-a", "group": 0, "member": 0},
+				map[string]any{"tag": "elarni-policy-b", "group": 0, "member": 1},
+				map[string]any{"tag": "elarni-policy-c", "group": 0, "member": 2},
+			},
+		}
+		_, initial := startPolicyFixture(t, cfg, manifest)
+
+		clock := newFakeProbeClock(time.Date(2026, 12, 16, 14, 0, 0, 0, time.UTC))
+		sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+		// Pre-populate ProbeScheduler's fresh cache with a loose ProbeTypeOrdinary success on malformedA
+		// (which succeeds via heard.Load()). url-test MUST NOT reuse this ProbeTypeOrdinary sample!
+		ordRes, err := probePolicyMember(context.Background(), sched, PolicyMemberProbeRequest{
+			GroupSlot: 0, MemberSlot: 0, TargetURL: "http://probe.test/generate_204", ProbeType: ProbeTypeOrdinary,
+		})
+		if err != nil || ordRes.Outcome != ProbeOutcomeSuccess {
+			t.Fatalf("expected loose ProbeTypeOrdinary to pass on raw bytes via heard.Load(), got (%+v, %v)", ordRes, err)
+		}
+		hitsBefore := malformedA.hits.Load()
+
+		// Even with validC slightly delayed, fast malformedA and fast 500 status500B MUST fail and validC MUST win!
+		validC.probeDelayMs.Store(20)
+		if err := startPolicyLatency(
+			PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}},
+			testLatencyTimings(clock, sched),
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		snap := waitPolicyGroupState(t, 3*time.Second, 0, "valid C wins over malformed A and 500 B", func(g PolicyGroupStatus) bool {
+			return g.State == PolicyGroupStateReady && g.Active != nil
+		})
+		if *snap.Groups[0].Active != 2 {
+			t.Fatalf("active = %d, want 2 (valid-C); malformed/500 member won: %+v", *snap.Groups[0].Active, snap.Groups[0])
+		}
+		if malformedA.hits.Load() <= hitsBefore {
+			t.Fatalf("url-test reused ProbeTypeOrdinary cached sample for malformedA (hits before=%d after=%d)", hitsBefore, malformedA.hits.Load())
+		}
+		if snap.Groups[0].Members[0].State != PolicyMemberStateUnavailable || snap.Groups[0].Members[1].State != PolicyMemberStateUnavailable {
+			t.Fatalf("expected malformed A and 500 B unavailable, got A=%+v B=%+v", snap.Groups[0].Members[0], snap.Groups[0].Members[1])
+		}
+		if got := latencyHTTPRequest(t, socksPort, "latency.test"); got != "valid-C" {
+			t.Fatalf("traffic = %q, want valid-C", got)
+		}
+	})
+
+	t.Run("tls_error_after_raw_bytes_fails_latency_probe", func(t *testing.T) {
+		t.Cleanup(func() { _ = StopXray() })
+		// Responds with plaintext bytes on an HTTPS probe -> TLS record header error after reading bytes!
+		badTLS := newLatencyRawCONNECTExit(t, "HTTP/1.1 200 OK\r\n\r\nnot-tls")
+		defaultObs := newFallbackTestExit(t, "default-obs")
+		socksPort := freePort(t)
+		cfg := map[string]any{
+			"log":          map[string]any{"loglevel": "none"},
+			"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+			"inbounds":     []any{map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}}},
+			"outbounds": []any{
+				map[string]any{"tag": "default-proxy", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": defaultObs.port}},
+				map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+				map[string]any{"tag": "elarni-policy-tls", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": badTLS.port}},
+			},
+			"routing": map[string]any{
+				"domainStrategy": "AsIs",
+				"balancers":      []any{map[string]any{"tag": "elarni-policy-ut", "selector": []string{"elarni-exact:elarni-policy-block"}}},
+				"rules": []any{
+					map[string]any{"type": "field", "ruleTag": "r-ut", "domain": []string{"full:latency.test"}, "balancerTag": "elarni-policy-ut"},
+					map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "default-proxy"},
+				},
+			},
+		}
+		manifest := map[string]any{
+			"version": 1, "revision": 1, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+			"groups": []any{map[string]any{
+				"slot": 0, "balancer": "elarni-policy-ut", "strategy": "url-test",
+				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-tls", "prepared": true}},
+			}},
+			"rules":  []any{map[string]any{"slot": 0, "tags": []string{"r-ut"}, "group": 0}},
+			"owners": []any{map[string]any{"tag": "elarni-policy-tls", "group": 0, "member": 0}},
+		}
+		_, initial := startPolicyFixture(t, cfg, manifest)
+		clock := newFakeProbeClock(time.Date(2026, 12, 16, 14, 5, 0, 0, time.UTC))
+		sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+		latRes, err := probePolicyMember(context.Background(), sched, PolicyMemberProbeRequest{
+			GroupSlot: 0, MemberSlot: 0, TargetURL: "https://probe.test/generate_204", ProbeType: ProbeTypeLatency,
+		})
+		if err != nil || latRes.Outcome != ProbeOutcomeFailed {
+			t.Fatalf("ProbeTypeLatency on TLS error = (%+v, %v), want ProbeOutcomeFailed", latRes, err)
+		}
+	})
+}
+
+// Round 1 Finding 2 (P1): Advancing scheduler NetworkGeneration BEFORE controller notifyNetworkChanged
+// MUST immediately reject stale-epoch commits for both url-test and fallback.
+func TestPolicyLatencyStaleWinnerRejectedAfterSchedulerNetworkChange(t *testing.T) {
+	_, _, _, _, _, _, initial := startLatencyFixture(t)
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 14, 10, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+	timings := testLatencyTimings(clock, sched)
+	timings.probeFunc = func(_ context.Context, _ int, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+		lats := []time.Duration{100 * time.Millisecond, 140 * time.Millisecond, 160 * time.Millisecond}
+		return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: lats[memberSlot], CompletedAt: clock.Now()}, nil
+	}
+	if err := startPolicyLatency(PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}, timings); err != nil {
+		t.Fatal(err)
+	}
+	snap := waitPolicyGroupState(t, 3*time.Second, 0, "initial ready on A", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+	gen0 := snap.Groups[0].Generation
+	waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+
+	ctrl := corePolicyLatency
+	oldEp, ok := ctrl.snapshotEpoch()
+	if !ok {
+		t.Fatal("snapshotEpoch failed")
+	}
+
+	// Simulate the exact window in FailoverNetworkChanged() where sched.NotifyNetworkChanged()
+	// advances netGen BEFORE ctrl.notifyNetworkChanged(sched) runs!
+	sched.NotifyNetworkChanged()
+
+	if committed := ctrl.commitSelectionGuarded(ctrl.groups[0], oldEp, 1, nil, nil); committed {
+		t.Fatal("stale-epoch commitSelectionGuarded succeeded after sched.NotifyNetworkChanged() before controller notifyNetworkChanged")
+	}
+	if committed := ctrl.commitSelection(ctrl.groups[0], oldEp, 1, nil); committed {
+		t.Fatal("stale-epoch commitSelection succeeded after sched.NotifyNetworkChanged() before controller notifyNetworkChanged")
+	}
+	cur, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *cur.Groups[0].Active != 0 || cur.Groups[0].Generation != gen0 {
+		t.Fatalf("stale commit mutated active selection: %+v (want active=0 gen=%d)", cur.Groups[0], gen0)
+	}
+}
+
+// Round 1 Finding 3 (P1): Compatible reload marking a stalled active member unprepared mid-failover
+// MUST preserve mandatory 96,000-byte transfer confirmation before activating remaining candidates.
+func TestPolicyLatencyMidFailoverReloadPreservesPostStallTransferRequirement(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-obs")
+	directObs := newFallbackTestExit(t, "direct-obs")
+	socksPort := freePort(t)
+
+	cfg1, manifest1 := makeLatencyTestFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 1)
+	_, initial := startPolicyFixture(t, cfg1, manifest1)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 14, 20, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+	exitB.stallTransfer.Store(true)
+	exitC.down.Store(true)
+
+	spec := PolicyLatencySpec{
+		Targets:   []FailoverTarget{{URL: "http://probe.test/generate_204"}},
+		Transfers: []FailoverTarget{{URL: "http://probe.test/big"}},
+	}
+	if err := startPolicyLatency(spec, testLatencyTimings(clock, sched)); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "initial ready on A", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+	waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+
+	// Expire B's initial-sweep latency cache entry (30 s TTL) while staying inside the 60 s hold,
+	// so failoverRound performs a live /generate_204 probe on B that we can gate mid-failover.
+	clock.Advance(35 * time.Second)
+	waitLatencyGroupParked(t, clock, sched, "parked on A after cache TTL", nil)
+
+	// Gate B's failover 204 probe so we catch failover mid-flight BEFORE exhaustion commits.
+	bEntered := make(chan struct{})
+	bRelease := make(chan struct{})
+	var bOnce sync.Once
+	exitB.setProbeGate(bRelease, func(path string) {
+		if path == "/generate_204" {
+			bOnce.Do(func() { close(bEntered) })
+		}
+	})
+
+	stalledConn, _, greeting := openHoldThroughSOCKS(t, socksPort, "latency.test")
+	if greeting != "ready exit-A" {
+		t.Fatalf("HOLD greeting = %q, want ready exit-A", greeting)
+	}
+	exitA.stallTransfer.Store(true)
+	exitA.hangTraffic.Store(true)
+	_, _ = io.WriteString(stalledConn, "trigger-stall\n")
+	waitActiveHealthReason(t, corePolicyLatency, 0, 0, "silent")
+	clock.Advance(2 * time.Second)
+
+	select {
+	case <-bEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for mid-failover probe on B")
+	}
+	if hits := exitB.transferHits.Load(); hits != 0 {
+		t.Fatalf("expected 0 transfer hits on B before reload, got %d", hits)
+	}
+
+	// Compatible reload rev 2 marks stalled A unprepared while failover is still probing B!
+	cfg2, manifest2 := makeLatencyTestFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 2)
+	cfg2["outbounds"] = []any{
+		map[string]any{"tag": "default-proxy", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": defaultObs.port}},
+		map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": directObs.address}},
+		map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+		map[string]any{"tag": "elarni-policy-b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB.port}},
+		map[string]any{"tag": "elarni-policy-c", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitC.port}},
+		map[string]any{"tag": "elarni-policy-unprep", "protocol": "blackhole", "settings": map[string]any{}},
+	}
+	manifest2["groups"] = []any{
+		map[string]any{
+			"slot": 0, "balancer": "elarni-policy-ut", "strategy": "url-test",
+			"members": []any{
+				map[string]any{"slot": 0, "tag": "elarni-policy-a", "prepared": false},
+				map[string]any{"slot": 1, "tag": "elarni-policy-b", "prepared": true},
+				map[string]any{"slot": 2, "tag": "elarni-policy-c", "prepared": true},
+			},
+		},
+		map[string]any{"slot": 1, "balancer": "elarni-policy-empty", "strategy": "url-test", "members": []any{}},
+		map[string]any{"slot": 2, "balancer": "elarni-policy-unprep-ut", "strategy": "url-test", "members": []any{
+			map[string]any{"slot": 0, "tag": "elarni-policy-unprep", "prepared": false},
+		}},
+	}
+	manifest2["owners"] = []any{
+		map[string]any{"tag": "elarni-policy-b", "group": 0, "member": 1},
+		map[string]any{"tag": "elarni-policy-c", "group": 0, "member": 2},
+	}
+	cfgJSON2, manifestRaw2 := encodeLatencyFixture(t, cfg2, manifest2)
+	if _, err := ReloadRoutingWithPolicy(cfgJSON2, manifestRaw2, initial.Session, 1); err != nil {
+		t.Fatalf("ReloadRoutingWithPolicy(rev 2): %v", err)
+	}
+	exitB.setProbeGate(nil, nil)
+	close(bRelease)
+
+	// B's 204 passes, but B's 96 KB transfer stalls -> post-stall transfer requirement MUST block B!
+	snap := waitPolicyGroupState(t, 5*time.Second, 0, "reload initial sweep rejects stalled B on 96 KB transfer", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed"
+	})
+	if exitB.transferHits.Load() == 0 {
+		t.Fatal("expected 96 KB transfer check on B after mid-failover reload, got 0 transfer hits")
+	}
+	if snap.Groups[0].Members[1].Reason != "stalled" {
+		t.Fatalf("expected member B marked stalled, got %+v", snap.Groups[0].Members[1])
+	}
+	waitLatencyGroupParked(t, clock, sched, "parked blocked with B stalled", nil)
+
+	// Once B's 96 KB transfer recovers, B activates cleanly on the next 30 s retry!
+	exitB.stallTransfer.Store(false)
+	clock.Advance(DefaultPolicyLatencyRetryDelay)
+	waitPolicyGroupState(t, 3*time.Second, 0, "B activates once 96 KB transfer passes", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 1
+	})
+}
+
+// Round 1 Finding 4 (P2): Two exhausted url-test groups retrying the same effective server MUST
+// coalesce onto ONE fresh in-flight physical probe instead of duplicating recovery probes.
+func TestPolicyLatencyExhaustedRecoveryCoalescesSharedServerAcrossGroups(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+	sharedExit := newFallbackTestExit(t, "shared-exit")
+	defaultObs := newFallbackTestExit(t, "default-obs")
+	socksPort := freePort(t)
+	sharedExit.down.Store(true)
+
+	cfg := map[string]any{
+		"log":          map[string]any{"loglevel": "none"},
+		"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+		"inbounds":     []any{map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}}},
+		"outbounds": []any{
+			map[string]any{"tag": "default-proxy", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": defaultObs.port}},
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+			map[string]any{"tag": "elarni-policy-g0-s", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": sharedExit.port}},
+			map[string]any{"tag": "elarni-policy-g1-s", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": sharedExit.port}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers": []any{
+				map[string]any{"tag": "elarni-policy-g0", "selector": []string{"elarni-exact:elarni-policy-block"}},
+				map[string]any{"tag": "elarni-policy-g1", "selector": []string{"elarni-exact:elarni-policy-block"}},
+			},
+			"rules": []any{
+				map[string]any{"type": "field", "ruleTag": "r-g0", "domain": []string{"full:g0.test"}, "balancerTag": "elarni-policy-g0"},
+				map[string]any{"type": "field", "ruleTag": "r-g1", "domain": []string{"full:g1.test"}, "balancerTag": "elarni-policy-g1"},
+				map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "default-proxy"},
+			},
+		},
+	}
+	manifest := map[string]any{
+		"version": 1, "revision": 1, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+		"groups": []any{
+			map[string]any{"slot": 0, "balancer": "elarni-policy-g0", "strategy": "url-test", "members": []any{
+				map[string]any{"slot": 0, "tag": "elarni-policy-g0-s", "prepared": true},
+			}},
+			map[string]any{"slot": 1, "balancer": "elarni-policy-g1", "strategy": "url-test", "members": []any{
+				map[string]any{"slot": 0, "tag": "elarni-policy-g1-s", "prepared": true},
+			}},
+		},
+		"rules": []any{
+			map[string]any{"slot": 0, "tags": []string{"r-g0"}, "group": 0},
+			map[string]any{"slot": 1, "tags": []string{"r-g1"}, "group": 1},
+		},
+		"owners": []any{
+			map[string]any{"tag": "elarni-policy-g0-s", "group": 0, "member": 0},
+			map[string]any{"tag": "elarni-policy-g1-s", "group": 1, "member": 0},
+		},
+	}
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	if err := startPolicyLatency(
+		PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}},
+		testLatencyTimings(clock, sched),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	waitPolicyGroupState(t, 3*time.Second, 0, "group 0 exhausted", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed"
+	})
+	waitPolicyGroupState(t, 3*time.Second, 1, "group 1 exhausted", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed"
+	})
+	waitLatencyGroupParked(t, clock, sched, "both groups parked in 30 s backoff", nil)
+
+	// Bring sharedExit up with a probe gate so both groups' concurrent recovery probes overlap in flight!
+	sharedExit.probe204Hits.Store(0)
+	firstRecoveryHit := make(chan struct{})
+	releaseRecovery := make(chan struct{})
+	var hitOnce sync.Once
+	sharedExit.setProbeGate(releaseRecovery, func(path string) {
+		if path == "/generate_204" {
+			hitOnce.Do(func() { close(firstRecoveryHit) })
+		}
+	})
+	sharedExit.down.Store(false)
+
+	clock.Advance(DefaultPolicyLatencyRetryDelay)
+	select {
+	case <-firstRecoveryHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recovery probe on sharedExit")
+	}
+	// Wait until the second group has coalesced as a subscriber on the in-flight probe before releasing!
+	waitCondition(t, 3*time.Second, "second exhausted group coalesced in-flight", func() bool {
+		sched.mu.Lock()
+		defer sched.mu.Unlock()
+		return sched.activeSubscribers >= 1
+	})
+	close(releaseRecovery)
+	sharedExit.setProbeGate(nil, nil)
+
+	waitPolicyGroupState(t, 3*time.Second, 0, "group 0 recovered", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+	waitPolicyGroupState(t, 3*time.Second, 1, "group 1 recovered", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+	if hits := sharedExit.probe204Hits.Load(); hits != 1 {
+		t.Fatalf("concurrent recovery physical probe count = %d, want 1 (recovery probes failed to coalesce)", hits)
+	}
+}
+
+// Round 1 Finding 5 (P2): An initial sweep with only inconclusive outcomes enters checking, and
+// when the next blocked recovery pass conclusively fails every member it MUST clear checking and
+// transition to blocked / all_members_failed with a strictly advanced PolicySequence.
+func TestPolicyLatencyInconclusiveInitialSweepTransitionsCheckingToBlockedOnRecoveryFailure(t *testing.T) {
+	_, _, _, _, _, _, initial := startLatencyFixture(t)
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 14, 40, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+	var conclusiveFail atomic.Bool
+	timings := testLatencyTimings(clock, sched)
+	timings.probeFunc = func(_ context.Context, _ int, _ int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+		if conclusiveFail.Load() {
+			return ProbeResult{Outcome: ProbeOutcomeFailed, CompletedAt: clock.Now()}, nil
+		}
+		return ProbeResult{Outcome: ProbeOutcomeInconclusive, CompletedAt: clock.Now()}, nil
+	}
+	if err := startPolicyLatency(PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}, timings); err != nil {
+		t.Fatal(err)
+	}
+
+	checkingSnap := waitPolicyGroupState(t, 3*time.Second, 0, "initial inconclusive sweep stays checking", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateChecking && g.Active == nil
+	})
+	waitLatencyGroupParked(t, clock, sched, "parked after inconclusive initial sweep", func() bool {
+		ctrl := corePolicyLatency
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return ctrl.groups[0].exhausted && ctrl.groups[0].checking
+	})
+	seqChecking := checkingSnap.PolicySequence
+
+	// Next blocked recovery pass fails every member conclusively -> MUST clear checking -> blocked / all_members_failed!
+	conclusiveFail.Store(true)
+	clock.Advance(DefaultPolicyLatencyRetryDelay)
+
+	blockedSnap := waitPolicyGroupState(t, 3*time.Second, 0, "transitions from checking to blocked/all_members_failed", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed" && g.Active == nil
+	})
+	if blockedSnap.PolicySequence <= seqChecking {
+		t.Fatalf("PolicySequence did not advance on checking->blocked transition: before=%d after=%d", seqChecking, blockedSnap.PolicySequence)
+	}
+}
+
+// Round 1 Finding 6 (P2): Compatible reload marking a new member prepared while another member is
+// in its 30 s retry backoff MUST probe only the newly prepared member and NOT re-probe the failed
+// member before its 30 s backoff expires.
+func TestPolicyLatencyCompatibleReloadRespectsFailedMemberRetryBackoff(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	defaultObs := newFallbackTestExit(t, "default-obs")
+	socksPort := freePort(t)
+
+	makeRev := func(rev uint64, bPrepared bool) (map[string]any, map[string]any) {
+		outbounds := []any{
+			map[string]any{"tag": "default-proxy", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": defaultObs.port}},
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+			map[string]any{"tag": "elarni-policy-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA.port}},
+		}
+		owners := []any{map[string]any{"tag": "elarni-policy-a", "group": 0, "member": 0}}
+		if bPrepared {
+			outbounds = append(outbounds, map[string]any{"tag": "elarni-policy-b", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitB.port}})
+			owners = append(owners, map[string]any{"tag": "elarni-policy-b", "group": 0, "member": 1})
+		}
+		cfg := map[string]any{
+			"log":          map[string]any{"loglevel": "none"},
+			"elarniPolicy": map[string]any{"version": 1, "revision": rev, "blockTag": "elarni-policy-block"},
+			"inbounds":     []any{map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}}},
+			"outbounds":    outbounds,
+			"routing": map[string]any{
+				"domainStrategy": "AsIs",
+				"balancers":      []any{map[string]any{"tag": "elarni-policy-ut", "selector": []string{"elarni-exact:elarni-policy-block"}}},
+				"rules": []any{
+					map[string]any{"type": "field", "ruleTag": "r-ut", "domain": []string{"full:latency.test"}, "balancerTag": "elarni-policy-ut"},
+					map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "default-proxy"},
+				},
+			},
+		}
+		manifest := map[string]any{
+			"version": 1, "revision": rev, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+			"groups": []any{map[string]any{
+				"slot": 0, "balancer": "elarni-policy-ut", "strategy": "url-test",
+				"members": []any{
+					map[string]any{"slot": 0, "tag": "elarni-policy-a", "prepared": true},
+					map[string]any{"slot": 1, "tag": "elarni-policy-b", "prepared": bPrepared},
+				},
+			}},
+			"rules":  []any{map[string]any{"slot": 0, "tags": []string{"r-ut"}, "group": 0}},
+			"owners": owners,
+		}
+		return cfg, manifest
+	}
+
+	cfg1, manifest1 := makeRev(1, false)
+	_, initial := startPolicyFixture(t, cfg1, manifest1)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 14, 50, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+	var aProbes, bProbes atomic.Int64
+	var bFails atomic.Bool
+	bFails.Store(true)
+	timings := testLatencyTimings(clock, sched)
+	timings.probeFunc = func(_ context.Context, _ int, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+		if memberSlot == 0 {
+			aProbes.Add(1)
+			return ProbeResult{Outcome: ProbeOutcomeFailed, CompletedAt: clock.Now()}, nil
+		}
+		bProbes.Add(1)
+		if bFails.Load() {
+			return ProbeResult{Outcome: ProbeOutcomeFailed, CompletedAt: clock.Now()}, nil
+		}
+		return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 50 * time.Millisecond, CompletedAt: clock.Now()}, nil
+	}
+
+	if err := startPolicyLatency(PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}, timings); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A failed and group blocked", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Reason == "all_members_failed"
+	})
+	waitLatencyGroupParked(t, clock, sched, "parked after A failed", nil)
+	if got := aProbes.Load(); got != 1 {
+		t.Fatalf("expected 1 initial probe on A, got %d", got)
+	}
+
+	// Only 5 s later (< 30 s retry backoff), compatible reload marks B prepared!
+	clock.Advance(5 * time.Second)
+	cfg2, manifest2 := makeRev(2, true)
+	cfgJSON2, manifestRaw2 := encodeLatencyFixture(t, cfg2, manifest2)
+	if _, err := ReloadRoutingWithPolicy(cfgJSON2, manifestRaw2, initial.Session, 1); err != nil {
+		t.Fatalf("ReloadRoutingWithPolicy(rev 2): %v", err)
+	}
+
+	// B MUST be probed immediately, while failed A MUST NOT be re-probed before its 30 s backoff expires!
+	waitCondition(t, 3*time.Second, "newly prepared B probed immediately", func() bool {
+		return bProbes.Load() >= 1
+	})
+	waitLatencyGroupParked(t, clock, sched, "parked after reload initial sweep", nil)
+	if got := aProbes.Load(); got != 1 {
+		t.Fatalf("compatible reload bypassed A's 30 s retry backoff after 5 s: aProbes = %d, want 1", got)
+	}
+
+	// Advance another 24 s (total 29 s since A failed): STILL before 30 s -> A still not re-probed!
+	clock.Advance(24 * time.Second)
+	waitLatencyGroupParked(t, clock, sched, "parked at t=29s", nil)
+	if got := aProbes.Load(); got != 1 {
+		t.Fatalf("A re-probed early at t=29s: aProbes = %d, want 1", got)
+	}
+
+	// Advance 1 s (total 30 s since A failed): A's backoff elapses -> A IS re-probed!
+	clock.Advance(1 * time.Second)
+	waitCondition(t, 3*time.Second, "A re-probed at 30 s backoff expiry", func() bool {
+		return aProbes.Load() >= 2
+	})
+}
+
+// Round 1 Finding 7 (P2): StopPolicyLatency (and sibling StopPolicyFallback) MUST advance
+// PolicySequence and notify listeners while leaving group Generation unchanged.
+func TestPolicyLatencyStopAdvancesPolicySequenceWithoutChangingGeneration(t *testing.T) {
+	t.Run("StopPolicyLatency", func(t *testing.T) {
+		_, _, _, _, _, _, initial := startLatencyFixture(t)
+		clock := newFakeProbeClock(time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC))
+		sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+		var armed atomic.Bool
+		notified := make(chan struct{}, 4)
+		SetPolicyListener(func() {
+			if armed.Load() {
+				select {
+				case notified <- struct{}{}:
+				default:
+				}
+			}
+		})
+		t.Cleanup(func() { SetPolicyListener(nil) })
+
+		timings := testLatencyTimings(clock, sched)
+		timings.probeFunc = func(_ context.Context, _ int, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+			lats := []time.Duration{50 * time.Millisecond, 90 * time.Millisecond, 120 * time.Millisecond}
+			return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: lats[memberSlot], CompletedAt: clock.Now()}, nil
+		}
+		if err := startPolicyLatency(PolicyLatencySpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}, timings); err != nil {
+			t.Fatal(err)
+		}
+		readySnap := waitPolicyGroupState(t, 3*time.Second, 0, "ready on A with latency sample", func(g PolicyGroupStatus) bool {
+			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0 && g.Members[0].LatencyMs != nil
+		})
+		waitLatencyGroupParked(t, clock, sched, "parked on A", nil)
+
+		seqBefore := readySnap.PolicySequence
+		genBefore := readySnap.Groups[0].Generation
+		armed.Store(true)
+
+		// Stopping the controller removes the overlay while the session remains running:
+		// PolicySequence MUST advance and listener MUST fire, while group Generation stays unchanged!
+		StopPolicyLatency()
+
+		afterSnap, err := ReadPolicyGroups()
+		if err != nil {
+			t.Fatalf("ReadPolicyGroups after StopPolicyLatency: %v", err)
+		}
+		if afterSnap.PolicySequence <= seqBefore {
+			t.Fatalf("StopPolicyLatency did not advance PolicySequence: before=%d after=%d", seqBefore, afterSnap.PolicySequence)
+		}
+		if afterSnap.Groups[0].Generation != genBefore {
+			t.Fatalf("StopPolicyLatency mutated group Generation: before=%d after=%d", genBefore, afterSnap.Groups[0].Generation)
+		}
+		if afterSnap.Groups[0].Members[0].LatencyMs != nil {
+			t.Fatalf("expected LatencyMs overlay cleared after StopPolicyLatency, got %v", *afterSnap.Groups[0].Members[0].LatencyMs)
+		}
+		select {
+		case <-notified:
+		case <-time.After(3 * time.Second):
+			t.Fatal("StopPolicyLatency did not notify policy listener")
+		}
+
+		// Second idempotent StopPolicyLatency MUST NOT spuriously advance PolicySequence.
+		seqAfterFirstStop := afterSnap.PolicySequence
+		StopPolicyLatency()
+		afterSecond, err := ReadPolicyGroups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterSecond.PolicySequence != seqAfterFirstStop {
+			t.Fatalf("idempotent StopPolicyLatency advanced PolicySequence: %d -> %d", seqAfterFirstStop, afterSecond.PolicySequence)
+		}
+	})
+
+	t.Run("StopPolicyFallback", func(t *testing.T) {
+		t.Cleanup(func() { _ = StopXray() })
+		exitA := newFallbackTestExit(t, "fb-exit-A")
+		exitB := newFallbackTestExit(t, "fb-exit-B")
+		exitC := newFallbackTestExit(t, "fb-exit-C")
+		defaultObs := newFallbackTestExit(t, "fb-default-obs")
+		directObs := newFallbackTestExit(t, "fb-direct-obs")
+		cfg, manifest := makeOrderedFallbackFixture(freePort(t), exitA, exitB, exitC, defaultObs, directObs, 1)
+		_, initial := startPolicyFixture(t, cfg, manifest)
+		clock := newFakeProbeClock(time.Date(2026, 12, 16, 15, 5, 0, 0, time.UTC))
+		sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+		var armed atomic.Bool
+		notified := make(chan struct{}, 4)
+		SetPolicyListener(func() {
+			if armed.Load() {
+				select {
+				case notified <- struct{}{}:
+				default:
+				}
+			}
+		})
+		t.Cleanup(func() { SetPolicyListener(nil) })
+
+		timings := testFallbackTimings(clock, sched)
+		timings.probeFunc = func(_ context.Context, _ int, _ int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+			return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 25 * time.Millisecond, CompletedAt: clock.Now()}, nil
+		}
+		if err := startPolicyFallback(PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}, timings); err != nil {
+			t.Fatal(err)
+		}
+		readySnap := waitPolicyGroupState(t, 3*time.Second, 0, "fallback ready on A", func(g PolicyGroupStatus) bool {
+			return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0 && g.Members[0].LatencyMs != nil
+		})
+		waitFallbackGroupParked(t, clock, sched, "fallback parked on A", nil)
+
+		seqBefore := readySnap.PolicySequence
+		genBefore := readySnap.Groups[0].Generation
+		armed.Store(true)
+
+		StopPolicyFallback()
+
+		afterSnap, err := ReadPolicyGroups()
+		if err != nil {
+			t.Fatalf("ReadPolicyGroups after StopPolicyFallback: %v", err)
+		}
+		if afterSnap.PolicySequence <= seqBefore {
+			t.Fatalf("StopPolicyFallback did not advance PolicySequence: before=%d after=%d", seqBefore, afterSnap.PolicySequence)
+		}
+		if afterSnap.Groups[0].Generation != genBefore {
+			t.Fatalf("StopPolicyFallback mutated group Generation: before=%d after=%d", genBefore, afterSnap.Groups[0].Generation)
+		}
+		select {
+		case <-notified:
+		case <-time.After(3 * time.Second):
+			t.Fatal("StopPolicyFallback did not notify policy listener")
 		}
 	})
 }
