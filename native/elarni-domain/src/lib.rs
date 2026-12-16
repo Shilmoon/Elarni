@@ -12,6 +12,7 @@ pub mod policy_references;
 pub mod profile;
 pub mod routing;
 pub mod routing_explain;
+pub mod routing_export;
 mod rule_sets;
 pub mod server_location;
 pub mod subscription;

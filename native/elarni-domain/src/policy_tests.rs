@@ -4993,3 +4993,953 @@ mod policy_references_tests {
         assert_eq!(reply["code"], "policy_invalid", "{reply}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// PR 05: Allowlisted portable Happ export, structural proof, and FFI contract
+// ---------------------------------------------------------------------------
+
+mod portable_export_tests {
+    use base64::{Engine as _, engine::general_purpose};
+
+    use super::*;
+    use crate::ffi::{
+        ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_UNSUPPORTED_VERSION,
+        ElarniBuffer, ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new,
+        elarni_request,
+    };
+    use crate::routing::{
+        DnsLookupRow, DnsLookups, DnsType, DomainStrategy, MAX_DNS_HOSTS, MAX_ROUTING_INPUT_BYTES,
+        MAX_ROUTING_TARGETS,
+    };
+    use crate::routing_export::*;
+
+    fn ffi_raw(raw_json: &str) -> (ElarniStatus, Value) {
+        let handle = elarni_handle_new();
+        let mut out = ElarniBuffer::default();
+        unsafe {
+            let status = elarni_request(handle, raw_json.as_ptr(), raw_json.len(), &mut out);
+            let bytes = std::slice::from_raw_parts(out.data, out.len).to_vec();
+            elarni_buffer_free(out);
+            elarni_handle_free(handle);
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+    }
+
+    fn ffi_export(payload: Value) -> (ElarniStatus, Value) {
+        ffi_raw(
+            &json!({"schemaVersion": 1, "operation": "exportRoutingProfile", "payload": payload})
+                .to_string(),
+        )
+    }
+
+    fn base_profile() -> HappRoutingProfile {
+        match decode_routing(
+            &json!({
+                "Name": "Everyday",
+                "GlobalProxy": "true",
+                "RouteOrder": "block-proxy-direct",
+                "BlockSites": ["geosite:category-ads-all"],
+                "DirectIp": ["geoip:private"],
+                "DomainStrategy": "IPIfNonMatch",
+                "UseChunkFiles": "true"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        {
+            RoutingImport::Add { profile, .. } => profile,
+            RoutingImport::Off => unreachable!(),
+        }
+    }
+
+    fn custom_rule(id: &str, domains: &[&str], ips: &[&str], target: PolicyTarget) -> PolicyRule {
+        PolicyRule::Custom {
+            id: id.into(),
+            domains: domains.iter().map(|s| (*s).into()).collect(),
+            ips: ips.iter().map(|s| (*s).into()).collect(),
+            target,
+        }
+    }
+
+    fn req(
+        profile: HappRoutingProfile,
+        policy: Option<RoutingPolicy>,
+        mode: ExportMode,
+    ) -> ExportRoutingRequest {
+        ExportRoutingRequest {
+            policy_version: 1,
+            profile: profile.into(),
+            policy,
+            managed_lists: BTreeMap::new(),
+            mode,
+            format: ExportFormat::Json,
+            accept_loss: false,
+            allow_managed_snapshot: false,
+            hide_url: false,
+            restricted_urls: vec![],
+        }
+    }
+
+    fn assert_refused(request: &ExportRoutingRequest, expected_reason: ExportRefusalReason) {
+        let mut preview_req = request.clone();
+        preview_req.mode = ExportMode::Preview;
+        let preview = export_routing_profile(&preview_req).unwrap();
+        assert_eq!(preview.status, ExportStatus::NotRepresentable);
+        assert!(!preview.representable);
+        assert_eq!(
+            preview.refusal_code,
+            Some(PolicyErrorCode::RoutingExportNotRepresentable)
+        );
+        assert_eq!(preview.refusal_reason, Some(expected_reason));
+        assert!(preview.exported.is_none());
+
+        let mut export_req = request.clone();
+        export_req.mode = ExportMode::Export;
+        let err = export_routing_profile(&export_req).unwrap_err();
+        assert_eq!(err.code(), PolicyErrorCode::RoutingExportNotRepresentable);
+        assert_eq!(err.refusal_reason(), Some(expected_reason));
+    }
+
+    #[test]
+    fn projects_server_group_and_unavailable_targets_to_block_in_json_and_base64() {
+        let profile = base_profile();
+        let original_profile = profile.clone();
+        let policy = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                custom_rule(
+                    "r-srv",
+                    &["domain:office.пример.рф"],
+                    &["192.168.1.42/24"],
+                    PolicyTarget::Server {
+                        server: srv("sub-alpha", "node-1"),
+                    },
+                ),
+                custom_rule(
+                    "r-grp",
+                    &["geosite:youtube"],
+                    &["!geoip:ru"],
+                    PolicyTarget::Group {
+                        group_id: "grp-media".into(),
+                    },
+                ),
+                custom_rule(
+                    "r-unavail",
+                    &["full:legacy.example.invalid"],
+                    &[],
+                    PolicyTarget::Unavailable {
+                        reason: UnavailableReason::Missing,
+                    },
+                ),
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+            ],
+        };
+        let original_policy = policy.clone();
+
+        // Preview never returns exported bytes and reports exact downgrade counts.
+        let prev = export_routing_profile(&req(
+            profile.clone(),
+            Some(policy.clone()),
+            ExportMode::Preview,
+        ))
+        .unwrap();
+        assert_eq!(prev.status, ExportStatus::Preview);
+        assert!(prev.representable);
+        assert!(prev.exported.is_none());
+        assert_eq!(
+            prev.projected_route_order,
+            Some(RouteOrder::BlockProxyDirect)
+        );
+        assert_eq!(
+            (
+                prev.loss.has_loss,
+                prev.loss.downgraded_server_rules,
+                prev.loss.downgraded_group_rules,
+                prev.loss.downgraded_unavailable_rules,
+                prev.loss.requires_loss_consent,
+                prev.loss.requires_managed_snapshot_consent,
+            ),
+            (true, 1, 1, 1, true, false)
+        );
+
+        // Export without acceptLoss returns ConsentRequired with preview and zero exported bytes.
+        let unconsented = export_routing_profile(&req(
+            profile.clone(),
+            Some(policy.clone()),
+            ExportMode::Export,
+        ))
+        .unwrap();
+        assert_eq!(unconsented.status, ExportStatus::ConsentRequired);
+        assert!(unconsented.representable);
+        assert_eq!(
+            unconsented.refusal_code,
+            Some(PolicyErrorCode::RoutingExportNotRepresentable)
+        );
+        assert_eq!(
+            unconsented.refusal_reason,
+            Some(ExportRefusalReason::LossConsentRequired)
+        );
+        assert!(unconsented.exported.is_none());
+
+        // Export with acceptLoss=true succeeds in both Json and Base64 formats and decodes via
+        // legacy decode_routing with all three protected targets strictly mapped to Block.
+        for format in [ExportFormat::Json, ExportFormat::Base64] {
+            let mut r = req(profile.clone(), Some(policy.clone()), ExportMode::Export);
+            r.format = format;
+            r.accept_loss = true;
+            let res = export_routing_profile(&r).unwrap();
+            assert_eq!(res.status, ExportStatus::Exported);
+            let payload = res.exported.as_ref().unwrap();
+            assert_eq!(payload.format, format);
+            assert_eq!(payload.byte_len, payload.content.len());
+            if format == ExportFormat::Base64 {
+                assert!(payload.content.starts_with("elarni://routing/add/"));
+            }
+
+            let RoutingImport::Add {
+                activate,
+                profile: decoded_profile,
+                route_model,
+            } = decode_routing(&payload.content).unwrap()
+            else {
+                panic!("expected Add");
+            };
+            assert!(!activate);
+            assert_eq!(decoded_profile.route_order, RouteOrder::BlockProxyDirect);
+            assert_eq!(route_model.rules.len(), 2);
+            assert_eq!(route_model.rules[0].action, RouteAction::Block);
+            assert_eq!(
+                route_model.rules[0].domains,
+                vec![
+                    "geosite:category-ads-all",
+                    "domain:office.xn--e1afmkfd.xn--p1ai",
+                    "geosite:youtube",
+                    "full:legacy.example.invalid",
+                ]
+            );
+            assert_eq!(
+                route_model.rules[0].ips,
+                vec!["192.168.1.0/24", "geoip:!ru"]
+            );
+            assert_eq!(route_model.rules[1].action, RouteAction::Direct);
+            assert_eq!(route_model.rules[1].ips, vec!["geoip:private"]);
+        }
+
+        // Source profile and policy remain untouched.
+        assert_eq!(profile, original_profile);
+        assert_eq!(policy, original_policy);
+    }
+
+    #[test]
+    fn sentinel_leak_audit_across_json_base64_loss_summary_and_debug() {
+        let sentinels = [
+            "SENTINEL_SUB_991",
+            "SENTINEL_NODE_992",
+            "SENTINEL_GROUP_993",
+            "SENTINEL_RULE_994",
+            "SENTINEL_LABEL_995",
+            "SENTINEL_SECRET_996",
+            "SENTINEL_RESTRICTED_997",
+            "SENTINEL_STALE_DOH_998",
+            "SENTINEL_CRED_USER_999",
+            "SENTINEL_CRED_PASS_000",
+        ];
+
+        // Inject unknown keys, stale DoU domain, local IDs, and restricted URLs via FFI JSON.
+        let payload = json!({
+            "policyVersion": 1,
+            "profile": {
+                "Name": "CleanProfile",
+                "GlobalProxy": "true",
+                "RouteOrder": "block-proxy-direct",
+                "RemoteDNSType": "DoU",
+                "RemoteDNSDomain": "https://dns.example/SENTINEL_STALE_DOH_998",
+                "RemoteDNSIP": "1.1.1.1",
+                "DomesticDNSType": "DoU",
+                "DomesticDNSIP": "8.8.8.8",
+                "BlockSites": ["geosite:category-ads-all"],
+                "policyGroups": [{"id": "SENTINEL_GROUP_993", "name": "SENTINEL_LABEL_995"}],
+                "serverLabel": "SENTINEL_LABEL_995",
+                "providerSecret": "SENTINEL_SECRET_996"
+            },
+            "policy": {
+                "version": 1,
+                "rules": [
+                    {"kind": "builtin", "action": "block"},
+                    {"kind": "custom", "id": "SENTINEL_RULE_994", "domains": ["domain:work.example"], "ips": [],
+                     "target": {"kind": "server", "server": {"subscriptionId": "SENTINEL_SUB_991", "nodeId": "SENTINEL_NODE_992"}}},
+                    {"kind": "custom", "id": "r-grp", "domains": ["domain:media.example"], "ips": [],
+                     "target": {"kind": "group", "groupId": "SENTINEL_GROUP_993"}},
+                    {"kind": "builtin", "action": "proxy"},
+                    {"kind": "builtin", "action": "direct"}
+                ]
+            },
+            "mode": "export",
+            "format": "base64",
+            "acceptLoss": true,
+            "restrictedUrls": ["https://hidden.example/SENTINEL_RESTRICTED_997"]
+        });
+
+        let parsed_req: ExportRoutingRequest = serde_json::from_value(payload.clone()).unwrap();
+        let req_debug = format!("{parsed_req:?}");
+        let res = export_routing_profile(&parsed_req).unwrap();
+        assert_eq!(res.status, ExportStatus::Exported);
+        assert_eq!(res.loss.stripped_unknown_fields, 3);
+
+        let b64_content = &res.exported.as_ref().unwrap().content;
+        let b64_decoded = String::from_utf8(
+            general_purpose::STANDARD
+                .decode(b64_content.strip_prefix("elarni://routing/add/").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let res_json = serde_json::to_string(&res).unwrap();
+        let res_debug = format!("{res:?}");
+        let payload_debug = format!("{:?}", res.exported.as_ref().unwrap());
+        let loss_debug = format!("{:?}", res.loss);
+
+        let (ffi_status, ffi_reply) = ffi_export(payload);
+        assert_eq!(ffi_status, ELARNI_STATUS_OK);
+        let ffi_str = ffi_reply.to_string();
+
+        for s in sentinels {
+            for (where_name, haystack) in [
+                ("b64_content", b64_content.as_str()),
+                ("b64_decoded", b64_decoded.as_str()),
+                ("res_json", res_json.as_str()),
+                ("req_debug", req_debug.as_str()),
+                ("res_debug", res_debug.as_str()),
+                ("payload_debug", payload_debug.as_str()),
+                ("loss_debug", loss_debug.as_str()),
+                ("ffi_reply", ffi_str.as_str()),
+            ] {
+                assert!(
+                    !haystack.contains(s),
+                    "sentinel {s} leaked into {where_name}: {haystack}"
+                );
+            }
+        }
+
+        // Credentialed URL refusal must also leak zero sentinels in Error/FFI/Debug.
+        let cred_payload = json!({
+            "policyVersion": 1,
+            "profile": {
+                "Name": "CleanProfile",
+                "Geoipurl": "https://SENTINEL_CRED_USER_999:SENTINEL_CRED_PASS_000@geo.example/geoip.dat",
+                "GlobalProxy": "true"
+            },
+            "mode": "export"
+        });
+        let (st, err_reply) = ffi_export(cred_payload);
+        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT);
+        assert_eq!(err_reply["code"], "routing_export_not_representable");
+        assert_eq!(err_reply["reason"], "sensitiveUrl");
+        let err_str = err_reply.to_string();
+        assert!(!err_str.contains("SENTINEL_CRED_USER_999"));
+        assert!(!err_str.contains("SENTINEL_CRED_PASS_000"));
+    }
+
+    #[test]
+    fn refuses_unsafe_interleavings_and_allows_empty_builtin_reordering() {
+        // Direct -> Server (Block) -> Direct
+        let mut p1 = base_profile();
+        p1.block_sites.clear();
+        p1.direct_sites = vec!["domain:d1.example".into()];
+        let pol1 = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+                custom_rule(
+                    "r1",
+                    &["domain:s1.example"],
+                    &[],
+                    PolicyTarget::Server {
+                        server: srv("s1", "n1"),
+                    },
+                ),
+                custom_rule("r2", &["domain:d2.example"], &[], PolicyTarget::Direct),
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+            ],
+        };
+        let mut r1 = req(p1, Some(pol1), ExportMode::Export);
+        r1.accept_loss = true;
+        assert_refused(&r1, ExportRefusalReason::UnsafeRuleOrdering);
+
+        // Proxy -> Group (Block) -> Proxy
+        let mut p2 = base_profile();
+        p2.block_sites.clear();
+        p2.proxy_sites = vec!["domain:p1.example".into()];
+        let pol2 = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+                custom_rule(
+                    "r1",
+                    &["domain:g1.example"],
+                    &[],
+                    PolicyTarget::Group {
+                        group_id: "g1".into(),
+                    },
+                ),
+                custom_rule("r2", &["domain:p2.example"], &[], PolicyTarget::Proxy),
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+            ],
+        };
+        let mut r2 = req(p2, Some(pol2), ExportMode::Export);
+        r2.accept_loss = true;
+        assert_refused(&r2, ExportRefusalReason::UnsafeRuleOrdering);
+
+        // Block -> Direct -> Unavailable (Block)
+        let p3 = base_profile(); // has non-empty BlockSites and non-empty DirectIp
+        let pol3 = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+                custom_rule(
+                    "r1",
+                    &["domain:u.example"],
+                    &[],
+                    PolicyTarget::Unavailable {
+                        reason: UnavailableReason::Excluded,
+                    },
+                ),
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+            ],
+        };
+        let mut r3 = req(p3, Some(pol3), ExportMode::Export);
+        r3.accept_loss = true;
+        assert_refused(&r3, ExportRefusalReason::UnsafeRuleOrdering);
+
+        // Empty Builtin(Block) before Direct -> Server(Block) -> Proxy collapses cleanly to DirectBlockProxy.
+        let mut p4 = base_profile();
+        p4.block_sites.clear();
+        p4.proxy_sites = vec!["domain:p.example".into()];
+        let pol4 = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+                custom_rule(
+                    "r1",
+                    &["domain:s.example"],
+                    &[],
+                    PolicyTarget::Server {
+                        server: srv("s1", "n1"),
+                    },
+                ),
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+            ],
+        };
+        let mut r4 = req(p4, Some(pol4), ExportMode::Export);
+        r4.accept_loss = true;
+        let ok4 = export_routing_profile(&r4).unwrap();
+        assert_eq!(ok4.status, ExportStatus::Exported);
+        assert_eq!(
+            ok4.projected_route_order,
+            Some(RouteOrder::DirectBlockProxy)
+        );
+    }
+
+    #[test]
+    fn managed_list_snapshots_trailing_retention_and_dns_managed_preservation() {
+        let mut profile = base_profile();
+        profile.proxy_sites = vec!["domain:work.example".into()];
+        profile.managed_sources = vec![
+            ManagedSource {
+                id: "m-dns".into(),
+                url: "https://lists.example/dns.txt".into(),
+                destination: ManagedDestination::Dns,
+                match_mode: ManagedMatchMode::Subdomains,
+            },
+            ManagedSource {
+                id: "m-mid".into(),
+                url: "https://lists.example/mid.txt".into(),
+                destination: ManagedDestination::Block,
+                match_mode: ManagedMatchMode::Subdomains,
+            },
+            ManagedSource {
+                id: "m-tail".into(),
+                url: "https://lists.example/tail.txt".into(),
+                destination: ManagedDestination::Block,
+                match_mode: ManagedMatchMode::Exact,
+            },
+        ];
+        profile.dns_lookups = Some(DnsLookups {
+            version: 1,
+            resolvers: vec![
+                DnsLookupRow {
+                    kind: DnsType::DoH,
+                    url: "https://remote.example/dns-query".into(),
+                    ip: "1.1.1.1".into(),
+                    domains: None,
+                    lists: vec![],
+                },
+                DnsLookupRow {
+                    kind: DnsType::DoU,
+                    url: String::new(),
+                    ip: "77.88.8.8".into(),
+                    domains: Some(vec!["geosite:ru".into()]),
+                    lists: vec!["m-dns".into()],
+                },
+            ],
+            system_domains: None,
+        });
+
+        let policy = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                PolicyRule::Managed {
+                    source_id: "m-mid".into(),
+                    target: PolicyTarget::Server {
+                        server: srv("s1", "n1"),
+                    },
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+                PolicyRule::Managed {
+                    source_id: "m-tail".into(),
+                    target: PolicyTarget::Group {
+                        group_id: "g-tail".into(),
+                    },
+                },
+            ],
+        };
+
+        // Missing m-mid fails closed even with consent.
+        let mut r = req(profile.clone(), Some(policy.clone()), ExportMode::Export);
+        r.accept_loss = true;
+        r.allow_managed_snapshot = true;
+        r.managed_lists
+            .insert("m-mid".into(), ExportManagedListState::Missing);
+        assert_refused(&r, ExportRefusalReason::ManagedSnapshotMissing);
+
+        // Ready m-mid + m-dns + m-tail, but allowManagedSnapshot=false -> ConsentRequired.
+        r.managed_lists.insert(
+            "m-mid".into(),
+            ExportManagedListState::Ready {
+                domains: vec!["domain:mid.example".into()],
+            },
+        );
+        r.managed_lists.insert(
+            "m-dns".into(),
+            ExportManagedListState::Ready {
+                domains: vec!["domain:corp.example".into()],
+            },
+        );
+        r.managed_lists.insert(
+            "m-tail".into(),
+            ExportManagedListState::Ready {
+                domains: vec!["full:tail.example".into()],
+            },
+        );
+        r.allow_managed_snapshot = false;
+        let consent_res = export_routing_profile(&r).unwrap();
+        assert_eq!(consent_res.status, ExportStatus::ConsentRequired);
+        assert_eq!(
+            consent_res.refusal_code,
+            Some(PolicyErrorCode::RoutingExportNotRepresentable)
+        );
+        assert_eq!(
+            consent_res.refusal_reason,
+            Some(ExportRefusalReason::ManagedSnapshotConsentRequired)
+        );
+        assert!(consent_res.exported.is_none());
+        assert_eq!(consent_res.loss.snapshotted_managed_sources, 1);
+        assert_eq!(consent_res.loss.downgraded_managed_rules, 2);
+        assert!(consent_res.loss.requires_managed_snapshot_consent);
+
+        // With allowManagedSnapshot=true & acceptLoss=true: m-mid snapshotted into BlockSites,
+        // m-dns preserved as Dns, m-tail retained as trailing Block ManagedSource.
+        r.allow_managed_snapshot = true;
+        let exported = export_routing_profile(&r).unwrap();
+        assert_eq!(exported.status, ExportStatus::Exported);
+        assert_eq!(exported.loss.retained_managed_sources, 1);
+        assert_eq!(exported.loss.preserved_dns_managed_sources, 1);
+        let content = &exported.exported.as_ref().unwrap().content;
+        let RoutingImport::Add {
+            profile: decoded_profile,
+            ..
+        } = decode_routing(content).unwrap()
+        else {
+            panic!("expected Add");
+        };
+        assert_eq!(
+            decoded_profile.block_sites,
+            vec!["geosite:category-ads-all", "domain:mid.example"]
+        );
+        assert_eq!(decoded_profile.managed_sources.len(), 2);
+        assert_eq!(decoded_profile.managed_sources[0].id, "m-dns");
+        assert_eq!(
+            decoded_profile.managed_sources[0].destination,
+            ManagedDestination::Dns
+        );
+        assert_eq!(decoded_profile.managed_sources[1].id, "m-tail");
+        assert_eq!(
+            decoded_profile.managed_sources[1].destination,
+            ManagedDestination::Block
+        );
+
+        let mut lists = BTreeMap::new();
+        lists.insert("m-dns".into(), vec!["domain:corp.example".into()]);
+        lists.insert("m-tail".into(), vec!["full:tail.example".into()]);
+        let merged = merge_managed_routing(&decoded_profile, &lists).unwrap();
+        assert_eq!(merged.rules.last().unwrap().action, RouteAction::Block);
+        assert_eq!(
+            merged.rules.last().unwrap().domains,
+            vec!["full:tail.example"]
+        );
+        assert!(
+            merged.dns_policy.as_ref().unwrap().lookups[1]
+                .domains
+                .as_ref()
+                .unwrap()
+                .contains(&"domain:corp.example".to_owned())
+        );
+    }
+
+    #[test]
+    fn portable_only_profile_exports_losslessly_without_accept_loss() {
+        let mut profile = base_profile();
+        profile.domain_strategy = DomainStrategy::AsIs;
+        profile.global_proxy = false;
+        profile.fake_dns = true;
+        profile.use_chunk_files = false;
+        profile.geoip_url = "https://geo.example/geoip.dat".into();
+        profile.geosite_url = "https://geo.example/geosite.dat".into();
+        profile.managed_sources.push(ManagedSource {
+            id: "dns-legacy".into(),
+            url: "https://lists.example/dns-legacy.txt".into(),
+            destination: ManagedDestination::Dns,
+            match_mode: ManagedMatchMode::Subdomains,
+        });
+        let mut r = req(profile, None, ExportMode::Export);
+        r.managed_lists.insert(
+            "dns-legacy".into(),
+            ExportManagedListState::Ready {
+                domains: vec!["domain:dom.example".into()],
+            },
+        );
+        let res = export_routing_profile(&r).unwrap();
+        assert_eq!(res.status, ExportStatus::Exported);
+        assert!(!res.loss.has_loss);
+        assert!(!res.loss.requires_loss_consent);
+        assert!(!res.loss.requires_managed_snapshot_consent);
+        assert_eq!(res.loss.preserved_dns_managed_sources, 1);
+        let RoutingImport::Add {
+            profile: decoded, ..
+        } = decode_routing(&res.exported.unwrap().content).unwrap()
+        else {
+            panic!("expected Add");
+        };
+        assert!(!decoded.global_proxy);
+        assert!(decoded.fake_dns);
+        assert!(!decoded.use_chunk_files);
+        assert_eq!(decoded.domain_strategy, DomainStrategy::AsIs);
+        assert_eq!(decoded.geoip_url, "https://geo.example/geoip.dat");
+        assert_eq!(decoded.geosite_url, "https://geo.example/geosite.dat");
+        assert_eq!(decoded.managed_sources.len(), 1);
+        assert_eq!(decoded.managed_sources[0].id, "dns-legacy");
+    }
+
+    #[test]
+    fn url_name_selector_dns_overlap_and_size_refusals() {
+        // hideUrl refuses immediately.
+        let mut r_hide = req(base_profile(), None, ExportMode::Export);
+        r_hide.hide_url = true;
+        assert_refused(&r_hide, ExportRefusalReason::SensitiveUrl);
+
+        // Credentialed, invalid, disallowed-scheme, and restricted URLs across all URL fields.
+        for mutate in [
+            |p: &mut HappRoutingProfile| p.geoip_url = "https://u:p@geo.example/geoip.dat".into(),
+            |p: &mut HappRoutingProfile| p.geosite_url = "file:///etc/passwd".into(),
+            |p: &mut HappRoutingProfile| p.geoip_url = "https://@geo.example/geoip.dat".into(),
+            |p: &mut HappRoutingProfile| {
+                p.remote_dns_type = DnsType::DoH;
+                p.remote_dns_domain = "http://insecure.example/dns-query".into();
+            },
+            |p: &mut HappRoutingProfile| {
+                p.remote_dns_type = DnsType::DoU;
+                p.remote_dns_ip = "1.1.1.1".into();
+                p.remote_dns_domain = "https://user:pass@stale.example/dns-query".into();
+            },
+            |p: &mut HappRoutingProfile| {
+                p.managed_sources.push(ManagedSource {
+                    id: "bad".into(),
+                    url: "ftp://files.example/list.txt".into(),
+                    destination: ManagedDestination::Block,
+                    match_mode: ManagedMatchMode::Exact,
+                });
+            },
+            |p: &mut HappRoutingProfile| {
+                p.managed_sources.push(ManagedSource {
+                    id: "res".into(),
+                    url: "https://PRIVATE.example:443/sub/token/list.txt?v=1".into(),
+                    destination: ManagedDestination::Block,
+                    match_mode: ManagedMatchMode::Exact,
+                });
+            },
+            |p: &mut HappRoutingProfile| {
+                p.geosite_url = "https://hidden-origin.example/assets/geosite.dat".into();
+            },
+            |p: &mut HappRoutingProfile| {
+                p.dns_lookups = Some(DnsLookups {
+                    version: 1,
+                    resolvers: vec![DnsLookupRow {
+                        kind: DnsType::DoH,
+                        url: "https://u:p@doh.example/dns-query".into(),
+                        ip: "1.1.1.1".into(),
+                        domains: None,
+                        lists: vec![],
+                    }],
+                    system_domains: None,
+                });
+            },
+        ] {
+            let mut p = base_profile();
+            mutate(&mut p);
+            let mut r = req(p, None, ExportMode::Export);
+            r.restricted_urls = vec![
+                "https://private.example/sub/token/".into(),
+                "https://hidden-origin.example".into(),
+            ];
+            assert_refused(&r, ExportRefusalReason::SensitiveUrl);
+        }
+
+        // Unsafe profile names: control char, bidi override, too long, credentialed/restricted URL.
+        for bad_name in [
+            "Bad\nName".to_owned(),
+            "Spoof\u{202E}Name".to_owned(),
+            "   ".to_owned(),
+            "a".repeat(129),
+            "Copy https://u:p@host.example/sub".to_owned(),
+            "From https://private.example/sub".to_owned(),
+        ] {
+            let mut p = base_profile();
+            p.name = Some(bad_name);
+            let mut r = req(p, None, ExportMode::Export);
+            r.restricted_urls = vec!["https://private.example/sub".into()];
+            assert_refused(&r, ExportRefusalReason::UnsafeProfileName);
+        }
+
+        // Unsupported selectors.
+        for bad_site in ["dotless:a.b", "regexp:(", "ext:../secret.dat:ads"] {
+            let mut p = base_profile();
+            p.block_sites.push(bad_site.into());
+            assert_refused(
+                &req(p, None, ExportMode::Export),
+                ExportRefusalReason::UnsupportedSelector,
+            );
+        }
+
+        // SystemDomains overlap with downgraded protected rule vs provably disjoint rule.
+        let mut p_dns = base_profile();
+        p_dns.dns_lookups = Some(DnsLookups {
+            version: 1,
+            resolvers: vec![DnsLookupRow {
+                kind: DnsType::DoU,
+                url: String::new(),
+                ip: "1.1.1.1".into(),
+                domains: None,
+                lists: vec![],
+            }],
+            system_domains: Some(vec!["*.corp.lan".into()]),
+        });
+        let pol_overlap = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                custom_rule(
+                    "r-ov",
+                    &["domain:app.corp.lan"],
+                    &[],
+                    PolicyTarget::Server {
+                        server: srv("s1", "n1"),
+                    },
+                ),
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+            ],
+        };
+        let mut r_ov = req(p_dns.clone(), Some(pol_overlap), ExportMode::Export);
+        r_ov.accept_loss = true;
+        assert_refused(&r_ov, ExportRefusalReason::DnsOverlapUnsafe);
+
+        let pol_disjoint = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                custom_rule(
+                    "r-ok",
+                    &["domain:office.example.com"],
+                    &[],
+                    PolicyTarget::Server {
+                        server: srv("s1", "n1"),
+                    },
+                ),
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+            ],
+        };
+        let mut r_ok = req(p_dns, Some(pol_disjoint), ExportMode::Export);
+        r_ok.accept_loss = true;
+        assert_eq!(
+            export_routing_profile(&r_ok).unwrap().status,
+            ExportStatus::Exported
+        );
+
+        // Size & count boundaries: 126 managed sources, MAX_DNS_HOSTS+1, MAX_ROUTING_TARGETS+1,
+        // and >4 MiB Base64 expansion.
+        let mut p_src = base_profile();
+        p_src.managed_sources = (0..126)
+            .map(|i| ManagedSource {
+                id: format!("m{i}"),
+                url: format!("https://lists.example/{i}.txt"),
+                destination: ManagedDestination::Block,
+                match_mode: ManagedMatchMode::Exact,
+            })
+            .collect();
+        assert_refused(
+            &req(p_src, None, ExportMode::Export),
+            ExportRefusalReason::SizeLimitExceeded,
+        );
+
+        let mut p_hosts = base_profile();
+        for i in 0..=MAX_DNS_HOSTS {
+            p_hosts
+                .dns_hosts
+                .insert(format!("h{i}.example"), "192.0.2.1".into());
+        }
+        assert_refused(
+            &req(p_hosts, None, ExportMode::Export),
+            ExportRefusalReason::SizeLimitExceeded,
+        );
+
+        let mut p_targets = base_profile();
+        p_targets.block_sites = (0..=MAX_ROUTING_TARGETS)
+            .map(|i| format!("full:d{i}.e"))
+            .collect();
+        assert_refused(
+            &req(p_targets, None, ExportMode::Export),
+            ExportRefusalReason::SizeLimitExceeded,
+        );
+
+        // ~3.2 MiB JSON fits under 4 MiB as Json, but expands past 4 MiB as Base64.
+        let mut p_b64 = base_profile();
+        let pad = "a".repeat(200);
+        p_b64.block_sites = (0..16_500)
+            .map(|i| format!("full:h{i}.{pad}.test"))
+            .collect();
+        let r_json = req(p_b64.clone(), None, ExportMode::Export);
+        let ok_json = export_routing_profile(&r_json).unwrap();
+        assert!(ok_json.exported.as_ref().unwrap().byte_len > 3 * 1024 * 1024);
+        assert!(ok_json.exported.as_ref().unwrap().byte_len <= MAX_ROUTING_INPUT_BYTES);
+        let mut r_b64 = req(p_b64, None, ExportMode::Export);
+        r_b64.format = ExportFormat::Base64;
+        assert_refused(&r_b64, ExportRefusalReason::SizeLimitExceeded);
+    }
+
+    #[test]
+    fn ffi_export_strict_closed_json_and_version_contract() {
+        // Unsupported policyVersion -> ELARNI_STATUS_UNSUPPORTED_VERSION with bounds.
+        let (st, reply) = ffi_export(json!({
+            "policyVersion": 2,
+            "profile": {"GlobalProxy": "true"},
+            "mode": "preview"
+        }));
+        assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION, "{reply}");
+        assert_eq!(reply["policyVersionMin"], 1);
+        assert_eq!(reply["policyVersionMax"], 1);
+
+        // Reject unknown top-level field, duplicate keys, alias collisions, explicit null,
+        // positional arrays, and non-string enum objects.
+        for bad_raw in [
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true"},"mode":"preview","extra":true}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"policyVersion":1,"profile":{"GlobalProxy":"true"},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true","GlobalProxy":"false"},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"Geoipurl":"https://a.example/g","GeoipUrl":"https://b.example/g"},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true","DnsHosts":{"a.test":"1.1.1.1","a.test":"2.2.2.2"}},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true"},"policy":null,"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true","Name":null},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true"},"acceptLoss":null,"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":[1,{"GlobalProxy":"true"},null,{},"preview","json",false,false,false,[]]}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":["Everyday"],"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true"},"mode":{"preview":null}}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"RouteOrder":{"block-proxy-direct":null}},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true","ManagedSources":[["l1","https://a.test/l","block","exact"]]},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{"GlobalProxy":"true"},"managedLists":{"l1":["missing"]},"mode":"preview"}}"#,
+            r#"{"schemaVersion":1,"operation":"exportRoutingProfile","payload":{"policyVersion":1,"profile":{},"mode":"preview"}}"#,
+        ] {
+            let (status, reply) = ffi_raw(bad_raw);
+            assert_eq!(
+                status, ELARNI_STATUS_INVALID_ARGUMENT,
+                "{bad_raw} -> {reply}"
+            );
+            assert_eq!(reply["code"], "policy_invalid", "{bad_raw} -> {reply}");
+        }
+
+        // Valid preview + export echoes policyVersion: 1.
+        let (st, ok) = ffi_export(json!({
+            "policyVersion": 1,
+            "profile": {"Name": "Portable", "GlobalProxy": "true", "BlockSites": ["domain:ads.example"]},
+            "mode": "export"
+        }));
+        assert_eq!(st, ELARNI_STATUS_OK, "{ok}");
+        assert_eq!(ok["policyVersion"], 1);
+        assert_eq!(ok["status"], "exported");
+        assert!(ok["exported"]["content"].is_string());
+    }
+}

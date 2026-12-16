@@ -15,7 +15,7 @@ pub const MAX_ROUTING_TARGETS: usize = 100_000;
 pub const MAX_DNS_HOSTS: usize = 4_096;
 pub(crate) const MAX_ROUTE_MODEL_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_MANAGED_SOURCES: usize = 125;
-const MAX_URL_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_URL_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -659,7 +659,7 @@ fn canonical_values(fields: &mut serde_json::Map<String, serde_json::Value>) {
 impl HappRoutingProfile {
     /// Happ's default profile "fills in missing or incorrect parameters"; its header example
     /// and routing builders leave the DNS fields out and the name empty.
-    fn fill_happ_defaults(&mut self) {
+    pub(crate) fn fill_happ_defaults(&mut self) {
         if self.name.as_deref() == Some("") {
             self.name = None;
         }
@@ -800,7 +800,7 @@ impl HappRoutingProfile {
         })
     }
 
-    fn validate(&self) -> Result<(), RoutingError> {
+    pub(crate) fn validate(&self) -> Result<(), RoutingError> {
         let mut source_ids = BTreeSet::new();
         if self.managed_sources.len() > 125 {
             return Err(RoutingError::TooLarge);
@@ -1002,7 +1002,7 @@ impl HappRoutingProfile {
 }
 
 /// A site rule of a resolver, as the compiler accepts one.
-fn dns_site(domain: &str) -> bool {
+pub(crate) fn dns_site(domain: &str) -> bool {
     !(domain.is_empty()
         || domain.len() > 512
         || domain.chars().any(char::is_whitespace)
@@ -1130,7 +1130,7 @@ fn validate_dns(
 
 /// The names serde reads for the profile's fields, aliases included, exactly as spelled. The
 /// derived code passes them to `deserialize_struct`; this deserializer stops there.
-fn profile_field_names() -> &'static [&'static str] {
+pub(crate) fn profile_field_names() -> &'static [&'static str] {
     use serde::de::Visitor;
     struct Names;
     #[derive(Debug)]
@@ -1201,7 +1201,7 @@ fn dns_server(kind: DnsType, domain: &str, ip: &str) -> String {
     }
 }
 
-fn preferred_ip<'a>(current: &'a str, legacy: &'a str) -> &'a str {
+pub(crate) fn preferred_ip<'a>(current: &'a str, legacy: &'a str) -> &'a str {
     if current.is_empty() { legacy } else { current }
 }
 
@@ -1244,7 +1244,7 @@ where
     }
 }
 
-fn serialize_text_bool<S>(value: &bool, serializer: S) -> Result<S::Ok, S::Error>
+pub(crate) fn serialize_text_bool<S>(value: &bool, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {

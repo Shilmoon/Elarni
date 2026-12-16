@@ -752,6 +752,35 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(error) => policy_error_response(error),
             }
         }
+        "exportRoutingProfile" => {
+            let Ok(typed) = serde_json::from_slice::<
+                TypedRequestEnvelope<crate::routing_export::ExportRoutingRequest>,
+            >(request) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({
+                        "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+                        "error": "invalid routing export payload",
+                    }),
+                );
+            };
+            match crate::routing_export::export_routing_profile(&typed.payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(crate::routing_export::ExportRoutingError::Policy(error)) => {
+                    policy_error_response(error)
+                }
+                Err(
+                    error @ crate::routing_export::ExportRoutingError::NotRepresentable { reason },
+                ) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({
+                        "code": error.code_str(),
+                        "reason": reason,
+                        "error": error.to_string(),
+                    }),
+                ),
+            }
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
