@@ -156,9 +156,9 @@ extension _ProxyCommands on DesktopProxy {
       'routingDescribe',
       'dnsDraft',
       'dnsCompose',
+      'routingPresets',
     }.contains(method)) {
-      // Routing explanations and DNS editor operations are pure functions of
-      // profile payloads and file paths.
+      // Routing explanations, presets, and DNS editor operations are pure domain operations.
       return _domainOffCall(method, arguments ?? const <String, Object?>{});
     }
     final readOnly = {

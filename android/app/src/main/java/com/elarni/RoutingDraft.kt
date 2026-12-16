@@ -183,6 +183,74 @@ object DnsDomain {
             val key = keys.next(); val value = set.get(key)
             if (target.has(key) && RoutingChanges.same(target.opt(key), value)) continue
             target.put(key, deepCopyJson(value))
+
+/** Canonical routing presets and default profile/Custom DNS values owned by Rust `elarni-domain`. */
+class RoutingPresetsData(
+    russianSites: List<String>,
+    profileDefaults: JSONObject,
+    customDnsDefaults: JSONObject,
+    customDnsFields: List<String>,
+) {
+    val russianSites: List<String> = russianSites.toList()
+    val customDnsFields: List<String> = customDnsFields.toList()
+    private val profileSnapshot = profileDefaults.copy()
+    private val customDnsSnapshot = customDnsDefaults.copy()
+    val profileDefaults: JSONObject get() = profileSnapshot.copy()
+    val customDnsDefaults: JSONObject get() = customDnsSnapshot.copy()
+}
+
+object RoutingPresets {
+    private val lock = Any()
+    @Volatile private var cached: RoutingPresetsData? = null
+    @Volatile private var loader: () -> JSONObject = { Native.domain("routingPresets", JSONObject()) }
+
+    private fun JSONObject.strictStrings(key: String): List<String> {
+        val array = opt(key) as? JSONArray ?: throw AppFailure("invalid_input")
+        if (array.length() == 0) throw AppFailure("invalid_input")
+        return List(array.length()) { index ->
+            (array.opt(index) as? String)?.takeIf(String::isNotEmpty) ?: throw AppFailure("invalid_input")
+        }
+    }
+
+    /** Strictly decodes a v1 `routingPresets` response from `elarni-domain`. */
+    fun decode(response: JSONObject): RoutingPresetsData {
+        if (response.opt("schemaVersion") != 1) throw AppFailure("invalid_input")
+        val presets = response.opt("presets") as? JSONObject ?: throw AppFailure("invalid_input")
+        val russianSites = presets.strictStrings("russianSites")
+        val defaults = response.opt("defaults") as? JSONObject ?: throw AppFailure("invalid_input")
+        val profileDefaults = defaults.opt("profile") as? JSONObject ?: throw AppFailure("invalid_input")
+        val customDnsDefaults = defaults.opt("customDns") as? JSONObject ?: throw AppFailure("invalid_input")
+        val customDnsFields = defaults.strictStrings("customDnsFields")
+        return RoutingPresetsData(russianSites, profileDefaults, customDnsDefaults, customDnsFields)
+    }
+
+    /** Returns already-loaded presets without blocking or touching JNI, or null before first load. */
+    fun peek(): RoutingPresetsData? = cached
+
+    /** Loads and caches presets from Rust `routingPresets`; never caches failures. */
+    fun load(): RoutingPresetsData {
+        cached?.let { return it }
+        synchronized(lock) {
+            cached?.let { return it }
+            val decoded = decode(loader())
+            cached = decoded
+            return decoded
+        }
+    }
+
+    fun current(): RoutingPresetsData = load()
+
+    internal fun setLoaderForTest(testLoader: () -> JSONObject) {
+        synchronized(lock) {
+            loader = testLoader
+            cached = null
+        }
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            loader = { Native.domain("routingPresets", JSONObject()) }
+            cached = null
         }
     }
 }
@@ -194,9 +262,6 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     private val originalDns: JSONObject, val importedHosts: List<String>, val customDns: Boolean, private val nextRowId: Int,
     internal val domain: (String, JSONObject) -> JSONObject, internal val transportFailed: Boolean = false) {
     companion object {
-        /** What a new profile starts with, as the earlier editor opened it. */
-        val DEFAULTS: JSONObject get() = obj("Name" to "My routing", "GlobalProxy" to "true", "RouteOrder" to "block-direct-proxy", "DomainStrategy" to "AsIs",
-            "RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU", "DomesticDNSIP" to "1.1.1.1", "UseChunkFiles" to "true")
         /** The rule lists, written one rule per entry, trimmed and once each. */
         val LIST_KEYS = listOf("DirectSites", "DirectIp", "ProxySites", "ProxyIp", "BlockSites", "BlockIp")
         /** The most downloaded lists the decoder accepts. */
@@ -211,10 +276,10 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
         private fun nextRowIdFor(rows: List<DnsRow>): Int =
             maxOf(rows.size, rows.mapNotNull { it.id.removePrefix("r").toIntOrNull()?.plus(1) }.maxOrNull() ?: 0)
 
-        /** The draft of [original], or of a new profile (or Custom DNS defaults when [customDns] is true). Legacy
-         *  Remote/Domestic IP and FakeDns aliases are read by Rust `dnsDraft` and stripped cleanly by `dnsCompose`. */
-        fun open(original: JSONObject?, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft {
-            val profile = (original ?: if (customDns) DnsChoice.CUSTOM_DEFAULTS else DEFAULTS).copy()
+        /** The draft of [original], or of a new profile from [defaults] (or Rust `routingPresets`, or Custom DNS defaults
+         *  when [customDns] is true). Legacy Remote/Domestic IP and FakeDns aliases are read by Rust `dnsDraft` and stripped cleanly by `dnsCompose`. */
+        fun open(original: JSONObject?, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft {
+            val profile = (original ?: defaults ?: if (customDns) RoutingPresets.current().customDnsDefaults else RoutingPresets.current().profileDefaults).copy()
             val originalDns = DnsDomain.dnsSnapshot(profile)
             val drafted = DnsDomain.dnsDraft(profile, domain = domain)
             val dns = stashed(drafted, null)
@@ -363,7 +428,8 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
     /** The group's rules as typed, one per line. */
     fun text(action: PathAction, sites: String, networks: String) = edit { put(key(action, false), JSONArray(lines(sites))); put(key(action, true), JSONArray(lines(networks))) }
     /** Adds the Russian sites preset to Direct: the user's lines stay first and each site is added once. */
-    fun addRussianSites() = edit { put("DirectSites", JSONArray(lines(withSites(strings("DirectSites").joinToString("\n"), RUSSIAN_SITES)))) }
+    fun addRussianSites(sites: List<String> = RoutingPresets.current().russianSites) =
+        edit { put("DirectSites", JSONArray(lines(withSites(strings("DirectSites").joinToString("\n"), sites)))) }
 
     val proxyFallback get() = flag("GlobalProxy")
 
@@ -489,9 +555,9 @@ internal object DnsEditorBoundary {
         data class Rejected(val problem: DnsProblem) : SaveResult
     }
 
-    fun open(original: JSONObject?, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
-        try { RoutingDraft.open(original, customDns, domain) }
-        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, customDns, domain) }
+    fun open(original: JSONObject?, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
+        try { RoutingDraft.open(original, defaults = defaults, customDns = customDns, domain = domain) }
+        catch (_: AppFailure) { RoutingDraft.transportFailedDraft(original, defaults = defaults, customDns = customDns, domain = domain) }
 
     fun decode(encoded: String, original: JSONObject?, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): RoutingDraft =
         try { RoutingDraft.decode(encoded, domain) }
@@ -516,8 +582,8 @@ internal object DnsEditorBoundary {
         hasChanges || !RoutingChanges.same(preview.profile, baseline) ||
             (preview.transportFailed && (draft.dns != opened.dns || draft.hosts != opened.hosts))
 
-    fun baseline(original: JSONObject?, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
-        preview(open(original, customDns, domain)).profile
+    fun baseline(original: JSONObject?, defaults: JSONObject? = null, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
+        preview(open(original, defaults = defaults, customDns = customDns, domain = domain)).profile
 
     fun save(draft: RoutingDraft): SaveResult {
         if (draft.transportFailed) return SaveResult.Rejected(DnsProblem.Other("dns_failed"))

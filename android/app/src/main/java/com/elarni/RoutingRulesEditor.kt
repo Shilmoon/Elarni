@@ -216,20 +216,74 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
     }
 }
 
+internal sealed interface PresetsState {
+    data object Loading : PresetsState
+    data class Ready(val data: RoutingPresetsData) : PresetsState
+    data object Failed : PresetsState
+}
+
+@Composable internal fun rememberRoutingPresets(): State<PresetsState> {
+    val initial = remember { RoutingPresets.peek()?.let(PresetsState::Ready) ?: PresetsState.Loading }
+    return produceState(initial) {
+        if (value is PresetsState.Ready) return@produceState
+        value = withContext(Dispatchers.IO) {
+            runCatching { RoutingPresets.load() }.fold(
+                onSuccess = PresetsState::Ready,
+                onFailure = { PresetsState.Failed },
+            )
+        }
+    }
+}
+
+@Composable internal fun PresetsFallback(state: PresetsState) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        when (state) {
+            PresetsState.Loading -> CircularProgressIndicator()
+            PresetsState.Failed -> Text(
+                tr(R.string.could_not_load_try_again),
+                Modifier.padding(24.dp).testTag("routing-presets-error"),
+                color = MaterialTheme.colorScheme.error,
+            )
+            is PresetsState.Ready -> Unit
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun RoutingRulesEditor(catalog: Catalog, record: JSONObject?, busy: Boolean, activity: MainActivity, initialSection: String = "") {
+    val original = record?.mapObject("profile")
+    val presetsState by rememberRoutingPresets()
+    val presets = (presetsState as? PresetsState.Ready)?.data
+    if (original == null && presets == null) {
+        PresetsFallback(presetsState)
+        return
+    }
+    RoutingRulesEditorContent(catalog, record, original, presets?.profileDefaults, presets, busy, activity, initialSection)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun RoutingRulesEditorContent(
+    catalog: Catalog,
+    record: JSONObject?,
+    original: JSONObject?,
+    defaults: JSONObject?,
+    presets: RoutingPresetsData?,
+    busy: Boolean,
+    activity: MainActivity,
+    initialSection: String,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val id = record?.string("id") ?: ""
     val original = record?.mapObject("profile")
-    var encoded by rememberDraft(activity, "routing-draft-$id") { DnsEditorBoundary.open(original).encode() }
+    var encoded by rememberDraft(activity, "routing-draft-$id") { DnsEditorBoundary.open(original, defaults = defaults).encode() }
     val openedEncoded by rememberDraft(activity, "routing-open-$id") { encoded }
     val openedDraft = remember(openedEncoded) { DnsEditorBoundary.decode(openedEncoded, original) }
     val draftState = remember(encoded) { encoded to DnsEditorBoundary.decode(encoded, original) }
     val draft = draftState.second
     fun update(next: RoutingDraft) { encoded = next.encode() }
     // What Save compares with: the profile as it opened, moved along by each switch that saved itself.
-    var baselineText by rememberDraft(activity, "routing-base-$id") { DnsEditorBoundary.baseline(original).toString() }
+    var baselineText by rememberDraft(activity, "routing-base-$id") { DnsEditorBoundary.baseline(original, defaults = defaults).toString() }
     var section by rememberDraft(activity, "routing-section-$id") { if (initialSection == "dns") "dns" else "rules" }
     val dnsPreview = remember(encoded) { DnsEditorBoundary.preview(draft) }
     val composed = dnsPreview.profile
@@ -295,7 +349,9 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
     }
 
     var error by remember { mutableStateOf<String?>(null) }
+    var pendingPresets by remember { mutableStateOf(0) }
     fun save() {
+        if (pendingPresets > 0) return
         val current = if (draftState.first == encoded) draft else DnsEditorBoundary.decode(encoded, original)
         when (val result = DnsEditorBoundary.save(current)) {
             is DnsEditorBoundary.SaveResult.Rejected -> { error = dnsProblemText(result.problem); section = "dns"; return }
@@ -303,8 +359,8 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
         }
     }
     val latestSave by rememberUpdatedState(::save)
-    DisposableEffect(activity.interaction) {
-        activity.interaction.editorSave = { latestSave() }
+    DisposableEffect(activity.interaction, pendingPresets) {
+        activity.interaction.editorSave = if (pendingPresets == 0) { { latestSave() } } else null
         onDispose { activity.interaction.editorSave = null }
     }
     // Leaving with unsaved changes (Back, another tab) asks first.
@@ -327,6 +383,23 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
         Box(Modifier.weight(1f)) {
             when (section) {
                 "rules" -> RulesTab(draft, overview, labels, unreadable, composedText, draftFiles, busy, ::nameOf, ::update, { flip(listOf("GlobalProxy"), it) },
+                    {
+                        val loaded = presets ?: RoutingPresets.peek()
+                        if (loaded != null) {
+                            update(RoutingDraft.decode(encoded).addRussianSites(loaded.russianSites))
+                        } else {
+                            pendingPresets++
+                            scope.launch {
+                                try {
+                                    val fetched = withContext(Dispatchers.IO) { runCatching { RoutingPresets.load() }.getOrNull() }
+                                    if (fetched != null) update(RoutingDraft.decode(encoded).addRussianSites(fetched.russianSites))
+                                    else error = tr(R.string.could_not_load_try_again)
+                                } finally {
+                                    pendingPresets--
+                                }
+                            }
+                        }
+                    },
                     { adding = it.name }, { action, rule -> chip = listOf(action.name, rule) }, { asText = it.name })
                 "dns" -> DnsTab(draft, dnsPreview.rows, overview, labels, busy, ::update) { keys, next -> flip(keys, next) }
                 else -> AdvancedTab(draft, busy, ::update) { keys, next -> flip(keys, next) }
@@ -395,7 +468,7 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
                     if (loaded != null) update(loaded) else error = tr(R.string.check_the_entered_value_and_try_again)
                     showChanges = false
                 }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
-                Button({ showChanges = false; save() }, enabled = !busy, modifier = Modifier.testTag("routing-changes-save"), colors = accentButtonColors()) { Text(tr(R.string.save)) }
+                Button({ showChanges = false; save() }, enabled = !busy && pendingPresets == 0, modifier = Modifier.testTag("routing-changes-save"), colors = accentButtonColors()) { Text(tr(R.string.save)) }
             }
         }
     }
@@ -413,16 +486,28 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
  *  no routing profile. Save stores them and chooses Custom DNS; Back drops the draft. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun CustomDnsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity) {
-    val original = remember { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: DnsChoice.CUSTOM_DEFAULTS) }
-    var encoded by rememberDraft(activity, "custom-dns-draft") { DnsEditorBoundary.open(original, customDns = true).encode() }
+    val presetsState by rememberRoutingPresets()
+    val presets = (presetsState as? PresetsState.Ready)?.data ?: run {
+        PresetsFallback(presetsState)
+        return
+    }
+    CustomDnsEditorContent(catalog, presets, busy, activity)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun CustomDnsEditorContent(catalog: Catalog, presets: RoutingPresetsData, busy: Boolean, activity: MainActivity) {
+    val original = remember(presets) { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: presets.customDnsDefaults, presets.customDnsFields) }
+    var encoded by rememberDraft(activity, "custom-dns-draft") { DnsEditorBoundary.open(original, defaults = presets.customDnsDefaults, customDns = true).encode() }
     val openedEncoded by rememberDraft(activity, "custom-dns-open") { encoded }
     val openedDraft = remember(openedEncoded) { DnsEditorBoundary.decode(openedEncoded, original, customDns = true) }
     val draftState = remember(encoded) { encoded to DnsEditorBoundary.decode(encoded, original, customDns = true) }
     val draft = draftState.second
     fun update(next: RoutingDraft) { encoded = next.encode() }
-    val baseline = remember { DnsEditorBoundary.baseline(original, customDns = true) }
+    val baseline = remember(presets) { DnsChoice.customFields(DnsEditorBoundary.baseline(original, defaults = presets.customDnsDefaults, customDns = true), presets.customDnsFields) }
     val dnsPreview = remember(encoded) { DnsEditorBoundary.preview(draft) }
-    val dirty = remember(draft, dnsPreview, baseline, openedDraft) { DnsEditorBoundary.isDirty(draft, dnsPreview, baseline, openedDraft) }
+    val dirty = remember(draft, dnsPreview, baseline, openedDraft, presets) {
+        DnsEditorBoundary.isDirty(draft, dnsPreview.copy(profile = DnsChoice.customFields(dnsPreview.profile, presets.customDnsFields)), baseline, openedDraft)
+    }
     var error by remember { mutableStateOf<String?>(null) }
     fun save() {
         val current = if (draftState.first == encoded) draft else DnsEditorBoundary.decode(encoded, original, customDns = true)
@@ -430,8 +515,9 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
             is DnsEditorBoundary.SaveResult.Rejected -> { error = dnsProblemText(result.problem); return }
             is DnsEditorBoundary.SaveResult.Saved -> {
                 error = null
+                val fields = DnsChoice.customFields(result.profile, presets.customDnsFields)
                 // The settings check refuses resolvers the tunnel could not read; the editor then stays open with the draft.
-                activity.saveReviewed("settings", obj("settings" to obj("customDNS" to result.profile, "profileDNSMode" to "custom")))
+                activity.saveReviewed("settings", obj("settings" to obj("customDNS" to fields, "profileDNSMode" to "custom")))
             }
         }
     }
@@ -463,7 +549,7 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
 
 /** The Rules tab: a check of a site, the groups in the order they are checked, the downloaded lists and what no rule takes. */
 @Composable private fun RulesTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, unreadable: Boolean, profileText: String, files: JSONObject,
-    busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, add: (PathAction) -> Unit,
+    busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, addRussianSites: () -> Unit, add: (PathAction) -> Unit,
     open: (PathAction, String) -> Unit, asText: (PathAction) -> Unit) {
     var showAll by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val order = draft.order
@@ -491,7 +577,7 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
                             if (action == PathAction.Direct) DropdownMenuItem({ Column {
                                 Text(tr(R.string.russian_sites_direct))
                                 Text(tr(R.string.russian_sites_preset_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            } }, { menu = false; update(draft.addRussianSites()) })
+                            } }, { menu = false; addRussianSites() })
                         }
                     }
                 }

@@ -175,6 +175,12 @@ final class DnsDomainReplay {
     _ => value,
   };
 }
+/// Golden `routingPresets` fixture backed by
+/// `native/elarni-domain/tests/fixtures/routing_presets.json`.
+final Map<String, Object?> routingPresetsFixture = Map<String, Object?>.unmodifiable(
+  jsonDecode(File('native/elarni-domain/tests/fixtures/routing_presets.json').readAsStringSync())
+      as Map<String, Object?>,
+);
 
 typedef RoutingExplainHandler =
     FutureOr<Map<String, Object?>?> Function(String operation, Map<String, Object?> payload);
@@ -196,6 +202,8 @@ mixin FakeRoutingExplain implements RoutingExplain {
     }
     if (operation == 'dnsDraft' || operation == 'dnsCompose') {
       return DnsDomainReplay.shared.call(operation, payload);
+    if (operation == 'routingPresets' && payload.isEmpty) {
+      return routingPresetsFixture;
     }
     return explainFixture.lookup(operation, payload) ??
         (throw StateError('Unexpected routing explain request: $operation ${jsonEncode(payload)}'));
@@ -257,6 +265,8 @@ mixin FakeRoutingExplain implements RoutingExplain {
   @override
   Future<DnsComposeData> dnsCompose(DnsComposeInput input) async =>
       DnsComposeData.fromMap(await _explain('dnsCompose', input.toMap()));
+  Future<RoutingPresetsData> routingPresets() async =>
+      RoutingPresetsData.fromMap(await _explain('routingPresets', const {}));
 }
 
 /// Standalone [RoutingExplain] fake for widgets and tests built without [FakeTunnelControl].

@@ -1,8 +1,9 @@
-import 'dart:async' show Completer;
+import 'dart:async';
 import 'dart:convert';
 import 'package:elarni/elarni_widgets.dart';
-import 'package:elarni/platform_services.dart' show PlatformException;
+import 'package:elarni/platform_services.dart';
 import 'package:elarni/routing_explain.dart';
+import 'package:elarni/strings.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_editor.dart';
@@ -23,12 +24,16 @@ Future<void> openEditor(
   void Function(String?) saved, {
   bool systemDnsUnavailable = false,
   String? systemDnsNotice,
+  bool customDns = false,
+  RoutingExplainClient? explain,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
-  final explain = RoutingExplainClient(
-    StandaloneFakeRoutingExplain(handler: editorDraftOverview),
-  );
+  final client =
+      explain ??
+      RoutingExplainClient(
+        StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+      );
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -44,8 +49,9 @@ Future<void> openEditor(
                       padding: const EdgeInsets.all(16),
                       child: RoutingEditor(
                         json: jsonEncode(value),
-                        explain: explain,
+                        explain: client,
                         overviewSettle: Duration.zero,
+                        customDns: customDns,
                         systemDnsUnavailable: systemDnsUnavailable,
                         systemDnsNotice: systemDnsNotice,
                       ),
@@ -65,6 +71,23 @@ Future<void> openEditor(
 }
 
 void main() {
+  test('RoutingPresetsData decodes the Rust domain fixture verbatim', () {
+    final presets = RoutingPresetsData.fromMap(routingPresetsFixture);
+    expect(presets.russianSites, hasLength(38));
+    expect(presets.russianSites.take(3), [
+      'domain:ru',
+      'domain:xn--p1ai',
+      'domain:su',
+    ]);
+    final defaults = routingPresetsFixture['defaults']! as Map<String, Object?>;
+    expect(
+      presets.customDnsFields,
+      List<String>.from(defaults['customDnsFields']! as List),
+    );
+    expect(presets.customDnsDefaults, defaults['customDns']);
+    expect(presets.profileDefaults, defaults['profile']);
+  });
+
   testWidgets(
     'saving normalizes aliases and duplicates while preserving routing metadata',
     (tester) async {
@@ -113,8 +136,9 @@ void main() {
         await tester.tap(find.text('Russian sites direct'));
         await tester.pumpAndSettle();
       }
-      final expected = ['example.com', ...russianSitesPreset];
-      expect(russianSitesPreset.take(3), [
+      final presets = RoutingPresetsData.fromMap(routingPresetsFixture);
+      final expected = ['example.com', ...presets.russianSites];
+      expect(presets.russianSites.take(3), [
         'domain:ru',
         'domain:xn--p1ai',
         'domain:su',
@@ -130,6 +154,85 @@ void main() {
       await tester.tap(find.text('Validate and save'));
       await tester.pumpAndSettle();
       expect((jsonDecode(saved!) as Map)['DirectSites'], expected);
+    },
+  );
+
+  testWidgets(
+    'Russian sites preset awaits in-flight load and surfaces routingChangeFailed on error',
+    (tester) async {
+      final gate = Completer<void>();
+      var failPresets = false;
+      final fake = StandaloneFakeRoutingExplain(
+        handler: (op, payload) {
+          if (op == 'routingPresets' && failPresets) {
+            throw PlatformException(code: 'native_unavailable');
+          }
+          return editorDraftOverview(op, payload);
+        },
+        gate: (op, _) => op == 'routingPresets' ? gate.future : Future<void>.value(),
+      );
+      final client = RoutingExplainClient(fake);
+      String? saved;
+      await openEditor(
+        tester,
+        profile()..['DirectSites'] = ['example.com'],
+        (result) => saved = result,
+        explain: client,
+      );
+      await tester.tap(find.byKey(const Key('routing-preset:Direct')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Russian sites direct'));
+      await tester.pumpAndSettle();
+      // Still awaiting the in-flight routingPresets response: Save must stay disabled so it cannot omit the preset.
+      expect(find.text('All .ru sites'), findsNothing);
+      final saveButton = find.widgetWithText(FilledButton, 'Validate and save');
+      expect(tester.widget<FilledButton>(saveButton).onPressed, isNull);
+      await tester.tap(saveButton, warnIfMissed: false);
+      await tester.pump();
+      expect(saved, isNull);
+      expect(find.byType(RoutingEditor), findsOneWidget);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(saveButton).onPressed, isNotNull);
+      expect(find.text('All .ru sites'), findsOneWidget);
+      await tester.tap(saveButton);
+      await tester.pumpAndSettle();
+      final presets = RoutingPresetsData.fromMap(routingPresetsFixture);
+      expect(
+        (jsonDecode(saved!) as Map)['DirectSites'],
+        ['example.com', ...presets.russianSites],
+      );
+
+      // Failure surfaces an error on preset tap and Custom DNS save without closing.
+      failPresets = true;
+      client.clearCache();
+      saved = null;
+      await openEditor(
+        tester,
+        profile(),
+        (result) => saved = result,
+        explain: client,
+      );
+      await tester.tap(find.byKey(const Key('routing-preset:Direct')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Russian sites direct'));
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.routingChangeFailed), findsOneWidget);
+      expect(find.byType(RoutingEditor), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+      await openEditor(
+        tester,
+        profile(),
+        (result) => saved = result,
+        customDns: true,
+        explain: client,
+      );
+      await tester.tap(find.text('Validate and save'));
+      await tester.pumpAndSettle();
+      expect(saved, isNull);
+      expect(find.byType(RoutingEditor), findsOneWidget);
+      expect(find.text(l10n.routingChangeFailed), findsOneWidget);
     },
   );
 

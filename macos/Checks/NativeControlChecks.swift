@@ -1057,6 +1057,18 @@ struct NativeControlChecks {
           let lookups = composeSet["DnsLookups"] as? [String: Any],
           lookups["SystemDomains"] as? [String] == ["*.internal.lan"] else {
       throw Failure(message: "dnsCompose reply mismatch: \(dnsCompose)")
+    let presetsReply = try await messenger.call("routingPresets", arguments: [:])
+    let presets = presetsReply["presets"] as? [String: Any]
+    let russianSites = presets?["russianSites"] as? [String] ?? []
+    let presetDefaults = presetsReply["defaults"] as? [String: Any]
+    let customDnsFields = presetDefaults?["customDnsFields"] as? [String] ?? []
+    guard presetsReply["schemaVersion"] as? Int == 1,
+          russianSites.count == 38,
+          Array(russianSites.prefix(3)) == ["domain:ru", "domain:xn--p1ai", "domain:su"],
+          customDnsFields.count == 10,
+          (presetDefaults?["profile"] as? [String: Any])?["Name"] as? String == "My routing",
+          (presetDefaults?["customDns"] as? [String: Any])?["FakeDNS"] as? String == "false" else {
+      throw Failure(message: "routingPresets reply mismatch: \(presetsReply)")
     }
 
     for (method, args, expectedCode) in [
@@ -1067,13 +1079,14 @@ struct NativeControlChecks {
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("dnsDraft", ["profile": "not-an-object"] as [String: Any], "native_unavailable"),
       ("dnsCompose", ["original": profileObject] as [String: Any], "native_unavailable"),
+      ("routingPresets", ["unknownField": 1] as [String: Any], "native_unavailable"),
     ] {
       do {
         _ = try await messenger.call(method, arguments: args)
         throw Failure(message: "\(method) unexpectedly succeeded for error case \(expectedCode)")
       } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
     }
-    print("PASS macOS routing explain channel runs all seven elarni-domain operations without catalog and maps errors")
+    print("PASS macOS routing explain channel runs all eight elarni-domain operations without catalog and maps errors")
   }
 
   // directSources answers for the selected server under the saved settings and the routing of its subscription,

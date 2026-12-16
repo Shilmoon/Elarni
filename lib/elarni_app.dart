@@ -18,7 +18,8 @@ import 'routing_explain.dart'
         DirectSource,
         DirectSourceId,
         GeoFilePaths,
-        RoutingExplainClient;
+        RoutingExplainClient,
+        RoutingPresetsData;
 import 'routing_overview.dart'
     show ProfileAction, RoutingOverview, customDnsSummary;
 import 'routing_rule_text.dart' show systemDnsUnavailableText;
@@ -646,6 +647,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   bool _perAppSubView = false;
   // The profile the editor view shows, and the view it goes back to.
   _RoutingEditing? _routingEditing;
+  // Invalidates pending async editor openings when another open or navigation supersedes them.
+  int _routingOpenEpoch = 0;
   // The profile the Routing page shows, picked to look at; null shows the
   // one the chosen server's subscription runs.
   String? _viewedRoutingProfile;
@@ -2355,7 +2358,10 @@ class _ElarniHomeState extends State<ElarniHome> {
           title: Text(l10n.serverList),
           subtitle: Text(l10n.runTestsThere),
           label: l10n.open,
-          onPressed: () => setState(() => _page = DesktopPage.home),
+          onPressed: () => setState(() {
+            _routingOpenEpoch++;
+            _page = DesktopPage.home;
+          }),
         ),
         if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],

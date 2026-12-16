@@ -13,6 +13,100 @@ pub const MAX_ROUTING_TARGETS: usize = 100_000;
 pub const MAX_DNS_HOSTS: usize = 4_096;
 const MAX_URL_BYTES: usize = 8 * 1024;
 
+/// Russian national zones and the other domains these services use (v2fly
+/// domain-list-community); shared across desktop, Android, and iOS editors.
+pub const RUSSIAN_SITES_PRESET: [&str; 38] = [
+    "domain:ru",
+    "domain:xn--p1ai",
+    "domain:su",
+    "domain:ozon.com",
+    "domain:ozonusercontent.com",
+    "domain:ozon.kz",
+    "domain:wbstatic.net",
+    "domain:wbcontent.net",
+    "domain:wb.kz",
+    "domain:paywb.com",
+    "domain:yandex.net",
+    "domain:yandex.com",
+    "domain:yastatic.net",
+    "domain:yastat.net",
+    "domain:yandexcloud.net",
+    "domain:yandex.cloud",
+    "domain:ya.cc",
+    "domain:yadi.sk",
+    "domain:naydex.net",
+    "domain:vk.com",
+    "domain:vk.me",
+    "domain:userapi.com",
+    "domain:vkuser.net",
+    "domain:vk-cdn.net",
+    "domain:vkuseraudio.net",
+    "domain:vkuservideo.net",
+    "domain:vkuserlive.net",
+    "domain:vkcache.com",
+    "domain:mycdn.me",
+    "domain:mvk.com",
+    "domain:sberbank.com",
+    "domain:tbank-online.com",
+    "domain:tinkoff-group.com",
+    "domain:tinkoffmobile.com",
+    "domain:vtb.com",
+    "domain:vtb-direct.com",
+    "domain:alfa.me",
+    "domain:alfabank.st",
+];
+
+/// Default fields of a new routing profile created in the editor.
+pub fn default_routing_profile() -> serde_json::Value {
+    serde_json::json!({
+        "Name": "My routing",
+        "GlobalProxy": "true",
+        "RouteOrder": "block-direct-proxy",
+        "DomainStrategy": "AsIs",
+        "RemoteDNSType": "DoU",
+        "RemoteDNSIP": "1.1.1.1",
+        "DomesticDNSType": "DoU",
+        "DomesticDNSIP": "1.1.1.1",
+        "UseChunkFiles": "true",
+    })
+}
+
+/// Default fields of Settings > DNS's Custom DNS: the default profile's DNS
+/// fields (`CUSTOM_DNS_FIELDS`) with `FakeDNS` explicitly off.
+pub fn default_custom_dns() -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    if let serde_json::Value::Object(mut profile) = default_routing_profile() {
+        for key in crate::compiler::CUSTOM_DNS_FIELDS {
+            if let Some(value) = profile.remove(key) {
+                fields.insert(key.to_owned(), value);
+            }
+        }
+    }
+    fields.insert(
+        "FakeDNS".to_owned(),
+        serde_json::Value::String("false".to_owned()),
+    );
+    serde_json::Value::Object(fields)
+}
+
+/// Trims and drops empty entries, preserves `existing` entries first in order,
+/// deduplicates, and appends any missing entries from `preset` (idempotent).
+pub fn apply_site_preset(existing: &[String], preset: &[&str]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::with_capacity(existing.len() + preset.len());
+    for entry in existing
+        .iter()
+        .map(String::as_str)
+        .chain(preset.iter().copied())
+    {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            result.push(trimmed.to_owned());
+        }
+    }
+    result
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ManagedMatchMode {

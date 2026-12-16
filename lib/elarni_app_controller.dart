@@ -1361,6 +1361,7 @@ extension _HomeController on _ElarniHomeState {
   /// Shows [page] once the Routing view open now may close: an editor left
   /// without saving is not reopened, as it was opened on what is replaced.
   void _leaveRoutingFor(DesktopPage page) {
+    _routingOpenEpoch++;
     if (_page == DesktopPage.routing && _routingTab == 3) {
       _routingTab = _routingEditing?.back;
       _routingEditing = null;
@@ -1382,6 +1383,7 @@ extension _HomeController on _ElarniHomeState {
       return;
     }
     _set(() {
+      _routingOpenEpoch++;
       if (_routingTab == 3) _routingEditing = null;
       if (_routingTab == 1) {
         _perAppDraft?.resetView();
@@ -2435,7 +2437,8 @@ extension _HomeController on _ElarniHomeState {
   }
 
   void _selectSettingsCategory(SettingsCategory category) {
-    // Choosing a category ends a search.
+    // Choosing a category ends a search and supersedes any pending editor open.
+    _routingOpenEpoch++;
     _settingsSearch.clear();
     _set(() => _settingsCategory = category);
     if (category == SettingsCategory.system ||

@@ -15,6 +15,9 @@ const maxSystemDnsNames = 1024;
 
 /// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
 /// explanation and DNS editor operations (`routing_explain.rs`, `dns_editor.rs`).
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
+/// explanation and presets operations (`native/elarni-domain/src/routing_explain.rs`,
+/// `routing.rs`).
 abstract interface class RoutingExplain {
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -47,6 +50,7 @@ abstract interface class RoutingExplain {
     List<String>? managedListIds,
   });
   Future<DnsComposeData> dnsCompose(DnsComposeInput input);
+  Future<RoutingPresetsData> routingPresets();
 }
 
 Map<String, Object?> routingOverviewPayload({
@@ -801,6 +805,45 @@ void applyDnsPatch(
     if (profile.containsKey(key) && _eq(profile[key], value)) continue;
     profile[key] = _cloneJson(value);
   }
+/// `routingPresets` v1 response: canonical site presets and default profile /
+/// Custom DNS maps owned by `elarni-domain`.
+final class RoutingPresetsData extends _Value {
+  const RoutingPresetsData({
+    required this.russianSites,
+    required this.profileDefaults,
+    required this.customDnsDefaults,
+    required this.customDnsFields,
+  });
+
+  factory RoutingPresetsData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingPresetsData');
+    final presets = m.obj('presets');
+    final russianSites = presets.strs('russianSites');
+    if (russianSites.isEmpty || russianSites.any((site) => site.isEmpty)) {
+      throw const FormatException('Expected non-empty russianSites.');
+    }
+    final defaults = m.obj('defaults');
+    final profileDefaults = defaults.obj('profile');
+    final customDnsDefaults = defaults.obj('customDns');
+    final customDnsFields = defaults.strs('customDnsFields');
+    if (customDnsFields.isEmpty || customDnsFields.any((field) => field.isEmpty)) {
+      throw const FormatException('Expected non-empty customDnsFields.');
+    }
+    return RoutingPresetsData(
+      russianSites: List<String>.unmodifiable(russianSites),
+      profileDefaults: Map<String, Object?>.unmodifiable(profileDefaults),
+      customDnsDefaults: Map<String, Object?>.unmodifiable(customDnsDefaults),
+      customDnsFields: List<String>.unmodifiable(customDnsFields),
+    );
+  }
+
+  final List<String> russianSites;
+  final Map<String, Object?> profileDefaults;
+  final Map<String, Object?> customDnsDefaults;
+  final List<String> customDnsFields;
+
+  @override
+  List<Object?> get _props => [russianSites, profileDefaults, customDnsDefaults, customDnsFields];
 }
 
 sealed class _CachedExplain {
@@ -884,6 +927,8 @@ final class RoutingExplainClient implements RoutingExplain {
 
   DnsComposeData? peekDnsCompose(DnsComposeInput input) =>
       _peek<DnsComposeData>('dnsCompose', input.toMap());
+  RoutingPresetsData? peekPresets() =>
+      _peek<RoutingPresetsData>('routingPresets', const {});
 
   @override
   Future<RoutingOverviewData> routingOverview({
@@ -940,6 +985,8 @@ final class RoutingExplainClient implements RoutingExplain {
     input.toMap(),
     () => _backend.dnsCompose(input),
   );
+  Future<RoutingPresetsData> routingPresets() =>
+      _request('routingPresets', const {}, _backend.routingPresets);
 
   static String _cacheKey(String op, Map<String, Object?> payload) => jsonEncode([op, payload]);
 

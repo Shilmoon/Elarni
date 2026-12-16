@@ -138,6 +138,15 @@ final class _ControlledExplain implements RoutingExplain {
     'dnsCompose',
     '${input.rows.length}',
     () => const DnsComposeData(ok: true, issues: [], placedRows: [], set: {}, remove: []),
+  Future<RoutingPresetsData> routingPresets() => _run(
+    'presets',
+    '',
+    () => const RoutingPresetsData(
+      russianSites: ['domain:ru'],
+      profileDefaults: {'Name': 'My routing'},
+      customDnsDefaults: {'FakeDNS': 'false'},
+      customDnsFields: ['FakeDNS'],
+    ),
   );
 }
 
@@ -417,6 +426,22 @@ void main() {
       failUnexpected = false;
       expect(await client.routingDescribe('boom'), const RuleMeaning(form: RuleMeaningForm.domain, domain: 'boom'));
       expect(backend.started.where((s) => s == 'describe:boom').length, 2);
+
+      var failPresets = true;
+      backend.failWith = (op, _) => op == 'presets' && failPresets
+          ? PlatformException(code: 'native_unavailable')
+          : null;
+      expect(client.peekPresets(), isNull);
+      await expectLater(
+        client.routingPresets(),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+      );
+      expect(client.peekPresets(), isNull);
+      failPresets = false;
+      final loaded = await client.routingPresets();
+      expect(client.peekPresets(), loaded);
+      expect(await client.routingPresets(), loaded);
+      expect(backend.started.where((s) => s == 'presets:').length, 2);
     });
 
     test('clearCache prevents stale write while keeping single-flight FIFO; composes with LatestRequest', () async {

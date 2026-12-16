@@ -933,6 +933,8 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<DnsComposeData> dnsCompose(DnsComposeInput input) async =>
       DnsComposeData.fromMap(await _mapResult('dnsCompose', input.toMap()));
+  Future<RoutingPresetsData> routingPresets() async =>
+      RoutingPresetsData.fromMap(await _mapResult('routingPresets', const {}));
 
   @override
   Future<List<DirectSource>?> directSources() async {

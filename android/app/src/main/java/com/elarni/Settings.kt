@@ -17,14 +17,9 @@ data class SettingField(val key: String, val title: String, val initial: Any,
  * [Settings], whose titles need the application, so unit tests can call it.
  */
 object DnsChoice {
-    /** The routing profile's DNS keys Custom DNS keeps, as the domain's customDns check takes them. */
-    val CUSTOM_FIELDS = listOf("DnsLookups", "RemoteDNSType", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSType", "DomesticDNSDomain", "DomesticDNSIP",
-        "DomesticDNSDomains", "DnsHosts", "FakeDNS")
-    /** What Custom DNS opens with before it is set up: 1.1.1.1 over UDP for both resolvers, as a new routing profile. */
-    val CUSTOM_DEFAULTS: JSONObject get() = obj("RemoteDNSType" to "DoU", "RemoteDNSIP" to "1.1.1.1", "DomesticDNSType" to "DoU",
-        "DomesticDNSIP" to "1.1.1.1", "FakeDNS" to "false")
-    /** Only the Custom DNS keys of [value]. */
-    fun customFields(value: JSONObject) = JSONObject().apply { CUSTOM_FIELDS.forEach { key -> if (value.has(key)) put(key, value.get(key)) } }
+    /** Only the Custom DNS keys of [value], using the field list owned by Rust `elarni-domain`. */
+    fun customFields(value: JSONObject, fields: List<String> = RoutingPresets.current().customDnsFields) =
+        JSONObject().apply { fields.forEach { key -> if (value.has(key)) put(key, value.get(key)) } }
     /** Custom DNS's resolvers in a line ("1.1.1.1 · UDP", or each one when they differ), as the Routing tab's DNS card names them. */
     fun customSummary(custom: JSONObject): String {
         fun resolver(role: String): String {

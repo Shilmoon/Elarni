@@ -2,12 +2,21 @@ package com.elarni
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 
 class RoutingDraftTest {
     private val replay = DnsReplayFixture.domain
 
+    @Before fun installFixture() {
+        RoutingPresets.setLoaderForTest(::loadRoutingPresetsFixture)
+    }
+
+    @After fun resetPresets() {
+        RoutingPresets.resetForTest()
+    }
     private val profile = """{"Name": "Home", "RouteOrder": "block-direct-proxy", "GlobalProxy": "true",
         "DirectSites": ["domain:ru", " domain:example.ru ", "domain:ru", ""], "DirectIp": ["geoip:ru"],
         "ProxySites": ["geosite:youtube"], "ProxyIp": [], "BlockSites": ["geosite:category-ads"],
@@ -45,12 +54,13 @@ class RoutingDraftTest {
 
     @Test fun aNewProfileOpensWithTheEarlierEditorsDefaults() {
         val draft = RoutingDraft.open(null, domain = replay).compose()
+        val defaults = RoutingPresets.current().profileDefaults
         assertEquals("block-direct-proxy", draft.string("RouteOrder"))
         assertEquals("AsIs", draft.string("DomainStrategy"))
         assertEquals("My routing", draft.string("Name"))
         // Rust dnsCompose omits DnsHosts when absent in the opening profile and still empty.
         assertFalse(draft.has("DnsHosts"))
-        val expected = earlierSave(earlierOpen(RoutingDraft.DEFAULTS), earlierInputs(RoutingDraft.DEFAULTS)).apply { remove("DnsHosts") }
+        val expected = earlierSave(earlierOpen(defaults), earlierInputs(defaults)).apply { remove("DnsHosts") }
         assertTrue("Expected $expected\nGot $draft", RoutingChanges.same(expected, draft))
     }
 
