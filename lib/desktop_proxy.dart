@@ -321,7 +321,7 @@ final class DesktopProxy {
   final Map<int, CatalogMap> _connections = {};
   late DesktopAutomation _automation = DesktopAutomation(
     {},
-    domain: _domainRequest,
+    domain: _recoveryDomain,
   );
   final Stopwatch _clock = Stopwatch()..start();
   Timer? _automationTimer;
@@ -605,7 +605,7 @@ final class DesktopProxy {
             final Map episode => catalogMap(episode),
             _ => {},
           },
-          domain: _domainRequest,
+          domain: _recoveryDomain,
         );
         _automation.intent = _catalog!.data['connectionIntent'] == true;
         try {
@@ -1302,6 +1302,17 @@ final class DesktopProxy {
       _listener?.call(code);
   }
 
+  CatalogMap _recoveryDomain(String operation, CatalogMap payload) {
+    if (_domainSync case final fn?) {
+      final reply = fn(operation, payload);
+      if (reply.isNotEmpty || recoveryDomainOverride == null) return reply;
+    }
+    if (recoveryDomainOverride case final override?) {
+      return override(operation, payload);
+    }
+    return _domainRequest(operation, payload);
+  }
+
   /// Ends the connection and the helpers. With the kill switch on, the
   /// helper lifts its block first; [keepBlock] (a quit for an update)
   /// leaves it in place until the new build connects.
@@ -1358,7 +1369,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         ? 'unsupported_profile'
         : 'invalid_profile',
   'subscriptionSchedule' => 'invalid_profile',
-  'recoveryDecision' => 'invalid_automation',
+  'recoveryDecision' || 'recoveryLifecycle' => 'invalid_automation',
   'routingOverview' || 'routingCheck' =>
     error is ElarniDomainFailure && error.parseError
         ? 'invalid_routing'

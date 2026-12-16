@@ -8,12 +8,22 @@ import java.io.File
 import java.net.InetAddress
 import java.net.URI
 
-/** Pure-JVM stand-in for `recoveryDecision`, pinned 100% against `recovery_decisions.json`. */
+/** Pure-JVM stand-in for `recoveryDecision` and `recoveryLifecycle`, pinned 100% against golden fixtures. */
 internal object RecoveryTestDomain {
     private const val DEFAULT_PRIMARY_URL = "https://www.gstatic.com/generate_204"
     private const val DEFAULT_SECONDARY_URL = "https://cp.cloudflare.com/generate_204"
+    private val RETRY_DELAYS = doubleArrayOf(1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 
     operator fun invoke(operation: String, payload: JSONObject): JSONObject {
+        if (operation == "recoveryLifecycle") {
+            return when (val op = payload.getString("op")) {
+                "scheduleRetry" -> scheduleRetry(payload)
+                "beginRetry" -> beginRetry(payload)
+                "classifyHealth" -> classifyHealth(payload)
+                "transition" -> transition(payload)
+                else -> throw IllegalArgumentException("Unknown recoveryLifecycle op: $op")
+            }
+        }
         require(operation == "recoveryDecision") { "Unexpected operation: $operation" }
         return when (val op = payload.getString("op")) {
             "round" -> round(payload)
@@ -322,6 +332,209 @@ internal object RecoveryTestDomain {
             "secondHost" to (secondHost ?: JSONObject.NULL),
             "secondAutomatic" to secondAuto,
         )
+    }
+
+    private fun copyState(req: JSONObject): JSONObject {
+        val raw = req.getJSONObject("state")
+        return obj(
+            "epoch" to raw.getLong("epoch"),
+            "intent" to raw.getBoolean("intent"),
+            "online" to raw.getBoolean("online"),
+            "sleeping" to raw.getBoolean("sleeping"),
+            "attempts" to raw.getInt("attempts"),
+            "failures" to raw.getInt("failures"),
+            "exhausted" to raw.getBoolean("exhausted"),
+            "exhaustions" to raw.getInt("exhaustions"),
+            "interrupted" to raw.getBoolean("interrupted"),
+            "episodeStarted" to if (raw.isNull("episodeStarted")) JSONObject.NULL else raw.getDouble("episodeStarted"),
+            "retryAt" to if (raw.isNull("retryAt")) JSONObject.NULL else raw.getDouble("retryAt"),
+            "healthAt" to if (raw.isNull("healthAt")) JSONObject.NULL else raw.getDouble("healthAt"),
+            "status" to raw.getString("status"),
+        )
+    }
+
+    private fun optDouble(o: JSONObject, key: String): Double? = if (o.isNull(key)) null else o.getDouble(key)
+    private fun clampJitter(jitter: Double): Double = jitter.coerceIn(-1.0, 1.0)
+    private fun clearEpisode(state: JSONObject) {
+        state.put("attempts", 0).put("failures", 0).put("exhausted", false)
+            .put("exhaustions", 0).put("interrupted", false)
+            .put("episodeStarted", JSONObject.NULL).put("retryAt", JSONObject.NULL)
+    }
+
+    private fun scheduleRetry(req: JSONObject): JSONObject {
+        val state = copyState(req)
+        val now = req.getDouble("now")
+        val jitter = req.getDouble("jitter")
+        val mode = req.getString("exhaustionMode")
+        val applyJitter = req.getBoolean("applyJitter")
+        val allowOffline = req.getBoolean("allowOffline")
+        if (!state.getBoolean("intent") || !(state.getBoolean("online") || allowOffline) || state.getBoolean("sleeping") ||
+            (mode == "stopAtExhaustion" && state.getBoolean("exhausted"))
+        ) {
+            return obj("schemaVersion" to 1, "state" to state, "scheduled" to false, "retryAt" to JSONObject.NULL)
+        }
+        optDouble(state, "retryAt")?.let { existing ->
+            return obj("schemaVersion" to 1, "state" to state, "scheduled" to false, "retryAt" to existing)
+        }
+        val started = optDouble(state, "episodeStarted") ?: now.also { state.put("episodeStarted", it) }
+        val attempts = state.getInt("attempts")
+        val withinBudget = attempts < RETRY_DELAYS.size
+        val delay = if (withinBudget) {
+            val base = RETRY_DELAYS[attempts]
+            if (applyJitter) minOf(30.0, base * (1.0 + clampJitter(jitter) * 0.2)) else base
+        } else 60.0
+        val windowExceeded = now - started >= 120.0 || now + delay >= started + 120.0
+        if (mode == "continueSelected") {
+            if (!withinBudget || windowExceeded) state.put("exhausted", true).put("status", "exhausted")
+            val due = now + delay
+            state.put("retryAt", due).put("healthAt", JSONObject.NULL).put("interrupted", true)
+            return obj("schemaVersion" to 1, "state" to state, "scheduled" to true, "retryAt" to due)
+        }
+        if (!withinBudget || windowExceeded) {
+            state.put("exhausted", true).put("retryAt", JSONObject.NULL).put("healthAt", JSONObject.NULL).put("status", "exhausted")
+            return obj("schemaVersion" to 1, "state" to state, "scheduled" to false, "retryAt" to JSONObject.NULL)
+        }
+        val due = now + delay
+        state.put("retryAt", due).put("healthAt", JSONObject.NULL).put("interrupted", true).put("status", "retrying")
+        return obj("schemaVersion" to 1, "state" to state, "scheduled" to true, "retryAt" to due)
+    }
+
+    private fun beginRetry(req: JSONObject): JSONObject {
+        val state = copyState(req)
+        val now = req.getDouble("now")
+        val mode = req.getString("exhaustionMode")
+        val allowOffline = req.getBoolean("allowOffline")
+        fun reply(proceed: Boolean) = obj(
+            "schemaVersion" to 1,
+            "state" to state,
+            "proceed" to proceed,
+            "backupBudgetAvailable" to !state.getBoolean("exhausted"),
+        )
+        if (!state.getBoolean("intent") || !(state.getBoolean("online") || allowOffline) || state.getBoolean("sleeping") ||
+            (mode == "stopAtExhaustion" && state.getBoolean("exhausted"))
+        ) return reply(false)
+        val due = optDouble(state, "retryAt")
+        if (due == null || now < due) return reply(false)
+        state.put("retryAt", JSONObject.NULL)
+        val attempts = state.getInt("attempts")
+        val started = optDouble(state, "episodeStarted")
+        val budgetExpired = attempts >= RETRY_DELAYS.size || (started != null && now >= started + 120.0)
+        if (budgetExpired) {
+            state.put("exhausted", true).put("status", "exhausted")
+            if (mode == "stopAtExhaustion") return reply(false)
+        }
+        state.put("attempts", attempts + 1).put("interrupted", true)
+        return reply(true)
+    }
+
+    private fun classifyHealth(req: JSONObject): JSONObject {
+        val state = copyState(req)
+        val kind = req.getString("failureKind")
+        val now = req.getDouble("now")
+        val interval = req.getDouble("healthInterval")
+        val jitter = req.getDouble("jitter")
+        val threshold = req.getInt("failureThreshold")
+        val factor = 1.0 + clampJitter(jitter) * 0.1
+        val awakeOnline = state.getBoolean("online") && !state.getBoolean("sleeping")
+        var trigger = false
+        when (kind) {
+            "none" -> {
+                clearEpisode(state)
+                state.put("status", "healthy")
+                state.put("healthAt", if (awakeOnline) now + interval * factor else JSONObject.NULL)
+            }
+            "endpointFailure", "stall" -> if (awakeOnline) {
+                val next = state.getInt("failures") + 1
+                state.put("failures", next).put("status", "healthFailure")
+                if (interval > 0.0) state.put("healthAt", now + interval * factor)
+                trigger = next >= threshold
+            }
+            "otherFailure" -> if (awakeOnline) state.put("failures", 0)
+        }
+        return obj("schemaVersion" to 1, "state" to state, "triggerRecovery" to trigger)
+    }
+
+    private fun transition(req: JSONObject): JSONObject {
+        val state = copyState(req)
+        val event = req.getString("event")
+        val completionEpoch = if (req.isNull("completionEpoch") || !req.has("completionEpoch")) null else req.getLong("completionEpoch")
+        val now = req.getDouble("now")
+        val canSwitch = req.getInt("switchCountInEvent") == 0
+        val initial = req.optBoolean("initial", false)
+        val clearRetry = req.optBoolean("clearRetry", false)
+        val preservePendingRetry = req.optBoolean("preservePendingRetry", false)
+        var accepted = true
+        var allowSwitch = false
+        when (event) {
+            "manualStop" -> {
+                state.put("intent", false).put("epoch", state.getLong("epoch") + 1L)
+                clearEpisode(state)
+                state.put("healthAt", JSONObject.NULL).put("status", "stopped")
+            }
+            "manualConnect" -> {
+                state.put("intent", true).put("epoch", state.getLong("epoch") + 1L)
+                clearEpisode(state)
+                state.put("healthAt", now)
+            }
+            "staleCompletion" -> {
+                accepted = state.getBoolean("intent") && completionEpoch == state.getLong("epoch")
+                allowSwitch = accepted && canSwitch
+            }
+            "offline" -> {
+                state.put("online", false).put("epoch", state.getLong("epoch") + 1L)
+                    .put("failures", 0).put("healthAt", JSONObject.NULL)
+                if (!preservePendingRetry) state.put("retryAt", JSONObject.NULL)
+            }
+            "online" -> {
+                state.put("online", true).put("epoch", state.getLong("epoch") + 1L).put("failures", 0)
+                if (!initial) clearEpisode(state)
+                state.put("healthAt", if (!state.getBoolean("exhausted") && !state.getBoolean("sleeping")) now else JSONObject.NULL)
+                allowSwitch = state.getBoolean("intent") && !state.getBoolean("sleeping") && canSwitch
+            }
+            "networkChange" -> {
+                state.put("epoch", state.getLong("epoch") + 1L).put("failures", 0)
+                if (!state.getBoolean("online") || state.getBoolean("exhausted")) {
+                    state.put("healthAt", JSONObject.NULL)
+                } else {
+                    if (clearRetry) {
+                        state.put("retryAt", JSONObject.NULL)
+                        if (state.getInt("attempts") == 0) clearEpisode(state)
+                    } else if (state.getInt("attempts") == 0 && !state.getBoolean("interrupted")) {
+                        clearEpisode(state)
+                    }
+                    state.put("healthAt", if (!state.getBoolean("sleeping")) now else JSONObject.NULL)
+                }
+                allowSwitch = state.getBoolean("intent") && state.getBoolean("online") && !state.getBoolean("sleeping") && canSwitch
+            }
+            "sleep" -> {
+                state.put("sleeping", true).put("epoch", state.getLong("epoch") + 1L)
+                    .put("failures", 0).put("healthAt", JSONObject.NULL)
+                if (!preservePendingRetry) state.put("retryAt", JSONObject.NULL)
+            }
+            "wake" -> {
+                state.put("sleeping", false).put("epoch", state.getLong("epoch") + 1L)
+                    .put("failures", 0).put("healthAt", JSONObject.NULL)
+                if (!state.getBoolean("exhausted") && state.getInt("attempts") == 0 &&
+                    (!state.getBoolean("interrupted") || !preservePendingRetry)
+                ) {
+                    clearEpisode(state)
+                    state.put("healthAt", now)
+                }
+                allowSwitch = state.getBoolean("intent") && state.getBoolean("online") && canSwitch
+            }
+            "coreSwitch" -> {
+                state.put("epoch", state.getLong("epoch") + 1L)
+                clearEpisode(state)
+                state.put("healthAt", if (state.getBoolean("online") && !state.getBoolean("sleeping")) now else JSONObject.NULL)
+                allowSwitch = state.getBoolean("intent") && state.getBoolean("online") && !state.getBoolean("sleeping") && canSwitch
+            }
+            "expireEpisode" -> {
+                state.put("exhausted", true).put("retryAt", JSONObject.NULL)
+                    .put("healthAt", JSONObject.NULL).put("status", "exhausted")
+            }
+            else -> throw IllegalArgumentException("Unknown lifecycle event: $event")
+        }
+        return obj("schemaVersion" to 1, "state" to state, "accepted" to accepted, "allowSwitch" to allowSwitch)
     }
 }
 

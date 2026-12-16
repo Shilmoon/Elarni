@@ -20,6 +20,15 @@ const RECOVERY_FIXTURE_ABOUT: &str = "Golden cases for recoveryDecision (round, 
     recoveryOrder, recoveryCandidates, choose, tcp443, planEditor). Regenerate with \
     ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_decisions_fixture.";
 
+const LIFECYCLE_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/recovery_lifecycle.json"
+);
+
+const LIFECYCLE_FIXTURE_ABOUT: &str = "Golden cases for recoveryLifecycle (scheduleRetry, \
+    beginRetry, classifyHealth, transition). Regenerate with \
+    ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_lifecycle_fixture.";
+
 fn call_raw(request: &str) -> (ElarniStatus, Option<Value>) {
     let handle = elarni_handle_new();
     let mut output = ElarniBuffer::default();
@@ -1262,4 +1271,831 @@ fn failover_compilation_isolates_failed_backups_and_preserves_per_backup_routing
             .unwrap()
             .contains("full:backup-blocked.example")
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lifecycle_state(
+    epoch: u64,
+    intent: bool,
+    online: bool,
+    sleeping: bool,
+    attempts: u32,
+    failures: u32,
+    exhausted: bool,
+    exhaustions: u32,
+    interrupted: bool,
+    episode_started: Option<f64>,
+    retry_at: Option<f64>,
+    health_at: Option<f64>,
+    status: &str,
+) -> Value {
+    json!({
+        "epoch": epoch, "intent": intent, "online": online, "sleeping": sleeping,
+        "attempts": attempts, "failures": failures, "exhausted": exhausted,
+        "exhaustions": exhaustions, "interrupted": interrupted,
+        "episodeStarted": episode_started, "retryAt": retry_at,
+        "healthAt": health_at, "status": status,
+    })
+}
+
+fn sched_req(
+    state: &Value,
+    now: f64,
+    jitter: f64,
+    mode: &str,
+    apply_jitter: bool,
+    allow_offline: bool,
+) -> Value {
+    json!({
+        "op": "scheduleRetry", "state": state, "now": now, "jitter": jitter,
+        "exhaustionMode": mode, "applyJitter": apply_jitter, "allowOffline": allow_offline,
+    })
+}
+
+fn begin_req(state: &Value, now: f64, mode: &str, allow_offline: bool) -> Value {
+    json!({
+        "op": "beginRetry", "state": state, "now": now,
+        "exhaustionMode": mode, "allowOffline": allow_offline,
+    })
+}
+
+fn health_req(
+    state: &Value,
+    kind: &str,
+    now: f64,
+    interval: f64,
+    jitter: f64,
+    threshold: u32,
+) -> Value {
+    json!({
+        "op": "classifyHealth", "state": state, "failureKind": kind, "now": now,
+        "healthInterval": interval, "jitter": jitter, "failureThreshold": threshold,
+    })
+}
+
+fn trans_req(
+    state: &Value,
+    event: &str,
+    completion_epoch: Option<u64>,
+    now: f64,
+    switches: u32,
+) -> Value {
+    json!({
+        "op": "transition", "state": state, "event": event,
+        "completionEpoch": completion_epoch, "now": now, "switchCountInEvent": switches,
+    })
+}
+
+fn lifecycle_fixture_cases() -> Vec<(&'static str, Value)> {
+    let base_online = lifecycle_state(
+        1,
+        true,
+        true,
+        false,
+        0,
+        0,
+        false,
+        0,
+        false,
+        None,
+        None,
+        Some(30.0),
+        "healthy",
+    );
+    let mid_episode = lifecycle_state(
+        3,
+        true,
+        true,
+        false,
+        2,
+        1,
+        false,
+        0,
+        true,
+        Some(0.0),
+        None,
+        Some(10.0),
+        "endpointFailure",
+    );
+    let attempt5 = lifecycle_state(
+        2,
+        true,
+        true,
+        false,
+        5,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        None,
+        None,
+        "retrying",
+    );
+    let attempt6 = lifecycle_state(
+        2,
+        true,
+        true,
+        false,
+        6,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        None,
+        None,
+        "retrying",
+    );
+    let exhausted_desktop = lifecycle_state(
+        2,
+        true,
+        true,
+        false,
+        7,
+        0,
+        true,
+        0,
+        true,
+        Some(0.0),
+        None,
+        None,
+        "exhausted",
+    );
+    let offline_state = lifecycle_state(
+        1, true, false, false, 0, 0, false, 0, false, None, None, None, "offline",
+    );
+    let sleeping_state = lifecycle_state(
+        2,
+        true,
+        true,
+        true,
+        1,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        None,
+        None,
+        "sleeping",
+    );
+    let no_intent = lifecycle_state(
+        2, false, true, false, 0, 0, false, 0, false, None, None, None, "stopped",
+    );
+    let pending_retry = lifecycle_state(
+        4,
+        true,
+        true,
+        false,
+        0,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        Some(1.0),
+        None,
+        "retrying",
+    );
+    let pending_attempt6 = lifecycle_state(
+        4,
+        true,
+        true,
+        false,
+        6,
+        0,
+        true,
+        0,
+        true,
+        Some(0.0),
+        Some(121.0),
+        None,
+        "exhausted",
+    );
+    let pending_offline = lifecycle_state(
+        4,
+        true,
+        false,
+        false,
+        0,
+        0,
+        false,
+        0,
+        true,
+        Some(0.0),
+        Some(1.0),
+        None,
+        "retrying",
+    );
+    let two_failures = lifecycle_state(
+        1,
+        true,
+        true,
+        false,
+        0,
+        2,
+        false,
+        0,
+        false,
+        None,
+        None,
+        Some(20.0),
+        "healthFailure",
+    );
+    let exhausted_offline = lifecycle_state(
+        5,
+        true,
+        false,
+        false,
+        6,
+        0,
+        true,
+        1,
+        true,
+        Some(0.0),
+        None,
+        None,
+        "exhausted",
+    );
+    let relaunched_exhausted = lifecycle_state(
+        0, true, false, false, 6, 0, true, 0, true, None, None, None, "disabled",
+    );
+    let pending_with_failures = lifecycle_state(
+        3,
+        true,
+        true,
+        false,
+        1,
+        3,
+        false,
+        0,
+        true,
+        Some(0.0),
+        Some(12.0),
+        None,
+        "retrying",
+    );
+
+    let mut initial_online = trans_req(&relaunched_exhausted, "online", None, 10.0, 0);
+    initial_online["initial"] = json!(true);
+    let mut clear_retry_net = trans_req(&pending_with_failures, "networkChange", None, 11.0, 0);
+    clear_retry_net["clearRetry"] = json!(true);
+    let mut apple_sleep = trans_req(&pending_retry, "sleep", None, 2.0, 0);
+    apple_sleep["preservePendingRetry"] = json!(true);
+
+    vec![
+        // --- scheduleRetry ---
+        (
+            "scheduleRetry: continueSelected attempt 0 uses exact 1 s delay and keeps status",
+            sched_req(&base_online, 0.0, 0.0, "continueSelected", false, false),
+        ),
+        (
+            "scheduleRetry: continueSelected attempt 2 uses exact 4 s delay and keeps error status",
+            sched_req(&mid_episode, 10.0, 0.0, "continueSelected", false, false),
+        ),
+        (
+            "scheduleRetry: continueSelected past 6 attempts exhausts backup budget but schedules +60 s",
+            sched_req(&attempt6, 61.0, 0.0, "continueSelected", false, false),
+        ),
+        (
+            "scheduleRetry: continueSelected already exhausted keeps retrying selected server at +60 s",
+            sched_req(
+                &exhausted_desktop,
+                121.0,
+                0.0,
+                "continueSelected",
+                false,
+                false,
+            ),
+        ),
+        (
+            "scheduleRetry: continueSelected past 120 s window exhausts backup budget and still schedules",
+            sched_req(&mid_episode, 117.0, 0.0, "continueSelected", false, false),
+        ),
+        (
+            "scheduleRetry: stopAtExhaustion attempt 0 without jitter sets retrying at +1 s",
+            sched_req(&base_online, 0.0, 0.0, "stopAtExhaustion", false, false),
+        ),
+        (
+            "scheduleRetry: stopAtExhaustion with negative jitter clamps to -1.0 (-20%)",
+            sched_req(&base_online, 0.0, -100.0, "stopAtExhaustion", true, false),
+        ),
+        (
+            "scheduleRetry: stopAtExhaustion with positive jitter clamps to +1.0 (+20%)",
+            sched_req(&base_online, 0.0, 100.0, "stopAtExhaustion", true, false),
+        ),
+        (
+            "scheduleRetry: stopAtExhaustion caps jittered 30 s delay at 30 s",
+            sched_req(&attempt5, 31.0, 1.0, "stopAtExhaustion", true, false),
+        ),
+        (
+            "scheduleRetry: stopAtExhaustion stops cleanly at 6th attempt",
+            sched_req(&attempt6, 61.0, 0.0, "stopAtExhaustion", true, false),
+        ),
+        (
+            "scheduleRetry: stopAtExhaustion stops cleanly past 120 s episode window",
+            sched_req(&mid_episode, 118.0, 0.0, "stopAtExhaustion", false, false),
+        ),
+        (
+            "scheduleRetry: stopAtExhaustion already exhausted does not schedule",
+            sched_req(
+                &exhausted_desktop,
+                125.0,
+                0.0,
+                "stopAtExhaustion",
+                false,
+                false,
+            ),
+        ),
+        (
+            "scheduleRetry: allowOffline permits scheduling while offline",
+            sched_req(&offline_state, 5.0, 0.0, "stopAtExhaustion", true, true),
+        ),
+        (
+            "scheduleRetry: refuses while offline without allowOffline",
+            sched_req(&offline_state, 5.0, 0.0, "stopAtExhaustion", false, false),
+        ),
+        (
+            "scheduleRetry: refuses without intent",
+            sched_req(&no_intent, 5.0, 0.0, "continueSelected", false, false),
+        ),
+        (
+            "scheduleRetry: preserves existing retryAt without rescheduling",
+            sched_req(&pending_retry, 0.5, 0.0, "stopAtExhaustion", true, false),
+        ),
+        // --- beginRetry ---
+        (
+            "beginRetry: refuses before due time",
+            begin_req(&pending_retry, 0.999, "stopAtExhaustion", false),
+        ),
+        (
+            "beginRetry: proceeds at exact due time and increments attempts",
+            begin_req(&pending_retry, 1.0, "stopAtExhaustion", false),
+        ),
+        (
+            "beginRetry: stopAtExhaustion exhausts at 120 s episode deadline without incrementing attempts",
+            begin_req(&pending_retry, 120.0, "stopAtExhaustion", false),
+        ),
+        (
+            "beginRetry: continueSelected proceeds past 6 attempts with backupBudgetAvailable false",
+            begin_req(&pending_attempt6, 121.0, "continueSelected", false),
+        ),
+        (
+            "beginRetry: continueSelected proceeds past 120 s window with backupBudgetAvailable false",
+            begin_req(&pending_retry, 125.0, "continueSelected", false),
+        ),
+        (
+            "beginRetry: allowOffline proceeds while offline",
+            begin_req(&pending_offline, 1.0, "stopAtExhaustion", true),
+        ),
+        (
+            "beginRetry: refuses while sleeping",
+            begin_req(&sleeping_state, 50.0, "continueSelected", false),
+        ),
+        // --- classifyHealth ---
+        (
+            "classifyHealth: none resets exhausted episode and schedules exact healthAt without jitter",
+            health_req(&exhausted_desktop, "none", 200.0, 30.0, 0.0, 3),
+        ),
+        (
+            "classifyHealth: none applies clamped negative 10% health jitter",
+            health_req(&mid_episode, "none", 100.0, 30.0, -1.0, 3),
+        ),
+        (
+            "classifyHealth: none applies clamped positive 10% health jitter",
+            health_req(&mid_episode, "none", 100.0, 30.0, 1.0, 3),
+        ),
+        (
+            "classifyHealth: none leaves healthAt null while offline",
+            health_req(&exhausted_offline, "none", 100.0, 30.0, 0.0, 3),
+        ),
+        (
+            "classifyHealth: first endpointFailure schedules recheck without triggering recovery",
+            health_req(&base_online, "endpointFailure", 40.0, 10.0, 0.0, 3),
+        ),
+        (
+            "classifyHealth: third consecutive endpointFailure triggers recovery",
+            health_req(&two_failures, "endpointFailure", 60.0, 10.0, 0.0, 3),
+        ),
+        (
+            "classifyHealth: retry endpointFailure with threshold 1 triggers immediately",
+            health_req(&base_online, "endpointFailure", 40.0, 10.0, 0.0, 1),
+        ),
+        (
+            "classifyHealth: third consecutive stall triggers recovery",
+            health_req(&two_failures, "stall", 65.0, 0.0, 0.0, 3),
+        ),
+        (
+            "classifyHealth: stall ignored while sleeping",
+            health_req(&sleeping_state, "stall", 65.0, 10.0, 0.0, 1),
+        ),
+        (
+            "classifyHealth: otherFailure resets consecutive failure count",
+            health_req(&two_failures, "otherFailure", 60.0, 0.0, 0.0, 3),
+        ),
+        // --- transition ---
+        (
+            "transition: manualStop during reconnect invalidates epoch and clears intent and retry",
+            trans_req(&pending_with_failures, "manualStop", None, 11.0, 0),
+        ),
+        (
+            "transition: manualConnect arms intent, bumps epoch, and schedules immediate health check",
+            trans_req(&no_intent, "manualConnect", None, 50.0, 0),
+        ),
+        (
+            "transition: staleCompletion rejects outdated epoch without mutating state",
+            trans_req(&pending_retry, "staleCompletion", Some(3), 1.0, 0),
+        ),
+        (
+            "transition: staleCompletion accepts current epoch with intent and allows first switch",
+            trans_req(&pending_retry, "staleCompletion", Some(4), 1.0, 0),
+        ),
+        (
+            "transition: staleCompletion enforces at-most-one-switch when switchCountInEvent >= 1",
+            trans_req(&pending_retry, "staleCompletion", Some(4), 1.0, 1),
+        ),
+        (
+            "transition: staleCompletion rejects completion after manualStop cleared intent",
+            trans_req(&no_intent, "staleCompletion", Some(2), 15.0, 0),
+        ),
+        (
+            "transition: offline pauses retries, clears healthAt, and bumps epoch",
+            trans_req(&pending_with_failures, "offline", None, 200.0, 0),
+        ),
+        (
+            "transition: online recovery resets exhausted episode and allows one switch",
+            trans_req(&exhausted_offline, "online", None, 900.0, 0),
+        ),
+        (
+            "transition: online recovery blocks second switch in the same event",
+            trans_req(&exhausted_offline, "online", None, 900.0, 1),
+        ),
+        (
+            "transition: initial online reconciliation preserves relaunched exhausted budget",
+            initial_online,
+        ),
+        (
+            "transition: networkChange keeps running episode budget and bumps epoch",
+            trans_req(&pending_with_failures, "networkChange", None, 11.0, 0),
+        ),
+        (
+            "transition: networkChange with clearRetry drops old-path retry while keeping budget",
+            clear_retry_net,
+        ),
+        (
+            "transition: sleep pauses retries and bumps epoch",
+            trans_req(&pending_retry, "sleep", None, 2.0, 0),
+        ),
+        (
+            "transition: sleep with preservePendingRetry keeps Apple pending retry timestamp",
+            apple_sleep,
+        ),
+        (
+            "transition: wake clears sleeping, bumps epoch, and allows one switch",
+            trans_req(&sleeping_state, "wake", None, 45.0, 0),
+        ),
+        (
+            "transition: coreSwitch invalidates epoch, clears waiting retry, and enforces single switch",
+            trans_req(&pending_with_failures, "coreSwitch", None, 15.0, 0),
+        ),
+        (
+            "transition: coreSwitch disallows second switch in same event",
+            trans_req(&pending_with_failures, "coreSwitch", None, 15.0, 1),
+        ),
+        (
+            "transition: expireEpisode marks episode exhausted and clears timers",
+            trans_req(&pending_retry, "expireEpisode", None, 120.0, 0),
+        ),
+    ]
+}
+
+#[test]
+fn recovery_lifecycle_fixture() {
+    let cases = lifecycle_fixture_cases();
+    assert!(
+        cases.len() >= 45,
+        "expected >= 45 golden lifecycle cases, got {}",
+        cases.len()
+    );
+    let mut seen_names = HashSet::new();
+    let mut rendered_cases = Vec::with_capacity(cases.len());
+
+    for (name, payload) in &cases {
+        assert!(seen_names.insert(*name), "duplicate fixture case: {name}");
+        let (status, response) = call("recoveryLifecycle", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "case '{name}' failed: {response}");
+        assert_eq!(
+            response["schemaVersion"], 1,
+            "case '{name}' missing schemaVersion 1"
+        );
+        rendered_cases.push(json!({
+            "name": name, "operation": "recoveryLifecycle", "payload": payload, "response": response,
+        }));
+    }
+
+    let expected_text = format_fixture(LIFECYCLE_FIXTURE_ABOUT, &rendered_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(LIFECYCLE_FIXTURE, &expected_text).unwrap();
+        return;
+    }
+
+    let committed_text = std::fs::read_to_string(LIFECYCLE_FIXTURE).unwrap_or_else(|e| {
+        panic!("missing fixture {LIFECYCLE_FIXTURE}: {e} (run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain recovery_lifecycle_fixture)")
+    });
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(committed["schemaVersion"], 1);
+    let committed_cases = committed["cases"].as_array().unwrap();
+    let expected: Value = serde_json::from_str(&expected_text).unwrap();
+    let expected_cases = expected["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale fixture case count"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
+        let (status, actual) = call("recoveryLifecycle", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting"
+    );
+}
+
+#[test]
+fn recovery_lifecycle_replays_platform_exhaustion_stop_stale_core_sleep_and_offline() {
+    let mut desktop = lifecycle_state(
+        0, true, true, false, 0, 0, false, 0, false, None, None, None, "disabled",
+    );
+    let mut now = 0.0;
+    let (mut delays, mut budgets) = (Vec::new(), Vec::new());
+    for _ in 0..9 {
+        let (st, sched) = call(
+            "recoveryLifecycle",
+            sched_req(&desktop, now, 0.0, "continueSelected", false, false),
+        );
+        assert_eq!(
+            (st, sched["scheduled"].as_bool()),
+            (ELARNI_STATUS_OK, Some(true))
+        );
+        let due = sched["retryAt"].as_f64().unwrap();
+        delays.push(due - now);
+        desktop = sched["state"].clone();
+        now = due;
+        let (st, begun) = call(
+            "recoveryLifecycle",
+            begin_req(&desktop, now, "continueSelected", false),
+        );
+        assert_eq!(
+            (st, begun["proceed"].as_bool()),
+            (ELARNI_STATUS_OK, Some(true))
+        );
+        budgets.push(begun["backupBudgetAvailable"].as_bool().unwrap());
+        desktop = begun["state"].clone();
+    }
+    assert_eq!(
+        delays,
+        vec![1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 60.0, 60.0, 60.0]
+    );
+    assert_eq!(
+        budgets,
+        vec![true, true, true, true, true, true, false, false, false]
+    );
+    assert_eq!(
+        (desktop["exhausted"].as_bool(), desktop["attempts"].as_u64()),
+        (Some(true), Some(9))
+    );
+
+    for (jitter, expected_first) in [(-1.0, 0.8), (0.0, 1.0), (1.0, 1.2)] {
+        let mut mobile = lifecycle_state(
+            0, true, true, false, 0, 0, false, 0, false, None, None, None, "healthy",
+        );
+        let (mut t, mut scheduled_delays) = (0.0, Vec::new());
+        for _ in 0..8 {
+            let (st, sched) = call(
+                "recoveryLifecycle",
+                sched_req(&mobile, t, jitter, "stopAtExhaustion", true, false),
+            );
+            assert_eq!(st, ELARNI_STATUS_OK);
+            mobile = sched["state"].clone();
+            if !sched["scheduled"].as_bool().unwrap() {
+                break;
+            }
+            let due = sched["retryAt"].as_f64().unwrap();
+            scheduled_delays.push(due - t);
+            t = due;
+            let (st, begun) = call(
+                "recoveryLifecycle",
+                begin_req(&mobile, t, "stopAtExhaustion", false),
+            );
+            assert_eq!(
+                (st, begun["proceed"].as_bool()),
+                (ELARNI_STATUS_OK, Some(true))
+            );
+            mobile = begun["state"].clone();
+        }
+        assert_eq!(scheduled_delays.len(), 6);
+        assert!((scheduled_delays[0] - expected_first).abs() < 1e-9);
+        assert_eq!(
+            (
+                mobile["exhausted"].as_bool(),
+                &mobile["retryAt"],
+                &mobile["healthAt"]
+            ),
+            (Some(true), &Value::Null, &Value::Null)
+        );
+    }
+
+    // Stop during reconnect immediately invalidates in-flight completion with older epoch.
+    let in_flight = lifecycle_state(
+        7,
+        true,
+        true,
+        false,
+        2,
+        1,
+        false,
+        0,
+        true,
+        Some(10.0),
+        Some(18.0),
+        None,
+        "retrying",
+    );
+    let (_, stopped) = call(
+        "recoveryLifecycle",
+        trans_req(&in_flight, "manualStop", None, 14.0, 0),
+    );
+    assert_eq!(
+        (
+            stopped["allowSwitch"].as_bool(),
+            stopped["state"]["intent"].as_bool(),
+            stopped["state"]["epoch"].as_u64()
+        ),
+        (Some(false), Some(false), Some(8))
+    );
+    let (_, late) = call(
+        "recoveryLifecycle",
+        trans_req(&stopped["state"], "staleCompletion", Some(7), 15.0, 0),
+    );
+    assert_eq!(
+        (
+            late["accepted"].as_bool(),
+            late["allowSwitch"].as_bool(),
+            &late["state"]
+        ),
+        (Some(false), Some(false), &stopped["state"])
+    );
+
+    // Sleep -> wake -> offline -> online -> coreSwitch & at-most-one-switch.
+    let (_, slept) = call(
+        "recoveryLifecycle",
+        trans_req(&desktop, "sleep", None, 300.0, 0),
+    );
+    assert_eq!(
+        (
+            slept["state"]["sleeping"].as_bool(),
+            &slept["state"]["retryAt"]
+        ),
+        (Some(true), &Value::Null)
+    );
+    let (_, woke) = call(
+        "recoveryLifecycle",
+        trans_req(&slept["state"], "wake", None, 310.0, 0),
+    );
+    assert_eq!(
+        (
+            woke["state"]["sleeping"].as_bool(),
+            woke["allowSwitch"].as_bool()
+        ),
+        (Some(false), Some(true))
+    );
+    let (_, off) = call(
+        "recoveryLifecycle",
+        trans_req(&woke["state"], "offline", None, 320.0, 0),
+    );
+    assert_eq!(off["state"]["online"], false);
+    let (_, on) = call(
+        "recoveryLifecycle",
+        trans_req(&off["state"], "online", None, 400.0, 0),
+    );
+    assert_eq!(
+        (
+            on["state"]["online"].as_bool(),
+            on["state"]["exhausted"].as_bool(),
+            on["state"]["attempts"].as_u64(),
+            on["allowSwitch"].as_bool()
+        ),
+        (Some(true), Some(false), Some(0), Some(true))
+    );
+    let (_, sw1) = call(
+        "recoveryLifecycle",
+        trans_req(&on["state"], "coreSwitch", None, 405.0, 0),
+    );
+    let (_, sw2) = call(
+        "recoveryLifecycle",
+        trans_req(&on["state"], "coreSwitch", None, 405.0, 1),
+    );
+    assert_eq!(
+        (sw1["allowSwitch"].as_bool(), sw2["allowSwitch"].as_bool()),
+        (Some(true), Some(false))
+    );
+}
+
+#[test]
+fn strict_ffi_rejects_malformed_recovery_lifecycle_payloads() {
+    let valid_state = lifecycle_state(
+        1,
+        true,
+        true,
+        false,
+        0,
+        0,
+        false,
+        0,
+        false,
+        None,
+        None,
+        Some(30.0),
+        "healthy",
+    );
+    let mut invalid_payloads = vec![
+        json!(null),
+        json!([]),
+        json!("scheduleRetry"),
+        json!({}),
+        json!({"op": 1}),
+        json!({"op": "unknownOp"}),
+        json!({"op": "scheduleRetry", "state": [], "now": 0.0, "jitter": 0.0, "exhaustionMode": "continueSelected", "applyJitter": false, "allowOffline": false}),
+        json!({"op": "beginRetry", "state": null, "now": 0.0, "exhaustionMode": "continueSelected", "allowOffline": false}),
+        json!({"op": "classifyHealth", "state": "bad", "failureKind": "none", "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3}),
+        json!({"op": "transition", "state": 42, "event": "manualStop", "now": 0.0, "switchCountInEvent": 0}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": 1, "applyJitter": false, "allowOffline": false}),
+        json!({"op": "beginRetry", "state": valid_state, "now": 0.0, "exhaustionMode": true, "allowOffline": false}),
+        json!({"op": "classifyHealth", "state": valid_state, "failureKind": 0, "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3}),
+        json!({"op": "transition", "state": valid_state, "event": [], "now": 0.0, "switchCountInEvent": 0}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": "bogus", "applyJitter": false, "allowOffline": false}),
+        json!({"op": "classifyHealth", "state": valid_state, "failureKind": "bogus", "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3}),
+        json!({"op": "transition", "state": valid_state, "event": "bogus", "now": 0.0, "switchCountInEvent": 0}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "jitter": 0.0, "exhaustionMode": "continueSelected", "applyJitter": false, "allowOffline": false, "extra": 1}),
+        json!({"op": "beginRetry", "state": valid_state, "now": 0.0, "exhaustionMode": "continueSelected", "allowOffline": false, "extra": 1}),
+        json!({"op": "classifyHealth", "state": valid_state, "failureKind": "none", "now": 0.0, "healthInterval": 30.0, "jitter": 0.0, "failureThreshold": 3, "extra": 1}),
+        json!({"op": "transition", "state": valid_state, "event": "manualStop", "now": 0.0, "switchCountInEvent": 0, "extra": 1}),
+        json!({"op": "classifyHealth", "state": valid_state, "failureKind": "endpointFailure", "now": 0.0, "healthInterval": -1.0, "jitter": 0.0, "failureThreshold": 3}),
+        json!({"op": "classifyHealth", "state": valid_state, "failureKind": "endpointFailure", "now": 0.0, "healthInterval": 10.0, "jitter": 0.0, "failureThreshold": 0}),
+        json!({"op": "scheduleRetry", "state": valid_state, "now": 0.0, "exhaustionMode": "continueSelected", "applyJitter": false, "allowOffline": false}),
+        json!({"op": "beginRetry", "state": valid_state, "now": 0.0, "exhaustionMode": "continueSelected"}),
+        json!({"op": "transition", "state": valid_state, "event": "manualStop", "now": 0.0}),
+    ];
+
+    for key in [
+        "epoch",
+        "intent",
+        "online",
+        "sleeping",
+        "attempts",
+        "failures",
+        "exhausted",
+        "exhaustions",
+        "interrupted",
+        "episodeStarted",
+        "retryAt",
+        "healthAt",
+        "status",
+    ] {
+        let mut partial = valid_state.clone();
+        partial.as_object_mut().unwrap().remove(key);
+        invalid_payloads.push(trans_req(&partial, "manualStop", None, 0.0, 0));
+    }
+    let mut state_with_extra = valid_state.clone();
+    state_with_extra
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".to_owned(), json!(true));
+    invalid_payloads.push(trans_req(&state_with_extra, "manualStop", None, 0.0, 0));
+
+    for payload in invalid_payloads {
+        let (status, reply) = call("recoveryLifecycle", payload.clone());
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected INVALID_ARGUMENT for {payload}, got {reply}"
+        );
+    }
+
+    let sj = valid_state.to_string();
+    for raw in [
+        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"scheduleRetry","state":{sj},"now":1e309,"jitter":0,"exhaustionMode":"continueSelected","applyJitter":false,"allowOffline":false}}}}"#),
+        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"scheduleRetry","state":{sj},"now":0,"jitter":NaN,"exhaustionMode":"continueSelected","applyJitter":true,"allowOffline":false}}}}"#),
+        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"classifyHealth","state":{sj},"failureKind":"none","now":0,"healthInterval":1e309,"jitter":0,"failureThreshold":3}}}}"#),
+        format!(r#"{{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{{"op":"transition","state":{sj},"event":"manualStop","now":1e309,"switchCountInEvent":0}}}}"#),
+        r#"{"schemaVersion":1,"operation":"recoveryLifecycle","payload":{"op":"transition","state":{"epoch":1,"intent":true,"online":true,"sleeping":false,"attempts":0,"failures":0,"exhausted":false,"exhaustions":0,"interrupted":false,"episodeStarted":1e309,"retryAt":null,"healthAt":null,"status":"healthy"},"event":"manualStop","now":0,"switchCountInEvent":0}}"#.to_owned(),
+    ] {
+        let (status, _) = call_raw(&raw);
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "expected INVALID_ARGUMENT for raw {raw}");
+    }
 }

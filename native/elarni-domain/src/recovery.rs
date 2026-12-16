@@ -1,19 +1,27 @@
-//! Shared connection-recovery decisions and editor plan derivation.
+//! Shared connection-recovery decisions, editor plan derivation, and lifecycle
+//! retry budgeting / stall classification / invalidation transitions.
 //!
-//! Exposed through the v1 FFI `"recoveryDecision"` operation with seven
-//! sub-operations (`op`):
-//! - `"round"`: bounded candidate round rotation with cooldown/invalid filtering
-//!   and deadline resume.
-//! - `"observe"`: whitelist-mode state transitions from foreign/Russian outcomes.
-//! - `"recoveryOrder"`: stable 0..3 rank ordering (Russian entry in whitelist
-//!   mode, then TCP 443 after non-TCP-443 failure, else user order).
-//! - `"recoveryCandidates"`: bounded outage candidates (<= 10) for non-fixed
-//!   policies.
-//! - `"choose"`: server choice with tie-breaking favoring current, 60 s switch
-//!   cooldown, and `max(20, old * 0.2)` improvement threshold.
-//! - `"tcp443"`: detects TCP/443 TLS-like Xray profiles or bare outbounds.
-//! - `"planEditor"`: unifies editor backup/target/policy derivation across
-//!   Desktop, Android, and Apple while preserving each host's readable target IDs.
+//! Exposed through two v1 FFI operations:
+//! 1. `"recoveryDecision"` with seven sub-operations (`op`):
+//!    - `"round"`: bounded candidate round rotation with cooldown/invalid filtering
+//!      and deadline resume.
+//!    - `"observe"`: whitelist-mode state transitions from foreign/Russian outcomes.
+//!    - `"recoveryOrder"`: stable 0..3 rank ordering (Russian entry in whitelist
+//!      mode, then TCP 443 after non-TCP-443 failure, else user order).
+//!    - `"recoveryCandidates"`: bounded outage candidates (<= 10) for non-fixed
+//!      policies.
+//!    - `"choose"`: server choice with tie-breaking favoring current, 60 s switch
+//!      cooldown, and `max(20, old * 0.2)` improvement threshold.
+//!    - `"tcp443"`: detects TCP/443 TLS-like Xray profiles or bare outbounds.
+//!    - `"planEditor"`: unifies editor backup/target/policy derivation across
+//!      Desktop, Android, and Apple while preserving each host's readable target IDs.
+//! 2. `"recoveryLifecycle"` with four sub-operations (`op`):
+//!    - `"scheduleRetry"`: backoff/jitter retry scheduling (`continueSelected` vs
+//!      `stopAtExhaustion`).
+//!    - `"beginRetry"`: retry execution & backup budget enforcement.
+//!    - `"classifyHealth"`: healthy reset and stall/endpoint failure threshold.
+//!    - `"transition"`: invalidation and at-most-one-switch rules across manual stop/connect,
+//!      network/offline/online, sleep/wake, core switch, episode expiry, and stale completions.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -920,5 +928,517 @@ fn plan_editor(req: PlanEditorRequest) -> PlanEditorResponse {
         targets,
         second_host,
         second_automatic,
+    }
+}
+
+const RETRY_DELAYS_SECONDS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 30.0];
+const SELECTED_RETRY_DELAY_SECONDS: f64 = 60.0;
+const EPISODE_WINDOW_SECONDS: f64 = 120.0;
+const MAX_RETRY_DELAY_WITH_JITTER_SECONDS: f64 = 30.0;
+const RETRY_JITTER_RATIO: f64 = 0.2;
+const HEALTH_JITTER_RATIO: f64 = 0.1;
+
+const REQUIRED_STATE_KEYS: &[&str] = &[
+    "epoch",
+    "intent",
+    "online",
+    "sleeping",
+    "attempts",
+    "failures",
+    "exhausted",
+    "exhaustions",
+    "interrupted",
+    "episodeStarted",
+    "retryAt",
+    "healthAt",
+    "status",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LifecycleState {
+    pub epoch: u64,
+    pub intent: bool,
+    pub online: bool,
+    pub sleeping: bool,
+    pub attempts: u32,
+    pub failures: u32,
+    pub exhausted: bool,
+    pub exhaustions: u32,
+    pub interrupted: bool,
+    pub episode_started: Option<f64>,
+    pub retry_at: Option<f64>,
+    pub health_at: Option<f64>,
+    pub status: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExhaustionMode {
+    ContinueSelected,
+    StopAtExhaustion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailureKind {
+    None,
+    EndpointFailure,
+    OtherFailure,
+    Stall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LifecycleEvent {
+    ManualStop,
+    ManualConnect,
+    NetworkChange,
+    Offline,
+    Online,
+    Sleep,
+    Wake,
+    CoreSwitch,
+    StaleCompletion,
+    ExpireEpisode,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScheduleRetryRequest {
+    #[allow(dead_code)]
+    op: String,
+    state: LifecycleState,
+    now: f64,
+    jitter: f64,
+    exhaustion_mode: ExhaustionMode,
+    apply_jitter: bool,
+    allow_offline: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleRetryResponse {
+    schema_version: u32,
+    state: LifecycleState,
+    scheduled: bool,
+    retry_at: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BeginRetryRequest {
+    #[allow(dead_code)]
+    op: String,
+    state: LifecycleState,
+    now: f64,
+    exhaustion_mode: ExhaustionMode,
+    allow_offline: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BeginRetryResponse {
+    schema_version: u32,
+    state: LifecycleState,
+    proceed: bool,
+    backup_budget_available: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClassifyHealthRequest {
+    #[allow(dead_code)]
+    op: String,
+    state: LifecycleState,
+    failure_kind: FailureKind,
+    now: f64,
+    health_interval: f64,
+    jitter: f64,
+    failure_threshold: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClassifyHealthResponse {
+    schema_version: u32,
+    state: LifecycleState,
+    trigger_recovery: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TransitionRequest {
+    #[allow(dead_code)]
+    op: String,
+    state: LifecycleState,
+    event: LifecycleEvent,
+    #[serde(default)]
+    completion_epoch: Option<u64>,
+    now: f64,
+    switch_count_in_event: u32,
+    #[serde(default)]
+    initial: bool,
+    #[serde(default)]
+    clear_retry: bool,
+    #[serde(default)]
+    preserve_pending_retry: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransitionResponse {
+    schema_version: u32,
+    state: LifecycleState,
+    accepted: bool,
+    allow_switch: bool,
+}
+
+fn validate_state_object(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let state = require_object(obj, "state")?;
+    for key in REQUIRED_STATE_KEYS {
+        if !state.contains_key(*key) {
+            return Err(format!("state.{key} is required"));
+        }
+    }
+    require_string(state, "status")?;
+    Ok(())
+}
+
+fn validate_state_floats(state: &LifecycleState) -> Result<(), String> {
+    if let Some(value) = state.episode_started {
+        check_finite("state.episodeStarted", value)?;
+    }
+    if let Some(value) = state.retry_at {
+        check_finite("state.retryAt", value)?;
+    }
+    if let Some(value) = state.health_at {
+        check_finite("state.healthAt", value)?;
+    }
+    Ok(())
+}
+
+fn clamp_jitter(jitter: f64) -> f64 {
+    jitter.clamp(-1.0, 1.0)
+}
+
+/// Dispatch one `"recoveryLifecycle"` FFI payload with strict shape validation.
+pub fn handle_lifecycle_request(payload: Value) -> Result<Value, String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("recoveryLifecycle payload must be an object".to_owned());
+    };
+    let op = require_string(obj, "op")?;
+    match op {
+        "scheduleRetry" => {
+            validate_state_object(obj)?;
+            require_string(obj, "exhaustionMode")?;
+            let req: ScheduleRetryRequest = serde_json::from_value(payload)
+                .map_err(|e| format!("invalid scheduleRetry payload: {e}"))?;
+            check_finite("now", req.now)?;
+            check_finite("jitter", req.jitter)?;
+            validate_state_floats(&req.state)?;
+            serde_json::to_value(schedule_retry(req)).map_err(|e| e.to_string())
+        }
+        "beginRetry" => {
+            validate_state_object(obj)?;
+            require_string(obj, "exhaustionMode")?;
+            let req: BeginRetryRequest = serde_json::from_value(payload)
+                .map_err(|e| format!("invalid beginRetry payload: {e}"))?;
+            check_finite("now", req.now)?;
+            validate_state_floats(&req.state)?;
+            serde_json::to_value(begin_retry(req)).map_err(|e| e.to_string())
+        }
+        "classifyHealth" => {
+            validate_state_object(obj)?;
+            require_string(obj, "failureKind")?;
+            let req: ClassifyHealthRequest = serde_json::from_value(payload)
+                .map_err(|e| format!("invalid classifyHealth payload: {e}"))?;
+            check_finite("now", req.now)?;
+            check_finite("healthInterval", req.health_interval)?;
+            if req.health_interval < 0.0 {
+                return Err("healthInterval must be non-negative".to_owned());
+            }
+            check_finite("jitter", req.jitter)?;
+            if req.failure_threshold == 0 {
+                return Err("failureThreshold must be >= 1".to_owned());
+            }
+            validate_state_floats(&req.state)?;
+            serde_json::to_value(classify_health(req)).map_err(|e| e.to_string())
+        }
+        "transition" => {
+            validate_state_object(obj)?;
+            require_string(obj, "event")?;
+            let req: TransitionRequest = serde_json::from_value(payload)
+                .map_err(|e| format!("invalid transition payload: {e}"))?;
+            check_finite("now", req.now)?;
+            validate_state_floats(&req.state)?;
+            serde_json::to_value(transition(req)).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unknown recoveryLifecycle op: {other}")),
+    }
+}
+
+impl LifecycleState {
+    fn clear_episode(&mut self) {
+        self.attempts = 0;
+        self.failures = 0;
+        self.exhausted = false;
+        self.exhaustions = 0;
+        self.interrupted = false;
+        self.episode_started = None;
+        self.retry_at = None;
+    }
+
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn exhaust(&mut self, clear_retry: bool) {
+        self.exhausted = true;
+        self.status = "exhausted".to_owned();
+        self.health_at = None;
+        if clear_retry {
+            self.retry_at = None;
+        }
+    }
+}
+
+fn schedule_retry(req: ScheduleRetryRequest) -> ScheduleRetryResponse {
+    let reply = |state, scheduled, retry_at| ScheduleRetryResponse {
+        schema_version: 1,
+        state,
+        scheduled,
+        retry_at,
+    };
+    let mut state = req.state;
+    if !state.intent
+        || !(state.online || req.allow_offline)
+        || state.sleeping
+        || (req.exhaustion_mode == ExhaustionMode::StopAtExhaustion && state.exhausted)
+    {
+        return reply(state, false, None);
+    }
+    if let Some(existing) = state.retry_at {
+        return reply(state, false, Some(existing));
+    }
+    let started = *state.episode_started.get_or_insert(req.now);
+    let idx = state.attempts as usize;
+    let within_budget = idx < RETRY_DELAYS_SECONDS.len();
+    let delay = if within_budget {
+        let base = RETRY_DELAYS_SECONDS[idx];
+        if req.apply_jitter {
+            (base * (1.0 + clamp_jitter(req.jitter) * RETRY_JITTER_RATIO))
+                .min(MAX_RETRY_DELAY_WITH_JITTER_SECONDS)
+        } else {
+            base
+        }
+    } else {
+        SELECTED_RETRY_DELAY_SECONDS
+    };
+    let window_exceeded = req.now - started >= EPISODE_WINDOW_SECONDS
+        || req.now + delay >= started + EPISODE_WINDOW_SECONDS;
+    match req.exhaustion_mode {
+        ExhaustionMode::ContinueSelected => {
+            if !within_budget || window_exceeded {
+                state.exhaust(false);
+            }
+            let due = req.now + delay;
+            state.retry_at = Some(due);
+            state.health_at = None;
+            state.interrupted = true;
+            reply(state, true, Some(due))
+        }
+        ExhaustionMode::StopAtExhaustion => {
+            if !within_budget || window_exceeded {
+                state.exhaust(true);
+                return reply(state, false, None);
+            }
+            let due = req.now + delay;
+            state.retry_at = Some(due);
+            state.health_at = None;
+            state.interrupted = true;
+            state.status = "retrying".to_owned();
+            reply(state, true, Some(due))
+        }
+    }
+}
+
+fn begin_retry(req: BeginRetryRequest) -> BeginRetryResponse {
+    let reply = |state: LifecycleState, proceed: bool| {
+        let backup_budget_available = !state.exhausted;
+        BeginRetryResponse {
+            schema_version: 1,
+            state,
+            proceed,
+            backup_budget_available,
+        }
+    };
+    let mut state = req.state;
+    if !state.intent
+        || !(state.online || req.allow_offline)
+        || state.sleeping
+        || (req.exhaustion_mode == ExhaustionMode::StopAtExhaustion && state.exhausted)
+    {
+        return reply(state, false);
+    }
+    if state.retry_at.is_none_or(|due| req.now < due) {
+        return reply(state, false);
+    }
+    state.retry_at = None;
+    let budget_expired = (state.attempts as usize) >= RETRY_DELAYS_SECONDS.len()
+        || state
+            .episode_started
+            .is_some_and(|started| req.now >= started + EPISODE_WINDOW_SECONDS);
+    if budget_expired {
+        state.exhausted = true;
+        state.status = "exhausted".to_owned();
+        if req.exhaustion_mode == ExhaustionMode::StopAtExhaustion {
+            return reply(state, false);
+        }
+    }
+    state.attempts = state.attempts.saturating_add(1);
+    state.interrupted = true;
+    reply(state, true)
+}
+
+fn classify_health(req: ClassifyHealthRequest) -> ClassifyHealthResponse {
+    let mut state = req.state;
+    let jitter_factor = 1.0 + clamp_jitter(req.jitter) * HEALTH_JITTER_RATIO;
+    let trigger_recovery = match req.failure_kind {
+        FailureKind::None => {
+            state.clear_episode();
+            state.status = "healthy".to_owned();
+            state.health_at = (state.online && !state.sleeping)
+                .then_some(req.now + req.health_interval * jitter_factor);
+            false
+        }
+        FailureKind::EndpointFailure | FailureKind::Stall if state.online && !state.sleeping => {
+            state.failures = state.failures.saturating_add(1);
+            state.status = "healthFailure".to_owned();
+            if req.health_interval > 0.0 {
+                state.health_at = Some(req.now + req.health_interval * jitter_factor);
+            }
+            state.failures >= req.failure_threshold
+        }
+        FailureKind::OtherFailure if state.online && !state.sleeping => {
+            state.failures = 0;
+            false
+        }
+        FailureKind::EndpointFailure | FailureKind::Stall | FailureKind::OtherFailure => false,
+    };
+    ClassifyHealthResponse {
+        schema_version: 1,
+        state,
+        trigger_recovery,
+    }
+}
+
+fn transition(req: TransitionRequest) -> TransitionResponse {
+    let mut state = req.state;
+    let can_switch = req.switch_count_in_event == 0;
+    let (accepted, allow_switch) = match req.event {
+        LifecycleEvent::ManualStop => {
+            state.intent = false;
+            state.bump_epoch();
+            state.clear_episode();
+            state.health_at = None;
+            state.status = "stopped".to_owned();
+            (true, false)
+        }
+        LifecycleEvent::ManualConnect => {
+            state.intent = true;
+            state.bump_epoch();
+            state.clear_episode();
+            state.health_at = Some(req.now);
+            (true, false)
+        }
+        LifecycleEvent::StaleCompletion => {
+            let ok = state.intent && req.completion_epoch == Some(state.epoch);
+            (ok, ok && can_switch)
+        }
+        LifecycleEvent::Offline => {
+            state.online = false;
+            state.bump_epoch();
+            state.failures = 0;
+            state.health_at = None;
+            if !req.preserve_pending_retry {
+                state.retry_at = None;
+            }
+            (true, false)
+        }
+        LifecycleEvent::Online => {
+            state.online = true;
+            state.bump_epoch();
+            state.failures = 0;
+            if !req.initial {
+                state.clear_episode();
+            }
+            state.health_at = (!state.exhausted && !state.sleeping).then_some(req.now);
+            (true, state.intent && !state.sleeping && can_switch)
+        }
+        LifecycleEvent::NetworkChange => {
+            state.bump_epoch();
+            state.failures = 0;
+            if !state.online || state.exhausted {
+                state.health_at = None;
+            } else {
+                if req.clear_retry {
+                    state.retry_at = None;
+                    if state.attempts == 0 {
+                        state.clear_episode();
+                    }
+                } else if state.attempts == 0 && !state.interrupted {
+                    state.clear_episode();
+                }
+                state.health_at = (!state.sleeping).then_some(req.now);
+            }
+            (
+                true,
+                state.intent && state.online && !state.sleeping && can_switch,
+            )
+        }
+        LifecycleEvent::Sleep => {
+            state.sleeping = true;
+            state.bump_epoch();
+            state.failures = 0;
+            state.health_at = None;
+            if !req.preserve_pending_retry {
+                state.retry_at = None;
+            }
+            (true, false)
+        }
+        LifecycleEvent::Wake => {
+            state.sleeping = false;
+            state.bump_epoch();
+            state.failures = 0;
+            state.health_at = None;
+            if !state.exhausted
+                && state.attempts == 0
+                && (!state.interrupted || !req.preserve_pending_retry)
+            {
+                state.clear_episode();
+                state.health_at = Some(req.now);
+            }
+            (true, state.intent && state.online && can_switch)
+        }
+        LifecycleEvent::CoreSwitch => {
+            state.bump_epoch();
+            state.clear_episode();
+            state.health_at = (state.online && !state.sleeping).then_some(req.now);
+            (
+                true,
+                state.intent && state.online && !state.sleeping && can_switch,
+            )
+        }
+        LifecycleEvent::ExpireEpisode => {
+            state.exhaust(true);
+            (true, false)
+        }
+    };
+    TransitionResponse {
+        schema_version: 1,
+        state,
+        accepted,
+        allow_switch,
     }
 }

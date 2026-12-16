@@ -111,14 +111,18 @@ class CheckChangedSelection(unittest.TestCase):
             (self.root / path).unlink()
 
     def test_shared_domain_fixtures_select_flutter_alongside_native_and_apple_checks(self):
-        path = 'native/elarni-domain/tests/fixtures/recovery_decisions.json'
-        self.write(path, '{}\n')
-        self.assertEqual(
-            self.selection()[0],
-            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
-            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
-        )
-        (self.root / path).unlink()
+        for path in (
+            'native/elarni-domain/tests/fixtures/recovery_decisions.json',
+            'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
+        ):
+            self.write(path, '{}\n')
+            self.assertEqual(
+                self.selection()[0],
+                sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+                if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+                path,
+            )
+            (self.root / path).unlink()
 
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
@@ -359,6 +363,7 @@ class CIJobSelection(unittest.TestCase):
     def test_code_shared_by_the_platforms_runs_every_job(self):
         for path in ('lib/app.dart', 'test/app_test.dart', 'Vendor/Xray-core/proxy/tuic/client.go', 'native/elarni-domain/src/lib.rs',
                      'native/elarni-domain/tests/fixtures/recovery_decisions.json',
+                     'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
                      'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
             self.assertEqual(self.jobs(path), self.ALL, path)
 

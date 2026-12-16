@@ -5771,6 +5771,71 @@ final class ElarniTests: XCTestCase {
     }
   }
 
+  func testRecoveryLifecycleFixtureReplayAndSchemaGuard() throws {
+    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/recovery_lifecycle.json")
+      if FileManager.default.fileExists(atPath: candidate.path) {
+        fixtureURL = candidate
+        break
+      }
+      dir.deleteLastPathComponent()
+    }
+    let resolvedURL = try XCTUnwrap(fixtureURL, "recovery_lifecycle.json not found relative to \(#filePath)")
+    let raw = try Data(contentsOf: resolvedURL)
+    let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+    XCTAssertEqual(doc["schemaVersion"] as? Int, 1)
+    let cases = try XCTUnwrap(doc["cases"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(cases.count, 35)
+
+    var opCounts: [String: Int] = [:]
+    for entry in cases {
+      let name = entry["name"] as? String ?? "unnamed"
+      let payload = try XCTUnwrap(entry["payload"] as? [String: Any], name)
+      let expected = try XCTUnwrap(entry["response"] as? [String: Any], name)
+      let op = payload["op"] as? String ?? ""
+      opCounts[op, default: 0] += 1
+      let actual = try RecoveryLifecycleBridge.call(payload)
+      XCTAssertTrue(NSDictionary(dictionary: actual).isEqual(to: expected), "\(name): got \(actual), want \(expected)")
+    }
+    for op in ["scheduleRetry", "beginRetry", "classifyHealth", "transition"] {
+      XCTAssertGreaterThanOrEqual(opCounts[op] ?? 0, 5, op)
+    }
+
+    for badJSON in [#"{"schemaVersion":2,"state":{}}"#, #"{"schemaVersion":0,"state":{}}"#, #"{"schemaVersion":1.5,"state":{}}"#, #"{"schemaVersion":true,"state":{}}"#, #"{"schemaVersion":"1","state":{}}"#, #"{"state":{}}"#] {
+      let bytes = Array(badJSON.utf8)
+      let badHooks = DomainBridge.Hooks(
+        abiVersion: { DomainBridge.expectedABIVersion },
+        handleNew: { OpaquePointer(bitPattern: 0x1000) },
+        handleFree: { _ in },
+        request: { _, _, _, out in
+          let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
+          bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
+          out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
+          return DomainBridge.okStatus
+        },
+        bufferFree: { $0.data?.deallocate() }
+      )
+      XCTAssertThrowsError(try RecoveryLifecycleBridge.call(["op": "transition"], hooks: badHooks)) {
+        XCTAssertEqual($0 as? RecoveryLifecycleBridge.Failure, .invalidSchemaVersion)
+      }
+    }
+
+    var policy = AutomationPolicy()
+    _ = policy.pathChanged("wifi", available: true, now: 0)
+    XCTAssertEqual(policy.scheduleRetry(now: 0, jitter: -1.0), 0.8)
+    let staleEpoch = policy.epoch
+    policy.stop()
+    XCTAssertGreaterThan(policy.epoch, staleEpoch)
+    let stale = policy.acceptCompletion(epoch: staleEpoch, now: 1, intent: false)
+    XCTAssertFalse(stale.accepted)
+    XCTAssertFalse(stale.allowSwitch)
+    policy.rearm(now: 5)
+    XCTAssertTrue(policy.coreSwitch(now: 6, switchCountInEvent: 0))
+    XCTAssertFalse(policy.coreSwitch(now: 6, switchCountInEvent: 1))
+  }
+
   func testAfterManualChoiceSharedAcrossDisabledFixedAndReorderedBackups() throws {
     let target = AutomationConfiguration.defaultPrimaryTarget
     let disabled = AutomationConfiguration(

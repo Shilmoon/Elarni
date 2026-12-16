@@ -10,14 +10,17 @@ class Automation(
     saved: JSONObject,
     private val domain: (String, JSONObject) -> JSONObject = defaultDomain,
 ) {
+    var epoch = 0L
     var intent = false
     var online = false
     var sleeping = false
     var attempts = saved.optInt("attempts")
     var exhausted = saved.optBoolean("exhausted") || saved.optBoolean("interrupted") || attempts > 0
+    private var interrupted = saved.optBoolean("interrupted") || attempts > 0
     var failures = 0
     var status = "disabled"
     var path = ""
+    private var pathKnown = false
     var episodeStarted: Double? = null
     var retryAt: Double? = null
     var healthAt: Double? = null
@@ -76,18 +79,93 @@ class Automation(
             ),
             domain,
         ).strings("candidates")
+    private fun lifecycleState(): JSONObject = obj(
+        "epoch" to epoch,
+        "intent" to intent,
+        "online" to online,
+        "sleeping" to sleeping,
+        "attempts" to attempts,
+        "failures" to failures,
+        "exhausted" to exhausted,
+        "exhaustions" to exhaustions,
+        "interrupted" to interrupted,
+        "episodeStarted" to (episodeStarted ?: JSONObject.NULL),
+        "retryAt" to (retryAt ?: JSONObject.NULL),
+        "healthAt" to (healthAt ?: JSONObject.NULL),
+        "status" to status,
+    )
+
+    private fun applyLifecycleState(state: JSONObject) {
+        epoch = state.getLong("epoch")
+        intent = state.getBoolean("intent")
+        online = state.getBoolean("online")
+        sleeping = state.getBoolean("sleeping")
+        attempts = state.getInt("attempts")
+        failures = state.getInt("failures")
+        exhausted = state.getBoolean("exhausted")
+        exhaustions = state.getInt("exhaustions")
+        interrupted = state.getBoolean("interrupted")
+        episodeStarted = if (state.isNull("episodeStarted")) null else state.getDouble("episodeStarted")
+        retryAt = if (state.isNull("retryAt")) null else state.getDouble("retryAt")
+        healthAt = if (state.isNull("healthAt")) null else state.getDouble("healthAt")
+        status = state.getString("status")
+    }
+
+    private fun transition(
+        event: String,
+        time: Double,
+        completionEpoch: Long? = null,
+        switchCountInEvent: Int = 0,
+        initial: Boolean = false,
+        clearRetry: Boolean = false,
+        preservePendingRetry: Boolean = false,
+    ): JSONObject {
+        val payload = obj(
+            "op" to "transition",
+            "state" to lifecycleState(),
+            "event" to event,
+            "completionEpoch" to (completionEpoch ?: JSONObject.NULL),
+            "now" to time,
+            "switchCountInEvent" to switchCountInEvent,
+        )
+        if (initial) payload.put("initial", true)
+        if (clearRetry) payload.put("clearRetry", true)
+        if (preservePendingRetry) payload.put("preservePendingRetry", true)
+        val reply = recoveryLifecycle(payload, domain)
+        applyLifecycleState(reply.getJSONObject("state"))
+        return reply
+    }
+
     fun episode() = obj("attempts" to attempts, "exhausted" to exhausted, "interrupted" to (retryAt != null || attempts > 0))
     fun rearm(time: Double) {
-        rearmAt = null; attempts = 0; failures = 0; exhausted = false; exhaustions = 0
-        episodeStarted = null; retryAt = null; healthAt = time; lastOptimization = -1000.0
+        val hadIntent = intent
+        rearmAt = null; lastOptimization = -1000.0
+        transition("manualConnect", time)
+        intent = hadIntent
     }
-    fun stop() { intent = false; rearm(0.0); healthAt = null; status = "stopped" }
+    fun connect(time: Double) {
+        rearmAt = null; lastOptimization = -1000.0
+        transition("manualConnect", time)
+    }
+    fun stop() {
+        rearmAt = null; lastOptimization = -1000.0
+        transition("manualStop", 0.0)
+    }
     fun path(signature: String, available: Boolean, time: Double) {
         if (signature == path && available == online) return
-        val initial = path.isEmpty(); path = signature; online = available
-        healthAt = null; failures = 0; lastOptimization = -1000.0
-        if (available && !exhausted) {
-            if (!initial && attempts == 0) rearm(time) else healthAt = time
+        val initial = !pathKnown; val returned = available && !online
+        pathKnown = true; path = signature; lastOptimization = -1000.0
+        when {
+            !available -> transition("offline", time)
+            initial || returned -> {
+                if (!initial) rearmAt = null
+                transition("online", time, initial = initial)
+            }
+            else -> {
+                val resetUnspent = attempts == 0 && !exhausted
+                if (resetUnspent) rearmAt = null
+                transition("networkChange", time, clearRetry = resetUnspent)
+            }
         }
     }
     /** The path the running core's sockets take moved ([NetworkWatch.generation]): health failures seen on the old path, and
@@ -95,10 +173,20 @@ class Automation(
      *  episode keeps its budget ([attempts] and [episodeStarted]), as for [path]; an unspent episode starts over and the new
      *  path's health is checked at [time]. An exhausted one stays. */
     fun pathMoved(time: Double) {
-        failures = 0
-        if (exhausted) return
-        retryAt = null; healthAt = time
-        if (attempts == 0) episodeStarted = null
+        transition("networkChange", time, clearRetry = true)
+    }
+    fun sleepChanged(value: Boolean, time: Double) {
+        if (sleeping == value) return
+        lastOptimization = -1000.0
+        transition(if (value) "sleep" else "wake", time)
+    }
+    fun coreSwitch(time: Double, switchCountInEvent: Int = 0): Boolean {
+        rearmAt = null; lastOptimization = -1000.0
+        return transition("coreSwitch", time, switchCountInEvent = switchCountInEvent).getBoolean("allowSwitch")
+    }
+    fun acceptCompletion(completionEpoch: Long, time: Double, switchCountInEvent: Int = 0): Pair<Boolean, Boolean> {
+        val reply = transition("staleCompletion", time, completionEpoch = completionEpoch, switchCountInEvent = switchCountInEvent)
+        return reply.getBoolean("accepted") to reply.getBoolean("allowSwitch")
     }
     fun unattended(time: Double) {
         if (!intent || !exhausted || !online || sleeping) { rearmAt = null; return }
@@ -108,8 +196,31 @@ class Automation(
         if (time >= rearmAt!!) { val count = exhaustions + 1; rearm(time); exhaustions = count }
     }
     fun healthy(time: Double) {
-        attempts = 0; failures = 0; exhausted = false; exhaustions = 0; episodeStarted = null; retryAt = null
-        healthAt = time + healthInterval; status = "healthy"
+        classifyHealth("none", time, healthInterval = healthInterval)
+    }
+    fun failedHealth(time: Double, failureKind: String = "endpointFailure", failureThreshold: Int = 3): Boolean =
+        classifyHealth(failureKind, time, healthInterval = healthInterval, failureThreshold = failureThreshold)
+    fun classifyHealth(
+        failureKind: String,
+        time: Double,
+        healthInterval: Double = Companion.healthInterval,
+        jitter: Double = 0.0,
+        failureThreshold: Int = 3,
+    ): Boolean {
+        val reply = recoveryLifecycle(
+            obj(
+                "op" to "classifyHealth",
+                "state" to lifecycleState(),
+                "failureKind" to failureKind,
+                "now" to time,
+                "healthInterval" to healthInterval,
+                "jitter" to jitter,
+                "failureThreshold" to failureThreshold,
+            ),
+            domain,
+        )
+        applyLifecycleState(reply.getJSONObject("state"))
+        return reply.getBoolean("triggerRecovery")
     }
     /** Whether the health check runs at [time]. A server that [passed] its last check and has carried no [traffic]
      *  since needs none: each check wakes the radio, and after any sleep the first tick is due. */
@@ -118,20 +229,34 @@ class Automation(
         if (failures > 0 || !passed || traffic()) return true
         healthAt = time + healthInterval; return false
     }
-    fun schedule(time: Double) {
-        if (retryAt != null || exhausted || !online || sleeping || !intent) return
-        if (episodeStarted == null) episodeStarted = time
-        val delays = listOf(1, 2, 4, 8, 16, 30)
-        if (attempts >= delays.size || time + delays[attempts] >= episodeStarted!! + 120) {
-            exhausted = true; healthAt = null; status = "exhausted"; return
-        }
-        retryAt = time + delays[attempts]; healthAt = null; status = "retrying"
+    fun schedule(time: Double, jitter: Double = 0.0, applyJitter: Boolean = false, allowOffline: Boolean = false) {
+        val reply = recoveryLifecycle(
+            obj(
+                "op" to "scheduleRetry",
+                "state" to lifecycleState(),
+                "now" to time,
+                "jitter" to jitter,
+                "exhaustionMode" to "stopAtExhaustion",
+                "applyJitter" to applyJitter,
+                "allowOffline" to allowOffline,
+            ),
+            domain,
+        )
+        applyLifecycleState(reply.getJSONObject("state"))
     }
-    fun begin(time: Double): Boolean {
-        if (!intent || !online || sleeping || exhausted || retryAt == null || time < retryAt!!) return false
-        retryAt = null
-        if (attempts >= 6 || time >= (episodeStarted ?: time) + 120) { exhausted = true; status = "exhausted"; return false }
-        attempts++; return true
+    fun begin(time: Double, allowOffline: Boolean = false): Boolean {
+        val reply = recoveryLifecycle(
+            obj(
+                "op" to "beginRetry",
+                "state" to lifecycleState(),
+                "now" to time,
+                "exhaustionMode" to "stopAtExhaustion",
+                "allowOffline" to allowOffline,
+            ),
+            domain,
+        )
+        applyLifecycleState(reply.getJSONObject("state"))
+        return reply.getBoolean("proceed")
     }
     fun round(order: List<String>, current: String, time: Double): List<String> {
         val payload = obj(
@@ -183,7 +308,17 @@ class Automation(
             domain: (String, JSONObject) -> JSONObject = defaultDomain,
         ): JSONObject {
             val reply = domain("recoveryDecision", payload)
-            if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_automation")
+            val version = reply.opt("schemaVersion")
+            if (version !is Int || version != 1) throw AppFailure("invalid_automation")
+            return reply
+        }
+        internal fun recoveryLifecycle(
+            payload: JSONObject,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): JSONObject {
+            val reply = domain("recoveryLifecycle", payload)
+            val version = reply.opt("schemaVersion")
+            if (version !is Int || version != 1) throw AppFailure("invalid_automation")
             return reply
         }
         private fun editorTarget(target: JSONObject) = obj(

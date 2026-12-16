@@ -1697,6 +1697,63 @@ struct CoreChecks {
         } catch RecoveryDecisionBridge.Failure.invalidSchemaVersion {}
       }
     }
+    try check("recovery_lifecycle.json replays through live Rust FFI, rejects unsupported schemaVersion, and enforces Apple lifecycle invariants") {
+      let fixturePath = "native/elarni-domain/tests/fixtures/recovery_lifecycle.json"
+      let raw = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
+      let doc = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+      try expect(doc?["schemaVersion"] as? Int == 1, "lifecycle fixture schemaVersion")
+      let cases = doc?["cases"] as? [[String: Any]] ?? []
+      try expect(cases.count >= 35, "expected >= 35 golden lifecycle cases, got \(cases.count)")
+      var opCounts: [String: Int] = [:]
+      for entry in cases {
+        let name = entry["name"] as? String ?? "unnamed"
+        let payload = entry["payload"] as? [String: Any] ?? [:]
+        let expected = entry["response"] as? [String: Any] ?? [:]
+        let op = payload["op"] as? String ?? ""
+        opCounts[op, default: 0] += 1
+        let actual = try RecoveryLifecycleBridge.call(payload)
+        try expect(NSDictionary(dictionary: actual).isEqual(to: expected), "mismatch on \(name): got \(actual), want \(expected)")
+      }
+      for op in ["scheduleRetry", "beginRetry", "classifyHealth", "transition"] {
+        try expect((opCounts[op] ?? 0) >= 5, "missing lifecycle coverage for \(op)")
+      }
+      for badJSON in [#"{"schemaVersion":2,"state":{}}"#, #"{"schemaVersion":0,"state":{}}"#, #"{"schemaVersion":1.5,"state":{}}"#, #"{"schemaVersion":true,"state":{}}"#, #"{"schemaVersion":"1","state":{}}"#, #"{"state":{}}"#] {
+        let bytes = Array(badJSON.utf8)
+        let badHooks = DomainBridge.Hooks(
+          abiVersion: { DomainBridge.expectedABIVersion },
+          handleNew: { OpaquePointer(bitPattern: 0x1000) },
+          handleFree: { _ in },
+          request: { _, _, _, out in
+            let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
+            bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
+            out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
+            return DomainBridge.okStatus
+          },
+          bufferFree: { $0.data?.deallocate() }
+        )
+        do {
+          _ = try RecoveryLifecycleBridge.call(["op": "transition"], hooks: badHooks)
+          throw Failure(message: "accepted invalid lifecycle schemaVersion payload: \(badJSON)")
+        } catch RecoveryLifecycleBridge.Failure.invalidSchemaVersion {}
+      }
+
+      // Replay Stop during reconnect, stale completions, coreSwitch at-most-one-switch, and stalls.
+      var policy = AutomationPolicy()
+      _ = policy.pathChanged("wifi", available: true, now: 0)
+      _ = policy.scheduleRetry(now: 0, jitter: 0)
+      let beforeStop = policy.epoch
+      policy.stop()
+      try expect(policy.epoch > beforeStop && policy.retryAt == nil, "stop did not invalidate epoch")
+      let stale = policy.acceptCompletion(epoch: beforeStop, now: 1, intent: false)
+      try expect(!stale.accepted && !stale.allowSwitch, "stale completion after stop was accepted")
+      policy.rearm(now: 10)
+      let liveEpoch = policy.epoch
+      let first = policy.acceptCompletion(epoch: liveEpoch, now: 11, switchCountInEvent: 0)
+      let second = policy.acceptCompletion(epoch: liveEpoch, now: 11, switchCountInEvent: 1)
+      try expect(first.accepted && first.allowSwitch && second.accepted && !second.allowSwitch, "at-most-one-switch violated on completion")
+      try expect(policy.coreSwitch(now: 12, switchCountInEvent: 0) && !policy.coreSwitch(now: 12, switchCountInEvent: 1), "at-most-one-switch violated on coreSwitch")
+      try expect(!policy.classifyHealth("stall", now: 15, healthInterval: 0) && !policy.classifyHealth("stall", now: 20, healthInterval: 0) && policy.classifyHealth("stall", now: 25, healthInterval: 0), "3 consecutive stalls did not trigger recovery")
+    }
     try check("shared AutomationConfiguration.afterManualChoice handles disabled, fixed, and reordered backups") {
       let target = AutomationConfiguration.Target(id: "t1", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
       let disabled = AutomationConfiguration(enabled: false, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["a", "b"], targets: [target], russianEntryNodeIDs: ["b"])

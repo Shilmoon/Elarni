@@ -47,9 +47,23 @@ CatalogMap defaultRecoveryDomain(String operation, CatalogMap payload) {
 /// and verifies `schemaVersion == 1` on the reply.
 CatalogMap recoveryDecision(CatalogMap payload, {DomainRequest? domain}) {
   final reply = (domain ?? defaultRecoveryDomain)('recoveryDecision', payload);
-  if (reply['schemaVersion'] != 1) {
+  final version = reply['schemaVersion'];
+  if (version is! int || version != 1) {
     throw FormatException(
-      'Unsupported recoveryDecision schemaVersion: ${reply['schemaVersion']}.',
+      'Unsupported recoveryDecision schemaVersion: $version.',
+    );
+  }
+  return reply;
+}
+
+/// Calls Rust `"recoveryLifecycle"` through [domain] (defaulting to Rust FFI)
+/// and verifies `schemaVersion == 1` on the reply.
+CatalogMap recoveryLifecycle(CatalogMap payload, {DomainRequest? domain}) {
+  final reply = (domain ?? defaultRecoveryDomain)('recoveryLifecycle', payload);
+  final version = reply['schemaVersion'];
+  if (version is! int || version != 1) {
+    throw FormatException(
+      'Unsupported recoveryLifecycle schemaVersion: $version.',
     );
   }
   return reply;
@@ -72,9 +86,11 @@ final class DesktopAutomation {
         saved['exhausted'] == true ||
         saved['interrupted'] == true ||
         attempts > 0;
+    _interrupted = saved['interrupted'] == true || attempts > 0;
   }
   final DomainRequest? _domain;
   bool intent = false, online = false, sleeping = false, exhausted = false;
+  bool _interrupted = false;
   int epoch = 0, attempts = 0, failures = 0, rotation = 0;
   // Exhausted episodes since the last passing check or user action.
   int exhaustions = 0;
@@ -567,29 +583,121 @@ final class DesktopAutomation {
 
   bool get recovering => retryAt != null || attempts > 0 || exhausted;
 
-  void invalidate() {
-    epoch++;
+  CatalogMap _lifecycleState() => {
+    'epoch': epoch,
+    'intent': intent,
+    'online': online,
+    'sleeping': sleeping,
+    'attempts': attempts,
+    'failures': failures,
+    'exhausted': exhausted,
+    'exhaustions': exhaustions,
+    'interrupted': _interrupted,
+    'episodeStarted': episodeStarted,
+    'retryAt': retryAt,
+    'healthAt': healthAt,
+    'status': status,
+  };
+
+  void _applyLifecycleState(CatalogMap state) {
+    epoch = (state['epoch']! as num).toInt();
+    intent = state['intent']! as bool;
+    online = state['online']! as bool;
+    sleeping = state['sleeping']! as bool;
+    attempts = (state['attempts']! as num).toInt();
+    failures = (state['failures']! as num).toInt();
+    exhausted = state['exhausted']! as bool;
+    exhaustions = (state['exhaustions']! as num).toInt();
+    _interrupted = state['interrupted']! as bool;
+    episodeStarted = (state['episodeStarted'] as num?)?.toDouble();
+    retryAt = (state['retryAt'] as num?)?.toDouble();
+    healthAt = (state['healthAt'] as num?)?.toDouble();
+    status = state['status']! as String;
+  }
+
+  void _clearTransient() {
     measurements.clear();
     lastOptimization = null;
-    healthAt = null;
-    failures = 0;
     _coreWaitFrom = null;
   }
 
+  CatalogMap _transition(
+    String event, {
+    required double now,
+    int? completionEpoch,
+    int switchCountInEvent = 0,
+    bool initial = false,
+    bool clearRetry = false,
+    bool preservePendingRetry = false,
+  }) {
+    final reply = recoveryLifecycle({
+      'op': 'transition',
+      'state': _lifecycleState(),
+      'event': event,
+      'completionEpoch': completionEpoch,
+      'now': now,
+      'switchCountInEvent': switchCountInEvent,
+      if (initial) 'initial': true,
+      if (clearRetry) 'clearRetry': true,
+      if (preservePendingRetry) 'preservePendingRetry': true,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
+    return reply;
+  }
+
+  void invalidate() {
+    epoch++;
+    _clearTransient();
+    healthAt = null;
+    failures = 0;
+  }
+
   void rearm(double now) {
+    final hadIntent = intent;
     _unattendedRearmAt = null;
-    invalidate();
-    attempts = exhaustions = 0;
-    exhausted = false;
-    episodeStarted = retryAt = null;
-    healthAt = now;
+    _clearTransient();
+    _transition('manualConnect', now: now);
+    intent = hadIntent;
+  }
+
+  void manualConnect(double now) {
+    _unattendedRearmAt = null;
+    _clearTransient();
+    _transition('manualConnect', now: now);
   }
 
   void manualStop() {
-    intent = false;
-    rearm(0);
-    healthAt = null;
-    status = 'stopped';
+    _unattendedRearmAt = null;
+    _clearTransient();
+    _transition('manualStop', now: 0);
+  }
+
+  bool coreSwitch(double now, {int switchCountInEvent = 0}) {
+    _unattendedRearmAt = null;
+    _clearTransient();
+    final reply = _transition(
+      'coreSwitch',
+      now: now,
+      switchCountInEvent: switchCountInEvent,
+    );
+    return reply['allowSwitch']! as bool;
+  }
+
+  ({bool accepted, bool allowSwitch}) acceptCompletion(
+    int completionEpoch,
+    double now, {
+    int switchCountInEvent = 0,
+  }) {
+    final reply = _transition(
+      'staleCompletion',
+      now: now,
+      completionEpoch: completionEpoch,
+      switchCountInEvent: switchCountInEvent,
+    );
+    return (
+      accepted: reply['accepted']! as bool,
+      allowSwitch: reply['allowSwitch']! as bool,
+    );
   }
 
   bool rearmUnattended(double now) {
@@ -612,15 +720,16 @@ final class DesktopAutomation {
     final initial = !_pathKnown, returned = available && !online;
     _pathKnown = true;
     path = signature;
-    online = available;
-    invalidate();
-    if (!available) return;
-    // A network that comes back starts a new episode; an address change keeps
-    // a running one's budget, so a flapping link cannot repeat failover.
-    if (!initial && (attempts == 0 || returned)) {
-      rearm(now);
-    } else if (!exhausted) {
-      healthAt = now;
+    _clearTransient();
+    if (!available) {
+      _transition('offline', now: now);
+    } else if (initial || returned) {
+      if (!initial) _unattendedRearmAt = null;
+      _transition('online', now: now, initial: initial);
+    } else {
+      final resetUnspent = attempts == 0 && !exhausted;
+      if (resetUnspent) _unattendedRearmAt = null;
+      _transition('networkChange', now: now, clearRetry: resetUnspent);
     }
   }
 
@@ -628,21 +737,26 @@ final class DesktopAutomation {
   // may not show (a new gateway). Checks in flight measured the old path, so
   // they are dropped, and the path is checked again, as after an address change.
   void corePathChanged(double now) {
-    invalidate();
-    if (!_pathKnown || !online) return;
-    if (attempts == 0) {
-      rearm(now);
-    } else if (!exhausted) {
-      healthAt = now;
+    _clearTransient();
+    if (!_pathKnown || !online) {
+      _transition('networkChange', now: now);
+      return;
     }
+    final resetUnspent = attempts == 0 && !exhausted;
+    if (resetUnspent) _unattendedRearmAt = null;
+    _transition('networkChange', now: now, clearRetry: resetUnspent);
   }
 
   void sleepChanged(bool value, double now) {
     if (sleeping == value) return;
-    sleeping = value;
     _sleepTicks = 0;
-    invalidate();
-    if (!value && !exhausted && attempts == 0) rearm(now);
+    _clearTransient();
+    if (value) {
+      _transition('sleep', now: now);
+    } else {
+      if (!exhausted && attempts == 0) _unattendedRearmAt = null;
+      _transition('wake', now: now);
+    }
   }
 
   // Ticks run only while the machine is awake, so a minute of them ends a
@@ -655,12 +769,28 @@ final class DesktopAutomation {
   }
 
   void healthy(double now) {
-    attempts = failures = exhaustions = 0;
-    exhausted = false;
-    episodeStarted = retryAt = null;
     _coreWaitFrom = null;
-    healthAt = now + 30;
-    status = 'healthy';
+    classifyHealth('none', now, healthInterval: 30);
+  }
+
+  bool classifyHealth(
+    String failureKind,
+    double now, {
+    double healthInterval = 30.0,
+    double jitter = 0.0,
+    int failureThreshold = 3,
+  }) {
+    final reply = recoveryLifecycle({
+      'op': 'classifyHealth',
+      'state': _lifecycleState(),
+      'failureKind': failureKind,
+      'now': now,
+      'healthInterval': healthInterval,
+      'jitter': jitter,
+      'failureThreshold': failureThreshold,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
+    return reply['triggerRecovery']! as bool;
   }
 
   static const recheckSeconds = 10;
@@ -714,12 +844,17 @@ final class DesktopAutomation {
   // True when this failed check fails over: the third in a row, or a retry's.
   // The next check comes sooner than after a pass, so a dead server is left
   // within about 50 s of its first failed check, not 90 s.
-  bool checkFailed(double now, {required bool retrying, int? recheck}) {
-    if (++failures >= 3 || retrying) return true;
-    healthAt = now + (recheck ?? recheckSeconds);
-    status = 'healthFailure';
-    return false;
-  }
+  bool checkFailed(
+    double now, {
+    required bool retrying,
+    int? recheck,
+    bool stall = false,
+  }) => classifyHealth(
+    stall ? 'stall' : 'endpointFailure',
+    now,
+    healthInterval: (recheck ?? recheckSeconds).toDouble(),
+    failureThreshold: retrying ? 1 : 3,
+  );
 
   double? score(String id, String reference, double now) {
     final item = measurements[id];
@@ -732,33 +867,32 @@ final class DesktopAutomation {
         : null;
   }
 
-  static const _delays = [1, 2, 4, 8, 16, 30];
-
   // The selected server is retried while intent holds, then every minute.
   // Exhausted ends only the failover budget: backups are tried in the first
   // 120 s and six attempts of an episode.
   void scheduleRetry(double now) {
-    if (retryAt != null || !online || sleeping || !intent) return;
-    episodeStarted ??= now;
-    final delay = attempts < _delays.length ? _delays[attempts] : 60;
-    if (attempts >= _delays.length || now + delay >= episodeStarted! + 120)
-      _exhaust();
-    retryAt = now + delay;
-    healthAt = null;
+    final reply = recoveryLifecycle({
+      'op': 'scheduleRetry',
+      'state': _lifecycleState(),
+      'now': now,
+      'jitter': 0.0,
+      'exhaustionMode': 'continueSelected',
+      'applyJitter': false,
+      'allowOffline': false,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
   }
 
   bool beginRetry(double now) {
-    if (!intent || !online || sleeping || retryAt == null || now < retryAt!)
-      return false;
-    retryAt = null;
-    if (attempts >= _delays.length || now >= episodeStarted! + 120) _exhaust();
-    attempts++;
-    return true;
-  }
-
-  void _exhaust() {
-    exhausted = true;
-    status = 'exhausted';
+    final reply = recoveryLifecycle({
+      'op': 'beginRetry',
+      'state': _lifecycleState(),
+      'now': now,
+      'exhaustionMode': 'continueSelected',
+      'allowOffline': false,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
+    return reply['proceed']! as bool;
   }
 
   List<String> round(List<String> nodes, String? current, double now) {

@@ -65,11 +65,63 @@ Object? _canonicalize(Object? value) => switch (value) {
   _ => value,
 };
 
-/// Pure-Dart stand-in for `recoveryDecision` used in Flutter widget/unit tests
-/// when no compiled native `elarni_domain` library is present (e.g. `scripts/check-tests flutter`
-/// running before `cargo build`). Pinned 100% against `recovery_decisions.json` in
-/// `test/recovery_decisions_test.dart`; integration suites run live Rust FFI.
+/// Golden fixture loader backed by
+/// `native/elarni-domain/tests/fixtures/recovery_lifecycle.json`.
+final class RecoveryLifecycleFixture {
+  RecoveryLifecycleFixture._(this.cases, this._byKey);
+
+  static final RecoveryLifecycleFixture shared = RecoveryLifecycleFixture.load();
+
+  factory RecoveryLifecycleFixture.load([
+    String path = 'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
+  ]) {
+    final decoded = jsonDecode(File(path).readAsStringSync()) as Map<String, Object?>;
+    if (decoded['schemaVersion'] != 1) {
+      throw FormatException('Unsupported fixture schemaVersion: ${decoded['schemaVersion']}');
+    }
+    final cases = <RecoveryFixtureCase>[];
+    final byKey = <String, RecoveryFixtureCase>{};
+    for (final raw in decoded['cases']! as List<Object?>) {
+      final item = raw! as Map<String, Object?>;
+      final entry = (
+        name: item['name']! as String,
+        operation: item['operation']! as String,
+        payload: Map<String, Object?>.from(item['payload']! as Map),
+        response: Map<String, Object?>.from(item['response']! as Map),
+      );
+      final key = canonicalRecoveryKey(entry.operation, entry.payload);
+      if (byKey.containsKey(key)) {
+        throw StateError('Duplicate fixture key: ${entry.name}');
+      }
+      cases.add(entry);
+      byKey[key] = entry;
+    }
+    return RecoveryLifecycleFixture._(List.unmodifiable(cases), byKey);
+  }
+
+  final List<RecoveryFixtureCase> cases;
+  final Map<String, RecoveryFixtureCase> _byKey;
+
+  CatalogMap call(String operation, CatalogMap payload) =>
+      _byKey[canonicalRecoveryKey(operation, payload)]?.response ??
+      (throw StateError('Unexpected recoveryLifecycle request: $operation ${jsonEncode(payload)}'));
+}
+
+/// Pure-Dart stand-in for `recoveryDecision` and `recoveryLifecycle` used in
+/// Flutter widget/unit tests when no compiled native `elarni_domain` library is
+/// present (e.g. `scripts/check-tests flutter` running before `cargo build`).
+/// Pinned 100% against `recovery_decisions.json` and `recovery_lifecycle.json`;
+/// integration suites run live Rust FFI.
 CatalogMap recoveryTestDomain(String operation, CatalogMap payload) {
+  if (operation == 'recoveryLifecycle') {
+    return switch (payload['op']) {
+      'scheduleRetry' => _scheduleRetry(payload),
+      'beginRetry' => _beginRetry(payload),
+      'classifyHealth' => _classifyHealth(payload),
+      'transition' => _transition(payload),
+      final op => throw FormatException('Unknown recoveryLifecycle op: $op'),
+    };
+  }
   if (operation != 'recoveryDecision') {
     throw StateError('Unexpected operation for recoveryTestDomain: $operation');
   }
@@ -481,5 +533,252 @@ CatalogMap _planEditor(CatalogMap req) {
     'targets': targets,
     'secondHost': secondHost,
     'secondAutomatic': secondAuto,
+  };
+}
+
+const _retryDelays = [1.0, 2.0, 4.0, 8.0, 16.0, 30.0];
+
+CatalogMap _copyState(CatalogMap req) {
+  final raw = req['state']! as Map;
+  return {
+    'epoch': (raw['epoch']! as num).toInt(),
+    'intent': raw['intent']! as bool,
+    'online': raw['online']! as bool,
+    'sleeping': raw['sleeping']! as bool,
+    'attempts': (raw['attempts']! as num).toInt(),
+    'failures': (raw['failures']! as num).toInt(),
+    'exhausted': raw['exhausted']! as bool,
+    'exhaustions': (raw['exhaustions']! as num).toInt(),
+    'interrupted': raw['interrupted']! as bool,
+    'episodeStarted': (raw['episodeStarted'] as num?)?.toDouble(),
+    'retryAt': (raw['retryAt'] as num?)?.toDouble(),
+    'healthAt': (raw['healthAt'] as num?)?.toDouble(),
+    'status': raw['status']! as String,
+  };
+}
+
+double _clampJitter(double jitter) => jitter.clamp(-1.0, 1.0).toDouble();
+
+void _clearEpisode(CatalogMap state) {
+  state['attempts'] = 0;
+  state['failures'] = 0;
+  state['exhausted'] = false;
+  state['exhaustions'] = 0;
+  state['interrupted'] = false;
+  state['episodeStarted'] = null;
+  state['retryAt'] = null;
+}
+
+CatalogMap _scheduleRetry(CatalogMap req) {
+  final state = _copyState(req);
+  final now = (req['now']! as num).toDouble();
+  final jitter = (req['jitter']! as num).toDouble();
+  final mode = req['exhaustionMode']! as String;
+  final applyJitter = req['applyJitter']! as bool;
+  final allowOffline = req['allowOffline']! as bool;
+  if (state['intent'] != true ||
+      !(state['online'] == true || allowOffline) ||
+      state['sleeping'] == true ||
+      (mode == 'stopAtExhaustion' && state['exhausted'] == true)) {
+    return {'schemaVersion': 1, 'state': state, 'scheduled': false, 'retryAt': null};
+  }
+  if (state['retryAt'] case final double existing) {
+    return {'schemaVersion': 1, 'state': state, 'scheduled': false, 'retryAt': existing};
+  }
+  final started = (state['episodeStarted'] as double?) ?? now;
+  state['episodeStarted'] = started;
+  final attempts = state['attempts']! as int;
+  final withinBudget = attempts < _retryDelays.length;
+  final delay = withinBudget
+      ? (applyJitter
+            ? (_retryDelays[attempts] * (1.0 + _clampJitter(jitter) * 0.2)).clamp(0.0, 30.0).toDouble()
+            : _retryDelays[attempts])
+      : 60.0;
+  final windowExceeded = now - started >= 120.0 || now + delay >= started + 120.0;
+  if (mode == 'continueSelected') {
+    if (!withinBudget || windowExceeded) {
+      state['exhausted'] = true;
+      state['status'] = 'exhausted';
+    }
+    final due = now + delay;
+    state['retryAt'] = due;
+    state['healthAt'] = null;
+    state['interrupted'] = true;
+    return {'schemaVersion': 1, 'state': state, 'scheduled': true, 'retryAt': due};
+  }
+  if (!withinBudget || windowExceeded) {
+    state['exhausted'] = true;
+    state['retryAt'] = null;
+    state['healthAt'] = null;
+    state['status'] = 'exhausted';
+    return {'schemaVersion': 1, 'state': state, 'scheduled': false, 'retryAt': null};
+  }
+  final due = now + delay;
+  state['retryAt'] = due;
+  state['healthAt'] = null;
+  state['interrupted'] = true;
+  state['status'] = 'retrying';
+  return {'schemaVersion': 1, 'state': state, 'scheduled': true, 'retryAt': due};
+}
+
+CatalogMap _beginRetry(CatalogMap req) {
+  final state = _copyState(req);
+  final now = (req['now']! as num).toDouble();
+  final mode = req['exhaustionMode']! as String;
+  final allowOffline = req['allowOffline']! as bool;
+  CatalogMap reply(bool proceed) => {
+    'schemaVersion': 1,
+    'state': state,
+    'proceed': proceed,
+    'backupBudgetAvailable': state['exhausted'] != true,
+  };
+  if (state['intent'] != true ||
+      !(state['online'] == true || allowOffline) ||
+      state['sleeping'] == true ||
+      (mode == 'stopAtExhaustion' && state['exhausted'] == true)) {
+    return reply(false);
+  }
+  final due = state['retryAt'] as double?;
+  if (due == null || now < due) return reply(false);
+  state['retryAt'] = null;
+  final attempts = state['attempts']! as int;
+  final started = state['episodeStarted'] as double?;
+  final budgetExpired =
+      attempts >= _retryDelays.length || (started != null && now >= started + 120.0);
+  if (budgetExpired) {
+    state['exhausted'] = true;
+    state['status'] = 'exhausted';
+    if (mode == 'stopAtExhaustion') return reply(false);
+  }
+  state['attempts'] = attempts + 1;
+  state['interrupted'] = true;
+  return reply(true);
+}
+
+CatalogMap _classifyHealth(CatalogMap req) {
+  final state = _copyState(req);
+  final kind = req['failureKind']! as String;
+  final now = (req['now']! as num).toDouble();
+  final interval = (req['healthInterval']! as num).toDouble();
+  final jitter = (req['jitter']! as num).toDouble();
+  final threshold = (req['failureThreshold']! as num).toInt();
+  final factor = 1.0 + _clampJitter(jitter) * 0.1;
+  var trigger = false;
+  if (kind == 'none') {
+    _clearEpisode(state);
+    state['status'] = 'healthy';
+    state['healthAt'] =
+        state['online'] == true && state['sleeping'] != true ? now + interval * factor : null;
+  } else if ((kind == 'endpointFailure' || kind == 'stall') &&
+      state['online'] == true &&
+      state['sleeping'] != true) {
+    final failures = (state['failures']! as int) + 1;
+    state['failures'] = failures;
+    state['status'] = 'healthFailure';
+    if (interval > 0) state['healthAt'] = now + interval * factor;
+    trigger = failures >= threshold;
+  } else if (kind == 'otherFailure' &&
+      state['online'] == true &&
+      state['sleeping'] != true) {
+    state['failures'] = 0;
+  }
+  return {'schemaVersion': 1, 'state': state, 'triggerRecovery': trigger};
+}
+
+CatalogMap _transition(CatalogMap req) {
+  final state = _copyState(req);
+  final event = req['event']! as String;
+  final completionEpoch = (req['completionEpoch'] as num?)?.toInt();
+  final now = (req['now']! as num).toDouble();
+  final switches = (req['switchCountInEvent']! as num).toInt();
+  final initial = req['initial'] == true;
+  final clearRetry = req['clearRetry'] == true;
+  final preservePendingRetry = req['preservePendingRetry'] == true;
+  final canSwitch = switches == 0;
+  var accepted = true;
+  var allowSwitch = false;
+  switch (event) {
+    case 'manualStop':
+      state['intent'] = false;
+      state['epoch'] = (state['epoch']! as int) + 1;
+      _clearEpisode(state);
+      state['healthAt'] = null;
+      state['status'] = 'stopped';
+    case 'manualConnect':
+      state['intent'] = true;
+      state['epoch'] = (state['epoch']! as int) + 1;
+      _clearEpisode(state);
+      state['healthAt'] = now;
+    case 'staleCompletion':
+      accepted = state['intent'] == true && completionEpoch == state['epoch'];
+      allowSwitch = accepted && canSwitch;
+    case 'offline':
+      state['online'] = false;
+      state['epoch'] = (state['epoch']! as int) + 1;
+      state['failures'] = 0;
+      state['healthAt'] = null;
+      if (!preservePendingRetry) state['retryAt'] = null;
+    case 'online':
+      state['online'] = true;
+      state['epoch'] = (state['epoch']! as int) + 1;
+      state['failures'] = 0;
+      if (!initial) _clearEpisode(state);
+      state['healthAt'] =
+          state['exhausted'] != true && state['sleeping'] != true ? now : null;
+      allowSwitch = state['intent'] == true && state['sleeping'] != true && canSwitch;
+    case 'networkChange':
+      state['epoch'] = (state['epoch']! as int) + 1;
+      state['failures'] = 0;
+      if (state['online'] != true || state['exhausted'] == true) {
+        state['healthAt'] = null;
+      } else {
+        if (clearRetry) {
+          state['retryAt'] = null;
+          if (state['attempts'] == 0) _clearEpisode(state);
+        } else if (state['attempts'] == 0 && state['interrupted'] != true) {
+          _clearEpisode(state);
+        }
+        state['healthAt'] = state['sleeping'] != true ? now : null;
+      }
+      allowSwitch =
+          state['intent'] == true && state['online'] == true && state['sleeping'] != true && canSwitch;
+    case 'sleep':
+      state['sleeping'] = true;
+      state['epoch'] = (state['epoch']! as int) + 1;
+      state['failures'] = 0;
+      state['healthAt'] = null;
+      if (!preservePendingRetry) state['retryAt'] = null;
+    case 'wake':
+      state['sleeping'] = false;
+      state['epoch'] = (state['epoch']! as int) + 1;
+      state['failures'] = 0;
+      state['healthAt'] = null;
+      if (state['exhausted'] != true &&
+          state['attempts'] == 0 &&
+          (state['interrupted'] != true || !preservePendingRetry)) {
+        _clearEpisode(state);
+        state['healthAt'] = now;
+      }
+      allowSwitch = state['intent'] == true && state['online'] == true && canSwitch;
+    case 'coreSwitch':
+      state['epoch'] = (state['epoch']! as int) + 1;
+      _clearEpisode(state);
+      state['healthAt'] =
+          state['online'] == true && state['sleeping'] != true ? now : null;
+      allowSwitch =
+          state['intent'] == true && state['online'] == true && state['sleeping'] != true && canSwitch;
+    case 'expireEpisode':
+      state['exhausted'] = true;
+      state['retryAt'] = null;
+      state['healthAt'] = null;
+      state['status'] = 'exhausted';
+    default:
+      throw FormatException('Unknown lifecycle event: $event');
+  }
+  return {
+    'schemaVersion': 1,
+    'state': state,
+    'accepted': accepted,
+    'allowSwitch': allowSwitch,
   };
 }
