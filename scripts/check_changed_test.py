@@ -104,6 +104,19 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('design/palette.json')
         self.assertEqual(self.selection(), (['scripts'], ''))
 
+    def test_diagnostics_allowlists_and_generated_files_select_all_consuming_checks(self):
+        cases = (
+            ('design/diagnostics_allowlists.json', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
+            ('lib/diagnostics_allowlists.g.dart', ['flutter', 'scripts', 'windows'], ['flutter', 'ios', 'scripts', 'swift']),
+            ('macos/Runner/DiagnosticsAllowlists.generated.swift', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
+            ('ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
+        )
+        for path, desktop_expected, mac_expected in cases:
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(self.selection(), (mac_expected if MAC else desktop_expected, ''), path)
+                (self.root / path).unlink()
+
     def test_the_shadowquic_client_runs_the_go_checks_that_start_it(self):
         for path in ('Vendor/shadowquic/shadowquic/src/lib.rs', 'native/elarni-shadowquic/src/lib.rs'):
             self.write(path)

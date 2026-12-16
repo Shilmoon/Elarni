@@ -1,51 +1,10 @@
 // Support evidence for diagnostics bundles; pure Dart, so the headless CLI uses it too.
 
-const supportStates = {
-  'disconnected',
-  'prepared',
-  'preparing',
-  'connecting',
-  'connected',
-  'disconnecting',
-  'reasserting',
-  'reconnecting',
-  'invalid',
-  'failed',
-  'unavailable',
-};
+import 'diagnostics_allowlists.g.dart';
 
-const supportIssueCodes = {
-  'permission_denied',
-  'vpn_configuration_failed',
-  'listener_unavailable',
-  'check_target_failed',
-  'connection_failed',
-  'unsupported_policy',
-  'recovery_exhausted',
-  'missing_credentials',
-  'invalid_recovery',
-  'invalid_configuration',
-  'recovery_required',
-  'previous_restored',
-  'status_unavailable',
-  'check_failed',
-  'provider_unavailable',
-  'disconnect_unconfirmed',
-  'cancelled',
-  'operation_failed',
-  'export_failed',
-  'busy',
-  'settings_busy_connecting',
-  'storage_unavailable',
-  'vpn_firewall_unavailable',
-  'vpn_guard_busy',
-  'vpn_guard_stale',
-  'per_app_target_missing',
-  'assets_missing',
-  'missing_geodata',
-  'per_app_target_chained',
-  'per_app_proxy_own_port',
-};
+const supportStates = DiagnosticsAllowlists.states;
+
+const supportIssueCodes = DiagnosticsAllowlists.desktopIssueCodes;
 
 final _wintunFailure = RegExp(r'^vpn_wintun_failed(_\d{1,10})?$');
 
@@ -62,12 +21,12 @@ Map<String, Object?> connectionDiagnostics({
   required Map<String, Object?> automation,
   Iterable<String> issueCodes = const [],
 }) => {
-  'schemaVersion': 2,
+  'schemaVersion': DiagnosticsAllowlists.schemaVersion,
   'platform': {'windows', 'linux'}.contains(platform) ? platform : 'macos',
   'state': supportStates.contains(state) ? state : 'unavailable',
   'endpoint': '[REDACTED]',
   'recentIssues': issueCodes
-      .take(8)
+      .take(DiagnosticsAllowlists.maxRecentIssues)
       .map(
         (code) => supportIssueCodes.contains(code) || wintunFailure(code)
             ? code
@@ -77,11 +36,7 @@ Map<String, Object?> connectionDiagnostics({
   'recovery': {
     'enabled': automation['enabled'] == true,
     'policy':
-        {
-          'fixed',
-          'orderedFallback',
-          'lowestLatency',
-        }.contains(automation['policy'])
+        DiagnosticsAllowlists.recoveryPolicies.contains(automation['policy'])
         ? automation['policy']
         : 'unknown',
     'pendingRetry': automation['pendingRetry'] == true,
@@ -90,49 +45,20 @@ Map<String, Object?> connectionDiagnostics({
     if (automation['attempts'] case final num value when value.isFinite)
       'attempts': value,
     'lastResult':
-        const {
-          'healthy',
-          'recovered',
-          'selected',
-          'disabled',
-          'stopped',
-          'waitingForPath',
-          'offline',
-          'sleeping',
-          'replacing',
-          'intentRequired',
-          'connectedUnchecked',
-        }.contains(automation['status'])
+        DiagnosticsAllowlists.commonRecoveryStatuses.contains(
+          automation['status'],
+        )
         ? automation['status']
         : supportIssueCode(automation['status'] as String? ?? ''),
   },
   'provider': {
-    for (final key in const [
-      'generation',
-      'uptimeSeconds',
-      'uplinkBytes',
-      'downlinkBytes',
-      'txBytes',
-      'rxBytes',
-      'tcpConnections',
-      'udpConnections',
-      'memoryBytes',
-    ])
+    for (final key in DiagnosticsAllowlists.providerNumericFields)
       if (provider[key] case final num value when value.isFinite) key: value,
-    for (final key in const ['metricsAvailable', 'resourceRecoveryRequired'])
+    for (final key in DiagnosticsAllowlists.providerBoolFields)
       if (provider[key] case final bool value) key: value,
     if (provider['counters'] case final Map counters)
       'counters': {
-        for (final key in const [
-          'uplinkBytes',
-          'downlinkBytes',
-          'packetsIn',
-          'packetsOut',
-          'activeTcpSessions',
-          'activeUdpSessions',
-          'heapAllocBytes',
-          'memoryLimitBytes',
-        ])
+        for (final key in DiagnosticsAllowlists.commonProviderCounterFields)
           if (counters[key] case final num value when value.isFinite)
             key: value,
       },

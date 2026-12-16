@@ -5,6 +5,8 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 
+import 'bounded_process.dart' show runBoundedProcess;
+
 typedef ProxySettings = Map<String, Object?>;
 
 /// The desktop's own proxy setting, which System proxy mode points at the
@@ -524,26 +526,16 @@ final class LinuxSystemProxy implements SystemProxy {
   String get _kdeVersion => _env['KDE_SESSION_VERSION'] == '5' ? '5' : '6';
 
   Future<ProcessResult> _runBounded(String command, List<String> args) async {
-    if (_run case final run?) {
-      try {
-        return await run(command, args).timeout(_timeout);
-      } on TimeoutException {
-        throw OSError('$command timed out');
-      }
-    }
-    final process = await Process.start(command, args);
-    final stdoutFuture = utf8.decoder.bind(process.stdout).join();
-    final stderrFuture = utf8.decoder.bind(process.stderr).join();
     try {
-      final code = await process.exitCode.timeout(_timeout);
-      final out = await stdoutFuture.timeout(_timeout);
-      final err = await stderrFuture.timeout(_timeout);
-      return ProcessResult(process.pid, code, out, err);
+      return await runBoundedProcess(
+        command,
+        args,
+        timeout: _timeout,
+        stdoutEncoding: utf8,
+        stderrEncoding: utf8,
+        run: _run,
+      );
     } on TimeoutException {
-      process.kill(ProcessSignal.sigkill);
-      unawaited(stdoutFuture.catchError((Object _) => ''));
-      unawaited(stderrFuture.catchError((Object _) => ''));
-      unawaited(process.exitCode.catchError((Object _) => -1));
       throw OSError('$command timed out');
     }
   }
