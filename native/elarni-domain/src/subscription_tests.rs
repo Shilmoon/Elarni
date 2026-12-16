@@ -1,12 +1,17 @@
 //! The shared subscription cases (stage 0 of the subscription move), run through the FFI the
 //! apps call, and the rules they do not cover.
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
     elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
-use crate::subscription::{RefreshHours, refresh_hours};
+use crate::subscription::{
+    ApprovalEligibilityRequest, RefreshHours, SubscriptionError, approval_eligibility,
+    refresh_hours,
+};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
@@ -440,4 +445,188 @@ fn times_read_back_exactly() {
         missed.len(),
         &missed[..missed.len().min(3)]
     );
+}
+
+const APPROVAL_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/approval_eligibility.json"
+);
+
+const APPROVAL_FIXTURE_ABOUT: &str = "Golden cases for approvalEligibility (v1). Regenerate with \
+    ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain approval_eligibility_fixture.";
+
+fn approval_eligibility_fixture_cases() -> Vec<(&'static str, Value, Value)> {
+    // Columns: name | hasEntry,token,subject,format,revision,strict,clear | now | expiresAt | allowed | consume | reason
+    const TABLE: &str = "\
+valid: desktop/android before expiry | TTTTTFT | 1000 | 1300 | T | T |
+valid: desktop/android at exact expiry boundary | TTTTTFT | 1300 | 1300 | T | T |
+valid: apple before expiry | TTTTTTF | 1000 | 1300 | T | T |
+valid: apple just before expiry | TTTTTTF | 1299.999 | 1300 | T | T |
+replay: desktop missing entry with null expiresAt | FTFTTFT | 1000 | null | F | F | missing
+replay: desktop missing entry with format specified | FTFFTFT | 1000 | null | F | F | missing
+replay: missing entry beats token/subject/format/revision mismatches | FFFFFTT | 1400 | 1300 | F | F | missing
+wrong token: android clears on mismatch | TFTTTFT | 1000 | 1300 | F | T | tokenMismatch
+wrong token: keeps entry when clearOnMismatch is false | TFTTTTF | 1000 | 1300 | F | F | tokenMismatch
+wrong subscription: desktop/android clears on mismatch | TTFTTFT | 1000 | 1300 | F | T | subjectMismatch
+wrong subscription: apple preserves entry when clearOnMismatch is false | TTFTTTF | 1000 | 1300 | F | F | subjectMismatch
+wrong subscription: apple subject check runs before expiry | TTFTTTF | 1300 | 1300 | F | F | subjectMismatch
+format mismatch: desktop clears on mismatch | TTTFTFT | 1000 | 1300 | F | T | formatMismatch
+format mismatch: keeps entry when clearOnMismatch is false | TTTFTFF | 1000 | 1300 | F | F | formatMismatch
+revision changed: android edit during confirmation clears | TTTTFFT | 1000 | 1300 | F | T | revisionChanged
+revision changed: keeps entry when clearOnMismatch is false | TTTTFFF | 1000 | 1300 | F | F | revisionChanged
+expired: apple strict boundary at now == expiresAt consumes | TTTTTTF | 1300 | 1300 | F | T | expired
+expired: apple past expiry always consumes even with clearOnMismatch false | TTTTTTF | 1301 | 1300 | F | T | expired
+expired: desktop/android past expiry consumes | TTTTTFT | 1301 | 1300 | F | T | expired
+precedence: tokenMismatch beats subject, format, revision and expiry | TFFFFFT | 1400 | 1300 | F | T | tokenMismatch
+precedence: subjectMismatch beats format, revision and expiry | TTFFFFT | 1400 | 1300 | F | T | subjectMismatch
+precedence: formatMismatch beats revision and expiry | TTTFFFT | 1400 | 1300 | F | T | formatMismatch
+precedence: revisionChanged beats expiry | TTTTFFT | 1400 | 1300 | F | T | revisionChanged";
+
+    let mut cases: Vec<(&'static str, Value, Value)> = TABLE
+        .lines()
+        .map(|line| {
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            let b: Vec<bool> = cols[1].bytes().map(|c| c == b'T').collect();
+            assert_eq!((cols.len(), b.len()), (7, 7), "{line}");
+            let exp: Option<f64> = (cols[3] != "null").then(|| cols[3].parse().unwrap());
+            let reason = (!cols[6].is_empty()).then_some(cols[6]);
+            (
+                cols[0],
+                json!({
+                    "hasEntry": b[0], "tokenMatches": b[1], "subjectMatches": b[2],
+                    "formatMatches": b[3], "revisionMatches": b[4],
+                    "now": cols[2].parse::<f64>().unwrap(), "expiresAt": exp,
+                    "strictExpiry": b[5], "clearOnMismatch": b[6],
+                }),
+                json!({"allowed": cols[4] == "T", "consume": cols[5] == "T", "reason": reason}),
+            )
+        })
+        .collect();
+    cases.push((
+        "valid: defaults apply when optional flags are omitted",
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1300.0, "expiresAt": 1300.0}),
+        json!({"allowed": true, "consume": true, "reason": Value::Null}),
+    ));
+    cases.push((
+        "replay: apple missing entry without expiresAt",
+        json!({
+            "hasEntry": false, "tokenMatches": true, "subjectMatches": false,
+            "formatMatches": true, "revisionMatches": true,
+            "now": 1000.0, "strictExpiry": true, "clearOnMismatch": false,
+        }),
+        json!({"allowed": false, "consume": false, "reason": "missing"}),
+    ));
+    cases
+}
+
+#[test]
+fn approval_eligibility_fixture_matches_the_library() {
+    let (mut seen_names, mut seen_payloads, mut expected_cases) =
+        (HashSet::new(), HashSet::new(), Vec::new());
+    for (name, payload, want) in approval_eligibility_fixture_cases() {
+        assert!(seen_names.insert(name), "duplicate fixture case: {name}");
+        assert!(
+            seen_payloads.insert(serde_json::to_string(&payload).unwrap()),
+            "duplicate payload in fixture: {name}"
+        );
+        let (status, reply) = call("approvalEligibility", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {reply}");
+        assert_eq!(reply, want, "{name}");
+        expected_cases.push(json!({"name": name, "payload": payload, "response": reply}));
+    }
+
+    let body = expected_cases
+        .iter()
+        .map(|case| format!("  {}", serde_json::to_string(case).unwrap()))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let expected_text = format!(
+        "{{\n \"about\": {},\n \"operation\": \"approvalEligibility\",\n \"cases\": [\n{body}\n ]\n}}\n",
+        serde_json::to_string(APPROVAL_FIXTURE_ABOUT).unwrap()
+    );
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(APPROVAL_FIXTURE, &expected_text).unwrap();
+    }
+
+    let hint =
+        "run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain approval_eligibility_fixture";
+    let committed_text = std::fs::read_to_string(APPROVAL_FIXTURE)
+        .unwrap_or_else(|_| panic!("missing fixture: {hint}"));
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(committed["operation"], "approvalEligibility");
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale count: {hint}"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(committed_case, expected_case, "stale case '{name}': {hint}");
+        let (status, actual) = call("approvalEligibility", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale format: {hint}"
+    );
+}
+
+#[test]
+fn approval_eligibility_rejects_malformed_requests() {
+    let valid =
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0});
+    for payload in [
+        // Positional JSON array and non-objects must be rejected rather than mapped onto fields.
+        json!([true, true, true, true, true, 1000.0, 1300.0, false, true]),
+        json!(null),
+        json!(true),
+        json!(42),
+        json!("approval"),
+        // Secret fields and unknown keys must never be accepted.
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0, "token": "secret"}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0, "chain": ["a"]}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0, "url": "http://127.0.0.1"}),
+        // Missing required fields, missing/null expiresAt when hasEntry is true, and wrong types.
+        json!({"subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0}),
+        json!({"hasEntry": true, "now": 1000.0, "expiresAt": 1300.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "expiresAt": 1300.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": null}),
+        json!({"hasEntry": true, "tokenMatches": false, "subjectMatches": true, "now": 1000.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": "1000", "expiresAt": 1300.0}),
+        json!({"hasEntry": 1, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0}),
+    ] {
+        let (status, reply) = call("approvalEligibility", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+    let raw = r#"{"schemaVersion":1,"operation":"approvalEligibility","payload":{"hasEntry":true,"subjectMatches":true,"now":1e309,"expiresAt":1300.0}}"#;
+    let (handle, mut output) = (elarni_handle_new(), ElarniBuffer::default());
+    let status = unsafe {
+        let s = elarni_request(handle, raw.as_ptr(), raw.len(), &mut output);
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        s
+    };
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+    let base: ApprovalEligibilityRequest = serde_json::from_value(valid).unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut r = base.clone();
+        r.now = bad;
+        assert_eq!(
+            approval_eligibility(r),
+            Err(SubscriptionError::Invalid("now"))
+        );
+        for has_entry in [true, false] {
+            let mut r = base.clone();
+            r.has_entry = has_entry;
+            r.expires_at = Some(bad);
+            assert_eq!(
+                approval_eligibility(r),
+                Err(SubscriptionError::Invalid("expiresAt"))
+            );
+        }
+    }
 }

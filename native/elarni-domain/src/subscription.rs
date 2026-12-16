@@ -827,3 +827,83 @@ fn select_after_merge(request: &MergeRequest, formats: &[&str], nodes: &[MergedN
         candidates,
     }
 }
+
+fn default_true() -> bool {
+    true
+}
+
+/// Non-secret eligibility facts for consuming a one-time approval challenge.
+/// Callers keep token generation, secret lookup/equality and atomic state mutation local.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalEligibilityRequest {
+    pub has_entry: bool,
+    #[serde(default = "default_true")]
+    pub token_matches: bool,
+    pub subject_matches: bool,
+    #[serde(default = "default_true")]
+    pub format_matches: bool,
+    #[serde(default = "default_true")]
+    pub revision_matches: bool,
+    pub now: f64,
+    #[serde(default)]
+    pub expires_at: Option<f64>,
+    #[serde(default)]
+    pub strict_expiry: bool,
+    #[serde(default)]
+    pub clear_on_mismatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalEligibilityReply {
+    pub allowed: bool,
+    pub consume: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// Decides whether an approval challenge may be consumed and whether its entry must be removed,
+/// using only non-secret match flags and timestamps.
+pub fn approval_eligibility(
+    request: ApprovalEligibilityRequest,
+) -> Result<ApprovalEligibilityReply, SubscriptionError> {
+    let reply = |allowed, consume, reason| ApprovalEligibilityReply {
+        allowed,
+        consume,
+        reason,
+    };
+    if !request.now.is_finite() {
+        return Err(SubscriptionError::Invalid("now"));
+    }
+    if request
+        .expires_at
+        .is_some_and(|expires_at| !expires_at.is_finite())
+    {
+        return Err(SubscriptionError::Invalid("expiresAt"));
+    }
+    if !request.has_entry {
+        return Ok(reply(false, false, Some("missing")));
+    }
+    let Some(expires_at) = request.expires_at else {
+        return Err(SubscriptionError::Invalid("expiresAt"));
+    };
+    for (matches, reason) in [
+        (request.token_matches, "tokenMismatch"),
+        (request.subject_matches, "subjectMismatch"),
+        (request.format_matches, "formatMismatch"),
+        (request.revision_matches, "revisionChanged"),
+    ] {
+        if !matches {
+            return Ok(reply(false, request.clear_on_mismatch, Some(reason)));
+        }
+    }
+    let expired = if request.strict_expiry {
+        request.now >= expires_at
+    } else {
+        request.now > expires_at
+    };
+    if expired {
+        return Ok(reply(false, true, Some("expired")));
+    }
+    Ok(reply(true, true, None))
+}

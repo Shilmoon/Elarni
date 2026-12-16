@@ -761,11 +761,25 @@ extension _ProxyCommands on DesktopProxy {
         var format = args['format'] as String?;
         var explicit = explicitImport;
         if (args['challenge'] != null) {
-          final challenge = _challenges.remove(args['challenge']);
-          if (challenge == null ||
-              challenge.id != id ||
-              DateTime.now().isAfter(challenge.expires) ||
-              format != null && format != challenge.format)
+          final token = args['challenge'];
+          final challenge = _challenges[token];
+          final verdict = candidate.domain('approvalEligibility', {
+            'hasEntry': challenge != null,
+            'tokenMatches': true,
+            'subjectMatches': challenge != null && challenge.id == id,
+            'formatMatches':
+                format == null ||
+                (challenge != null && format == challenge.format),
+            'revisionMatches': true,
+            'now': _refreshClock().microsecondsSinceEpoch / 1000000,
+            'expiresAt': challenge == null
+                ? null
+                : challenge.expires.microsecondsSinceEpoch / 1000000,
+            'strictExpiry': false,
+            'clearOnMismatch': true,
+          });
+          if (verdict['consume'] == true) _challenges.remove(token);
+          if (verdict['allowed'] != true || challenge == null)
             throw desktopError('invalid_challenge');
           approval = challenge.chain;
           format = challenge.format;
@@ -874,16 +888,16 @@ extension _ProxyCommands on DesktopProxy {
         }
         final pending = warning;
         if (pending != null) {
+          final issuedAt = _refreshClock();
           _challenges.removeWhere(
-            (_, value) =>
-                value.id == id || DateTime.now().isAfter(value.expires),
+            (_, value) => value.id == id || issuedAt.isAfter(value.expires),
           );
           final token = desktopID();
           _challenges[token] = (
             id: id,
             format: pending['format']! as String,
             chain: List<String>.from(pending['chain']! as List),
-            expires: DateTime.now().add(const Duration(minutes: 5)),
+            expires: issuedAt.add(const Duration(minutes: 5)),
             explicitImport: explicit,
           );
           warning = {

@@ -2896,11 +2896,70 @@ struct SubscriptionChecks {
     let expired = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     now = now.addingTimeInterval(300)
     try rejects { _ = try vault.consume(expired, subscriptionID: "a") }
+    // Expired challenge must have been removed: rewinding time cannot resurrect it.
+    now = now.addingTimeInterval(-1)
+    try rejects { _ = try vault.consume(expired, subscriptionID: "a") }
+    now = now.addingTimeInterval(1)
     let old = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     let replacement = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     try rejects { _ = try vault.consume(old, subscriptionID: "a") }
     vault.invalidate(subscriptionID: "a")
     try rejects { _ = try vault.consume(replacement, subscriptionID: "a") }
+    // Replay the shared Rust approval_eligibility.json fixture through live Rust FFI and the Apple vault.
+    let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/approval_eligibility.json")
+    let fixtureObject = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+    try expect(fixtureObject["operation"] as? String == "approvalEligibility", "approval fixture operation mismatch")
+    let fixtureCases = fixtureObject["cases"] as! [[String: Any]]
+    try expect(fixtureCases.count >= 20, "approval fixture has too few cases")
+    let allowedKeys: Set<String> = ["hasEntry", "tokenMatches", "subjectMatches", "formatMatches", "revisionMatches", "now", "expiresAt", "strictExpiry", "clearOnMismatch"]
+    var appleCasesReplayed = 0
+    for item in fixtureCases {
+      let name = item["name"] as! String
+      let payload = item["payload"] as! [String: Any]
+      let expected = item["response"] as! [String: Any]
+      let live = try RoutingDomainDecoder.request("approvalEligibility", payload: payload)
+      try expect(live["allowed"] as? Bool == expected["allowed"] as? Bool && live["consume"] as? Bool == expected["consume"] as? Bool && (live["reason"] as? String) == (expected["reason"] as? String),
+        "live approvalEligibility diverged on '\(name)': \(live) vs \(expected)")
+      guard payload["strictExpiry"] as? Bool == true, payload["clearOnMismatch"] as? Bool == false,
+            payload["tokenMatches"] as? Bool ?? true, payload["formatMatches"] as? Bool ?? true, payload["revisionMatches"] as? Bool ?? true else { continue }
+      appleCasesReplayed += 1
+      let hasEntry = payload["hasEntry"] as! Bool
+      let expiresAt = payload["expiresAt"] as? Double ?? 1300.0
+      var clock = Date(timeIntervalSince1970: expiresAt - 300.0)
+      var lastPayload: [String: Any]?
+      let secretChain = ["secret-apple-chain"]
+      var issuedToken = ""
+      let parityVault = SubscriptionApprovalChallengeVault(lifetime: 300, now: { clock }, randomBytes: { Data(repeating: 7, count: $0) }, eligibility: { request in
+        try expect(Set(request.keys).isSubset(of: allowedKeys), "secret or unknown key in '\(name)'")
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        try expect(!text.contains("secret-apple-chain") && (issuedToken.isEmpty || !text.contains(issuedToken)), "secret leaked in '\(name)'")
+        lastPayload = request
+        return try RoutingDomainDecoder.request("approvalEligibility", payload: request)
+      })
+      if hasEntry {
+        issuedToken = try parityVault.issue(subscriptionID: "sub-a", requirement: SubscriptionApprovalRequirement(riskCodes: [.cleartextHTTP], candidateChain: secretChain)).challenge
+      }
+      let targetSub = (payload["subjectMatches"] as! Bool) ? "sub-a" : "sub-b"
+      clock = Date(timeIntervalSince1970: payload["now"] as! Double)
+      if expected["allowed"] as? Bool == true {
+        try expect(try parityVault.consume(issuedToken, subscriptionID: targetSub).chain == secretChain && lastPayload?["hasEntry"] as? Bool == true, "valid consume failed in '\(name)'")
+        try rejects { _ = try parityVault.consume(issuedToken, subscriptionID: targetSub) }
+        try expect(lastPayload?["hasEntry"] as? Bool == false, "replay did not observe missing entry in '\(name)'")
+      } else {
+        try rejects { _ = try parityVault.consume(hasEntry ? issuedToken : "missing-token", subscriptionID: targetSub) }
+        if hasEntry {
+          clock = Date(timeIntervalSince1970: expiresAt - 1.0)
+          if expected["consume"] as? Bool == true {
+            try rejects { _ = try parityVault.consume(issuedToken, subscriptionID: "sub-a") }
+            try expect(lastPayload?["hasEntry"] as? Bool == false, "consumed entry survived in '\(name)'")
+          } else {
+            try expect(try parityVault.consume(issuedToken, subscriptionID: "sub-a").chain == secretChain, "non-consumed entry was lost in '\(name)'")
+          }
+        }
+      }
+    }
+    try expect(appleCasesReplayed >= 7, "expected at least 7 Apple parity cases, got \(appleCasesReplayed)")
     // The chain is fingerprints: the review showed each as "Invalid destination". It shows the
     // origins the core names beside them, and never a path or credentials.
     let shown = try vault.issue(subscriptionID: "c", requirement: SubscriptionApprovalRequirement(riskCodes: [.privateTarget],

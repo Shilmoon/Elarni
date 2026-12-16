@@ -9,6 +9,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class RepositoryTest {
     // The monitor ticked every 2 s for as long as the VPN service existed, which was about half of the app's idle processor
@@ -282,56 +283,95 @@ class RepositoryTest {
         assertEquals(0L, kept.getLong("expire"))
     }
 
+    private fun approvalFixture(): Pair<List<JSONObject>, Map<String, JSONObject>> {
+        val file = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
+            .map { File(it, "native/elarni-domain/tests/fixtures/approval_eligibility.json") }.first { it.isFile }
+        val root = JSONObject(file.readText())
+        assertEquals("approvalEligibility", root.getString("operation"))
+        val cases = root.objects("cases")
+        return cases to cases.associate { approvalKey(it.getJSONObject("payload")) to it.getJSONObject("response") }
+    }
+
+    private fun approvalKey(payload: JSONObject): String = payload.keys().asSequence().toList().sorted().joinToString("|") { k ->
+        "$k=" + if (payload.isNull(k)) "null" else (payload.get(k) as? Number)?.toDouble()?.toString() ?: payload.get(k).toString()
+    }
+
     @Test fun takeApprovalClearsExpiredStaleAndMismatchedApprovalsAndPublishesClearedState() {
+        val (cases, index) = approvalFixture()
+        assertTrue("Expected comprehensive fixture", cases.size >= 20)
+        val allowed = setOf("hasEntry", "tokenMatches", "subjectMatches", "formatMatches", "revisionMatches", "now", "expiresAt", "strictExpiry", "clearOnMismatch")
+        val secretChain = JSONArray(listOf("secret-fp-chain"))
+        val secretUrl = "http://127.0.0.1/secret-feed"
+        val fixtureDomain: (String, JSONObject) -> JSONObject = { op, payload ->
+            assertEquals("approvalEligibility", op)
+            val raw = payload.toString()
+            assertTrue("Non-secret fields only: $raw", payload.keys().asSequence().all { it in allowed })
+            assertFalse("Secret leaked: $raw", "tok-" in raw || "secret-fp-chain" in raw || secretUrl in raw)
+            index[approvalKey(payload)] ?: error("Unpinned approvalEligibility payload: $payload")
+        }
         val candidate = Catalog(JSONObject())
-        val warning = obj("token" to "tok-1", "routeId" to "r1")
-        val resource = Repository.Approval("tok-1", base = 5L, expires = 100.0, candidate = candidate, warning = warning, command = "refreshRouting", args = obj("id" to "r1"))
-        val source = Repository.Approval("tok-2", base = 5L, expires = 100.0, candidate = candidate, warning = obj("token" to "tok-2", "subscriptionId" to "s1"))
+        val warning = obj("token" to "tok-1", "routeId" to "r1", "chain" to secretChain, "resourceURL" to secretUrl)
+        val resource = Repository.Approval("tok-1", base = 5L, expires = 1300.0, candidate = candidate, warning = warning, command = "refreshRouting", args = obj("id" to "r1"))
+        val source = Repository.Approval("tok-2", base = 5L, expires = 1300.0, candidate = candidate, warning = obj("token" to "tok-2", "subscriptionId" to "s1"))
 
         fun expectExpired(current: Repository.Approval?, isResource: Boolean, token: String, revision: Long, time: Double, expectClear: Boolean) {
-            var cleared = false
-            var retired = false
-            val error = assertThrows(AppFailure::class.java) {
-                Repository.takeApproval(current, isResource, token, revision, time, clear = { cleared = true }, onExpired = { retired = true })
-            }
-            assertEquals("approval_expired", error.code)
+            var cleared = false; var retired = false
+            assertEquals("approval_expired", assertThrows(AppFailure::class.java) {
+                Repository.takeApproval(current, isResource, token, revision, time, { cleared = true }, { retired = true }, fixtureDomain)
+            }.code)
             assertEquals("Approval cleared", expectClear, cleared)
             assertEquals("Assets retired on expiry", expectClear, retired)
         }
 
-        // Absent approval
-        expectExpired(null, isResource = true, token = "tok-1", revision = 5L, time = 50.0, expectClear = false)
-        // Expired resource approval
-        expectExpired(resource, isResource = true, token = "tok-1", revision = 5L, time = 101.0, expectClear = true)
-        // Stale revision on resource approval
-        expectExpired(resource, isResource = true, token = "tok-1", revision = 6L, time = 50.0, expectClear = true)
-        // Token mismatch on resource approval
-        expectExpired(resource, isResource = true, token = "wrong", revision = 5L, time = 50.0, expectClear = true)
-        // Wrong mode (subscription token passed to approveResource)
-        expectExpired(source, isResource = true, token = "tok-2", revision = 5L, time = 50.0, expectClear = true)
-        // Expired subscription approval
-        expectExpired(source, isResource = false, token = "tok-2", revision = 5L, time = 101.0, expectClear = true)
-        // Token mismatch on subscription approval
-        expectExpired(source, isResource = false, token = "wrong", revision = 5L, time = 50.0, expectClear = true)
-        // Wrong mode (resource token passed to approveSource)
-        expectExpired(resource, isResource = false, token = "tok-1", revision = 5L, time = 50.0, expectClear = true)
+        // Absent approval, expiry, stale revision (edit during confirmation), token mismatch, and wrong mode.
+        expectExpired(null, true, "tok-1", 5L, 1000.0, expectClear = false)
+        expectExpired(resource, true, "tok-1", 5L, 1301.0, expectClear = true)
+        expectExpired(resource, true, "tok-1", 6L, 1000.0, expectClear = true)
+        expectExpired(resource, true, "wrong", 5L, 1000.0, expectClear = true)
+        expectExpired(source, true, "tok-2", 5L, 1000.0, expectClear = true)
+        expectExpired(source, false, "tok-2", 5L, 1301.0, expectClear = true)
+        expectExpired(source, false, "wrong", 5L, 1000.0, expectClear = true)
+        expectExpired(resource, false, "tok-1", 5L, 1000.0, expectClear = true)
 
-        // Subscription approvals survive revision increments (D-2) and still clear before running the fetch.
-        var cleared = false
-        var retired = false
-        val takenSource = Repository.takeApproval(source, isResource = false, token = "tok-2", revision = 99L, time = 50.0, clear = { cleared = true }, onExpired = { retired = true })
-        assertEquals("tok-2", takenSource.token)
-        assertTrue(cleared)
-        assertFalse(retired)
-
-        // Valid resource approval clears before running the fetch (so a subsequent fetch failure leaves approval = null).
+        // Subscription approvals survive revision increments (D-2); resource approvals succeed at exact expiry boundary (strictExpiry = false).
+        var cleared = false; var retired = false
+        assertEquals("tok-2", Repository.takeApproval(source, false, "tok-2", 99L, 1000.0, { cleared = true }, { retired = true }, fixtureDomain).token)
+        assertTrue(cleared && !retired)
         cleared = false; retired = false
-        val takenResource = Repository.takeApproval(resource, isResource = true, token = "tok-1", revision = 5L, time = 100.0, clear = { cleared = true }, onExpired = { retired = true })
-        assertEquals("tok-1", takenResource.token)
-        assertTrue(cleared)
-        assertFalse(retired)
+        assertEquals("tok-1", Repository.takeApproval(resource, true, "tok-1", 5L, 1300.0, { cleared = true }, { retired = true }, fixtureDomain).token)
+        assertTrue(cleared && !retired)
 
-        // publish() detects approval clearing so state.approval updates to null even on exception.
+        // Replay every Android-shaped case from approval_eligibility.json without JNI.
+        var replayed = 0
+        for (entry in cases) {
+            val name = entry.getString("name"); val p = entry.getJSONObject("payload"); val want = entry.getJSONObject("response")
+            if (p.optBoolean("strictExpiry", false) || !p.optBoolean("clearOnMismatch", false) || !p.optBoolean("formatMatches", true)) continue
+            replayed++
+            val hasEntry = p.getBoolean("hasEntry")
+            val current = if (!hasEntry) null else Repository.Approval(
+                "tok-replay", 10L, p.getDouble("expiresAt"), candidate, warning, if (p.getBoolean("subjectMatches")) "refreshRouting" else "",
+            )
+            var c = false; var r = false
+            val tok = if (p.optBoolean("tokenMatches", true)) "tok-replay" else "wrong"
+            val rev = if (p.optBoolean("revisionMatches", true)) 10L else 11L
+            if (want.getBoolean("allowed")) {
+                assertEquals(name, "tok-replay", Repository.takeApproval(current, true, tok, rev, p.getDouble("now"), { c = true }, { r = true }, fixtureDomain).token)
+                assertEquals(name, want.getBoolean("consume"), c); assertFalse(name, r)
+            } else {
+                assertEquals(name, "approval_expired", assertThrows(name, AppFailure::class.java) {
+                    Repository.takeApproval(current, true, tok, rev, p.getDouble("now"), { c = true }, { r = true }, fixtureDomain)
+                }.code)
+                assertEquals(name, want.getBoolean("consume"), c); assertEquals(name, hasEntry, r)
+            }
+        }
+        assertTrue("Expected at least 8 Android fixture cases, got $replayed", replayed >= 8)
+
+        // Sequential one-time consumption then replay leaves clear/onExpired untouched.
+        var slot: Repository.Approval? = resource
+        assertEquals("tok-1", Repository.takeApproval(slot, true, "tok-1", 5L, 1000.0, { slot = null }, { error("unexpected") }, fixtureDomain).token)
+        assertNull(slot)
+        expectExpired(slot, true, "tok-1", 5L, 1000.0, expectClear = false)
+
         val openSig = Repository.publishSignature(false, 1L, warning, "disabled", false, "disconnected", null, null)
         val clearedSig = Repository.publishSignature(false, 1L, null, "disabled", false, "disconnected", null, null)
         assertNotEquals(openSig, clearedSig)
