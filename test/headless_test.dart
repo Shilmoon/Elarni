@@ -419,6 +419,7 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
             {
               'id': 'source',
               'name': 'Fixture',
+              'status': 'needsApproval',
               'url': 'secret-url',
               'nodes': [
                 {
@@ -445,6 +446,10 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
     );
     final profiles = await control.profiles();
     expect(jsonEncode(profiles), isNot(contains('secret')));
+    expect(
+      catalogList(profiles['subscriptions']).single['status'],
+      'approval_required',
+    );
     expect((await control.node('one')).id, 'one');
     await expectLater(
       control.node('Same'),

@@ -1,6 +1,8 @@
 import CryptoKit
+import Darwin
 import FlutterMacOS
 import Foundation
+import Network
 import NetworkExtension
 import Security
 import ServiceManagement
@@ -418,6 +420,7 @@ struct NativeControlChecks {
     await record("protectionLevelStandardGuardsCheck") { try await protectionLevelStandardGuardsCheck(defaults: defaults) }
     await record("protectionLevelAutomaticReconnectCheck") { try await protectionLevelAutomaticReconnectCheck(defaults: defaults) }
     await record("protectionLevelRecoveryMatrixCheck") { try await protectionLevelRecoveryMatrixCheck(defaults: defaults) }
+    await record("protectionAndWifiContractCheck") { try await protectionAndWifiContractCheck(defaults: defaults) }
     await record("perAppTargetStoreErrorCheck") { try await perAppTargetStoreErrorCheck(defaults: defaults) }
     await record("perAppTargetSelectionRefreshCheck") { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
     await record("probePolicyRefreshHandoverCheck") { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
@@ -443,6 +446,8 @@ struct NativeControlChecks {
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
+    await record("darwinNetworkProbeCheck") { try await darwinNetworkProbeCheck() }
+    await record("probeScheduleContractCheck") { try await probeScheduleContractCheck(defaults: defaults) }
 
     currentCheck = "icmpProbeChecks"
 
@@ -450,20 +455,272 @@ struct NativeControlChecks {
     // VPN manager. Loopback exposes address-family selection without a tunnel.
     for (host, preference) in [("::1", "automatic"), ("::1", "ipv6"),
                                ("127.0.0.1", "automatic"), ("127.0.0.1", "ipv4")] {
-      let delay = try TunnelMethodChannel.checkICMPProbe(host: host, timeout: 1, preferredIP: preference)
+      let delay = try await TunnelMethodChannel.checkICMPProbe(host: host, timeout: 1, preferredIP: preference)
       guard delay >= 1 && delay < 2000 else { throw Failure(message: "loopback ICMP timing") }
     }
     do {
-      _ = try TunnelMethodChannel.checkICMPProbe(host: "::1", timeout: 1, preferredIP: "ipv4")
+      _ = try await TunnelMethodChannel.checkICMPProbe(host: "::1", timeout: 1, preferredIP: "ipv4")
       throw Failure(message: "IPv4 preference accepted IPv6")
     } catch RunnerTunnelError.pingFailure {}
-    guard try TunnelMethodChannel.checkICMPFallback() >= 1 else {
+    guard try await TunnelMethodChannel.checkICMPFallback() >= 1 else {
       throw Failure(message: "ICMP did not try the next address after socket failure")
     }
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("43 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("45 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+  }
+
+  private final class StallingProbeFramer: NWProtocolFramerImplementation {
+    static let definition = NWProtocolFramer.Definition(implementation: StallingProbeFramer.self)
+    static var label: String { "ElarniStallingProbeFramer" }
+    required init(framer: NWProtocolFramer.Instance) {}
+    func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult { .willMarkReady }
+    func handleInput(framer: NWProtocolFramer.Instance) -> Int { 0 }
+    func handleOutput(framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int, isComplete: Bool) {}
+    func wakeup(framer: NWProtocolFramer.Instance) {}
+    func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
+    func cleanup(framer: NWProtocolFramer.Instance) {}
+  }
+
+  static func darwinNetworkProbeCheck() async throws {
+    let port = try DarwinNetworkProbe.freePort()
+    guard (1...65_535).contains(port) else { throw Failure(message: "freePort out of range: \(port)") }
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    guard listener >= 0 else { throw Failure(message: "socket creation failed") }
+    defer { Darwin.close(listener) }
+    var one: Int32 = 1; _ = setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1"); addr.sin_port = UInt16(port).bigEndian
+    let bound = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+    }
+    guard bound, listen(listener, 8) == 0 else { throw Failure(message: "freePort \(port) was not bindable") }
+
+    guard DarwinNetworkProbe.checksum([0x00, 0x01, 0xf2, 0x03, 0xf4]) == 0x19fa,
+          DarwinNetworkProbe.checksum([]) == 0xffff else { throw Failure(message: "ICMP checksum mismatch") }
+    for payload in [[UInt8]([1, 2, 3, 4]), [UInt8]([1, 2, 3, 4, 5])] {
+      var pkt: [UInt8] = [8, 0, 0, 0, 0x12, 0x34, 0, 7] + payload
+      let sum = DarwinNetworkProbe.checksum(pkt); pkt[2] = UInt8(sum >> 8); pkt[3] = UInt8(sum & 0xff)
+      guard DarwinNetworkProbe.checksum(pkt) == 0 else { throw Failure(message: "RFC 1071 verify failed") }
+    }
+
+    func ipv4Reply(ihl: UInt8 = 5, version: UInt8 = 4, proto: UInt8 = UInt8(IPPROTO_ICMP), type: UInt8 = 0, code: UInt8 = 0,
+                   id: UInt16 = 0x1234, seq: UInt16 = 7, payload: [UInt8] = [1, 2, 3], badSum: Bool = false, trailing: [UInt8] = []) -> [UInt8] {
+      var ip = [UInt8](repeating: 0, count: Int(ihl) * 4); ip[0] = (version << 4) | (ihl & 0x0f); ip[9] = proto
+      var icmp: [UInt8] = [type, code, 0, 0, UInt8(id >> 8), UInt8(id & 0xff), UInt8(seq >> 8), UInt8(seq & 0xff)] + payload + trailing
+      let sum = DarwinNetworkProbe.checksum(icmp); icmp[2] = UInt8(sum >> 8); icmp[3] = UInt8(sum & 0xff)
+      if badSum { icmp[2] ^= 0xff }
+      return ip + icmp
+    }
+    let nonce: [UInt8] = [1, 2, 3]
+    guard DarwinNetworkProbe.matches(ipv4Reply(), family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce),
+          DarwinNetworkProbe.matches(ipv4Reply(ihl: 6), family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce),
+          DarwinNetworkProbe.matches([129, 0, 0, 0, 0x12, 0x34, 0, 7] + nonce, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: nonce) else {
+      throw Failure(message: "valid IPv4/IPv6 echo reply was rejected")
+    }
+    let badIPv4: [[UInt8]] = [
+      ipv4Reply(type: 8), ipv4Reply(code: 1), ipv4Reply(id: 0x1235), ipv4Reply(seq: 8), ipv4Reply(payload: [1, 2, 4]),
+      ipv4Reply(badSum: true), ipv4Reply(trailing: [0]), ipv4Reply(version: 6), ipv4Reply(proto: UInt8(IPPROTO_UDP)),
+      [0x45, 0], Array(ipv4Reply().dropLast()), [0x44] + [UInt8](repeating: 0, count: 31), [0x4f] + [UInt8](repeating: 0, count: 24),
+    ]
+    for (i, p) in badIPv4.enumerated() where DarwinNetworkProbe.matches(p, family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce) {
+      throw Failure(message: "invalid IPv4 reply #\(i) was accepted")
+    }
+    let badIPv6: [[UInt8]] = [
+      [128, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3], [129, 1, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3],
+      [129, 0, 0, 0, 0x12, 0x35, 0, 7, 1, 2, 3], [129, 0, 0, 0, 0x12, 0x34, 0, 8, 1, 2, 3],
+      [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 4], [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3, 0], [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2],
+    ]
+    for (i, p) in badIPv6.enumerated() where DarwinNetworkProbe.matches(p, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: nonce) {
+      throw Failure(message: "invalid IPv6 reply #\(i) was accepted")
+    }
+    guard !DarwinNetworkProbe.matches(ipv4Reply(), family: AF_UNSPEC, identifier: 0x1234, sequence: 7, payload: nonce) else {
+      throw Failure(message: "unknown family was accepted")
+    }
+
+    let tcpMs = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other])
+    let tcpFloored = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [], minimumMilliseconds: 1)
+    guard tcpMs >= 0, tcpMs < 2000, tcpFloored >= 1 else { throw Failure(message: "loopback TCP timing: \(tcpMs), \(tcpFloored)") }
+    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: 0, timeout: 1, preference: "ipv4"); throw Failure(message: "port 0 accepted") }
+    catch DarwinNetworkProbe.Failure.invalidPort {}
+    let closedPort = try DarwinNetworkProbe.freePort()
+    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other]); throw Failure(message: "closed port succeeded") }
+    catch DarwinNetworkProbe.Failure.unavailable {}
+    func stalledConn() -> NWConnection {
+      let params = NWParameters.tcp
+      params.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: StallingProbeFramer.definition), at: 0)
+      return NWConnection(host: .init("127.0.0.1"), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
+    }
+    do { _ = try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .milliseconds(120)); throw Failure(message: "stalled TCP did not time out") }
+    catch DarwinNetworkProbe.Failure.timedOut {}
+    let cancelTCP = Task { try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .seconds(10)) }
+    try await Task.sleep(for: .milliseconds(50)); cancelTCP.cancel()
+    do { _ = try await cancelTCP.value; throw Failure(message: "cancelled TCP did not throw CancellationError") }
+    catch is CancellationError {}
+    var icmpPair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &icmpPair) == 0 else { throw Failure(message: "socketpair failed") }
+    defer { Darwin.close(icmpPair[0]); Darwin.close(icmpPair[1]) }
+    let bogus = ipv4Reply(id: 0x9999)
+    _ = bogus.withUnsafeBytes { Darwin.send(icmpPair[1], $0.baseAddress, $0.count, 0) }
+    let timeoutStart = ProcessInfo.processInfo.systemUptime
+    do {
+      _ = try await DarwinNetworkProbe.waitICMP(socket: icmpPair[0], family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce, timeout: 0.12)
+      throw Failure(message: "pending ICMP did not time out")
+    } catch DarwinNetworkProbe.Failure.timedOut {
+      guard ProcessInfo.processInfo.systemUptime - timeoutStart < 1.5 else { throw Failure(message: "ICMP timeout took too long") }
+    }
+    let (waitingStream, waitingContinuation) = AsyncStream<Void>.makeStream()
+    let cancelStart = ProcessInfo.processInfo.systemUptime
+    let cancelICMP = Task {
+      try await DarwinNetworkProbe.waitICMP(socket: icmpPair[0], family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce, timeout: 10.0) {
+        waitingContinuation.yield()
+        waitingContinuation.finish()
+      }
+    }
+    for await _ in waitingStream { break }
+    cancelICMP.cancel()
+    do { _ = try await cancelICMP.value; throw Failure(message: "cancelled ICMP did not throw CancellationError") }
+    catch is CancellationError {
+      guard ProcessInfo.processInfo.systemUptime - cancelStart < 1.5 else { throw Failure(message: "ICMP cancellation was not prompt") }
+    }
+    print("PASS DarwinNetworkProbe freePort, checksum, echo matching, TCP/ICMP timeout/refusal/cancellation")
+  }
+
+  static func probeScheduleContractCheck(defaults: UserDefaults) async throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/probe_schedule.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    guard let fixtureURL else { throw Failure(message: "probe_schedule.json fixture not found") }
+    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
+    guard root["schemaVersion"] as? Int == 1 else { throw Failure(message: "unexpected probe_schedule.json schemaVersion") }
+    var spacingChecked = 0, lanesChecked = 0, budgetChecked = 0, deadlineChecked = 0
+    var deadlineEntries: [[String: Any]] = []
+    for testCase in root["scheduleCases"] as? [[String: Any]] ?? [] {
+      let name = testCase["name"] as? String ?? "unnamed"
+      switch testCase["kind"] as? String {
+      case "spacing":
+        spacingChecked += 1; let starts = ProbeStartSpacing()
+        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
+          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0
+          let keys = Set(step["keys"] as? [String] ?? [])
+          if step["op"] as? String == "check" {
+            let expected = (step["expectDelayMs"] as? NSNumber)?.intValue ?? -1
+            let earliest = starts.earliestStart(keys)
+            let actual = earliest.isFinite ? max(0, Int(((earliest - now) * 1000.0).rounded())) : 0
+            guard actual == expected else { throw Failure(message: "\(name) step \(idx): delay=\(actual), want \(expected)") }
+          } else { starts.started(keys, at: now) }
+        }
+      case "lanes":
+        lanesChecked += 1; let starts = ProbeStartSpacing()
+        let items = (testCase["items"] as? [[String: Any]] ?? []).map { (id: $0["id"] as? String ?? "", keys: Set($0["keys"] as? [String] ?? [])) }
+        var lanes = ProbeLanes(items, starts: starts) { $0.keys }
+        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
+          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0
+          switch step["op"] as? String {
+          case "externalStart": starts.started(Set(step["keys"] as? [String] ?? []), at: now)
+          case "next":
+            let want = step["expectId"] as? String; let got = lanes.next(at: now)?.item.id
+            guard got == want else { throw Failure(message: "\(name) step \(idx): next=\(got ?? "nil"), want \(want ?? "nil")") }
+          case "nextDelay":
+            let want = (step["expectDelayMs"] as? NSNumber)?.intValue
+            let got = lanes.nextStart().map { $0.isFinite ? max(0, Int((($0 - now) * 1000.0).rounded())) : 0 }
+            guard got == want else { throw Failure(message: "\(name) step \(idx): nextDelay=\(String(describing: got)), want \(String(describing: want))") }
+          case "finish": lanes.finish(Set(step["keys"] as? [String] ?? []))
+          default: throw Failure(message: "unexpected lanes op in \(name)")
+          }
+        }
+      case "budget":
+        for entry in testCase["cases"] as? [[String: Any]] ?? [] {
+          budgetChecked += 1
+          let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0, s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+          let want = Double((entry["expectSeconds"] as? NSNumber)?.intValue ?? 0)
+          guard AutomationPolicy.probeSeconds(timeout: t, samples: s) == want else { throw Failure(message: "probeSeconds(\(t),\(s))") }
+        }
+      case "deadline":
+        for entry in testCase["cases"] as? [[String: Any]] ?? [] {
+          deadlineChecked += 1
+          deadlineEntries.append(entry)
+          let now = (entry["nowSec"] as? NSNumber)?.doubleValue ?? 0, dl = (entry["deadlineSec"] as? NSNumber)?.doubleValue
+          let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0, s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+          // Shared AutomationPolicy helper (used directly by iOS) applies strict admission (`<`).
+          guard AutomationPolicy.probeFits(now: now, deadline: dl, timeout: t, samples: s) == (entry["fitsStrict"] as? Bool ?? false) else {
+            throw Failure(message: "probeFits strict mismatch for \(entry)")
+          }
+        }
+      default: break
+      }
+    }
+    guard spacingChecked > 0, lanesChecked > 0, budgetChecked > 0, deadlineChecked > 0 else { throw Failure(message: "incomplete scheduleCases") }
+
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-probe-limits-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One\nsocks://127.0.0.1:1081#Node%20Two")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]]) ?? []
+    guard nodes.count >= 2, let firstID = nodes[0]["id"] as? String, let secondID = nodes[1]["id"] as? String else {
+      throw Failure(message: "missing fixture nodes")
+    }
+    try store.commitSelection(nodeID: firstID)
+    defaults.set(try JSONSerialization.data(withJSONObject: ["includeAllNetworks": true]), forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .connected; manager.isOnDemandEnabled = true; manager.onDemandRules = [NEOnDemandRuleConnect()]
+    (manager.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
+    controller.automationSleep = { _ in }
+    defer { withExtendedLifetime(controller) {} }
+    // Replay macOS inclusive deadline admission (`<=`) through production `spaceProbe` with a fake clock.
+    var macDeadlineChecked = 0
+    for (idx, entry) in deadlineEntries.enumerated() {
+      macDeadlineChecked += 1
+      let clock = (entry["nowSec"] as? NSNumber)?.doubleValue ?? 0
+      let dl = (entry["deadlineSec"] as? NSNumber)?.doubleValue
+      let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0
+      let s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+      let wantFits = entry["fitsInclusive"] as? Bool ?? false
+      let budget = AutomationPolicy.probeSeconds(timeout: t, samples: s)
+      controller.automationNow = { clock }
+      var admitted = false
+      do {
+        try await controller.spaceProbe(firstID, keys: ["deadline-contract-\(idx)"], deadline: dl, budget: budget)
+        admitted = true
+      } catch AutomationFailure.deadline {
+        admitted = false
+      }
+      guard admitted == wantFits else {
+        throw Failure(message: "macOS spaceProbe inclusive deadline mismatch for \(entry): admitted=\(admitted), want \(wantFits)")
+      }
+    }
+    guard macDeadlineChecked == deadlineChecked else { throw Failure(message: "incomplete macOS spaceProbe deadline replay") }
+    let requestCases = (root["requestLimitCases"] as? [[String: Any]] ?? []).filter { $0["caller"] as? String == "macos" }
+    guard !requestCases.isEmpty else { throw Failure(message: "no macos requestLimitCases") }
+    for testCase in requestCases {
+      let name = testCase["name"] as? String ?? "unnamed", accepted = testCase["accepted"] as? Bool ?? false
+      var args: [String: Any] = ["nodeId": secondID]
+      for (k, v) in testCase["request"] as? [String: Any] ?? [:] {
+        if k == "expectedBodyRepeat", let n = (v as? NSNumber)?.intValue { args["expectedBody"] = String(repeating: "a", count: n) }
+        else { args[k] = v }
+      }
+      do {
+        _ = try await messenger.call("pingNode", arguments: args)
+        throw Failure(message: "\(name): unexpectedly succeeded")
+      } catch let failure as Failure {
+        let want = accepted ? "pingNode: disconnect_to_test" : "pingNode: \(testCase["error"] as? String ?? "operation_failed")"
+        guard failure.message == want else { throw Failure(message: "\(name): got '\(failure.message)', want '\(want)'") }
+      }
+    }
+    print("PASS probe_schedule.json contract (\(spacingChecked) spacing, \(lanesChecked) lanes, \(budgetChecked) budget, \(deadlineChecked) deadline, \(requestCases.count) macOS limits)")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the
@@ -6522,6 +6779,233 @@ struct NativeControlChecks {
     }
     print("PASS Strict stays Strict whatever protectOnFailure says; Standard changes no plan or profile; an older " +
       "build's save reads as Off; an update without the key keeps it")
+  }
+
+  // Replays native/elarni-domain/tests/fixtures/protection_and_wifi.json against AppleProtectionPolicy,
+  // AppTunnelSettings, and TunnelCommandCoordinator across kill switch levels, On Demand, Wi-Fi trust,
+  // manual Stop, relaunch, and downgrade.
+  static func protectionAndWifiContractCheck(defaults: UserDefaults) async throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    guard let fixtureURL else { throw Failure(message: "protection_and_wifi.json fixture not found") }
+    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
+    guard root["schemaVersion"] as? Int == 1 else {
+      throw Failure(message: "unexpected protection_and_wifi.json schemaVersion")
+    }
+
+    func parseLevel(_ value: Any?) throws -> AppleKillSwitchLevel {
+      guard let raw = value as? String, let level = AppleKillSwitchLevel(rawValue: raw) else {
+        throw Failure(message: "invalid kill switch level: \(value ?? "nil")")
+      }
+      return level
+    }
+    func optionalBool(_ value: Any?) -> Bool? {
+      if value == nil || value is NSNull { return nil }
+      return value as? Bool
+    }
+    func expectedRule(_ raw: [String: Any]) throws -> NEOnDemandRule {
+      let action = raw["action"] as? String ?? ""
+      let rule: NEOnDemandRule
+      switch action {
+      case "connect": rule = NEOnDemandRuleConnect()
+      case "ignore": rule = NEOnDemandRuleIgnore()
+      default: throw Failure(message: "unexpected rule action: \(action)")
+      }
+      switch raw["interfaceType"] as? String {
+      case "any": rule.interfaceTypeMatch = .any
+      case "wifi": rule.interfaceTypeMatch = .wiFi
+      default: throw Failure(message: "unexpected rule interfaceType: \(raw["interfaceType"] ?? "nil")")
+      }
+      if let ssids = raw["ssidMatch"] as? [String] { rule.ssidMatch = ssids }
+      return rule
+    }
+    func evaluate(_ rules: [NEOnDemandRule], onWiFi: Bool, ssid: String?) -> NEOnDemandRuleAction {
+      for rule in rules {
+        let interfaceOK: Bool
+        switch rule.interfaceTypeMatch {
+        case .any: interfaceOK = true
+        case .wiFi: interfaceOK = onWiFi
+        default: interfaceOK = false
+        }
+        guard interfaceOK else { continue }
+        if let allowed = rule.ssidMatch {
+          guard onWiFi, let ssid, allowed.contains(ssid) else { continue }
+        }
+        return rule.action
+      }
+      return .ignore
+    }
+
+    var killSwitchChecked = 0
+    for testCase in root["killSwitchCases"] as? [[String: Any]] ?? [] {
+      killSwitchChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let kind = testCase["kind"] as? String ?? ""
+      let expect = testCase["expect"] as? [String: Any] ?? [:]
+      let expectedLevel = try parseLevel(expect["level"])
+      let expectedRetains = expect["retainsProtection"] as? Bool == true
+      switch kind {
+      case "derive":
+        let includeAll = testCase["includeAllNetworks"] as? Bool == true
+        let protect = optionalBool(testCase["protectOnFailure"])
+        let derived = AppleKillSwitchLevel.level(includeAllNetworks: includeAll, protectOnFailure: protect)
+        let retains = AppleKillSwitchLevel.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect)
+        guard derived == expectedLevel, retains == expectedRetains else {
+          throw Failure(message: "\(name): got (\(derived.rawValue), \(retains))")
+        }
+        var args: [String: Any] = ["includeAllNetworks": includeAll]
+        if let protect { args["protectOnFailure"] = protect }
+        let appSettings = try AppTunnelSettings(arguments: args)
+        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): AppTunnelSettings mismatch (\(appSettings.killSwitchLevel.rawValue), \(appSettings.retainsProtection))")
+        }
+      case "transition":
+        let initial = testCase["initial"] as? [String: Any] ?? [:]
+        var includeAll = initial["includeAllNetworks"] as? Bool == true
+        var protect = optionalBool(initial["protectOnFailure"])
+        for rawStep in testCase["steps"] as? [String] ?? [] {
+          let flags = AppleKillSwitchLevel.flags(for: try parseLevel(rawStep))
+          includeAll = flags.includeAllNetworks
+          protect = flags.protectOnFailure
+        }
+        let expectedIncludeAll = expect["includeAllNetworks"] as? Bool == true
+        let expectedProtect = optionalBool(expect["protectOnFailure"])
+        guard AppleProtectionPolicy.level(includeAllNetworks: includeAll, protectOnFailure: protect) == expectedLevel,
+              includeAll == expectedIncludeAll, protect == expectedProtect,
+              AppleProtectionPolicy.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect) == expectedRetains else {
+          throw Failure(message: "\(name): transition flags mismatch (\(includeAll), \(String(describing: protect)))")
+        }
+        let appSettings = try AppTunnelSettings(arguments: [
+          "includeAllNetworks": includeAll, "protectOnFailure": protect == true,
+        ])
+        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): AppTunnelSettings transition mismatch")
+        }
+      case "versionDowngrade":
+        let flags = AppleKillSwitchLevel.flags(for: try parseLevel(testCase["chosenLevel"]))
+        let saved = try AppTunnelSettings(arguments: [
+          "includeAllNetworks": flags.includeAllNetworks, "protectOnFailure": flags.protectOnFailure == true,
+        ])
+        var oldWrite = try JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as! [String: Any]
+        oldWrite.removeValue(forKey: "protectOnFailure")
+        let downgraded = try AppTunnelSettings(arguments: oldWrite)
+        guard downgraded.killSwitchLevel == expectedLevel,
+              downgraded.includeAllNetworks == (expect["includeAllNetworks"] as? Bool == true),
+              !downgraded.protectOnFailure,
+              downgraded.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): downgraded AppTunnelSettings mismatch")
+        }
+      default:
+        throw Failure(message: "unknown killSwitchCases kind: \(kind)")
+      }
+    }
+
+    var onDemandChecked = 0
+    for testCase in root["onDemandCases"] as? [[String: Any]] ?? [] {
+      onDemandChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let input = testCase["input"] as? [String: Any] ?? [:]
+      let expect = testCase["expect"] as? [String: Any] ?? [:]
+      let settings = AppleProtectionSettings(
+        includeAllNetworks: input["includeAllNetworks"] as? Bool == true,
+        protectOnFailure: optionalBool(input["protectOnFailure"]),
+        enforceRoutes: input["enforceRoutes"] as? Bool == true,
+        disconnectOnSleep: input["disconnectOnSleep"] as? Bool == true,
+        onDemandEnabled: input["onDemandEnabled"] as? Bool == true,
+        connectOnUntrustedWiFi: input["connectOnUntrustedWiFi"] as? Bool == true,
+        trustedWiFiNetworks: input["trustedWiFiNetworks"] as? [String] ?? []
+      )
+      let armed = AppleProtectionPolicy.isUntrustedWiFiArmed(
+        connectOnUntrustedWiFi: settings.connectOnUntrustedWiFi,
+        coordinatorArmed: input["coordinatorArmed"] as? Bool == true,
+        intentConnected: input["intentConnected"] as? Bool == true,
+        recoveryEnabled: input["recoveryEnabled"] as? Bool == true
+      )
+      let rules = AppleProtectionPolicy.onDemandRules(
+        allowOnDemand: input["allowOnDemand"] as? Bool == true,
+        settings: settings,
+        untrustedWiFiArmed: armed
+      )
+      let expectedRules = try (expect["rules"] as? [[String: Any]] ?? []).map(expectedRule)
+      let proto = NETunnelProviderProtocol()
+      settings.apply(to: proto)
+      let expectedProto = expect["protocol"] as? [String: Any] ?? [:]
+      let restartAllowed = AppleProtectionPolicy.allowsAutomaticProviderRestart(
+        includeAllNetworks: settings.includeAllNetworks,
+        protectOnFailure: settings.protectOnFailure,
+        installedIncludeAllNetworks: input["installedIncludeAllNetworks"] as? Bool == true
+      )
+      guard settings.killSwitchLevel == (try parseLevel(expect["level"])),
+            settings.retainsProtection == (expect["retainsProtection"] as? Bool == true),
+            restartAllowed == (expect["allowsAutomaticProviderRestart"] as? Bool == true),
+            armed == (expect["untrustedWiFiArmed"] as? Bool == true),
+            !rules.isEmpty == (expect["onDemandEnabled"] as? Bool == true),
+            TunnelCommandCoordinator.sameRules(rules, expectedRules),
+            settings.matches(proto),
+            proto.includeAllNetworks == (expectedProto["includeAllNetworks"] as? Bool == true),
+            proto.enforceRoutes == (expectedProto["enforceRoutes"] as? Bool == true),
+            proto.disconnectOnSleep == (expectedProto["disconnectOnSleep"] as? Bool == true) else {
+        throw Failure(message: "\(name): On Demand/protection contract mismatch")
+      }
+    }
+
+    var wifiTrustChecked = 0
+    for testCase in root["wifiTrustCases"] as? [[String: Any]] ?? [] {
+      wifiTrustChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let trusted = testCase["trusted"] as? [String] ?? []
+      let onWiFi = testCase["onWiFi"] as? Bool == true
+      let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
+      let expectConnect = testCase["expectConnect"] as? Bool == true
+      if onWiFi {
+        guard AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted) == expectConnect else {
+          throw Failure(message: "\(name): shouldConnectOnWiFi mismatch")
+        }
+      }
+      let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
+      let action = evaluate(rules, onWiFi: onWiFi, ssid: ssid)
+      guard (action == .connect) == expectConnect else {
+        throw Failure(message: "\(name): untrustedWiFiRules evaluated to \(action.rawValue), expected connect=\(expectConnect)")
+      }
+    }
+
+    // End-to-end manual Stop + relaunch persistence through TunnelCommandCoordinator + AppleProtectionPolicy.
+    let isolatedSuite = "com.elarni.protection-wifi-contract.\(UUID())"
+    let isolatedDefaults = UserDefaults(suiteName: isolatedSuite)!
+    defer { isolatedDefaults.removePersistentDomain(forName: isolatedSuite) }
+    let firstLaunch = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    firstLaunch.armUntrustedWiFi()
+    let relaunchedArmed = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    guard AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedArmed.untrustedWiFiArmed,
+      intentConnected: relaunchedArmed.intent == .connected, recoveryEnabled: false
+    ) else {
+      throw Failure(message: "armed untrusted Wi-Fi did not survive relaunch")
+    }
+    try relaunchedArmed.persist(.disconnected)
+    let relaunchedStopped = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    guard !AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedStopped.untrustedWiFiArmed,
+      intentConnected: relaunchedStopped.intent == .connected, recoveryEnabled: false
+    ) else {
+      throw Failure(message: "manual Stop did not pause untrusted Wi-Fi across relaunch")
+    }
+    let stoppedRules = AppleProtectionPolicy.onDemandRules(
+      allowOnDemand: false, onDemandEnabled: true, retainsProtection: true,
+      connectOnUntrustedWiFi: true, untrustedWiFiArmed: false, trustedWiFiNetworks: ["Home"]
+    )
+    guard stoppedRules.isEmpty else {
+      throw Failure(message: "manual Stop produced non-empty On Demand rules")
+    }
+    guard killSwitchChecked >= 15, onDemandChecked >= 15, wifiTrustChecked >= 10 else {
+      throw Failure(message: "incomplete fixture replay (\(killSwitchChecked), \(onDemandChecked), \(wifiTrustChecked))")
+    }
+    print("PASS protection_and_wifi.json contract (\(killSwitchChecked) kill switch, \(onDemandChecked) On Demand, \(wifiTrustChecked) Wi-Fi trust)")
   }
 
   // Off <-> Standard is a policy-only change: while the tunnel is connected, reconnecting or still connecting, with

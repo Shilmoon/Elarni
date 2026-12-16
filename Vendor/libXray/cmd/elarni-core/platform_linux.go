@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/xtls/libxray/geo"
 	"golang.org/x/sys/unix"
 )
 
@@ -66,12 +64,6 @@ func osReleaseVersion(path string) string {
 
 var catalogLease *os.File
 
-type catalogEnvelope struct {
-	Version  int             `json:"version"`
-	Revision string          `json:"revision"`
-	Catalog  json.RawMessage `json:"catalog"`
-}
-
 func linuxCatalogRoot() (string, error) {
 	root := os.Getenv("XDG_DATA_HOME")
 	if !filepath.IsAbs(root) {
@@ -92,99 +84,66 @@ func linuxAssetRoot() (string, error) {
 	return filepath.Join(root, "Elarni", "assets"), nil
 }
 
-func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
-	switch method {
-	case "runVPN":
-		data, err := runVPN(payload)
-		return data, err, true
-	case "reloadVPN":
-		data, err := reloadVPN(payload)
-		return data, err, true
-	case "stopVPN":
-		data, err := stopVPN(payload)
-		return data, err, true
-	case "otherVPNNames":
-		return map[string]any{"names": otherVPNNames()}, nil, true
-	case "otherVPNs":
-		return map[string]any{"vpns": otherVPNs()}, nil, true
-	case "staleVPNGuard":
-		return map[string]any{"stale": linuxGuardLeft()}, nil, true
-	case "clearVPNGuard":
-		data, err := clearVPNGuard(payload)
-		return data, err, true
-	case "vpnServiceStatus":
-		return vpnServiceStatus(), nil, true
-	case "setVPNService":
-		data, err := setVPNService(payload)
-		return data, err, true
-	case "pingICMP":
-		data, err := linuxICMP(payload)
-		return data, err, true
-	case "pingEndpoint":
-		data, err := linuxPingEndpoint(payload)
-		return data, err, true
-	case "retireRoutingAssets", "prepareRoutingAssets":
-		root, err := linuxAssetRoot()
-		if err != nil {
-			return nil, err, true
-		}
-		if method == "prepareRoutingAssets" {
-			data, err := prepareHelperAssets(root, payload)
-			return data, err, true
-		}
-		var request struct {
-			Keep []string `json:"keep"`
-		}
-		if json.Unmarshal(payload, &request) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
-		// The interface names originals of revisions prepared before it read them.
-		return map[string]any{"root": root}, geo.Retire(root, request.Keep, false), true
-	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
-		var request struct {
-			AssetRevision string `json:"assetRevision"`
-			PacketPath    bool   `json:"packetPath"`
-			Proxy         string `json:"proxy"`
-			ConfigJSON    string `json:"configJSON"`
-		}
-		if json.Unmarshal(payload, &request) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
-		root, err := linuxAssetRoot()
-		if err != nil {
-			return nil, err, true
-		}
-		assets, err := readAssets(root, request.AssetRevision)
-		if err != nil {
-			return nil, err, true
-		}
-		// readAssets verified the files in this process.
-		useAssets(assets)
-		// A probe through the running local listener needs no bypass of the VPN. An
-		// isolated probe of another server brings its own listener and does.
-		var config struct {
-			Inbounds []json.RawMessage `json:"inbounds"`
-		}
-		_ = json.Unmarshal([]byte(request.ConfigJSON), &config)
-		if method == "ping" && !request.PacketPath && (request.Proxy == "" || len(config.Inbounds) > 0) {
-			if data, err, handled := linuxPhysicalProbe(payload, assets); handled {
-				return data, err, true
-			}
-		}
+func linuxValidateAssetRequest(payload json.RawMessage) error {
+	var request struct {
+		Proxy      string `json:"proxy"`
+		ConfigJSON string `json:"configJSON"`
+	}
+	if json.Unmarshal(payload, &request) != nil {
+		return errors.New("invalid_assets")
+	}
+	return nil
+}
+
+func linuxOnPingLoaded(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool) {
+	if packetPath {
 		return nil, nil, false
-	case "acquireCatalog", "loadCatalog", "saveCatalog", "setAsideCatalog":
-		root, err := linuxCatalogRoot()
-		if err != nil {
-			return nil, err, true
-		}
-		if method == "acquireCatalog" {
-			catalogLease, err = acquireCatalog(root)
-			return map[string]any{}, err, true
-		}
-		data, err := catalogOperation(root, method, payload)
-		return data, err, true
+	}
+	var request struct {
+		Proxy      string `json:"proxy"`
+		ConfigJSON string `json:"configJSON"`
+	}
+	if json.Unmarshal(payload, &request) != nil {
+		return nil, errors.New("invalid_assets"), true
+	}
+	// A probe through the running local listener needs no bypass of the VPN. An
+	// isolated probe of another server brings its own listener and does.
+	var config struct {
+		Inbounds []json.RawMessage `json:"inbounds"`
+	}
+	_ = json.Unmarshal([]byte(request.ConfigJSON), &config)
+	if request.Proxy == "" || len(config.Inbounds) > 0 {
+		return linuxPhysicalProbe(payload, assets)
 	}
 	return nil, nil, false
+}
+
+var linuxPlatform = desktopPlatform{
+	assetRoot:            linuxAssetRoot,
+	catalogRoot:          linuxCatalogRoot,
+	runVPN:               runVPN,
+	reloadVPN:            reloadVPN,
+	stopVPN:              stopVPN,
+	otherVPNNames:        otherVPNNames,
+	otherVPNs:            otherVPNs,
+	staleVPNGuard:        linuxGuardLeft,
+	clearVPNGuard:        clearVPNGuard,
+	vpnServiceStatus:     vpnServiceStatus,
+	setVPNService:        setVPNService,
+	pingEndpoint:         linuxPingEndpoint,
+	pingICMP:             linuxICMP,
+	validateAssetRequest: linuxValidateAssetRequest,
+	onPingLoaded:         linuxOnPingLoaded,
+	acquireCatalog: func(root string) error {
+		var err error
+		catalogLease, err = acquireCatalog(root)
+		return err
+	},
+	catalogOperation: catalogOperation,
+}
+
+func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
+	return dispatchDesktopRequest(linuxPlatform, method, payload)
 }
 
 // linuxTool finds a distribution tool in fixed root-owned locations, never via
@@ -348,33 +307,33 @@ func protectLinuxCatalog(key, data []byte, decrypt bool) ([]byte, error) {
 // readCatalog also returns the key that decrypted it (nil when no catalog
 // exists), so a save never looks the key up again and cannot replace it.
 func readCatalog(path string) (catalogEnvelope, []byte, error) {
-	var envelope catalogEnvelope
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return catalogEnvelope{Version: 1}, nil, nil
 	}
 	if err != nil {
-		return envelope, nil, errors.New("storage_unavailable")
+		return catalogEnvelope{}, nil, errors.New("storage_unavailable")
 	}
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
-	encrypted, err := io.ReadAll(io.LimitReader(file, maxMessage+4097))
+	encrypted, err := readBoundedCatalog(file)
 	if err != nil {
-		return envelope, nil, errors.New("storage_unavailable")
+		return catalogEnvelope{}, nil, err
 	}
 	key, err := linuxCatalogKey(filepath.Dir(path), false)
 	if err != nil {
-		return envelope, nil, err
+		return catalogEnvelope{}, nil, err
 	}
 	plain, err := protectLinuxCatalog(key, encrypted, true)
 	if err != nil {
 		clear(key)
-		return envelope, nil, err
+		return catalogEnvelope{}, nil, err
 	}
 	defer clear(plain)
-	if json.Unmarshal(plain, &envelope) != nil || envelope.Version != 1 || len(envelope.Revision) != 64 || len(envelope.Catalog) == 0 || envelope.Catalog[0] != '{' || !json.Valid(envelope.Catalog) {
+	envelope, err := parseCatalogEnvelope(plain)
+	if err != nil {
 		clear(key)
-		return catalogEnvelope{}, nil, errors.New("storage_corrupt")
+		return catalogEnvelope{}, nil, err
 	}
 	return envelope, key, nil
 }
@@ -397,53 +356,24 @@ func catalogOperation(root, method string, payload json.RawMessage) (any, error)
 	if method == "loadCatalog" {
 		return current, nil
 	}
-	var incoming struct {
-		Revision string          `json:"revision"`
-		Catalog  json.RawMessage `json:"catalog"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&incoming) != nil || len(incoming.Catalog) == 0 || len(incoming.Catalog) > 12*1024*1024 || incoming.Catalog[0] != '{' || !json.Valid(incoming.Catalog) {
-		return nil, errors.New("invalid_catalog")
-	}
-	if incoming.Revision != current.Revision {
-		return nil, errors.New("storage_conflict")
-	}
-	var revision [32]byte
-	if _, err := rand.Read(revision[:]); err != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	current = catalogEnvelope{Version: 1, Revision: hex.EncodeToString(revision[:]), Catalog: incoming.Catalog}
-	plain, err := json.Marshal(current)
-	if err != nil {
-		return nil, errors.New("invalid_catalog")
-	}
-	defer clear(plain)
-	if key == nil {
-		// Only a first save, with no ciphertext to strand, may create a key.
-		if key, err = linuxCatalogKey(root, true); err != nil {
-			return nil, err
-		}
-	}
-	encrypted, err := protectLinuxCatalog(key, plain, false)
-	if err != nil {
-		return nil, err
-	}
-	file, err := os.CreateTemp(root, ".catalog-")
-	if err != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	defer os.Remove(file.Name())
-	_, writeErr := file.Write(encrypted)
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil || os.Rename(file.Name(), path) != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	if syncLinuxDirectory(root) != nil {
-		return nil, errors.New("storage_unavailable")
-	}
-	return map[string]any{"revision": current.Revision}, nil
+	return saveCatalogLocked(root, current, payload,
+		func(plain []byte) ([]byte, error) {
+			if key == nil {
+				// Only a first save, with no ciphertext to strand, may create a key.
+				var keyErr error
+				if key, keyErr = linuxCatalogKey(root, true); keyErr != nil {
+					return nil, keyErr
+				}
+			}
+			return protectLinuxCatalog(key, plain, false)
+		},
+		func(tempPath string) error {
+			if err := os.Rename(tempPath, path); err != nil {
+				return err
+			}
+			return syncLinuxDirectory(root)
+		},
+	)
 }
 
 func syncLinuxDirectory(root string) error {

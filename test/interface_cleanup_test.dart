@@ -1051,6 +1051,10 @@ void main() {
       expect(read('refresh').managedErrorCode, 'fetch_failed');
       expect(read('authorization').managedErrorCode, 'approval_required');
       expect(read('refresh').managedError, isNotEmpty);
+      expect(read('authorization').managedStatus, [
+        (id: 'one', lastSuccessfulFetch: null, error: null),
+        (id: 'two', lastSuccessfulFetch: null, error: 'authorization'),
+      ]);
     });
 
     testWidgets('Edit DNS from Settings goes back to Settings ($windows)', (

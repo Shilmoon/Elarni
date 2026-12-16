@@ -228,9 +228,7 @@ extension TunnelMethodChannel {
         provider.providerConfiguration = configuration
       }
       configurationChanged = configurationChanged ||
-        tunnelProtocol.enforceRoutes != settingsStore.current.enforceRoutes ||
-        tunnelProtocol.includeAllNetworks != settingsStore.current.includeAllNetworks ||
-        tunnelProtocol.disconnectOnSleep != settingsStore.current.disconnectOnSleep
+        !settingsStore.current.protectionSettings.matches(tunnelProtocol)
       settingsStore.current.apply(to: tunnelProtocol)
     }
     try await setOnDemand(manager,
@@ -300,9 +298,23 @@ struct AppTunnelSettings: Codable, Equatable {
 
   init() {}
 
+  var protectionSettings: AppleProtectionSettings {
+    AppleProtectionSettings(
+      includeAllNetworks: includeAllNetworks,
+      protectOnFailure: protectOnFailure,
+      enforceRoutes: enforceRoutes,
+      disconnectOnSleep: disconnectOnSleep,
+      onDemandEnabled: onDemandEnabled,
+      connectOnUntrustedWiFi: connectOnUntrustedWiFi,
+      trustedWiFiNetworks: trustedWiFiNetworks
+    )
+  }
+
+  var killSwitchLevel: AppleKillSwitchLevel { protectionSettings.killSwitchLevel }
+
   /// Failure protection at either level: Include all networks (strict) or protectOnFailure (standard). What needs
   /// the OS to force every socket into the tunnel reads includeAllNetworks alone.
-  var retainsProtection: Bool { includeAllNetworks || protectOnFailure }
+  var retainsProtection: Bool { protectionSettings.retainsProtection }
 
   init(arguments: [String: Any], base: Self? = nil) throws {
     self.init()
@@ -556,9 +568,7 @@ struct AppTunnelSettings: Codable, Equatable {
   }
 
   func apply(to tunnelProtocol: NEVPNProtocol) {
-    tunnelProtocol.enforceRoutes = enforceRoutes
-    tunnelProtocol.includeAllNetworks = includeAllNetworks
-    tunnelProtocol.disconnectOnSleep = disconnectOnSleep
+    protectionSettings.apply(to: tunnelProtocol)
   }
 
   var compilerRuntime: [String: Any] {

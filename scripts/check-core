@@ -15,10 +15,12 @@ swiftc -swift-version 5 -D DEBUG -parse-as-library \
   macos/ElarniPacketTunnel/ProviderBoundaryEvidence.swift \
   macos/Checks/DiagnosticLogStub.swift \
   macos/ElarniPacketTunnel/KeychainSecretStore.swift \
+  macos/ElarniPacketTunnel/AssetRevision.swift \
   macos/ElarniPacketTunnel/TunnelPlan.swift \
   macos/ElarniPacketTunnel/TunnelSettingsFactory.swift \
   macos/ElarniPacketTunnel/TunnelComponents.swift \
   macos/Runner/ConnectionAutomation.swift \
   macos/Runner/TunnelCommandCoordinator.swift \
+  macos/Runner/AppleProtectionPolicy.swift \
   macos/Checks/CoreChecks.swift -o .build/checks/core
 .build/checks/core

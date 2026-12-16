@@ -334,6 +334,126 @@ func TestLinuxSetAsideClearsAMalformedKeyItem(t *testing.T) {
 	}
 }
 
+// End-to-end Linux catalogOperation checks: invalid payloads, missing/locked
+// keyring, revision conflicts, lock contention, failed writes, and corrupt
+// ciphertext all preserve disk state without leaking temp files.
+func TestLinuxCatalogSaveConflictsCorruptionAndFailures(t *testing.T) {
+	keyring := newFakeLinuxKeyring(t)
+	root := filepath.Join(keyring.directory, "Elarni")
+	path := filepath.Join(root, "catalog.enc")
+	saveCode := func(rev string, gen int) string {
+		return linuxCatalogCode(root, "saveCatalog", map[string]any{"revision": rev, "catalog": map[string]any{"generation": gen}})
+	}
+	assertUnchanged := func(want []byte) {
+		t.Helper()
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, want) {
+			t.Fatal("failed catalogOperation changed catalog.enc")
+		}
+		assertNoCatalogTempFiles(t, root)
+	}
+
+	// Invalid payloads fail before creating a key or writing temp files.
+	for _, raw := range []string{`{"revision":"","catalog":{},"extra":1}`, `{"revision":"","catalog":{}}{}`, `{"revision":"","catalog":[]}`} {
+		if _, err := catalogOperation(root, "saveCatalog", json.RawMessage(raw)); err == nil || err.Error() != "invalid_catalog" {
+			t.Fatalf("invalid payload %s: err = %v", raw, err)
+		}
+	}
+	if _, err := os.Stat(keyring.key); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid payload created key item: %v", err)
+	}
+	assertNoCatalogTempFiles(t, root)
+
+	// Unavailable keyring on first save leaves no catalog or temp files.
+	savedTool := linuxSecretTool
+	linuxSecretTool = func() string { return "" }
+	if code := saveCode("", 1); code != "storage_unavailable" {
+		t.Fatalf("save without secret-tool = %q, want storage_unavailable", code)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed first save created catalog: %v", err)
+	}
+	assertNoCatalogTempFiles(t, root)
+	linuxSecretTool = savedTool
+
+	// First valid save writes ciphertext only.
+	first, err := catalogOperation(root, "saveCatalog", json.RawMessage(`{"revision":"","catalog":{"secret":"synthetic-linux-profile"}}`))
+	if err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	rev1 := first.(map[string]any)["revision"].(string)
+	ciphertext, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(ciphertext, []byte("synthetic-linux-profile")) || json.Valid(ciphertext) {
+		t.Fatal("plaintext reached the Linux catalog file")
+	}
+
+	// Stale revision fails with storage_conflict and keeps ciphertext intact.
+	if code := saveCode("", 2); code != "storage_conflict" {
+		t.Fatalf("stale save = %q, want storage_conflict", code)
+	}
+	assertUnchanged(ciphertext)
+
+	// Missing or locked keyring on an existing catalog blocks saveCatalog without replacing key or file.
+	savedKey, err := os.ReadFile(keyring.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(keyring.key); err != nil {
+		t.Fatal(err)
+	}
+	for mode, want := range map[string]string{"locked": "storage_unavailable", "none": "storage_corrupt"} {
+		t.Setenv("ELARNI_TEST_GDBUS", mode)
+		if code := saveCode(rev1, 2); code != want {
+			t.Fatalf("saveCatalog with key %s = %q, want %q", mode, code, want)
+		}
+	}
+	if _, err := os.Stat(keyring.key); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed save recreated key item: %v", err)
+	}
+	if err := os.WriteFile(keyring.key, savedKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertUnchanged(ciphertext)
+
+	// Holding catalog.lock rejects concurrent saves with storage_busy.
+	lock, err := linuxCatalogLock(root, "catalog.lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := saveCode(rev1, 2); code != "storage_busy" {
+		lock.Close()
+		t.Fatalf("locked save = %q, want storage_busy", code)
+	}
+	lock.Close()
+
+	// Read-only catalog directory causes durable write to fail without overwriting catalog or leaking temp files.
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(root, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(root, 0o700) })
+		if code := saveCode(rev1, 2); code != "storage_unavailable" {
+			t.Fatalf("write in read-only root = %q, want storage_unavailable", code)
+		}
+		if err := os.Chmod(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		assertUnchanged(ciphertext)
+	}
+
+	// Corrupt ciphertext refuses both loadCatalog and saveCatalog and preserves the bytes.
+	damaged := bytes.Clone(ciphertext)
+	damaged[len(damaged)/2] ^= 0x80
+	if err := os.WriteFile(path, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{"loadCatalog", "saveCatalog"} {
+		if code := linuxCatalogCode(root, method, map[string]any{"revision": rev1, "catalog": map[string]any{"generation": 3}}); code != "storage_corrupt" {
+			t.Fatalf("corrupt %s = %q, want storage_corrupt", method, code)
+		}
+	}
+	assertUnchanged(damaged)
+}
+
 // A probe through the running local listener stays in this process: the root
 // probe child bypasses the VPN and accepts only configurations with inbounds.
 func TestLinuxProxyProbeSkipsTheRootProbe(t *testing.T) {

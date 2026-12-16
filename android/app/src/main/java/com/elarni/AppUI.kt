@@ -277,9 +277,12 @@ private val LocalReselect = compositionLocalOf { 0 }
         dismissButton = { TextButton({ interaction.subscriptionURL = null }, enabled = !pending) { Text(tr(R.string.cancel)) } })
 }
 
-private val newServerCiphers = listOf("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+internal val newServerCiphers = listOf("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
     "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305")
-private fun newServerSecurities(protocol: String) = when (protocol) {
+internal val newServerProtocols = listOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "https")
+internal val newServerTransports = listOf("tcp", "ws", "grpc")
+internal fun newServerFlows(protocol: String) = if (protocol == "vless") listOf("", "xtls-rprx-vision") else emptyList()
+internal fun newServerSecurities(protocol: String) = when (protocol) {
     "vless" -> listOf("none", "tls", "reality"); "vmess" -> listOf("none", "tls"); "trojan" -> listOf("tls"); else -> emptyList()
 }
 
@@ -375,7 +378,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                 if (advanced) input("config", R.string.server_config_label, lines = 6)
                 else {
                     input("name", R.string.server_name)
-                    choice("protocol", R.string.server_protocol, listOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "https"),
+                    choice("protocol", R.string.server_protocol, newServerProtocols,
                         listOf("VLESS", "VMess", "Trojan", "Shadowsocks", "SOCKS5", "HTTP", "HTTPS"))
                     input("host", R.string.server_address, type = KeyboardType.Uri)
                     input("port", R.string.server_port, type = KeyboardType.Number)
@@ -383,9 +386,9 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                     if (protocol == "shadowsocks") choice("method", R.string.server_cipher, newServerCiphers)
                     if (protocol in listOf("trojan", "shadowsocks")) input("password", R.string.server_password, secret = true)
                     if (protocol in listOf("vless", "vmess")) input("id", R.string.server_uuid, secret = true)
-                    if (protocol == "vless") choice("flow", R.string.server_flow, listOf("", "xtls-rprx-vision"), listOf(tr(R.string.server_none), "xtls-rprx-vision"))
+                    if (protocol == "vless") choice("flow", R.string.server_flow, newServerFlows(protocol), listOf(tr(R.string.server_none), "xtls-rprx-vision"))
                     if (securities.isNotEmpty()) {
-                        choice("transport", R.string.server_transport, listOf("tcp", "ws", "grpc"), listOf("TCP", "WebSocket", "gRPC"))
+                        choice("transport", R.string.server_transport, newServerTransports, listOf("TCP", "WebSocket", "gRPC"))
                         if (draft["transport"] == "ws") { input("path", R.string.server_path); input("hostHeader", R.string.server_host_header) }
                         if (draft["transport"] == "grpc") input("serviceName", R.string.server_service_name)
                         choice("security", R.string.server_security, securities,

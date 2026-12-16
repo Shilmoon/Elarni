@@ -360,16 +360,34 @@ struct IOSTunnelSettings: Codable, Equatable {
     let remote = resolver("Remote"), domestic = resolver("Domestic")
     return remote == domestic ? remote : "\(remote), \(domestic)"
   }
+  var protectionSettings: AppleProtectionSettings {
+    AppleProtectionSettings(
+      includeAllNetworks: includeAllNetworks,
+      protectOnFailure: protectOnFailure,
+      enforceRoutes: enforceRoutes,
+      disconnectOnSleep: disconnectOnSleep,
+      onDemandEnabled: onDemandEnabled,
+      connectOnUntrustedWiFi: connectOnUntrustedWiFi == true,
+      trustedWiFiNetworks: trustedWiFiNetworks ?? []
+    )
+  }
+
   /// Failure protection at either level: Include all networks (strict) or protectOnFailure (standard). What needs
   /// the OS to force every socket into the tunnel reads includeAllNetworks alone.
-  var retainsProtection: Bool { includeAllNetworks || protectOnFailure == true }
+  var retainsProtection: Bool {
+    AppleProtectionPolicy.retainsProtection(includeAllNetworks: includeAllNetworks, protectOnFailure: protectOnFailure)
+  }
 
-  enum KillSwitch: String { case off, standard, strict }
+  typealias KillSwitch = AppleKillSwitchLevel
   /// The level Settings shows, derived from both fields and never stored: Strict whatever protectOnFailure says.
   /// Picking one writes both as one choice.
   var killSwitch: KillSwitch {
-    get { includeAllNetworks ? .strict : protectOnFailure == true ? .standard : .off }
-    set { includeAllNetworks = newValue == .strict; protectOnFailure = newValue == .off ? nil : true }
+    get { AppleProtectionPolicy.level(includeAllNetworks: includeAllNetworks, protectOnFailure: protectOnFailure) }
+    set {
+      let flags = AppleProtectionPolicy.flags(for: newValue)
+      includeAllNetworks = flags.includeAllNetworks
+      protectOnFailure = flags.protectOnFailure
+    }
   }
 
   /// Under Strict, what `directSources` says goes Direct, which iOS then drops; nil for another level, a list not known

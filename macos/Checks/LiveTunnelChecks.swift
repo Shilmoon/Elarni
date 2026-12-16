@@ -1180,24 +1180,17 @@ struct LiveTunnelChecks {
   }
 
   static func compiledConfig(outbound: [String: Any], socksPort: UInt16) throws -> [String: Any] {
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1, "operation": "compileOutbound", "payload": [
-        "outbound": outbound, "socksPort": Int(socksPort),
-        "routes": ["rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"],
-        // The packet bridge is this core's SOCKS client, as in the provider.
-        "runtime": ["udpSocketFlows": true],
-      ],
-    ])
-    guard let handle = elarni_handle_new() else { throw Failure(message: "domain handle") }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes {
-      elarni_request(handle, $0.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+    let reply = try DomainBridge.request("compileOutbound", payload: [
+      "outbound": outbound, "socksPort": Int(socksPort),
+      "routes": ["rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"],
+      // The packet bridge is this core's SOCKS client, as in the provider.
+      "runtime": ["udpSocketFlows": true],
+    ], checkABI: false)
+    try require(reply.status == ELARNI_STATUS_OK, "VLESS config compilation")
+    guard let response = reply.jsonObject(),
+          let configText = response["configUtf8"] as? String else {
+      throw Failure(message: "VLESS config compilation response")
     }
-    defer { elarni_buffer_free(output) }
-    try require(status == ELARNI_STATUS_OK && output.data != nil, "VLESS config compilation")
-    let response = try JSONSerialization.jsonObject(with: Data(bytes: output.data!, count: output.len)) as! [String: Any]
-    let configText = response["configUtf8"] as! String
     return try JSONSerialization.jsonObject(with: Data(configText.utf8)) as! [String: Any]
   }
 

@@ -1,12 +1,18 @@
 package share
 
 import (
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
+
+//go:embed testdata/compose_server_cases.json
+var composeServerContractFixture []byte
 
 const composeTestID = "00000000-0000-4000-8000-000000000001"
 
@@ -178,6 +184,89 @@ func TestComposeServerAnswersWhatAnImportReadsAsTheCheckedServer(t *testing.T) {
 		imported, importErr := ImportClientProfiles(got.Text)
 		if err != nil || input.Kind != ClientInputLink || input.Text != got.Text || importErr != nil || len(imported.Profiles) != 1 {
 			t.Errorf("%q: %+v reads as %+v (%v), imports %+v (%v)", text, got, input, err, imported, importErr)
+		}
+	}
+}
+
+func TestComposeServerContractFixture(t *testing.T) {
+	var fixture struct {
+		SchemaVersion      int      `json:"schemaVersion"`
+		ShadowsocksMethods []string `json:"shadowsocksMethods"`
+		FieldIDs           []string `json:"fieldIds"`
+		RejectionFields    []string `json:"rejectionFields"`
+		Cases              []struct {
+			Name      string          `json:"name"`
+			Fields    json.RawMessage `json:"fields"`
+			Text      *string         `json:"text"`
+			WantText  string          `json:"wantText"`
+			WantField string          `json:"wantField"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(composeServerContractFixture, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.SchemaVersion != 1 {
+		t.Fatalf("schemaVersion = %d, want 1", fixture.SchemaVersion)
+	}
+	if !slices.Equal(ShadowsocksMethods, fixture.ShadowsocksMethods) {
+		t.Fatalf("ShadowsocksMethods = %q, want %q", ShadowsocksMethods, fixture.ShadowsocksMethods)
+	}
+	typ := reflect.TypeOf(ServerFields{})
+	gotFieldIDs := make([]string, typ.NumField())
+	for i := range typ.NumField() {
+		gotFieldIDs[i], _, _ = strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+	}
+	if !slices.Equal(gotFieldIDs, fixture.FieldIDs) {
+		t.Fatalf("ServerFields json tags = %q, want %q", gotFieldIDs, fixture.FieldIDs)
+	}
+	seenRejections := map[string]bool{}
+	for _, tc := range fixture.Cases {
+		if tc.WantField != "" {
+			seenRejections[tc.WantField] = true
+		}
+		t.Run(tc.Name, func(t *testing.T) {
+			hasFields := len(tc.Fields) > 0 && string(tc.Fields) != "null"
+			if hasFields == (tc.Text != nil) {
+				t.Fatalf("case must set exactly one of fields or text")
+			}
+			var fields *ServerFields
+			var text string
+			if hasFields {
+				var raw map[string]any
+				var parsed ServerFields
+				if err := json.Unmarshal(tc.Fields, &raw); err != nil {
+					t.Fatal(err)
+				}
+				for key := range raw {
+					if !slices.Contains(fixture.FieldIDs, key) {
+						t.Errorf("unknown field key %q", key)
+					}
+				}
+				if err := json.Unmarshal(tc.Fields, &parsed); err != nil {
+					t.Fatal(err)
+				}
+				fields = &parsed
+			} else {
+				text = *tc.Text
+			}
+			got := ComposeServer(fields, text)
+			if tc.WantField == "" {
+				if tc.WantText == "" || got.Field != "" || got.Text != tc.WantText {
+					t.Fatalf("got %+v, want text %q", got, tc.WantText)
+				}
+				return
+			}
+			if !slices.Contains(fixture.RejectionFields, tc.WantField) {
+				t.Fatalf("wantField %q missing from rejectionFields", tc.WantField)
+			}
+			if got.Text != "" || got.Field != tc.WantField {
+				t.Fatalf("got %+v, want field %q", got, tc.WantField)
+			}
+		})
+	}
+	for _, field := range fixture.RejectionFields {
+		if !seenRejections[field] {
+			t.Errorf("rejectionFields entry %q has no rejection case", field)
 		}
 	}
 }

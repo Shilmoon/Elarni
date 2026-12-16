@@ -136,23 +136,169 @@ final class ElarniTests: XCTestCase {
     XCTAssertEqual(IOSQuotaPresentation.expireSeconds(stored), 0)
   }
 
-  // An ordinary successful ping cannot expose a reply from another socket or
-  // an unrelated sequence being misreported as this probe's round-trip time.
+  private final class StallingProbeFramer: NWProtocolFramerImplementation {
+    static let definition = NWProtocolFramer.Definition(implementation: StallingProbeFramer.self)
+    static var label: String { "ElarniIOSStallingProbeFramer" }
+    required init(framer: NWProtocolFramer.Instance) {}
+    func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult { .willMarkReady }
+    func handleInput(framer: NWProtocolFramer.Instance) -> Int { 0 }
+    func handleOutput(framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int, isComplete: Bool) {}
+    func wakeup(framer: NWProtocolFramer.Instance) {}
+    func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
+    func cleanup(framer: NWProtocolFramer.Instance) {}
+  }
+
   func testICMPReplyCorrelationAndOddChecksum() {
+    func ipv4Reply(ihl: UInt8 = 5, version: UInt8 = 4, proto: UInt8 = UInt8(IPPROTO_ICMP), type: UInt8 = 0, code: UInt8 = 0,
+                   id: UInt16 = 0x1234, seq: UInt16 = 7, payload: [UInt8] = [1, 2, 3], badSum: Bool = false, trailing: [UInt8] = []) -> [UInt8] {
+      var ip = [UInt8](repeating: 0, count: Int(ihl) * 4); ip[0] = (version << 4) | (ihl & 0x0f); ip[9] = proto
+      var icmp: [UInt8] = [type, code, 0, 0, UInt8(id >> 8), UInt8(id & 0xff), UInt8(seq >> 8), UInt8(seq & 0xff)] + payload + trailing
+      let sum = DarwinNetworkProbe.checksum(icmp); icmp[2] = UInt8(sum >> 8); icmp[3] = UInt8(sum & 0xff)
+      if badSum { icmp[2] ^= 0xff }
+      return ip + icmp
+    }
     let reply: [UInt8] = [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3]
-    XCTAssertTrue(IOSICMP.matches(reply, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
-    XCTAssertFalse(IOSICMP.matches(reply, family: AF_INET6, identifier: 0x1235, sequence: 7, payload: [1, 2, 3]))
-    XCTAssertFalse(IOSICMP.matches(reply, family: AF_INET6, identifier: 0x1234, sequence: 8, payload: [1, 2, 3]))
-    XCTAssertFalse(IOSICMP.matches(reply, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 4]))
-    XCTAssertFalse(IOSICMP.matches([0x45, 0], family: AF_INET, identifier: 0x1234, sequence: 7, payload: []))
-    XCTAssertEqual(IOSICMP.checksum([0x00, 0x01, 0xf2, 0x03, 0xf4]), 0x19fa)
+    XCTAssertTrue(DarwinNetworkProbe.matches(reply, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
+    for bad in [[128, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3], [129, 1, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3],
+                [129, 0, 0, 0, 0x12, 0x35, 0, 7, 1, 2, 3], [129, 0, 0, 0, 0x12, 0x34, 0, 8, 1, 2, 3],
+                [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 4], reply + [0], Array(reply.dropLast())] as [[UInt8]] {
+      XCTAssertFalse(DarwinNetworkProbe.matches(bad, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
+    }
+    XCTAssertTrue(DarwinNetworkProbe.matches(ipv4Reply(), family: AF_INET, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
+    XCTAssertTrue(DarwinNetworkProbe.matches(ipv4Reply(ihl: 6), family: AF_INET, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
+    for bad in [ipv4Reply(type: 8), ipv4Reply(code: 1), ipv4Reply(id: 0x1235), ipv4Reply(seq: 8), ipv4Reply(payload: [1, 2, 4]),
+                ipv4Reply(badSum: true), ipv4Reply(trailing: [0]), Array(ipv4Reply().dropLast()), [0x45, 0]] {
+      XCTAssertFalse(DarwinNetworkProbe.matches(bad, family: AF_INET, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
+    }
+    XCTAssertFalse(DarwinNetworkProbe.matches(ipv4Reply(), family: AF_UNSPEC, identifier: 0x1234, sequence: 7, payload: [1, 2, 3]))
+    XCTAssertEqual(DarwinNetworkProbe.checksum([0x00, 0x01, 0xf2, 0x03, 0xf4]), 0x19fa)
+    for payload in [[UInt8]([1, 2, 3, 4]), [UInt8]([1, 2, 3, 4, 5])] {
+      var pkt: [UInt8] = [8, 0, 0, 0, 0x12, 0x34, 0, 7] + payload
+      let sum = DarwinNetworkProbe.checksum(pkt); pkt[2] = UInt8(sum >> 8); pkt[3] = UInt8(sum & 0xff)
+      XCTAssertEqual(DarwinNetworkProbe.checksum(pkt), 0)
+    }
   }
 
   func testNativeICMPLoopbackBothFamilies() async throws {
-    let v4 = try await IOSICMP.measure(host: "127.0.0.1", timeout: 3, preference: "ipv4")
-    let v6 = try await IOSICMP.measure(host: "::1", timeout: 3, preference: "ipv6")
-    XCTAssertGreaterThanOrEqual(v4, 0)
-    XCTAssertGreaterThanOrEqual(v6, 0)
+    let v4 = try await DarwinNetworkProbe.icmp(host: "127.0.0.1", timeout: 3, preference: "ipv4", minimumMilliseconds: 0)
+    let v6 = try await DarwinNetworkProbe.icmp(host: "::1", timeout: 3, preference: "ipv6", minimumMilliseconds: 0)
+    XCTAssertGreaterThanOrEqual(v4, 0); XCTAssertGreaterThanOrEqual(v6, 0)
+
+    var pair: [Int32] = [-1, -1]
+    XCTAssertEqual(socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair), 0)
+    defer { Darwin.close(pair[0]); Darwin.close(pair[1]) }
+    let bogus: [UInt8] = [129, 0, 0, 0, 0x99, 0x99, 0, 7, 1, 2, 3]
+    _ = bogus.withUnsafeBytes { Darwin.send(pair[1], $0.baseAddress, $0.count, 0) }
+    let timeoutStart = ProcessInfo.processInfo.systemUptime
+    do {
+      _ = try await DarwinNetworkProbe.waitICMP(socket: pair[0], family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3], timeout: 0.12)
+      XCTFail("pending ICMP did not time out")
+    } catch DarwinNetworkProbe.Failure.timedOut {
+      XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - timeoutStart, 1.5)
+    }
+
+    let (waitingStream, waitingContinuation) = AsyncStream<Void>.makeStream()
+    let cancelStart = ProcessInfo.processInfo.systemUptime
+    let cancelTask = Task {
+      try await DarwinNetworkProbe.waitICMP(socket: pair[0], family: AF_INET6, identifier: 0x1234, sequence: 7, payload: [1, 2, 3], timeout: 10.0) {
+        waitingContinuation.yield()
+        waitingContinuation.finish()
+      }
+    }
+    for await _ in waitingStream { break }
+    cancelTask.cancel()
+    do {
+      _ = try await cancelTask.value
+      XCTFail("cancelled ICMP did not throw CancellationError")
+    } catch is CancellationError {
+      XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - cancelStart, 1.5)
+    }
+  }
+
+  func testDarwinNetworkProbeTCPFreePortTimeoutAndCancellation() async throws {
+    let port = try DarwinNetworkProbe.freePort()
+    XCTAssertTrue((1...65_535).contains(port))
+    let listener = socket(AF_INET, SOCK_STREAM, 0); XCTAssertGreaterThanOrEqual(listener, 0); defer { Darwin.close(listener) }
+    var one: Int32 = 1; _ = setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1"); addr.sin_port = UInt16(port).bigEndian
+    XCTAssertTrue(withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+    })
+    XCTAssertEqual(listen(listener, 8), 0)
+    let ms = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [])
+    XCTAssertGreaterThanOrEqual(ms, 0)
+    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: 0, timeout: 1, preference: "ipv4"); XCTFail("port 0") }
+    catch DarwinNetworkProbe.Failure.invalidPort {}
+    let closedPort = try DarwinNetworkProbe.freePort()
+    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4"); XCTFail("closed port") }
+    catch DarwinNetworkProbe.Failure.unavailable {}
+    func stalledConn() -> NWConnection {
+      let params = NWParameters.tcp
+      params.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: StallingProbeFramer.definition), at: 0)
+      return NWConnection(host: .init("127.0.0.1"), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
+    }
+    do { _ = try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .milliseconds(120)); XCTFail("timeout") }
+    catch DarwinNetworkProbe.Failure.timedOut {}
+    let cancelTask = Task { try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .seconds(10)) }
+    try await Task.sleep(for: .milliseconds(50)); cancelTask.cancel()
+    do { _ = try await cancelTask.value; XCTFail("cancel") } catch is CancellationError {}
+  }
+
+  func testProbeScheduleContractFixture() throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent(); var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/probe_schedule.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(fixtureURL))) as? [String: Any])
+    XCTAssertEqual(root["schemaVersion"] as? Int, 1)
+    var spacingChecked = 0, lanesChecked = 0, budgetChecked = 0, deadlineChecked = 0
+    for testCase in try XCTUnwrap(root["scheduleCases"] as? [[String: Any]]) {
+      let name = testCase["name"] as? String ?? "unnamed"
+      switch testCase["kind"] as? String {
+      case "spacing":
+        spacingChecked += 1; let starts = ProbeStartSpacing()
+        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
+          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0, keys = Set(step["keys"] as? [String] ?? [])
+          if step["op"] as? String == "check" {
+            let earliest = starts.earliestStart(keys)
+            let actual = earliest.isFinite ? max(0, Int(((earliest - now) * 1000.0).rounded())) : 0
+            XCTAssertEqual(actual, (step["expectDelayMs"] as? NSNumber)?.intValue, "\(name) step \(idx)")
+          } else { starts.started(keys, at: now) }
+        }
+      case "lanes":
+        lanesChecked += 1; let starts = ProbeStartSpacing()
+        let items = (testCase["items"] as? [[String: Any]] ?? []).map { (id: $0["id"] as? String ?? "", keys: Set($0["keys"] as? [String] ?? [])) }
+        var lanes = ProbeLanes(items, starts: starts) { $0.keys }
+        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
+          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0
+          switch step["op"] as? String {
+          case "externalStart": starts.started(Set(step["keys"] as? [String] ?? []), at: now)
+          case "next": XCTAssertEqual(lanes.next(at: now)?.item.id, step["expectId"] as? String, "\(name) step \(idx)")
+          case "nextDelay":
+            let actual = lanes.nextStart().map { $0.isFinite ? max(0, Int((($0 - now) * 1000.0).rounded())) : 0 }
+            XCTAssertEqual(actual, (step["expectDelayMs"] as? NSNumber)?.intValue, "\(name) step \(idx)")
+          case "finish": lanes.finish(Set(step["keys"] as? [String] ?? []))
+          default: XCTFail("unexpected op in \(name)")
+          }
+        }
+      case "budget":
+        for e in testCase["cases"] as? [[String: Any]] ?? [] {
+          budgetChecked += 1
+          XCTAssertEqual(AutomationPolicy.probeSeconds(timeout: (e["timeout"] as? NSNumber)?.intValue ?? 0, samples: (e["samples"] as? NSNumber)?.intValue ?? 0), Double((e["expectSeconds"] as? NSNumber)?.intValue ?? 0))
+        }
+      case "deadline":
+        for e in testCase["cases"] as? [[String: Any]] ?? [] {
+          deadlineChecked += 1
+          XCTAssertEqual(AutomationPolicy.probeFits(now: (e["nowSec"] as? NSNumber)?.doubleValue ?? 0, deadline: (e["deadlineSec"] as? NSNumber)?.doubleValue, timeout: (e["timeout"] as? NSNumber)?.intValue ?? 0, samples: (e["samples"] as? NSNumber)?.intValue ?? 0), e["fitsStrict"] as? Bool ?? false)
+        }
+      default: break
+      }
+    }
+    XCTAssertTrue(spacingChecked > 0 && lanesChecked > 0 && budgetChecked > 0 && deadlineChecked > 0)
   }
 
   // Provider labels are not geolocation. Conflicting labels must stay unknown.
@@ -732,7 +878,7 @@ final class ElarniTests: XCTestCase {
       server.start(queue: queue)
     }
     defer { queue.sync { connections.all.forEach { $0.cancel() }; server.cancel() } }
-    let socks = try IOSNetworkProbe.freePort()
+    let socks = try DarwinNetworkProbe.freePort()
     let config: [String: Any] = ["log": ["loglevel": "none"],
       "dns": ["hosts": ["probe.test": "127.0.0.1"]],
       "inbounds": [["listen": "127.0.0.1", "port": socks, "protocol": "socks", "settings": ["auth": "noauth"]]],
@@ -894,7 +1040,7 @@ final class ElarniTests: XCTestCase {
     try fixtureGeosite(category: "CATEGORY-ADS-ALL", count: 68_960).write(to: directory.appendingPathComponent("geosite.dat"))
     let tls = try fixtureCertificate()
     let id = "00000000-0000-4000-8000-000000000001"
-    let server = try IOSNetworkProbe.freePort(), client = try IOSNetworkProbe.freePort()
+    let server = try DarwinNetworkProbe.freePort(), client = try DarwinNetworkProbe.freePort()
     // Stream-up keeps every upload's request body, and so its buffer, open.
     let xhttp: [String: Any] = ["path": "/memory", "mode": "stream-up"]
     let config: [String: Any] = ["log": ["loglevel": "none"], "env": ["xray.location.asset": directory.path],
@@ -991,7 +1137,7 @@ final class ElarniTests: XCTestCase {
     }
     let settings = IOSTunnelSettings()
     let runtimeBase = settings.compilerRuntime
-    let socks = try IOSNetworkProbe.freePort()
+    let socks = try DarwinNetworkProbe.freePort()
     func heap() throws -> (alloc: Int, sys: Int) {
       let metrics = try NativeAPI.invoke("getRuntimeMetrics")
       return (metrics["heapAllocBytes"] as? Int ?? 0, metrics["heapSysBytes"] as? Int ?? 0)
@@ -1164,7 +1310,7 @@ final class ElarniTests: XCTestCase {
     defer { queue.sync { connections.all.forEach { $0.cancel() }; server.cancel() } }
     // A local group keeps each server once, so each test server has its own port.
     var upstreams = Set<Int>()
-    while upstreams.count < 26 { upstreams.insert(try IOSNetworkProbe.freePort()) }
+    while upstreams.count < 26 { upstreams.insert(try DarwinNetworkProbe.freePort()) }
     _ = try NativeAPI.invoke("runXrayFromJson", ["configJSON": try prettyJSON([
       "log": ["loglevel": "none"],
       "inbounds": upstreams.map { ["listen": "127.0.0.1", "port": $0, "protocol": "socks", "settings": ["auth": "noauth"]] as [String: Any] },
@@ -4032,6 +4178,179 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(settings.includeAllNetworks); XCTAssertEqual(settings.protectOnFailure, true)
     settings.killSwitch = .off
     XCTAssertFalse(settings.includeAllNetworks); XCTAssertNil(settings.protectOnFailure)
+  }
+
+  func testProtectionAndWifiContractFixture() async throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    let root = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(fixtureURL))) as? [String: Any]
+    )
+    XCTAssertEqual(root["schemaVersion"] as? Int, 1)
+
+    func parseLevel(_ value: Any?) throws -> AppleKillSwitchLevel {
+      try XCTUnwrap(AppleKillSwitchLevel(rawValue: try XCTUnwrap(value as? String)))
+    }
+    func optionalBool(_ value: Any?) -> Bool? {
+      if value == nil || value is NSNull { return nil }
+      return value as? Bool
+    }
+    func expectedRule(_ raw: [String: Any]) throws -> NEOnDemandRule {
+      let action = try XCTUnwrap(raw["action"] as? String)
+      let rule: NEOnDemandRule = action == "connect" ? NEOnDemandRuleConnect() : NEOnDemandRuleIgnore()
+      rule.interfaceTypeMatch = (raw["interfaceType"] as? String) == "wifi" ? .wiFi : .any
+      if let ssids = raw["ssidMatch"] as? [String] { rule.ssidMatch = ssids }
+      return rule
+    }
+    func evaluate(_ rules: [NEOnDemandRule], onWiFi: Bool, ssid: String?) -> NEOnDemandRuleAction {
+      for rule in rules {
+        let interfaceOK: Bool
+        switch rule.interfaceTypeMatch {
+        case .any: interfaceOK = true
+        case .wiFi: interfaceOK = onWiFi
+        default: interfaceOK = false
+        }
+        guard interfaceOK else { continue }
+        if let allowed = rule.ssidMatch {
+          guard onWiFi, let ssid, allowed.contains(ssid) else { continue }
+        }
+        return rule.action
+      }
+      return .ignore
+    }
+
+    var killSwitchChecked = 0
+    for testCase in try XCTUnwrap(root["killSwitchCases"] as? [[String: Any]]) {
+      killSwitchChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let kind = testCase["kind"] as? String ?? ""
+      let expect = try XCTUnwrap(testCase["expect"] as? [String: Any])
+      let expectedLevel = try parseLevel(expect["level"])
+      let expectedRetains = expect["retainsProtection"] as? Bool == true
+      switch kind {
+      case "derive":
+        let includeAll = testCase["includeAllNetworks"] as? Bool == true
+        let protect = optionalBool(testCase["protectOnFailure"])
+        XCTAssertEqual(AppleKillSwitchLevel.level(includeAllNetworks: includeAll, protectOnFailure: protect), expectedLevel, name)
+        XCTAssertEqual(AppleKillSwitchLevel.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect), expectedRetains, name)
+        var settings = IOSTunnelSettings()
+        settings.includeAllNetworks = includeAll
+        settings.protectOnFailure = protect
+        XCTAssertEqual(settings.killSwitch, expectedLevel, name)
+        XCTAssertEqual(settings.retainsProtection, expectedRetains, name)
+      case "transition":
+        let initial = try XCTUnwrap(testCase["initial"] as? [String: Any])
+        var settings = IOSTunnelSettings()
+        settings.includeAllNetworks = initial["includeAllNetworks"] as? Bool == true
+        settings.protectOnFailure = optionalBool(initial["protectOnFailure"])
+        for rawStep in testCase["steps"] as? [String] ?? [] {
+          settings.killSwitch = try parseLevel(rawStep)
+        }
+        XCTAssertEqual(settings.killSwitch, expectedLevel, name)
+        XCTAssertEqual(settings.includeAllNetworks, expect["includeAllNetworks"] as? Bool == true, name)
+        XCTAssertEqual(settings.protectOnFailure, optionalBool(expect["protectOnFailure"]), name)
+        XCTAssertEqual(settings.retainsProtection, expectedRetains, name)
+      case "versionDowngrade":
+        var settings = IOSTunnelSettings()
+        settings.killSwitch = try parseLevel(testCase["chosenLevel"])
+        var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
+        encoded.removeValue(forKey: "protectOnFailure")
+        let downgraded = try JSONDecoder().decode(IOSTunnelSettings.self, from: JSONSerialization.data(withJSONObject: encoded))
+        XCTAssertEqual(downgraded.killSwitch, expectedLevel, name)
+        XCTAssertEqual(downgraded.includeAllNetworks, expect["includeAllNetworks"] as? Bool == true, name)
+        XCTAssertNil(downgraded.protectOnFailure, name)
+        XCTAssertEqual(downgraded.retainsProtection, expectedRetains, name)
+      default:
+        XCTFail("unexpected killSwitchCases kind: \(kind)")
+      }
+    }
+
+    var onDemandChecked = 0
+    for testCase in try XCTUnwrap(root["onDemandCases"] as? [[String: Any]]) {
+      onDemandChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let input = try XCTUnwrap(testCase["input"] as? [String: Any])
+      let expect = try XCTUnwrap(testCase["expect"] as? [String: Any])
+      var settings = IOSTunnelSettings()
+      settings.includeAllNetworks = input["includeAllNetworks"] as? Bool == true
+      settings.protectOnFailure = optionalBool(input["protectOnFailure"])
+      settings.enforceRoutes = input["enforceRoutes"] as? Bool == true
+      settings.disconnectOnSleep = input["disconnectOnSleep"] as? Bool == true
+      settings.onDemandEnabled = input["onDemandEnabled"] as? Bool == true
+      settings.connectOnUntrustedWiFi = input["connectOnUntrustedWiFi"] as? Bool == true
+      settings.trustedWiFiNetworks = input["trustedWiFiNetworks"] as? [String] ?? []
+
+      let armed = AppleProtectionPolicy.isUntrustedWiFiArmed(
+        connectOnUntrustedWiFi: settings.connectOnUntrustedWiFi == true,
+        coordinatorArmed: input["coordinatorArmed"] as? Bool == true,
+        intentConnected: input["intentConnected"] as? Bool == true,
+        recoveryEnabled: input["recoveryEnabled"] as? Bool == true
+      )
+      XCTAssertEqual(armed, expect["untrustedWiFiArmed"] as? Bool == true, name)
+      XCTAssertEqual(settings.killSwitch, try parseLevel(expect["level"]), name)
+      XCTAssertEqual(settings.retainsProtection, expect["retainsProtection"] as? Bool == true, name)
+
+      let vpn = IOSVPNController()
+      let tunnel = FixtureTunnel(plan: Data("{}".utf8))
+      (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks =
+        input["installedIncludeAllNetworks"] as? Bool == true
+      vpn.manager = tunnel
+      XCTAssertEqual(
+        vpn.allowsAutomaticProviderRestart(settings: settings),
+        expect["allowsAutomaticProviderRestart"] as? Bool == true,
+        name
+      )
+      vpn.untrustedWiFiArmed = { armed }
+      try await vpn.persist(Data("{}".utf8), settings: settings, allowOnDemand: input["allowOnDemand"] as? Bool == true)
+      let expectedRules = try (expect["rules"] as? [[String: Any]] ?? []).map(expectedRule)
+      XCTAssertEqual(tunnel.isOnDemandEnabled, expect["onDemandEnabled"] as? Bool == true, name)
+      XCTAssertTrue(TunnelCommandCoordinator.sameRules(tunnel.onDemandRules ?? [], expectedRules), name)
+      let installed = try XCTUnwrap(tunnel.protocolConfiguration as? NETunnelProviderProtocol)
+      let expectedProto = try XCTUnwrap(expect["protocol"] as? [String: Any])
+      XCTAssertEqual(installed.includeAllNetworks, expectedProto["includeAllNetworks"] as? Bool == true, name)
+      XCTAssertEqual(installed.enforceRoutes, expectedProto["enforceRoutes"] as? Bool == true, name)
+      XCTAssertEqual(installed.disconnectOnSleep, expectedProto["disconnectOnSleep"] as? Bool == true, name)
+    }
+
+    var wifiTrustChecked = 0
+    for testCase in try XCTUnwrap(root["wifiTrustCases"] as? [[String: Any]]) {
+      wifiTrustChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let trusted = testCase["trusted"] as? [String] ?? []
+      let onWiFi = testCase["onWiFi"] as? Bool == true
+      let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
+      let expectConnect = testCase["expectConnect"] as? Bool == true
+      if onWiFi {
+        XCTAssertEqual(AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted), expectConnect, name)
+      }
+      let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
+      XCTAssertEqual(evaluate(rules, onWiFi: onWiFi, ssid: ssid) == .connect, expectConnect, name)
+    }
+
+    // Exercise manual Stop + relaunch persistence through TunnelCommandCoordinator + AppleProtectionPolicy.
+    let suite = "com.elarni.ios.protection-wifi.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    TunnelCommandCoordinator(defaults: defaults).armUntrustedWiFi()
+    let relaunchedArmed = TunnelCommandCoordinator(defaults: defaults)
+    XCTAssertTrue(AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedArmed.untrustedWiFiArmed,
+      intentConnected: relaunchedArmed.intent == .connected, recoveryEnabled: false
+    ))
+    try relaunchedArmed.persist(.disconnected)
+    let relaunchedStopped = TunnelCommandCoordinator(defaults: defaults)
+    XCTAssertFalse(AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedStopped.untrustedWiFiArmed,
+      intentConnected: relaunchedStopped.intent == .connected, recoveryEnabled: false
+    ))
+    XCTAssertGreaterThanOrEqual(killSwitchChecked, 15)
+    XCTAssertGreaterThanOrEqual(onDemandChecked, 15)
+    XCTAssertGreaterThanOrEqual(wifiTrustChecked, 10)
   }
 
   // The editor treats both fields as one choice: a draft back on its saved level is not dirty (nil and false alike),

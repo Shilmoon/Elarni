@@ -227,12 +227,14 @@ extension TunnelMethodChannel {
       }
       let endpoint = try Self.outboundEndpoint(outbound, requireTCP: true)
       try await spaceProbe(nodeID, outbound: outbound)
-      delay = try await Self.measureTCP(
-        host: endpoint.host,
-        port: endpoint.port,
-        timeout: timeout,
-        preferredIP: endpointPreference
-      )
+      do {
+        // Direct means outside the VPN, as on Windows and Linux: a tunnel's interface type is .other.
+        delay = try await DarwinNetworkProbe.tcp(
+          host: endpoint.host, port: endpoint.port, timeout: timeout,
+          preference: endpointPreference, prohibitedInterfaceTypes: [.other]
+        )
+      } catch is CancellationError { throw CancellationError() }
+      catch { throw RunnerTunnelError.pingFailure }
     default:
       guard !trace else { throw RunnerTunnelError.pingFailure }
       let endpoint = try Self.outboundEndpoint(outbound)
@@ -272,60 +274,6 @@ extension TunnelMethodChannel {
     }
     return (host, UInt16(port))
   }
-  nonisolated private static func measureTCP(
-    host: String,
-    port: UInt16,
-    timeout: Int,
-    preferredIP: String
-  ) async throws -> Int {
-    guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
-      throw RunnerTunnelError.pingFailure
-    }
-    let queue = DispatchQueue(label: "com.elarni.tcp-ping")
-    let parameters = NWParameters.tcp
-    // Direct means outside the VPN, as on Windows and Linux: the tunnel's own stack would
-    // complete the handshake for any address. A tunnel's interface type is .other.
-    parameters.prohibitedInterfaceTypes = [.other]
-    if preferredIP == "ipv4" {
-      (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
-    }
-    if preferredIP == "ipv6" {
-      (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v6
-    }
-    let started = DispatchTime.now().uptimeNanoseconds
-    let connection = NWConnection(
-      host: NWEndpoint.Host(host),
-      port: endpointPort,
-      using: parameters
-    )
-    return try await withTaskCancellationHandler {
-      try Task.checkCancellation()
-      return try await withCheckedThrowingContinuation { continuation in
-        var finished = false
-        let finish: (Result<Int, Error>) -> Void = { result in
-          guard !finished else { return }
-          finished = true
-          connection.cancel()
-          continuation.resume(with: result)
-        }
-        queue.asyncAfter(deadline: .now() + .seconds(timeout)) {
-          finish(.failure(RunnerTunnelError.pingFailure))
-        }
-        connection.stateUpdateHandler = { state in
-          switch state {
-          case .ready:
-            let elapsed = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-            finish(.success(Int(elapsed)))
-          case .failed, .cancelled:
-            finish(.failure(RunnerTunnelError.pingFailure))
-          default:
-            break
-          }
-        }
-        connection.start(queue: queue)
-      }
-    } onCancel: { connection.cancel() }
-  }
   @MainActor
   private func measureICMP(host: String, timeout: Int, preferredIP: String) async throws -> Int {
     let selected = try await loadManager()
@@ -355,146 +303,40 @@ extension TunnelMethodChannel {
     }
     if reconnect { try await stopForRestart(selected) }
     do {
-      let delay = try await Task.detached {
-        try Self.runICMPProbe(host: host, timeout: timeout, preferredIP: preferredIP)
-      }.value
+      let delay = try await DarwinNetworkProbe.icmp(host: host, timeout: timeout, preference: preferredIP, minimumMilliseconds: 1)
       try Task.checkCancellation()
-      if reconnect {
-        try await connect(automatic: true)
-        try await waitForConnected()
-      }
+      if reconnect { try await connect(automatic: true); try await waitForConnected() }
       return delay
-    } catch {
+    } catch is CancellationError { throw CancellationError() }
+    catch {
       try Task.checkCancellation()
       guard reconnect else { throw RunnerTunnelError.pingFailure }
-      do {
-        try await connect(automatic: true)
-        try await waitForConnected()
-      } catch {
-        try Task.checkCancellation()
-        throw RunnerTunnelError.icmpRestoreFailed
-      }
+      do { try await connect(automatic: true); try await waitForConnected() }
+      catch { try Task.checkCancellation(); throw RunnerTunnelError.icmpRestoreFailed }
       throw RunnerTunnelError.icmpFailedRestored
     }
   }
 #if ELARNI_CONTROL_CHECKS
-  nonisolated static func checkICMPProbe(host: String, timeout: Int, preferredIP: String) throws -> Int {
-    try runICMPProbe(host: host, timeout: timeout, preferredIP: preferredIP)
+  nonisolated static func checkICMPProbe(host: String, timeout: Int, preferredIP: String) async throws -> Int {
+    do { return try await DarwinNetworkProbe.icmp(host: host, timeout: timeout, preference: preferredIP, minimumMilliseconds: 1) }
+    catch is CancellationError { throw CancellationError() }
+    catch { throw RunnerTunnelError.pingFailure }
   }
-  nonisolated static func checkICMPFallback() throws -> Int {
-    var hints = addrinfo()
-    hints.ai_family = AF_INET6
-    hints.ai_socktype = SOCK_DGRAM
+  nonisolated static func checkICMPFallback() async throws -> Int {
+    var hints = addrinfo(); hints.ai_family = AF_INET6; hints.ai_socktype = SOCK_DGRAM
     var resolved: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo("::1", nil, &hints, &resolved) == 0, let resolved else {
-      throw RunnerTunnelError.pingFailure
-    }
+    guard getaddrinfo("::1", nil, &hints, &resolved) == 0, let resolved else { throw RunnerTunnelError.pingFailure }
     defer { freeaddrinfo(resolved) }
     var invalid = resolved.pointee
     invalid.ai_addrlen = 0 // Deterministic socket failure; no external endpoint.
-    return try runICMPProbe(addresses: [invalid, resolved.pointee], timeout: 1)
+    do { return try await DarwinNetworkProbe.icmp(addresses: [invalid, resolved.pointee], timeout: 1, minimumMilliseconds: 1) }
+    catch is CancellationError { throw CancellationError() }
+    catch { throw RunnerTunnelError.pingFailure }
   }
 #endif
-  nonisolated private static func runICMPProbe(host: String, timeout: Int, preferredIP: String) throws -> Int {
-    var hints = addrinfo()
-    hints.ai_family = preferredIP == "ipv6" ? AF_INET6 : preferredIP == "ipv4" ? AF_INET : AF_UNSPEC
-    hints.ai_socktype = SOCK_DGRAM
-    hints.ai_protocol = 0
-    var resolved: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(host, nil, &hints, &resolved) == 0, let resolved else {
-      throw RunnerTunnelError.pingFailure
-    }
-    defer { freeaddrinfo(resolved) }
-    var addresses: [addrinfo] = []
-    var cursor: UnsafeMutablePointer<addrinfo>? = resolved
-    while let address = cursor {
-      if address.pointee.ai_family == AF_INET || address.pointee.ai_family == AF_INET6 {
-        addresses.append(address.pointee)
-      }
-      cursor = address.pointee.ai_next
-    }
-    return try runICMPProbe(addresses: addresses, timeout: timeout)
-  }
-  nonisolated private static func runICMPProbe(addresses: [addrinfo], timeout: Int) throws -> Int {
-    let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(1, timeout)) * 1_000_000_000
-    for (index, address) in addresses.enumerated() {
-      let now = DispatchTime.now().uptimeNanoseconds
-      guard now < deadline else { break }
-      // Reserve time for other resolved addresses instead of allowing an
-      // unreachable first family to consume the entire probe budget.
-      let budget = max(1, Int((deadline - now) / 1_000_000) / (addresses.count - index))
-      if let delay = try? runICMPProbe(address: address, timeoutMilliseconds: budget) { return delay }
-    }
-    throw RunnerTunnelError.pingFailure
-  }
-  nonisolated private static func runICMPProbe(address: addrinfo, timeoutMilliseconds: Int) throws -> Int {
-    let family = address.ai_family
-    let icmpProtocol = family == AF_INET6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP
-    let descriptor = socket(family, SOCK_DGRAM, icmpProtocol)
-    guard descriptor >= 0 else { throw RunnerTunnelError.pingFailure }
-    defer { Darwin.close(descriptor) }
-    guard Darwin.connect(
-      descriptor,
-      address.ai_addr,
-      address.ai_addrlen
-    ) == 0 else { throw RunnerTunnelError.pingFailure }
-    var receiveTimeout = timeval(tv_sec: timeoutMilliseconds / 1000,
-      tv_usec: Int32((timeoutMilliseconds % 1000) * 1000))
-    guard setsockopt(
-      descriptor,
-      SOL_SOCKET,
-      SO_RCVTIMEO,
-      &receiveTimeout,
-      socklen_t(MemoryLayout<timeval>.size)
-    ) == 0 else { throw RunnerTunnelError.pingFailure }
-
-    var packet = [UInt8](repeating: 0, count: 16)
-    packet[0] = family == AF_INET6 ? 128 : 8
-    let identifier = UInt16(truncatingIfNeeded: getpid()).bigEndian
-    withUnsafeBytes(of: identifier) { packet.replaceSubrange(4..<6, with: $0) }
-    packet[7] = 1
-    if family == AF_INET {
-      let checksum = icmpChecksum(packet).bigEndian
-      withUnsafeBytes(of: checksum) { packet.replaceSubrange(2..<4, with: $0) }
-    }
-    let started = DispatchTime.now().uptimeNanoseconds
-    let sent = packet.withUnsafeBytes {
-      Darwin.send(descriptor, $0.baseAddress, $0.count, 0)
-    }
-    guard sent == packet.count else { throw RunnerTunnelError.pingFailure }
-    var response = [UInt8](repeating: 0, count: 256)
-    let received = response.withUnsafeMutableBytes {
-      Darwin.recv(descriptor, $0.baseAddress, $0.count, 0)
-    }
-    guard received > 0 else { throw RunnerTunnelError.pingFailure }
-    let elapsed = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
-    return max(1, Int(elapsed))
-  }
-  nonisolated private static func icmpChecksum(_ bytes: [UInt8]) -> UInt16 {
-    var sum: UInt32 = 0
-    for index in stride(from: 0, to: bytes.count, by: 2) {
-      sum += UInt32(bytes[index]) << 8 | UInt32(bytes[index + 1])
-    }
-    while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16) }
-    return ~UInt16(sum)
-  }
   nonisolated static func freePort() throws -> Int {
-    let fd = socket(AF_INET, SOCK_STREAM, 0)
-    guard fd >= 0 else { throw RunnerTunnelError.pingFailure }
-    defer { Darwin.close(fd) }
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_addr.s_addr = inet_addr("127.0.0.1")
-    var length = socklen_t(address.sin_len)
-    let bound = withUnsafeMutablePointer(to: &address) {
-      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { pointer -> Bool in
-        Darwin.bind(fd, pointer, length) == 0 && getsockname(fd, pointer, &length) == 0
-      }
-    }
-    let port = Int(UInt16(bigEndian: address.sin_port))
-    guard bound, (1...65_535).contains(port) else { throw RunnerTunnelError.pingFailure }
-    return port
+    do { return try DarwinNetworkProbe.freePort() }
+    catch { throw RunnerTunnelError.pingFailure }
   }
   /// The `compileOutbound` or `compileProfile` request for `outbound`; without `packetBackend`, a probe's SOCKS-only config.
   nonisolated static func compilePayload(
@@ -593,22 +435,14 @@ extension TunnelMethodChannel {
 
   /// The config text a compile request gives.
   nonisolated static func compiledConfig(_ operation: String, _ payload: [String: Any]) throws -> String {
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": operation,
-      "payload": payload,
-    ])
-    guard let handle = elarni_handle_new() else { throw RunnerTunnelError.pingFailure }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes {
-      elarni_request(handle, $0.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+    let reply: DomainBridge.RawReply
+    do {
+      reply = try DomainBridge.request(operation, payload: payload, checkABI: false)
+    } catch {
+      throw RunnerTunnelError.pingFailure
     }
-    defer { elarni_buffer_free(output) }
-    guard status == ELARNI_STATUS_OK, let bytes = output.data,
-          let object = try JSONSerialization.jsonObject(
-            with: Data(bytes: bytes, count: output.len)
-          ) as? [String: Any],
+    guard reply.status == ELARNI_STATUS_OK,
+          let object = reply.jsonObject(),
           let config = object["configUtf8"] as? String else { throw RunnerTunnelError.pingFailure }
     return config
   }

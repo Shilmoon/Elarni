@@ -12510,7 +12510,7 @@ else:
         await backend.control.connect();
         var routes = await backend.control.routingProfiles();
         final routeID = routes.profiles.single.id;
-        expect(routes.profiles.single.source, 'provider');
+        expect(routes.profiles.single.source, 'subscription');
         expect(routes.assignments[id], routeID);
         routes = await backend.control.updateRoutingProfile(
           routeID,
@@ -12552,7 +12552,7 @@ else:
         final copy = duplicated.profiles.singleWhere(
           (item) => item.id != routeID,
         );
-        expect(copy.source, 'local');
+        expect(copy.source, 'manual');
         expect(copy.name, 'Provider update copy');
         await backend.control.assignRoutingProfile(id, copy.id);
         final deleted = await backend.control.deleteRoutingProfile(copy.id);

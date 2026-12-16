@@ -700,25 +700,15 @@ final class RoutingStore {
   private var modelDigests: [String: (model: Data, digest: String)] = [:]
 
   nonisolated static func isHexAssetRevision(_ value: String) -> Bool {
-    let bytes = Array(value.utf8)
-    return bytes.count == 64 && bytes.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    AssetRevision.isHex(value)
   }
 
   nonisolated static func isLegacyUUIDAssetRevision(_ value: String) -> Bool {
-    let bytes = Array(value.utf8)
-    guard bytes.count == 36 else { return false }
-    for (index, byte) in bytes.enumerated() {
-      if index == 8 || index == 13 || index == 18 || index == 23 {
-        guard byte == 0x2d else { return false }
-      } else {
-        guard (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66) else { return false }
-      }
-    }
-    return true
+    AssetRevision.isLegacyUUID(value)
   }
 
   nonisolated static func isValidAssetRevision(_ value: String) -> Bool {
-    isHexAssetRevision(value) || isLegacyUUIDAssetRevision(value)
+    AssetRevision.isValid(value)
   }
 
   nonisolated static func normalizeReductionStatus(_ raw: String?) -> String? {
@@ -1518,8 +1508,21 @@ final class RoutingStore {
       .appendingPathComponent(name + ".dat")
   }
 
+  private nonisolated static func canonicalManagedError(
+    from sources: [ManagedSourceState]?
+  ) -> (code: String?, message: String?) {
+    guard let category = (sources ?? []).compactMap(\.schedule.errorCategory).first(where: { !$0.isEmpty }) else {
+      return (nil, nil)
+    }
+    if category == "authorization" {
+      return ("approval_required", "This source needs approval before it can be contacted.")
+    }
+    return ("fetch_failed", "The download failed. Check this device’s network, then retry.")
+  }
+
   private func profileMap(_ profile: RoutingRecord) -> [String: Any] {
     let json = String(data: profile.workingProfile, encoding: .utf8) ?? "{}"
+    let managed = Self.canonicalManagedError(from: profile.managedSources)
     return [
       "id": profile.id,
       "name": profile.name,
@@ -1537,6 +1540,8 @@ final class RoutingStore {
         ["id": state.source.id, "lastSuccessfulFetch": state.lastSuccessfulFetch?.timeIntervalSince1970 ?? NSNull(),
          "error": state.schedule.errorCategory ?? NSNull()] as [String: Any]
       },
+      "managedErrorCode": managed.code ?? NSNull(),
+      "managedError": managed.message ?? NSNull(),
       "geofiles": [("geoip", profile.geoipURL, profile.geoipUpdatedAt),
                    ("geosite", profile.geositeURL, profile.geositeUpdatedAt)].map { name, source, updated in
         func fileBytes(_ file: URL?) -> Int {
@@ -1676,30 +1681,13 @@ enum RoutingDomainDecoder {
 
   /// One request's status with its reply, for a caller that tells its failures apart.
   static func requestStatus(_ operation: String, payload: [String: Any]) throws -> (status: ElarniStatus, response: [String: Any]?) {
-    guard elarni_abi_version() == ELARNI_ABI_VERSION,
-          JSONSerialization.isValidJSONObject(payload) else {
+    let reply: DomainBridge.RawReply
+    do {
+      reply = try DomainBridge.request(operation, payload: payload, checkABI: true)
+    } catch {
       throw RoutingStoreError.invalidImport
     }
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": operation,
-      "payload": payload,
-    ])
-    guard let handle = elarni_handle_new() else { throw RoutingStoreError.invalidImport }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes { bytes in
-      elarni_request(
-        handle,
-        bytes.bindMemory(to: UInt8.self).baseAddress,
-        request.count,
-        &output
-      )
-    }
-    defer { elarni_buffer_free(output) }
-    guard let bytes = output.data else { return (status, nil) }
-    let data = Data(bytes: bytes, count: output.len)
-    return (status, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+    return (reply.status, reply.jsonObject())
   }
 
   static func canonicalImport(_ content: String) -> Data? {

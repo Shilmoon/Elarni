@@ -1247,8 +1247,12 @@ final class IOSAppModel {
   }
   /// Recovery restarts the tunnel itself while connected, so the Wi-Fi rule then waits as On Demand does.
   private var untrustedWiFiArmed: Bool {
-    settings.connectOnUntrustedWiFi == true && commands.untrustedWiFiArmed &&
-      (commands.intent != .connected || !preferences.automation.enabled)
+    AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: settings.connectOnUntrustedWiFi == true,
+      coordinatorArmed: commands.untrustedWiFiArmed,
+      intentConnected: commands.intent == .connected,
+      recoveryEnabled: preferences.automation.enabled
+    )
   }
 
   /// Whether the active tunnel or armed On Demand kill-switch profile currently protects traffic
@@ -1623,9 +1627,12 @@ final class IOSAppModel {
       let waiting = onDemandWaiting
       let previousPlan = vpn.savedPlan
       let willArmUntrustedWiFi = next.connectOnUntrustedWiFi == true && previous.connectOnUntrustedWiFi != true
-      let nextUntrustedWiFiArmed = next.connectOnUntrustedWiFi == true
-        && (commands.untrustedWiFiArmed || willArmUntrustedWiFi)
-        && (commands.intent != .connected || !preferences.automation.enabled)
+      let nextUntrustedWiFiArmed = AppleProtectionPolicy.isUntrustedWiFiArmed(
+        connectOnUntrustedWiFi: next.connectOnUntrustedWiFi == true,
+        coordinatorArmed: commands.untrustedWiFiArmed || willArmUntrustedWiFi,
+        intentConnected: commands.intent == .connected,
+        recoveryEnabled: preferences.automation.enabled
+      )
       let nextOnDemandWaiting = !vpn.active
         && (commands.intent == .connected && vpn.manager?.isOnDemandEnabled == true || nextUntrustedWiFiArmed)
       if policyOnly {
@@ -2176,6 +2183,16 @@ final class IOSAppModel {
     }
   }
 
+  private static func mapProbeError(_ error: Error) -> Error {
+    switch error {
+    case DarwinNetworkProbe.Failure.invalidPort: return IOSAppError.invalidSettings
+    case DarwinNetworkProbe.Failure.timedOut: return IOSAppError.operationTimedOut
+    case DarwinNetworkProbe.Failure.unavailable: return IOSAppError.providerUnavailable
+    case DarwinNetworkProbe.Failure.socketFailed: return IOSAppError.nativeFailure
+    default: return error
+    }
+  }
+
   private func probe(_ node: ServerNode, mode: String, target: AutomationConfiguration.Target? = nil,
                      expectedPlan: Data? = nil, space: Bool = false, validate: (() throws -> Void)? = nil) async throws -> Int {
     try await measure(node, mode: mode, target: target, expectedPlan: expectedPlan, space: space, validate: validate).delay
@@ -2201,8 +2218,10 @@ final class IOSAppModel {
             let number = UInt16(exactly: port) else { throw IOSAppError.invalidSettings }
       let runtime = try settings.runtime(nodePreference: store.ipPreference(nodeID: node.id))
       let preference = config["outbounds"] == nil ? runtime.preferredIP : runtime.profilePreferredIP ?? "automatic"
-      if mode == "icmp" { delay = try await IOSICMP.measure(host: host, timeout: preferences.probeTimeout, preference: preference) }
-      else { delay = try await IOSNetworkProbe.tcp(host: host, port: number, timeout: preferences.probeTimeout, preference: preference) }
+      do {
+        if mode == "icmp" { delay = try await DarwinNetworkProbe.icmp(host: host, timeout: preferences.probeTimeout, preference: preference, minimumMilliseconds: 0) }
+        else { delay = try await DarwinNetworkProbe.tcp(host: host, port: number, timeout: preferences.probeTimeout, preference: preference, prohibitedInterfaceTypes: [], minimumMilliseconds: 0) }
+      } catch { throw Self.mapProbeError(error) }
     } else {
       var payload: [String: Any] = ["url": target?.url ?? preferences.probeURL,
         "expectedStatus": target?.expectedStatus ?? preferences.probeExpectedStatus,
@@ -2282,7 +2301,8 @@ final class IOSAppModel {
       return try outcome.get()
     } else {
       guard !vpn.active else { throw IOSAppError.busy }
-      let port = try IOSNetworkProbe.freePort()
+      let port: Int
+      do { port = try DarwinNetworkProbe.freePort() } catch { throw Self.mapProbeError(error) }
       let context = mode == "activeProxy" ? try store.routing.runtimeProbeConfiguration(subscriptionID: node.subscriptionID) : (routes: nil, assetDirectory: nil)
       var compiled = try compile(config, routes: context.routes, preference: try store.ipPreference(nodeID: node.id), port: port, probe: true)
       if let assets = context.assetDirectory { compiled["env"] = ["xray.location.asset": assets] }
