@@ -231,11 +231,8 @@ struct RoutingDraft {
   func text(_ action: RuleAction, network: Bool) -> String { lines(Self.key(action, network: network)).joined(separator: "\n") }
   mutating func setText(_ action: RuleAction, network: Bool, _ text: String) { write(Self.key(action, network: network), Elarni.lines(text)) }
 
-  /// Adds the preset after the group's own rules, each once.
-  mutating func addRussianSites() { write("DirectSites", lines("DirectSites") + Self.russianSitesPreset) }
-
-  /// Loads the Rust preset and appends it after the group's own rules, throwing if presets cannot be loaded.
-  mutating func applyRussianSites() throws {
+  /// Loads the Rust preset and appends it after the group's own rules, each once, throwing if presets cannot be loaded.
+  mutating func addRussianSites() throws {
     let sites = try RoutingPresets.load().russianSites
     write("DirectSites", lines("DirectSites") + sites)
   }

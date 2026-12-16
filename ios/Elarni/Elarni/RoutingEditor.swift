@@ -295,7 +295,7 @@ struct RoutingEditor: View {
             Button("Edit as text", systemImage: "text.alignleft") { asText = GroupSelection(action: action) }
             if action == .direct {
               Button {
-                model.launch { try draft.applyRussianSites() }
+                model.launch { try draft.addRussianSites() }
               } label: { Text("Russian sites direct"); Text(".ru, .рф, .su and these services' other domains") }
             }
           } label: {

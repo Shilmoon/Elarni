@@ -2437,7 +2437,8 @@ extension _HomeController on _ElarniHomeState {
   }
 
   void _selectSettingsCategory(SettingsCategory category) {
-    // Choosing a category ends a search.
+    // Choosing a category ends a search and supersedes any pending editor open.
+    _routingOpenEpoch++;
     _settingsSearch.clear();
     _set(() => _settingsCategory = category);
     if (category == SettingsCategory.system ||

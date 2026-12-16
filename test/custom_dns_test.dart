@@ -270,4 +270,38 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'switching Settings categories invalidates a pending Custom DNS open',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final gate = Completer<void>();
+      final control = FakeTunnelControl()
+        ..explainHandler = editorDraftOverview
+        ..explainGate = ((op, _) =>
+            op == 'routingPresets' ? gate.future : Future<void>.value())
+        ..routingSnapshot = const RoutingSnapshot(profiles: [], assignments: {});
+      await tester.pumpWidget(ElarniApp(tunnelControl: control));
+      await tester.pumpAndSettle();
+      await openSettings(tester);
+      await selectCategory(tester, SettingsCategory.dns);
+      // Start Custom DNS setup while routingPresets is pending.
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('settings-custom-dns')),
+          matching: find.byType(OutlinedButton),
+        ),
+      );
+      await tester.pump();
+      expect(find.byType(RoutingEditor), findsNothing);
+      // Switch to another Settings category before the preset response arrives.
+      await selectCategory(tester, SettingsCategory.general);
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(RoutingEditor), findsNothing);
+      expect(find.byKey(const Key('settings-custom-dns')), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

@@ -236,4 +236,57 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets(
+    'opening the JSON routing editor invalidates a pending New profile open',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final gate = Completer<void>();
+      final control = FakeTunnelControl()
+        ..explainHandler = editorDraftOverview
+        ..explainGate = ((op, _) =>
+            op == 'routingPresets' ? gate.future : Future<void>.value())
+        ..snapshot = fixtureSubscriptions
+        ..routingSnapshot = RoutingSnapshot(
+          profiles: [
+            RoutingProfile(
+              id: 'existing',
+              name: 'Existing profile',
+              source: 'local',
+              edited: false,
+              enabled: true,
+              geofileStatus: 'ready',
+              json: jsonEncode({
+                'Name': 'Existing profile',
+                'RemoteDNSType': 'DoU',
+                'RemoteDNSIP': '1.1.1.1',
+                'DomesticDNSType': 'DoU',
+                'DomesticDNSIP': '1.1.1.1',
+              }),
+            ),
+          ],
+          assignments: const {'group': 'existing'},
+        );
+      await tester.pumpWidget(ElarniApp(tunnelControl: control));
+      await tester.pumpAndSettle();
+      await openRoutingOverview(tester);
+      // Start New profile while routingPresets is pending.
+      await tester.tap(find.byKey(const Key('routing-new-profile')));
+      await tester.pump();
+      expect(find.byType(RoutingEditor), findsNothing);
+      // Open the JSON routing editor dialog before presets arrive.
+      await tester.tap(find.byKey(const ValueKey('routing-actions:existing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Edit JSON'));
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      // Releasing the earlier preset request must leave the JSON dialog intact with no structured editor behind it.
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.byType(RoutingEditor), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

@@ -3542,22 +3542,22 @@ final class ElarniTests: XCTestCase {
     }
 
     var emptyDraft = RoutingDraft(nil)
-    emptyDraft.addRussianSites()
+    try emptyDraft.addRussianSites()
     XCTAssertEqual(emptyDraft.lines("DirectSites"), RoutingDraft.russianSitesPreset)
 
     var draft = RoutingDraft(nil)
     draft.setText(.direct, network: false, " domain:example.test \n\n domain:vk.com\r\nfull:a.example")
-    draft.addRussianSites()
+    try draft.addRussianSites()
     let expectedApplied = ["domain:example.test", "domain:vk.com", "full:a.example"]
       + RoutingDraft.russianSitesPreset.filter { $0 != "domain:vk.com" }
     XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "user entries must stay first without duplicates")
-    draft.addRussianSites()
+    try draft.addRussianSites()
     XCTAssertEqual(draft.lines("DirectSites"), expectedApplied, "re-applying the preset must be idempotent")
 
     RoutingPresets.setLoaderForTest { throw RoutingPresets.Failure.invalidResponse }
     defer { RoutingPresets.setLoaderForTest(nil) }
     var failingDraft = RoutingDraft(object: ["DirectSites": ["domain:example.test"]])
-    XCTAssertThrowsError(try failingDraft.applyRussianSites()) { error in
+    XCTAssertThrowsError(try failingDraft.addRussianSites()) { error in
       XCTAssertEqual(error as? RoutingPresets.Failure, .invalidResponse)
     }
     XCTAssertEqual(failingDraft.lines("DirectSites"), ["domain:example.test"])

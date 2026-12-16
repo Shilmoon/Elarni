@@ -2273,6 +2273,7 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _editRouting(RoutingProfile profile) async {
+    _routingOpenEpoch++;
     final controller = TextEditingController(text: profile.json);
     String? error;
     await _showEditorDialog<void>(
