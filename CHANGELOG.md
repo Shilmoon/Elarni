@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: switched iOS (`RoutingDraft.swift`, `RoutingEditor.swift`, `RoutingChanges`) to Rust `elarni-domain`'s live `dnsDraft` and `dnsCompose` FFI operations, deleted `ios/Elarni/Elarni/DNSLookups.swift`, updated `DNSEditorContractTests` and `RoutingDraftTests` to run live against `libelarni_domain.a`, and updated `divergences.swift` in `native/elarni-domain/tests/fixtures/dns_editor.json`.
 - For contributors: switched desktop Flutter (`lib/routing_editor.dart`, Windows, Linux, and macOS) to Rust `elarni-domain`'s `dnsDraft` and `dnsCompose` (adding opt-in `previewPatch` and `deduplicateSystem` flags), deleted `lib/routing_dns_lookups.dart` and `_dnsProblem()`, and added live Rust FFI (`scripts/check-windows`) and Rust-pinned replay (`dns_flutter_replay.json`) test coverage.
 - For contributors: implemented pure Rust DNS editor operations (`dnsDraft` and `dnsCompose`) in `native/elarni-domain/src/dns_editor.rs` wired through the v1 FFI envelope, resolving all 15 cross-platform divergences from `dns_editor.json` with a pinned golden FFI fixture (`native/elarni-domain/tests/fixtures/dns_domain_ops.json`).
 - For contributors: added a shared DNS editor contract fixture (`native/elarni-domain/tests/fixtures/dns_editor.json`) replayed across Rust, Dart, Android JVM, and iOS XCTest with explicit cross-platform divergence tracking, and updated `scripts/check-changed` so shared domain fixture edits select Flutter checks locally.

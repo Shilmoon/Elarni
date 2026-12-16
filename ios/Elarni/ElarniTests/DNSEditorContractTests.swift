@@ -1,7 +1,7 @@
 import XCTest
 @testable import Elarni
 
-/// Replays native/elarni-domain/tests/fixtures/dns_editor.json against DNSLookups and RoutingDraft.
+/// Replays native/elarni-domain/tests/fixtures/dns_editor.json LIVE against Rust-backed DNSDomain and RoutingDraft.
 @MainActor
 final class DNSEditorContractTests: XCTestCase {
   private func loadFixture() throws -> [String: Any] {
@@ -33,15 +33,15 @@ final class DNSEditorContractTests: XCTestCase {
     ]
   }
 
-  private func applyHelperEdit(_ draft: inout DNSLookupsDraft, _ edit: [String: Any]) throws {
+  private func applyHelperEdit(_ rows: inout [DNSRow], _ edit: [String: Any]) throws {
     let op = try XCTUnwrap(edit["op"] as? String)
     switch op {
     case "removeRow":
-      draft.rows.remove(at: try XCTUnwrap(edit["index"] as? Int))
+      rows.remove(at: try XCTUnwrap(edit["index"] as? Int))
     case "moveRow":
       let index = try XCTUnwrap(edit["index"] as? Int)
       let step = try XCTUnwrap(edit["step"] as? Int)
-      draft.rows.insert(draft.rows.remove(at: index), at: index + step)
+      rows.insert(rows.remove(at: index), at: index + step)
     default:
       XCTFail("Unsupported helper op: \(op)")
     }
@@ -119,17 +119,35 @@ final class DNSEditorContractTests: XCTestCase {
     let fixture = try loadFixture()
     let checks = try XCTUnwrap(fixture["nameChecks"] as? [[String: Any]])
     XCTAssertFalse(checks.isEmpty)
+    let oneResolver = [DNSRow(id: "r0", type: "DoU", ip: "1.1.1.1")]
     for entry in checks {
       let input = try XCTUnwrap(entry["input"] as? String)
-      let expected = entry["key"] as? String
-      XCTAssertEqual(DNSLookups.nameKey(input), expected, "nameCheck '\(input)'")
+      let expectedRust = entry["rust"] as? String
+      let response = try DNSDomain.compose(original: [:], rows: oneResolver, system: [input])
+      if let expectedRust {
+        XCTAssertTrue(response.ok, "nameCheck '\(input)' rejected unexpectedly: \(response.issues)")
+        let dedup = try DNSDomain.compose(
+          original: [:],
+          rows: oneResolver,
+          system: [input, expectedRust],
+          deduplicateSystem: true
+        )
+        XCTAssertTrue(dedup.ok, "nameCheck dedup '\(input)' vs '\(expectedRust)' failed: \(dedup.issues)")
+        XCTAssertEqual(dedup.normalizedSystem, [input.trimmingCharacters(in: .whitespacesAndNewlines)],
+                       "nameCheck '\(input)' did not canonicalize to '\(expectedRust)'")
+      } else {
+        XCTAssertFalse(response.ok, "nameCheck '\(input)' accepted unexpectedly")
+        XCTAssertTrue(response.issues.contains(where: { $0.code == "invalidSystemName" }),
+                      "nameCheck '\(input)' expected invalidSystemName, got \(response.issues)")
+      }
     }
   }
 
-  func testEditorCasesReplayAgainstDNSLookupsAndRoutingDraft() throws {
+  func testEditorCasesReplayAgainstDNSDomainAndRoutingDraft() throws {
     let fixture = try loadFixture()
     let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
     XCTAssertFalse(cases.isEmpty)
+    let dnsTabIssues: Set<String> = ["noGeneral", "emptySystem", "invalidSystemName", "duplicateSystemName", "unsupportedVersion"]
     for entry in cases {
       let name = try XCTUnwrap(entry["name"] as? String)
       let mode = try XCTUnwrap(entry["mode"] as? String)
@@ -146,17 +164,36 @@ final class DNSEditorContractTests: XCTestCase {
       let ok = try XCTUnwrap(expectedOutcome["ok"] as? Bool)
 
       if mode == "helper" {
-        var working = initial
-        var draft = DNSLookups.read(working)
-        for edit in edits { try applyHelperEdit(&draft, edit) }
+        let draftResp = try DNSDomain.draft(profile: initial)
+        var rows = draftResp.rows
+        for edit in edits { try applyHelperEdit(&rows, edit) }
+        let composed = try DNSDomain.compose(
+          original: initial,
+          rows: rows,
+          system: draftResp.system,
+          domesticDomainsAbsent: draftResp.domesticDomainsAbsent,
+          implicitOwnerID: draftResp.implicitOwnerID,
+          unsupported: draftResp.unsupported
+        )
         if let expectedDraft {
-          let placed = DNSLookups.place(draft, DNSLookups.listIDs(working))
-          XCTAssertEqual(try canonicalJSON(draftJSON(placed, draft.system, draft.domesticDomainsAbsent)),
+          XCTAssertEqual(try canonicalJSON(draftJSON(composed.placedRows, draftResp.system, draftResp.domesticDomainsAbsent)),
                          try canonicalJSON(expectedDraft), "\(name) (draft)")
         }
-        XCTAssertTrue(ok, "\(name): helper expected ok=true on Swift")
-        DNSLookups.write(&working, draft)
-        XCTAssertEqual(try canonicalJSON(working), try canonicalJSON(try XCTUnwrap(expectedOutcome["saved"])), "\(name) (saved)")
+        if ok {
+          XCTAssertTrue(composed.ok, "\(name): helper expected ok=true, got \(composed.issues)")
+          var working = initial
+          DNSDomain.applyPatch(&working, set: composed.set, remove: composed.remove)
+          XCTAssertEqual(try canonicalJSON(working), try canonicalJSON(try XCTUnwrap(expectedOutcome["saved"])), "\(name) (saved)")
+        } else {
+          let issue = try XCTUnwrap(expectedOutcome["issue"] as? String)
+          let expectedCode = issue == "unsupportedVersion" ? "unsupportedDnsLookups" : issue
+          XCTAssertFalse(composed.ok, "\(name): expected helper rejection for \(issue)")
+          XCTAssertTrue(composed.set.isEmpty, "\(name): rejected helper compose must return empty set")
+          XCTAssertTrue(composed.remove.isEmpty, "\(name): rejected helper compose must return empty remove")
+          XCTAssertTrue(composed.issues.contains(where: { $0.code == expectedCode }),
+                        "\(name): expected \(expectedCode), got \(composed.issues)")
+          XCTAssertEqual(try canonicalJSON(initial), initialBefore, "\(name): original mutated on rejected helper compose")
+        }
         continue
       }
 
@@ -174,16 +211,19 @@ final class DNSEditorContractTests: XCTestCase {
         let saved = try draft.validated()
         XCTAssertEqual(try canonicalJSON(saved), try canonicalJSON(try XCTUnwrap(expectedOutcome["saved"])), "\(name) (saved)")
         if entry["projectCustomDns"] as? Bool == true {
-          let projected = saved.filter { RoutingDraft.customDNSFields.contains($0.key) }
+          var customDraft = RoutingDraft(profile, customDNS: true)
+          var customCheckpoint: [String: Any]?
+          for edit in edits { try applyEditorEdit(profile, &customDraft, &customCheckpoint, edit) }
+          let projected = try customDraft.validated()
           XCTAssertEqual(try canonicalJSON(projected), try canonicalJSON(try XCTUnwrap(entry["expectedCustomDns"])), "\(name) (customDns)")
         }
       } else {
         let issue = try XCTUnwrap(expectedOutcome["issue"] as? String)
-        if ["noGeneral", "emptySystem", "invalidSystemName", "duplicateSystemName"].contains(issue) {
+        if dnsTabIssues.contains(issue) {
           XCTAssertNotNil(draft.dnsProblem, "\(name): expected dnsProblem for \(issue)")
         }
         XCTAssertThrowsError(try draft.validated(), "\(name): expected rejection for \(issue)") { error in
-          if ["noGeneral", "emptySystem", "invalidSystemName", "duplicateSystemName"].contains(issue) {
+          if dnsTabIssues.contains(issue) {
             XCTAssertEqual(error as? IOSAppError, .invalidDNS(draft.dnsProblem ?? ""), name)
           } else {
             XCTAssertEqual(error as? IOSAppError, .invalidSettings, name)

@@ -142,7 +142,7 @@ final class RoutingDraftTests: XCTestCase {
     value["DirectSites"] = lines(((value["DirectSites"] as? [String]) ?? []).joined(separator: "\n") + "\nexample.org\n")
     value["ProxyIp"] = lines("203.0.113.0/24")
     value["GlobalProxy"] = false
-    value["FakeDNS"] = true
+    value["FakeDNS"] = "true"
     value["UseChunkFiles"] = false
     value["DomesticDNSType"] = "DoH"; value["DomesticDNSDomain"] = "https://dns.example/dns-query"
     explicitDNS = true; value["DomesticDNSDomains"] = lines("domain:ru\ngeosite:category-ru")
@@ -210,34 +210,53 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertNil(draft.composed()["DomesticDNSDomains"])
   }
 
-  /// The desktop's test/routing_dns_lookups_test.dart and Android's DnsLookupsTest, on the same profiles.
-  func testDNSLookupsRoundTripAndPlaceLists() throws {
+  /// Live Rust FFI round-trips and list placement via `DNSDomain.draft` and `DNSDomain.compose`.
+  func testDNSDomainRoundTripAndPlaceLists() throws {
     func dnsList(_ id: String) -> [String: Any] { ["id": id, "url": "https://lists.example/\(id).txt", "destination": "dns", "matchMode": "subdomains"] }
-    func roundTrip(_ profile: [String: Any], _ edit: (inout DNSLookupsDraft) -> Void = { _ in }) -> [String: Any] {
+    func roundTrip(_ profile: [String: Any], _ edit: (inout [DNSRow], inout [String]?) -> Void = { _, _ in }) throws -> [String: Any] {
+      let draft = try DNSDomain.draft(profile: profile)
+      var rows = draft.rows
+      var system = draft.system
+      edit(&rows, &system)
+      let composed = try DNSDomain.compose(
+        original: profile,
+        rows: rows,
+        system: system,
+        domesticDomainsAbsent: draft.domesticDomainsAbsent,
+        implicitOwnerID: draft.implicitOwnerID,
+        unsupported: draft.unsupported
+      )
+      XCTAssertTrue(composed.ok, "unexpected issues: \(composed.issues)")
       var copy = profile
-      var draft = DNSLookups.read(copy)
-      edit(&draft)
-      DNSLookups.write(&copy, draft)
+      DNSDomain.applyPatch(&copy, set: composed.set, remove: composed.remove)
       return copy
     }
     let legacy: [String: Any] = ["RemoteDNSType": "DoH", "RemoteDNSDomain": "https://resolver.example/dns-query", "RemoteDNSIP": "192.0.2.53",
                                  "DomesticDNSType": "DoU", "DomesticDNSDomain": "", "DomesticDNSIP": "198.51.100.53"]
-    XCTAssertTrue(RoutingChanges.same(roundTrip(legacy), legacy))
+    XCTAssertTrue(RoutingChanges.same(try roundTrip(legacy), legacy))
     for domains in [[], ["domain:example.cn"]] {
       let profile = legacy.merging(["DomesticDNSDomains": domains]) { $1 }
-      XCTAssertTrue(RoutingChanges.same(roundTrip(profile), profile))
+      XCTAssertTrue(RoutingChanges.same(try roundTrip(profile), profile))
     }
-    // DNS lists and no DomesticDNSDomains: stored for every name, placed on the second, saved as it came.
+    // DNS lists and no DomesticDNSDomains: raw rows stay general, placedRows gives the second the lists, saved as it came.
     let implicit = legacy.merging(["ManagedSources": [dnsList("a"), dnsList("b")]]) { $1 }
-    let read = DNSLookups.read(implicit)
+    let read = try DNSDomain.draft(profile: implicit)
     XCTAssertTrue(read.rows[1].general)
-    XCTAssertEqual(DNSLookups.place(read, ["a", "b"])[1].domains, [])
-    XCTAssertEqual(DNSLookups.place(read, ["a", "b"])[1].lists, ["a", "b"])
-    XCTAssertTrue(DNSLookups.place(read, [])[1].general)
-    XCTAssertTrue(RoutingChanges.same(roundTrip(implicit), implicit))
+    XCTAssertEqual(read.placedRows[1].domains, [])
+    XCTAssertEqual(read.placedRows[1].lists, ["a", "b"])
+    let withoutLists = try DNSDomain.compose(
+      original: implicit,
+      rows: read.rows,
+      system: read.system,
+      managedListIDs: [],
+      domesticDomainsAbsent: read.domesticDomainsAbsent,
+      implicitOwnerID: read.implicitOwnerID
+    )
+    XCTAssertTrue(withoutLists.placedRows[1].general)
+    XCTAssertTrue(RoutingChanges.same(try roundTrip(implicit), implicit))
     // A third resolver: DnsLookups, and a pair for older readers.
-    let third = roundTrip(legacy.merging(["DomesticDNSDomains": ["domain:example.cn"]]) { $1 }) {
-      $0.rows.append(DNSRow(type: "DoU", ip: "203.0.113.53", domains: ["full:corp.example"]))
+    let third = try roundTrip(legacy.merging(["DomesticDNSDomains": ["domain:example.cn"]]) { $1 }) { rows, _ in
+      rows.append(DNSRow(id: "r2", type: "DoU", ip: "203.0.113.53", domains: ["full:corp.example"]))
     }
     let resolvers = try XCTUnwrap((third["DnsLookups"] as? [String: Any])?["Resolvers"] as? [[String: Any]])
     XCTAssertTrue(RoutingChanges.same(resolvers, [
@@ -248,34 +267,148 @@ final class RoutingDraftTests: XCTestCase {
     XCTAssertEqual(third["RemoteDNSDomain"] as? String, "https://resolver.example/dns-query")
     XCTAssertEqual(third["DomesticDNSDomains"] as? [String], [])
     // System DNS off again: back to Remote and Domestic.
-    let system = roundTrip(legacy) { $0.system = ["*.internal.lan"] }
+    let system = try roundTrip(legacy) { _, sys in sys = ["*.internal.lan"] }
     XCTAssertEqual((system["DnsLookups"] as? [String: Any])?["SystemDomains"] as? [String], ["*.internal.lan"])
-    let back = roundTrip(system) { $0.system = nil }
+    let back = try roundTrip(system) { _, sys in sys = nil }
     XCTAssertNil(back["DnsLookups"]); XCTAssertNil(back["DomesticDNSDomains"])
-    // An unknown version reads as Remote and Domestic.
-    XCTAssertEqual(DNSLookups.read(legacy.merging(["DnsLookups": ["Version": 2, "Resolvers": [["Type": "DoU", "IP": "192.0.2.1"]]]]) { $1 }).rows.map(\.ip),
-                   ["192.0.2.53", "198.51.100.53"])
+    // An unknown version marks unsupported=true and refuses compose instead of overwriting.
+    let v2Profile = legacy.merging(["DnsLookups": ["Version": 2, "Resolvers": [["Type": "DoU", "IP": "192.0.2.1"]]]]) { $1 }
+    let v2Draft = try DNSDomain.draft(profile: v2Profile)
+    XCTAssertTrue(v2Draft.unsupported)
+    XCTAssertEqual(v2Draft.rows.map(\.ip), ["192.0.2.53", "198.51.100.53"])
+    let v2Composed = try DNSDomain.compose(original: v2Profile, rows: v2Draft.rows, system: v2Draft.system, unsupported: v2Draft.unsupported)
+    XCTAssertFalse(v2Composed.ok)
+    XCTAssertEqual(v2Composed.issues.map(\.code), ["unsupportedDnsLookups"])
     // Lists gone, named twice or on a general resolver are dropped; one nobody names goes to the first scoped resolver.
-    let rows = DNSLookups.read(legacy.merging(["ManagedSources": [dnsList("a"), dnsList("b")], "DnsLookups": ["Version": 1, "Resolvers": [
+    let placed = try DNSDomain.draft(profile: legacy.merging(["ManagedSources": [dnsList("a"), dnsList("b")], "DnsLookups": ["Version": 1, "Resolvers": [
       ["Type": "DoU", "IP": "192.0.2.1", "Lists": ["a"]],
       ["Type": "DoU", "IP": "192.0.2.2", "Domains": [String](), "Lists": ["gone", "b", "b"]],
       ["Type": "DoU", "IP": "192.0.2.3", "Domains": [String]()],
-    ]]]) { $1 }).rows
-    XCTAssertEqual(rows.map(\.lists), [[], ["b", "a"], []])
+    ]]]) { $1 }).placedRows
+    XCTAssertEqual(placed.map(\.lists), [[], ["b", "a"], []])
   }
 
-  func testDNSNameKeysAcceptNamesAndWildcards() {
-    for (text, key) in [("Git.Internal.LAN.", "git.internal.lan"), ("*.internal.lan", "*.internal.lan"), ("*.Dev.Internal.Lan.", "*.dev.internal.lan"),
-                        ("_srv.example", "_srv.example"), ("пример.рф", "пример.рф")] {
-      XCTAssertEqual(DNSLookups.nameKey(text), key, text)
+  func testAddSystemNamesDeduplicatesAndRejectsInvalidWithoutMutating() throws {
+    var draft = RoutingDraft(object: base)
+    draft.system = ["*.internal.lan"]
+    XCTAssertNil(draft.addSystemNames("  nas.home.arpa, *.Internal.LAN., _srv.example, пример.рф, ПРИМЕР.РФ.  "))
+    XCTAssertEqual(draft.system, ["*.internal.lan", "nas.home.arpa", "_srv.example", "пример.рф"])
+    // Whitespace / comma-only input is a no-op.
+    XCTAssertNil(draft.addSystemNames(" ,  "))
+    XCTAssertEqual(draft.system, ["*.internal.lan", "nas.home.arpa", "_srv.example", "пример.рф"])
+    // Invalid tokens return a localized error and never mutate draft.system.
+    for bad in ["*", "*.", "**.lan", "a.*.lan", "internal.*", "*internal.lan", "192.0.2.1", "::1", "2001:db8::1",
+                "a..lan", "-a.lan", "a-.lan", "host:53", "a/b", "123.456", "bad!.lan"] {
+      let error = draft.addSystemNames("good.lan, \(bad)")
+      XCTAssertNotNil(error, "expected rejection for \(bad)")
+      XCTAssertEqual(draft.system, ["*.internal.lan", "nas.home.arpa", "_srv.example", "пример.рф"], bad)
     }
-    for text in ["", "*", "*.", "**.lan", "a.*.lan", "internal.*", "*internal.lan", "192.0.2.1", "::1", "2001:db8::1", "a..lan", "-a.lan", "a-.lan",
-                 "a b.lan", "host:53", "a/b", "123.456", "bad!.lan", "tab\tname"] {
-      XCTAssertNil(DNSLookups.nameKey(text), text)
+    // Over-limit rejection does not mutate draft.system.
+    draft.system = (0..<RoutingDraft.maxSystemDNSNames).map { "s\($0).lan" }
+    XCTAssertEqual(draft.addSystemNames("overflow.lan"), String(localized: "System DNS takes at most \(RoutingDraft.maxSystemDNSNames) names."))
+    XCTAssertEqual(draft.system?.count, RoutingDraft.maxSystemDNSNames)
+    // Duplicate against existing at exact max still succeeds without exceeding limit.
+    XCTAssertNil(draft.addSystemNames("S0.LAN."))
+    XCTAssertEqual(draft.system?.count, RoutingDraft.maxSystemDNSNames)
+    // Valid System DNS add still succeeds while another resolver's IP is temporarily empty.
+    draft.system = ["nas.home.arpa"]
+    draft.setDNSField(1, \.ip, "")
+    XCTAssertNil(draft.addSystemNames("git.internal.lan"))
+    XCTAssertEqual(draft.system, ["nas.home.arpa", "git.internal.lan"])
+  }
+
+  func testUnsupportedDNSLookupsPreservedAndRejectedOnSave() throws {
+    let v2Lookups: [String: Any] = ["Version": 2, "Resolvers": [["Type": "DoU", "IP": "192.0.2.1"]]]
+    let initial = base.merging(["DnsLookups": v2Lookups]) { $1 }
+    var draft = RoutingDraft(object: initial)
+    XCTAssertTrue(draft.isDNSUnsupported)
+    XCTAssertNotNil(draft.dnsUnsupportedProblem)
+    XCTAssertNotNil(draft.dnsProblem)
+    // composed() must preserve DnsLookups v2 untouched rather than overwriting it.
+    let preview = draft.composed()
+    XCTAssertTrue(RoutingChanges.same(preview["DnsLookups"], v2Lookups))
+    // validated() must refuse Save with IOSAppError.invalidDNS.
+    XCTAssertThrowsError(try draft.validated()) { error in
+      XCTAssertEqual(error as? IOSAppError, .invalidDNS(draft.dnsProblem ?? ""))
     }
-    XCTAssertEqual(DNSLookups.hostKey("bad!name"), "bad!name", "older plain names stay as they were saved")
-    XCTAssertEqual(DNSLookups.hostKey("nas.lan."), "nas.lan")
-    XCTAssertNil(DNSLookups.hostKey("a.*.lan"))
+    // addSystemNames must also refuse without mutating draft.system.
+    draft.system = []
+    XCTAssertNotNil(draft.addSystemNames("nas.home.arpa"))
+    XCTAssertEqual(draft.system, [])
+  }
+
+  func testStashAndPendingFollowIdentityAcrossReorderAndUndo() {
+    var draft = RoutingDraft(object: base)
+    draft.setDNSScope(1, true)
+    draft.setDNSSites(1, ["domain:corp.example"])
+    draft.setDNSField(1, \.pending, "draft.corp.example")
+    // Toggle off so domains move into stash, then reorder and reload via Undo.
+    draft.setDNSScope(1, false)
+    XCTAssertEqual(draft.dnsRows[1].stash, ["domain:corp.example"])
+    let beforeReorder = draft.composed()
+    draft.moveDNSRow(1, by: -1)
+    XCTAssertEqual(draft.dnsRows[0].stash, ["domain:corp.example"])
+    XCTAssertEqual(draft.dnsRows[0].pending, "draft.corp.example")
+    draft.load(beforeReorder)
+    XCTAssertEqual(draft.dnsRows[1].stash, ["domain:corp.example"])
+    XCTAssertEqual(draft.dnsRows[1].pending, "draft.corp.example")
+    XCTAssertEqual(draft.dnsRows[0].pending, "")
+  }
+
+  func testCustomDNSProjectionReturnsOnlyCustomFieldsAndEnforcesRules() throws {
+    var draft = RoutingDraft(object: base, customDNS: true)
+    XCTAssertTrue(draft.addDNSRow())
+    draft.setDNSField(2, \.ip, "9.9.9.9")
+    draft.setDNSScope(2, true)
+    draft.setDNSSites(2, ["domain:corp.example"])
+    draft.system = ["*.internal.lan"]
+    draft.hosts = [DNSHostDraft(host: "nas.lan", address: "192.0.2.10")]
+    draft["FakeDNS"] = true
+    let saved = try draft.validated()
+    XCTAssertTrue(Set(saved.keys).isSubset(of: RoutingDraft.customDNSFields), "unrelated keys leaked: \(saved.keys)")
+    XCTAssertNil(saved["Name"])
+    XCTAssertNil(saved["DirectSites"])
+    XCTAssertNil(saved["GeositeHash"])
+    XCTAssertNil(saved["Extra"])
+    XCTAssertEqual(saved["FakeDNS"] as? String, "true")
+    XCTAssertNotNil(RoutingDomainDecoder.customDNSText(saved))
+    // Custom DNS rejects geodata site rules.
+    draft.setDNSSites(2, ["geosite:cn"])
+    XCTAssertThrowsError(try draft.validated()) { XCTAssertEqual($0 as? IOSAppError, .invalidSettings) }
+    // Custom DNS rejects managed DNS lists.
+    draft.setDNSSites(2, ["domain:corp.example"])
+    draft.addSource(url: "https://lists.example/corp.txt", destination: "dns")
+    XCTAssertThrowsError(try draft.validated()) { XCTAssertEqual($0 as? IOSAppError, .invalidSettings) }
+  }
+
+  func testDNSDomainFFIErrorHandlingAndStrictDecoding() throws {
+    // Live Rust FFI rejects unknown payload keys and missing required fields.
+    let extraField = try RoutingDomainDecoder.requestStatus("dnsDraft", payload: ["profile": [:], "extra": true])
+    XCTAssertEqual(extraField.status, ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT))
+    let missingRows = try RoutingDomainDecoder.requestStatus("dnsCompose", payload: ["original": [:]])
+    XCTAssertEqual(missingRows.status, ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT))
+    // Strict JSON decoding distinguishes CFBoolean from NSNumber integers.
+    XCTAssertThrowsError(try DNSDomain.decodeDraftResponse(["schemaVersion": true]))
+    XCTAssertThrowsError(try DNSDomain.decodeDraftResponse(["schemaVersion": 2]))
+    XCTAssertThrowsError(try DNSDomain.decodeDraftResponse([
+      "schemaVersion": 1, "rows": [], "placedRows": [], "hosts": [], "importedHosts": [],
+      "fakeDns": 1, "domesticDomainsAbsent": false, "unsupported": false,
+    ]))
+    XCTAssertThrowsError(try DNSDomain.decodeComposeResponse([
+      "schemaVersion": 1, "ok": 1, "placedRows": [], "issues": [], "set": [:], "remove": [],
+    ]))
+    // RoutingDraft fails closed when FFI cannot serialize/decode a profile.
+    let invalidProfile: [String: Any] = ["Name": "Broken", "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "Bad": Double.nan]
+    var broken = RoutingDraft(object: invalidProfile)
+    XCTAssertTrue(broken.dnsBridgeFailed)
+    XCTAssertTrue(broken.isDNSUnsupported)
+    XCTAssertNotNil(broken.dnsProblem)
+    XCTAssertEqual(broken.composed()["RemoteDNSIP"] as? String, "1.1.1.1")
+    XCTAssertThrowsError(try broken.validated()) { error in
+      XCTAssertEqual(error as? IOSAppError, .invalidDNS(broken.dnsProblem ?? ""))
+    }
+    broken.system = []
+    XCTAssertNotNil(broken.addSystemNames("nas.lan"))
   }
 
   func testPendingSitesFollowTheirResolver() {
