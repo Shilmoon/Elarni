@@ -13,7 +13,8 @@ import time
 
 TREES = {'rust': ('native', 'Vendor/tun2proxy', 'Vendor/shadowquic'),
          'go': ('Vendor/libXray', 'Vendor/Xray-core', 'Vendor/quic-go', 'Vendor/sagernet-quic-go', 'Vendor/wireguard-go')}
-FILES = {'rust': ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-rust-macos.sh'),
+FILES = {'rust': ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'scripts/build-rust-macos.sh',
+                  'Vendor/libXray/share/provider_policy_lists.json'),
          'go': ('go.work', 'go.work.sum', 'scripts/build-libxray-macos.sh')}
 EXCLUDED = {'.git', '.build', 'build', 'target', 'artifacts', 'Evidence', '.toolchains',
             '__pycache__', 'LibXray.xcframework', 'apple_xcframework'}

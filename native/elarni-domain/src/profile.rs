@@ -3050,7 +3050,7 @@ fn parse_go_duration_ns(input: &str) -> Option<i64> {
             rest = after_dot;
             while let Some(b) = rest.as_bytes().first().filter(|b| b.is_ascii_digit()) {
                 has_frac = true;
-                if frac_scale < 1_000_000_000 {
+                if frac_scale < 1_000_000_000_000_000_000 {
                     frac_part = frac_part * 10 + i128::from(b - b'0');
                     frac_scale *= 10;
                 }
