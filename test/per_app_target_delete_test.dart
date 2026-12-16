@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_integration.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/tunnel_channel.dart';
@@ -476,6 +477,152 @@ void main() {
       expect(find.text('Hide failed.'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  test(
+    'v2 policy impact preserves Per-App Follow routing rules rewrite on delete and leaves targets intact on refusal',
+    () {
+      CatalogMap vless(String id) => {
+        'id': id,
+        'name': id,
+        'format': 'xrayProfile',
+        'config': {
+          'outbounds': [
+            {
+              'tag': 'proxy',
+              'protocol': 'vless',
+              'settings': {
+                'vnext': [
+                  {
+                    'address': '$id.example',
+                    'port': 443,
+                    'users': [
+                      {'id': '11111111-1111-1111-1111-111111111111'},
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      };
+      final catalog = DesktopCatalog(
+        {
+          ...DesktopCatalog.empty(),
+          'version': 2,
+          'revision': 1,
+          'selectedNodeId': 'keep',
+          'settings': const TunnelSettings(
+            xrayTunEnabled: true,
+            perAppMode: 'bypass',
+            perAppProcesses: ['app.exe', 'other.exe'],
+            perAppTargets: {'app.exe': 'node:drop', 'other.exe': 'node:keep'},
+          ).toMap(),
+          'policyGroups': <Object?>[],
+          'policyBindings': <Object?>[],
+          'subscriptions': [
+            {
+              'id': 's1',
+              'name': 'Local',
+              'nodes': [vless('keep'), vless('drop')],
+            },
+          ],
+          'profiles': [
+            {
+              'id': 'p1',
+              'name': 'Work',
+              'enabled': true,
+              'profile': {'Name': 'Work', 'RouteOrder': 'block-proxy-direct'},
+              'routeModel': {'rules': const <Object?>[]},
+              'policy': {
+                'version': 1,
+                'rules': [
+                  {'kind': 'builtin', 'action': 'block'},
+                  {
+                    'kind': 'custom',
+                    'id': 'r1',
+                    'domains': ['domain:work.example'],
+                    'ips': <String>[],
+                    'target': {
+                      'kind': 'server',
+                      'server': {'subscriptionId': 's1', 'nodeId': 'drop'},
+                    },
+                  },
+                  {'kind': 'builtin', 'action': 'proxy'},
+                  {'kind': 'builtin', 'action': 'direct'},
+                ],
+              },
+            },
+          ],
+          'assignments': {'s1': 'p1'},
+        },
+        (_, _) async => {},
+        (op, payload) {
+          if (op == 'catalogIdentity' || op == 'catalogStableIdentity') {
+            return {'identity': DesktopCatalog.identity(payload)};
+          }
+          if (op == 'routingPolicyImpact') {
+            final cat = catalogMap(payload['catalog']);
+            return {
+              'policyVersion': 1,
+              'revision': cat['revision'],
+              'hasImpact': true,
+              'requiresResolution': true,
+              'affectedProfiles': [
+                {'profileId': 'p1'},
+              ],
+              'affectedGroups': const <Object?>[],
+              'affectedPerApp': [
+                {
+                  'appId': 'app.exe',
+                  'server': {'subscriptionId': 's1', 'nodeId': 'drop'},
+                  'consequence': 'followRoutingRules',
+                },
+              ],
+              'affectedAssignments': const <Object?>[],
+            };
+          }
+          if (op == 'reconcileRoutingPolicy') {
+            return {
+              'policyVersion': 1,
+              'revision': payload['revision'],
+              'profiles': payload['profiles'],
+              'policyGroups': payload['policyGroups'],
+              'bindings': payload['bindings'],
+              'outcomes': const <Object?>[],
+              'cacheInvalidated': true,
+              'pendingIdentityChanges': 0,
+            };
+          }
+          throw StateError(op);
+        },
+      );
+
+      // Without explicit policyResolution, delete refuses and Per-App target stays untouched.
+      expect(
+        () => catalog.deleteNode('drop'),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_reference_missing',
+          ),
+        ),
+      );
+      expect(catalog.settings.perAppTargets['app.exe'], 'node:drop');
+
+      // With explicit resolution, Per-App target rewrites to Follow routing rules ('routing')
+      // while policy rule takes the explicit resolution ('block').
+      catalog.deleteNode('drop', policyResolution: {'action': 'block'});
+      expect(catalog.settings.perAppTargets, {
+        'app.exe': 'routing',
+        'other.exe': 'node:keep',
+      });
+      final rule = catalogList(
+        catalogMap(catalog.route('p1')['policy'])['rules'],
+      ).firstWhere((r) => r['id'] == 'r1');
+      expect(rule['target'], {'kind': 'block'});
     },
   );
 }

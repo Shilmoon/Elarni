@@ -1,0 +1,634 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:elarni/desktop_automation.dart';
+import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/domain_ffi.dart';
+import 'package:elarni/routing_policy.dart';
+import 'package:elarni/src/generated/elarni_ffi.g.dart';
+
+Matcher throwsPolicyCode(String code) =>
+    throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
+
+CatalogMap _vlessNode(
+  String id, {
+  String host = 'a.example',
+  List<CatalogMap>? groups,
+  String? dialerProxy,
+  String? proxySettingsTag,
+}) => {
+  'id': id,
+  'name': id,
+  'format': 'xrayProfile',
+  'config': {
+    'outbounds': [
+      {
+        'tag': 'proxy',
+        'protocol': 'vless',
+        'settings': {
+          'vnext': [
+            {
+              'address': host,
+              'port': 443,
+              'users': [
+                {'id': '11111111-1111-1111-1111-111111111111'},
+              ],
+            },
+          ],
+        },
+        if (proxySettingsTag != null) 'proxySettings': {'tag': proxySettingsTag},
+        if (dialerProxy != null)
+          'streamSettings': {
+            'sockopt': {'dialerProxy': dialerProxy},
+          },
+      },
+    ],
+    if (groups != null) 'elarniGroups': groups,
+  },
+};
+
+void main() {
+  group('Rust policy_contract.json conformance', () {
+    final fixture = catalogMap(
+      jsonDecode(
+        File(
+          'native/elarni-domain/tests/fixtures/policy_contract.json',
+        ).readAsStringSync(),
+      ),
+    );
+    final nodeIndex = <ServerRef, ({bool hidden, String eligibility})>{
+      for (final item in catalogList(fixture['catalogNodes']))
+        ServerRef.fromMap(catalogMap(item['server'])): (
+          hidden: catalogMap(item['node'])['hidden'] == true,
+          eligibility: catalogMap(item['node'])['eligibility']! as String,
+        ),
+    };
+
+    test('validates healthy and repair groups and policies from Rust fixture', () {
+      final healthyGroups = validatePolicyGroups(
+        catalogList(fixture['healthyGroups']),
+        PolicyValidationMode.userEdit,
+        nodes: nodeIndex,
+      );
+      expect(healthyGroups, hasLength(3));
+      final repairGroups = validatePolicyGroups(
+        catalogList(fixture['repairGroups']),
+        PolicyValidationMode.trustedRepair,
+        nodes: nodeIndex,
+      );
+      expect(repairGroups, hasLength(4));
+      expect(
+        () => validatePolicyGroups(
+          catalogList(fixture['repairGroups']),
+          PolicyValidationMode.userEdit,
+          nodes: nodeIndex,
+        ),
+        throwsA(isA<PlatformException>()),
+      );
+
+      final groupIds = {for (final g in healthyGroups) g.id};
+      final healthyPolicies = catalogList(fixture['healthyPolicies']);
+      for (var i = 0; i < healthyPolicies.length; i++) {
+        final policy = RoutingPolicy.fromMap(healthyPolicies[i]);
+        final hasManaged = policy.rules.any((r) => r.kind == 'managed');
+        policy.validate(
+          PolicyValidationMode.userEdit,
+          groupIds: groupIds,
+          nodes: nodeIndex,
+          routingManagedIds: hasManaged ? const {'list1'} : const {},
+          dnsManagedIds: const {'dns1'},
+        );
+      }
+      for (final raw in catalogList(fixture['repairPolicies'])) {
+        final policy = RoutingPolicy.fromMap(raw);
+        policy.validate(
+          PolicyValidationMode.trustedRepair,
+          groupIds: groupIds,
+          nodes: nodeIndex,
+          routingManagedIds: const {'list1'},
+        );
+        expect(
+          () => policy.validate(
+            PolicyValidationMode.userEdit,
+            groupIds: groupIds,
+            nodes: nodeIndex,
+            routingManagedIds: const {'list1'},
+          ),
+          throwsPolicyCode('policy_invalid'),
+        );
+      }
+    });
+
+    test('rejects every closed-DTO rejectDeserialize case for policy types', () {
+      for (final item in catalogList(fixture['rejectDeserialize'])) {
+        final type = item['type']! as String;
+        final rawJson = item['json']! as String;
+        // Skip duplicate-key JSON cases handled by Rust JSON token parser and
+        // non-catalog RouteModelV2 cases.
+        if ((item['name']! as String).contains('duplicate') ||
+            type == 'effectiveTarget' ||
+            type == 'routeModelV2') {
+          continue;
+        }
+        final decoded = jsonDecode(rawJson);
+        void parse() {
+          if (decoded is! Map) throw desktopError('policy_invalid');
+          final map = catalogMap(decoded);
+          switch (type) {
+            case 'serverRef':
+              ServerRef.fromMap(map);
+            case 'group':
+              PolicyGroup.fromMap(map);
+            case 'target':
+              PolicyTarget.fromMap(map);
+            case 'rule':
+              PolicyRule.fromMap(map);
+            case 'policy':
+              RoutingPolicy.fromMap(map);
+          }
+        }
+
+        expect(
+          parse,
+          throwsA(isA<PlatformException>()),
+          reason: 'Should reject ${item['name']}',
+        );
+      }
+    });
+  });
+
+  group('Capabilities, version markers, and error mapping', () {
+    test('queryPolicyCapabilities fails closed on old helpers and bad shapes', () async {
+      final supported = await RoutingPolicyBridge.queryPolicyCapabilities((
+        method,
+        payload,
+      ) async {
+        expect(method, 'policyCapabilities');
+        return {
+          'manifest': 1,
+          'selection': 1,
+          'reload': 1,
+          'dns': 1,
+          'clashGroupImport': 1,
+        };
+      });
+      expect(supported.supportsManifest, isTrue);
+      expect(supported.clashGroupImport, 1);
+      // Host release cap keeps F7 disabled (0) even when helper advertises 1.
+      expect(hostPolicyGroupImportReleaseCap, 0);
+      expect(supported.effectivePolicyGroupImportVersion(), 0);
+
+      for (final code in const [
+        'invalid_request',
+        'unsupported_operation',
+        'operation_failed',
+      ]) {
+        final fallback = await RoutingPolicyBridge.queryPolicyCapabilities(
+          (_, _) async => throw desktopError(code),
+        );
+        expect(fallback.toMap(), PolicyCapabilities.unsupported.toMap());
+      }
+
+      await expectLater(
+        RoutingPolicyBridge.queryPolicyCapabilities(
+          (_, _) async => {
+            'manifest': 1,
+            'selection': 1,
+            'reload': 1,
+            'dns': 1,
+            'clashGroupImport': 0,
+            'unexpected': 1,
+          },
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+    });
+
+    test('bridge asserts version markers on every FFI and backup v2 call', () async {
+      expect(
+        () => assertPolicyVersion({'policyVersion': 2}),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(
+        () => assertBackupVersion({'version': 1}),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(
+        () => RoutingPolicyBridge.routingPolicyImpact(
+          (_, _) => {'revision': 1},
+          revision: 1,
+          policyGroups: const [],
+          profiles: const [],
+          perAppTargets: const [],
+          sourceAssignments: const [],
+          mutation: const {'kind': 'deleteGroup', 'groupId': 'g1'},
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(
+        () => RoutingPolicyBridge.reconcileRoutingPolicy(
+          (_, _) => {'policyVersion': 1, 'revision': 99},
+          revision: 1,
+          catalogNodes: const [],
+          profiles: const [],
+          policyGroups: const [],
+          bindings: const [],
+        ),
+        throwsPolicyCode('policy_revision_conflict'),
+      );
+      expect(
+        () => RoutingPolicyBridge.routingPolicyBudget(
+          (_, _) => {'policyVersion': 1},
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(
+        () => RoutingPolicyBridge.exportRoutingProfile(
+          (_, _) => {'policyVersion': 1, 'status': 'ok'},
+          profile: const {'Name': 'P'},
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(
+        () => RoutingPolicyBridge.sanitizeCatalogBackupV2(
+          (_, _) => {'version': 1, 'catalog': {}, 'excluded': {}},
+          catalog: const {'version': 2},
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      expect(
+        () => RoutingPolicyBridge.validateCatalogBackupV2(
+          (_, _) => {'version': 2, 'catalog': {}},
+          catalog: const {'version': 2},
+          remapIds: true,
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      await expectLater(
+        RoutingPolicyBridge.sealCatalogBackupV2(
+          (_, _) async => throw desktopError('invalid_request'),
+          catalog: const {'version': 2},
+          password: 'pw',
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+      await expectLater(
+        RoutingPolicyBridge.openCatalogBackupV2(
+          (_, _) async => {'version': 99, 'catalog': {}},
+          text: '{}',
+          password: 'pw',
+        ),
+        throwsPolicyCode('policy_runtime_unsupported'),
+      );
+    });
+
+    test('mapPolicyDomainError preserves all 18 stable Plan 3.8 codes', () {
+      for (final code in policyErrorCodes) {
+        expect(
+          mapPolicyDomainError(
+            'routingPolicyImpact',
+            ElarniDomainFailure(ELARNI_STATUS_INVALID_ARGUMENT, code),
+          ),
+          code,
+        );
+      }
+      expect(
+        mapPolicyDomainError(
+          'routingPolicyImpact',
+          ElarniDomainFailure(ELARNI_STATUS_UNSUPPORTED_VERSION, 'v99'),
+        ),
+        'policy_runtime_unsupported',
+      );
+      expect(
+        mapPolicyDomainError(
+          'exportRoutingProfile',
+          ElarniDomainFailure(
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            'routing profile is not representable as portable Happ',
+          ),
+        ),
+        'routing_export_not_representable',
+      );
+      expect(
+        mapPolicyDomainError(
+          'validateCatalogBackupV2',
+          ElarniDomainFailure(ELARNI_STATUS_INVALID_ARGUMENT, 'bad backup'),
+        ),
+        'invalid_backup',
+      );
+    });
+  });
+
+  group('F7 capability intersection and automatic group gating', () {
+    test('rejects fallback/url-test and forged capability keys when disabled', () {
+      expect(
+        intersectPolicyGroupImportVersion(
+          releaseGate: hostPolicyGroupImportReleaseCap,
+          helperCap: 1,
+          domainCap: 1,
+        ),
+        0,
+      );
+      expect(
+        intersectPolicyGroupImportVersion(
+          releaseGate: 1,
+          helperCap: 1,
+          domainCap: 1,
+        ),
+        1,
+      );
+
+      final selectCfg = _vlessNode(
+        'n1',
+        groups: [
+          {
+            'name': 'Manual',
+            'type': 'select',
+            'options': ['proxy'],
+            'selected': 'proxy',
+          },
+        ],
+      )['config'];
+      validateImportedPolicyGroups(selectCfg, policyGroupImportVersion: 0);
+
+      for (final kind in const ['fallback', 'url-test']) {
+        final autoCfg = _vlessNode(
+          'n2',
+          groups: [
+            {
+              'name': 'Auto',
+              'type': kind,
+              'options': ['proxy'],
+            },
+          ],
+        )['config'];
+        expect(
+          () => validateImportedPolicyGroups(
+            autoCfg,
+            policyGroupImportVersion: 0,
+          ),
+          throwsPolicyCode('unsupported_profile'),
+        );
+        validateImportedPolicyGroups(autoCfg, policyGroupImportVersion: 1);
+      }
+
+      // Forged capability keys in config JSON must always be rejected.
+      for (final forged in const [
+        'policyGroupImportVersion',
+        'allowBuiltinProbeSubstitution',
+        'clashGroupImport',
+      ]) {
+        expect(
+          () => validateImportedPolicyGroups(
+            {
+              ...catalogMap(_vlessNode('n3')['config']),
+              forged: 1,
+            },
+            policyGroupImportVersion: 0,
+          ),
+          throwsPolicyCode('unsupported_profile'),
+        );
+      }
+    });
+  });
+
+  group('Compiled dependency keys and policy geodata selectors', () {
+    test('dependency key invalidates on referenced server, group, or list revision change', () {
+      final route = <String, Object?>{
+        'id': 'r1',
+        'enabled': true,
+        'assetRevision': 'a1',
+        'lists': {
+          'm1': ['example.com'],
+        },
+        'managedRevisions': {'m1': managedListRevision(const ['example.com'])},
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {
+              'kind': 'custom',
+              'id': 'c1',
+              'domains': ['domain:work.example'],
+              'ips': <String>[],
+              'target': {'kind': 'group', 'groupId': 'g1'},
+            },
+            {
+              'kind': 'managed',
+              'sourceId': 'm1',
+              'target': {
+                'kind': 'server',
+                'server': {'subscriptionId': 'sub2', 'nodeId': 's2'},
+              },
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+          ],
+        },
+      };
+      final groups = <CatalogMap>[
+        {
+          'id': 'g1',
+          'name': 'Work',
+          'strategy': 'select',
+          'selectedMemberId': 'mb1',
+          'members': [
+            {
+              'id': 'mb1',
+              'server': {'subscriptionId': 'sub2', 'nodeId': 's1'},
+            },
+          ],
+        },
+      ];
+      List<CatalogMap> sources({
+        String s1Host = 's1.example',
+        String s2Host = 's2.example',
+        String unrelatedHost = 'u.example',
+      }) => [
+        {
+          'id': 'sub1',
+          'nodes': [_vlessNode('primary'), _vlessNode('unrelated', host: unrelatedHost)],
+        },
+        {
+          'id': 'sub2',
+          'nodes': [
+            _vlessNode('s1', host: s1Host),
+            _vlessNode('s2', host: s2Host),
+          ],
+        },
+      ];
+
+      final baseKey = computeCompiledDependencyKey(
+        route: route,
+        policyGroups: groups,
+        sources: sources(),
+      );
+      expect(baseKey, isNotEmpty);
+
+      // Unrelated server change leaves digest unchanged.
+      expect(
+        computeCompiledDependencyKey(
+          route: route,
+          policyGroups: groups,
+          sources: sources(unrelatedHost: 'other.example'),
+        ),
+        baseKey,
+      );
+      // Referenced group member server change invalidates digest.
+      expect(
+        computeCompiledDependencyKey(
+          route: route,
+          policyGroups: groups,
+          sources: sources(s1Host: 's1-new.example'),
+        ),
+        isNot(baseKey),
+      );
+      // Referenced direct rule server change invalidates digest.
+      expect(
+        computeCompiledDependencyKey(
+          route: route,
+          policyGroups: groups,
+          sources: sources(s2Host: 's2-new.example'),
+        ),
+        isNot(baseKey),
+      );
+      // Managed list revision change invalidates digest.
+      expect(
+        computeCompiledDependencyKey(
+          route: {
+            ...route,
+            'managedRevisions': {
+              'm1': managedListRevision(const ['example.com', 'two.example']),
+            },
+          },
+          policyGroups: groups,
+          sources: sources(),
+        ),
+        isNot(baseKey),
+      );
+    });
+
+    test('DesktopAutomation.geodataNames collects policy rules and cross-source targets', () {
+      final targetNode = _vlessNode('n2');
+      targetNode['config'] = {
+        ...catalogMap(targetNode['config']),
+        'routing': {
+          'rules': [
+            {
+              'type': 'field',
+              'domain': ['geosite:target-only'],
+              'outboundTag': 'proxy',
+            },
+          ],
+        },
+      };
+      final catalog = DesktopCatalog(
+        {
+          ...DesktopCatalog.empty(),
+          'version': 2,
+          'revision': 1,
+          'policyGroups': [
+            {
+              'id': 'g1',
+              'name': 'G1',
+              'strategy': 'select',
+              'selectedMemberId': 'm1',
+              'members': [
+                {
+                  'id': 'm1',
+                  'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+                },
+              ],
+            },
+          ],
+          'subscriptions': [
+            {
+              'id': 's1',
+              'name': 'S1',
+              'nodes': [_vlessNode('n1')],
+            },
+            {
+              'id': 's2',
+              'name': 'S2',
+              'nodes': [targetNode],
+            },
+          ],
+          'profiles': [
+            {
+              'id': 'p1',
+              'enabled': true,
+              'profile': {'Name': 'P1'},
+              'routeModel': {'rules': const <Object?>[]},
+              'policy': {
+                'version': 1,
+                'rules': [
+                  {'kind': 'builtin', 'action': 'block'},
+                  {
+                    'kind': 'custom',
+                    'id': 'c1',
+                    'domains': ['geosite:youtube'],
+                    'ips': ['geoip:us'],
+                    'target': {'kind': 'group', 'groupId': 'g1'},
+                  },
+                  {
+                    'kind': 'custom',
+                    'id': 'c2',
+                    'domains': ['geosite:cn', '!geosite:google'],
+                    'ips': ['geoip:ru', 'geoip:!private'],
+                    'target': {'kind': 'direct'},
+                  },
+                  {'kind': 'builtin', 'action': 'proxy'},
+                  {'kind': 'builtin', 'action': 'direct'},
+                ],
+              },
+            },
+          ],
+          'assignments': {'s1': 'p1'},
+        },
+        (_, _) async => {},
+        (_, _) => {},
+      );
+      final (:needed, :skipped) = DesktopAutomation.geodataNames(
+        catalog,
+        catalog.route('p1'),
+      );
+      expect(
+        needed,
+        containsAll([
+          'geosite:youtube',
+          'geoip:us',
+          '!geosite:google',
+          'geoip:!private',
+          'geosite:target-only',
+        ]),
+      );
+      expect(skipped, containsAll(['geosite:cn', 'geoip:ru']));
+      expect(skipped, isNot(contains('!geosite:google')));
+      expect(skipped, isNot(contains('geoip:!private')));
+    });
+
+    test('isChainedServer and nodeEligibility detect dialerProxy and proxySettings.tag', () {
+      expect(DesktopCatalog.nodeEligibility(_vlessNode('ok')), 'eligible');
+      expect(
+        DesktopCatalog.nodeEligibility(_vlessNode('d', dialerProxy: 'hop')),
+        'chained',
+      );
+      expect(
+        DesktopCatalog.nodeEligibility(
+          _vlessNode('p', proxySettingsTag: 'legacy-hop'),
+        ),
+        'chained',
+      );
+      expect(
+        DesktopCatalog.nodeEligibility({
+          'id': 'tg',
+          'format': 'telegram',
+          'config': {'url': 'tg://proxy?server=1.1.1.1&port=443&secret=00'},
+        }),
+        'ineligible',
+      );
+    });
+  });
+}

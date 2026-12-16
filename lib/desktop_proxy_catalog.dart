@@ -487,6 +487,9 @@ extension _ProxyCatalog on DesktopProxy {
     // A subscription refresh, which may take a server per-app routing names.
     bool Function()? isSubscriptionRefresh,
     bool automatic = false,
+    int? expectedRevision,
+    String? journalKind,
+    String? journalSubscriptionId,
     Future<void> Function(DesktopCatalog)? verifyRuntime,
     // Failover: the server to start instead of one that failed to start or
     // verify, or null to roll back.
@@ -508,6 +511,7 @@ extension _ProxyCatalog on DesktopProxy {
     final wasConnected = previousState == 'connected';
     var checkpoint = false, runtimeChanged = false;
     try {
+      before.checkExpectedRevision(expectedRevision);
       generation = await _interruptManualProbes();
       _checkGeneration(generation);
       final result = await edit(candidate);
@@ -516,6 +520,25 @@ extension _ProxyCatalog on DesktopProxy {
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
       _validateSettings(candidate.settings);
+      // Background refreshes must never silently downgrade a v2 catalog or
+      // drop a profile's local routing policy.
+      if (automatic) {
+        if (before.isV2 && !candidate.isV2) {
+          throw desktopError('policy_revision_conflict');
+        }
+        if (subscriptionRefresh) {
+          final candidateRoutes = {
+            for (final r in candidate.routes) r['id']: r,
+          };
+          for (final r in before.routes) {
+            if (r['policy'] is Map &&
+                candidateRoutes.containsKey(r['id']) &&
+                candidateRoutes[r['id']]?['policy'] is! Map) {
+              throw desktopError('policy_revision_conflict');
+            }
+          }
+        }
+      }
       // Never tear down an active Kill Switch (TUN, kept guard, or System proxy
       // fail-closed block) during an automatic refresh with no replacement.
       final killSwitchActive =
@@ -586,6 +609,7 @@ extension _ProxyCatalog on DesktopProxy {
         if (old != null &&
             (old.assetRevision != node.assetRevision ||
                 old.compiled != node.compiled ||
+                old.dependencyKey != node.dependencyKey ||
                 old.key != node.key &&
                     DesktopCatalog.identity(old.config) !=
                         DesktopCatalog.identity(node.config))) {
@@ -602,9 +626,31 @@ extension _ProxyCatalog on DesktopProxy {
       if (!forceRestart &&
           jsonEncode(candidate.data) == jsonEncode(before.data))
         return result;
-      // Loading discards an interrupted change, so a marker is enough; a second
-      // catalog copy would push large catalogs past the core's save limit.
-      await _save({'version': 1, 'committed': before.data, 'pending': true});
+      if (candidate.isV2 && candidate.revision == before.revision) {
+        candidate.bumpRevision();
+      }
+      // Write a crash-safe refresh/mutation journal while keeping committed
+      // intact so a failure between writes leaves prior state recoverable.
+      final Object pendingJournal = journalKind != null || candidate.isV2
+          ? <String, Object?>{
+              'kind':
+                  journalKind ??
+                  (subscriptionRefresh ? 'subscription_refresh' : 'mutation'),
+              'fromRevision': before.revision,
+              'targetRevision': candidate.revision,
+              if (journalSubscriptionId != null)
+                'subscriptionId': journalSubscriptionId,
+              if (automatic) 'automatic': true,
+              'candidateDigest': sha256
+                  .convert(utf8.encode(jsonEncode(candidate.data)))
+                  .toString(),
+            }
+          : true;
+      await _save({
+        'version': 1,
+        'committed': before.data,
+        'pending': pendingJournal,
+      });
       checkpoint = true;
       _checkGeneration(generation);
       final sameAssets =
@@ -648,6 +694,50 @@ extension _ProxyCatalog on DesktopProxy {
       // before the tunnel stops.
       var targetGone = false;
       var chainedKept = const <String>[];
+      String? policyNotice;
+      final beforeRepair = before.policyRepairSummary();
+      final candidateRepair = candidate.policyRepairSummary();
+      final newPendingIdentity =
+          (candidateRepair['pendingConfirmations'] as int? ?? 0) >
+          (beforeRepair['pendingConfirmations'] as int? ?? 0);
+      final newPolicyRepair =
+          newPendingIdentity ||
+          (candidateRepair['unavailableRules'] as int? ?? 0) >
+              (beforeRepair['unavailableRules'] as int? ?? 0) ||
+          (candidateRepair['blockedGroups'] as int? ?? 0) >
+              (beforeRepair['blockedGroups'] as int? ?? 0);
+      final selectedPolicyError = candidate.selected == null
+          ? null
+          : switch (candidateSemantics[candidate.selected!]?.compiled) {
+              final String code when policyErrorCodes.contains(code) => code,
+              _ => null,
+            };
+      // Protected background/subscription refresh while connected: never drop
+      // the running tunnel or silently weaken routing into Direct/Proxy when a
+      // refresh introduces policy repair or identity-confirmation states.
+      if (restart &&
+          wasConnected &&
+          (automatic || subscriptionRefresh) &&
+          (newPolicyRepair ||
+              selectedPolicyError != null ||
+              (automatic &&
+                  selectedGeoFailure != null &&
+                  candidate.compiledDependencyKey(
+                    candidate.selected ?? '',
+                  ).isNotEmpty))) {
+        restart = false;
+        _runningSnapshotDiverged = true;
+        policyNotice = newPendingIdentity
+            ? 'policy_identity_changed'
+            : selectedPolicyError ??
+                  (selectedGeoFailure != null
+                      ? 'policy_assets_missing'
+                      : 'policy_reference_missing');
+      } else if (newPolicyRepair) {
+        policyNotice = newPendingIdentity
+            ? 'policy_identity_changed'
+            : 'policy_reference_missing';
+      }
       if (restart && candidate.selected != null) {
         try {
           final targets = candidate.perAppTargets(candidate.settings);
@@ -771,11 +861,15 @@ extension _ProxyCatalog on DesktopProxy {
       if (restart &&
           runtimeChanged &&
           candidate.selected != null &&
-          _state == 'connected')
+          _state == 'connected') {
         _recordConnection(candidate);
+        _runningPolicyRevision = candidate.revision;
+        _runningSnapshotDiverged = false;
+      }
       await _save({'version': 1, 'committed': candidate.data});
       _checkGeneration(generation);
       _catalog = candidate;
+      if (!wasConnected) _runningSnapshotDiverged = false;
       // A failure stays reported until Connect, Disconnect or Repair: a dead
       // TUN helper leaves its fail-closed DNS guard.
       if (!wasConnected && !runtimeChanged && previousState != 'failed')
@@ -798,6 +892,7 @@ extension _ProxyCatalog on DesktopProxy {
           'per_app_target_gone',
         if (chainedRules.isNotEmpty)
           '${wasConnected ? 'per_app_target_chained_kept' : 'per_app_target_chained'}:${jsonEncode(chainedRules)}',
+        if (policyNotice != null) policyNotice,
       ];
       _listener?.call(notices.isEmpty ? null : notices.join('\n'));
       return _currentResult(result, candidate);
@@ -883,9 +978,13 @@ extension _ProxyCatalog on DesktopProxy {
             ? ''
             : shared[input.context!] ??= jsonEncode(input.context),
         input.assetRevision,
+        dependencyKey: input.dependencyKey,
       )..compiled = input.error;
       if (input.context == null) continue;
-      final known = (_compiledMemo[node.shared] ??= {})[node.key];
+      final memoShared = node.dependencyKey.isEmpty
+          ? node.shared
+          : '${node.shared}\n${node.dependencyKey}';
+      final known = (_compiledMemo[memoShared] ??= {})[node.key];
       known?.pass = pass;
       node.compiled = known?.digest;
       if (known == null) missing.add(id);
@@ -901,7 +1000,10 @@ extension _ProxyCatalog on DesktopProxy {
           : await DesktopProxy._digestsOff(domainPath, catalog.data, missing);
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
-        (_compiledMemo[node.shared] ??= {})[node.key] = _Compiled(digest, pass);
+        final memoShared = node.dependencyKey.isEmpty
+            ? node.shared
+            : '${node.shared}\n${node.dependencyKey}';
+        (_compiledMemo[memoShared] ??= {})[node.key] = _Compiled(digest, pass);
       }
     }
     // An edit compares the catalog before it with the one after it.
@@ -920,6 +1022,7 @@ extension _ProxyCatalog on DesktopProxy {
     DesktopCatalog candidate,
     _Semantics node,
   ) async {
+    if (old.dependencyKey != node.dependencyKey) return true;
     if (old.shared == node.shared && old.key == node.key) return false;
     if (old.compiled != node.compiled || node.compiled == null) return true;
     if (old.shared.isEmpty) return false;

@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_automation.dart';
@@ -2686,4 +2689,1791 @@ void main() {
     catalog.routePerAppTargetsInstead(['keep']);
     expect(catalog.settings.perAppTargets['b.exe'], 'routing');
   });
+
+  group('PR 27 Windows and Linux catalog v2', () {
+    CatalogMap vlessServer(
+      String id, {
+      String host = 'one.example',
+      String? name,
+      bool hideURL = false,
+      String? dialerProxy,
+      List<CatalogMap>? groups,
+    }) => {
+      'id': id,
+      'name': name ?? id,
+      'format': 'xrayProfile',
+      if (hideURL) 'hideURL': true,
+      'configurationRevision': 'rev-$id',
+      'config': {
+        'outbounds': [
+          {
+            'tag': 'proxy',
+            'protocol': 'vless',
+            'settings': {
+              'vnext': [
+                {
+                  'address': host,
+                  'port': 443,
+                  'users': [
+                    {'id': '11111111-1111-1111-1111-111111111111'},
+                  ],
+                },
+              ],
+            },
+            if (dialerProxy != null)
+              'streamSettings': {
+                'sockopt': {'dialerProxy': dialerProxy},
+              },
+          },
+        ],
+        if (groups != null) 'elarniGroups': groups,
+      },
+    };
+
+    CatalogMap baseRoute(
+      String id, {
+      String name = 'Main',
+      String? providerSubId,
+      List<CatalogMap> managedSources = const [],
+      CatalogMap? policy,
+    }) {
+      final profile = <String, Object?>{
+        'Name': name,
+        'GlobalProxy': 'true',
+        'RouteOrder': 'block-proxy-direct',
+        if (managedSources.isNotEmpty) 'ManagedSources': managedSources,
+      };
+      return {
+        'id': id,
+        'name': name,
+        'source': providerSubId == null ? 'local' : 'provider',
+        'providerSubscriptionId': providerSubId,
+        'edited': false,
+        'enabled': true,
+        'profile': profile,
+        'original': copyCatalog(profile),
+        'lists': <String, Object?>{},
+        'routeModel': {
+          'rules': const <Object?>[],
+          'fallbackAction': 'proxy',
+        },
+        if (policy != null) 'policy': policy,
+      };
+    }
+
+    CatalogMap baseCatalogV1({
+      bool remoteSub2 = false,
+      bool routeFromSub2 = true,
+      bool sub2HideUrl = false,
+      String sub2Status = 'ready',
+      bool sub2Unrefreshed = false,
+      List<CatalogMap> managedSources = const [],
+    }) => {
+      ...DesktopCatalog.empty(),
+      'selectedNodeId': 'n1',
+      'subscriptions': [
+        {
+          'id': 's1',
+          'name': 'Primary Local',
+          'status': 'ready',
+          'metadata': {'hideURL': false},
+          'nodes': [
+            vlessServer('n1', host: 'p1.example'),
+            vlessServer('n1b', host: 'p1b.example'),
+          ],
+        },
+        {
+          'id': 's2',
+          'name': 'Shared Source',
+          if (remoteSub2) 'url': 'https://provider.example/sub2',
+          'status': sub2Status,
+          'metadata': sub2Unrefreshed
+              ? <String, Object?>{}
+              : {'hideURL': sub2HideUrl},
+          'nodes': [
+            vlessServer('n2', host: 's2a.example'),
+            vlessServer('n3', host: 's2b.example'),
+          ],
+          'hiddenNodes': <Object?>[],
+        },
+      ],
+      'profiles': [
+        baseRoute(
+          'r1',
+          name: 'Work',
+          providerSubId: remoteSub2 && routeFromSub2 ? 's2' : null,
+          managedSources: managedSources,
+        ),
+      ],
+      'assignments': {'s1': 'r1'},
+    };
+
+    /// Deterministic in-process domain harness implementing Rust FFI policy,
+    /// impact, reconciliation, export, and backup v2 contracts for DesktopCatalog
+    /// & DesktopProxy acceptance tests.
+    DomainRequest policyDomainHarness({
+      CatalogMap Function(String op, CatalogMap payload)? override,
+    }) {
+      return (operation, payload) {
+        if (override != null) {
+          final custom = override(operation, payload);
+          if (custom.isNotEmpty) return custom;
+        }
+        switch (operation) {
+          case 'catalogIdentity':
+          case 'catalogStableIdentity':
+            return {'identity': DesktopCatalog.identity(payload)};
+          case 'decodeRouting':
+            final raw = payload['content']! as String;
+            final decoded = jsonDecode(raw) as Map;
+            return {
+              'import': {
+                'action': 'apply',
+                'activate': false,
+                'profile': catalogMap(decoded),
+              },
+            };
+          case 'mergeManagedRouting':
+            final lists = catalogMap(payload['lists'] ?? const {});
+            return {
+              'routeModel': {
+                'rules': [
+                  for (final e in lists.entries)
+                    {'action': 'proxy', 'domains': e.value},
+                ],
+                'fallbackAction': 'proxy',
+              },
+            };
+          case 'parseManagedDomains':
+            final lines = (payload['text']! as String)
+                .split('\n')
+                .map((l) => l.trim())
+                .where((l) => l.isNotEmpty)
+                .toList();
+            return {'domains': lines};
+          case 'routingOverview':
+            if (payload['policyVersion'] != 1) {
+              throw desktopError('policy_runtime_unsupported');
+            }
+            return {
+              'policyVersion': 1,
+              'schemaVersion': 1,
+              'warnings': const <Object?>[],
+              'overlaps': const <Object?>[],
+              'assets': const <String, Object?>{},
+              'cacheKey': 'k1',
+            };
+          case 'routingPolicyImpact':
+            final cat = catalogMap(payload['catalog']);
+            final mut = catalogMap(payload['mutation']);
+            final kind = mut['kind']! as String;
+            bool matchServer(CatalogMap srv) {
+              if (kind == 'deleteServer' || kind == 'hideServer') {
+                final t = catalogMap(mut['server']);
+                return srv['subscriptionId'] == t['subscriptionId'] &&
+                    srv['nodeId'] == t['nodeId'];
+              }
+              if (kind == 'removeSubscription') {
+                return srv['subscriptionId'] == mut['subscriptionId'];
+              }
+              return false;
+            }
+            final affectedProfiles = <CatalogMap>[];
+            final affectedGroups = <CatalogMap>[];
+            var requiresResolution = false;
+            var directGroupInUse = false;
+            for (final g in catalogList(cat['policyGroups'])) {
+              final members = catalogList(g['members']);
+              final hits = members
+                  .where((m) => matchServer(catalogMap(m['server'])))
+                  .toList();
+              if (hits.isNotEmpty) {
+                requiresResolution = true;
+                affectedGroups.add({'groupId': g['id'], 'members': hits});
+              }
+            }
+            for (final p in catalogList(cat['profiles'])) {
+              final pol = p['policy'];
+              if (pol is! Map) continue;
+              final rules = catalogList(pol['rules']);
+              final hits = <CatalogMap>[];
+              for (final r in rules) {
+                final t = r['target'];
+                if (t is! Map) continue;
+                if (t['kind'] == 'server' &&
+                    matchServer(catalogMap(t['server']))) {
+                  requiresResolution = true;
+                  hits.add({'rule': r});
+                } else if (kind == 'deleteGroup' &&
+                    t['kind'] == 'group' &&
+                    t['groupId'] == mut['groupId']) {
+                  requiresResolution = true;
+                  directGroupInUse = true;
+                  hits.add({'rule': r});
+                }
+              }
+              if (hits.isNotEmpty) {
+                affectedProfiles.add({
+                  'profileId': p['id'],
+                  'affectedRules': hits,
+                });
+              }
+            }
+            return {
+              'policyVersion': 1,
+              'revision': cat['revision'],
+              'hasImpact':
+                  affectedProfiles.isNotEmpty || affectedGroups.isNotEmpty,
+              'requiresResolution': requiresResolution,
+              if (directGroupInUse) 'blockingError': 'policy_group_in_use',
+              'affectedProfiles': affectedProfiles,
+              'affectedGroups': affectedGroups,
+              'affectedPerApp': [
+                for (final app in catalogList(cat['perAppTargets']))
+                  if (matchServer(catalogMap(app['server'])))
+                    {
+                      'appId': app['appId'],
+                      'server': app['server'],
+                      'consequence': 'followRoutingRules',
+                    },
+              ],
+              'affectedAssignments': const <Object?>[],
+            };
+          case 'reconcileRoutingPolicy':
+            final rev = payload['revision']! as int;
+            final nodes = {
+              for (final n in catalogList(payload['catalogNodes']))
+                '${catalogMap(n['server'])['subscriptionId']}:${catalogMap(n['server'])['nodeId']}':
+                    n,
+            };
+            final confirmations = catalogList(
+              payload['confirmations'] ?? const [],
+            );
+            for (final c in confirmations) {
+              if (c['expectedRevision'] != rev) {
+                throw desktopError('policy_revision_conflict');
+              }
+            }
+            final confByLoc = {
+              for (final c in confirmations)
+                jsonEncode(c['locator']): c,
+            };
+            final bindings = catalogList(payload['bindings']);
+            final bindingByLoc = {
+              for (final b in bindings) jsonEncode(b['locator']): copyCatalog(b),
+            };
+            final nextProfiles = <CatalogMap>[];
+            final nextGroups = <CatalogMap>[];
+            final outcomes = <CatalogMap>[];
+            var pendingCount = 0;
+
+            ({CatalogMap target, bool pending}) reconcileRef(
+              CatalogMap locator,
+              CatalogMap currentTarget,
+            ) {
+              final locKey = jsonEncode(locator);
+              final binding = bindingByLoc[locKey];
+              final conf = confByLoc[locKey];
+              if (conf != null && binding != null) {
+                final decision = catalogMap(conf['decision']);
+                if (decision['kind'] == 'acceptCandidate') {
+                  final srv = catalogMap(conf['candidateServer']);
+                  final n = nodes['${srv['subscriptionId']}:${srv['nodeId']}'];
+                  binding
+                    ..remove('pending')
+                    ..['evidence'] = {
+                      'server': srv,
+                      'identityDigest': n?['identityDigest'] ?? '0' * 64,
+                      'stableIdentityDigest':
+                          n?['stableIdentityDigest'] ?? '0' * 64,
+                    };
+                  return (
+                    target: {'kind': 'server', 'server': srv},
+                    pending: false,
+                  );
+                }
+                if (decision['kind'] == 'block') {
+                  binding.remove('pending');
+                  return (target: const {'kind': 'block'}, pending: false);
+                }
+              }
+              if (binding == null) return (target: currentTarget, pending: false);
+              final ev = catalogMap(binding['evidence']);
+              final srv = catalogMap(ev['server']);
+              final n = nodes['${srv['subscriptionId']}:${srv['nodeId']}'];
+              if (n == null || n['hidden'] == true) {
+                return (
+                  target: const {'kind': 'unavailable', 'reason': 'missing'},
+                  pending: false,
+                );
+              }
+              if (n['eligibility'] == 'chained') {
+                return (
+                  target: const {
+                    'kind': 'unavailable',
+                    'reason': 'unsupportedChain',
+                  },
+                  pending: false,
+                );
+              }
+              final merge = n['mergeEvidence'];
+              final weak =
+                  merge is Map &&
+                  (merge['ambiguous'] == true ||
+                      merge['matchQuality'] == 'nameOnly' ||
+                      merge['matchQuality'] == 'transportAndName');
+              final digestChanged =
+                  n['identityDigest'] != ev['identityDigest'] &&
+                  n['stableIdentityDigest'] != ev['stableIdentityDigest'];
+              if (weak || digestChanged || binding['pending'] is Map) {
+                binding['pending'] ??= {
+                  'candidateServer': srv,
+                  'candidateIdentityDigest': n['identityDigest'],
+                  'candidateStableIdentityDigest': n['stableIdentityDigest'],
+                  'reason': weak ? 'weakMatchNameOnly' : 'identityMismatch',
+                  'detectedRevision': rev,
+                };
+                pendingCount++;
+                return (
+                  target: const {
+                    'kind': 'unavailable',
+                    'reason': 'identityChanged',
+                  },
+                  pending: true,
+                );
+              }
+              return (
+                target: {'kind': 'server', 'server': srv},
+                pending: false,
+              );
+            }
+
+            for (final p in catalogList(payload['profiles'])) {
+              final pid = p['id']! as String;
+              final pol = copyCatalog(catalogMap(p['policy']));
+              final rules = catalogList(pol['rules']);
+              for (var i = 0; i < rules.length; i++) {
+                final r = rules[i];
+                if (r['kind'] != 'custom' && r['kind'] != 'managed') continue;
+                final t = catalogMap(r['target']);
+                if (t['kind'] != 'server' && t['kind'] != 'unavailable') {
+                  continue;
+                }
+                final loc = r['kind'] == 'custom'
+                    ? {'kind': 'customRule', 'profileId': pid, 'ruleId': r['id']}
+                    : {
+                        'kind': 'managedRule',
+                        'profileId': pid,
+                        'sourceId': r['sourceId'],
+                      };
+                final res = reconcileRef(loc, t);
+                rules[i] = {...r, 'target': res.target};
+              }
+              pol['rules'] = rules;
+              nextProfiles.add({'id': pid, 'policy': pol});
+            }
+            for (final g in catalogList(payload['policyGroups'])) {
+              final nextG = copyCatalog(g);
+              final keptMembers = <CatalogMap>[];
+              String? blockedReason;
+              for (final m in catalogList(g['members'])) {
+                final loc = {
+                  'kind': 'groupMember',
+                  'groupId': g['id'],
+                  'memberId': m['id'],
+                };
+                final res = reconcileRef(loc, {
+                  'kind': 'server',
+                  'server': m['server'],
+                });
+                if (res.target['kind'] == 'server') {
+                  keptMembers.add(m);
+                } else {
+                  blockedReason ??= res.target['reason'] as String?;
+                }
+              }
+              nextG['members'] = keptMembers;
+              if (blockedReason != null) {
+                nextG['blockedReason'] = blockedReason;
+                if (!keptMembers.any((m) => m['id'] == nextG['selectedMemberId'])) {
+                  nextG.remove('selectedMemberId');
+                }
+              } else if (keptMembers.isNotEmpty) {
+                nextG.remove('blockedReason');
+              }
+              nextGroups.add(nextG);
+            }
+            return {
+              'policyVersion': 1,
+              'revision': rev,
+              'profiles': nextProfiles,
+              'policyGroups': nextGroups,
+              'bindings': bindingByLoc.values.toList(),
+              'outcomes': outcomes,
+              'cacheInvalidated': true,
+              'pendingIdentityChanges': pendingCount,
+            };
+          case 'exportRoutingProfile':
+            final profile = copyCatalog(catalogMap(payload['profile']));
+            final hasPolicy = payload['policy'] is Map;
+            final acceptLoss = payload['acceptLoss'] == true;
+            if (payload['mode'] == 'export' && hasPolicy && !acceptLoss) {
+              throw desktopError('routing_export_not_representable');
+            }
+            return {
+              'policyVersion': 1,
+              'status': hasPolicy ? 'lossy' : 'exact',
+              'representable': !hasPolicy || acceptLoss,
+              'lossSummary': hasPolicy
+                  ? ['local_policy_stripped']
+                  : const <String>[],
+              if (payload['mode'] == 'export')
+                'content': jsonEncode({
+                  'Name': profile['Name'],
+                  'GlobalProxy': profile['GlobalProxy'],
+                  'RouteOrder': profile['RouteOrder'],
+                }),
+            };
+          case 'sanitizeCatalogBackupV2':
+            final cat = catalogMap(payload['catalog']);
+            final keptSubs = <CatalogMap>[];
+            final removedSubIds = <String>{};
+            var excludedHideUrl = 0;
+            var excludedRefresh = 0;
+            var excludedUnconfirmed = 0;
+            for (final s in catalogList(cat['subscriptions'])) {
+              final status = s['sharingStatus'];
+              if (s['hideURL'] == true || status == 'sharing_disabled') {
+                removedSubIds.add(s['id']! as String);
+                excludedHideUrl++;
+                continue;
+              }
+              if (status == 'sharing_refresh_required') {
+                removedSubIds.add(s['id']! as String);
+                excludedRefresh++;
+                continue;
+              }
+              if (status == 'unconfirmed' || s['confirmed'] == false) {
+                removedSubIds.add(s['id']! as String);
+                excludedUnconfirmed++;
+                continue;
+              }
+              keptSubs.add({
+                'id': s['id'],
+                'name': s['name'],
+                if (s['url'] != null) 'url': s['url'],
+                'nodes': [
+                  for (final n in catalogList(s['nodes']))
+                    copyCatalog(n)..remove('hideURL'),
+                ],
+                if (catalogList(s['hiddenNodes'] ?? const []).isNotEmpty)
+                  'hiddenNodes': [
+                    for (final n in catalogList(s['hiddenNodes'] ?? const []))
+                      copyCatalog(n)..remove('hideURL'),
+                  ],
+              });
+            }
+            final keptRoutes = <CatalogMap>[];
+            for (final r in catalogList(cat['routes'])) {
+              if (removedSubIds.contains(r['providerSubscriptionId'])) continue;
+              final nextR = <String, Object?>{
+                'id': r['id'],
+                'profile': r['profile'],
+                'enabled': r['enabled'] == true,
+                'edited': r['edited'] == true,
+                if (r['providerSubscriptionId'] != null)
+                  'providerSubscriptionId': r['providerSubscriptionId'],
+                if (r['providerProfile'] != null)
+                  'providerProfile': r['providerProfile'],
+              };
+              if (r['policy'] is Map) {
+                final pol = copyCatalog(catalogMap(r['policy']));
+                final rules = catalogList(pol['rules']);
+                for (var i = 0; i < rules.length; i++) {
+                  final t = rules[i]['target'];
+                  if (t is Map &&
+                      t['kind'] == 'server' &&
+                      removedSubIds.contains(
+                        catalogMap(t['server'])['subscriptionId'],
+                      )) {
+                    rules[i] = {
+                      ...rules[i],
+                      'target': {'kind': 'unavailable', 'reason': 'excluded'},
+                    };
+                  }
+                }
+                pol['rules'] = rules;
+                nextR['policy'] = pol;
+              }
+              keptRoutes.add(nextR);
+            }
+            final keptGroups = <CatalogMap>[];
+            for (final g in catalogList(cat['policyGroups'])) {
+              final members = [
+                for (final m in catalogList(g['members']))
+                  if (!removedSubIds.contains(
+                    catalogMap(m['server'])['subscriptionId'],
+                  ))
+                    m,
+              ];
+              final ng = copyCatalog(g)..['members'] = members;
+              if (members.isEmpty) {
+                ng['blockedReason'] = 'excluded';
+                ng.remove('selectedMemberId');
+              }
+              keptGroups.add(ng);
+            }
+            return {
+              'version': 2,
+              'catalog': {
+                'version': 2,
+                'subscriptions': keptSubs,
+                'routes': keptRoutes,
+                'assignments': {
+                  for (final e in catalogMap(cat['assignments']).entries)
+                    if (!removedSubIds.contains(e.key) &&
+                        keptRoutes.any((r) => r['id'] == e.value))
+                      e.key: e.value,
+                },
+                if (cat['selectedNodeId'] != null)
+                  'selectedNodeId': cat['selectedNodeId'],
+                'policyGroups': keptGroups,
+              },
+              'excluded': {
+                'sharingDisabled': excludedHideUrl,
+                'sharingRefreshRequired': excludedRefresh,
+                'unconfirmed': excludedUnconfirmed,
+              },
+            };
+          case 'validateCatalogBackupV2':
+            final cat = copyCatalog(catalogMap(payload['catalog']));
+            if (cat['version'] != 2) throw desktopError('invalid_backup');
+            if (payload['remapIds'] != true) {
+              return {'version': 2, 'catalog': cat};
+            }
+            final subRemap = <String, String>{};
+            final nodeRemap = <String, String>{};
+            final routeRemap = <String, String>{};
+            final groupRemap = <String, String>{};
+            final remappedSubs = <CatalogMap>[];
+            for (final s in catalogList(cat['subscriptions'])) {
+              final oldS = s['id']! as String;
+              final newS = subRemap[oldS] = 'fresh-$oldS';
+              s['id'] = newS;
+              for (final listKey in const ['nodes', 'hiddenNodes']) {
+                if (s[listKey] is! List) continue;
+                final nextNodes = <CatalogMap>[];
+                for (final n in catalogList(s[listKey])) {
+                  final oldN = n['id']! as String;
+                  final newN = nodeRemap[oldN] = 'fresh-$oldN';
+                  n['id'] = newN;
+                  nextNodes.add(n);
+                }
+                s[listKey] = nextNodes;
+              }
+              remappedSubs.add(s);
+            }
+            cat['subscriptions'] = remappedSubs;
+            final remappedGroups = <CatalogMap>[];
+            for (final g in catalogList(cat['policyGroups'])) {
+              final oldG = g['id']! as String;
+              final newG = groupRemap[oldG] = 'fresh-$oldG';
+              g['id'] = newG;
+              final nextMembers = <CatalogMap>[];
+              for (final m in catalogList(g['members'])) {
+                final srv = catalogMap(m['server']);
+                m['server'] = {
+                  'subscriptionId':
+                      subRemap[srv['subscriptionId']] ?? srv['subscriptionId'],
+                  'nodeId': nodeRemap[srv['nodeId']] ?? srv['nodeId'],
+                };
+                nextMembers.add(m);
+              }
+              g['members'] = nextMembers;
+              remappedGroups.add(g);
+            }
+            cat['policyGroups'] = remappedGroups;
+            final remappedRoutes = <CatalogMap>[];
+            for (final r in catalogList(cat['routes'])) {
+              final oldR = r['id']! as String;
+              final newR = routeRemap[oldR] = 'fresh-$oldR';
+              r['id'] = newR;
+              if (r['providerSubscriptionId'] case final String oldSub) {
+                r['providerSubscriptionId'] = subRemap[oldSub];
+              }
+              if (r['policy'] is Map) {
+                final pol = catalogMap(r['policy']);
+                final nextRules = <CatalogMap>[];
+                for (final rule in catalogList(pol['rules'])) {
+                  final t = rule['target'];
+                  if (t is Map && t['kind'] == 'server') {
+                    final srv = catalogMap(t['server']);
+                    rule['target'] = {
+                      'kind': 'server',
+                      'server': {
+                        'subscriptionId':
+                            subRemap[srv['subscriptionId']] ??
+                            srv['subscriptionId'],
+                        'nodeId': nodeRemap[srv['nodeId']] ?? srv['nodeId'],
+                      },
+                    };
+                  } else if (t is Map && t['kind'] == 'group') {
+                    rule['target'] = {
+                      'kind': 'group',
+                      'groupId': groupRemap[t['groupId']] ?? t['groupId'],
+                    };
+                  }
+                  nextRules.add(rule);
+                }
+                pol['rules'] = nextRules;
+                r['policy'] = pol;
+              }
+              remappedRoutes.add(r);
+            }
+            cat['routes'] = remappedRoutes;
+            cat['assignments'] = {
+              for (final e in catalogMap(cat['assignments']).entries)
+                subRemap[e.key]!: routeRemap[e.value]!,
+            };
+            if (cat['selectedNodeId'] case final String sel) {
+              cat['selectedNodeId'] = nodeRemap[sel];
+            }
+            return {
+              'version': 2,
+              'catalog': cat,
+              'remap': {
+                'subscriptions': subRemap,
+                'nodes': nodeRemap,
+                'routes': routeRemap,
+                'policyGroups': groupRemap,
+              },
+              'repair': {'unavailableRules': 1, 'blockedGroups': 0},
+            };
+          case 'subscriptionMerge':
+            final usePolicy = payload['policyVersion'] == 1;
+            final base = subscriptionDomain(operation, payload)!;
+            if (!usePolicy) return base;
+            final previous = catalogList(payload['previous']);
+            final prevByName = {
+              for (final p in previous) p['name'] as String: p,
+            };
+            final imported = catalogList(payload['imported']);
+            final nodes = [
+              for (final m in catalogList(base['nodes']))
+                () {
+                  final pos = m['position']! as int;
+                  final imp = imported[pos];
+                  final cfg = catalogMap(m['config'] ?? imp['config']);
+                  final prevId = m['previousId'] ?? prevByName[imp['name']]?['id'];
+                  final unchanged = m['previousId'] != null && m['unchanged'] == true;
+                  final digest = sha256
+                      .convert(utf8.encode(DesktopCatalog.identity(cfg)))
+                      .toString();
+                  return {
+                    ...m,
+                    'previousId': prevId,
+                    'unchanged': unchanged,
+                    'matchQuality': unchanged
+                        ? 'exact'
+                        : (prevId != null ? 'nameOnly' : 'new'),
+                    'ambiguous': false,
+                    'identityDigest': digest,
+                    'stableIdentityDigest': digest,
+                  };
+                }(),
+            ];
+            return {
+              ...base,
+              'policyVersion': 1,
+              'nodes': nodes,
+            };
+          default:
+            return subscriptionDomain(operation, payload) ?? const {};
+        }
+      };
+    }
+
+    DesktopProxy buildProxy({
+      required Object? Function() loadStored,
+      required Future<CatalogMap> Function(CatalogMap) saveStored,
+      DomainRequest? domainSync,
+      Future<CatalogMap> Function(String method, CatalogMap payload)? onCore,
+      List<CatalogMap>? coreCalls,
+    }) {
+      final sync = domainSync ?? policyDomainHarness();
+      return DesktopProxy(
+        corePath: 'fake-core',
+        domainPath: 'fake-domain',
+        catalogIO: (method, payload) async {
+          if (method == 'loadCatalog') {
+            return {'catalog': loadStored(), 'revision': 'rev-1'};
+          }
+          if (method == 'saveCatalog') return saveStored(payload);
+          return {};
+        },
+        platformIO: (_, _) async => {},
+        domainSync: sync,
+        domainIO: (op, payload) async {
+          if (op == 'digests') {
+            final cat = catalogMap(payload['catalog']);
+            final ids = (payload['nodeIds']! as List).cast<String>();
+            final catalog = DesktopCatalog(
+              cat,
+              (_, _) async => {},
+              sync,
+            );
+            return {
+              for (final id in ids)
+                id: sha256
+                    .convert(
+                      utf8.encode(
+                        '${DesktopCatalog.identity(catalog.node(id)['config'])}\n${catalog.compiledDependencyKey(id)}',
+                      ),
+                    )
+                    .toString(),
+            };
+          }
+          return sync(op, payload);
+        },
+        startProcess: (_) async => _PolicyFakeCore((method, payload) async {
+          coreCalls?.add({'method': method, 'payload': payload});
+          if (onCore != null) return onCore(method, payload);
+          return {'ok': true};
+        }),
+      );
+    }
+
+    test('v1 load stays v1, first v2 write lazily migrates, and stale expectedRevision conflicts', () async {
+      Object? stored = {'version': 1, 'committed': baseCatalogV1()};
+      var saveRev = 1;
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-${++saveRev}'};
+        },
+      );
+      addTearDown(proxy.dispose);
+
+      // Load stays v1 without eager migration even across a v1-only mutation.
+      await proxy.request('renameNode', {'nodeId': 'n1', 'name': 'Primary'});
+      var committed = catalogMap(catalogMap(stored)['committed']);
+      expect(committed['version'], 1);
+      expect(committed.containsKey('revision'), isFalse);
+      expect(committed.containsKey('policyGroups'), isFalse);
+
+      // First v2 write lazily migrates v1 -> v2 with revision 1.
+      final created = await proxy.request('createPolicyGroup', {
+        'name': 'Work Group',
+        'strategy': 'select',
+        'members': [
+          {
+            'id': 'm1',
+            'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+          },
+          {
+            'id': 'm2',
+            'server': {'subscriptionId': 's2', 'nodeId': 'n3'},
+          },
+        ],
+        'expectedRevision': 0,
+      });
+      expect(created['revision'], 1);
+      final groupId = catalogMap(created['group'])['id']! as String;
+      committed = catalogMap(catalogMap(stored)['committed']);
+      expect(committed['version'], 2);
+      expect(committed['revision'], 1);
+
+      // Subsequent v2 write increments revision monotonically.
+      final updated = await proxy.request('updateRoutingPolicy', {
+        'id': 'r1',
+        'expectedRevision': 1,
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {
+              'kind': 'custom',
+              'id': 'rule-1',
+              'domains': ['domain:corp.example'],
+              'ips': <String>[],
+              'target': {'kind': 'group', 'groupId': groupId},
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+          ],
+        },
+      });
+      expect(updated['revision'], 2);
+
+      // Stale expectedRevision fails with policy_revision_conflict without mutating store.
+      await expectLater(
+        proxy.request('selectPolicyMember', {
+          'id': groupId,
+          'memberId': 'm2',
+          'expectedRevision': 1,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_revision_conflict',
+          ),
+        ),
+      );
+      expect(catalogMap(catalogMap(stored)['committed'])['revision'], 2);
+
+      // Valid revision succeeds and advances revision to 3.
+      final selected = await proxy.request('selectPolicyMember', {
+        'id': groupId,
+        'memberId': 'm2',
+        'expectedRevision': 2,
+      });
+      expect(selected['revision'], 3);
+      expect(catalogMap(selected['group'])['selectedMemberId'], 'm2');
+    });
+
+    test('provider reset, profile duplication, and same-name local import protect policies', () {
+      final catalog = DesktopCatalog(
+        baseCatalogV1(
+          remoteSub2: true,
+          managedSources: const [
+            {
+              'id': 'm1',
+              'url': 'https://lists.example/work.txt',
+              'destination': 'proxy',
+              'matchMode': 'domain',
+            },
+          ],
+        ),
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      final group = catalog.createPolicyGroup(
+        name: 'Shared',
+        members: [
+          {
+            'id': 'm1',
+            'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+          },
+        ],
+      );
+      catalog.updateRoutingPolicy('r1', {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'custom',
+            'id': 'orig-rule',
+            'domains': ['domain:work.example'],
+            'ips': <String>[],
+            'target': {'kind': 'group', 'groupId': group['id']},
+          },
+          {
+            'kind': 'custom',
+            'id': 'orig-srv-rule',
+            'domains': ['domain:direct-srv.example'],
+            'ips': <String>[],
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+            },
+          },
+          {
+            'kind': 'managed',
+            'sourceId': 'm1',
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': 's2', 'nodeId': 'n3'},
+            },
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      });
+
+      // Duplication mints fresh custom rule IDs, keeps shared groupId, clones bindings.
+      final dup = catalog.duplicateRoute('r1');
+      final dupPolicy = catalogMap(dup['policy']);
+      final dupCustoms = catalogList(dupPolicy['rules'])
+          .where((r) => r['kind'] == 'custom')
+          .toList();
+      final dupGroupRule = dupCustoms
+          .firstWhere((r) => catalogMap(r['target'])['kind'] == 'group');
+      final dupServerRule = dupCustoms
+          .firstWhere((r) => catalogMap(r['target'])['kind'] == 'server');
+      expect(dupGroupRule['id'], isNot('orig-rule'));
+      expect(dupServerRule['id'], isNot('orig-srv-rule'));
+      expect(catalogMap(dupGroupRule['target'])['groupId'], group['id']);
+      expect(
+        catalog.policyBindings.any(
+          (b) =>
+              catalogMap(b['locator'])['profileId'] == dup['id'] &&
+              catalogMap(b['locator'])['ruleId'] == dupServerRule['id'],
+        ),
+        isTrue,
+      );
+      expect(
+        catalog.policyBindings.any(
+          (b) =>
+              catalogMap(b['locator'])['profileId'] == dup['id'] &&
+              catalogMap(b['locator'])['sourceId'] == 'm1',
+        ),
+        isTrue,
+      );
+
+      // Provider refresh updates only original and preserves local policy.
+      catalog.importRouting(
+        jsonEncode({'Name': 'Work Provider Updated', 'GlobalProxy': 'false'}),
+        provider: 's2',
+      );
+      expect(catalogMap(catalog.route('r1')['original'])['Name'], 'Work Provider Updated');
+      expect(catalog.route('r1')['policy'], isA<Map>());
+
+      // Same-name local import refuses silent overwrite of policy-bearing local profile.
+      expect(
+        () => catalog.importRouting(
+          jsonEncode({'Name': dup['name'], 'GlobalProxy': 'true'}),
+        ),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_revision_conflict',
+          ),
+        ),
+      );
+
+      // Reset preview + reset restores original, removes policy & prunes bindings.
+      final preview = catalog.resetRoutePreview('r1');
+      expect(preview['hasPolicy'], isTrue);
+      expect(preview['removedCustomRuleCount'], 2);
+      expect(preview['removedManagedBindingCount'], 1);
+      expect(preview['referencedGroupIds'], [group['id']]);
+      catalog.resetRoute('r1');
+      expect(catalog.route('r1')['policy'], isNull);
+      expect(
+        catalog.policyBindings.any(
+          (b) => catalogMap(b['locator'])['profileId'] == 'r1',
+        ),
+        isFalse,
+      );
+    });
+
+    test('delete or hide in another source requires impact resolution and preserves repair state', () {
+      final catalog = DesktopCatalog(
+        baseCatalogV1(remoteSub2: true, routeFromSub2: false),
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      final group = catalog.createPolicyGroup(
+        name: 'Edge',
+        members: [
+          {
+            'id': 'm1',
+            'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+          },
+        ],
+      );
+      catalog.updateRoutingPolicy('r1', {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'custom',
+            'id': 'direct-ref',
+            'domains': ['domain:fixed.example'],
+            'ips': <String>[],
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+            },
+          },
+          {
+            'kind': 'custom',
+            'id': 'group-ref',
+            'domains': ['domain:grp.example'],
+            'ips': <String>[],
+            'target': {'kind': 'group', 'groupId': group['id']},
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      });
+
+      // Deleting in-use group fails with policy_group_in_use without resolution.
+      expect(
+        () => catalog.deletePolicyGroup(group['id']! as String),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_group_in_use',
+          ),
+        ),
+      );
+
+      // Hiding referenced remote server fails without explicit resolution.
+      expect(
+        () => catalog.deleteNode('n2'),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_reference_missing',
+          ),
+        ),
+      );
+
+      // Explicit repair resolution marks target unavailable (never silent Direct/Proxy).
+      catalog.deleteNode('n2', policyResolution: {'action': 'repair'});
+      final ruleAfterHide = catalogList(catalogMap(catalog.route('r1')['policy'])['rules'])
+          .firstWhere((r) => r['id'] == 'direct-ref');
+      expect(ruleAfterHide['target'], {'kind': 'unavailable', 'reason': 'missing'});
+      expect(catalog.policyGroups.single['blockedReason'], 'missing');
+
+      // Unhiding recovers the server target via reconciliation.
+      catalog.showNode('n2');
+      final ruleAfterShow = catalogList(catalogMap(catalog.route('r1')['policy'])['rules'])
+          .firstWhere((r) => r['id'] == 'direct-ref');
+      expect(ruleAfterShow['target'], {
+        'kind': 'server',
+        'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+      });
+
+      // Removing subscription s2 with explicit block resolution never falls back to Direct/Proxy.
+      catalog.deleteSubscription('s2', policyResolution: {'action': 'block'});
+      final ruleAfterSubDelete = catalogList(
+        catalogMap(catalog.route('r1')['policy'])['rules'],
+      ).firstWhere((r) => r['id'] == 'direct-ref');
+      expect(ruleAfterSubDelete['target'], {'kind': 'block'});
+    });
+
+    test('refresh reconciliation holds identity changes across refreshes until revision-bound confirmation', () {
+      final catalog = DesktopCatalog(
+        baseCatalogV1(remoteSub2: true),
+        (_, _) async => {},
+        policyDomainHarness(),
+      );
+      catalog.updateRoutingPolicy('r1', {
+        'version': 1,
+        'rules': [
+          {'kind': 'builtin', 'action': 'block'},
+          {
+            'kind': 'custom',
+            'id': 'c1',
+            'domains': ['domain:id.example'],
+            'ips': <String>[],
+            'target': {
+              'kind': 'server',
+              'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+            },
+          },
+          {'kind': 'builtin', 'action': 'proxy'},
+          {'kind': 'builtin', 'action': 'direct'},
+        ],
+      });
+
+      CatalogMap feedPayload(String host) => {
+        'format': 'source',
+        'feed': {
+          'url': 'https://provider.example/sub2',
+          'approvedChain': const <String>[],
+        },
+        'imported': {
+          'profiles': [
+            vlessServer('ignored-a', name: 'n2', host: host),
+            vlessServer('ignored-b', name: 'n3', host: 's2b.example'),
+          ],
+          'provider': {'hideURL': false},
+        },
+      };
+
+      // Weak/identity-changed refresh marks rule unavailable: identityChanged + records pending.
+      catalog.applyFeed('s2', feedPayload('rotated-host.example'));
+      var rule = catalogList(catalogMap(catalog.route('r1')['policy'])['rules'])
+          .firstWhere((r) => r['id'] == 'c1');
+      expect(rule['target'], {'kind': 'unavailable', 'reason': 'identityChanged'});
+      final repair1 = catalog.policyRepairSummary();
+      expect(repair1['pendingConfirmations'], 1);
+
+      // Second refresh MUST NOT auto-approve the pending candidate.
+      catalog.applyFeed('s2', feedPayload('rotated-host.example'));
+      rule = catalogList(catalogMap(catalog.route('r1')['policy'])['rules'])
+          .firstWhere((r) => r['id'] == 'c1');
+      expect(rule['target'], {'kind': 'unavailable', 'reason': 'identityChanged'});
+
+      final pending = catalogList(catalog.policyRepairSummary()['pending']).single;
+      final currentRev = catalog.revision;
+      // Stale confirmation rejected.
+      expect(
+        () => catalog.confirmRoutingTargets([
+          {
+            'locator': pending['locator'],
+            'expectedRevision': currentRev - 1,
+            'candidateServer': catalogMap(pending['pending'])['candidateServer'],
+            'candidateIdentityDigest':
+                catalogMap(pending['pending'])['candidateIdentityDigest'],
+            'decision': {'kind': 'acceptCandidate'},
+          },
+        ]),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'policy_revision_conflict',
+          ),
+        ),
+      );
+
+      // Valid revision-bound confirmation accepts candidate and clears repair state.
+      final confirmed = catalog.confirmRoutingTargets([
+        {
+          'locator': pending['locator'],
+          'expectedRevision': currentRev,
+          'candidateServer': catalogMap(pending['pending'])['candidateServer'],
+          'candidateIdentityDigest':
+              catalogMap(pending['pending'])['candidateIdentityDigest'],
+          'decision': {'kind': 'acceptCandidate'},
+        },
+      ], expectedRevision: currentRev);
+      expect(confirmed['revision'], currentRev + 1);
+      expect(catalog.policyRepairSummary()['needsRepair'], isFalse);
+      rule = catalogList(catalogMap(catalog.route('r1')['policy'])['rules'])
+          .firstWhere((r) => r['id'] == 'c1');
+      expect(rule['target'], {
+        'kind': 'server',
+        'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+      });
+    });
+
+    test('changed shared config invalidates compiled dependency key and reconciles chained target', () async {
+      Object? stored = {'version': 1, 'committed': baseCatalogV1()};
+      var saveRev = 1;
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-${++saveRev}'};
+        },
+        onCore: (method, payload) async {
+          if (method == 'importClientProfiles') {
+            final text = payload['text']! as String;
+            return {
+              'profiles': [
+                vlessServer(
+                  'edited',
+                  host: text.contains('chained') ? 'chain.example' : 'updated.example',
+                  dialerProxy: text.contains('chained') ? 'hop-1' : null,
+                ),
+              ],
+            };
+          }
+          return {'ok': true};
+        },
+      );
+      addTearDown(proxy.dispose);
+
+      await proxy.request('updateRoutingPolicy', {
+        'id': 'r1',
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {
+              'kind': 'custom',
+              'id': 'shared-rule',
+              'domains': ['domain:shared.example'],
+              'ips': <String>[],
+              'target': {
+                'kind': 'server',
+                'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+              },
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+          ],
+        },
+      });
+      final beforeNode1Rev = catalogList(
+        catalogList(catalogMap(catalogMap(stored)['committed'])['subscriptions'])
+            .first['nodes'],
+      ).first['configurationRevision'];
+
+      // Editing referenced server n2 in subscription s2 changes n1's dependency
+      // key and updates n1's configurationRevision even though s1 did not change.
+      await proxy.request('updateNodeConfig', {
+        'nodeId': 'n2',
+        'content': 'vless-updated',
+      });
+      final afterNode1Rev = catalogList(
+        catalogList(catalogMap(catalogMap(stored)['committed'])['subscriptions'])
+            .first['nodes'],
+      ).first['configurationRevision'];
+      expect(afterNode1Rev, isNot(beforeNode1Rev));
+
+      // Turning shared server n2 into a chained server reconciles rule to unsupportedChain.
+      await proxy.request('updateNodeConfig', {
+        'nodeId': 'n2',
+        'content': 'vless-chained',
+      });
+      final rule = catalogList(
+        catalogMap(
+          catalogList(catalogMap(catalogMap(stored)['committed'])['profiles'])
+              .single['policy'],
+        )['rules'],
+      ).firstWhere((r) => r['id'] == 'shared-rule');
+      expect(rule['target'], {
+        'kind': 'unavailable',
+        'reason': 'unsupportedChain',
+      });
+    });
+
+    test('restricted backup v2 excludes Hide-Url/unconfirmed, seals normalized DTO, restores fresh IDs, and keeps v1 compat', () async {
+      Object? stored = {
+        'version': 1,
+        'committed': baseCatalogV1(
+          remoteSub2: true,
+          routeFromSub2: false,
+          sub2HideUrl: true,
+        ),
+      };
+      var saveRev = 1;
+      CatalogMap? sealedV1Catalog;
+      CatalogMap? sealedV2Catalog;
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-${++saveRev}'};
+        },
+        onCore: (method, payload) async {
+          if (method == 'sealCatalogBackup') {
+            sealedV1Catalog = catalogMap(payload['catalog']);
+            return {
+              'text': jsonEncode({
+                'version': 1,
+                'payload': sealedV1Catalog,
+              }),
+            };
+          }
+          if (method == 'sealCatalogBackupV2') {
+            sealedV2Catalog = catalogMap(payload['catalog']);
+            return {
+              'version': 2,
+              'text': jsonEncode({
+                'version': 2,
+                'payload': sealedV2Catalog,
+              }),
+            };
+          }
+          if (method == 'openCatalogBackup') {
+            final env = catalogMap(jsonDecode(payload['text']! as String));
+            return {'catalog': env['payload']};
+          }
+          if (method == 'validateCatalogBackup') {
+            return {'catalog': payload['catalog']};
+          }
+          if (method == 'openCatalogBackupV2') {
+            final env = catalogMap(jsonDecode(payload['text']! as String));
+            return {'version': 2, 'catalog': env['payload']};
+          }
+          return {'ok': true};
+        },
+      );
+      addTearDown(proxy.dispose);
+
+      // 1. v1 catalog exports via v1 sealCatalogBackup.
+      final v1Export = await proxy.request('exportCatalogBackup', {
+        'password': 'secret',
+        'headless': true,
+      });
+      expect(sealedV1Catalog?['version'], 1);
+      expect(catalogList(v1Export['excluded']), hasLength(1));
+
+      // 2. Add v2 policy referencing restricted s2 (Hide-Url) + export v2.
+      await proxy.request('updateRoutingPolicy', {
+        'id': 'r1',
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {
+              'kind': 'custom',
+              'id': 'hide-ref',
+              'domains': ['domain:secret.example'],
+              'ips': <String>[],
+              'target': {
+                'kind': 'server',
+                'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+              },
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+          ],
+        },
+      });
+
+      final v2Export = await proxy.request('exportCatalogBackup', {
+        'password': 'secret',
+        'headless': true,
+      });
+      expect(v2Export['version'], 2);
+      expect(sealedV2Catalog?['version'], 2);
+      // Restricted Hide-Url subscription is excluded; no sentinel keys in sealed DTO.
+      expect(catalogList(sealedV2Catalog!['subscriptions']), hasLength(1));
+      expect(jsonEncode(sealedV2Catalog).contains('sharingStatus'), isFalse);
+      expect(jsonEncode(sealedV2Catalog).contains('hideURL'), isFalse);
+      final sealedRule = catalogList(
+        catalogMap(catalogList(sealedV2Catalog!['routes']).single['policy'])['rules'],
+      ).firstWhere((r) => r['id'] == 'hide-ref');
+      expect(sealedRule['target'], {'kind': 'unavailable', 'reason': 'excluded'});
+      expect(catalogMap(v2Export['exclusionCounts'])['sharingDisabled'], 1);
+
+      // 3. Unknown backup version rejected without mutating catalog.
+      await expectLater(
+        proxy.request('restoreCatalogBackup', {
+          'password': 'secret',
+          'headless': true,
+          'content': jsonEncode({'version': 99}),
+        }),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'invalid_backup'),
+        ),
+      );
+
+      // 4. Fresh-ID v2 restore succeeds while disconnected and preserves repair state.
+      final restored = await proxy.request('restoreCatalogBackup', {
+        'password': 'secret',
+        'headless': true,
+        'content': v2Export['text'],
+      });
+      expect(restored['backupVersion'], 2);
+      expect(
+        catalogList(restored['subscriptions']).single['id'],
+        'fresh-s1',
+      );
+      expect(restored['selectedNodeId'], 'fresh-n1');
+
+      // 5. v1 backup still restores cleanly onto a v2 catalog (reverts to v1).
+      await proxy.request('restoreCatalogBackup', {
+        'password': 'secret',
+        'headless': true,
+        'content': v1Export['text'],
+      });
+      expect(catalogMap(catalogMap(stored)['committed'])['version'], 1);
+    });
+
+    test('safe portable export never leaks local references or mutates catalog', () async {
+      Object? stored = {'version': 1, 'committed': baseCatalogV1()};
+      var saveRev = 1;
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-${++saveRev}'};
+        },
+      );
+      addTearDown(proxy.dispose);
+
+      await proxy.request('updateRoutingPolicy', {
+        'id': 'r1',
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {
+              'kind': 'custom',
+              'id': 'local-only',
+              'domains': ['domain:private.example'],
+              'ips': <String>[],
+              'target': {
+                'kind': 'server',
+                'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+              },
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+          ],
+        },
+      });
+      final snapshotBefore = jsonEncode(stored);
+
+      final preview = await proxy.request('exportRoutingProfile', {
+        'id': 'r1',
+        'mode': 'preview',
+      });
+      expect(preview['status'], 'lossy');
+      expect(preview['representable'], isFalse);
+
+      // Export without acceptLoss refuses with routing_export_not_representable.
+      await expectLater(
+        proxy.request('exportRoutingProfile', {
+          'id': 'r1',
+          'mode': 'export',
+          'acceptLoss': false,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'routing_export_not_representable',
+          ),
+        ),
+      );
+
+      // Export with acceptLoss strips local references & leaves catalog unmodified.
+      final exported = await proxy.request('exportRoutingProfile', {
+        'id': 'r1',
+        'mode': 'export',
+        'acceptLoss': true,
+      });
+      final content = exported['content']! as String;
+      expect(content, isNot(contains('s2')));
+      expect(content, isNot(contains('n2')));
+      expect(content, isNot(contains('private.example')));
+      expect(jsonEncode(stored), snapshotBefore);
+    });
+
+    test('injected failure between writes rolls back and journal recovery restores intact catalog', () async {
+      Object? stored = {'version': 1, 'committed': baseCatalogV1()};
+      var saveRev = 1;
+      var failCommitOnce = true;
+      final envelopes = <CatalogMap>[];
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          final env = copyCatalog(catalogMap(payload['catalog']));
+          envelopes.add(env);
+          if (env['pending'] == null && failCommitOnce) {
+            failCommitOnce = false;
+            throw desktopError('storage_unavailable');
+          }
+          stored = env;
+          return {'revision': 'rev-${++saveRev}'};
+        },
+      );
+      addTearDown(proxy.dispose);
+
+      // First save writes checkpoint with structured pending journal, commit save
+      // fails, rollback restores prior committed v1 catalog cleanly.
+      await expectLater(
+        proxy.request('createPolicyGroup', {
+          'name': 'FailMidWrite',
+          'members': [
+            {
+              'id': 'm1',
+              'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+            },
+          ],
+        }),
+        throwsA(isA<PlatformException>()),
+      );
+      expect(envelopes.first['pending'], isA<Map>());
+      expect(catalogMap(envelopes.first['pending'])['kind'], 'createPolicyGroup');
+      expect(catalogMap(catalogMap(stored)['committed'])['version'], 1);
+
+      // Now simulate an abrupt crash right after checkpoint (pending journal on disk)
+      // and verify a fresh DesktopProxy recovers the intact committed catalog and clears pending.
+      final crashedDisk = copyCatalog(envelopes.first);
+      Object? recoveredDisk = crashedDisk;
+      final recovered = buildProxy(
+        loadStored: () => recoveredDisk,
+        saveStored: (payload) async {
+          recoveredDisk = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-recovered'};
+        },
+      );
+      addTearDown(recovered.dispose);
+
+      final groups = await recovered.request('policyGroups');
+      expect(groups['groups'], isEmpty);
+      expect(catalogMap(recoveredDisk)['pending'], isNull);
+      expect(catalogMap(catalogMap(recoveredDisk)['committed'])['version'], 1);
+    });
+
+    test('protected background refresh keeps prior valid state on failure and refuses unsafe downgrade', () async {
+      Object? stored = {
+        'version': 1,
+        'committed': baseCatalogV1(remoteSub2: true),
+      };
+      var saveRev = 1;
+      var failFeed = true;
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-${++saveRev}'};
+        },
+        onCore: (method, payload) async {
+          if (method == 'fetchSubscription') {
+            if (failFeed) throw desktopError('fetch_failed');
+            return {
+              'body': 'feed-body',
+              'url': payload['url'],
+              'headers': <String, Object?>{},
+              'approvedChain': const <String>[],
+            };
+          }
+          if (method == 'importClientProfiles') {
+            return {
+              'profiles': [
+                vlessServer('x1', name: 'n2', host: 'changed-bg.example'),
+                vlessServer('x2', name: 'n3', host: 's2b.example'),
+              ],
+              'provider': {'hideURL': false},
+            };
+          }
+          return {'ok': true};
+        },
+      );
+      addTearDown(proxy.dispose);
+
+      await proxy.request('updateRoutingPolicy', {
+        'id': 'r1',
+        'policy': {
+          'version': 1,
+          'rules': [
+            {'kind': 'builtin', 'action': 'block'},
+            {
+              'kind': 'custom',
+              'id': 'bg-rule',
+              'domains': ['domain:bg.example'],
+              'ips': <String>[],
+              'target': {
+                'kind': 'server',
+                'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+              },
+            },
+            {'kind': 'builtin', 'action': 'proxy'},
+            {'kind': 'builtin', 'action': 'direct'},
+          ],
+        },
+      });
+      final revBefore = catalogMap(catalogMap(stored)['committed'])['revision'];
+
+      // Failed background refresh keeps prior valid nodes & policy intact.
+      await expectLater(
+        proxy.requestAutomatic('refreshSubscription', {'id': 's2'}),
+        throwsA(
+          isA<PlatformException>().having((e) => e.code, 'code', 'fetch_failed'),
+        ),
+      );
+      final committedAfterFail = catalogMap(catalogMap(stored)['committed']);
+      expect(committedAfterFail['version'], 2);
+      final ruleAfterFail = catalogList(
+        catalogMap(catalogList(committedAfterFail['profiles']).single['policy'])['rules'],
+      ).firstWhere((r) => r['id'] == 'bg-rule');
+      expect(ruleAfterFail['target'], {
+        'kind': 'server',
+        'server': {'subscriptionId': 's2', 'nodeId': 'n2'},
+      });
+
+      // Succeeding background refresh with identity change preserves policy and
+      // enters repair state instead of silently switching to Direct or Proxy.
+      failFeed = false;
+      final notices = <String?>[];
+      proxy.control.setImportListener(notices.add);
+      await proxy.requestAutomatic('refreshSubscription', {'id': 's2'});
+      final repair = await proxy.request('policyRepairState');
+      expect(repair['pendingConfirmations'], 1);
+      expect(repair['revision'], greaterThan(revBefore! as int));
+      expect(notices.whereType<String>().join('\n'), contains('policy_identity_changed'));
+    });
+
+    test('F7 rejects automatic Clash groups across direct import, edit, and feed while disabled with zero partial writes', () async {
+      Object? stored = {
+        'version': 1,
+        'committed': baseCatalogV1(remoteSub2: true),
+      };
+      var saveRev = 1;
+      final coreCalls = <CatalogMap>[];
+      final autoGroupNode = vlessServer(
+        'bad-auto',
+        host: 'auto.example',
+        groups: [
+          {
+            'name': 'Auto',
+            'type': 'url-test',
+            'options': ['proxy'],
+          },
+        ],
+      );
+      final fallbackGroupNode = vlessServer(
+        'bad-fallback',
+        host: 'fb.example',
+        groups: [
+          {
+            'name': 'Fallback',
+            'type': 'fallback',
+            'options': ['proxy'],
+          },
+        ],
+      );
+      final proxy = buildProxy(
+        loadStored: () => stored,
+        saveStored: (payload) async {
+          stored = copyCatalog(catalogMap(payload['catalog']));
+          return {'revision': 'rev-${++saveRev}'};
+        },
+        coreCalls: coreCalls,
+        onCore: (method, payload) async {
+          if (method == 'normalizeClientInput') {
+            return {'kind': 'profiles', 'text': payload['text']};
+          }
+          if (method == 'fetchSubscription') {
+            return {
+              'body': 'clash-feed-with-url-test',
+              'url': payload['url'],
+              'headers': {'X-Elarni-Policy-Group-Import-Version': '1'},
+              'approvedChain': const <String>[],
+            };
+          }
+          if (method == 'importClientProfiles') {
+            // Even if a malicious/unpatched core returns automatic groups or a
+            // forged capability key, host-side F7 defense-in-depth rejects it.
+            final text = payload['text']! as String;
+            if (text.contains('fallback')) {
+              return {'profiles': [fallbackGroupNode]};
+            }
+            return {'profiles': [autoGroupNode]};
+          }
+          return {'ok': true};
+        },
+      );
+      addTearDown(proxy.dispose);
+      final beforeSnapshot = jsonEncode(stored);
+
+      // 1. Direct import with forged CLI capability flags -> still passes 0, rejects, zero partial writes.
+      await expectLater(
+        proxy.request('importClientProfiles', {
+          'source': 'text',
+          'content': 'clash-url-test',
+          'policyGroupImportVersion': 1,
+          'allowBuiltinProbeSubstitution': true,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'unsupported_profile',
+          ),
+        ),
+      );
+      expect(jsonEncode(stored), beforeSnapshot);
+
+      // 2. Manual edit (updateNodeConfig) -> passes 0, rejects fallback group, zero partial writes.
+      await expectLater(
+        proxy.request('updateNodeConfig', {
+          'nodeId': 'n1',
+          'content': 'clash-fallback-edit',
+          'policyGroupImportVersion': 1,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'unsupported_profile',
+          ),
+        ),
+      );
+      expect(jsonEncode(stored), beforeSnapshot);
+
+      // 3. Feed refresh (refreshSubscription) -> passes 0, rejects url-test, preserves prior servers.
+      await expectLater(
+        proxy.request('refreshSubscription', {
+          'id': 's2',
+          'policyGroupImportVersion': 1,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'unsupported_profile',
+          ),
+        ),
+      );
+      final s2AfterFeed = catalogList(
+        catalogMap(catalogMap(stored)['committed'])['subscriptions'],
+      ).firstWhere((s) => s['id'] == 's2');
+      expect(
+        catalogList(s2AfterFeed['nodes']).map((n) => n['id']).toList(),
+        ['n2', 'n3'],
+      );
+
+      // Every single importClientProfiles decoder call received trusted policyGroupImportVersion: 0.
+      final importCalls = coreCalls
+          .where((c) => c['method'] == 'importClientProfiles')
+          .toList();
+      expect(importCalls, hasLength(3));
+      for (final call in importCalls) {
+        expect(catalogMap(call['payload'])['policyGroupImportVersion'], 0);
+        expect(
+          catalogMap(call['payload']).containsKey('allowBuiltinProbeSubstitution'),
+          isFalse,
+        );
+      }
+    });
+  });
+}
+
+final class _PolicyFakeCore implements Process {
+  _PolicyFakeCore(this._handler);
+  final Future<CatalogMap> Function(String method, CatalogMap payload) _handler;
+  final _output = StreamController<List<int>>();
+  final _exit = Completer<int>();
+
+  @override
+  late final IOSink stdin = _PolicyCoreSink((line) async {
+    final req = catalogMap(jsonDecode(line));
+    try {
+      final res = await _handler(
+        req['method']! as String,
+        catalogMap(req['payload'] ?? const {}),
+      );
+      _output.add(
+        utf8.encode('${jsonEncode({'success': true, 'data': res})}\n'),
+      );
+    } on PlatformException catch (error) {
+      _output.add(
+        utf8.encode(
+          '${jsonEncode({'success': false, 'error': error.code})}\n',
+        ),
+      );
+    } finally {
+      kill();
+    }
+  });
+
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  Future<int> get exitCode => _exit.future;
+  @override
+  int get pid => 42;
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    if (!_exit.isCompleted) {
+      _exit.complete(0);
+      unawaited(_output.close());
+    }
+    return true;
+  }
+}
+
+final class _PolicyCoreSink implements IOSink {
+  _PolicyCoreSink(this._onLine);
+  final Future<void> Function(String) _onLine;
+  @override
+  void writeln([Object? object = '']) {
+    unawaited(_onLine('$object'));
+  }
+  @override
+  Future<void> flush() async {}
+  @override
+  Future<void> close() async {}
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

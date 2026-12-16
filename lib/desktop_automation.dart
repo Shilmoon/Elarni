@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'desktop_catalog.dart';
+import 'routing_policy.dart';
 import 'tunnel_channel.dart';
 
 // Monotonic policy state; the owning backend serializes I/O and persists episodes.
@@ -193,6 +194,43 @@ final class DesktopAutomation {
         ],
       },
     }, needed);
+    if (route['policy'] is Map) {
+      final policy = RoutingPolicy.fromMap(catalogMap(route['policy']));
+      bool isNegated(String selector) {
+        final lower = selector.toLowerCase();
+        return lower.startsWith('!') ||
+            lower.startsWith('geoip:!') ||
+            lower.startsWith('geosite:!');
+      }
+
+      for (final rule in policy.rules) {
+        if (rule.kind != 'custom') continue;
+        final canSkip =
+            rule.target?.kind == 'direct' || rule.target?.kind == 'block';
+        for (final value in [...rule.domains, ...rule.ips]) {
+          if (_geodataSelector.hasMatch(value)) {
+            (canSkip && !isNegated(value) ? skipped : needed).add(value);
+          }
+        }
+      }
+      final refServers = <ServerRef>{...policy.referencedServers};
+      final groupById = {
+        for (final g in catalog.policyGroups) g['id'] as String: g,
+      };
+      for (final gid in policy.referencedGroups) {
+        final g = groupById[gid];
+        if (g == null) continue;
+        for (final m in catalogList(g['members'])) {
+          if (m['server'] is Map) {
+            refServers.add(ServerRef.fromMap(catalogMap(m['server'])));
+          }
+        }
+      }
+      for (final srv in refServers) {
+        final found = catalog.findServer(srv);
+        if (found != null) collect(found.node['config'], needed);
+      }
+    }
     final assignments = catalog.data['assignments'];
     for (final source in catalog.sources) {
       if (assignments is Map && assignments[source['id']] == route['id']) {
@@ -258,7 +296,9 @@ final class DesktopAutomation {
       final server = runnable[id];
       if (id == selected || server == null) continue;
       final weight =
-          size(server.node['config']) + size(server.route?['routeModel']);
+          size(server.node['config']) +
+          size(server.route?['routeModel']) +
+          size(server.route?['policy']);
       if (weight > left) continue;
       left -= weight;
       backups.add(id);
