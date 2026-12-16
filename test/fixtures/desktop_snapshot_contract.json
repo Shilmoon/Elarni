@@ -84,6 +84,16 @@
         "expectedManagedStatus": [{"id": "broken-list", "error": "refresh"}]
       },
       {
+        "name": "provider_error_normalized_to_fetch_failed",
+        "providerSubscriptionId": "sub-1",
+        "expectedSource": "subscription",
+        "lists": [{"id": "broken-list", "url": "https://fixture.invalid/broken.txt", "lastSuccessfulFetch": null, "error": "refresh"}],
+        "desktopManagedError": "provider_error",
+        "expectedManagedErrorCode": "fetch_failed",
+        "expectedManagedError": "The download failed. Check this device’s network, then retry.",
+        "expectedManagedStatus": [{"id": "broken-list", "error": "refresh"}]
+      },
+      {
         "name": "mixed_refresh_and_authorization",
         "providerSubscriptionId": "sub-1",
         "expectedSource": "subscription",

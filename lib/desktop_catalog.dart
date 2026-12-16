@@ -1041,11 +1041,12 @@ final class DesktopCatalog {
     'profiles': [
       for (final item in routes)
         () {
-          final managedCode =
-              item['managedError'] is String &&
-                  (item['managedError']! as String).isNotEmpty
-              ? item['managedError']! as String
-              : null;
+          final rawManaged = item['managedError'];
+          final managedCode = switch (rawManaged) {
+            'approval_required' => 'approval_required',
+            final String text when text.isNotEmpty => 'fetch_failed',
+            _ => null,
+          };
           return {
             'id': item['id'],
             'name': item['name'],
