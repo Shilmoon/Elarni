@@ -11621,4 +11621,57 @@ mod policy_group_manifest_tests {
             );
         }
     }
+
+    #[test]
+    fn provider_graph_has_client_expands_each_balancer_once_without_quadratic_scan() {
+        let mut outbounds: Vec<Value> = (0..1000)
+            .map(|i| json!({"tag": format!("ob-{i:04}"), "protocol": "freedom"}))
+            .collect();
+        let exact_selectors: Vec<Value> = (0..1000)
+            .map(|i| json!(format!("elarni-exact:ob-{i:04}")))
+            .collect();
+        let balancers = vec![json!({
+            "tag": "shared-bal",
+            "selector": exact_selectors,
+        })];
+        let rules: Vec<Value> = (0..1000)
+            .map(|i| {
+                json!({
+                    "type": "field",
+                    "domain": [format!("full:r{i}.test")],
+                    "balancerTag": "shared-bal",
+                })
+            })
+            .collect();
+
+        // Worst-case traversal (no client anywhere) must finish quickly without 10^9 comparisons.
+        assert!(!crate::profile::provider_graph_has_client(
+            &outbounds,
+            Some(&balancers),
+            &rules
+        ));
+
+        // Flip the final member to a client outbound and verify exact selector resolution detects it.
+        outbounds[999] = vless(
+            "ob-0999",
+            "last.test",
+            "00000000-0000-4000-8000-000000000999",
+        );
+        assert!(crate::profile::provider_graph_has_client(
+            &outbounds,
+            Some(&balancers),
+            &rules
+        ));
+
+        // Also verify unexpanded prefix selector resolution via BTreeMap range scan.
+        let prefix_balancers = vec![json!({
+            "tag": "shared-bal",
+            "selector": ["ob-099"],
+        })];
+        assert!(crate::profile::provider_graph_has_client(
+            &outbounds,
+            Some(&prefix_balancers),
+            &rules
+        ));
+    }
 }

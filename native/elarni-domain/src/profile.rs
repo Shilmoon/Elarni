@@ -2438,7 +2438,7 @@ fn migrate_udp_hop(outbound: &mut serde_json::Map<String, Value>) {
         .push(json!({"type": "udphop", "settings": settings}));
 }
 
-fn provider_graph_has_client(
+pub(crate) fn provider_graph_has_client(
     provider_outbounds: &[Value],
     balancers: Option<&Vec<Value>>,
     provider_rules: &[Value],
@@ -2453,25 +2453,45 @@ fn provider_graph_has_client(
         .filter_map(|bal| bal["tag"].as_str().map(|tag| (tag, bal)))
         .collect();
 
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
     let mut stack: Vec<&str> = Vec::new();
-    if let Some(first_tag) = provider_outbounds.first().and_then(|ob| ob["tag"].as_str()) {
+    if let Some(first_tag) = provider_outbounds.first().and_then(|ob| ob["tag"].as_str())
+        && visited.insert(first_tag)
+    {
         stack.push(first_tag);
     }
+    let mut seen_balancers: BTreeSet<&str> = BTreeSet::new();
     for rule in provider_rules {
-        if let Some(tag) = nonempty_tag(rule.get("outboundTag")) {
+        if let Some(tag) = nonempty_tag(rule.get("outboundTag"))
+            && visited.insert(tag)
+        {
             stack.push(tag);
         }
         if let Some(bal_tag) = nonempty_tag(rule.get("balancerTag"))
+            && seen_balancers.insert(bal_tag)
             && let Some(bal) = balancers_by_tag.get(bal_tag)
         {
-            if let Some(fallback) = nonempty_tag(bal.get("fallbackTag")) {
+            if let Some(fallback) = nonempty_tag(bal.get("fallbackTag"))
+                && visited.insert(fallback)
+            {
                 stack.push(fallback);
             }
             if let Some(selectors) = bal.get("selector").and_then(Value::as_array) {
                 for sel in selectors.iter().filter_map(Value::as_str) {
-                    for &tag in by_tag.keys() {
-                        if selector_matches(tag, sel) {
+                    if let Some(exact) = sel.strip_prefix("elarni-exact:") {
+                        if let Some((&tag, _)) = by_tag.get_key_value(exact)
+                            && visited.insert(tag)
+                        {
                             stack.push(tag);
+                        }
+                    } else {
+                        for (&tag, _) in by_tag.range(sel..) {
+                            if !tag.starts_with(sel) {
+                                break;
+                            }
+                            if visited.insert(tag) {
+                                stack.push(tag);
+                            }
                         }
                     }
                 }
@@ -2479,11 +2499,7 @@ fn provider_graph_has_client(
         }
     }
 
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
     while let Some(tag) = stack.pop() {
-        if !visited.insert(tag) {
-            continue;
-        }
         let Some(ob) = by_tag.get(tag) else {
             continue;
         };
@@ -2491,9 +2507,13 @@ fn provider_graph_has_client(
             return true;
         }
         for dep in outbound_dependencies(ob) {
-            stack.push(dep);
+            if visited.insert(dep) {
+                stack.push(dep);
+            }
         }
-        if let Some(dep) = nonempty_tag(ob.pointer("/proxySettings/tag")) {
+        if let Some(dep) = nonempty_tag(ob.pointer("/proxySettings/tag"))
+            && visited.insert(dep)
+        {
             stack.push(dep);
         }
     }
