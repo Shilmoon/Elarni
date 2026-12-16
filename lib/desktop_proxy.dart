@@ -789,6 +789,7 @@ final class DesktopProxy {
                     catalogList(
                       catalogMap(context['runtime'])['perAppTargets'],
                     ),
+                    domain: catalog.domain,
                   );
                   if (chained.isNotEmpty) {
                     throw desktopError(
@@ -1028,6 +1029,7 @@ final class DesktopProxy {
         'per_app_target_chained',
         missing: DesktopCatalog.chainedPerAppTargets(
           catalogList(catalogMap(context['runtime'])['perAppTargets']),
+          domain: request,
         ),
       );
     }
@@ -1354,6 +1356,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         ? 'unsupported_profile'
         : 'invalid_profile',
   'subscriptionSchedule' => 'invalid_profile',
+  'perAppTargetEligibility' => 'invalid_configuration',
   'routingOverview' || 'routingCheck' =>
     error is ElarniDomainFailure && error.parseError
         ? 'invalid_routing'

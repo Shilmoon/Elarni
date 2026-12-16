@@ -651,7 +651,10 @@ extension _ProxyCatalog on DesktopProxy {
       if (restart && candidate.selected != null) {
         try {
           final targets = candidate.perAppTargets(candidate.settings);
-          final chained = DesktopCatalog.chainedPerAppTargets(targets);
+          final chained = DesktopCatalog.chainedPerAppTargets(
+            targets,
+            domain: candidate.domain,
+          );
           if (chained.isNotEmpty) {
             throw desktopError('per_app_target_chained', missing: chained);
           }

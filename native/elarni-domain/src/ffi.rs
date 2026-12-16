@@ -674,6 +674,20 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
+        "perAppTargetEligibility" => {
+            let Ok(payload) = serde_json::from_value::<
+                crate::profile::PerAppTargetEligibilityRequest,
+            >(envelope.payload) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid per-app target eligibility payload"}),
+                );
+            };
+            (
+                ELARNI_STATUS_OK,
+                json!(crate::profile::per_app_target_eligibility(&payload)),
+            )
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),

@@ -4969,10 +4969,15 @@ struct NativeControlChecks {
         "xhttpSettings": ["extra": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]]],
       ]),
     ] {
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      let candidate = try withStream(stream)
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
       _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
-      guard !TunnelMethodChannel.outboundDialsThrough(try withStream(stream)) else {
-        throw Failure(message: "\(label) was flagged as chained")
+      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
+        servers: ["candidate": candidate],
+        rules: [(id: apps[0], serverID: "candidate")]
+      )
+      guard eligibility.chained.isEmpty else {
+        throw Failure(message: "\(label) was flagged as chained: \(eligibility.chained)")
       }
     }
     // echSockopt and downloadSettings.tlsSettings.echSockopt (even with penetrate: true) are chained.
@@ -4981,8 +4986,72 @@ struct NativeControlChecks {
       ["network": "xhttp", "sockopt": ["penetrate": true],
        "xhttpSettings": ["extra": ["downloadSettings": ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]]]]],
     ] {
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      let candidate = try withStream(stream)
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
       if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
+      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
+        servers: ["candidate": candidate],
+        rules: [(id: apps[0], serverID: "candidate")]
+      )
+      guard eligibility.chained == [apps[0]] else {
+        throw Failure(message: "live perAppTargetEligibility did not flag chained stream: \(eligibility)")
+      }
+    }
+    // Replay the full Rust-pinned golden fixture against live RoutingDomainDecoder.perAppTargetEligibility.
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/per_app_target_eligibility.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let fixtureRoot = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let fixtureCases = fixtureRoot["cases"] as? [[String: Any]],
+          fixtureCases.count >= 14 else {
+      throw Failure(message: "invalid per_app_target_eligibility.json fixture at \(fixtureURL.path)")
+    }
+    for entry in fixtureCases {
+      guard let name = entry["name"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let servers = payload["servers"] as? [String: Any],
+            let rawRules = payload["rules"] as? [[String: Any]],
+            let expected = entry["response"] as? [String: Any] else {
+        throw Failure(message: "malformed fixture case in per_app_target_eligibility.json")
+      }
+      let expectedDecoded = try RoutingDomainDecoder.decodePerAppTargetEligibility(expected)
+      let rules = try rawRules.map { rule -> (id: String, serverID: String) in
+        guard let id = rule["id"] as? String, let serverID = rule["serverId"] as? String else {
+          throw Failure(message: "malformed rule in fixture case \(name)")
+        }
+        return (id: id, serverID: serverID)
+      }
+      let actual = try RoutingDomainDecoder.perAppTargetEligibility(servers: servers, rules: rules)
+      guard actual == expectedDecoded else {
+        throw Failure(message: "fixture mismatch in \(name): got \(actual), expected \(expectedDecoded)")
+      }
+      let rawReply = try RoutingDomainDecoder.request("perAppTargetEligibility", payload: payload)
+      let rawDecoded = try RoutingDomainDecoder.decodePerAppTargetEligibility(rawReply)
+      guard rawDecoded == expectedDecoded else {
+        throw Failure(message: "raw FFI mismatch in \(name): got \(rawDecoded), expected \(expectedDecoded)")
+      }
+    }
+    // Reject bad schemaVersion and invalid FFI payloads.
+    for badResponse in [
+      ["chained": [], "missing": [], "chainedServers": []] as [String: Any],
+      ["schemaVersion": 2, "chained": [], "missing": [], "chainedServers": []],
+      ["schemaVersion": true, "chained": [], "missing": [], "chainedServers": []],
+      ["schemaVersion": 1, "chained": [1], "missing": [], "chainedServers": []],
+    ] {
+      if (try? RoutingDomainDecoder.decodePerAppTargetEligibility(badResponse)) != nil {
+        throw Failure(message: "decodePerAppTargetEligibility accepted malformed response: \(badResponse)")
+      }
+    }
+    let badStatus = try RoutingDomainDecoder.requestStatus("perAppTargetEligibility", payload: [
+      "servers": [:],
+      "rules": [],
+      "unknownField": true,
+    ])
+    guard badStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+      throw Failure(message: "unknown field returned status \(badStatus.status), expected INVALID_ARGUMENT")
     }
     // Non-string dialerProxy is left to the compiler as unsupported_profile, not per_app_target_chained.
     let nonString = try withStream(["sockopt": ["dialerProxy": 1]])

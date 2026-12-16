@@ -1,9 +1,76 @@
 package com.elarni
 
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+
+/** Replays Rust-pinned verdicts from `native/elarni-domain/tests/fixtures/per_app_target_eligibility.json` without JNI or chain logic. */
+internal class PerAppEligibilityFixture private constructor(
+    val cases: List<JSONObject>,
+    private val chainedByConfig: Map<String, Boolean>,
+) {
+    fun byName(name: String): JSONObject = cases.single { it.getString("name") == name }
+
+    fun server(caseName: String, serverId: String): JSONObject =
+        byName(caseName).getJSONObject("payload").getJSONObject("servers").getJSONObject(serverId)
+
+    fun replay(payload: JSONObject): JSONObject {
+        val servers = payload.getJSONObject("servers")
+        val rules = payload.getJSONArray("rules")
+        val chainedServerSet = LinkedHashSet<String>()
+        servers.keys().forEach { serverId ->
+            val key = Catalog.canonical(servers.get(serverId))
+            val isChained = chainedByConfig[key]
+                ?: error("Server config not pinned in fixture for $serverId: $key")
+            if (isChained) chainedServerSet.add(serverId)
+        }
+        val chained = mutableListOf<String>()
+        val missing = mutableListOf<String>()
+        for (index in 0 until rules.length()) {
+            val rule = rules.getJSONObject(index)
+            val id = rule.getString("id")
+            val serverId = rule.getString("serverId")
+            when {
+                !servers.has(serverId) -> missing.add(id)
+                serverId in chainedServerSet -> chained.add(id)
+            }
+        }
+        return obj(
+            "schemaVersion" to 1,
+            "chained" to JSONArray(chained),
+            "missing" to JSONArray(missing),
+            "chainedServers" to JSONArray(chainedServerSet.sorted()),
+        )
+    }
+
+    companion object {
+        val shared: PerAppEligibilityFixture by lazy { load() }
+
+        private fun load(): PerAppEligibilityFixture {
+            val file = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
+                .map { File(it, "native/elarni-domain/tests/fixtures/per_app_target_eligibility.json") }
+                .first { it.isFile }
+            val root = JSONObject(file.readText())
+            val cases = root.objects("cases")
+            val byConfig = HashMap<String, Boolean>()
+            for (entry in cases) {
+                val servers = entry.getJSONObject("payload").getJSONObject("servers")
+                val chainedServers = entry.getJSONObject("response").strings("chainedServers").toSet()
+                servers.keys().forEach { serverId ->
+                    val canonical = Catalog.canonical(servers.get(serverId))
+                    val isChained = serverId in chainedServers
+                    val previous = byConfig.putIfAbsent(canonical, isChained)
+                    if (previous != null && previous != isChained) {
+                        error("Conflicting fixture verdict for $serverId")
+                    }
+                }
+            }
+            return PerAppEligibilityFixture(cases, byConfig)
+        }
+    }
+}
 
 class CatalogTest {
     // A provider's reply (headers, title, links, flags, interval) is read by the core: Vendor/libXray/share/testdata/provider_reply_cases.json.
@@ -445,49 +512,107 @@ class CatalogTest {
         assertEquals("sharing_disabled", disabledErr?.code)
     }
 
-    @Test fun chainedTargetsMatchesFourPathSpecAndNamesAffectedApps() {
-        fun server(id: String, stream: JSONObject) = obj("id" to id, "format" to "xrayProfile",
-            "config" to obj("outbounds" to JSONArray(listOf(obj("protocol" to "vless", "streamSettings" to stream)))))
+    @Test fun chainedTargetsReplaysSharedGoldenFixtureAndNamesAffectedApps() {
+        val fixture = PerAppEligibilityFixture.shared
+        assertTrue("Expected comprehensive golden fixture", fixture.cases.size >= 14)
+
+        // Replay every Rust-pinned golden fixture case through Catalog.perAppTargetEligibility.
+        for (entry in fixture.cases) {
+            val name = entry.getString("name")
+            val payload = entry.getJSONObject("payload")
+            val serversJson = payload.getJSONObject("servers")
+            val serversMap = LinkedHashMap<String, Any?>()
+            serversJson.keys().forEach { key -> serversMap[key] = serversJson.get(key) }
+            val rulesList = payload.objects("rules").map { it.getString("id") to it.getString("serverId") }
+            val expected = entry.getJSONObject("response")
+            var calls = 0
+            val actual = Catalog.perAppTargetEligibility(serversMap, rulesList) { sent ->
+                calls++
+                assertEquals(name, Catalog.canonical(payload), Catalog.canonical(sent))
+                expected
+            }
+            assertEquals(name, if (rulesList.isEmpty()) 0 else 1, calls)
+            assertEquals(name, expected.strings("chained"), actual.chained)
+            assertEquals(name, expected.strings("missing"), actual.missing)
+            assertEquals(name, expected.strings("chainedServers"), actual.chainedServers)
+
+            // Also verify Catalog.chainedTargets batches JSONObject server nodes in one call.
+            val nodes = serversMap.entries.mapNotNull { (id, config) ->
+                (config as? JSONObject)?.let { obj("id" to id, "format" to "xrayProfile", "config" to it) }
+            }
+            val objectIds = nodes.map { it.getString("id") }.toSet()
+            val processes = rulesList.map { it.first }
+            val targets = JSONObject().apply { rulesList.forEach { (id, serverId) -> put(id, "node:$serverId") } }
+            val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(processes), "perAppTargets" to targets)
+            val expectedCalls = if (rulesList.any { it.second in objectIds }) 1 else 0
+            var batchCalls = 0
+            val chained = Catalog.chainedTargets(settings, nodes, domain = { sent ->
+                batchCalls++
+                fixture.replay(sent)
+            })
+            assertEquals(name, expectedCalls, batchCalls)
+            assertEquals(name, expected.strings("chained"), chained)
+            assertEquals(
+                name,
+                emptyList<String>(),
+                Catalog.chainedTargets(JSONObject(settings.toString()).put("perAppMode", "off"), nodes, domain = { error("off must not invoke domain") }),
+            )
+        }
+
+        // decodePerAppTargetEligibility rejects missing/wrong schemaVersion and non-string entries.
+        for (bad in listOf(
+            obj("chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray()),
+            obj("schemaVersion" to 2, "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray()),
+            obj("schemaVersion" to "1", "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray()),
+            obj("schemaVersion" to true, "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray()),
+            obj("schemaVersion" to 1, "chained" to "bad", "missing" to JSONArray(), "chainedServers" to JSONArray()),
+            obj("schemaVersion" to 1, "chained" to JSONArray(listOf(1)), "missing" to JSONArray(), "chainedServers" to JSONArray()),
+            obj("schemaVersion" to 1, "chained" to JSONArray(), "missing" to JSONArray(listOf(JSONObject.NULL)), "chainedServers" to JSONArray()),
+            obj("schemaVersion" to 1, "chained" to JSONArray(), "missing" to JSONArray(), "chainedServers" to JSONArray(listOf(true))),
+        )) {
+            val err = runCatching { Catalog.decodePerAppTargetEligibility(bad) }.exceptionOrNull() as? AppFailure
+            assertEquals("invalid_input", err?.code)
+        }
+
+        // UID sharing, perAppTargets refusal precedence, and newChainedTargets using fixture configs.
+        val path1Case = "path 1: streamSettings.sockopt.dialerProxy wrapped and bare"
+        val path2Case = "path 2: streamSettings.tlsSettings.echSockopt.dialerProxy"
+        val path4Case = "path 4: downloadSettings.tlsSettings.echSockopt with and without penetrate"
         val nodes = listOf(
-            server("null-d", obj("sockopt" to obj("dialerProxy" to JSONObject.NULL))),
-            server("empty-d", obj("sockopt" to obj("dialerProxy" to ""))),
-            server("nonstring-d", obj("sockopt" to obj("dialerProxy" to 1))),
-            server("mixed-invalid", obj("sockopt" to obj("dialerProxy" to "hop"), "tlsSettings" to obj("echSockopt" to obj("dialerProxy" to 1)))),
-            server("direct-c", obj("sockopt" to obj("dialerProxy" to "hop"))),
-            server("ech-c", obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "hop")))),
-            server("xhttp-c", obj("network" to "xhttp", "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop")))))),
-            server("xhttp-pen", obj("network" to "xhttp", "sockopt" to obj("penetrate" to true),
-                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop")))))),
-            server("xhttp-pen-ech", obj("network" to "xhttp", "sockopt" to obj("penetrate" to true),
-                "xhttpSettings" to obj("extra" to obj("downloadSettings" to obj("tlsSettings" to obj("echSockopt" to obj("dialerProxy" to "hop"))))))),
-            server("nonobj-extra", obj("network" to "xhttp", "xhttpSettings" to obj("extra" to "bad",
-                "downloadSettings" to obj("sockopt" to obj("dialerProxy" to "hop"))))),
+            obj("id" to "plain", "format" to "xrayProfile", "config" to fixture.server(path1Case, "wrapped-plain")),
+            obj("id" to "direct-c", "format" to "xrayProfile", "config" to fixture.server(path1Case, "wrapped-chained")),
+            obj("id" to "ech-c", "format" to "xrayProfile", "config" to fixture.server(path2Case, "wrapped-ech")),
+            obj("id" to "dl-ech-c", "format" to "xrayProfile", "config" to fixture.server(path4Case, "xhttp-ech-pen")),
         )
-        val processes = nodes.map { "com.${it.getString("id")}" }
-        val targets = JSONObject().apply { nodes.forEach { put("com.${it.getString("id")}", "node:${it.getString("id")}") } }
+        val processes = listOf("com.plain", "com.direct", "com.ech", "com.dl-ech")
+        val targets = obj(
+            "com.plain" to "node:plain",
+            "com.direct" to "node:direct-c",
+            "com.ech" to "node:ech-c",
+            "com.dl-ech" to "node:dl-ech-c",
+        )
         val settings = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(processes), "perAppTargets" to targets)
-        val expected = listOf("com.direct-c", "com.ech-c", "com.xhttp-c", "com.xhttp-pen-ech")
-        assertEquals(expected, Catalog.chainedTargets(settings, nodes))
-        assertEquals(emptyList<String>(), Catalog.chainedTargets(JSONObject(settings.toString()).put("perAppMode", "off"), nodes))
+        val expected = listOf("com.direct", "com.ech", "com.dl-ech")
+        assertEquals(expected, Catalog.chainedTargets(settings, nodes, domain = fixture::replay))
         // UID sharing: second app on same UID inherits first app's unchained rule.
-        val uids = mapOf("com.empty-d" to 10100, "com.direct-c" to 10100)
-        assertEquals(listOf("com.ech-c", "com.xhttp-c", "com.xhttp-pen-ech"), Catalog.chainedTargets(settings, nodes, uids::get))
-        // perAppTargets throws per_app_target_chained naming affected apps; missing still wins when present.
+        val uids = mapOf("com.plain" to 10100, "com.direct" to 10100)
+        assertEquals(listOf("com.ech", "com.dl-ech"), Catalog.chainedTargets(settings, nodes, uids::get, fixture::replay))
+        // perAppTargets throws per_app_target_chained naming affected apps; missing still wins when present (without calling domain).
         val catalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "s", "nodes" to JSONArray(nodes))))))
-        val err = runCatching { catalog.perAppTargets(settings) { it } }.exceptionOrNull() as? AppFailure
+        val err = runCatching { catalog.perAppTargets(settings, { it }, fixture::replay) }.exceptionOrNull() as? AppFailure
         assertEquals("per_app_target_chained", err?.code)
         assertEquals(expected, err?.apps)
         val withMissing = JSONObject(settings.toString())
             .put("perAppProcesses", JSONArray(processes + "com.gone"))
             .put("perAppTargets", JSONObject(targets.toString()).put("com.gone", "node:gone"))
-        val missErr = runCatching { catalog.perAppTargets(withMissing) { it } }.exceptionOrNull() as? AppFailure
+        val missErr = runCatching { catalog.perAppTargets(withMissing, { it }) { error("missing must short-circuit before domain") } }.exceptionOrNull() as? AppFailure
         assertEquals("per_app_target_missing", missErr?.code)
         assertEquals(listOf("com.gone"), missErr?.apps)
         // newChainedTargets allows unchanged saves but rejects switching an app from chained A to chained B.
         val onA = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:direct-c"))
         val onB = obj("perAppMode" to "bypass", "perAppProcesses" to JSONArray(listOf("com.a")), "perAppTargets" to obj("com.a" to "node:ech-c"))
-        assertEquals(emptyList<String>(), Catalog.newChainedTargets(onA, onA, nodes))
-        assertEquals(listOf("com.a"), Catalog.newChainedTargets(onA, onB, nodes))
+        assertEquals(emptyList<String>(), Catalog.newChainedTargets(onA, onA, nodes, domain = fixture::replay))
+        assertEquals(listOf("com.a"), Catalog.newChainedTargets(onA, onB, nodes, domain = fixture::replay))
         // importText distinguishes re-importing an existing saved subscription URL from adding a new one.
         val existingCatalog = Catalog(obj("subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "url" to "https://example.com/sub", "nodes" to JSONArray())))))
         val calls = mutableListOf<Pair<String, Boolean>>()
