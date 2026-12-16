@@ -64,5 +64,7 @@
 {"name":"t.example.com","lenLimit":255,"labelLimit":63,"edns0":511,"capacity":null},
 {"name":"t.example.com","lenLimit":255,"labelLimit":63,"edns0":512,"capacity":147},
 {"name":"t.example.com","lenLimit":255,"labelLimit":63,"edns0":4096,"capacity":147},
-{"name":"t.example.com","lenLimit":255,"labelLimit":63,"edns0":4097,"capacity":null}
+{"name":"t.example.com","lenLimit":255,"labelLimit":63,"edns0":4097,"capacity":147},
+{"name":"t.example.com","lenLimit":255,"labelLimit":63,"edns0":16384,"capacity":147},
+{"name":"t.example.com","lenLimit":255,"labelLimit":63,"edns0":16385,"capacity":null}
 ]}

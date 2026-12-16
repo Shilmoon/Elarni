@@ -555,8 +555,11 @@ func xdnsMask(raw any, mtu int) ([]netip.Addr, error) {
 		return refuse(xdnsCategoryDomain, "not 1 to 4 tunnel names")
 	}
 
-	if !xdnsOnlyKeys(settings, "domains", "resolvers", "extraPoll") {
+	if !xdnsOnlyKeys(settings, "domains", "resolvers", "extraPoll", "queriesPerSecond") {
 		return refuse(xdnsCategoryMask, "mask settings key outside the grammar")
+	}
+	if _, ok := xdnsIntIn(settings, "queriesPerSecond", 100, 1, xdns.MaxQueriesPerSecond); !ok {
+		return refuse(xdnsCategoryMask, "queriesPerSecond is not 1 to 1000")
 	}
 	if poll, ok := xdnsInt(settings, "extraPoll", 0); !ok || poll != 0 {
 		return refuse(xdnsCategoryMask, "extraPoll is not 0")
@@ -573,8 +576,8 @@ func xdnsMask(raw any, mtu int) ([]netip.Addr, error) {
 			}
 		}
 		edns0, ok := xdnsInt(domain, "edns0", 0)
-		if !ok || (edns0 != 0 && (edns0 < 512 || edns0 > 1232)) {
-			return refuse(xdnsCategoryMask, "edns0 is not 0 or 512 to 1232")
+		if !ok || (edns0 != 0 && (edns0 < 512 || edns0 > xdns.MaxEDNS0)) {
+			return refuse(xdnsCategoryMask, "edns0 is not 0 or 512 to 16384")
 		}
 		// 0 is Xray's spelling of the default, as an absent key is.
 		length, lengthOK := xdnsIntIn(domain, "lenLimit", 0, 0, 255)

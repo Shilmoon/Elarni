@@ -183,7 +183,7 @@ func xdnsCapacityCases() []xdnsCapacityCase {
 		strings.Join([]string{long, long, long, long[:61]}, "."), "t..example.com", ""} {
 		add(name, 255, 63, 0)
 	}
-	for _, edns0 := range []int{0, 511, 512, 4096, 4097} {
+	for _, edns0 := range []int{0, 511, 512, 4096, 4097, 16384, 16385} {
 		add("t.example.com", 255, 63, edns0)
 	}
 	return cases
