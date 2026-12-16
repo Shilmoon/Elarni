@@ -625,41 +625,27 @@ final class RoutingStore {
     return named.lists.isDisjoint(with: Set(held.skippedGeodata ?? []).symmetricDifference(its.skippedGeodata ?? []))
   }
 
-  private func relatedProfilesPayload(for record: RoutingRecord) -> [[String: Any]] {
-#if os(macOS)
-    guard record.enabled else { return [] }
-    let links = [record.geoipURL ?? "", record.geositeURL ?? ""]
-    return catalog.profiles.compactMap { other in
-      guard other.enabled, other.id != record.id,
-            [other.geoipURL ?? "", other.geositeURL ?? ""] == links,
-            let routeModel = try? Self.decodeRouteModel(other.routeModel) else { return nil }
-      return [
-        "routeModel": routeModel,
-        "servers": other.serverGeodata ?? [],
-      ]
-    }
-#else
-    // The iPhone's extension holds a backup under other rules only when its rules find in the selected server's
-    // files what they find in their own (`sameLists`): lists kept for the others would be read into its memory.
-    return []
-#endif
-  }
-
   /// The lists the other profiles that are on name over the geofile links of profile `id`: its files keep them, for
   /// the servers of those profiles that a core under this one holds behind its own (`sameLists`). None of them is
   /// needed here, and each is asked for by its name alone: a preparation refuses files that lack a list a rule
-  /// negates, and this profile's must not fail for another's rule.
+  /// negates, and this profile's must not fail for another's rule. Each related profile is queried individually so
+  /// large multi-profile catalogs stay well below `elarni-domain`'s 64 MiB request limit.
   private func otherSelectors(_ id: String) -> [String] {
 #if os(macOS)
     guard let record = catalog.profiles.first(where: { $0.id == id }), record.enabled else { return [] }
-    let related = relatedProfilesPayload(for: record)
-    guard !related.isEmpty else { return [] }
-    return (try? RoutingDomainDecoder.geodataRequirements(
-      routeModel: [:],
-      servers: [],
-      relatedProfiles: related,
-      includeRelated: true
-    ).optional) ?? []
+    let links = [record.geoipURL ?? "", record.geositeURL ?? ""]
+    var lists: Set<String> = []
+    for other in catalog.profiles where other.enabled && other.id != record.id &&
+      [other.geoipURL ?? "", other.geositeURL ?? ""] == links {
+      guard let model = try? Self.decodeRouteModel(other.routeModel),
+            let req = try? RoutingDomainDecoder.geodataRequirements(
+              routeModel: model,
+              servers: other.serverGeodata ?? [],
+              includeRelated: false
+            ) else { continue }
+      lists.formUnion(req.lists)
+    }
+    return lists.sorted()
 #else
     // The iPhone's extension holds a backup under other rules only when its rules find in the selected server's
     // files what they find in their own (`sameLists`): lists kept for the others would be read into its memory.
@@ -1026,19 +1012,13 @@ final class RoutingStore {
         let chunked = profile?["UseChunkFiles"] as? Bool == true || profile?["UseChunkFiles"] as? String == "true"
         let refs = serverRefs(assignedSubscriptions(id))
         let servers = try serverSelectors(id)
-#if os(macOS)
-        let includeRelated = previous.enabled
-        let related = includeRelated ? relatedProfilesPayload(for: previous) : []
-#else
-        let includeRelated = false
-        let related: [[String: Any]] = []
-#endif
         let others = otherSelectors(id)
+        let related: [[String: Any]] = others.isEmpty ? [] : [["routeModel": [:] as [String: Any], "servers": others]]
         let collected = try RoutingDomainDecoder.geodataRequirements(
           routeModel: Self.decodeRouteModel(previous.routeModel),
           servers: servers,
           relatedProfiles: related,
-          includeRelated: includeRelated
+          includeRelated: !others.isEmpty
         )
 
         var previousHex = "", seededLegacy = false
