@@ -21,6 +21,9 @@ use serde_json::{Map, Value, json};
 
 use crate::compiler::{CompileError, fnv1a_64, per_app_name_settings};
 use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
+use crate::policy_budget::{
+    BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
+};
 use crate::profile::{
     FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, ProfileEndpoint, ProfileFailover,
     ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections, chooses_among_servers,
@@ -55,11 +58,7 @@ pub struct FailoverLeftOut {
 }
 
 /// The limits of the boundary every platform hands a config over.
-const BUDGET: FailoverBudget = FailoverBudget {
-    config_bytes: 8 << 20,
-    outbounds: 1024,
-    rule_set_bytes: None,
-};
+const BUDGET: FailoverBudget = FailoverBudget::common_ceiling();
 
 /// What the candidates are compared with: the tunnel before any of them joined.
 struct Own {
@@ -106,7 +105,7 @@ where
         rules: tunnel.own_rules,
         preferred_ip: tunnel.preferred_ip,
     };
-    let budget = budget.unwrap_or(BUDGET);
+    let budget = budget.map_or(BUDGET, FailoverBudget::clamped_to_common_ceiling);
     let mut combined = Combined {
         config: tunnel.config,
         failover: tunnel.failover,
@@ -362,16 +361,19 @@ impl Combined {
                 .push(json!(tag));
             Some(set["name"].as_str().ok_or("invalid")?.to_owned())
         } else {
-            let name = format!("{}rules-{}", own.prefix, sets.len() + 1);
+            let set_index = sets.len().checked_add(1).ok_or("budget")?;
+            let name = format!("{}rules-{set_index}", own.prefix);
             let new_set = json!({
                 "name": name, "members": [tag], "routing": routing, "dns": dns,
                 "dnsOutbounds": dns_outbounds});
             if let Some(limit) = budget.rule_set_bytes {
-                let added = serde_json::to_vec(&new_set).map_or(usize::MAX, |bytes| bytes.len());
-                if next.rule_set_bytes.saturating_add(added) > limit {
-                    return Err("budget");
-                }
-                next.rule_set_bytes += added;
+                next.rule_set_bytes = checked_add_serialized_json_bytes(
+                    next.rule_set_bytes,
+                    &new_set,
+                    limit,
+                    BudgetDimension::RuleSetBytes,
+                )
+                .map_err(|_| "budget")?;
             }
             let root = next.config.as_object_mut().ok_or("invalid")?;
             let sets = root
@@ -415,12 +417,8 @@ impl Combined {
         if dials_its_own {
             return Err("endpoint");
         }
-        if outbounds.len() > budget.outbounds
-            || serde_json::to_vec(&next.config)
-                .map_or(true, |bytes| bytes.len() > budget.config_bytes)
-        {
-            return Err("budget");
-        }
+        check_failover_config_budget(&next.config, outbounds.len(), budget)
+            .map_err(|_| "budget")?;
         Ok(next)
     }
 
@@ -561,7 +559,7 @@ impl Placed<'_> {
         );
         // Two outbounds that differ only in their secrets share the hash: the first free suffix.
         let mut name = named.clone();
-        let mut suffix = 0;
+        let mut suffix: usize = 0;
         let shared = loop {
             match self
                 .outbounds
@@ -577,7 +575,7 @@ impl Placed<'_> {
                     }
                 }
             }
-            suffix += 1;
+            suffix = suffix.checked_add(1).ok_or("invalid")?;
             name = format!("{named}-{suffix}");
         };
         if !shared {

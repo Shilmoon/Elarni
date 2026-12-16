@@ -1017,7 +1017,13 @@ pub fn validate_policy_groups(
         if !seen_ids.insert(group.id.as_str()) {
             return Err(PolicyError::InvalidField("groupId"));
         }
-        total_memberships = total_memberships.saturating_add(group.members.len());
+        total_memberships = total_memberships.checked_add(group.members.len()).ok_or(
+            PolicyError::LimitExceeded {
+                field: "totalMemberships",
+                actual: usize::MAX,
+                max: MAX_POLICY_TOTAL_MEMBERSHIPS,
+            },
+        )?;
         ensure_limit(
             "totalMemberships",
             total_memberships,

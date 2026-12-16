@@ -20,7 +20,7 @@ pub const ELARNI_SCHEMA_MAX: u32 = 1;
 // A change preview carries every node's compiled config twice; large
 // subscriptions with long routing lists exceed 8 MiB.
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 
 pub type ElarniStatus = u32;
 pub const ELARNI_STATUS_OK: ElarniStatus = 0;
@@ -227,7 +227,7 @@ pub unsafe extern "C" fn elarni_request(
     if request.is_null() || request_len == 0 {
         return ELARNI_STATUS_INVALID_ARGUMENT;
     }
-    if request_len > MAX_REQUEST_BYTES {
+    if crate::policy_budget::check_ffi_request_size(request_len).is_err() {
         return ELARNI_STATUS_REQUEST_TOO_LARGE;
     }
 
@@ -240,12 +240,32 @@ pub unsafe extern "C" fn elarni_request(
             json!({"error": "internal panic contained"}),
         ),
     };
-    let Ok(mut bytes) = serde_json::to_vec(&response) else {
-        return ELARNI_STATUS_PANIC;
-    };
     // Refused without a response, whether this one or the one an operation stands in for is too
-    // large.
-    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE || bytes.len() > MAX_RESPONSE_BYTES {
+    // large. Measure serialized size before allocating so oversized responses never allocate
+    // unbounded memory.
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE {
+        return ELARNI_STATUS_RESPONSE_TOO_LARGE;
+    }
+    let exact_len = match crate::policy_budget::serialized_json_len_within(
+        &response,
+        MAX_RESPONSE_BYTES as u64,
+        crate::policy_budget::BudgetDimension::FfiResponseBytes,
+    ) {
+        Ok(len) => match usize::try_from(len) {
+            Ok(len) => len,
+            Err(_) => return ELARNI_STATUS_RESPONSE_TOO_LARGE,
+        },
+        Err(
+            crate::policy_budget::BudgetError::Exceeded { .. }
+            | crate::policy_budget::BudgetError::Overflow { .. },
+        ) => return ELARNI_STATUS_RESPONSE_TOO_LARGE,
+        Err(crate::policy_budget::BudgetError::Policy(_)) => return ELARNI_STATUS_PANIC,
+    };
+    let mut bytes = Vec::with_capacity(exact_len);
+    if serde_json::to_writer(&mut bytes, &response).is_err() {
+        return ELARNI_STATUS_PANIC;
+    }
+    if crate::policy_budget::check_ffi_response_size(bytes.len()).is_err() {
         return ELARNI_STATUS_RESPONSE_TOO_LARGE;
     }
     output.data = bytes.as_mut_ptr();
@@ -781,6 +801,23 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "routingPolicyBudget" => {
+            let Ok(typed) = serde_json::from_slice::<
+                TypedRequestEnvelope<crate::policy_budget::PolicyBudgetRequest>,
+            >(request) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({
+                        "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+                        "error": "invalid routing policy budget payload",
+                    }),
+                );
+            };
+            match crate::policy_budget::evaluate_policy_budget(&typed.payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(error) => policy_error_response(error),
+            }
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
@@ -797,6 +834,16 @@ fn policy_error_response(error: crate::policy::PolicyError) -> (ElarniStatus, Va
                 "error": error.to_string(),
                 "policyVersionMin": crate::policy::ROUTING_POLICY_VERSION,
                 "policyVersionMax": crate::policy::ROUTING_POLICY_VERSION,
+            }),
+        ),
+        crate::policy::PolicyError::LimitExceeded { field, actual, max } => (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({
+                "code": error.code_str(),
+                "dimension": field,
+                "actual": actual,
+                "allowed": max,
+                "error": error.to_string(),
             }),
         ),
         other => (
@@ -924,7 +971,13 @@ fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
         Err(refused) => return refused,
     };
     // The compile operation's response is refused when it is too large (elarni_request).
-    if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() > MAX_RESPONSE_BYTES) {
+    if crate::policy_budget::serialized_json_len_within(
+        &response,
+        MAX_RESPONSE_BYTES as u64,
+        crate::policy_budget::BudgetDimension::FfiResponseBytes,
+    )
+    .is_err()
+    {
         return (ELARNI_STATUS_RESPONSE_TOO_LARGE, Value::Null);
     }
     let Ok(config) = serde_json::from_slice::<Value>(&config) else {

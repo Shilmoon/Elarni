@@ -316,6 +316,137 @@ pub struct FailoverBudget {
     pub rule_set_bytes: Option<usize>,
 }
 
+impl FailoverBudget {
+    /// Common absolute ceiling enforced across all platforms (8 MiB config, 1,024 outbounds).
+    pub const fn common_ceiling() -> Self {
+        Self {
+            config_bytes: crate::policy_budget::COMMON_MAX_CONFIG_BYTES,
+            outbounds: crate::policy_budget::COMMON_MAX_OUTBOUNDS,
+            rule_set_bytes: None,
+        }
+    }
+
+    /// Clamps this budget to the common absolute ceiling (never raising limits above 8 MiB / 1,024).
+    pub const fn clamped_to_common_ceiling(self) -> Self {
+        let config_bytes = if self.config_bytes < crate::policy_budget::COMMON_MAX_CONFIG_BYTES {
+            self.config_bytes
+        } else {
+            crate::policy_budget::COMMON_MAX_CONFIG_BYTES
+        };
+        let outbounds = if self.outbounds < crate::policy_budget::COMMON_MAX_OUTBOUNDS {
+            self.outbounds
+        } else {
+            crate::policy_budget::COMMON_MAX_OUTBOUNDS
+        };
+        let rule_set_bytes = match self.rule_set_bytes {
+            Some(limit) if limit < crate::policy_budget::COMMON_MAX_CONFIG_BYTES => Some(limit),
+            Some(_) => Some(crate::policy_budget::COMMON_MAX_CONFIG_BYTES),
+            None => None,
+        };
+        Self {
+            config_bytes,
+            outbounds,
+            rule_set_bytes,
+        }
+    }
+
+    /// Default config/outbound budget for a trusted [`DeviceClass`] and policy activation mode.
+    pub const fn for_device_class(device_class: DeviceClass, policy_active: bool) -> Self {
+        let limits =
+            crate::policy_budget::PolicyBudgetLimits::for_device_class(device_class, policy_active);
+        Self {
+            config_bytes: limits.final_config_bytes as usize,
+            outbounds: limits.final_outbounds as usize,
+            rule_set_bytes: None,
+        }
+    }
+
+    /// Enforces the lower of `self` and `other` on every dimension, clamped to the common ceiling.
+    pub const fn intersect(self, other: Self) -> Self {
+        let a = self.clamped_to_common_ceiling();
+        let b = other.clamped_to_common_ceiling();
+        let config_bytes = if a.config_bytes < b.config_bytes {
+            a.config_bytes
+        } else {
+            b.config_bytes
+        };
+        let outbounds = if a.outbounds < b.outbounds {
+            a.outbounds
+        } else {
+            b.outbounds
+        };
+        let rule_set_bytes = match (a.rule_set_bytes, b.rule_set_bytes) {
+            (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
+        Self {
+            config_bytes,
+            outbounds,
+            rule_set_bytes,
+        }
+    }
+}
+
+/// Trusted platform device class controlling hard policy admission limits (Plan §2.2).
+/// Desktop and CLI share the Desktop/CLI limits; iOS enforces narrower extension budgets.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceClass {
+    Ios,
+    Android,
+    Desktop,
+    Cli,
+}
+
+impl<'de> Deserialize<'de> for DeviceClass {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "ios" => Ok(Self::Ios),
+            "android" => Ok(Self::Android),
+            "desktop" => Ok(Self::Desktop),
+            "cli" => Ok(Self::Cli),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &["ios", "android", "desktop", "cli"],
+            )),
+        }
+    }
+}
+
+impl DeviceClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Android => "android",
+            Self::Desktop => "desktop",
+            Self::Cli => "cli",
+        }
+    }
+
+    pub const fn is_ios(self) -> bool {
+        matches!(self, Self::Ios)
+    }
+
+    pub const fn policy_limits(self) -> crate::policy_budget::PolicyBudgetLimits {
+        crate::policy_budget::PolicyBudgetLimits::for_device_class(self, true)
+    }
+
+    pub const fn budget_limits(
+        self,
+        policy_active: bool,
+    ) -> crate::policy_budget::PolicyBudgetLimits {
+        crate::policy_budget::PolicyBudgetLimits::for_device_class(self, policy_active)
+    }
+}
+
+impl fmt::Display for DeviceClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `target` is direct, routing, block, server (with `server`: a node's outbound, or a
 /// profile whose first outbound carries it) or proxy (with `proxy`: a socks:// or
 /// http:// URL on this device).
@@ -835,5 +966,39 @@ impl RouteModelV2 {
             crate::routing::MAX_ROUTE_MODEL_BYTES,
         )?;
         Ok(())
+    }
+
+    /// Returns the exact compact UTF-8 serialized JSON byte length of this v2 route model.
+    pub fn encoded_json_bytes(&self) -> Result<u64, PolicyError> {
+        crate::policy_budget::serialized_json_len(self).map_err(|err| match err {
+            crate::policy_budget::BudgetError::Policy(policy_err) => policy_err,
+            crate::policy_budget::BudgetError::Overflow { .. } => PolicyError::LimitExceeded {
+                field: "effectiveRouteModelBytes",
+                actual: usize::MAX,
+                max: crate::routing::MAX_ROUTE_MODEL_BYTES,
+            },
+            crate::policy_budget::BudgetError::Exceeded {
+                actual, allowed, ..
+            } => PolicyError::LimitExceeded {
+                field: "effectiveRouteModelBytes",
+                actual: usize::try_from(actual).unwrap_or(usize::MAX),
+                max: usize::try_from(allowed).unwrap_or(usize::MAX),
+            },
+        })
+    }
+
+    /// Validates this v2 route model and enforces the trusted device class's effective route model
+    /// serialized byte cap (2 MiB on iOS when policy routing is active; 8 MiB otherwise).
+    pub fn validate_for_device_class(
+        &self,
+        device_class: DeviceClass,
+        policy_active: bool,
+    ) -> Result<(), PolicyError> {
+        self.validate()?;
+        let limits = device_class.budget_limits(policy_active);
+        let max_bytes = usize::try_from(limits.effective_route_model_bytes).unwrap_or(usize::MAX);
+        let encoded_bytes = self.encoded_json_bytes()?;
+        let actual = usize::try_from(encoded_bytes).unwrap_or(usize::MAX);
+        ensure_limit("effectiveRouteModelBytes", actual, max_bytes)
     }
 }
