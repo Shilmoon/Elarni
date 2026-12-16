@@ -802,6 +802,22 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
         }
         "routingPolicyBudget" => {
+            if let Ok(probe) = serde_json::from_slice::<
+                TypedRequestEnvelope<crate::policy_budget::UniqueJsonObject>,
+            >(request)
+                && let Some(ver) = probe
+                    .payload
+                    .0
+                    .get("policyVersion")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                && ver != crate::policy::ROUTING_POLICY_VERSION
+            {
+                return policy_error_response(crate::policy::PolicyError::UnsupportedVersion {
+                    field: "policyVersion",
+                    version: ver,
+                });
+            }
             let Ok(typed) = serde_json::from_slice::<
                 TypedRequestEnvelope<crate::policy_budget::PolicyBudgetRequest>,
             >(request) else {

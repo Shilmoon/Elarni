@@ -13,12 +13,13 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+use crate::catalog::Sha256Hasher;
 pub use crate::model::DeviceClass;
-use crate::model::{FailoverBudget, RouteModelV2};
+use crate::model::{EffectiveTarget, FailoverBudget, RouteModelV2};
 use crate::policy::{
-    MAX_POLICY_MATCHER_BYTES, PolicyCatalogContext, PolicyError, PolicyErrorCode, PolicyTarget,
-    ROUTING_POLICY_VERSION, RoutingPolicy, ServerRef, deserialize_object, some_non_null,
-    validate_id,
+    MAX_POLICY_MATCHER_BYTES, ManagedListState, PolicyCatalogContext, PolicyError, PolicyErrorCode,
+    PolicyRule, PolicyTarget, ROUTING_POLICY_VERSION, ResolvedRouteModelV2, RoutingPolicy,
+    ServerRef, deserialize_object, some_non_null, validate_id,
 };
 
 // Common absolute ceilings shared across all platforms (Plan §2.2).
@@ -56,6 +57,15 @@ pub(crate) const IOS_MAX_INPUT_BYTES: u64 = 768 * 1024;
 /// Structural request array bound strictly above every device admission limit so N+1
 /// tests always report `policy_budget_exceeded` rather than structural `policy_invalid`.
 const MAX_BUDGET_ITEMS: usize = 4_096;
+
+/// Exact byte length of `"elarniRuleSets":{"sets":[]}` (26 prefix + 2 suffix).
+const RULE_SETS_CONTAINER_BYTES: u64 = 28;
+/// Exact byte length of `"outbounds":` (12 bytes).
+const OUTBOUNDS_KEY_COLON_BYTES: u64 = 12;
+/// Exact byte length of `"outbounds":[]` (14 bytes).
+const OUTBOUNDS_CONTAINER_BYTES: u64 = 14;
+/// Exact byte length of `{}` (2 bytes).
+const EMPTY_OBJECT_BYTES: u64 = 2;
 
 fn default_true() -> bool {
     true
@@ -551,6 +561,19 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
     }
 }
 
+/// Top-level JSON object without duplicate keys anywhere in the tree (used by `ffi.rs` to probe
+/// `policyVersion` strictly before full v1 payload decode).
+pub(crate) struct UniqueJsonObject(pub(crate) Map<String, Value>);
+
+impl<'de> Deserialize<'de> for UniqueJsonObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match UniqueJsonValue::deserialize(deserializer)? {
+            UniqueJsonValue(Value::Object(map)) => Ok(Self(map)),
+            _ => Err(de::Error::custom("expected a JSON object")),
+        }
+    }
+}
+
 /// Materialized payload whose exact compact UTF-8 serialized JSON byte length is measured.
 #[derive(Clone, Eq, PartialEq, Serialize)]
 #[serde(
@@ -559,13 +582,16 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
     rename_all_fields = "camelCase"
 )]
 pub enum BudgetPayload {
-    /// Structured JSON value; measured via `serde_json` streaming serialization (captures all
-    /// nested string escaping, delimiters, and field overhead).
+    /// Non-null structured JSON value; measured via `serde_json` streaming serialization (captures
+    /// all nested string escaping, delimiters, and field overhead).
     Json { value: Value },
-    /// Raw text that is serialized as a JSON string value (captures surrounding quotes and every
-    /// `\"`, `\\`, `\n`, `\u00xx` escape expansion rather than naive `text.len()`).
+    /// Raw text serialized as a JSON string value (captures surrounding quotes and every
+    /// `\"`, `\\`, `\n`, `\u00xx` escape expansion rather than naive `text.len()`). For config,
+    /// outbound, and rule-set payloads, `text` is also strictly parsed as JSON to verify structure
+    /// and outbound counts.
     JsonString { text: String },
-    /// Exact pre-measured serialized byte length (for digest-checked files or preflight checks).
+    /// Exact pre-measured serialized byte length (for opaque preflight checks; cannot claim
+    /// shared-storage deduplication without verifiable content identity).
     MeasuredBytes { bytes: u64 },
 }
 
@@ -585,12 +611,18 @@ impl<'de> Deserialize<'de> for BudgetPayload {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw: RawBudgetPayload = deserialize_object(deserializer)?;
         match raw.kind.as_str() {
-            "json" if raw.text.is_none() && raw.bytes.is_none() => Ok(Self::Json {
-                value: raw
+            "json" if raw.text.is_none() && raw.bytes.is_none() => {
+                let value = raw
                     .value
                     .ok_or_else(|| de::Error::missing_field("value"))?
-                    .0,
-            }),
+                    .0;
+                if value.is_null() {
+                    return Err(de::Error::custom(
+                        "null is not allowed in budget payload value",
+                    ));
+                }
+                Ok(Self::Json { value })
+            }
             "jsonString" if raw.value.is_none() && raw.bytes.is_none() => Ok(Self::JsonString {
                 text: raw.text.ok_or_else(|| de::Error::missing_field("text"))?,
             }),
@@ -648,7 +680,12 @@ impl BudgetPayload {
         allowed: u64,
     ) -> Result<u64, BudgetError> {
         match self {
-            Self::Json { value } => serialized_json_len_for(value, dimension, allowed),
+            Self::Json { value } => {
+                if value.is_null() {
+                    return Err(BudgetError::Policy(PolicyError::InvalidField("payload")));
+                }
+                serialized_json_len_for(value, dimension, allowed)
+            }
             Self::JsonString { text } => serialized_json_len_for(text, dimension, allowed),
             Self::MeasuredBytes { bytes } => Ok(*bytes),
         }
@@ -658,9 +695,9 @@ impl BudgetPayload {
 closed_struct! {
     /// Materialized input item charged toward `inputBytes` (including iOS's 768 KiB cap).
     ///
-    /// Shared inputs are counted once ONLY when they carry the same `shared_storage_id` (and the
-    /// same serialized byte length). Items without `shared_storage_id` are distinct copies and are
-    /// always charged separately.
+    /// Shared inputs are counted once ONLY when they carry the same `shared_storage_id` AND have
+    /// an identical SHA-256 content digest over their canonical serialized materialized bytes.
+    /// Opaque `MeasuredBytes` cannot claim shared-storage deduplication.
     pub struct BudgetInput (RawBudgetInput) {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
         pub shared_storage_id: Option<String>,
@@ -713,15 +750,15 @@ closed_struct! {
         pub config: Option<BudgetInput>,
         #[serde(default)]
         pub physical_endpoints: u64,
-        #[serde(default)]
-        pub outbounds: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub outbounds: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
         pub compiled_outbound: Option<BudgetPayload>,
     }
 }
 redacted_debug!(
     PolicyServerBudgetItem,
-    "PolicyServerBudgetItem([REDACTED], hasConfig={}, endpoints={}, outbounds={}, hasCompiled={})",
+    "PolicyServerBudgetItem([REDACTED], hasConfig={}, endpoints={}, outbounds={:?}, hasCompiled={})",
     |s| s.config.is_some(),
     s.physical_endpoints,
     s.outbounds,
@@ -765,10 +802,12 @@ closed_struct! {
     pub struct BudgetHelper (RawBudgetHelper) {
         #[serde(default)]
         pub kind: BudgetHelperKind,
-        #[serde(default)]
-        pub outbounds: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub outbounds: Option<u64>,
         #[serde(default)]
         pub physical_endpoints: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub section_key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
         pub payload: Option<BudgetPayload>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
@@ -777,10 +816,11 @@ closed_struct! {
 }
 redacted_debug!(
     BudgetHelper,
-    "BudgetHelper(kind={:?}, outbounds={}, endpoints={}, hasPayload={}, hasInput={})",
+    "BudgetHelper(kind={:?}, outbounds={:?}, endpoints={}, hasSectionKey={}, hasPayload={}, hasInput={})",
     |s| s.kind,
     s.outbounds,
     s.physical_endpoints,
+    s.section_key.is_some(),
     s.payload.is_some(),
     s.input.is_some()
 );
@@ -790,7 +830,8 @@ closed_struct! {
     ///
     /// Recovery instances are intentionally separate from policy servers and always count their own
     /// outbounds, physical endpoints, and compiled payloads separately. Input bytes (`config_input`
-    /// and `route_model_input`) are deduplicated ONLY when they share an explicit `shared_storage_id`.
+    /// and `route_model_input`) are deduplicated ONLY when they share an explicit `shared_storage_id`
+    /// with a cryptographically verified matching SHA-256 content digest.
     #[derive(Default)]
     pub struct RecoveryCandidateBudgetInput (RawRecoveryCandidateBudgetInput) {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
@@ -830,41 +871,104 @@ redacted_debug!(
     s.reachable_groups.len()
 );
 
-closed_struct! {
-    /// Request payload for `routingPolicyBudget` (Plan §§2.2, 3.5).
-    pub struct PolicyBudgetRequest (RawPolicyBudgetRequest) {
-        pub policy_version: u32,
-        pub device_class: DeviceClass,
-        #[serde(default = "default_true")]
-        pub policy_active: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub requested_limits: Option<RequestedBudgetLimits>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub primary_config: Option<BudgetInput>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub effective_route_model: Option<BudgetInput>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub extra_configs: Vec<BudgetInput>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub direct_policy_servers: Vec<ServerRef>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub reachable_groups: Vec<ReachablePolicyGroupInput>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub policy_servers: Vec<PolicyServerBudgetItem>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub base_config: Option<BudgetPayload>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub base_outbounds: Option<u64>,
-        #[serde(default)]
-        pub required_additional_physical_endpoints: u64,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub helpers: Vec<BudgetHelper>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub probes: Option<ProbeBudgetInput>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pub recovery_candidates: Vec<RecoveryCandidateBudgetInput>,
+/// Request payload for `routingPolicyBudget` (Plan §§2.2, 3.5).
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyBudgetRequest {
+    pub policy_version: u32,
+    pub device_class: DeviceClass,
+    #[serde(default = "default_true")]
+    pub policy_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_limits: Option<RequestedBudgetLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_config: Option<BudgetInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_route_model: Option<BudgetInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_configs: Vec<BudgetInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_policy_servers: Vec<ServerRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachable_groups: Vec<ReachablePolicyGroupInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_servers: Vec<PolicyServerBudgetItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_config: Option<BudgetPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_outbounds: Option<u64>,
+    #[serde(default)]
+    pub required_additional_physical_endpoints: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<BudgetHelper>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<ProbeBudgetInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_candidates: Vec<RecoveryCandidateBudgetInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyBudgetRequest {
+    policy_version: u32,
+    device_class: DeviceClass,
+    #[serde(default = "default_true")]
+    policy_active: bool,
+    #[serde(default, deserialize_with = "some_non_null")]
+    requested_limits: Option<RequestedBudgetLimits>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    primary_config: Option<BudgetInput>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    effective_route_model: Option<BudgetInput>,
+    #[serde(default)]
+    extra_configs: Vec<BudgetInput>,
+    #[serde(default)]
+    direct_policy_servers: Vec<ServerRef>,
+    #[serde(default)]
+    reachable_groups: Vec<ReachablePolicyGroupInput>,
+    #[serde(default)]
+    policy_servers: Vec<PolicyServerBudgetItem>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    base_config: Option<BudgetPayload>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    base_outbounds: Option<u64>,
+    #[serde(default)]
+    required_additional_physical_endpoints: u64,
+    #[serde(default)]
+    helpers: Vec<BudgetHelper>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    probes: Option<ProbeBudgetInput>,
+    #[serde(default)]
+    recovery_candidates: Vec<RecoveryCandidateBudgetInput>,
+}
+
+impl<'de> Deserialize<'de> for PolicyBudgetRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyBudgetRequest = deserialize_object(deserializer)?;
+        if raw.policy_version != ROUTING_POLICY_VERSION {
+            return Err(de::Error::custom("unsupported policyVersion"));
+        }
+        Ok(Self {
+            policy_version: raw.policy_version,
+            device_class: raw.device_class,
+            policy_active: raw.policy_active,
+            requested_limits: raw.requested_limits,
+            primary_config: raw.primary_config,
+            effective_route_model: raw.effective_route_model,
+            extra_configs: raw.extra_configs,
+            direct_policy_servers: raw.direct_policy_servers,
+            reachable_groups: raw.reachable_groups,
+            policy_servers: raw.policy_servers,
+            base_config: raw.base_config,
+            base_outbounds: raw.base_outbounds,
+            required_additional_physical_endpoints: raw.required_additional_physical_endpoints,
+            helpers: raw.helpers,
+            probes: raw.probes,
+            recovery_candidates: raw.recovery_candidates,
+        })
     }
 }
+
 redacted_debug!(
     PolicyBudgetRequest,
     "PolicyBudgetRequest(v{}, device={:?}, policyActive={}, hasRequestedLimits={}, hasPrimary={}, hasRouteModel={}, extraConfigs={}, directServers={}, groups={}, serverItems={}, hasBaseConfig={}, baseOutbounds={:?}, extraEndpoints={}, helpers={}, hasProbes={}, recoveryCandidates={})",
@@ -1079,6 +1183,44 @@ impl io::Write for CountingWriter {
     }
 }
 
+struct HashingCountingWriter {
+    bytes: u64,
+    hasher: Sha256Hasher,
+    overflowed: bool,
+}
+
+impl HashingCountingWriter {
+    fn new(domain: u8) -> Self {
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(&[domain]);
+        Self {
+            bytes: 0,
+            hasher,
+            overflowed: false,
+        }
+    }
+}
+
+impl io::Write for HashingCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Ok(added) = u64::try_from(buf.len()) else {
+            self.overflowed = true;
+            return Err(io::Error::other("serialized length overflow"));
+        };
+        let Some(next) = self.bytes.checked_add(added) else {
+            self.overflowed = true;
+            return Err(io::Error::other("serialized length overflow"));
+        };
+        self.bytes = next;
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn serialized_json_len_for<T: Serialize + ?Sized>(
     value: &T,
     dimension: BudgetDimension,
@@ -1097,15 +1239,30 @@ fn serialized_json_len_for<T: Serialize + ?Sized>(
     }
 }
 
+fn serialized_json_len_and_digest<T: Serialize + ?Sized>(
+    value: &T,
+    domain: u8,
+    dimension: BudgetDimension,
+    allowed: u64,
+) -> Result<(u64, [u8; 32]), BudgetError> {
+    let mut writer = HashingCountingWriter::new(domain);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok((writer.bytes, writer.hasher.finish_bytes())),
+        Err(_) if writer.overflowed => Err(BudgetError::Overflow { dimension, allowed }),
+        Err(_) => Err(BudgetError::Policy(PolicyError::InvalidField("payload"))),
+    }
+}
+
 /// Measures the exact compact UTF-8 serialized JSON byte length of `value` without allocating
 /// an intermediate JSON buffer, using checked arithmetic throughout.
 pub fn serialized_json_len<T: Serialize + ?Sized>(value: &T) -> Result<u64, BudgetError> {
     serialized_json_len_for(value, BudgetDimension::FinalConfigBytes, u64::MAX)
 }
 
-/// Measures the exact compact UTF-8 serialized JSON byte length of `value`, stopping immediately
-/// once `limit` bytes are exceeded without allocating a JSON buffer.
-pub fn serialized_json_len_within<T: Serialize + ?Sized>(
+/// Early-stopping streaming JSON length check used strictly for FFI response-size refusal
+/// (`MAX_RESPONSE_BYTES`) so oversized responses abort immediately without allocating.
+/// Note: on `Exceeded`, the returned `actual` is an early-stopped lower bound, NOT an exact total.
+pub(crate) fn serialized_json_len_within<T: Serialize + ?Sized>(
     value: &T,
     limit: u64,
     dimension: BudgetDimension,
@@ -1202,8 +1359,8 @@ pub const fn checked_mul_within(
 }
 
 /// Checked `current + serialized_json_len(value) <= limit` helper used by `rule_sets.rs` and
-/// downstream compiler stages. Stops streaming as soon as `limit` is exceeded and fails closed
-/// on both `u64` and `usize` overflow.
+/// downstream compiler stages. Computes the exact streaming serialized byte count (zero heap
+/// buffer allocation) and fails closed on both `u64` and `usize` overflow.
 pub fn checked_add_serialized_json_bytes<T: Serialize + ?Sized>(
     current: usize,
     value: &T,
@@ -1218,40 +1375,7 @@ pub fn checked_add_serialized_json_bytes<T: Serialize + ?Sized>(
         dimension,
         allowed: u64::MAX,
     })?;
-    if current_u64 > limit_u64 {
-        return Err(BudgetError::Exceeded {
-            dimension,
-            actual: current_u64,
-            allowed: limit_u64,
-        });
-    }
-    let remaining = limit_u64 - current_u64;
-    let added = match serialized_json_len_within(value, remaining, dimension) {
-        Ok(added) => added,
-        Err(BudgetError::Exceeded {
-            actual: added_so_far,
-            ..
-        }) => {
-            return match current_u64.checked_add(added_so_far) {
-                Some(total) => Err(BudgetError::Exceeded {
-                    dimension,
-                    actual: total,
-                    allowed: limit_u64,
-                }),
-                None => Err(BudgetError::Overflow {
-                    dimension,
-                    allowed: limit_u64,
-                }),
-            };
-        }
-        Err(BudgetError::Overflow { .. }) => {
-            return Err(BudgetError::Overflow {
-                dimension,
-                allowed: limit_u64,
-            });
-        }
-        Err(err) => return Err(err),
-    };
+    let added = serialized_json_len_for(value, dimension, limit_u64)?;
     let total = checked_add_within(current_u64, added, limit_u64, dimension)?;
     usize::try_from(total).map_err(|_| BudgetError::Overflow {
         dimension,
@@ -1260,32 +1384,41 @@ pub fn checked_add_serialized_json_bytes<T: Serialize + ?Sized>(
 }
 
 /// Checks a compiled Xray JSON configuration against `limits.final_outbounds` and
-/// `limits.final_config_bytes`, measuring exact compact serialized JSON length (including all
-/// helpers, rule sets, and nested string escaping).
+/// `limits.final_config_bytes`, always enforcing the common absolute ceilings (`8 MiB` config
+/// bytes, `1,024` outbounds) even if caller-supplied `limits` were loosened.
 pub fn check_final_xray_config_budget(
     config: &Value,
     limits: &PolicyBudgetLimits,
 ) -> Result<FinalConfigMeasurement, BudgetError> {
+    let max_outbounds = limits.final_outbounds.min(COMMON_MAX_OUTBOUNDS as u64);
+    let max_config_bytes = limits
+        .final_config_bytes
+        .min(COMMON_MAX_CONFIG_BYTES as u64);
     let outbounds = config
-        .get("outbounds")
+        .as_object()
+        .and_then(|obj| obj.get("outbounds"))
         .and_then(Value::as_array)
         .ok_or(BudgetError::Policy(PolicyError::InvalidField("outbounds")))?;
     let outbound_count = u64::try_from(outbounds.len()).map_err(|_| BudgetError::Overflow {
         dimension: BudgetDimension::FinalOutbounds,
-        allowed: limits.final_outbounds,
+        allowed: max_outbounds,
     })?;
-    if outbound_count > limits.final_outbounds {
+    if outbound_count > max_outbounds {
         return Err(BudgetError::Exceeded {
             dimension: BudgetDimension::FinalOutbounds,
             actual: outbound_count,
-            allowed: limits.final_outbounds,
+            allowed: max_outbounds,
         });
     }
-    let config_bytes = serialized_json_len_within(
-        config,
-        limits.final_config_bytes,
-        BudgetDimension::FinalConfigBytes,
-    )?;
+    let config_bytes =
+        serialized_json_len_for(config, BudgetDimension::FinalConfigBytes, max_config_bytes)?;
+    if config_bytes > max_config_bytes {
+        return Err(BudgetError::Exceeded {
+            dimension: BudgetDimension::FinalConfigBytes,
+            actual: config_bytes,
+            allowed: max_config_bytes,
+        });
+    }
     Ok(FinalConfigMeasurement {
         config_bytes,
         outbounds: outbound_count,
@@ -1293,7 +1426,8 @@ pub fn check_final_xray_config_budget(
 }
 
 /// Checked final config & outbound budget verification for `rule_sets.rs` (`FailoverBudget`).
-/// Always clamps `budget` to the common absolute ceiling (`8 MiB`, `1,024` outbounds).
+/// Always clamps `budget` to the common absolute ceiling (`8 MiB`, `1,024` outbounds) and
+/// cross-checks `outbound_count` against the actual `config["outbounds"]` array length.
 pub fn check_failover_config_budget(
     config: &Value,
     outbound_count: usize,
@@ -1302,7 +1436,15 @@ pub fn check_failover_config_budget(
     let effective = budget.clamped_to_common_ceiling();
     let max_outbounds = effective.outbounds as u64;
     let max_config_bytes = effective.config_bytes as u64;
-    let outbounds = u64::try_from(outbound_count).map_err(|_| BudgetError::Overflow {
+    let actual_outbounds = config
+        .as_object()
+        .and_then(|obj| obj.get("outbounds"))
+        .and_then(Value::as_array)
+        .ok_or(BudgetError::Policy(PolicyError::InvalidField("outbounds")))?;
+    if outbound_count != actual_outbounds.len() {
+        return Err(BudgetError::Policy(PolicyError::InvalidField("outbounds")));
+    }
+    let outbounds = u64::try_from(actual_outbounds.len()).map_err(|_| BudgetError::Overflow {
         dimension: BudgetDimension::FinalOutbounds,
         allowed: max_outbounds,
     })?;
@@ -1314,14 +1456,22 @@ pub fn check_failover_config_budget(
         });
     }
     let config_bytes =
-        serialized_json_len_within(config, max_config_bytes, BudgetDimension::FinalConfigBytes)?;
+        serialized_json_len_for(config, BudgetDimension::FinalConfigBytes, max_config_bytes)?;
+    if config_bytes > max_config_bytes {
+        return Err(BudgetError::Exceeded {
+            dimension: BudgetDimension::FinalConfigBytes,
+            actual: config_bytes,
+            allowed: max_config_bytes,
+        });
+    }
     Ok(FinalConfigMeasurement {
         config_bytes,
         outbounds,
     })
 }
 
-/// Checks an effective [`RouteModelV2`] against the trusted device class's route-model byte limit.
+/// Checks an effective [`RouteModelV2`] against the trusted device class's route-model byte limit,
+/// reporting the exact complete serialized length on excess.
 pub fn check_route_model_v2_budget(
     route_model: &RouteModelV2,
     device_class: DeviceClass,
@@ -1329,11 +1479,19 @@ pub fn check_route_model_v2_budget(
 ) -> Result<u64, BudgetError> {
     route_model.validate()?;
     let limits = PolicyBudgetLimits::for_device_class(device_class, policy_active);
-    serialized_json_len_within(
+    let actual = serialized_json_len_for(
         route_model,
-        limits.effective_route_model_bytes,
         BudgetDimension::EffectiveRouteModelBytes,
-    )
+        limits.effective_route_model_bytes,
+    )?;
+    if actual > limits.effective_route_model_bytes {
+        return Err(BudgetError::Exceeded {
+            dimension: BudgetDimension::EffectiveRouteModelBytes,
+            actual,
+            allowed: limits.effective_route_model_bytes,
+        });
+    }
+    Ok(actual)
 }
 
 /// Checked FFI request size admission (`<= 64 MiB`).
@@ -1371,18 +1529,35 @@ pub fn check_ffi_response_size(len: usize) -> Result<(), BudgetError> {
 }
 
 /// Extracts reachable fixed policy servers (preserving rule multiplicity) and reachable shared
-/// groups from a [`RoutingPolicy`] and [`PolicyCatalogContext`] for preflight budget evaluation.
-/// Unreferenced catalog groups are intentionally excluded.
+/// groups from a [`RoutingPolicy`], [`PolicyCatalogContext`], and managed list states.
+///
+/// Matches [`crate::policy::resolve_effective_route_model_v2`] reachability:
+/// - Unreferenced catalog groups are excluded.
+/// - Managed rules backed by a valid empty [`ManagedListState::Ready`] list emit zero effective
+///   rules and are NOT counted as reachable.
+/// - Managed rules with non-empty [`ManagedListState::Ready`], [`ManagedListState::Missing`], or
+///   absent state are conservatively counted as reachable.
 pub fn preflight_from_policy(
     policy: &RoutingPolicy,
     catalog: &PolicyCatalogContext,
+    managed_lists: &BTreeMap<String, ManagedListState>,
 ) -> Result<(Vec<ServerRef>, Vec<ReachablePolicyGroupInput>), PolicyError> {
     let mut direct_servers = Vec::new();
     let mut reachable_groups = Vec::new();
     let mut seen_groups = BTreeSet::new();
     for rule in &policy.rules {
-        let Some(target) = rule.target() else {
-            continue;
+        let target = match rule {
+            PolicyRule::Builtin { .. } => continue,
+            PolicyRule::Custom { target, .. } => target,
+            PolicyRule::Managed { source_id, target } => {
+                if matches!(
+                    managed_lists.get(source_id),
+                    Some(ManagedListState::Ready(domains)) if domains.is_empty()
+                ) {
+                    continue;
+                }
+                target
+            }
         };
         match target {
             PolicyTarget::Server { server } => {
@@ -1412,6 +1587,472 @@ pub fn preflight_from_policy(
     Ok((direct_servers, reachable_groups))
 }
 
+/// Extracts reachable policy servers and shared groups directly from an already-resolved
+/// [`ResolvedRouteModelV2`] and [`PolicyCatalogContext`].
+pub fn preflight_from_resolved_route_model_v2(
+    resolved: &ResolvedRouteModelV2,
+    catalog: &PolicyCatalogContext,
+) -> Result<(Vec<ServerRef>, Vec<ReachablePolicyGroupInput>), PolicyError> {
+    let mut direct_servers = Vec::new();
+    let mut reachable_groups = Vec::new();
+    let mut seen_groups = BTreeSet::new();
+    for rule in &resolved.route_model.rules {
+        match rule.target {
+            EffectiveTarget::Server { slot } => {
+                let server = resolved
+                    .slots
+                    .servers()
+                    .get(slot as usize)
+                    .ok_or(PolicyError::ReferenceMissing("server"))?;
+                server.validate()?;
+                direct_servers.push(server.clone());
+            }
+            EffectiveTarget::Group { slot } => {
+                let group_id = resolved
+                    .slots
+                    .groups()
+                    .get(slot as usize)
+                    .ok_or(PolicyError::ReferenceMissing("groupId"))?;
+                validate_id(group_id, "groupId")?;
+                let group = catalog
+                    .groups
+                    .get(group_id)
+                    .ok_or(PolicyError::ReferenceMissing("groupId"))?;
+                if seen_groups.insert(group_id.as_str()) {
+                    let members = group.members.iter().map(|m| m.server.clone()).collect();
+                    reachable_groups.push(ReachablePolicyGroupInput {
+                        group_id: group.id.clone(),
+                        members,
+                    });
+                }
+            }
+            EffectiveTarget::Block
+            | EffectiveTarget::Direct
+            | EffectiveTarget::Proxy
+            | EffectiveTarget::Unavailable { .. } => {}
+        }
+    }
+    Ok((direct_servers, reachable_groups))
+}
+
+// ---------------------------------------------------------------------------
+// Structural JSON container accounting & verified shared-storage registry
+// ---------------------------------------------------------------------------
+
+/// Tracks the exact serialized JSON container state of an assembled Xray configuration so
+/// outbound, helper section, and `elarniRuleSets.sets` insertions account for every comma,
+/// colon, escaped key, and container wrapper byte.
+#[derive(Clone, Debug, Default)]
+struct ConfigStructureState {
+    has_root_keys: bool,
+    has_outbounds_key: bool,
+    outbounds_count: u64,
+    has_rule_sets_key: bool,
+    rule_sets_count: u64,
+    top_level_keys: BTreeSet<String>,
+}
+
+impl ConfigStructureState {
+    fn from_config_object(
+        map: &Map<String, Value>,
+        field: &'static str,
+    ) -> Result<Self, PolicyError> {
+        let mut top_level_keys = BTreeSet::new();
+        for key in map.keys() {
+            top_level_keys.insert(key.clone());
+        }
+        let (has_outbounds_key, outbounds_count) = match map.get("outbounds") {
+            Some(val) => {
+                let arr = val.as_array().ok_or(PolicyError::InvalidField(field))?;
+                if !arr.iter().all(Value::is_object) {
+                    return Err(PolicyError::InvalidField(field));
+                }
+                (true, arr.len() as u64)
+            }
+            None => (false, 0),
+        };
+        let (has_rule_sets_key, rule_sets_count) = match map.get(crate::rule_sets::RULE_SETS_KEY) {
+            Some(val) => {
+                let sets = val
+                    .as_object()
+                    .and_then(|o| o.get("sets"))
+                    .and_then(Value::as_array)
+                    .ok_or(PolicyError::InvalidField(field))?;
+                if !sets.iter().all(Value::is_object) {
+                    return Err(PolicyError::InvalidField(field));
+                }
+                (true, sets.len() as u64)
+            }
+            None => (false, 0),
+        };
+        Ok(Self {
+            has_root_keys: !map.is_empty(),
+            has_outbounds_key,
+            outbounds_count,
+            has_rule_sets_key,
+            rule_sets_count,
+            top_level_keys,
+        })
+    }
+
+    fn assumed_opaque_config(outbounds_count: u64) -> Self {
+        let mut top_level_keys = BTreeSet::new();
+        top_level_keys.insert("outbounds".to_owned());
+        Self {
+            has_root_keys: true,
+            has_outbounds_key: true,
+            outbounds_count,
+            has_rule_sets_key: false,
+            rule_sets_count: 0,
+            top_level_keys,
+        }
+    }
+
+    fn insert_outbound_bytes(
+        &mut self,
+        current_bytes: u64,
+        payload_bytes: u64,
+        added_outbounds: u64,
+        is_array_payload: bool,
+        allowed: u64,
+    ) -> Result<u64, BudgetError> {
+        let dim = BudgetDimension::FinalConfigBytes;
+        let root_open = if current_bytes == 0 && !self.has_root_keys {
+            EMPTY_OBJECT_BYTES
+        } else {
+            0
+        };
+        let delta = if is_array_payload {
+            let inner = payload_bytes.saturating_sub(2);
+            if self.has_outbounds_key {
+                let sep = u64::from(self.outbounds_count > 0);
+                let overhead = checked_add_budget(root_open, sep, dim, allowed)?;
+                checked_add_budget(overhead, inner, dim, allowed)?
+            } else {
+                let leading_comma = u64::from(self.has_root_keys);
+                let overhead = checked_add_budget(
+                    checked_add_budget(root_open, leading_comma, dim, allowed)?,
+                    OUTBOUNDS_KEY_COLON_BYTES,
+                    dim,
+                    allowed,
+                )?;
+                checked_add_budget(overhead, payload_bytes, dim, allowed)?
+            }
+        } else if self.has_outbounds_key {
+            let commas = if self.outbounds_count > 0 {
+                added_outbounds
+            } else {
+                added_outbounds.saturating_sub(1)
+            };
+            let overhead = checked_add_budget(root_open, commas, dim, allowed)?;
+            checked_add_budget(overhead, payload_bytes, dim, allowed)?
+        } else {
+            let leading_comma = u64::from(self.has_root_keys);
+            let internal_commas = added_outbounds.saturating_sub(1);
+            let wrapper = checked_add_budget(
+                checked_add_budget(root_open, leading_comma, dim, allowed)?,
+                OUTBOUNDS_CONTAINER_BYTES,
+                dim,
+                allowed,
+            )?;
+            let overhead = checked_add_budget(wrapper, internal_commas, dim, allowed)?;
+            checked_add_budget(overhead, payload_bytes, dim, allowed)?
+        };
+        let next_bytes = checked_add_budget(current_bytes, delta, dim, allowed)?;
+        self.outbounds_count = checked_add_budget(
+            self.outbounds_count,
+            added_outbounds,
+            BudgetDimension::FinalOutbounds,
+            u64::MAX,
+        )?;
+        self.has_root_keys = true;
+        self.has_outbounds_key = true;
+        self.top_level_keys.insert("outbounds".to_owned());
+        Ok(next_bytes)
+    }
+
+    fn insert_rule_set_bytes(
+        &mut self,
+        current_bytes: u64,
+        rs_bytes: u64,
+        allowed: u64,
+    ) -> Result<u64, BudgetError> {
+        let dim = BudgetDimension::FinalConfigBytes;
+        let root_open = if current_bytes == 0 && !self.has_root_keys {
+            EMPTY_OBJECT_BYTES
+        } else {
+            0
+        };
+        let overhead = if self.has_rule_sets_key {
+            checked_add_budget(root_open, u64::from(self.rule_sets_count > 0), dim, allowed)?
+        } else {
+            checked_add_budget(
+                checked_add_budget(root_open, u64::from(self.has_root_keys), dim, allowed)?,
+                RULE_SETS_CONTAINER_BYTES,
+                dim,
+                allowed,
+            )?
+        };
+        let delta = checked_add_budget(overhead, rs_bytes, dim, allowed)?;
+        let next_bytes = checked_add_budget(current_bytes, delta, dim, allowed)?;
+        self.rule_sets_count = checked_add_budget(
+            self.rule_sets_count,
+            1,
+            BudgetDimension::RuleSetBytes,
+            u64::MAX,
+        )?;
+        self.has_root_keys = true;
+        self.has_rule_sets_key = true;
+        self.top_level_keys
+            .insert(crate::rule_sets::RULE_SETS_KEY.to_owned());
+        Ok(next_bytes)
+    }
+
+    fn insert_section_bytes(
+        &mut self,
+        current_bytes: u64,
+        section_key: &str,
+        section_bytes: u64,
+        allowed: u64,
+    ) -> Result<u64, BudgetError> {
+        if section_key.is_empty()
+            || section_key.len() > MAX_POLICY_MATCHER_BYTES
+            || section_key == "outbounds"
+            || section_key == crate::rule_sets::RULE_SETS_KEY
+            || self.top_level_keys.contains(section_key)
+        {
+            return Err(BudgetError::Policy(PolicyError::InvalidField("sectionKey")));
+        }
+        let dim = BudgetDimension::FinalConfigBytes;
+        let root_open = if current_bytes == 0 && !self.has_root_keys {
+            EMPTY_OBJECT_BYTES
+        } else {
+            0
+        };
+        let leading_comma = u64::from(self.has_root_keys);
+        let key_bytes = serialized_json_len_for(section_key, dim, allowed)?;
+        let prefix = checked_add_budget(
+            checked_add_budget(root_open, leading_comma, dim, allowed)?,
+            checked_add_budget(key_bytes, 1, dim, allowed)?,
+            dim,
+            allowed,
+        )?;
+        let delta = checked_add_budget(prefix, section_bytes, dim, allowed)?;
+        let next_bytes = checked_add_budget(current_bytes, delta, dim, allowed)?;
+        self.has_root_keys = true;
+        self.top_level_keys.insert(section_key.to_owned());
+        Ok(next_bytes)
+    }
+
+    fn insert_non_outbound_fragment_bytes(
+        &mut self,
+        current_bytes: u64,
+        fragment_bytes: u64,
+        allowed: u64,
+    ) -> Result<u64, BudgetError> {
+        let dim = BudgetDimension::FinalConfigBytes;
+        let sep = u64::from(current_bytes > 0 || self.has_root_keys);
+        let delta = checked_add_budget(sep, fragment_bytes, dim, allowed)?;
+        checked_add_budget(current_bytes, delta, dim, allowed)
+    }
+}
+
+/// Maps each committed `sharedStorageId` to its verified `(sha256_digest, exact_byte_len)`.
+type SharedStorageRegistry = BTreeMap<String, ([u8; 32], u64)>;
+
+fn measure_input_item(
+    input: &BudgetInput,
+    require_json_object: bool,
+    input_cap: u64,
+) -> Result<(u64, Option<[u8; 32]>), PolicyError> {
+    match &input.payload {
+        BudgetPayload::Json { value } => {
+            if value.is_null() || (require_json_object && !value.is_object()) {
+                return Err(PolicyError::InvalidField("payload"));
+            }
+            let (bytes, digest) =
+                serialized_json_len_and_digest(value, b'J', BudgetDimension::InputBytes, input_cap)
+                    .map_err(budget_to_policy_for_validation)?;
+            Ok((bytes, Some(digest)))
+        }
+        BudgetPayload::JsonString { text } => {
+            let (bytes, digest) =
+                serialized_json_len_and_digest(text, b'S', BudgetDimension::InputBytes, input_cap)
+                    .map_err(budget_to_policy_for_validation)?;
+            Ok((bytes, Some(digest)))
+        }
+        BudgetPayload::MeasuredBytes { bytes } => {
+            if input.shared_storage_id.is_some() {
+                return Err(PolicyError::InvalidField("sharedStorageId"));
+            }
+            Ok((*bytes, None))
+        }
+    }
+}
+
+fn charge_budget_input(
+    registry: &mut SharedStorageRegistry,
+    input: &BudgetInput,
+    require_json_object: bool,
+    current_bytes: u64,
+    input_cap: u64,
+) -> Result<Result<(u64, u64), BudgetViolation>, PolicyError> {
+    let (item_bytes, digest) = measure_input_item(input, require_json_object, input_cap)?;
+    let charge = if let Some(id) = input.shared_storage_id.as_deref() {
+        let digest = digest.ok_or(PolicyError::InvalidField("sharedStorageId"))?;
+        if let Some(&(existing_digest, existing_bytes)) = registry.get(id) {
+            if existing_digest != digest || existing_bytes != item_bytes {
+                return Err(PolicyError::InvalidField("sharedStorageId"));
+            }
+            0
+        } else {
+            registry.insert(id.to_owned(), (digest, item_bytes));
+            item_bytes
+        }
+    } else {
+        item_bytes
+    };
+    match checked_add_budget(
+        current_bytes,
+        charge,
+        BudgetDimension::InputBytes,
+        input_cap,
+    ) {
+        Ok(next_total) => Ok(Ok((next_total, item_bytes))),
+        Err(err) => Ok(Err(err.to_violation().unwrap())),
+    }
+}
+
+fn parse_json_string_strict(text: &str, field: &'static str) -> Result<Value, PolicyError> {
+    let parsed = serde_json::from_str::<UniqueJsonValue>(text)
+        .map_err(|_| PolicyError::InvalidField(field))?
+        .0;
+    if parsed.is_null() {
+        return Err(PolicyError::InvalidField(field));
+    }
+    Ok(parsed)
+}
+
+fn inspect_config_payload(
+    payload: &BudgetPayload,
+    config_field: &'static str,
+    explicit_outbounds: Option<u64>,
+    outbounds_field: &'static str,
+    allowed: u64,
+) -> Result<(u64, u64, ConfigStructureState), PolicyError> {
+    match payload {
+        BudgetPayload::Json { value } => {
+            let map = value
+                .as_object()
+                .ok_or(PolicyError::InvalidField(config_field))?;
+            let state = ConfigStructureState::from_config_object(map, config_field)?;
+            if explicit_outbounds.is_some_and(|exp| exp != state.outbounds_count) {
+                return Err(PolicyError::InvalidField(outbounds_field));
+            }
+            let bytes = serialized_json_len_for(value, BudgetDimension::FinalConfigBytes, allowed)
+                .map_err(budget_to_policy_for_validation)?;
+            Ok((bytes, state.outbounds_count, state))
+        }
+        BudgetPayload::JsonString { text } => {
+            let parsed = parse_json_string_strict(text, config_field)?;
+            let map = parsed
+                .as_object()
+                .ok_or(PolicyError::InvalidField(config_field))?;
+            let state = ConfigStructureState::from_config_object(map, config_field)?;
+            if explicit_outbounds.is_some_and(|exp| exp != state.outbounds_count) {
+                return Err(PolicyError::InvalidField(outbounds_field));
+            }
+            let bytes =
+                serialized_json_len_for(&parsed, BudgetDimension::FinalConfigBytes, allowed)
+                    .map_err(budget_to_policy_for_validation)?;
+            Ok((bytes, state.outbounds_count, state))
+        }
+        BudgetPayload::MeasuredBytes { bytes } => {
+            let count = explicit_outbounds.ok_or(PolicyError::InvalidField(outbounds_field))?;
+            Ok((
+                *bytes,
+                count,
+                ConfigStructureState::assumed_opaque_config(count),
+            ))
+        }
+    }
+}
+
+fn inspect_outbound_payload(
+    payload: &BudgetPayload,
+    field: &'static str,
+    explicit_outbounds: Option<u64>,
+    allowed: u64,
+) -> Result<(u64, u64, bool), PolicyError> {
+    let inspect_value = |value: &Value| -> Result<(u64, u64, bool), PolicyError> {
+        let (derived, is_array) = match value {
+            Value::Object(_) => (1u64, false),
+            Value::Array(arr) if !arr.is_empty() && arr.iter().all(Value::is_object) => {
+                (arr.len() as u64, true)
+            }
+            _ => return Err(PolicyError::InvalidField(field)),
+        };
+        if explicit_outbounds.is_some_and(|exp| exp != derived) {
+            return Err(PolicyError::InvalidField("outbounds"));
+        }
+        let bytes = serialized_json_len_for(value, BudgetDimension::FinalConfigBytes, allowed)
+            .map_err(budget_to_policy_for_validation)?;
+        Ok((bytes, derived, is_array))
+    };
+    match payload {
+        BudgetPayload::Json { value } => inspect_value(value),
+        BudgetPayload::JsonString { text } => {
+            let parsed = parse_json_string_strict(text, field)?;
+            inspect_value(&parsed)
+        }
+        BudgetPayload::MeasuredBytes { bytes } => {
+            let count = explicit_outbounds
+                .filter(|&n| n > 0)
+                .ok_or(PolicyError::InvalidField("outbounds"))?;
+            Ok((*bytes, count, false))
+        }
+    }
+}
+
+fn inspect_rule_set_payload(payload: &BudgetPayload, allowed: u64) -> Result<u64, PolicyError> {
+    match payload {
+        BudgetPayload::Json { value } => {
+            if !value.is_object() {
+                return Err(PolicyError::InvalidField("ruleSetPayload"));
+            }
+            serialized_json_len_for(value, BudgetDimension::RuleSetBytes, allowed)
+                .map_err(budget_to_policy_for_validation)
+        }
+        BudgetPayload::JsonString { text } => {
+            let parsed = parse_json_string_strict(text, "ruleSetPayload")?;
+            if !parsed.is_object() {
+                return Err(PolicyError::InvalidField("ruleSetPayload"));
+            }
+            serialized_json_len_for(&parsed, BudgetDimension::RuleSetBytes, allowed)
+                .map_err(budget_to_policy_for_validation)
+        }
+        BudgetPayload::MeasuredBytes { bytes } => Ok(*bytes),
+    }
+}
+
+fn inspect_section_payload(payload: &BudgetPayload, allowed: u64) -> Result<u64, PolicyError> {
+    match payload {
+        BudgetPayload::Json { value } => {
+            if value.is_null() {
+                return Err(PolicyError::InvalidField("payload"));
+            }
+            serialized_json_len_for(value, BudgetDimension::FinalConfigBytes, allowed)
+                .map_err(budget_to_policy_for_validation)
+        }
+        BudgetPayload::JsonString { text } => {
+            let parsed = parse_json_string_strict(text, "payload")?;
+            serialized_json_len_for(&parsed, BudgetDimension::FinalConfigBytes, allowed)
+                .map_err(budget_to_policy_for_validation)
+        }
+        BudgetPayload::MeasuredBytes { bytes } => Ok(*bytes),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main Policy & Recovery Admission Engine (`routingPolicyBudget`)
 // ---------------------------------------------------------------------------
@@ -1439,109 +2080,6 @@ pub fn evaluate_policy_budget(
         None => base_limits,
     };
 
-    // Measure every BudgetInput up front and verify global sharedStorageId size consistency
-    // across the entire request (a shared storage object cannot report two different sizes).
-    let mut storage_sizes: BTreeMap<String, u64> = BTreeMap::new();
-    let input_validation_cap = limits.input_bytes.unwrap_or(u64::MAX);
-
-    let primary_input = request
-        .primary_config
-        .as_ref()
-        .map(|i| record_budget_input(i, &mut storage_sizes, input_validation_cap))
-        .transpose()
-        .map_err(budget_to_policy_for_validation)?;
-    let route_model_input = request
-        .effective_route_model
-        .as_ref()
-        .map(|i| record_budget_input(i, &mut storage_sizes, input_validation_cap))
-        .transpose()
-        .map_err(budget_to_policy_for_validation)?;
-    let mut extra_inputs = Vec::with_capacity(request.extra_configs.len());
-    for item in &request.extra_configs {
-        extra_inputs.push(
-            record_budget_input(item, &mut storage_sizes, input_validation_cap)
-                .map_err(budget_to_policy_for_validation)?,
-        );
-    }
-    let mut server_config_inputs = Vec::with_capacity(request.policy_servers.len());
-    for item in &request.policy_servers {
-        let measured = item
-            .config
-            .as_ref()
-            .map(|i| record_budget_input(i, &mut storage_sizes, input_validation_cap))
-            .transpose()
-            .map_err(budget_to_policy_for_validation)?;
-        server_config_inputs.push(measured);
-    }
-    let mut helper_inputs = Vec::with_capacity(request.helpers.len());
-    for helper in &request.helpers {
-        let measured = helper
-            .input
-            .as_ref()
-            .map(|i| record_budget_input(i, &mut storage_sizes, input_validation_cap))
-            .transpose()
-            .map_err(budget_to_policy_for_validation)?;
-        helper_inputs.push(measured);
-    }
-
-    struct MeasuredCandidate<'a> {
-        config_input: Option<(Option<&'a str>, u64)>,
-        route_model_input: Option<(Option<&'a str>, u64)>,
-    }
-    let mut measured_candidates = Vec::with_capacity(request.recovery_candidates.len());
-    for cand in &request.recovery_candidates {
-        let config_input = cand
-            .config_input
-            .as_ref()
-            .map(|i| record_budget_input(i, &mut storage_sizes, input_validation_cap))
-            .transpose()
-            .map_err(budget_to_policy_for_validation)?;
-        let route_model_input = cand
-            .route_model_input
-            .as_ref()
-            .map(|i| record_budget_input(i, &mut storage_sizes, input_validation_cap))
-            .transpose()
-            .map_err(budget_to_policy_for_validation)?;
-        measured_candidates.push(MeasuredCandidate {
-            config_input,
-            route_model_input,
-        });
-    }
-
-    // Validate shared group consistency across required groups and optional candidates.
-    let mut canonical_groups: BTreeMap<&str, &[ServerRef]> = BTreeMap::new();
-    for group in &request.reachable_groups {
-        if canonical_groups
-            .insert(group.group_id.as_str(), group.members.as_slice())
-            .is_some()
-        {
-            return Err(PolicyError::InvalidField("groupId"));
-        }
-    }
-    for cand in &request.recovery_candidates {
-        let mut cand_group_ids = BTreeSet::new();
-        for group in &cand.reachable_groups {
-            if !cand_group_ids.insert(group.group_id.as_str()) {
-                return Err(PolicyError::InvalidField("groupId"));
-            }
-            if let Some(&existing) = canonical_groups.get(group.group_id.as_str()) {
-                if existing != group.members.as_slice() {
-                    return Err(PolicyError::InvalidField("groupId"));
-                }
-            } else {
-                canonical_groups.insert(group.group_id.as_str(), group.members.as_slice());
-            }
-        }
-    }
-
-    // Derive required base outbounds and validate against base_config["outbounds"] if present.
-    let derived_base_outbounds = derive_base_outbounds(
-        request.base_config.as_ref(),
-        request.base_outbounds,
-        "baseConfig",
-        "baseOutbounds",
-    )?;
-
     let mut counts = PolicyBudgetCounts::default();
     let reject = |counts: PolicyBudgetCounts, violation: BudgetViolation| {
         Ok(PolicyBudgetResponse {
@@ -1559,13 +2097,18 @@ pub fn evaluate_policy_budget(
     };
 
     // 1. Required policy graph counts (deduplicating repeated server refs across rules & groups).
+    let mut committed_groups: BTreeMap<String, Vec<ServerRef>> = BTreeMap::new();
     let mut unique_policy_servers: BTreeSet<ServerRef> = BTreeSet::new();
-    let mut active_group_ids: BTreeSet<String> = BTreeSet::new();
     for server in &request.direct_policy_servers {
         unique_policy_servers.insert(server.clone());
     }
     for group in &request.reachable_groups {
-        active_group_ids.insert(group.group_id.clone());
+        if committed_groups
+            .insert(group.group_id.clone(), group.members.clone())
+            .is_some()
+        {
+            return Err(PolicyError::InvalidField("groupId"));
+        }
         let member_count = group.members.len() as u64;
         if member_count > counts.max_members_per_reachable_group {
             counts.max_members_per_reachable_group = member_count;
@@ -1578,7 +2121,7 @@ pub fn evaluate_policy_budget(
         unique_policy_servers.insert(item.server.clone());
     }
     counts.additional_unique_policy_servers = unique_policy_servers.len() as u64;
-    counts.reachable_policy_groups = active_group_ids.len() as u64;
+    counts.reachable_policy_groups = committed_groups.len() as u64;
 
     // 2. Required additional physical endpoints (checked sum).
     let mut endpoints = request.required_additional_physical_endpoints;
@@ -1607,7 +2150,9 @@ pub fn evaluate_policy_budget(
     }
     counts.additional_physical_endpoints = endpoints;
 
-    // 3. Simultaneous probe counts (overlapping normalized host/SNI keys summed with checked add).
+    // 3. Simultaneous probe counts: overlapping normalized host/SNI keys sum with checked add;
+    //    explicit `simultaneousSession` must be >= max(perKey), and omitted `simultaneousSession`
+    //    conservatively sums across distinct host/SNI keys so multiple hosts never understate load.
     if let Some(probes) = &request.probes {
         let mut per_key: BTreeMap<String, u64> = BTreeMap::new();
         for demand in &probes.host_key_probes {
@@ -1627,43 +2172,135 @@ pub fn evaluate_policy_budget(
         }
         let max_per_key = per_key.values().copied().max().unwrap_or(0);
         counts.max_simultaneous_probes_per_host_key = max_per_key;
-        counts.simultaneous_probes_session = probes.simultaneous_session.unwrap_or(max_per_key);
+        counts.simultaneous_probes_session = match probes.simultaneous_session {
+            Some(explicit) => {
+                if explicit < max_per_key {
+                    return Err(PolicyError::InvalidField("simultaneousSession"));
+                }
+                explicit
+            }
+            None => {
+                let mut total = 0u64;
+                for &per_host in per_key.values() {
+                    match checked_add_budget(
+                        total,
+                        per_host,
+                        BudgetDimension::SimultaneousProbesSession,
+                        limits.simultaneous_probes_session,
+                    ) {
+                        Ok(next) => total = next,
+                        Err(err) => return reject(counts, err.to_violation().unwrap()),
+                    }
+                }
+                total
+            }
+        };
     }
 
-    // 4. Required effective route model bytes.
-    if let Some((_, rm_bytes)) = route_model_input {
-        counts.effective_route_model_bytes = rm_bytes;
-    }
-
-    // 5. Required input bytes (primary + route model + extra configs + policy server configs +
-    //    helper inputs), deduplicating ONLY matching explicit shared_storage_id values.
-    let mut charged_storage: BTreeSet<String> = BTreeSet::new();
+    // 4 & 5. Required input bytes and effective route model bytes with SHA-256 verified shared
+    //    storage deduplication (opaque MeasuredBytes cannot claim shared storage).
+    let mut committed_storage: SharedStorageRegistry = BTreeMap::new();
     let input_cap = limits.input_bytes.unwrap_or(u64::MAX);
     let mut input_bytes = 0u64;
-    let required_inputs = primary_input
-        .into_iter()
-        .chain(route_model_input)
-        .chain(extra_inputs)
-        .chain(server_config_inputs.into_iter().flatten())
-        .chain(helper_inputs.into_iter().flatten());
-    for (shared_id, bytes) in required_inputs {
-        let charge = match shared_id {
-            Some(id) if !charged_storage.insert(id.to_owned()) => 0,
-            _ => bytes,
-        };
-        match checked_add_budget(input_bytes, charge, BudgetDimension::InputBytes, input_cap) {
-            Ok(next) => input_bytes = next,
-            Err(err) => return reject(counts, err.to_violation().unwrap()),
+    if let Some(primary) = &request.primary_config {
+        match charge_budget_input(
+            &mut committed_storage,
+            primary,
+            true,
+            input_bytes,
+            input_cap,
+        )? {
+            Ok((next, _)) => input_bytes = next,
+            Err(violation) => return reject(counts, violation),
+        }
+    }
+    if let Some(route_model) = &request.effective_route_model {
+        match charge_budget_input(
+            &mut committed_storage,
+            route_model,
+            true,
+            input_bytes,
+            input_cap,
+        )? {
+            Ok((next, rm_bytes)) => {
+                input_bytes = next;
+                counts.effective_route_model_bytes = rm_bytes;
+            }
+            Err(violation) => return reject(counts, violation),
+        }
+    }
+    for extra in &request.extra_configs {
+        match charge_budget_input(&mut committed_storage, extra, true, input_bytes, input_cap)? {
+            Ok((next, _)) => input_bytes = next,
+            Err(violation) => return reject(counts, violation),
+        }
+    }
+    for item in &request.policy_servers {
+        if let Some(cfg) = &item.config {
+            match charge_budget_input(&mut committed_storage, cfg, true, input_bytes, input_cap)? {
+                Ok((next, _)) => input_bytes = next,
+                Err(violation) => return reject(counts, violation),
+            }
+        }
+    }
+    for helper in &request.helpers {
+        if let Some(input) = &helper.input {
+            match charge_budget_input(&mut committed_storage, input, true, input_bytes, input_cap)?
+            {
+                Ok((next, _)) => input_bytes = next,
+                Err(violation) => return reject(counts, violation),
+            }
         }
     }
     counts.input_bytes = input_bytes;
 
-    // 6. Required final outbounds (base + policy servers + separate helpers, checked sum).
-    let mut final_outbounds = derived_base_outbounds;
+    // 6 & 7. Required final outbounds & exact serialized Xray JSON bytes (with structural
+    //    container, comma, colon, and escaped key accounting).
+    let (mut final_config_bytes, mut final_outbounds, mut config_state) = match &request.base_config
+    {
+        Some(payload) => inspect_config_payload(
+            payload,
+            "baseConfig",
+            request.base_outbounds,
+            "baseOutbounds",
+            limits.final_config_bytes,
+        )?,
+        None => {
+            let base_ob = request.base_outbounds.unwrap_or(0);
+            let state = ConfigStructureState {
+                outbounds_count: base_ob,
+                ..ConfigStructureState::default()
+            };
+            (0, base_ob, state)
+        }
+    };
+
     for item in &request.policy_servers {
+        let added_outbounds = if let Some(payload) = &item.compiled_outbound {
+            let (ob_bytes, ob_count, is_array) = inspect_outbound_payload(
+                payload,
+                "compiledOutbound",
+                item.outbounds,
+                limits.final_config_bytes,
+            )?;
+            match config_state.insert_outbound_bytes(
+                final_config_bytes,
+                ob_bytes,
+                ob_count,
+                is_array,
+                limits.final_config_bytes,
+            ) {
+                Ok(next) => final_config_bytes = next,
+                Err(BudgetError::Policy(err)) => return Err(err),
+                Err(err) => return reject(counts, err.to_violation().unwrap()),
+            }
+            ob_count
+        } else {
+            item.outbounds.unwrap_or(0)
+        };
         match checked_add_budget(
             final_outbounds,
-            item.outbounds,
+            added_outbounds,
             BudgetDimension::FinalOutbounds,
             limits.final_outbounds,
         ) {
@@ -1671,10 +2308,75 @@ pub fn evaluate_policy_budget(
             Err(err) => return reject(counts, err.to_violation().unwrap()),
         }
     }
+
     for helper in &request.helpers {
+        let added_outbounds = if let Some(section_key) = &helper.section_key {
+            let payload = helper
+                .payload
+                .as_ref()
+                .ok_or(PolicyError::InvalidField("payload"))?;
+            if helper.outbounds.unwrap_or(0) != 0 {
+                return Err(PolicyError::InvalidField("outbounds"));
+            }
+            let section_bytes = inspect_section_payload(payload, limits.final_config_bytes)?;
+            match config_state.insert_section_bytes(
+                final_config_bytes,
+                section_key,
+                section_bytes,
+                limits.final_config_bytes,
+            ) {
+                Ok(next) => final_config_bytes = next,
+                Err(BudgetError::Policy(err)) => return Err(err),
+                Err(err) => return reject(counts, err.to_violation().unwrap()),
+            }
+            0
+        } else if let Some(payload) = &helper.payload {
+            let allow_zero_opaque = matches!(payload, BudgetPayload::MeasuredBytes { .. })
+                && helper.outbounds == Some(0)
+                && matches!(
+                    helper.kind,
+                    BudgetHelperKind::Dns | BudgetHelperKind::Platform | BudgetHelperKind::Other
+                );
+            if allow_zero_opaque {
+                let BudgetPayload::MeasuredBytes { bytes } = *payload else {
+                    unreachable!();
+                };
+                match config_state.insert_non_outbound_fragment_bytes(
+                    final_config_bytes,
+                    bytes,
+                    limits.final_config_bytes,
+                ) {
+                    Ok(next) => final_config_bytes = next,
+                    Err(BudgetError::Policy(err)) => return Err(err),
+                    Err(err) => return reject(counts, err.to_violation().unwrap()),
+                }
+                0
+            } else {
+                let (ob_bytes, ob_count, is_array) = inspect_outbound_payload(
+                    payload,
+                    "payload",
+                    helper.outbounds,
+                    limits.final_config_bytes,
+                )?;
+                match config_state.insert_outbound_bytes(
+                    final_config_bytes,
+                    ob_bytes,
+                    ob_count,
+                    is_array,
+                    limits.final_config_bytes,
+                ) {
+                    Ok(next) => final_config_bytes = next,
+                    Err(BudgetError::Policy(err)) => return Err(err),
+                    Err(err) => return reject(counts, err.to_violation().unwrap()),
+                }
+                ob_count
+            }
+        } else {
+            helper.outbounds.unwrap_or(0)
+        };
         match checked_add_budget(
             final_outbounds,
-            helper.outbounds,
+            added_outbounds,
             BudgetDimension::FinalOutbounds,
             limits.final_outbounds,
         ) {
@@ -1683,58 +2385,6 @@ pub fn evaluate_policy_budget(
         }
     }
     counts.final_outbounds = final_outbounds;
-
-    // 7. Required final Xray JSON serialized bytes (base + policy server outbounds + helpers).
-    let mut final_config_bytes = match &request.base_config {
-        Some(payload) => match payload
-            .serialized_bytes(BudgetDimension::FinalConfigBytes, limits.final_config_bytes)
-        {
-            Ok(bytes) => bytes,
-            Err(BudgetError::Policy(err)) => return Err(err),
-            Err(err) => return reject(counts, err.to_violation().unwrap()),
-        },
-        None => 0,
-    };
-    for item in &request.policy_servers {
-        if let Some(payload) = &item.compiled_outbound {
-            let added = match payload
-                .serialized_bytes(BudgetDimension::FinalConfigBytes, limits.final_config_bytes)
-            {
-                Ok(bytes) => bytes,
-                Err(BudgetError::Policy(err)) => return Err(err),
-                Err(err) => return reject(counts, err.to_violation().unwrap()),
-            };
-            match checked_add_budget(
-                final_config_bytes,
-                added,
-                BudgetDimension::FinalConfigBytes,
-                limits.final_config_bytes,
-            ) {
-                Ok(next) => final_config_bytes = next,
-                Err(err) => return reject(counts, err.to_violation().unwrap()),
-            }
-        }
-    }
-    for helper in &request.helpers {
-        if let Some(payload) = &helper.payload {
-            let added = match payload
-                .serialized_bytes(BudgetDimension::FinalConfigBytes, limits.final_config_bytes)
-            {
-                Ok(bytes) => bytes,
-                Err(BudgetError::Policy(err)) => return Err(err),
-                Err(err) => return reject(counts, err.to_violation().unwrap()),
-            };
-            match checked_add_budget(
-                final_config_bytes,
-                added,
-                BudgetDimension::FinalConfigBytes,
-                limits.final_config_bytes,
-            ) {
-                Ok(next) => final_config_bytes = next,
-                Err(err) => return reject(counts, err.to_violation().unwrap()),
-            }
-        }
-    }
     counts.final_config_bytes = final_config_bytes;
 
     // Check every required dimension against limits (never truncating groups or dropping required
@@ -1743,82 +2393,155 @@ pub fn evaluate_policy_budget(
         return reject(counts, violation);
     }
 
-    // 8. Admit optional Recovery candidates one at a time in order.
+    // 8. Admit optional Recovery candidates one at a time in order with strict transactional
+    //    staging of counts, groups, shared storage, and JSON container state.
     let mut admitted_recovery_candidates = Vec::new();
     let mut left_out = Vec::new();
-    for (idx, (cand, measured)) in request
-        .recovery_candidates
-        .iter()
-        .zip(measured_candidates.iter())
-        .enumerate()
-    {
-        // Pre-validate candidate-level structural invariants (assembledConfig consistency).
-        let assembled_bytes = match &cand.assembled_config {
-            Some(payload) => match payload
-                .serialized_bytes(BudgetDimension::FinalConfigBytes, limits.final_config_bytes)
-            {
-                Ok(bytes) => Some(bytes),
-                Err(BudgetError::Policy(err)) => return Err(err),
-                Err(err) => {
-                    left_out.push(left_out_from_violation(idx, err.to_violation().unwrap()));
-                    continue;
-                }
-            },
-            None => None,
-        };
-        let rule_set_bytes = match &cand.rule_set_payload {
-            Some(payload) => match payload.serialized_bytes(
-                BudgetDimension::RuleSetBytes,
-                limits.rule_set_bytes.unwrap_or(u64::MAX),
-            ) {
-                Ok(bytes) => Some(bytes),
-                Err(BudgetError::Policy(err)) => return Err(err),
-                Err(err) => {
-                    left_out.push(left_out_from_violation(idx, err.to_violation().unwrap()));
-                    continue;
-                }
-            },
-            None => None,
-        };
-        if let Some(assembled) = assembled_bytes {
-            if assembled < counts.final_config_bytes {
-                return Err(PolicyError::InvalidField("assembledConfig"));
+    for (idx, cand) in request.recovery_candidates.iter().enumerate() {
+        let mut next_counts = counts;
+        let mut next_servers = unique_policy_servers.clone();
+        let mut next_groups = committed_groups.clone();
+        let mut next_storage = committed_storage.clone();
+        let mut next_config_state = config_state.clone();
+
+        // Validate candidate-local group consistency against required & previously admitted groups.
+        let mut cand_seen_groups = BTreeSet::new();
+        for group in &cand.reachable_groups {
+            if !cand_seen_groups.insert(group.group_id.as_str()) {
+                return Err(PolicyError::InvalidField("groupId"));
             }
-            if rule_set_bytes.is_some_and(|rs| assembled < rs) {
-                return Err(PolicyError::InvalidField("assembledConfig"));
-            }
-        }
-        let outbound_bytes = match &cand.outbound_payload {
-            Some(payload) => match payload
-                .serialized_bytes(BudgetDimension::FinalConfigBytes, limits.final_config_bytes)
-            {
-                Ok(bytes) => Some(bytes),
-                Err(BudgetError::Policy(err)) => return Err(err),
-                Err(err) => {
-                    left_out.push(left_out_from_violation(idx, err.to_violation().unwrap()));
-                    continue;
+            if let Some(existing) = next_groups.get(&group.group_id) {
+                if existing != &group.members {
+                    return Err(PolicyError::InvalidField("groupId"));
                 }
-            },
-            None => None,
-        };
-        let assembled_outbounds =
-            extract_json_outbound_count(cand.assembled_config.as_ref(), "assembledConfig")?;
-        if let Some(assembled_count) = assembled_outbounds {
-            if let Some(delta) = cand.outbounds {
-                if counts.final_outbounds.checked_add(delta) != Some(assembled_count) {
-                    return Err(PolicyError::InvalidField("outbounds"));
-                }
-            } else if assembled_count < counts.final_outbounds {
-                return Err(PolicyError::InvalidField("assembledConfig"));
+            } else {
+                next_groups.insert(group.group_id.clone(), group.members.clone());
             }
         }
 
-        // Transactional candidate evaluation: clone mutable state so a budget-excluded candidate
-        // never leaks shared_storage_id charges, servers, groups, or counts into later candidates.
-        let mut next_counts = counts;
-        let mut next_servers = unique_policy_servers.clone();
-        let mut next_groups = active_group_ids.clone();
-        let mut next_storage = charged_storage.clone();
+        // Pre-validate candidate structural payload invariants (returning Err(PolicyError) on
+        // malformed/contradictory metadata, NEVER swallowing schema bugs as budget exclusions).
+        let rule_set_bytes = match &cand.rule_set_payload {
+            Some(payload) => Some(inspect_rule_set_payload(
+                payload,
+                limits.rule_set_bytes.unwrap_or(u64::MAX),
+            )?),
+            None => None,
+        };
+
+        enum CandidateConfigPlan {
+            Assembled {
+                bytes: u64,
+                total_outbounds: u64,
+                state: ConfigStructureState,
+            },
+            AssembledOpaque {
+                bytes: u64,
+                outbound_delta: u64,
+            },
+            Incremental {
+                outbound_part: Option<(u64, u64, bool)>,
+                outbound_delta: u64,
+            },
+        }
+        let config_plan = if let Some(assembled_payload) = &cand.assembled_config {
+            match assembled_payload {
+                BudgetPayload::Json { .. } | BudgetPayload::JsonString { .. } => {
+                    let (assembled_bytes, assembled_ob, assembled_state) = inspect_config_payload(
+                        assembled_payload,
+                        "assembledConfig",
+                        None,
+                        "outbounds",
+                        limits.final_config_bytes,
+                    )?;
+                    if assembled_bytes < counts.final_config_bytes
+                        || rule_set_bytes.is_some_and(|rs| assembled_bytes < rs)
+                    {
+                        return Err(PolicyError::InvalidField("assembledConfig"));
+                    }
+                    if let Some(delta) = cand.outbounds {
+                        if counts.final_outbounds.checked_add(delta) != Some(assembled_ob) {
+                            return Err(PolicyError::InvalidField("outbounds"));
+                        }
+                    } else if assembled_ob < counts.final_outbounds {
+                        return Err(PolicyError::InvalidField("assembledConfig"));
+                    }
+                    CandidateConfigPlan::Assembled {
+                        bytes: assembled_bytes,
+                        total_outbounds: assembled_ob,
+                        state: assembled_state,
+                    }
+                }
+                BudgetPayload::MeasuredBytes { bytes } => {
+                    let delta = cand
+                        .outbounds
+                        .ok_or(PolicyError::InvalidField("outbounds"))?;
+                    if *bytes < counts.final_config_bytes
+                        || rule_set_bytes.is_some_and(|rs| *bytes < rs)
+                    {
+                        return Err(PolicyError::InvalidField("assembledConfig"));
+                    }
+                    CandidateConfigPlan::AssembledOpaque {
+                        bytes: *bytes,
+                        outbound_delta: delta,
+                    }
+                }
+            }
+        } else if let Some(ob_payload) = &cand.outbound_payload {
+            let (ob_bytes, ob_count, is_array) = inspect_outbound_payload(
+                ob_payload,
+                "outboundPayload",
+                cand.outbounds,
+                limits.final_config_bytes,
+            )?;
+            CandidateConfigPlan::Incremental {
+                outbound_part: Some((ob_bytes, ob_count, is_array)),
+                outbound_delta: ob_count,
+            }
+        } else {
+            CandidateConfigPlan::Incremental {
+                outbound_part: None,
+                outbound_delta: cand.outbounds.unwrap_or(0),
+            }
+        };
+
+        // Transactional candidate input verification & charging against `next_storage`:
+        // structural/digest conflicts against required or previously admitted inputs fail closed
+        // as `Err(PolicyError)`; budget excess or overflow excludes ONLY this candidate.
+        let mut cand_input_overflow: Option<BudgetViolation> = None;
+        let mut cand_route_model_bytes: Option<u64> = None;
+        if let Some(cfg_in) = &cand.config_input {
+            match charge_budget_input(
+                &mut next_storage,
+                cfg_in,
+                true,
+                next_counts.input_bytes,
+                input_cap,
+            )? {
+                Ok((next, _)) => next_counts.input_bytes = next,
+                Err(violation) => cand_input_overflow = Some(violation),
+            }
+        }
+        if let Some(rm_in) = &cand.route_model_input {
+            if cand_input_overflow.is_none() {
+                match charge_budget_input(
+                    &mut next_storage,
+                    rm_in,
+                    true,
+                    next_counts.input_bytes,
+                    input_cap,
+                )? {
+                    Ok((next, rm_bytes)) => {
+                        next_counts.input_bytes = next;
+                        cand_route_model_bytes = Some(rm_bytes);
+                    }
+                    Err(violation) => cand_input_overflow = Some(violation),
+                }
+            } else {
+                // Still verify structural/sharedStorageId validity against committed inputs.
+                let _ = charge_budget_input(&mut next_storage, rm_in, true, 0, input_cap)?;
+            }
+        }
 
         let candidate_result: Result<(), BudgetViolation> = (|| {
             // Optional candidate policy graph additions (if any).
@@ -1826,7 +2549,6 @@ pub fn evaluate_policy_budget(
                 next_servers.insert(server.clone());
             }
             for group in &cand.reachable_groups {
-                next_groups.insert(group.group_id.clone());
                 let member_count = group.members.len() as u64;
                 if member_count > next_counts.max_members_per_reachable_group {
                     next_counts.max_members_per_reachable_group = member_count;
@@ -1881,7 +2603,7 @@ pub fn evaluate_policy_budget(
             }
 
             // Candidate's own route model size against effectiveRouteModelBytes.
-            if let Some((_, rm_bytes)) = measured.route_model_input {
+            if let Some(rm_bytes) = cand_route_model_bytes {
                 if rm_bytes > limits.effective_route_model_bytes {
                     return Err(exceeded(
                         BudgetDimension::EffectiveRouteModelBytes,
@@ -1894,23 +2616,9 @@ pub fn evaluate_policy_budget(
                 }
             }
 
-            // Candidate's input bytes (deduplicated ONLY on explicit matching shared_storage_id).
-            for (shared_id, bytes) in measured
-                .config_input
-                .into_iter()
-                .chain(measured.route_model_input)
-            {
-                let charge = match shared_id {
-                    Some(id) if !next_storage.insert(id.to_owned()) => 0,
-                    _ => bytes,
-                };
-                next_counts.input_bytes = checked_add_budget(
-                    next_counts.input_bytes,
-                    charge,
-                    BudgetDimension::InputBytes,
-                    input_cap,
-                )
-                .map_err(|e| e.to_violation().unwrap())?;
+            // Candidate inputBytes overflow or cap check.
+            if let Some(violation) = cand_input_overflow {
+                return Err(violation);
             }
             if let Some(cap) = limits.input_bytes
                 && next_counts.input_bytes > cap
@@ -1943,18 +2651,66 @@ pub fn evaluate_policy_budget(
                 }
             }
 
-            // Separate Recovery outbounds (F1).
-            next_counts.final_outbounds = match (assembled_outbounds, cand.outbounds) {
-                (Some(assembled_count), _) => assembled_count,
-                (None, Some(delta)) => checked_add_budget(
-                    next_counts.final_outbounds,
-                    delta,
-                    BudgetDimension::FinalOutbounds,
-                    limits.final_outbounds,
-                )
-                .map_err(|e| e.to_violation().unwrap())?,
-                (None, None) => next_counts.final_outbounds,
-            };
+            // Separate Recovery outbounds & exact assembled Xray JSON bytes (including commas and
+            // `elarniRuleSets` container overhead).
+            match config_plan {
+                CandidateConfigPlan::Assembled {
+                    bytes,
+                    total_outbounds,
+                    state,
+                } => {
+                    next_counts.final_outbounds = total_outbounds;
+                    next_counts.final_config_bytes = bytes;
+                    next_config_state = state;
+                }
+                CandidateConfigPlan::AssembledOpaque {
+                    bytes,
+                    outbound_delta,
+                } => {
+                    next_counts.final_outbounds = checked_add_budget(
+                        next_counts.final_outbounds,
+                        outbound_delta,
+                        BudgetDimension::FinalOutbounds,
+                        limits.final_outbounds,
+                    )
+                    .map_err(|e| e.to_violation().unwrap())?;
+                    next_counts.final_config_bytes = bytes;
+                    next_config_state.outbounds_count = next_counts.final_outbounds;
+                }
+                CandidateConfigPlan::Incremental {
+                    outbound_part,
+                    outbound_delta,
+                } => {
+                    next_counts.final_outbounds = checked_add_budget(
+                        next_counts.final_outbounds,
+                        outbound_delta,
+                        BudgetDimension::FinalOutbounds,
+                        limits.final_outbounds,
+                    )
+                    .map_err(|e| e.to_violation().unwrap())?;
+                    if let Some((ob_bytes, ob_count, is_array)) = outbound_part {
+                        next_counts.final_config_bytes = next_config_state
+                            .insert_outbound_bytes(
+                                next_counts.final_config_bytes,
+                                ob_bytes,
+                                ob_count,
+                                is_array,
+                                limits.final_config_bytes,
+                            )
+                            .map_err(|e| e.to_violation().unwrap())?;
+                    }
+                    if let Some(rs_bytes) = rule_set_bytes {
+                        next_counts.final_config_bytes = next_config_state
+                            .insert_rule_set_bytes(
+                                next_counts.final_config_bytes,
+                                rs_bytes,
+                                limits.final_config_bytes,
+                            )
+                            .map_err(|e| e.to_violation().unwrap())?;
+                    }
+                }
+            }
+
             if next_counts.final_outbounds > limits.final_outbounds {
                 return Err(exceeded(
                     BudgetDimension::FinalOutbounds,
@@ -1962,32 +2718,6 @@ pub fn evaluate_policy_budget(
                     limits.final_outbounds,
                 ));
             }
-
-            // Final Xray JSON bytes including this candidate's outbound & rule set.
-            next_counts.final_config_bytes = if let Some(assembled) = assembled_bytes {
-                assembled
-            } else {
-                let mut total = next_counts.final_config_bytes;
-                if let Some(ob_bytes) = outbound_bytes {
-                    total = checked_add_budget(
-                        total,
-                        ob_bytes,
-                        BudgetDimension::FinalConfigBytes,
-                        limits.final_config_bytes,
-                    )
-                    .map_err(|e| e.to_violation().unwrap())?;
-                }
-                if let Some(rs_bytes) = rule_set_bytes {
-                    total = checked_add_budget(
-                        total,
-                        rs_bytes,
-                        BudgetDimension::FinalConfigBytes,
-                        limits.final_config_bytes,
-                    )
-                    .map_err(|e| e.to_violation().unwrap())?;
-                }
-                total
-            };
             if next_counts.final_config_bytes > limits.final_config_bytes {
                 return Err(exceeded(
                     BudgetDimension::FinalConfigBytes,
@@ -2003,8 +2733,9 @@ pub fn evaluate_policy_budget(
             Ok(()) => {
                 counts = next_counts;
                 unique_policy_servers = next_servers;
-                active_group_ids = next_groups;
-                charged_storage = next_storage;
+                committed_groups = next_groups;
+                committed_storage = next_storage;
+                config_state = next_config_state;
                 admitted_recovery_candidates.push(idx);
             }
             Err(violation) => {
@@ -2087,18 +2818,20 @@ fn check_counts_against_limits(
             cap,
         ));
     }
-    if counts.simultaneous_probes_session > limits.simultaneous_probes_session {
-        return Some(exceeded(
-            BudgetDimension::SimultaneousProbesSession,
-            counts.simultaneous_probes_session,
-            limits.simultaneous_probes_session,
-        ));
-    }
+    // Check per-host-key before session total so a single overloaded host/SNI key attributes to
+    // SimultaneousProbesPerHostKey even on iOS where both limits equal 2.
     if counts.max_simultaneous_probes_per_host_key > limits.simultaneous_probes_per_host_key {
         return Some(exceeded(
             BudgetDimension::SimultaneousProbesPerHostKey,
             counts.max_simultaneous_probes_per_host_key,
             limits.simultaneous_probes_per_host_key,
+        ));
+    }
+    if counts.simultaneous_probes_session > limits.simultaneous_probes_session {
+        return Some(exceeded(
+            BudgetDimension::SimultaneousProbesSession,
+            counts.simultaneous_probes_session,
+            limits.simultaneous_probes_session,
         ));
     }
     if counts.effective_route_model_bytes > limits.effective_route_model_bytes {
@@ -2258,30 +2991,6 @@ fn validate_request_structure(request: &PolicyBudgetRequest) -> Result<(), Polic
     Ok(())
 }
 
-fn record_budget_input<'a>(
-    input: &'a BudgetInput,
-    storage_sizes: &mut BTreeMap<String, u64>,
-    input_cap: u64,
-) -> Result<(Option<&'a str>, u64), BudgetError> {
-    let bytes = input
-        .payload
-        .serialized_bytes(BudgetDimension::InputBytes, input_cap)?;
-    if let Some(id) = input.shared_storage_id.as_deref() {
-        if let Some(&existing) = storage_sizes.get(id) {
-            if existing != bytes {
-                return Err(BudgetError::Policy(PolicyError::InvalidField(
-                    "sharedStorageId",
-                )));
-            }
-        } else {
-            storage_sizes.insert(id.to_owned(), bytes);
-        }
-        Ok((Some(id), bytes))
-    } else {
-        Ok((None, bytes))
-    }
-}
-
 fn validate_budget_input(input: &BudgetInput) -> Result<(), PolicyError> {
     if let Some(id) = &input.shared_storage_id {
         validate_id(id, "sharedStorageId")?;
@@ -2302,39 +3011,6 @@ fn validate_reachable_group(group: &ReachablePolicyGroupInput) -> Result<(), Pol
         }
     }
     Ok(())
-}
-
-fn extract_json_outbound_count(
-    payload: Option<&BudgetPayload>,
-    field: &'static str,
-) -> Result<Option<u64>, PolicyError> {
-    let Some(BudgetPayload::Json { value }) = payload else {
-        return Ok(None);
-    };
-    let Some(outbounds) = value.as_object().and_then(|obj| obj.get("outbounds")) else {
-        return Ok(None);
-    };
-    let arr = outbounds
-        .as_array()
-        .ok_or(PolicyError::InvalidField(field))?;
-    Ok(Some(arr.len() as u64))
-}
-
-fn derive_base_outbounds(
-    base_config: Option<&BudgetPayload>,
-    explicit: Option<u64>,
-    config_field: &'static str,
-    outbounds_field: &'static str,
-) -> Result<u64, PolicyError> {
-    let from_json = extract_json_outbound_count(base_config, config_field)?;
-    match (from_json, explicit) {
-        (Some(json_count), Some(exp)) if json_count != exp => {
-            Err(PolicyError::InvalidField(outbounds_field))
-        }
-        (Some(json_count), _) => Ok(json_count),
-        (None, Some(exp)) => Ok(exp),
-        (None, None) => Ok(0),
-    }
 }
 
 fn normalize_probe_host_key(raw: &str) -> Result<String, PolicyError> {

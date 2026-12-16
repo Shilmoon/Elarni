@@ -7086,9 +7086,10 @@ mod pr06_policy_budget_tests {
         PacketBackend, RouteAction, RouteModel, RouteModelV2, RuntimeOptions,
     };
     use crate::policy::{
-        CatalogNode, PolicyCatalogContext, PolicyError, PolicyErrorCode, PolicyGroup,
-        PolicyGroupMember, PolicyGroupStrategy, PolicyRule, PolicyTarget, RoutingPolicy, ServerRef,
-        ValidationMode,
+        CatalogNode, ManagedListState, MissingManagedListBehavior, PolicyCatalogContext,
+        PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupMember, PolicyGroupStrategy,
+        PolicyRule, PolicyTarget, RouteModelV2Options, RoutingPolicy, ServerRef, ValidationMode,
+        resolve_effective_route_model_v2,
     };
     use crate::policy_budget::{
         BudgetDimension, BudgetError, BudgetHelper, BudgetHelperKind, BudgetInput,
@@ -7099,10 +7100,14 @@ mod pr06_policy_budget_tests {
         check_ffi_response_size, check_final_xray_config_budget, check_route_model_v2_budget,
         checked_add_budget, checked_add_serialized_json_bytes, checked_add_within,
         checked_mul_budget, checked_mul_within, evaluate_policy_budget, preflight_from_policy,
-        serialized_json_len, serialized_json_len_within,
+        preflight_from_resolved_route_model_v2, serialized_json_len, serialized_json_len_within,
     };
     use crate::profile::compile_profile;
     use crate::profile_tests::node;
+    use crate::routing::{
+        HappRoutingProfile, ManagedDestination, ManagedMatchMode, ManagedSource, RoutingImport,
+        decode_routing,
+    };
 
     const ALL_DEVICES: [DeviceClass; 4] = [
         DeviceClass::Ios,
@@ -7384,7 +7389,7 @@ mod pr06_policy_budget_tests {
             for (second, ok) in [(0, true), (1, true), (2, false)] {
                 let mut req = PolicyBudgetRequest::new(device, true);
                 req.probes = Some(ProbeBudgetInput {
-                    simultaneous_session: Some(2),
+                    simultaneous_session: Some(1 + second),
                     host_key_probes: vec![
                         HostKeyProbeDemand {
                             host_key: "Edge.Example.COM".into(),
@@ -7413,7 +7418,7 @@ mod pr06_policy_budget_tests {
             // Overlapping IPv6 host key normalization ([2001:0DB8::1] == 2001:db8::1).
             let mut ipv6_req = PolicyBudgetRequest::new(device, true);
             ipv6_req.probes = Some(ProbeBudgetInput {
-                simultaneous_session: Some(2),
+                simultaneous_session: Some(3),
                 host_key_probes: vec![
                     HostKeyProbeDemand {
                         host_key: "[2001:0DB8::1]".into(),
@@ -7468,6 +7473,7 @@ mod pr06_policy_budget_tests {
             for (bytes, ok) in [(n - 1, true), (n, true), (n + 1, false)] {
                 let mut req = PolicyBudgetRequest::new(device, true);
                 req.base_config = Some(BudgetPayload::measured(bytes));
+                req.base_outbounds = Some(1);
                 if ok {
                     let resp = admit_policy_budget(&req).unwrap();
                     assert_eq!(resp.counts.final_config_bytes, bytes);
@@ -7714,8 +7720,10 @@ mod pr06_policy_budget_tests {
         // Required finalConfigBytes overflow fails closed.
         let mut req_cfg = PolicyBudgetRequest::new(DeviceClass::Android, true);
         req_cfg.base_config = Some(BudgetPayload::measured(u64::MAX));
+        req_cfg.base_outbounds = Some(1);
         req_cfg.helpers.push(BudgetHelper {
             kind: BudgetHelperKind::Dns,
+            outbounds: Some(1),
             payload: Some(BudgetPayload::measured(1)),
             ..BudgetHelper::default()
         });
@@ -7732,7 +7740,7 @@ mod pr06_policy_budget_tests {
         req_ob.base_outbounds = Some(u64::MAX);
         req_ob.helpers.push(BudgetHelper {
             kind: BudgetHelperKind::PerApp,
-            outbounds: 1,
+            outbounds: Some(1),
             ..BudgetHelper::default()
         });
         assert_rejected(&req_ob, BudgetDimension::FinalOutbounds, None, 32, true);
@@ -7756,7 +7764,7 @@ mod pr06_policy_budget_tests {
         // Overlapping probe host/SNI key sum overflow fails closed.
         let mut req_probe = PolicyBudgetRequest::new(DeviceClass::Desktop, true);
         req_probe.probes = Some(ProbeBudgetInput {
-            simultaneous_session: Some(1),
+            simultaneous_session: None,
             host_key_probes: vec![
                 HostKeyProbeDemand {
                     host_key: "sni.example.com".into(),
@@ -7792,6 +7800,7 @@ mod pr06_policy_budget_tests {
                 ..Default::default()
             },
             RecoveryCandidateBudgetInput {
+                outbounds: Some(1),
                 outbound_payload: Some(BudgetPayload::measured(u64::MAX)),
                 ..Default::default()
             },
@@ -7960,12 +7969,21 @@ mod pr06_policy_budget_tests {
             ],
         };
 
-        let (direct_servers, reachable_groups) = preflight_from_policy(&policy, &catalog).unwrap();
+        let (direct_servers, reachable_groups) =
+            preflight_from_policy(&policy, &catalog, &BTreeMap::new()).unwrap();
         assert_eq!(direct_servers.len(), 2); // repeated s1
         assert_eq!(reachable_groups.len(), 2); // g-inactive excluded
 
         // F1: Separate Per-App, DNS, PolicyBlock, and Recovery outbounds count separately toward
         // finalOutbounds even when the same server s1 is already a policy server.
+        // Shared storage uses materialized JSON so SHA-256 content identity is verified.
+        let cfg_s1_json = json!({"tag": "s1", "pad": "s".repeat(9_970)});
+        let cfg_s1_len = serde_json::to_vec(&cfg_s1_json).unwrap().len() as u64;
+        let primary_cfg_json = json!({"tag": "primary", "pad": "p".repeat(49_960)});
+        let primary_cfg_len = serde_json::to_vec(&primary_cfg_json).unwrap().len() as u64;
+        let rm_primary_json = json!({"version": 2, "rules": [], "pad": "r".repeat(299_950)});
+        let rm_primary_len = serde_json::to_vec(&rm_primary_json).unwrap().len() as u64;
+
         let mut req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
         req.direct_policy_servers = direct_servers;
         req.reachable_groups = reachable_groups;
@@ -7974,24 +7992,24 @@ mod pr06_policy_budget_tests {
                 server: s1,
                 config: Some(BudgetInput::shared(
                     "cfg-s1",
-                    BudgetPayload::measured(10_000),
+                    BudgetPayload::from_json(cfg_s1_json.clone()),
                 )),
                 physical_endpoints: 2,
-                outbounds: 1,
+                outbounds: Some(1),
                 compiled_outbound: Some(BudgetPayload::measured(2_000)),
             },
             PolicyServerBudgetItem {
                 server: s2,
                 config: Some(BudgetInput::owned(BudgetPayload::measured(10_000))),
                 physical_endpoints: 1,
-                outbounds: 1,
+                outbounds: Some(1),
                 compiled_outbound: Some(BudgetPayload::measured(2_000)),
             },
             PolicyServerBudgetItem {
                 server: s3,
                 config: Some(BudgetInput::owned(BudgetPayload::measured(10_000))),
                 physical_endpoints: 1,
-                outbounds: 1,
+                outbounds: Some(1),
                 compiled_outbound: Some(BudgetPayload::measured(2_000)),
             },
         ];
@@ -7999,48 +8017,51 @@ mod pr06_policy_budget_tests {
         req.base_config = Some(BudgetPayload::measured(20_000));
         req.primary_config = Some(BudgetInput::shared(
             "cfg-primary",
-            BudgetPayload::measured(50_000),
+            BudgetPayload::from_json(primary_cfg_json),
         ));
         req.effective_route_model = Some(BudgetInput::shared(
             "rm-primary",
-            BudgetPayload::measured(300_000),
+            BudgetPayload::from_json(rm_primary_json.clone()),
         ));
         req.helpers = vec![
             BudgetHelper {
                 kind: BudgetHelperKind::Dns,
-                outbounds: 1,
+                outbounds: Some(1),
                 physical_endpoints: 0,
+                section_key: None,
                 payload: Some(BudgetPayload::measured(1_500)),
                 input: None,
             },
             BudgetHelper {
                 kind: BudgetHelperKind::PerApp,
-                outbounds: 1,
+                outbounds: Some(1),
                 physical_endpoints: 1,
+                section_key: None,
                 payload: Some(BudgetPayload::measured(2_000)),
-                // Truly shares storage with cfg-s1 -> charged 0 additional input bytes!
+                // Truly shares storage with cfg-s1 (identical SHA-256) -> 0 additional input bytes!
                 input: Some(BudgetInput::shared(
                     "cfg-s1",
-                    BudgetPayload::measured(10_000),
+                    BudgetPayload::from_json(cfg_s1_json),
                 )),
             },
             BudgetHelper {
                 kind: BudgetHelperKind::PolicyBlock,
-                outbounds: 1,
+                outbounds: Some(1),
                 physical_endpoints: 0,
+                section_key: None,
                 payload: Some(BudgetPayload::measured(500)),
                 input: None,
             },
         ];
         // Recovery candidate 0: intentionally separate Recovery instance (counts +1 outbound,
-        // +1 endpoint, +2_500 final bytes), genuinely shares primary route model `rm-primary`
-        // (0 additional input bytes), and has its own config copy (10_000 bytes).
+        // +1 endpoint, +2_500 + 1 comma final bytes), genuinely shares primary route model
+        // `rm-primary` (0 additional input bytes), and has its own config copy (10_000 bytes).
         req.recovery_candidates.push(RecoveryCandidateBudgetInput {
             id: Some("rec-0".into()),
             config_input: Some(BudgetInput::owned(BudgetPayload::measured(10_000))),
             route_model_input: Some(BudgetInput::shared(
                 "rm-primary",
-                BudgetPayload::measured(300_000),
+                BudgetPayload::from_json(rm_primary_json),
             )),
             outbounds: Some(1),
             additional_physical_endpoints: 1,
@@ -8056,10 +8077,12 @@ mod pr06_policy_budget_tests {
         assert_eq!(resp.counts.final_outbounds, 10);
         // (2 + 1 + 1) policy servers + 1 PerApp helper + 1 Recovery = 6
         assert_eq!(resp.counts.additional_physical_endpoints, 6);
-        // 50_000 primary + 300_000 rm-primary + 10_000 cfg-s1 + 10_000 s2 + 10_000 s3
-        // + 0 PerApp(shared cfg-s1) + 10_000 rec-0 config + 0 rec-0(shared rm-primary) = 390_000
-        assert_eq!(resp.counts.input_bytes, 390_000);
-        assert_eq!(resp.counts.final_config_bytes, 32_500);
+        assert_eq!(
+            resp.counts.input_bytes,
+            primary_cfg_len + rm_primary_len + cfg_s1_len + 10_000 + 10_000 + 10_000
+        );
+        // 20_000 base + 7 inserted outbounds (6_000 + 4_000 + 2_500) + 7 array commas = 32_507
+        assert_eq!(resp.counts.final_config_bytes, 32_507);
         assert_eq!(resp.admitted_recovery_candidates, vec![0]);
         assert!(resp.left_out.is_empty());
 
@@ -8072,7 +8095,7 @@ mod pr06_policy_budget_tests {
             Some(BudgetInput::owned(BudgetPayload::from_json(blob.clone())));
         distinct_req.effective_route_model =
             Some(BudgetInput::owned(BudgetPayload::from_json(blob.clone())));
-        let single_len = serialized_json_len(&blob).unwrap();
+        let single_len = serde_json::to_vec(&blob).unwrap().len() as u64;
         assert_rejected(
             &distinct_req,
             BudgetDimension::InputBytes,
@@ -8081,7 +8104,7 @@ mod pr06_policy_budget_tests {
             false,
         );
 
-        //    Two references with the SAME explicit sharedStorageId count ONCE (400 KiB <= 768 KiB).
+        //    Two references with the SAME explicit sharedStorageId and identical JSON count ONCE.
         let mut shared_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
         shared_req.primary_config = Some(BudgetInput::shared(
             "same-blob",
@@ -8094,30 +8117,35 @@ mod pr06_policy_budget_tests {
         let shared_resp = admit_policy_budget(&shared_req).unwrap();
         assert_eq!(shared_resp.counts.input_bytes, single_len);
 
-        // 3. Mismatched byte sizes under the same sharedStorageId fail closed as PolicyInvalid.
+        // 3. Mismatched JSON sizes under the same sharedStorageId fail closed as PolicyInvalid.
         let mut mismatch_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
-        mismatch_req.primary_config =
-            Some(BudgetInput::shared("same-id", BudgetPayload::measured(100)));
-        mismatch_req
-            .extra_configs
-            .push(BudgetInput::shared("same-id", BudgetPayload::measured(101)));
+        mismatch_req.primary_config = Some(BudgetInput::shared(
+            "same-id",
+            BudgetPayload::from_json(json!({"a": "1"})),
+        ));
+        mismatch_req.extra_configs.push(BudgetInput::shared(
+            "same-id",
+            BudgetPayload::from_json(json!({"a": "12"})),
+        ));
         assert_eq!(
             evaluate_policy_budget(&mismatch_req),
             Err(PolicyError::InvalidField("sharedStorageId"))
         );
 
         // 4. Transactional rollback of rejected optional candidate's sharedStorageId:
-        //    Candidate 0 introduces "cand-rm" (500 KiB) + 300 KiB config = 800 KiB > 768 KiB -> left out.
-        //    Candidate 1 ALSO references "cand-rm" (500 KiB) + 200 KiB config = 700 KiB <= 768 KiB ->
-        //    MUST pay the full 500 KiB for "cand-rm" (not 0 from rejected candidate 0!),
-        //    and candidate 2 referencing "cand-rm" (500 KiB) + 50 KiB config pays 0 for "cand-rm" -> 750 KiB!
+        //    Candidate 0 introduces "cand-rm" (~500 KiB) + 300 KiB config > 768 KiB -> left out.
+        //    Candidate 1 ALSO references "cand-rm" + 200 KiB config <= 768 KiB ->
+        //    MUST pay the full ~500 KiB for "cand-rm" (not 0 from rejected candidate 0!),
+        //    and candidate 2 referencing "cand-rm" + 50 KiB config pays 0 for "cand-rm"!
+        let cand_rm_json = json!({"pad": "m".repeat(500 * 1024 - 10)});
+        let cand_rm_len = serde_json::to_vec(&cand_rm_json).unwrap().len() as u64;
         let mut rollback_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
         rollback_req.recovery_candidates = vec![
             RecoveryCandidateBudgetInput {
                 config_input: Some(BudgetInput::owned(BudgetPayload::measured(300 * 1024))),
                 route_model_input: Some(BudgetInput::shared(
                     "cand-rm",
-                    BudgetPayload::measured(500 * 1024),
+                    BudgetPayload::from_json(cand_rm_json.clone()),
                 )),
                 ..Default::default()
             },
@@ -8125,7 +8153,7 @@ mod pr06_policy_budget_tests {
                 config_input: Some(BudgetInput::owned(BudgetPayload::measured(200 * 1024))),
                 route_model_input: Some(BudgetInput::shared(
                     "cand-rm",
-                    BudgetPayload::measured(500 * 1024),
+                    BudgetPayload::from_json(cand_rm_json.clone()),
                 )),
                 ..Default::default()
             },
@@ -8133,7 +8161,7 @@ mod pr06_policy_budget_tests {
                 config_input: Some(BudgetInput::owned(BudgetPayload::measured(50 * 1024))),
                 route_model_input: Some(BudgetInput::shared(
                     "cand-rm",
-                    BudgetPayload::measured(500 * 1024),
+                    BudgetPayload::from_json(cand_rm_json),
                 )),
                 ..Default::default()
             },
@@ -8143,8 +8171,8 @@ mod pr06_policy_budget_tests {
         assert_eq!(rb_resp.left_out.len(), 1);
         assert_eq!(rb_resp.left_out[0].candidate, 0);
         assert_eq!(rb_resp.left_out[0].dimension, BudgetDimension::InputBytes);
-        assert_eq!(rb_resp.left_out[0].actual, Some(800 * 1024));
-        assert_eq!(rb_resp.counts.input_bytes, 750 * 1024);
+        assert_eq!(rb_resp.left_out[0].actual, Some(300 * 1024 + cand_rm_len));
+        assert_eq!(rb_resp.counts.input_bytes, 250 * 1024 + cand_rm_len);
     }
 
     #[test]
@@ -8159,11 +8187,8 @@ mod pr06_policy_budget_tests {
         let cfg_value = json!({
             "outbounds": [{"tag": "proxy", "protocol": "freedom", "settings": {"note": raw_ctrl}}]
         });
-        let exact_bytes = serialized_json_len(&cfg_value).unwrap();
-        assert_eq!(
-            exact_bytes as usize,
-            serde_json::to_vec(&cfg_value).unwrap().len()
-        );
+        let exact_bytes = serde_json::to_vec(&cfg_value).unwrap().len() as u64;
+        assert_eq!(serialized_json_len(&cfg_value).unwrap(), exact_bytes);
         assert!(exact_bytes > ios_config_cap as u64);
 
         let mut req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
@@ -8179,15 +8204,7 @@ mod pr06_policy_budget_tests {
             check_final_xray_config_budget(&cfg_value, &DeviceClass::Ios.policy_limits()),
             Err(BudgetError::Exceeded {
                 dimension: BudgetDimension::FinalConfigBytes,
-                actual: check_final_xray_config_budget(
-                    &cfg_value,
-                    &DeviceClass::Ios.policy_limits()
-                )
-                .unwrap_err()
-                .to_violation()
-                .unwrap()
-                .actual
-                .unwrap(),
+                actual: exact_bytes,
                 allowed: ios_config_cap as u64,
             })
         );
@@ -8293,12 +8310,12 @@ mod pr06_policy_budget_tests {
         req_fail.helpers = vec![
             BudgetHelper {
                 kind: BudgetHelperKind::Dns,
-                outbounds: 1,
+                outbounds: Some(1),
                 ..Default::default()
             },
             BudgetHelper {
                 kind: BudgetHelperKind::PerApp,
-                outbounds: 1,
+                outbounds: Some(1),
                 ..Default::default()
             },
         ];
@@ -8379,7 +8396,8 @@ mod pr06_policy_budget_tests {
         assert!(resp.admitted);
         assert_eq!(resp.admitted_recovery_candidates, vec![0, 3]);
         assert_eq!(resp.counts.final_outbounds, 32);
-        assert_eq!(resp.counts.final_config_bytes, 1_020 * 1024);
+        // 950 KiB base + (40 KiB + 1 comma) + (30 KiB + 1 comma)
+        assert_eq!(resp.counts.final_config_bytes, 1_020 * 1024 + 2);
         assert_eq!(resp.counts.input_bytes, 670 * 1024);
         assert_eq!(resp.left_out.len(), 3);
         assert_eq!(
@@ -8392,7 +8410,7 @@ mod pr06_policy_budget_tests {
             (
                 1,
                 BudgetDimension::FinalConfigBytes,
-                Some(1_040 * 1024),
+                Some(1_040 * 1024 + 2),
                 1_024 * 1024
             )
         );
@@ -8460,8 +8478,9 @@ mod pr06_policy_budget_tests {
         legacy.base_outbounds = Some(60);
         legacy.helpers.push(BudgetHelper {
             kind: BudgetHelperKind::Dns,
-            outbounds: 4,
+            outbounds: Some(4),
             physical_endpoints: 10,
+            section_key: None,
             payload: Some(BudgetPayload::measured(512 * 1024)),
             input: None,
         });
@@ -8479,7 +8498,8 @@ mod pr06_policy_budget_tests {
         assert_eq!(resp.limits.effective_route_model_bytes, 8 * 1024 * 1024);
         assert_eq!(resp.limits.input_bytes, None);
         assert_eq!(resp.counts.final_outbounds, 64);
-        assert_eq!(resp.counts.final_config_bytes, (2 * 1024 + 512) * 1024);
+        // 2 MiB base + 512 KiB helper + 4 array commas for 4 inserted outbounds
+        assert_eq!(resp.counts.final_config_bytes, (2 * 1024 + 512) * 1024 + 4);
 
         // The exact same sizes with active policy on iOS MUST be rejected.
         let mut active = legacy.clone();
@@ -8504,6 +8524,7 @@ mod pr06_policy_budget_tests {
 
         let mut legacy_too_big_cfg = PolicyBudgetRequest::new(DeviceClass::Ios, false);
         legacy_too_big_cfg.base_config = Some(BudgetPayload::measured((8 << 20) + 1));
+        legacy_too_big_cfg.base_outbounds = Some(1);
         assert_rejected(
             &legacy_too_big_cfg,
             BudgetDimension::FinalConfigBytes,
@@ -8522,8 +8543,11 @@ mod pr06_policy_budget_tests {
         assert_eq!(clamped.config_bytes, 8 << 20);
         assert_eq!(clamped.outbounds, 1_024);
         assert_eq!(clamped.rule_set_bytes, Some(8 << 20));
+        let cfg_1025 = json!({
+            "outbounds": (0..1_025).map(|i| json!({"tag": format!("o{i}")})).collect::<Vec<_>>()
+        });
         assert_eq!(
-            check_failover_config_budget(&json!({"outbounds": []}), 1_025, &oversized_budget),
+            check_failover_config_budget(&cfg_1025, 1_025, &oversized_budget),
             Err(BudgetError::Exceeded {
                 dimension: BudgetDimension::FinalOutbounds,
                 actual: 1_025,
@@ -8552,7 +8576,7 @@ mod pr06_policy_budget_tests {
         let mut smuggle_helper = PolicyBudgetRequest::new(DeviceClass::Ios, false);
         smuggle_helper.helpers.push(BudgetHelper {
             kind: BudgetHelperKind::PolicyBlock,
-            outbounds: 1,
+            outbounds: Some(1),
             ..Default::default()
         });
         assert_eq!(
@@ -8568,7 +8592,7 @@ mod pr06_policy_budget_tests {
             "policyVersion": 1,
             "deviceClass": "ios",
             "policyActive": true,
-            "primaryConfig": {"sharedStorageId": "p1", "payload": {"kind": "measuredBytes", "bytes": 4096}},
+            "primaryConfig": {"sharedStorageId": "p1", "payload": {"kind": "json", "value": {"tag": "primary"}}},
             "effectiveRouteModel": {"sharedStorageId": "rm1", "payload": {"kind": "json", "value": {"version": 2, "rules": []}}},
             "directPolicyServers": [{"subscriptionId": "sub1", "nodeId": "n1"}, {"subscriptionId": "sub1", "nodeId": "n1"}],
             "reachableGroups": [{"groupId": "g1", "members": [{"subscriptionId": "sub1", "nodeId": "n1"}]}],
@@ -8684,7 +8708,7 @@ mod pr06_policy_budget_tests {
                 json!({"token": secret_sentinel}),
             ))),
             physical_endpoints: 1,
-            outbounds: 1,
+            outbounds: Some(1),
             compiled_outbound: Some(BudgetPayload::from_json(json!({"uuid": secret_sentinel}))),
         });
         req.probes = Some(ProbeBudgetInput {
@@ -8823,6 +8847,893 @@ mod pr06_policy_budget_tests {
             .unwrap_err()
             .code(),
             PolicyErrorCode::PolicyBudgetExceeded
+        );
+    }
+
+    #[test]
+    fn r1_f1_final_json_accounts_for_exact_commas_containers_and_escaped_keys() {
+        let ios_cap = 1024 * 1024usize; // 1,048,576 bytes
+
+        // 1. Non-empty `"outbounds"` + helper outbound at exact N (1,048,576) and N+1 (1,048,577):
+        //    the single `,` array separator MUST push N+1 over budget.
+        let helper_ob = json!({"tag": "dns", "protocol": "dns", "settings": {}});
+        let probe_assembled = json!({
+            "outbounds": [
+                {"tag": "primary", "protocol": "freedom", "settings": {"pad": ""}},
+                helper_ob.clone()
+            ]
+        });
+        let base_overhead = serde_json::to_vec(&probe_assembled).unwrap().len();
+        let make_helper_pair = |target_total: usize| {
+            let pad = "a".repeat(target_total - base_overhead);
+            let base = json!({
+                "outbounds": [{"tag": "primary", "protocol": "freedom", "settings": {"pad": pad}}]
+            });
+            let assembled = json!({
+                "outbounds": [base["outbounds"][0].clone(), helper_ob.clone()]
+            });
+            assert_eq!(serde_json::to_vec(&assembled).unwrap().len(), target_total);
+            (base, assembled)
+        };
+
+        let (base_exact, assembled_exact) = make_helper_pair(ios_cap);
+        let mut req_exact = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_exact.base_config = Some(BudgetPayload::from_json(base_exact));
+        req_exact.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            payload: Some(BudgetPayload::from_json(helper_ob.clone())),
+            ..Default::default()
+        });
+        let resp_exact = admit_policy_budget(&req_exact).unwrap();
+        assert_eq!(
+            resp_exact.counts.final_config_bytes,
+            serde_json::to_vec(&assembled_exact).unwrap().len() as u64
+        );
+
+        let (base_over, assembled_over) = make_helper_pair(ios_cap + 1);
+        let mut req_over = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req_over.base_config = Some(BudgetPayload::from_json(base_over));
+        req_over.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            payload: Some(BudgetPayload::from_json(helper_ob.clone())),
+            ..Default::default()
+        });
+        assert_rejected(
+            &req_over,
+            BudgetDimension::FinalConfigBytes,
+            Some(serde_json::to_vec(&assembled_over).unwrap().len() as u64),
+            ios_cap as u64,
+            false,
+        );
+
+        // 2. Empty `"outbounds": []` (0 comma for first item, 1 comma for second), missing
+        //    `"outbounds"` (`{}` and `{"dns":{}}`), and array-of-outbounds insertion.
+        let ob1 = json!({"tag": "ob-1"});
+        let ob2 = json!({"tag": "ob-2"});
+        let mut empty_arr_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        empty_arr_req.base_config = Some(BudgetPayload::from_json(json!({"outbounds": []})));
+        empty_arr_req.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            payload: Some(BudgetPayload::from_json(ob1.clone())),
+            ..Default::default()
+        });
+        empty_arr_req
+            .recovery_candidates
+            .push(RecoveryCandidateBudgetInput {
+                outbound_payload: Some(BudgetPayload::from_json(ob2.clone())),
+                ..Default::default()
+            });
+        let empty_arr_resp = admit_policy_budget(&empty_arr_req).unwrap();
+        assert_eq!(
+            empty_arr_resp.counts.final_config_bytes,
+            serde_json::to_vec(&json!({"outbounds": [ob1.clone(), ob2.clone()]}))
+                .unwrap()
+                .len() as u64
+        );
+
+        let mut missing_ob_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        missing_ob_req.base_config = Some(BudgetPayload::from_json(json!({"dns": {}})));
+        missing_ob_req.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::PerApp,
+            payload: Some(BudgetPayload::from_json(json!([ob1.clone(), ob2.clone()]))),
+            ..Default::default()
+        });
+        let missing_ob_resp = admit_policy_budget(&missing_ob_req).unwrap();
+        assert_eq!(
+            missing_ob_resp.counts.final_config_bytes,
+            serde_json::to_vec(&json!({"dns": {}, "outbounds": [ob1.clone(), ob2.clone()]}))
+                .unwrap()
+                .len() as u64
+        );
+
+        // 3. First vs subsequent Recovery rule sets (`"elarniRuleSets":{"sets":[...]}` wrapper + `,`)
+        //    at exact 1 MiB and 1 MiB + 1 boundaries compared directly against `serde_json::to_vec`.
+        let rec_ob1 = json!({"tag": "rec-1"});
+        let rec_ob2 = json!({"tag": "rec-2"});
+        let rs1 = json!({"name": "elarni-rules-1", "members": ["rec-1"], "routing": {}, "dns": {}, "dnsOutbounds": {}});
+        let rs2 = json!({"name": "elarni-rules-2", "members": ["rec-2"], "routing": {}, "dns": {}, "dnsOutbounds": {}});
+        let full_two_probe = json!({
+            "outbounds": [{"tag": "primary", "pad": ""}, rec_ob1.clone(), rec_ob2.clone()],
+            "elarniRuleSets": {"sets": [rs1.clone(), rs2.clone()]}
+        });
+        let two_sets_overhead = serde_json::to_vec(&full_two_probe).unwrap().len();
+        let pad_exact_two = "z".repeat(ios_cap - two_sets_overhead);
+        let base_exact_two = json!({"outbounds": [{"tag": "primary", "pad": pad_exact_two}]});
+        let assembled_one = json!({
+            "outbounds": [base_exact_two["outbounds"][0].clone(), rec_ob1.clone()],
+            "elarniRuleSets": {"sets": [rs1.clone()]}
+        });
+        let assembled_two = json!({
+            "outbounds": [base_exact_two["outbounds"][0].clone(), rec_ob1.clone(), rec_ob2.clone()],
+            "elarniRuleSets": {"sets": [rs1.clone(), rs2.clone()]}
+        });
+        assert_eq!(serde_json::to_vec(&assembled_two).unwrap().len(), ios_cap);
+
+        let mut rs_exact_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        rs_exact_req.base_config = Some(BudgetPayload::from_json(base_exact_two));
+        rs_exact_req.recovery_candidates = vec![
+            RecoveryCandidateBudgetInput {
+                outbound_payload: Some(BudgetPayload::from_json(rec_ob1.clone())),
+                rule_set_payload: Some(BudgetPayload::from_json(rs1.clone())),
+                ..Default::default()
+            },
+            RecoveryCandidateBudgetInput {
+                outbound_payload: Some(BudgetPayload::from_json(rec_ob2.clone())),
+                rule_set_payload: Some(BudgetPayload::from_json(rs2.clone())),
+                ..Default::default()
+            },
+        ];
+        let rs_exact_resp = admit_policy_budget(&rs_exact_req).unwrap();
+        assert_eq!(rs_exact_resp.admitted_recovery_candidates, vec![0, 1]);
+        assert_eq!(rs_exact_resp.counts.final_config_bytes, ios_cap as u64);
+
+        // One extra byte in base config makes candidate 0 fit while candidate 1 crosses 1,048,577!
+        let pad_over_two = "z".repeat(ios_cap + 1 - two_sets_overhead);
+        let base_over_two = json!({"outbounds": [{"tag": "primary", "pad": pad_over_two}]});
+        let assembled_one_plus1 = json!({
+            "outbounds": [base_over_two["outbounds"][0].clone(), rec_ob1.clone()],
+            "elarniRuleSets": {"sets": [rs1.clone()]}
+        });
+        let assembled_two_plus1 = json!({
+            "outbounds": [base_over_two["outbounds"][0].clone(), rec_ob1.clone(), rec_ob2.clone()],
+            "elarniRuleSets": {"sets": [rs1.clone(), rs2.clone()]}
+        });
+        assert_eq!(
+            serde_json::to_vec(&assembled_two_plus1).unwrap().len(),
+            ios_cap + 1
+        );
+        let mut rs_over_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        rs_over_req.base_config = Some(BudgetPayload::from_json(base_over_two));
+        rs_over_req.recovery_candidates = vec![
+            RecoveryCandidateBudgetInput {
+                outbound_payload: Some(BudgetPayload::from_json(rec_ob1)),
+                rule_set_payload: Some(BudgetPayload::from_json(rs1.clone())),
+                ..Default::default()
+            },
+            RecoveryCandidateBudgetInput {
+                outbound_payload: Some(BudgetPayload::from_json(rec_ob2)),
+                rule_set_payload: Some(BudgetPayload::from_json(rs2.clone())),
+                ..Default::default()
+            },
+        ];
+        let rs_over_resp = admit_policy_budget(&rs_over_req).unwrap();
+        assert_eq!(rs_over_resp.admitted_recovery_candidates, vec![0]);
+        assert_eq!(
+            rs_over_resp.counts.final_config_bytes,
+            serde_json::to_vec(&assembled_one_plus1).unwrap().len() as u64
+        );
+        assert_eq!(rs_over_resp.left_out.len(), 1);
+        assert_eq!(rs_over_resp.left_out[0].candidate, 1);
+        assert_eq!(
+            rs_over_resp.left_out[0].dimension,
+            BudgetDimension::FinalConfigBytes
+        );
+        assert_eq!(rs_over_resp.left_out[0].actual, Some((ios_cap + 1) as u64));
+
+        // 4. Pre-existing `elarniRuleSets` + helper with escaped `sectionKey` verified byte-for-byte.
+        let escaped_key = "custom\"key\\1";
+        let section_val = json!({"k": "v\"1"});
+        let mut escaped_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        escaped_req.base_config = Some(BudgetPayload::from_json(assembled_one.clone()));
+        escaped_req.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Platform,
+            outbounds: Some(0),
+            section_key: Some(escaped_key.into()),
+            payload: Some(BudgetPayload::from_json(section_val.clone())),
+            ..Default::default()
+        });
+        escaped_req
+            .recovery_candidates
+            .push(RecoveryCandidateBudgetInput {
+                rule_set_payload: Some(BudgetPayload::from_json(rs2.clone())),
+                ..Default::default()
+            });
+        let escaped_resp = admit_policy_budget(&escaped_req).unwrap();
+        let mut expected_assembled = assembled_one;
+        expected_assembled[escaped_key] = section_val;
+        let expected_without_rs2 = serde_json::to_vec(&expected_assembled).unwrap().len() as u64;
+        expected_assembled["elarniRuleSets"]["sets"]
+            .as_array_mut()
+            .unwrap()
+            .push(rs2);
+        let expected_with_rs2 = serde_json::to_vec(&expected_assembled).unwrap().len() as u64;
+        // On iOS, adding the escaped section stays under 1 MiB while adding rs2 exceeds 1 MiB!
+        assert_eq!(escaped_resp.counts.final_config_bytes, expected_without_rs2);
+        assert!(escaped_resp.admitted_recovery_candidates.is_empty());
+        assert_eq!(escaped_resp.left_out.len(), 1);
+        assert_eq!(escaped_resp.left_out[0].actual, Some(expected_with_rs2));
+        // On Desktop (8 MiB), both the escaped section and rs2 are admitted with exact byte count.
+        escaped_req.device_class = DeviceClass::Desktop;
+        let desktop_escaped = admit_policy_budget(&escaped_req).unwrap();
+        assert_eq!(desktop_escaped.admitted_recovery_candidates, vec![0]);
+        assert_eq!(desktop_escaped.counts.final_config_bytes, expected_with_rs2);
+    }
+
+    #[test]
+    fn r1_f2_shared_storage_requires_matching_sha256_and_rejects_opaque_measured_bytes() {
+        // 1. Two distinct 409,610-byte JSON objects reusing the same `sharedStorageId` MUST fail
+        //    closed (SHA-256 content mismatch), never collapsing into 409,610 bytes on iOS!
+        let obj_a = json!({"pad": "a".repeat(409_600)});
+        let obj_b = json!({"pad": "b".repeat(409_600)});
+        let len_a = serde_json::to_vec(&obj_a).unwrap().len();
+        let len_b = serde_json::to_vec(&obj_b).unwrap().len();
+        assert_eq!(len_a, 409_610);
+        assert_eq!(len_a, len_b);
+
+        let mut spoof_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        spoof_req.primary_config = Some(BudgetInput::shared(
+            "impersonated-id",
+            BudgetPayload::from_json(obj_a.clone()),
+        ));
+        spoof_req.effective_route_model = Some(BudgetInput::shared(
+            "impersonated-id",
+            BudgetPayload::from_json(obj_b),
+        ));
+        assert_eq!(
+            evaluate_policy_budget(&spoof_req),
+            Err(PolicyError::InvalidField("sharedStorageId"))
+        );
+
+        // 2. Canonical identical JSON objects (even constructed with different key insertion order)
+        //    produce identical SHA-256 digests and ARE deduplicated cleanly.
+        let canonical_1: Value = serde_json::from_str(r#"{"a":1,"b":"same"}"#).unwrap();
+        let canonical_2: Value = serde_json::from_str(r#"{"b":"same","a":1}"#).unwrap();
+        let mut canonical_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        canonical_req.primary_config = Some(BudgetInput::shared(
+            "canon-id",
+            BudgetPayload::from_json(canonical_1.clone()),
+        ));
+        canonical_req.effective_route_model = Some(BudgetInput::shared(
+            "canon-id",
+            BudgetPayload::from_json(canonical_2),
+        ));
+        let canonical_resp = admit_policy_budget(&canonical_req).unwrap();
+        assert_eq!(
+            canonical_resp.counts.input_bytes,
+            serde_json::to_vec(&canonical_1).unwrap().len() as u64
+        );
+
+        // 3. Opaque `MeasuredBytes` without verified content identity CANNOT claim shared storage.
+        let mut opaque_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        opaque_req.primary_config = Some(BudgetInput::shared(
+            "opaque-id",
+            BudgetPayload::measured(409_610),
+        ));
+        assert_eq!(
+            evaluate_policy_budget(&opaque_req),
+            Err(PolicyError::InvalidField("sharedStorageId"))
+        );
+
+        let (st, reply) = ffi_budget(json!({
+            "policyVersion": 1,
+            "deviceClass": "ios",
+            "primaryConfig": {"sharedStorageId": "opaque-id", "payload": {"kind": "measuredBytes", "bytes": 409610}}
+        }));
+        assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
+        assert_eq!(reply["code"], "policy_invalid");
+
+        // 4. Json vs JsonString reusing the same sharedStorageId is rejected (domain separation).
+        let mut cross_kind = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        cross_kind.primary_config = Some(BudgetInput::shared(
+            "cross-id",
+            BudgetPayload::from_json(json!({"k": "v"})),
+        ));
+        cross_kind.extra_configs.push(BudgetInput::shared(
+            "cross-id",
+            BudgetPayload::from_json_string(r#"{"k":"v"}"#),
+        ));
+        assert_eq!(
+            evaluate_policy_budget(&cross_kind),
+            Err(PolicyError::InvalidField("sharedStorageId"))
+        );
+    }
+
+    #[test]
+    fn r1_f3_materialized_outbound_counts_derived_and_cross_checked() {
+        let base_32 = json!({
+            "outbounds": (0..32).map(|i| json!({"tag": format!("ob-{i}")})).collect::<Vec<_>>()
+        });
+        let base_33 = json!({
+            "outbounds": (0..33).map(|i| json!({"tag": format!("ob-{i}")})).collect::<Vec<_>>()
+        });
+
+        // 1. 32 base outbounds + DNS helper with JSON payload and OMITTED `outbounds` -> 33 > 32!
+        let mut helper_omitted = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        helper_omitted.base_config = Some(BudgetPayload::from_json(base_32.clone()));
+        helper_omitted.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            outbounds: None,
+            payload: Some(BudgetPayload::from_json(
+                json!({"tag": "dns", "protocol": "dns"}),
+            )),
+            ..Default::default()
+        });
+        assert_rejected(
+            &helper_omitted,
+            BudgetDimension::FinalOutbounds,
+            Some(33),
+            32,
+            false,
+        );
+
+        // 2. 32 base outbounds + Recovery candidate with JSON `outboundPayload` and OMITTED
+        //    `outbounds` -> candidate excluded with actual=33, allowed=32!
+        let mut rec_omitted = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        rec_omitted.base_config = Some(BudgetPayload::from_json(base_32.clone()));
+        rec_omitted
+            .recovery_candidates
+            .push(RecoveryCandidateBudgetInput {
+                outbounds: None,
+                outbound_payload: Some(BudgetPayload::from_json(json!({"tag": "rec-0"}))),
+                ..Default::default()
+            });
+        let rec_resp = admit_policy_budget(&rec_omitted).unwrap();
+        assert!(rec_resp.admitted_recovery_candidates.is_empty());
+        assert_eq!(rec_resp.left_out.len(), 1);
+        assert_eq!(
+            rec_resp.left_out[0].dimension,
+            BudgetDimension::FinalOutbounds
+        );
+        assert_eq!(rec_resp.left_out[0].actual, Some(33));
+        assert_eq!(rec_resp.left_out[0].allowed, 32);
+
+        // 3. `jsonString` baseConfig containing 33 outbounds with omitted `baseOutbounds` -> 33 > 32!
+        let mut str_base_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        str_base_req.base_config = Some(BudgetPayload::from_json_string(base_33.to_string()));
+        assert_rejected(
+            &str_base_req,
+            BudgetDimension::FinalOutbounds,
+            Some(33),
+            32,
+            false,
+        );
+
+        // 4. Contradictory explicit counts against materialized Json / JsonString fail closed.
+        let mut bad_base_str = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        bad_base_str.base_config = Some(BudgetPayload::from_json_string(base_33.to_string()));
+        bad_base_str.base_outbounds = Some(1);
+        assert_eq!(
+            evaluate_policy_budget(&bad_base_str),
+            Err(PolicyError::InvalidField("baseOutbounds"))
+        );
+
+        let mut bad_helper = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        bad_helper.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            outbounds: Some(0),
+            payload: Some(BudgetPayload::from_json(json!({"tag": "dns"}))),
+            ..Default::default()
+        });
+        assert_eq!(
+            evaluate_policy_budget(&bad_helper),
+            Err(PolicyError::InvalidField("outbounds"))
+        );
+
+        let mut bad_rec_arr = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        bad_rec_arr
+            .recovery_candidates
+            .push(RecoveryCandidateBudgetInput {
+                outbounds: Some(1),
+                outbound_payload: Some(BudgetPayload::from_json_string(
+                    r#"[{"tag":"a"},{"tag":"b"}]"#,
+                )),
+                ..Default::default()
+            });
+        assert_eq!(
+            evaluate_policy_budget(&bad_rec_arr),
+            Err(PolicyError::InvalidField("outbounds"))
+        );
+
+        // 5. Opaque `MeasuredBytes` with omitted `outbounds` / `baseOutbounds` fail closed.
+        let mut opaque_base = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        opaque_base.base_config = Some(BudgetPayload::measured(1024));
+        assert_eq!(
+            evaluate_policy_budget(&opaque_base),
+            Err(PolicyError::InvalidField("baseOutbounds"))
+        );
+
+        let mut opaque_helper = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        opaque_helper.helpers.push(BudgetHelper {
+            kind: BudgetHelperKind::Dns,
+            outbounds: None,
+            payload: Some(BudgetPayload::measured(128)),
+            ..Default::default()
+        });
+        assert_eq!(
+            evaluate_policy_budget(&opaque_helper),
+            Err(PolicyError::InvalidField("outbounds"))
+        );
+
+        let mut opaque_rec = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        opaque_rec
+            .recovery_candidates
+            .push(RecoveryCandidateBudgetInput {
+                outbounds: None,
+                outbound_payload: Some(BudgetPayload::measured(128)),
+                ..Default::default()
+            });
+        assert_eq!(
+            evaluate_policy_budget(&opaque_rec),
+            Err(PolicyError::InvalidField("outbounds"))
+        );
+    }
+
+    #[test]
+    fn r1_f4_probe_session_total_not_understated_across_multiple_hosts() {
+        let two_hosts = vec![
+            HostKeyProbeDemand {
+                host_key: "a.example.com".into(),
+                simultaneous: 2,
+            },
+            HostKeyProbeDemand {
+                host_key: "b.example.com".into(),
+                simultaneous: 2,
+            },
+        ];
+
+        // 1. Two distinct hosts with 2 probes each and OMITTED simultaneousSession on iOS:
+        //    MUST sum conservatively to 4 (> 2) and reject on SimultaneousProbesSession!
+        let mut ios_omitted = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        ios_omitted.probes = Some(ProbeBudgetInput {
+            simultaneous_session: None,
+            host_key_probes: two_hosts.clone(),
+        });
+        assert_rejected(
+            &ios_omitted,
+            BudgetDimension::SimultaneousProbesSession,
+            Some(4),
+            2,
+            false,
+        );
+
+        // 2. Same omitted total on Android (session cap 4, per-key cap 2) is admitted with total=4.
+        let mut android_omitted = PolicyBudgetRequest::new(DeviceClass::Android, true);
+        android_omitted.probes = Some(ProbeBudgetInput {
+            simultaneous_session: None,
+            host_key_probes: two_hosts.clone(),
+        });
+        let android_resp = admit_policy_budget(&android_omitted).unwrap();
+        assert_eq!(android_resp.counts.simultaneous_probes_session, 4);
+        assert_eq!(android_resp.counts.max_simultaneous_probes_per_host_key, 2);
+
+        // 3. Explicit simultaneousSession=2 when caller asserts both keys belong to the same 2
+        //    overlapping probes (e.g., resolved IP + SNI) is admitted on iOS (2 >= max_per_key=2).
+        let mut ios_explicit_shared = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        ios_explicit_shared.probes = Some(ProbeBudgetInput {
+            simultaneous_session: Some(2),
+            host_key_probes: two_hosts.clone(),
+        });
+        let shared_resp = admit_policy_budget(&ios_explicit_shared).unwrap();
+        assert_eq!(shared_resp.counts.simultaneous_probes_session, 2);
+
+        // 4. Inconsistent explicit simultaneousSession < max(perKey) is rejected fail-closed.
+        let mut inconsistent = PolicyBudgetRequest::new(DeviceClass::Android, true);
+        inconsistent.probes = Some(ProbeBudgetInput {
+            simultaneous_session: Some(1),
+            host_key_probes: two_hosts,
+        });
+        assert_eq!(
+            evaluate_policy_budget(&inconsistent),
+            Err(PolicyError::InvalidField("simultaneousSession"))
+        );
+
+        // 5. Omitted session total overflowing u64 across distinct hosts fails closed.
+        let mut ovf_session = PolicyBudgetRequest::new(DeviceClass::Desktop, true);
+        ovf_session.probes = Some(ProbeBudgetInput {
+            simultaneous_session: None,
+            host_key_probes: vec![
+                HostKeyProbeDemand {
+                    host_key: "a.example".into(),
+                    simultaneous: u64::MAX,
+                },
+                HostKeyProbeDemand {
+                    host_key: "b.example".into(),
+                    simultaneous: 1,
+                },
+            ],
+        });
+        assert_rejected(
+            &ovf_session,
+            BudgetDimension::SimultaneousProbesSession,
+            None,
+            8,
+            true,
+        );
+    }
+
+    #[test]
+    fn r1_f5_public_final_budget_helpers_enforce_common_ceilings_and_actual_outbounds() {
+        let cfg_1025 = json!({
+            "outbounds": (0..1_025).map(|i| json!({"tag": format!("o-{i}")})).collect::<Vec<_>>()
+        });
+
+        // 1. Caller-loosened PolicyBudgetLimits CANNOT bypass 1,024 outbounds or 8 MiB config.
+        let mut loosened = DeviceClass::Desktop.policy_limits();
+        loosened.final_outbounds = 4_096;
+        loosened.final_config_bytes = 32 << 20;
+        assert_eq!(
+            check_final_xray_config_budget(&cfg_1025, &loosened),
+            Err(BudgetError::Exceeded {
+                dimension: BudgetDimension::FinalOutbounds,
+                actual: 1_025,
+                allowed: 1_024,
+            })
+        );
+
+        let oversized_cfg = json!({
+            "outbounds": [{"tag": "p", "pad": "x".repeat(8 << 20)}]
+        });
+        let exact_oversized_len = serde_json::to_vec(&oversized_cfg).unwrap().len() as u64;
+        assert_eq!(
+            check_final_xray_config_budget(&oversized_cfg, &loosened),
+            Err(BudgetError::Exceeded {
+                dimension: BudgetDimension::FinalConfigBytes,
+                actual: exact_oversized_len,
+                allowed: 8 << 20,
+            })
+        );
+
+        // 2. `check_failover_config_budget` rejects understated explicit `outbound_count: 0` on
+        //    a 1,025-outbound config instead of trusting the caller's count!
+        let loosened_failover = FailoverBudget {
+            config_bytes: 32 << 20,
+            outbounds: 4_096,
+            rule_set_bytes: None,
+        };
+        assert_eq!(
+            check_failover_config_budget(&cfg_1025, 0, &loosened_failover),
+            Err(BudgetError::Policy(PolicyError::InvalidField("outbounds")))
+        );
+        assert_eq!(
+            check_failover_config_budget(&cfg_1025, 1_025, &loosened_failover),
+            Err(BudgetError::Exceeded {
+                dimension: BudgetDimension::FinalOutbounds,
+                actual: 1_025,
+                allowed: 1_024,
+            })
+        );
+    }
+
+    #[test]
+    fn r1_f6_rejected_optional_candidate_does_not_poison_shared_storage_for_later_candidates() {
+        let cand0_cfg = json!({"candidate": 0, "pad": "a".repeat(100)});
+        let cand1_cfg = json!({"candidate": 1, "pad": "b".repeat(500)});
+        let cand1_len = serde_json::to_vec(&cand1_cfg).unwrap().len() as u64;
+
+        // Candidate 0 exceeds 32 outbounds on iOS and carries sharedStorageId "slot-s" with cand0_cfg.
+        // Candidate 1 fits (1 outbound) and uses the SAME "slot-s" with DIFFERENT content/size cand1_cfg.
+        // Candidate 2 fits and reuses "slot-s" with matching cand1_cfg -> 0 extra input bytes.
+        let mut req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        req.base_outbounds = Some(1);
+        req.recovery_candidates = vec![
+            RecoveryCandidateBudgetInput {
+                outbounds: Some(40),
+                config_input: Some(BudgetInput::shared(
+                    "slot-s",
+                    BudgetPayload::from_json(cand0_cfg),
+                )),
+                reachable_groups: vec![ReachablePolicyGroupInput {
+                    group_id: "g-cand".into(),
+                    members: vec![srv("s1", "n1")],
+                }],
+                ..Default::default()
+            },
+            RecoveryCandidateBudgetInput {
+                outbounds: Some(1),
+                config_input: Some(BudgetInput::shared(
+                    "slot-s",
+                    BudgetPayload::from_json(cand1_cfg.clone()),
+                )),
+                reachable_groups: vec![ReachablePolicyGroupInput {
+                    group_id: "g-cand".into(),
+                    members: vec![srv("s1", "n2")],
+                }],
+                ..Default::default()
+            },
+            RecoveryCandidateBudgetInput {
+                outbounds: Some(1),
+                config_input: Some(BudgetInput::shared(
+                    "slot-s",
+                    BudgetPayload::from_json(cand1_cfg),
+                )),
+                ..Default::default()
+            },
+        ];
+
+        let resp = admit_policy_budget(&req).unwrap();
+        assert_eq!(resp.admitted_recovery_candidates, vec![1, 2]);
+        assert_eq!(resp.left_out.len(), 1);
+        assert_eq!(resp.left_out[0].candidate, 0);
+        assert_eq!(resp.left_out[0].dimension, BudgetDimension::FinalOutbounds);
+        assert_eq!(resp.counts.input_bytes, cand1_len);
+
+        // Once candidate 1 IS admitted with "slot-s" = cand1_cfg, a later candidate reusing
+        // "slot-s" with conflicting content MUST still fail closed!
+        req.recovery_candidates.push(RecoveryCandidateBudgetInput {
+            outbounds: Some(1),
+            config_input: Some(BudgetInput::shared(
+                "slot-s",
+                BudgetPayload::from_json(json!({"candidate": 3, "pad": "c".repeat(500)})),
+            )),
+            ..Default::default()
+        });
+        assert_eq!(
+            evaluate_policy_budget(&req),
+            Err(PolicyError::InvalidField("sharedStorageId"))
+        );
+    }
+
+    #[test]
+    fn r1_f7_preflight_from_policy_matches_effective_managed_list_reachability() {
+        let members: Vec<PolicyGroupMember> = (0..5)
+            .map(|i| PolicyGroupMember {
+                id: format!("m-{i}"),
+                server: srv("s1", &format!("n-{i}")),
+            })
+            .collect();
+        let catalog = PolicyCatalogContext::from_nodes_and_groups(
+            (0..5).map(|i| (srv("s1", &format!("n-{i}")), CatalogNode::default())),
+            vec![PolicyGroup {
+                id: "g-five".into(),
+                name: "Five".into(),
+                strategy: PolicyGroupStrategy::Fallback,
+                members,
+                selected_member_id: None,
+                blocked_reason: None,
+            }],
+            ValidationMode::UserEdit,
+        )
+        .unwrap();
+
+        let mut profile: HappRoutingProfile = match decode_routing(
+            &json!({
+                "Name": "ManagedTest",
+                "GlobalProxy": "true",
+                "RouteOrder": "block-proxy-direct"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        {
+            RoutingImport::Add { profile, .. } => profile,
+            RoutingImport::Off => unreachable!(),
+        };
+        profile.managed_sources.push(ManagedSource {
+            id: "list-media".into(),
+            url: "https://lists.example/media.txt".into(),
+            destination: ManagedDestination::Block,
+            match_mode: ManagedMatchMode::Subdomains,
+        });
+
+        let policy = RoutingPolicy {
+            version: 1,
+            rules: vec![
+                PolicyRule::Builtin {
+                    action: RouteAction::Block,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Proxy,
+                },
+                PolicyRule::Builtin {
+                    action: RouteAction::Direct,
+                },
+                PolicyRule::Managed {
+                    source_id: "list-media".into(),
+                    target: PolicyTarget::Group {
+                        group_id: "g-five".into(),
+                    },
+                },
+            ],
+        };
+
+        // 1. Valid empty Ready managed list -> emits 0 effective rules -> NOT reachable on iOS!
+        let empty_lists =
+            BTreeMap::from([("list-media".to_owned(), ManagedListState::Ready(vec![]))]);
+        let (direct_empty, groups_empty) =
+            preflight_from_policy(&policy, &catalog, &empty_lists).unwrap();
+        assert!(direct_empty.is_empty());
+        assert!(groups_empty.is_empty());
+
+        let resolved_empty = resolve_effective_route_model_v2(
+            &profile,
+            Some(&policy),
+            &empty_lists,
+            &RouteModelV2Options {
+                catalog: Some(&catalog),
+                missing_managed_lists: MissingManagedListBehavior::Reject,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            preflight_from_resolved_route_model_v2(&resolved_empty, &catalog).unwrap(),
+            (direct_empty.clone(), groups_empty.clone())
+        );
+
+        let mut ios_empty_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        ios_empty_req.direct_policy_servers = direct_empty;
+        ios_empty_req.reachable_groups = groups_empty;
+        let ios_empty_resp = admit_policy_budget(&ios_empty_req).unwrap();
+        assert_eq!(ios_empty_resp.counts.reachable_policy_groups, 0);
+        assert_eq!(ios_empty_resp.counts.additional_unique_policy_servers, 0);
+
+        // 2. Non-empty Ready managed list -> group IS reachable -> rejected on iOS (5 > 4)!
+        let populated_lists = BTreeMap::from([(
+            "list-media".to_owned(),
+            ManagedListState::Ready(vec!["domain:video.example".into()]),
+        )]);
+        let (direct_pop, groups_pop) =
+            preflight_from_policy(&policy, &catalog, &populated_lists).unwrap();
+        assert_eq!(groups_pop.len(), 1);
+        let resolved_pop = resolve_effective_route_model_v2(
+            &profile,
+            Some(&policy),
+            &populated_lists,
+            &RouteModelV2Options {
+                catalog: Some(&catalog),
+                missing_managed_lists: MissingManagedListBehavior::Reject,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            preflight_from_resolved_route_model_v2(&resolved_pop, &catalog).unwrap(),
+            (direct_pop.clone(), groups_pop.clone())
+        );
+        let mut ios_pop_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        ios_pop_req.direct_policy_servers = direct_pop;
+        ios_pop_req.reachable_groups = groups_pop;
+        assert_rejected(
+            &ios_pop_req,
+            BudgetDimension::MembersPerReachableGroup,
+            Some(5),
+            4,
+            false,
+        );
+
+        // 3. Missing (or absent) protected managed list -> conservatively counted as reachable!
+        for lists in [
+            BTreeMap::from([("list-media".to_owned(), ManagedListState::Missing)]),
+            BTreeMap::new(),
+        ] {
+            let (direct_m, groups_m) = preflight_from_policy(&policy, &catalog, &lists).unwrap();
+            assert_eq!(groups_m.len(), 1);
+            let mut ios_missing_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+            ios_missing_req.direct_policy_servers = direct_m;
+            ios_missing_req.reachable_groups = groups_m;
+            assert_rejected(
+                &ios_missing_req,
+                BudgetDimension::MembersPerReachableGroup,
+                Some(5),
+                4,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn r1_f8_closed_request_rejects_invalid_policy_version_and_null_json_payloads() {
+        // 1. Direct Rust deserialization MUST reject unsupported policyVersion (0, 2, 99).
+        for bad_ver in [0u32, 2, 99] {
+            let raw = format!(r#"{{"policyVersion":{bad_ver},"deviceClass":"ios"}}"#);
+            assert!(
+                serde_json::from_str::<PolicyBudgetRequest>(&raw).is_err(),
+                "PolicyBudgetRequest::deserialize must reject policyVersion={bad_ver}"
+            );
+        }
+
+        // 2. Live FFI preserves ELARNI_STATUS_UNSUPPORTED_VERSION + min/max for valid object
+        //    envelopes with unsupported policyVersion, while still rejecting duplicate keys or
+        //    positional arrays as ELARNI_STATUS_INVALID_ARGUMENT (`policy_invalid`).
+        for bad_ver in [0u32, 2] {
+            let (st, reply) = ffi_budget(json!({"policyVersion": bad_ver, "deviceClass": "ios"}));
+            assert_eq!(st, ELARNI_STATUS_UNSUPPORTED_VERSION, "{reply}");
+            assert_eq!(reply["policyVersionMin"], 1);
+            assert_eq!(reply["policyVersionMax"], 1);
+        }
+        for bad_envelope in [
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":2,"policyVersion":2,"deviceClass":"ios"}}"#,
+            r#"[1,"routingPolicyBudget",{"policyVersion":2,"deviceClass":"ios"}]"#,
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":[2,"ios"]}"#,
+        ] {
+            let (st, reply) = ffi_raw(bad_envelope);
+            assert_eq!(
+                st, ELARNI_STATUS_INVALID_ARGUMENT,
+                "{bad_envelope} -> {reply}"
+            );
+            assert_eq!(reply["code"], "policy_invalid");
+        }
+
+        // 3. Explicit `null` in `BudgetPayload::Json` and non-object/null config roots are rejected
+        //    in BOTH Rust deserialization and live FFI (and in Rust-constructed structs).
+        assert!(serde_json::from_str::<BudgetPayload>(r#"{"kind":"json","value":null}"#).is_err());
+
+        for bad_raw in [
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":1,"deviceClass":"ios","baseConfig":{"kind":"json","value":null}}}"#,
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":1,"deviceClass":"ios","baseConfig":{"kind":"json","value":123}}}"#,
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":1,"deviceClass":"ios","baseConfig":{"kind":"json","value":[]}}}"#,
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":1,"deviceClass":"ios","baseConfig":{"kind":"jsonString","text":"null"}}}"#,
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":1,"deviceClass":"ios","primaryConfig":{"payload":{"kind":"json","value":null}}}}"#,
+            r#"{"schemaVersion":1,"operation":"routingPolicyBudget","payload":{"policyVersion":1,"deviceClass":"ios","primaryConfig":{"payload":{"kind":"json","value":42}}}}"#,
+        ] {
+            let (st, reply) = ffi_raw(bad_raw);
+            assert_eq!(st, ELARNI_STATUS_INVALID_ARGUMENT, "{bad_raw} -> {reply}");
+            assert_eq!(reply["code"], "policy_invalid");
+        }
+
+        let mut rust_null_req = PolicyBudgetRequest::new(DeviceClass::Ios, true);
+        rust_null_req.base_config = Some(BudgetPayload::Json { value: Value::Null });
+        assert_eq!(
+            evaluate_policy_budget(&rust_null_req),
+            Err(PolicyError::InvalidField("baseConfig"))
+        );
+    }
+
+    #[test]
+    fn r1_f9_exact_actual_reported_against_independent_serde_json_to_vec() {
+        let target_bytes = (1024 * 1024) + 1; // 1,048,577 bytes
+        let probe = json!({"outbounds": [{"tag": "p", "pad": ""}]});
+        let overhead = serde_json::to_vec(&probe).unwrap().len();
+        let cfg = json!({
+            "outbounds": [{"tag": "p", "pad": "a".repeat(target_bytes - overhead)}]
+        });
+        let independent_len = serde_json::to_vec(&cfg).unwrap().len() as u64;
+        assert_eq!(independent_len, 1_048_577);
+
+        // Checking a 1,048,577-byte config against a 12-byte limit MUST report exact
+        // `actual: 1_048_577` (NOT truncated `13` from an early-stopping writer!).
+        let mut tiny_limits = DeviceClass::Ios.policy_limits();
+        tiny_limits.final_config_bytes = 12;
+        assert_eq!(
+            check_final_xray_config_budget(&cfg, &tiny_limits),
+            Err(BudgetError::Exceeded {
+                dimension: BudgetDimension::FinalConfigBytes,
+                actual: independent_len,
+                allowed: 12,
+            })
+        );
+
+        let tiny_failover = FailoverBudget {
+            config_bytes: 12,
+            outbounds: 32,
+            rule_set_bytes: None,
+        };
+        assert_eq!(
+            check_failover_config_budget(&cfg, 1, &tiny_failover),
+            Err(BudgetError::Exceeded {
+                dimension: BudgetDimension::FinalConfigBytes,
+                actual: independent_len,
+                allowed: 12,
+            })
+        );
+
+        assert_eq!(
+            checked_add_serialized_json_bytes(5, &cfg, 12, BudgetDimension::RuleSetBytes,),
+            Err(BudgetError::Exceeded {
+                dimension: BudgetDimension::RuleSetBytes,
+                actual: independent_len + 5,
+                allowed: 12,
+            })
         );
     }
 }

@@ -178,28 +178,79 @@ const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
+/// Streaming FIPS 180-4 SHA-256 hasher reusing the crate's pure-Rust compression function.
+pub(crate) struct Sha256Hasher {
+    state: [u32; 8],
+    pending: [u8; 64],
+    pending_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256Hasher {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            pending: [0u8; 64],
+            pending_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(bytes.len() as u64);
+        if self.pending_len > 0 {
+            let take = (64 - self.pending_len).min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len == 64 {
+                compress_sha256(&mut self.state, &self.pending);
+                self.pending_len = 0;
+            }
+        }
+        let (blocks, rem) = bytes.as_chunks::<64>();
+        for block in blocks {
+            compress_sha256(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            self.pending[..rem.len()].copy_from_slice(rem);
+            self.pending_len = rem.len();
+        }
+    }
+
+    pub(crate) fn finish_bytes(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.pending_len].copy_from_slice(&self.pending[..self.pending_len]);
+        tail[self.pending_len] = 0x80;
+        let total = if self.pending_len < 56 { 64 } else { 128 };
+        tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+        for block in tail[..total].as_chunks::<64>().0 {
+            compress_sha256(&mut self.state, block);
+        }
+        let mut digest = [0u8; 32];
+        for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *chunk = word.to_be_bytes();
+        }
+        digest
+    }
+
+    pub(crate) fn finish_hex(self) -> String {
+        let digest = self.finish_bytes();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+}
+
 /// FIPS 180-4 SHA-256 returning a 64-character lowercase hex digest.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let mut state = SHA256_INIT;
-    let bit_len = (bytes.len() as u64).wrapping_mul(8);
-    let (blocks, rem) = bytes.as_chunks::<64>();
-    for block in blocks {
-        compress_sha256(&mut state, block);
-    }
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total = if rem.len() < 56 { 64 } else { 128 };
-    tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
-    for block in tail[..total].as_chunks::<64>().0 {
-        compress_sha256(&mut state, block);
-    }
-    let mut out = String::with_capacity(64);
-    for word in state {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(bytes);
+    hasher.finish_hex()
 }
 
 fn compress_sha256(state: &mut [u32; 8], block: &[u8; 64]) {
