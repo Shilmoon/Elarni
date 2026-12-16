@@ -217,7 +217,7 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
             val profile = (original ?: if (customDns) DnsChoice.CUSTOM_DEFAULTS else DEFAULTS).copy()
             val originalDns = DnsDomain.dnsSnapshot(profile)
             val drafted = DnsDomain.dnsDraft(profile, domain = domain)
-            val dns = stashed(drafted.toDraft(), null)
+            val dns = stashed(drafted, null)
             return RoutingDraft(profile, drafted.hosts, dns, originalDns, drafted.importedHosts, customDns, nextRowIdFor(dns.rows), domain)
         }
         /** [composed] (a profile as [compose] writes it, such as an undo gives) in the editor; [previous]'s imported
@@ -225,30 +225,32 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
         fun load(composed: JSONObject, previous: RoutingDraft? = null, domain: (String, JSONObject) -> JSONObject = previous?.domain ?: Native::domain): RoutingDraft {
             val profile = composed.copy()
             val drafted = DnsDomain.dnsDraft(profile, domain = domain)
-            val dns = stashed(drafted.toDraft(), previous?.dns)
+            val dns = stashed(drafted, previous?.dnsRows)
             return RoutingDraft(profile, drafted.hosts, dns, previous?.originalDns?.copy() ?: DnsDomain.dnsSnapshot(profile),
                 previous?.importedHosts ?: drafted.importedHosts, previous?.customDns ?: false, nextRowIdFor(dns.rows), domain)
         }
-        /** Carries unsaved [DnsRow.stash] and [DnsRow.pending] across reload/Undo by exact `(type, url, ip, domains,
-         *  lists)` match first, then unique `(type, url, ip)` among remaining rows — never by position-regenerated IDs. */
-        private fun stashed(dns: DnsLookupsDraft, previous: DnsLookupsDraft?): DnsLookupsDraft {
-            val oldRows = previous?.rows.orEmpty(); val newRows = dns.rows
-            if (oldRows.isEmpty() || newRows.isEmpty()) {
+        /** Carries unsaved [DnsRow.stash] and [DnsRow.pending] across reload/Undo by matching Rust-placed rows on both
+         *  sides (exact `(type, url, ip, domains, lists)` first, then unique `(type, url, ip)` among remaining rows),
+         *  while keeping raw [drafted.rows] for composition — never matching by position-regenerated IDs. */
+        private fun stashed(drafted: DnsDraftResult, previousPlaced: List<DnsRow>?): DnsLookupsDraft {
+            val dns = drafted.toDraft()
+            val oldRows = previousPlaced.orEmpty(); val newRows = dns.rows; val newPlaced = drafted.placedRows
+            if (oldRows.isEmpty() || newRows.isEmpty() || newPlaced.size != newRows.size) {
                 return dns.copy(rows = newRows.map { row -> row.copy(stash = row.domains.orEmpty(), pending = "") })
             }
-            val matchedOld = BooleanArray(oldRows.size); val matchedNew = BooleanArray(newRows.size)
-            val pairOf = arrayOfNulls<DnsRow>(newRows.size)
+            val matchedOld = BooleanArray(oldRows.size); val matchedNew = BooleanArray(newPlaced.size)
+            val pairOf = arrayOfNulls<DnsRow>(newPlaced.size)
             fun link(oldIdx: Int, newIdx: Int) { matchedOld[oldIdx] = true; matchedNew[newIdx] = true; pairOf[newIdx] = oldRows[oldIdx] }
             data class ExactKey(val type: String?, val url: String, val ip: String, val domains: List<String>?, val lists: List<String>)
             fun exactKey(row: DnsRow) = ExactKey(row.type, row.url, row.ip, row.domains, row.lists)
             val oldExact = linkedMapOf<ExactKey, MutableList<Int>>(); val newExact = linkedMapOf<ExactKey, MutableList<Int>>()
             oldRows.forEachIndexed { i, row -> oldExact.getOrPut(exactKey(row)) { mutableListOf() } += i }
-            newRows.forEachIndexed { i, row -> newExact.getOrPut(exactKey(row)) { mutableListOf() } += i }
+            newPlaced.forEachIndexed { i, row -> newExact.getOrPut(exactKey(row)) { mutableListOf() } += i }
             for ((key, os) in oldExact) newExact[key]?.takeIf { it.size == os.size }?.let { ns -> for (k in os.indices) link(os[k], ns[k]) }
             val oldEp = linkedMapOf<Triple<String?, String, String>, MutableList<Int>>()
             val newEp = linkedMapOf<Triple<String?, String, String>, MutableList<Int>>()
             oldRows.forEachIndexed { i, row -> if (!matchedOld[i]) oldEp.getOrPut(Triple(row.type, row.url, row.ip)) { mutableListOf() } += i }
-            newRows.forEachIndexed { i, row -> if (!matchedNew[i]) newEp.getOrPut(Triple(row.type, row.url, row.ip)) { mutableListOf() } += i }
+            newPlaced.forEachIndexed { i, row -> if (!matchedNew[i]) newEp.getOrPut(Triple(row.type, row.url, row.ip)) { mutableListOf() } += i }
             for ((key, os) in oldEp) if (os.size == 1 && newEp[key]?.size == 1) link(os.single(), newEp[key]!!.single())
             return dns.copy(rows = newRows.mapIndexed { i, row ->
                 val old = pairOf[i]
@@ -270,7 +272,7 @@ class RoutingDraft private constructor(private val profile: JSONObject, val host
                         row.optJSONArray("domains")?.let { row.strings("domains") }, row.strings("lists"), row.strings("stash"), row.string("pending"))
                 }, saved.optJSONArray("system")?.let { saved.strings("system") }, saved.optBoolean("domesticDomainsAbsent"),
                     if (saved.isNull("implicitOwnerId")) null else saved.opt("implicitOwnerId") as? String, saved.optBoolean("unsupported", false))
-            } ?: stashed(DnsDomain.dnsDraft(profile, domain = domain).toDraft(), null)
+            } ?: stashed(DnsDomain.dnsDraft(profile, domain = domain), null)
             return RoutingDraft(profile, hosts, dns, originalDns, importedHosts, customDns, maxOf(value.optInt("nextRowId", 0), nextRowIdFor(dns.rows)), domain)
         }
         /** The key of [action]'s site ([network] false) or network rules. */

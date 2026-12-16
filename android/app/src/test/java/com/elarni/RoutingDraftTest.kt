@@ -502,6 +502,28 @@ class RoutingDraftTest {
         assertEquals("keep-me", afterDomainUndo.dnsRows[1].pending)
     }
 
+    @Test fun undoUnrelatedChangePreservesPendingTextAcrossImplicitToExplicitPlacement() {
+        val base = RoutingDraft.open(null, domain = replay)
+        val before = base.compose()
+        val edited = base.addSource("https://lists.example/a.txt", "dns")!!
+            .dnsRow(1) { it.copy(pending = "pending.example") }
+            .system(listOf("nas.lan"))
+            .flag("FakeDNS", true)
+        // Raw rows remain general while Rust implicitly places the DNS list on the second 1.1.1.1 resolver.
+        assertTrue(edited.dns.rows.all(DnsRow::general))
+        assertFalse(edited.dnsRows[1].general)
+
+        val changes = RoutingChanges.describe(before, edited.compose(), domain = replay)
+        val fakeDnsChange = changes.single { it.subject == "keepDomainIdentity" }
+        val reloaded = RoutingDraft.load(fakeDnsChange.revert(), edited)
+
+        // Materialized DnsLookups now holds row 1 explicitly scoped with the DNS list, while pending text survives.
+        assertTrue(reloaded.dns.rows[0].general)
+        assertFalse(reloaded.dns.rows[1].general)
+        assertEquals("", reloaded.dnsRows[0].pending)
+        assertEquals("pending.example", reloaded.dnsRows[1].pending)
+    }
+
     @Test fun addSystemNamesDeduplicatesAndRejectsInvalidWithoutMutating() {
         val base = RoutingDraft.open(JSONObject(profile), domain = replay).system(listOf("nas.lan"))
         val added = base.addSystemNames("NAS.lan., *.internal.lan   пример.рф, xn--e1afmkfd.xn--p1ai")
