@@ -18,6 +18,7 @@ import 'package:elarni/main.dart'
         showWindowForQuit;
 import 'package:elarni/system_proxy.dart';
 
+import 'support/recovery_domain.dart';
 import 'support/routing_explain_fixture.dart';
 import 'support/subscription_domain.dart';
 
@@ -1103,6 +1104,13 @@ void main() {
         domainSync: (operation, payload) {
           if (operation == 'settingsPlan') {
             return settingsPlanDomain(operation, payload);
+          }
+          if (operation == 'routePlan') {
+            return routePlanTestDomain(payload);
+          }
+          if (operation == 'recoveryLifecycle' ||
+              operation == 'recoveryDecision') {
+            return recoveryTestDomain(operation, payload);
           }
           if (operation == 'perAppRouting') {
             return {

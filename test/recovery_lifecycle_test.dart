@@ -4,6 +4,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/recovery_domain.dart';
+import 'support/subscription_domain.dart';
 
 void main() {
   final fixture = RecoveryLifecycleFixture.shared;
@@ -198,6 +199,9 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
+        if (op == 'settingsPlan') {
+          return settingsPlanDomain(op, p);
+        }
         if (op == 'recoveryLifecycle') {
           return {'schemaVersion': 99, 'state': <String, Object?>{}};
         }

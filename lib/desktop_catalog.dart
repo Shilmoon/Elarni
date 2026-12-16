@@ -1575,15 +1575,6 @@ final class DesktopCatalog {
     );
   }
 
-  CatalogMap _perAppRouting(CatalogMap payload) {
-    final reply = domain('perAppRouting', payload);
-    final version = reply['schemaVersion'];
-    if (version is! int || version != 1) {
-      throw desktopError('invalid_settings');
-    }
-    return reply;
-  }
-
   /// Rewrites per-app server targets naming any of [nodeIds] to follow the
   /// routing rules instead, so deleted or hidden servers never leave broken
   /// targets.

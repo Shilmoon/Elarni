@@ -2466,20 +2466,6 @@ extension _HomeEditors on _ElarniHomeState {
     onClose: (_) => _set(() => _closeRoutingEditor(editing)),
   );
 
-  /// What a new profile starts with, as on Android and iOS.
-  static const _newRoutingProfile = {
-    'Name': 'My routing',
-    'GlobalProxy': 'true',
-    'RouteOrder': 'block-direct-proxy',
-    'DomainStrategy': 'AsIs',
-    'RemoteDNSType': 'DoU',
-    'RemoteDNSIP': '1.1.1.1',
-    'DomesticDNSType': 'DoU',
-    'DomesticDNSIP': '1.1.1.1',
-    'UseChunkFiles': 'true',
-    'FakeDNS': 'false',
-  };
-
   /// New profile's Create, or Save of the draft Settings > DNS opens: one more
   /// profile, which the Routing page then shows with Use for the subscription
   /// it shows; nothing is assigned. [created] gets the profile's ID.
@@ -2504,7 +2490,13 @@ extension _HomeEditors on _ElarniHomeState {
   /// defaults under it, which the Routing page then shows; the page it was
   /// asked on stays. [edit] opens its rules next, for Rules' own Edit.
   Future<void> _nameNewRoutingProfile({bool edit = false}) async {
-    final initial = _newRoutingProfile['Name']!;
+    final open = ++_routingOpenEpoch;
+    final presets = await _loadRoutingPresets(open: open);
+    if (presets == null || !mounted || _routingOpenEpoch != open) return;
+    final defaults = presets.profileDefaults;
+    final initial = defaults['Name'] is String
+        ? defaults['Name']! as String
+        : 'My routing';
     final controller = TextEditingController(text: initial)
       ..selection = TextSelection(baseOffset: 0, extentOffset: initial.length);
     // The profile this dialog made: a refresh may add others meanwhile.
@@ -2521,7 +2513,7 @@ extension _HomeEditors on _ElarniHomeState {
             final saved = await _commitEditor(
               context,
               () => _createRouting(
-                jsonEncode({..._newRoutingProfile, 'Name': name}),
+                jsonEncode({...defaults, 'Name': name}),
                 created: (id) => made = id,
               ),
             );

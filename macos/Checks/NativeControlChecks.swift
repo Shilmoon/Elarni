@@ -410,7 +410,7 @@ struct NativeControlChecks {
       bogusMapped.includedRoutes = [":::::192.0.2.1/128"]
       legacyDefaults.set(try JSONEncoder().encode(bogusMapped), forKey: "ElarniTunnelSettingsV1")
       let bogusStore = TunnelSettingsStore(defaults: legacyDefaults)
-      guard bogusStore.current == .defaults else {
+      guard bogusStore.current == AppTunnelSettings.resolvedDefaults() else {
         throw Failure(message: "malformed :::::192.0.2.1/128 unexpectedly bypassed persisted-settings validation")
       }
 
@@ -1632,6 +1632,7 @@ struct NativeControlChecks {
     // Backward-compatible setStatus without stateLabel/labels preserves native fallback.
     _ = try await messenger.callAny("setStatus", arguments: [
       "state": "connected, no traffic",
+      "icon": "warning",
       "canConnect": false,
       "canDisconnect": true,
       "language": "en",
@@ -1645,6 +1646,7 @@ struct NativeControlChecks {
     // Flutter-localized stateLabel and labels override native menu titles cleanly.
     _ = try await messenger.callAny("setStatus", arguments: [
       "state": "connected, transfers cut off",
+      "icon": "warning",
       "canConnect": true,
       "canDisconnect": false,
       "language": "ru",
@@ -1672,6 +1674,7 @@ struct NativeControlChecks {
     // Malformed stateLabel/labels (empty, control chars, oversized) fall back safely without error.
     _ = try await messenger.callAny("setStatus", arguments: [
       "state": "disconnected",
+      "icon": "off",
       "canConnect": true,
       "canDisconnect": false,
       "stateLabel": "bad\nline",
@@ -1690,11 +1693,17 @@ struct NativeControlChecks {
       throw Failure(message: "invalid localized tray overrides did not fall back to native labels")
     }
 
-    // Invalid state codes are rejected with invalid_request.
+    // Invalid state codes and missing/unknown tray icons are rejected with invalid_request.
     for badState in ["", "Connected", "connected;rm", String(repeating: "a", count: 33)] {
       do {
-        _ = try await messenger.callAny("setStatus", arguments: ["state": badState])
+        _ = try await messenger.callAny("setStatus", arguments: ["state": badState, "icon": "off"])
         throw Failure(message: "setStatus accepted invalid state \(badState)")
+      } catch let failure as Failure where failure.message == "setStatus: invalid_request" {}
+    }
+    for badIcon: [String: Any] in [["state": "disconnected"], ["state": "disconnected", "icon": "unknown"]] {
+      do {
+        _ = try await messenger.callAny("setStatus", arguments: badIcon)
+        throw Failure(message: "setStatus accepted invalid icon args \(badIcon)")
       } catch let failure as Failure where failure.message == "setStatus: invalid_request" {}
     }
 

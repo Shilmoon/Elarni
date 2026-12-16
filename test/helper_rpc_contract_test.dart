@@ -7,6 +7,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/subscription_domain.dart';
 
 final class _ContractCore implements Process {
   _ContractCore(this._onLine) {
@@ -60,7 +61,25 @@ DesktopProxy _makeProxy(Future<Process> Function(String) startProcess, {CatalogM
   },
   platformIO: (_, _) async => const {},
   domainIO: domainIO,
-  domainSync: (op, _) => op == 'decodeRouting' ? (throw const FormatException()) : const {},
+  domainSync: (op, p) => switch (op) {
+    'decodeRouting' => throw const FormatException(),
+    'subscriptionFetchOptions' => const {
+      'schemaVersion': 1,
+      'ok': true,
+      'fallbackHosts': <String>[],
+      'fetchOptions': <String, String>{},
+      'transportValidation': <String, Object?>{},
+    },
+    'sharingEligibility' => {
+      'schemaVersion': 1,
+      'allowed': true,
+      'reason': null,
+      'eligibleNodeIds': [
+        for (final node in catalogList(p['nodes'])) node['id'],
+      ],
+    },
+    _ => subscriptionDomain(op, p) ?? const {},
+  },
   replyTimeout: const Duration(seconds: 3),
   helperExitGrace: const Duration(milliseconds: 50),
 );

@@ -547,6 +547,7 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
       await Future<void>.delayed(Duration.zero);
       expect(sent.last, {
         'state': 'connected, no traffic',
+        'icon': 'warning',
         'canConnect': false,
         'canDisconnect': true,
         'language': 'en',
@@ -568,6 +569,7 @@ target_include_directories(check_guards PRIVATE "$repoRoot")
       await Future<void>.delayed(Duration.zero);
       expect(sent.last, {
         'state': 'connected, transfers cut off',
+        'icon': 'warning',
         'canConnect': false,
         'canDisconnect': true,
         'language': 'ru',

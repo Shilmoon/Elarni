@@ -6015,6 +6015,7 @@ void main() {
             platformIO: (_, _) async => {},
             domainSync: (op, req) {
               if (op == 'settingsPlan') return settingsPlanDomain(op, req);
+              if (op == 'routePlan') return routePlanTestDomain(req);
               if (op == 'perAppRouting') {
                 expect(req['op'], 'validateSettings', reason: name);
                 expect(req['platform'], platform, reason: name);
@@ -6197,13 +6198,23 @@ void main() {
             },
             (method, _) async => throw StateError(method),
             (op, req) {
-              expect(op, 'perAppRouting', reason: name);
+              expect(op, 'catalogMutation', reason: name);
               sent = req;
-              return response;
+              return {
+                'schemaVersion': 1,
+                'selectedNodeId': null,
+                'assignments': const <String, String>{},
+                'perAppTargets': response['targets'],
+                'automation': const <String, Object?>{
+                  'enabled': false,
+                  'nodeIds': <String>[],
+                  'russianEntryNodeIds': <String>[],
+                },
+              };
             },
           );
           catalog.routePerAppTargetsInstead(deleted);
-          expect(sent?['op'], 'deleteTargets', reason: name);
+          expect(sent?['op'], 'reconcileCatalog', reason: name);
           expect(
             catalog.settings.perAppTargets,
             response['targets'],
@@ -6231,9 +6242,24 @@ void main() {
             },
             (method, _) async => throw StateError(method),
             (op, req) {
-              if (op == 'perAppRouting') {
+              if (op == 'catalogBackup') {
                 sent = req;
-                return response;
+                return {
+                  'schemaVersion': 1,
+                  'ok': true,
+                  'error': null,
+                  'sourceIdMap': const <String, String>{},
+                  'shownNodeIdMap': const <String, String>{},
+                  'allNodeIdMap': const <String, String>{},
+                  'routeIdMap': const <String, String>{},
+                  'routeProviderMap': const <String, String>{},
+                  'assignments': const <String, String>{},
+                  'manualRoutingSourceIds': const <String>[],
+                  'selectedNodeId': null,
+                  'restoredTargetNodeIds': const <String, String>{},
+                  'remappedPerAppTargets': response['targets'],
+                  'movedApps': response['moved'] ?? const <String>[],
+                };
               }
               throw StateError(op);
             },
@@ -6244,7 +6270,7 @@ void main() {
             'routes': const <Object?>[],
             'assignments': const <String, Object?>{},
           });
-          expect(sent?['op'], 'remapTargets', reason: name);
+          expect(sent?['op'], 'restorePlan', reason: name);
           expect(
             catalog.settings.perAppTargets,
             response['targets'],
@@ -6321,10 +6347,10 @@ void main() {
             isA<PlatformException>().having(
               (error) => error.code,
               'code',
-              'invalid_settings',
+              'invalid_profile',
             ),
           ),
-          reason: 'deleteTargets schemaVersion=$badVersion',
+          reason: 'reconcileCatalog schemaVersion=$badVersion',
         );
         expect(
           () => catalog.restoreBackup({
@@ -6337,10 +6363,10 @@ void main() {
             isA<PlatformException>().having(
               (error) => error.code,
               'code',
-              'invalid_settings',
+              'invalid_backup',
             ),
           ),
-          reason: 'remapTargets schemaVersion=$badVersion',
+          reason: 'restorePlan schemaVersion=$badVersion',
         );
 
         var revision = 1;
@@ -6352,9 +6378,11 @@ void main() {
             'catalog': {'version': 1, 'committed': DesktopCatalog.empty()},
           },
           platformIO: (_, _) async => {},
-          domainSync: (op, req) => op == 'settingsPlan'
-              ? settingsPlanDomain(op, req)
-              : badDomain(op, req),
+          domainSync: (op, req) => switch (op) {
+            'settingsPlan' => settingsPlanDomain(op, req),
+            'routePlan' => routePlanTestDomain(req),
+            _ => badDomain(op, req),
+          },
         );
         addTearDown(proxy.dispose);
         await expectLater(

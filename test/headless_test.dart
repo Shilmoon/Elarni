@@ -10,6 +10,7 @@ import 'package:elarni/headless.dart';
 import 'package:elarni/tunnel_channel.dart'
     show NativeTunnelControl, recordingBuild;
 import 'package:elarni/windows_private_directory.dart';
+import 'support/subscription_domain.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -295,9 +296,12 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
       proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
-        domainSync: (operation, _) {
+        domainSync: (operation, payload) {
           if (operation == 'classifyLinkAction') {
             return {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null};
+          }
+          if (operation == 'settingsPlan') {
+            return settingsPlanDomain(operation, payload);
           }
           throw UnsupportedError('Unexpected domain operation: $operation');
         },

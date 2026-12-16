@@ -215,21 +215,6 @@ struct CoreChecks {
         try expect(!reason.rawValue.contains("private-secret"), "diagnostic exposed input")
       }
     }
-    try check("connection links accept only bounded control commands") {
-      for scheme in ["elarni", "incy", "happ"] {
-        for (name, action) in ["connect": "connect", "open": "connect", "disconnect": "disconnect",
-                               "close": "disconnect", "toggle": "toggle", "status": "status"] {
-          try expect(TunnelCommandCoordinator.connectionAction(from: "\(scheme)://\(name)") == action, "control link")
-          try expect(TunnelCommandCoordinator.connectionAction(from: "\(scheme)://\(name)/") == action, "control link slash")
-        }
-      }
-      try expect(TunnelCommandCoordinator.connectionAction(from: "INCY://CONNECT") == "connect", "case-insensitive scheme")
-      for value in ["https://connect", "incy://connect?data=secret", "incy://connect#secret",
-                    "incy://user@connect", "incy://connect:443", "incy://connect/profile",
-                    "incy://import/https://example.com", "incy://disconnect\n"] {
-        try expect(TunnelCommandCoordinator.connectionAction(from: value) == nil, "non-control link accepted")
-      }
-    }
     try check("asset revision validator accepts 64-hex and legacy lowercase UUID and rejects malformed values") {
       let hex = String(repeating: "0123456789abcdef", count: 4)
       let uuid = "01234567-89ab-cdef-0123-456789abcdef"

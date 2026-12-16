@@ -9,6 +9,7 @@ import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/recovery_domain.dart';
 import 'support/routing_explain_fixture.dart';
 import 'support/subscription_domain.dart';
 
@@ -272,6 +273,8 @@ final class _ReserveGroup {
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
+      domainSync: (operation, payload) =>
+          subscriptionDomain(operation, payload) ?? const {},
       domainIO: (operation, payload) async {
         switch (operation) {
           case 'compileProfile':
@@ -2753,7 +2756,10 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
-        domainSync: (operation, payload) => domain(operation, payload) ?? {},
+        domainSync: (operation, payload) =>
+            domain(operation, payload) ??
+            subscriptionDomain(operation, payload) ??
+            const {},
         domainIO: (operation, payload) async {
           final known = domain(operation, payload);
           if (known != null) return known;
@@ -3003,6 +3009,13 @@ void main() {
         domainSync: (operation, payload) {
           if (operation == 'settingsPlan') {
             return settingsPlanDomain(operation, payload);
+          }
+          if (operation == 'routePlan') {
+            return routePlanTestDomain(payload);
+          }
+          if (operation == 'recoveryLifecycle' ||
+              operation == 'recoveryDecision') {
+            return recoveryTestDomain(operation, payload);
           }
           if (operation == 'perAppRouting') {
             return {

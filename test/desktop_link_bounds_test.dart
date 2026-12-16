@@ -26,6 +26,9 @@ void main() {
         throw PlatformException(code: 'storage_busy');
       },
       platformIO: (_, _) async => {},
+      domainSync: (op, _) => op == 'classifyLinkAction'
+          ? const {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null}
+          : const {},
       confirmLink: confirmLink,
     );
     addTearDown(proxy.dispose);

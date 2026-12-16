@@ -7,6 +7,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/platform_services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'support/subscription_domain.dart';
 
 final class _FakeCore implements Process {
   _FakeCore(Map<String, Object?> Function(Map<String, Object?>) answer) {
@@ -140,6 +141,16 @@ void main() {
     ]}};
     final prepared = <CatalogMap>[];
     CatalogMap domainStub(String op, CatalogMap payload) => switch (op) {
+      'settingsPlan' => settingsPlanDomain(op, payload),
+      'routePlan' => routePlanTestDomain(payload),
+      'perAppRouting' => {
+        'schemaVersion': 1,
+        'ok': true,
+        'ownPortRules': const <String>[],
+        'cleanedMode': payload['mode'],
+        'cleanedProcesses': payload['processes'],
+        'cleanedTargets': payload['targets'],
+      },
       'geodataRequirements' => catalogList(payload['relatedProfiles']).any((r) => jsonEncode(r['routeModel']) == jsonEncode(relAfter)) ? added : baseline,
       'decodeRouting' => {'import': {'action': 'add', 'profile': jsonDecode(payload['content']! as String)}},
       'mergeManagedRouting' => {'routeModel': relAfter},

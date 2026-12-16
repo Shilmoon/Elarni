@@ -1842,6 +1842,7 @@ enum SelectionAction {
     Keep,
     Replace,
     Select,
+    Anchor,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2453,6 +2454,7 @@ fn resolve_refresh_selection(
             ),
             SelectionAction::Select => (SelectionAction::Select, mapped.first().cloned(), mapped),
             SelectionAction::Replace => (SelectionAction::Replace, mapped.first().cloned(), mapped),
+            SelectionAction::Anchor => (SelectionAction::Anchor, mapped.first().cloned(), mapped),
         });
     }
 

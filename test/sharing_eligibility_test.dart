@@ -175,7 +175,9 @@ Future<DesktopProxy> _makeProxy(
   return DesktopProxy(
     corePath: 'unused-core',
     domainPath: 'unused-domain',
-    domainSync: domainSync,
+    domainSync: (op, payload) => op == 'settingsPlan'
+        ? settingsPlanDomain(op, payload)
+        : domainSync(op, payload),
     catalogIO: (_, _) async => {
       'revision': 'r',
       'catalog': {'version': 1, 'committed': committed},

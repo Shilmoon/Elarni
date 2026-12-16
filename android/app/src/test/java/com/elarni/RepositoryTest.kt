@@ -597,7 +597,12 @@ class RepositoryTest {
         val retrying = failed.copy(retryingGroup = true)
         assertEquals("failed", retrying.connection)
         assertEquals(ACTION_DISCONNECT, resolveControlAction(ACTION_TOGGLE, retrying.controlConnection))
-        assertEquals(ViewLinkAction.DISCONNECT, classifyViewLink("elarni://toggle", retrying.controlConnection))
+        assertEquals(
+            ViewLinkAction.DISCONNECT,
+            classifyViewLink("elarni://toggle", retrying.controlConnection) {
+                obj("schemaVersion" to 1, "kind" to "action", "action" to "toggle")
+            },
+        )
         assertFalse(resetConnectionAllowed(retrying.controlConnection, busy = false))
         assertEquals(ACTION_CONNECT, resolveControlAction(ACTION_TOGGLE, failed.controlConnection))
         assertTrue(resetConnectionAllowed(failed.controlConnection, busy = false))

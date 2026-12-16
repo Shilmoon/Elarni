@@ -204,26 +204,7 @@ class PerAppRoutingTest {
                         assertEquals("$name never drops keys", originalTargets.keySet(), moved.getJSONObject("perAppTargets").keySet())
                     }
                 }
-                "remapTargets" -> {
-                    val targets = JSONObject(payload.getJSONObject("targets").toString())
-                    val originalKeys = targets.keySet()
-                    val nodeIdMapObj = payload.getJSONObject("nodeIdMap")
-                    val nodeIdMap = nodeIdMapObj.keys().asSequence().associateWith(nodeIdMapObj::getString)
-                    val shown = payload.strings("shownNodeIds").map { obj("id" to it, "format" to "xrayProfile") }
-                    val listed = payload.optJSONArray("processes")?.let { arr -> List(arr.length(), arr::getString) }
-                    val moved = Catalog.restoreTargets(targets, nodeIdMap, emptyList(), shown, { null }, listed) { op, req ->
-                        assertEquals(name, "perAppRouting", op)
-                        assertEquals(name, "remapTargets", req.getString("op"))
-                        response
-                    }
-                    assertEquals(name, response.strings("moved"), moved)
-                    val expectedTargets = response.getJSONObject("targets")
-                    assertEquals(name, expectedTargets.keySet(), targets.keySet())
-                    assertEquals("$name never drops keys", originalKeys, targets.keySet())
-                    for (key in expectedTargets.keySet()) {
-                        assertEquals("$name:$key", expectedTargets.getString(key), targets.getString(key))
-                    }
-                }
+                // remapTargets moved to catalogBackup (restorePlan), covered by CatalogBackupContractTest.
             }
         }
     }
@@ -266,7 +247,6 @@ class PerAppRoutingTest {
             expectRejected("profile") { PerAppList.profile("{}", baseSettings, "com.elarni.debug", badDomain) }
             expectRejected("encodeProfile") { PerAppList.encodeProfile("bypass", listOf("com.a.app"), JSONObject(), domain = badDomain) }
             expectRejected("routeInstead") { Catalog.routeInstead(JSONObject(baseSettings.toString()), listOf("s1"), badDomain) }
-            expectRejected("restoreTargets") { Catalog.restoreTargets(obj("com.a.app" to "node:s1"), emptyMap(), emptyList(), emptyList(), { null }, domain = badDomain) }
         }
     }
 

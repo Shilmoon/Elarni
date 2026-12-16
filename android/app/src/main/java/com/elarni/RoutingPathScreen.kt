@@ -262,7 +262,20 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
 /** New profile: asks only for its name. Create adds a profile of the editor's defaults under it and gives [created] its
  *  id; nothing is assigned, and the screen it was asked on stays. */
 @Composable internal fun NewRoutingProfileDialog(activity: MainActivity, busy: Boolean, dismiss: () -> Unit, created: (String) -> Unit) {
-    val initial = RoutingDraft.DEFAULTS.string("Name")
+    val presetsState by rememberRoutingPresets()
+    val presets = (presetsState as? PresetsState.Ready)?.data ?: run {
+        if (presetsState is PresetsState.Failed) {
+            AlertDialog(onDismissRequest = { if (!busy) dismiss() }, title = { Text(tr(R.string.new_profile)) }, text = {
+                Text(tr(R.string.could_not_load_try_again), Modifier.testTag("routing-presets-error"), color = MaterialTheme.colorScheme.error)
+            }, confirmButton = { TextButton(dismiss) { Text(tr(R.string.close)) } })
+        }
+        return
+    }
+    NewRoutingProfileDialogContent(presets, activity, busy, dismiss, created)
+}
+
+@Composable private fun NewRoutingProfileDialogContent(presets: RoutingPresetsData, activity: MainActivity, busy: Boolean, dismiss: () -> Unit, created: (String) -> Unit) {
+    val initial = presets.profileDefaults.string("Name")
     // The name is ready to be typed over.
     var name by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length))) }
     val focus = remember { FocusRequester() }
@@ -277,7 +290,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         TextButton({
             dismiss()
             // What the editor's Save writes of a new profile under that name.
-            activity.run("saveRouting", obj("id" to "", "text" to RoutingDraft.open(null).set("Name", name.text.trim()).compose(strict = true).toString())) { result ->
+            activity.run("saveRouting", obj("id" to "", "text" to RoutingDraft.open(null, defaults = presets.profileDefaults).set("Name", name.text.trim()).compose(strict = true).toString())) { result ->
                 result.optString("routeId").takeIf(String::isNotEmpty)?.let(created)
             }
         }, Modifier.testTag("routing-new-profile-create"), enabled = !busy && name.text.isNotBlank()) { Text(tr(R.string.create)) }

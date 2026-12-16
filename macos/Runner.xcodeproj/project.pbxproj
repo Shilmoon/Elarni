@@ -33,8 +33,8 @@
 		C30000000000000000000017 /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = C30000000000000000000018 /* AppShortcuts.strings */; };
 		B20000000000000000000001 /* ExtensionIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000002; };
 		A10000000000000000000013 /* ProviderDebugFaults.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* ProviderDebugFaults.swift */; };
-		A10000000000000000000039 /* DomainBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000038 /* DomainBridge.swift */; };
-		A10000000000000000000041 /* AssetRevision.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000040 /* AssetRevision.swift */; };
+		A10000000000000000000043 /* DomainBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000042 /* DomainBridge.swift */; };
+		A10000000000000000000045 /* AssetRevision.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000044 /* AssetRevision.swift */; };
 		335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */; };
 		D10913010000000000000001 /* DiagnosticLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10913010000000000000002 /* DiagnosticLog.swift */; };
 		33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC10F02044A3C60003C045 /* AppDelegate.swift */; };
@@ -62,7 +62,7 @@
 		A10000000000000000000006 /* ProfileTitle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000005 /* ProfileTitle.swift */; };
 		A10000000000000000000009 /* SubscriptionSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* SubscriptionSafety.swift */; };
 		A10000000000000000000011 /* ConnectionAutomation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000010 /* ConnectionAutomation.swift */; };
-		A10000000000000000000039 /* DiagnosticsAllowlists.generated.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000038 /* DiagnosticsAllowlists.generated.swift */; };
+		A10000000000000000000047 /* DiagnosticsAllowlists.generated.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000046 /* DiagnosticsAllowlists.generated.swift */; };
 		A10000000000000000000035 /* ConnectionIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000034 /* ConnectionIntents.swift */; };
 /* End PBXBuildFile section */
 
@@ -124,8 +124,8 @@
 		B20000000000000000000002 /* ExtensionIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Checks/ExtensionIntegrationTests.swift; sourceTree = "<group>"; };
 		B20000000000000000000004 /* ExtensionIntegrationTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = ExtensionIntegrationTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000012 /* ProviderDebugFaults.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/ProviderDebugFaults.swift; sourceTree = "<group>"; };
-		A10000000000000000000038 /* DomainBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/DomainBridge.swift; sourceTree = "<group>"; };
-		A10000000000000000000040 /* AssetRevision.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/AssetRevision.swift; sourceTree = "<group>"; };
+		A10000000000000000000042 /* DomainBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/DomainBridge.swift; sourceTree = "<group>"; };
+		A10000000000000000000044 /* AssetRevision.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../ElarniPacketTunnel/AssetRevision.swift; sourceTree = "<group>"; };
 		333000ED22D3DE5D00554162 /* Warnings.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Warnings.xcconfig; sourceTree = "<group>"; };
 		335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GeneratedPluginRegistrant.swift; sourceTree = "<group>"; };
 		33CC10ED2044A3C60003C045 /* Elarni.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Elarni.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -164,7 +164,7 @@
 		A10000000000000000000005 /* ProfileTitle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileTitle.swift; sourceTree = "<group>"; };
 		A10000000000000000000008 /* SubscriptionSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionSafety.swift; sourceTree = "<group>"; };
 		A10000000000000000000010 /* ConnectionAutomation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionAutomation.swift; sourceTree = "<group>"; };
-		A10000000000000000000038 /* DiagnosticsAllowlists.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsAllowlists.generated.swift; sourceTree = "<group>"; };
+		A10000000000000000000046 /* DiagnosticsAllowlists.generated.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsAllowlists.generated.swift; sourceTree = "<group>"; };
 		A10000000000000000000034 /* ConnectionIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionIntents.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -290,13 +290,13 @@
 				E51100000000000000000003 /* TunnelCommandCoordinator.swift */,
 				E53800000000000000000001 /* AppleProtectionPolicy.swift */,
 				A10000000000000000000012 /* ProviderDebugFaults.swift */,
-				A10000000000000000000038 /* DomainBridge.swift */,
-				A10000000000000000000040 /* AssetRevision.swift */,
+				A10000000000000000000042 /* DomainBridge.swift */,
+				A10000000000000000000044 /* AssetRevision.swift */,
 				A10000000000000000000003 /* SubscriptionStore.swift */,
 				A10000000000000000000005 /* ProfileTitle.swift */,
 				A10000000000000000000008 /* SubscriptionSafety.swift */,
 				A10000000000000000000010 /* ConnectionAutomation.swift */,
-				A10000000000000000000038 /* DiagnosticsAllowlists.generated.swift */,
+				A10000000000000000000046 /* DiagnosticsAllowlists.generated.swift */,
 				A10000000000000000000034 /* ConnectionIntents.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
@@ -574,13 +574,13 @@
 				E51100000000000000000004 /* TunnelCommandCoordinator.swift in Sources */,
 				E53800000000000000000002 /* AppleProtectionPolicy.swift in Sources */,
 				A10000000000000000000013 /* ProviderDebugFaults.swift in Sources */,
-				A10000000000000000000039 /* DomainBridge.swift in Sources */,
-				A10000000000000000000041 /* AssetRevision.swift in Sources */,
+				A10000000000000000000043 /* DomainBridge.swift in Sources */,
+				A10000000000000000000045 /* AssetRevision.swift in Sources */,
 				A10000000000000000000004 /* SubscriptionStore.swift in Sources */,
 				A10000000000000000000006 /* ProfileTitle.swift in Sources */,
 				A10000000000000000000009 /* SubscriptionSafety.swift in Sources */,
 				A10000000000000000000011 /* ConnectionAutomation.swift in Sources */,
-				A10000000000000000000039 /* DiagnosticsAllowlists.generated.swift in Sources */,
+				A10000000000000000000047 /* DiagnosticsAllowlists.generated.swift in Sources */,
 				A10000000000000000000035 /* ConnectionIntents.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);

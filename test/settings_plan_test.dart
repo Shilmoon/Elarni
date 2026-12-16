@@ -151,6 +151,17 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (operation, payload) {
+        if (operation == 'routePlan') return routePlanTestDomain(payload);
+        if (operation == 'perAppRouting') {
+          return {
+            'schemaVersion': 1,
+            'ok': true,
+            'ownPortRules': const <String>[],
+            'cleanedMode': payload['mode'],
+            'cleanedProcesses': payload['processes'],
+            'cleanedTargets': payload['targets'],
+          };
+        }
         expect(operation, 'settingsPlan');
         requests.add(copyCatalog(payload));
         if (payload['op'] == 'defaults') {
@@ -329,6 +340,7 @@ void main() {
     var revision = 0;
     final defaultsCalls = <CatalogMap>[];
     CatalogMap customDefaults(String op, CatalogMap payload) {
+      if (op == 'routePlan') return routePlanTestDomain(payload);
       if (op == 'settingsPlan' && payload['op'] == 'defaults') {
         defaultsCalls.add(copyCatalog(payload));
         return {

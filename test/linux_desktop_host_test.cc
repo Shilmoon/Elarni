@@ -212,25 +212,6 @@ int main(int argc, char** argv) {
   // A saved rule is listed as saved.
   add_app(versioned, versioned_seen, nullptr, (versions + "/2.1.314").c_str());
   assert(versioned.size() == 2);
-  // A rule saved for one version, here one an update removed, is offered the folder of versions.
-  {
-    g_autoptr(FlValue) listed_saved = app_values(applications({versions + "/2.1.200", tools + "/1.0/tool"}));
-    bool offered = false, exact = false;
-    for (size_t index = 0; index < fl_value_get_length(listed_saved); ++index) {
-      auto* app = fl_value_get_list_value(listed_saved, index);
-      const std::string process = fl_value_get_string(fl_value_lookup_string(app, "process"));
-      auto* suggestion = fl_value_lookup_string(app, "suggested");
-      if (process == versions + "/2.1.200")
-        offered = suggestion && fl_value_get_string(suggestion) == versions + "/" &&
-            strcmp(fl_value_get_string(fl_value_lookup_string(app, "name")), "claude") == 0;
-      if (process == tools + "/1.0/tool") exact = !suggestion;
-    }
-    assert(offered && exact);
-  }
-  for (const std::string& file : {versions + "/2.1.300", versions + "/2.1.314", tools + "/1.0/tool"})
-    assert(g_unlink(file.c_str()) == 0);
-  for (const std::string& folder : {versions, std::string(directory) + "/claude", tools + "/1.0", tools + "/plugins", tools})
-    assert(g_rmdir(folder.c_str()) == 0);
   assert(application_rule("/opt/1.0/tool", rule_name) == "/opt/1.0/tool");
   assert(application_rule("/opt/2.1.314", rule_name) == "/opt/2.1.314");
   replay_version_folder_fixture();
@@ -262,6 +243,8 @@ int main(int argc, char** argv) {
   assert(chosen(native).empty());
 
   // "Exec=sh -c ..." names the shell, not the app, so that entry is not listed.
+  // Populate XDG_DATA_HOME/applications before the first applications() / g_app_info_get_all()
+  // call so GLib initializes its desktop-file cache from disk rather than racing its async monitor.
   const std::string entries = data + "/applications";
   assert(g_mkdir_with_parents(entries.c_str(), 0700) == 0);
   const std::string wrapped = "[Desktop Entry]\nType=Application\nName=Wrapped fixture\nExec=sh -c \"exec " + native + "\"\n";
@@ -297,6 +280,25 @@ int main(int argc, char** argv) {
     appimage_listed = appimage_listed || (name == "AppImage fixture" && process == std::string("appimage:") + real_appimage);
   }
   assert(direct_listed && !wrapped_listed && flatpak_listed && !bad_listed && appimage_listed);
+  // A rule saved for one version, here one an update removed, is offered the folder of versions.
+  {
+    g_autoptr(FlValue) listed_saved = app_values(applications({versions + "/2.1.200", tools + "/1.0/tool"}));
+    bool offered = false, exact = false;
+    for (size_t index = 0; index < fl_value_get_length(listed_saved); ++index) {
+      auto* app = fl_value_get_list_value(listed_saved, index);
+      const std::string process = fl_value_get_string(fl_value_lookup_string(app, "process"));
+      auto* suggestion = fl_value_lookup_string(app, "suggested");
+      if (process == versions + "/2.1.200")
+        offered = suggestion && fl_value_get_string(suggestion) == versions + "/" &&
+            strcmp(fl_value_get_string(fl_value_lookup_string(app, "name")), "claude") == 0;
+      if (process == tools + "/1.0/tool") exact = !suggestion;
+    }
+    assert(offered && exact);
+  }
+  for (const std::string& file : {versions + "/2.1.300", versions + "/2.1.314", tools + "/1.0/tool"})
+    assert(g_unlink(file.c_str()) == 0);
+  for (const std::string& folder : {versions, std::string(directory) + "/claude", tools + "/1.0", tools + "/plugins", tools})
+    assert(g_rmdir(folder.c_str()) == 0);
   // A chosen AppImage gets the same rule.
   {
     AppList chosen_apps;

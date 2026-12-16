@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_tunnel_control.dart';
 import 'support/routing_explain_fixture.dart';
+import 'support/subscription_domain.dart';
 
 void main() {
   final fixture = RoutePlanFixture.shared;
@@ -152,6 +153,7 @@ void main() {
         },
         platformIO: (_, _) async => {},
         domainSync: (op, payload) {
+          if (op == 'settingsPlan') return settingsPlanDomain(op, payload);
           if (op == 'routePlan') seenPayloads.add(Map<String, Object?>.of(payload));
           return fixture.domain(op, payload);
         },
@@ -215,6 +217,7 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, payload) {
+        if (op == 'settingsPlan') return settingsPlanDomain(op, payload);
         final reply = fixture.domain(op, payload);
         return {...reply, 'schemaVersion': 2};
       },

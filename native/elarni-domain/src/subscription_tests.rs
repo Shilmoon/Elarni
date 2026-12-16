@@ -3442,3 +3442,47 @@ fn catalog_backup_cross_writer_profile_compiles_with_select_group() {
         .unwrap();
     assert_eq!(proxy["settings"]["servers"][0]["port"], json!(1082));
 }
+
+#[test]
+fn refresh_plan_preserves_anchor_selection_from_provider_reserve() {
+    let (status, reply) = call(
+        "catalogMutation",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "feed",
+            "expectedRevision": 1,
+            "currentRevision": 1,
+            "feed": {
+                "importedCount": 2,
+                "notices": [],
+                "previousNodes": [
+                    {"id": "n-auto", "format": "xrayProfile", "hidden": false, "favorite": false, "providerName": "Auto"},
+                    {"id": "n-nl", "format": "xrayProfile", "hidden": false, "favorite": false, "providerName": "NL"}
+                ],
+                "mergedNodes": [
+                    {"position": 0, "previousId": "n-auto", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "Auto"},
+                    {"position": 1, "previousId": "n-nl", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "NL"}
+                ],
+                "newNodeIds": [],
+                "mergeSelection": {"action": "anchor", "candidates": [{"position": 1}]},
+                "selectionAtMerge": "n-auto",
+                "currentSelected": "n-auto",
+                "explicitImport": false,
+                "recovery": {"enabled": false, "nodeIds": [], "eligibleElsewhere": []},
+                "skipped": {"count": 0, "kinds": []},
+                "providerHideURL": false,
+                "previousHideURL": false,
+                "previousFormatLinks": {},
+                "feedFormatLinks": {},
+                "migratedUrl": null
+            }
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["action"], json!("apply"));
+    assert_eq!(reply["apply"], json!(true));
+    assert_eq!(reply["selectedAction"], json!("anchor"));
+    assert_eq!(reply["selectedNodeId"], json!("n-nl"));
+    assert_eq!(reply["replacementCandidates"], json!(["n-nl"]));
+    assert_eq!(reply["endedSelection"], json!(false));
+}

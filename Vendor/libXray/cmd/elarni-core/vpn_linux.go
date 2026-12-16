@@ -45,6 +45,7 @@ const (
 	linuxWorkerPolicyStartWait = 100 * time.Second
 	linuxStartWait             = 110 * time.Second
 )
+
 type linuxCommand struct {
 	// start, stop and reload come from the broker; pause goes only from the supervisor to its
 	// worker, whose firewall keeper then stops, before the supervisor removes the firewall.

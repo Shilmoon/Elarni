@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -59,8 +60,16 @@ class DiagnosticsAllowlistsTest(unittest.TestCase):
 
     def test_apple_targets_and_check_scripts_include_generated_swift(self):
         symlink = ROOT / 'ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift'
-        self.assertTrue(symlink.is_symlink(), 'iOS Shared symlink missing')
-        self.assertEqual(symlink.resolve(), generator.SWIFT.resolve())
+        if symlink.is_symlink():
+            self.assertEqual(symlink.resolve(), generator.SWIFT.resolve())
+        elif os.name == 'nt':
+            # Git on Windows without core.symlinks checks out symlinks as plain text target paths.
+            self.assertTrue(symlink.is_file(), 'iOS Shared symlink placeholder missing')
+            target = symlink.read_text(encoding='utf-8').strip()
+            self.assertEqual(target, '../../../../macos/Runner/DiagnosticsAllowlists.generated.swift')
+            self.assertEqual((symlink.parent / target).resolve(), generator.SWIFT.resolve())
+        else:
+            self.fail('iOS Shared symlink missing')
         for path in ('macos/Runner.xcodeproj/project.pbxproj', 'scripts/check-core', 'scripts/check-macos-control'):
             self.assertIn('DiagnosticsAllowlists.generated.swift', (ROOT / path).read_text(encoding='utf-8'), path)
 

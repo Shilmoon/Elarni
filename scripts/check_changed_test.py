@@ -271,14 +271,19 @@ class CheckChangedSelection(unittest.TestCase):
         selected, notes = self.selection()
         self.assertEqual(
             selected,
-            sorted(['flutter', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'ios', 'rust', 'swift'],
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
         )
         self.assertEqual(notes, '')
 
     def test_catalog_mutations_fixture_selects_all_consuming_host_checks(self):
         self.write('native/elarni-domain/tests/fixtures/catalog_mutations.json')
         selected, notes = self.selection()
-        self.assertEqual(selected, sorted(['flutter', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'ios', 'rust', 'swift'])
+        self.assertEqual(
+            selected,
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+        )
         self.assertEqual(notes, '')
 
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group SIGTERM cleanup test')

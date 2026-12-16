@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:elarni/desktop_catalog.dart';
 
+import 'routing_explain_fixture.dart';
+
 /// A stand-in for the shared subscription code (`subscriptionMerge`,
 /// `subscriptionSchedule` and `sharingEligibility` in native/elarni-domain) for
 /// tests of what the desktop catalog does itself: the stored fields, the
@@ -19,8 +21,36 @@ CatalogMap? subscriptionDomain(String operation, CatalogMap payload) =>
       'settingsPlan' => _settingsPlan(payload),
       'sharingEligibility' => _sharingEligibility(payload),
       'catalogMutation' => _catalogMutation(payload),
+      'routePlan' => routePlanTestDomain(payload),
       _ => null,
     };
+
+/// Fixture-backed `routePlan` stand-in for pure-Dart tests that exercise
+/// `DesktopProxy` without testing CIDR math directly.
+CatalogMap routePlanTestDomain(CatalogMap payload) {
+  if (RoutePlanFixture.shared.lookup(payload) case final hit?) return hit;
+  final included = List<String>.from(payload['includedRoutes'] as List? ?? const []);
+  final excluded = List<String>.from(payload['excludedRoutes'] as List? ?? const []);
+  if (included.isEmpty) {
+    return {'schemaVersion': 1, 'ok': false, 'error': 'invalid_settings'};
+  }
+  return {
+    'schemaVersion': 1,
+    'ok': true,
+    'canonicalIncluded': included,
+    'canonicalExcluded': excluded,
+    'effectiveV4': included.where((r) => !r.contains(':')).toList(),
+    'effectiveV6': included.where((r) => r.contains(':')).toList(),
+    'hasEffectiveRoutes': true,
+    'hasIpv6Routes': included.any((r) => r.contains(':')),
+    'coveredByExclusions': false,
+    'protectedV4': const <String>[],
+    'protectedV6': const <String>[],
+    'discoveryDropped': false,
+    'splitDefaultV4': false,
+    'splitDefaultV6': false,
+  };
+}
 
 CatalogMap settingsPlanDomain(String operation, CatalogMap payload) =>
     subscriptionDomain(operation, payload) ?? const {};
