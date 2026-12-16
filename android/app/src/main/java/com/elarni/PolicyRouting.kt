@@ -4,7 +4,6 @@ import libXray.LibXray
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.security.MessageDigest
 
@@ -143,11 +142,132 @@ object PolicyRouting {
         "unsupported_profile", "input_too_large", "fetch_cancelled",
     )
 
-    internal fun isAutomaticClashGroupError(errorText: String): Boolean =
-        errorText.contains("unsupported Clash group", ignoreCase = true) ||
+    private val forgedCapabilityKeys = setOf("policyGroupImportVersion", "allowBuiltinProbeSubstitution", "elarniPolicy", "policyManifest")
+    private val blockedClashTopLevelFields = setOf(
+        "policyGroupImportVersion", "allowBuiltinProbeSubstitution", "elarniPolicy", "policyManifest",
+        "proxy-providers", "rule-providers",
+    )
+
+    internal fun isAutomaticClashGroupError(errorText: String): Boolean {
+        if (errorText.contains("unsupported Clash group", ignoreCase = true) ||
+            errorText.contains("Clash automatic group", ignoreCase = true) ||
+            errorText.contains("Clash group", ignoreCase = true) ||
+            errorText.contains("invalid Clash group", ignoreCase = true) ||
+            errorText.contains("clash_probe_url_consent_required", ignoreCase = true) ||
             errorText.contains("invalid or unsupported elarniGroups", ignoreCase = true) ||
             errorText.contains("unsupported policyGroupImportVersion", ignoreCase = true) ||
             errorText.contains("automatic group", ignoreCase = true)
+        ) return true
+        val topFieldPrefix = "unsupported Clash top-level field "
+        val idx = errorText.indexOf(topFieldPrefix, ignoreCase = true)
+        if (idx >= 0) {
+            val field = errorText.substring(idx + topFieldPrefix.length).trim().substringBefore(' ').substringBefore(':')
+            if (blockedClashTopLevelFields.any { it.equals(field, ignoreCase = true) }) return true
+        }
+        return false
+    }
+
+    /** Detects raw text carrying forged capability keys, proxy/rule-providers, or disabled automatic Clash/elarni group types. */
+    internal fun rawInputHasDisabledClashOrForgedCap(text: String, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY): Boolean {
+        val keys = scanJsonKeys(text)
+        if (keys.any { k -> forgedCapabilityKeys.any { it.equals(k, ignoreCase = true) } }) return true
+        val trimmed = text.trimStart()
+        if (policyGroupImportVersion == 0 && keys.any { it.equals("elarniGroups", ignoreCase = true) }) {
+            fun hasNonSelect(node: JSONObject): Boolean {
+                val groups = node.optJSONArray("elarniGroups") ?: return false
+                for (i in 0 until groups.length()) {
+                    val g = groups.optJSONObject(i) ?: return true
+                    if (g.string("type") != "select") return true
+                }
+                return false
+            }
+            val bad = when {
+                trimmed.startsWith("{") -> runCatching { hasNonSelect(JSONObject(trimmed)) }.getOrDefault(true)
+                trimmed.startsWith("[") -> runCatching {
+                    val arr = JSONArray(trimmed)
+                    (0 until arr.length()).any { idx -> arr.optJSONObject(idx)?.let(::hasNonSelect) == true }
+                }.getOrDefault(true)
+                else -> true
+            }
+            if (bad) return true
+        }
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
+            if (Regex("(?mi)^(policyGroupImportVersion|allowBuiltinProbeSubstitution|elarniPolicy|policyManifest|proxy-providers|rule-providers)\\s*:").containsMatchIn(text)) {
+                return true
+            }
+            if (policyGroupImportVersion == 0 &&
+                Regex("(?mi)^proxy-groups\\s*:").containsMatchIn(text) &&
+                Regex("(?mi)(^|\\{|,)\\s*type\\s*:\\s*['\"]?(url-test|fallback|load-balance|relay)['\"]?\\s*(,|$|\\})").containsMatchIn(text)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Scans JSON object keys in raw JSON text without collapsing duplicates or false-matching string values. */
+    internal fun scanJsonKeys(text: String): Set<String> {
+        val trimmed = text.trim()
+        if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return emptySet()
+        val keys = LinkedHashSet<String>()
+        var i = 0; val n = trimmed.length
+        while (i < n) {
+            if (trimmed[i] == '"') {
+                val sb = StringBuilder(); i++
+                while (i < n) {
+                    val c = trimmed[i++]
+                    if (c == '\\' && i < n) { sb.append(trimmed[i++]); continue }
+                    if (c == '"') break
+                    sb.append(c)
+                }
+                var j = i
+                while (j < n && trimmed[j].isWhitespace()) j++
+                if (j < n && trimmed[j] == ':') keys.add(sb.toString())
+            } else i++
+        }
+        return keys
+    }
+
+    internal fun isRoutingLink(text: String): Boolean {
+        val trimmed = text.trim()
+        return listOf("elarni://routing/add/", "happ://routing/add/", "incy://routing/add/").any { trimmed.startsWith(it, ignoreCase = true) }
+    }
+
+    private fun decodeRoutingLinkJsonIfApplicable(text: String): String {
+        val trimmed = text.trim()
+        val prefix = listOf("elarni://routing/add/", "happ://routing/add/", "incy://routing/add/").firstOrNull { trimmed.startsWith(it, ignoreCase = true) }
+            ?: return trimmed
+        val raw = trimmed.substring(prefix.length).substringBefore('?').substringBefore('#')
+        if (raw.isEmpty()) return trimmed
+        val padded = raw.replace('-', '+').replace('_', '/').let { s -> s + "=".repeat((4 - s.length % 4) % 4) }
+        return runCatching { String(java.util.Base64.getDecoder().decode(padded), Charsets.UTF_8) }.getOrDefault(trimmed)
+    }
+
+    /**
+     * Rejects mixed Xray/Happ JSON or routing links carrying `elarniGroups` or forged capability keys
+     * before `decodeRouting` (which ignores unknown fields) can silently accept them.
+     */
+    fun rejectUntrustedRoutingInput(text: String, policyGroupImportVersion: Int = RELEASE_GROUP_IMPORT_CAPABILITY) {
+        val payload = decodeRoutingLinkJsonIfApplicable(text)
+        val keys = scanJsonKeys(payload)
+        if (keys.isEmpty()) return
+        val hasForged = keys.any { k -> forgedCapabilityKeys.any { it.equals(k, ignoreCase = true) } }
+        val hasElarniGroups = keys.any { it.equals("elarniGroups", ignoreCase = true) }
+        val hasClientOutbounds = keys.any { it.equals("outbounds", ignoreCase = true) }
+        if (hasForged || hasElarniGroups) {
+            throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("untrusted_routing_forged_or_groups"))
+        }
+        if (hasClientOutbounds && policyGroupImportVersion >= 0) {
+            throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("mixed_client_and_routing_json"))
+        }
+    }
+
+    /** Returns true when raw pasted text looks like a client Xray config rather than a Happ routing profile. */
+    fun looksLikeClientProfileJson(text: String): Boolean {
+        val keys = scanJsonKeys(text)
+        return keys.any { it.equals("outbounds", ignoreCase = true) || it.equals("elarniGroups", ignoreCase = true) ||
+            forgedCapabilityKeys.any { f -> f.equals(it, ignoreCase = true) } }
+    }
 
     internal fun decodeLibXray(method: String, raw: String): JSONObject {
         val response = JSONObject(raw)
@@ -163,8 +283,6 @@ object PolicyRouting {
 
     fun invokeLibXray(method: String, payload: JSONObject = JSONObject()): JSONObject =
         decodeLibXray(method, LibXray.invoke(obj("apiVersion" to 1, "method" to method, "payload" to payload).toString()))
-
-    private val forgedCapabilityKeys = setOf("policyGroupImportVersion", "allowBuiltinProbeSubstitution", "elarniPolicy", "policyManifest")
 
     /**
      * F7-gated `importClientProfiles` wrapper used on ALL Android input paths (paste, feed, edit).
@@ -186,7 +304,20 @@ object PolicyRouting {
         if (!sourceURL.isNullOrEmpty()) payload.put("sourceURL", sourceURL)
         if (headers != null && headers.length() > 0) payload.put("headers", headers)
         if (allowBuiltinProbeSubstitution) payload.put("allowBuiltinProbeSubstitution", true)
-        val result = invoke("importClientProfiles", payload)
+        val result = try {
+            invoke("importClientProfiles", payload)
+        } catch (error: AppFailure) {
+            if (!isCapabilityRefusal(error) &&
+                (isAutomaticClashGroupError(error.message.orEmpty()) || isAutomaticClashGroupError(error.cause?.message.orEmpty()) ||
+                    rawInputHasDisabledClashOrForgedCap(text, policyGroupImportVersion))
+            ) {
+                throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException(error.cause?.message ?: error.code))
+            }
+            throw error
+        }
+        if (rawInputHasDisabledClashOrForgedCap(text, policyGroupImportVersion)) {
+            throw AppFailure("unsupported_profile", PolicyGroupImportRefusedException("forged_or_disabled_clash_input"))
+        }
         result.objects("profiles").forEach { item ->
             item.optJSONObject("config")?.let { validateElarniGroupsGate(it, policyGroupImportVersion) }
         }
@@ -242,7 +373,7 @@ object PolicyRouting {
 
     private val supportedProfileKeys = setOf(
         "remarks", "name", "inbounds", "outbounds", "dns", "routing",
-        "observatory", "burstobservatory", "policy", "stats",
+        "observatory", "burstobservatory", "policy", "stats", "fakedns",
         "log", "api", "env", "transport", "metrics", "reverse",
     )
     private val rotatedRealityFields = setOf("shortId", "serverName", "spiderX")
@@ -339,7 +470,200 @@ object PolicyRouting {
         return subId to nodeId
     }
 
-    private fun validMatcher(text: String, isIp: Boolean): Boolean {
+    /** Truncates a display label strictly to [maxBytes] UTF-8 bytes on a valid code-point boundary, stripping control characters. */
+    fun truncateUtf8Label(text: String, maxBytes: Int = 256): String {
+        val sb = StringBuilder()
+        var used = 0; var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            i += charCount
+            if (Character.isISOControl(cp)) continue
+            val utf8Len = when {
+                cp <= 0x7F -> 1
+                cp <= 0x7FF -> 2
+                cp <= 0xFFFF -> 3
+                else -> 4
+            }
+            if (used + utf8Len > maxBytes) break
+            sb.appendCodePoint(cp)
+            used += utf8Len
+        }
+        return sb.toString()
+    }
+
+    // Go RE2 regexp syntax check matching native/elarni-domain/src/compiler.rs:go_regexp_valid.
+    private val posixClasses = setOf(
+        "alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph",
+        "lower", "print", "punct", "space", "upper", "word", "xdigit",
+    )
+
+    internal fun goRegexpValid(pattern: String): Boolean {
+        val chars = pattern.toCharArray()
+        fun escape(i: Int, inClass: Boolean): Pair<Int, Int?>? {
+            if (i >= chars.size) return null
+            val c = chars[i]
+            return when {
+                (c == 'A' || c == 'z' || c == 'b' || c == 'B') && !inClass -> (i + 1) to null
+                c == 'd' || c == 'D' || c == 's' || c == 'S' || c == 'w' || c == 'W' -> (i + 1) to null
+                c == 'p' || c == 'P' -> {
+                    if (i + 1 >= chars.size) return null
+                    if (chars[i + 1] == '{') {
+                        val end = (i + 2 until chars.size).firstOrNull { chars[it] == '}' } ?: return null
+                        val name = String(chars, i + 2, end - (i + 2)).removePrefix("^")
+                        if (name.isEmpty()) null else (end + 1) to null
+                    } else (i + 2) to null
+                }
+                c in '1'..'7' && (i + 1 >= chars.size || chars[i + 1] !in '0'..'7') -> null
+                c in '0'..'7' -> {
+                    var end = i + 1
+                    while (end < i + 3 && end < chars.size && chars[end] in '0'..'7') end++
+                    val v = String(chars, i, end - i).toIntOrNull(8) ?: return null
+                    end to v
+                }
+                c == 'x' && i + 1 < chars.size && chars[i + 1] == '{' -> {
+                    val end = (i + 2 until chars.size).firstOrNull { chars[it] == '}' } ?: return null
+                    val digits = String(chars, i + 2, end - (i + 2))
+                    if (digits.isEmpty() || !digits.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+                    val v = digits.toIntOrNull(16)?.takeIf { it <= 0x10FFFF } ?: return null
+                    (end + 1) to v
+                }
+                c == 'x' -> {
+                    if (i + 2 >= chars.size) return null
+                    val digits = String(chars, i + 1, 2)
+                    if (!digits.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+                    (i + 3) to digits.toInt(16)
+                }
+                c == 'a' -> (i + 1) to 7; c == 'f' -> (i + 1) to 12; c == 'n' -> (i + 1) to 10
+                c == 'r' -> (i + 1) to 13; c == 't' -> (i + 1) to 9; c == 'v' -> (i + 1) to 11
+                c.code < 128 && !c.isLetterOrDigit() -> (i + 1) to c.code
+                else -> null
+            }
+        }
+        fun classChar(i: Int): Pair<Int, Int>? {
+            if (i >= chars.size) return null
+            return if (chars[i] == '\\') {
+                val (next, value) = escape(i + 1, true) ?: return null
+                value?.let { next to it }
+            } else (i + 1) to chars[i].code
+        }
+        fun parseClass(start: Int): Int? {
+            var i = start
+            if (i < chars.size && chars[i] == '^') i++
+            var first = true
+            while (i < chars.size) {
+                val c = chars[i]
+                if (c == ']' && !first) return i + 1
+                first = false
+                if (c == '[' && i + 1 < chars.size && chars[i + 1] == ':') {
+                    val end = (i + 2 until chars.size - 1).firstOrNull { chars[it] == ':' && chars[it + 1] == ']' }
+                    if (end != null) {
+                        val name = String(chars, i + 2, end - (i + 2)).removePrefix("^")
+                        if (name !in posixClasses) return null
+                        i = end + 2; continue
+                    }
+                }
+                if (c == '\\' && i + 1 < chars.size && chars[i + 1] in "dDsSwWpP") {
+                    i = escape(i + 1, true)?.first ?: return null; continue
+                }
+                val (next, low) = classChar(i) ?: return null
+                i = next
+                if (i < chars.size && chars[i] == '-' && i + 1 < chars.size && chars[i + 1] != ']') {
+                    val (next2, high) = classChar(i + 1) ?: return null
+                    if (high < low) return null
+                    i = next2
+                }
+            }
+            return null
+        }
+        fun groupFlags(start: Int): Pair<Int, Boolean>? {
+            var i = start
+            val named = when {
+                i + 1 < chars.size && chars[i] == 'P' && chars[i + 1] == '<' -> i + 2
+                i < chars.size && chars[i] == '<' -> i + 1
+                else -> -1
+            }
+            if (named >= 0) {
+                val end = (named until chars.size).firstOrNull { chars[it] == '>' } ?: return null
+                val name = String(chars, named, end - named)
+                return if (name.isNotEmpty() && name.all { it == '_' || it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }) (end + 1) to true else null
+            }
+            var negated = false; var flagSinceSign = false
+            while (i < chars.size) {
+                when (val ch = chars[i]) {
+                    'i', 'm', 's', 'U' -> flagSinceSign = true
+                    '-' -> if (!negated) { negated = true; flagSinceSign = false } else return null
+                    ':', ')' -> return if (!negated || flagSinceSign) (i + 1) to (ch == ':') else null
+                    else -> return null
+                }
+                i++
+            }
+            return null
+        }
+        fun counted(start: Int): Pair<Boolean, Int?> {
+            var i = start
+            fun readNum(): Long? {
+                val s = i
+                while (i < chars.size && chars[i] in '0'..'9') i++
+                return if (i > s) String(chars, s, i - s).toLongOrNull() ?: Long.MAX_VALUE else null
+            }
+            val min = readNum() ?: return true to null
+            val max = if (i < chars.size && chars[i] == ',') {
+                i++
+                if (i < chars.size && chars[i] == '}') null else readNum() ?: return true to null
+            } else min
+            if (i >= chars.size || chars[i] != '}') return true to null
+            if (min > 1000L || (max != null && (max > 1000L || max < min))) return false to null
+            return true to (i + 1)
+        }
+        var depth = 0; var last = 0 // 0=Nothing, 1=Operand, 2=Repeat, 3=Lazy
+        var i = 0
+        while (i < chars.size) {
+            when (chars[i]) {
+                '\\' -> if (i + 1 < chars.size && chars[i + 1] == 'Q') {
+                    val restStart = i + 2
+                    val end = (restStart until chars.size - 1).firstOrNull { chars[it] == '\\' && chars[it + 1] == 'E' } ?: chars.size
+                    if (end > restStart) last = 1
+                    i = if (end < chars.size) end + 2 else chars.size
+                    continue
+                } else {
+                    i = escape(i + 1, false)?.first ?: return false
+                    last = 1; continue
+                }
+                '[' -> { i = parseClass(i + 1) ?: return false; last = 1; continue }
+                '(' -> if (i + 1 < chars.size && chars[i + 1] == '?') {
+                    val (next, opens) = groupFlags(i + 2) ?: return false
+                    if (opens) depth++
+                    last = 0; i = next; continue
+                } else { depth++; last = 0 }
+                ')' -> { if (depth == 0) return false; depth--; last = 1 }
+                '|' -> last = 0
+                '*', '+', '?' -> {
+                    last = if (last == 1) 2 else if (last == 2 && chars[i] == '?') 3 else return false
+                }
+                '{' -> {
+                    val (ok, next) = counted(i + 1)
+                    if (!ok) return false
+                    if (next != null) {
+                        if (last != 1) return false
+                        last = 2; i = next; continue
+                    } else last = 1
+                }
+                else -> last = 1
+            }
+            i++
+        }
+        return depth == 0
+    }
+
+    private fun validStrictIpv4(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        return parts.all { p -> p.length in 1..3 && p.all { it in '0'..'9' } && (p.length == 1 || p[0] != '0') && p.toInt() in 0..255 }
+    }
+
+    /** Closed domain/IP matcher check matching native/elarni-domain/src/policy.rs (`validate_domain_matcher` / `validate_ip_matcher`). */
+    internal fun validMatcher(text: String, isIp: Boolean): Boolean {
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.isEmpty() || bytes.size > MAX_POLICY_MATCHER_BYTES || text.any { it.isWhitespace() || it.isISOControl() }) return false
         val bare = text.trimStart('!')
@@ -360,13 +684,45 @@ object PolicyRouting {
             val c = geoCode.trimStart('!')
             if (c.isEmpty() || c.startsWith("@") || c.endsWith("@") || "@@" in c) return false
         }
-        if (!isIp || bare.startsWith("geoip:") || bare.startsWith("ext:") || bare.startsWith("ext-ip:")) return true
+        if (!isIp) {
+            if (text.startsWith("regexp:")) {
+                val pattern = text.removePrefix("regexp:")
+                return pattern.isNotEmpty() && goRegexpValid(pattern)
+            }
+            if (text.startsWith("dotless:")) {
+                val sub = text.removePrefix("dotless:")
+                return '.' !in sub && goRegexpValid("^[^.]*$sub[^.]*$")
+            }
+            if (text.startsWith("domain:")) {
+                if (text.removePrefix("domain:").trimStart('.').isEmpty()) return false
+            } else if (text.startsWith("full:")) {
+                if (text.removePrefix("full:").isEmpty()) return false
+            } else if (text.startsWith("keyword:")) {
+                if (text.removePrefix("keyword:").isEmpty()) return false
+            }
+            val isExt = bare.startsWith("ext:") || bare.startsWith("ext-domain:") || bare.startsWith("ext-site:")
+            if (bare.startsWith("geoip:") || bare.startsWith("ext-ip:") || "://" in text || '\\' in text || (!isExt && '/' in text)) {
+                return false
+            }
+            return true
+        }
+        if (bare.startsWith("geoip:") || bare.startsWith("ext:") || bare.startsWith("ext-ip:")) return true
         val parts = bare.split('/')
-        if (parts.size > 2 || parts[0].isEmpty() || !Regex("^[0-9a-fA-F:.]+$").matches(parts[0])) return false
-        val inet = runCatching { InetAddress.getByName(parts[0]) }.getOrNull() ?: return false
+        if (parts.size > 2 || parts[0].isEmpty()) return false
+        val host = parts[0]
+        val isIpv4 = if (':' !in host) {
+            if (!validStrictIpv4(host)) return false
+            true
+        } else {
+            if (!Regex("^[0-9a-fA-F:.]+$").matches(host)) return false
+            val inet = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return false
+            inet is Inet4Address // Java returns Inet4Address for IPv4-mapped IPv6 ::ffff:a.b.c.d, matching Xray/Rust!
+        }
         if (parts.size == 1) return true
-        val prefix = parts[1].toIntOrNull() ?: return false
-        return prefix in 0..(if (inet is Inet4Address) 32 else if (inet is Inet6Address) 128 else return false)
+        val prefixStr = parts[1]
+        if (prefixStr.isEmpty() || !prefixStr.all { it in '0'..'9' }) return false
+        val prefix = prefixStr.toIntOrNull() ?: return false
+        return prefix in 0..(if (isIpv4) 32 else 128)
     }
 
     private fun nodeEligibility(node: JSONObject, hidden: Boolean, policyGroupImportVersion: Int): String {
@@ -773,9 +1129,97 @@ object PolicyRouting {
     fun routingPolicyBudget(request: JSONObject, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
         requirePolicyVersionMarker(domain("routingPolicyBudget", request.copy().put("policyVersion", ROUTING_POLICY_VERSION).put("deviceClass", DEVICE_CLASS)))
 
+    /** Builds a Rust `PolicyBudgetRequest` (`deviceClass = "android"`) for one route's active policy closure. */
+    fun buildPolicyBudgetRequest(catalog: Catalog, route: JSONObject): JSONObject {
+        val resolved = resolveRoutingPolicy(catalog, route)
+        val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(route.getJSONObject("profile"))
+        val groupsById = catalog.policyGroups.associateBy { it.string("id") }
+        val nodesByRef = catalogNodeIndex(catalog)
+        val directServers = LinkedHashSet<Pair<String, String>>()
+        val reachableGroupIds = LinkedHashSet<String>()
+        policy.objects("rules").forEach { rule ->
+            val t = rule.optJSONObject("target") ?: return@forEach
+            when (t.string("kind")) {
+                "server" -> t.optJSONObject("server")?.let { s -> directServers.add(s.getString("subscriptionId") to s.getString("nodeId")) }
+                "group" -> reachableGroupIds.add(t.getString("groupId"))
+            }
+        }
+        val reachableGroups = JSONArray()
+        val allServers = LinkedHashSet<Pair<String, String>>(directServers)
+        reachableGroupIds.forEach { gid ->
+            val group = groupsById[gid] ?: throw AppFailure(ERR_REFERENCE_MISSING)
+            val members = JSONArray()
+            group.objects("members").forEach { m ->
+                val s = m.getJSONObject("server")
+                val ref = s.getString("subscriptionId") to s.getString("nodeId")
+                allServers.add(ref)
+                members.put(obj("subscriptionId" to ref.first, "nodeId" to ref.second))
+            }
+            reachableGroups.put(obj("groupId" to gid, "members" to members))
+        }
+        val policyServers = JSONArray()
+        allServers.forEach { ref ->
+            val (node, _) = nodesByRef[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
+            policyServers.put(obj(
+                "server" to obj("subscriptionId" to ref.first, "nodeId" to ref.second),
+                "config" to obj("payload" to obj("kind" to "json", "value" to node.getJSONObject("config"))),
+            ))
+        }
+        return obj(
+            "policyVersion" to ROUTING_POLICY_VERSION,
+            "deviceClass" to DEVICE_CLASS,
+            "policyActive" to true,
+            "effectiveRouteModel" to obj("payload" to obj("kind" to "json", "value" to resolved.routeModelV2)),
+            "directPolicyServers" to JSONArray(directServers.map { obj("subscriptionId" to it.first, "nodeId" to it.second) }),
+            "reachableGroups" to reachableGroups,
+            "policyServers" to policyServers,
+        )
+    }
+
+    /**
+     * Evaluates Rust `routingPolicyBudget` (`deviceClass = "android"`) for policy routes in [catalog]
+     * (all routes with `policy`, or filtered by [routeIds]). Throws `policy_budget_exceeded` when
+     * [throwOnExceed] is true and any route exceeds Android's admission limits (e.g. 24 unique servers,
+     * 12 reachable groups, 12 members/group); otherwise returns the structured preview report.
+     */
+    fun evaluateCatalogBudgets(
+        catalog: Catalog,
+        routeIds: Set<String>? = null,
+        throwOnExceed: Boolean = true,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
+        val checked = JSONArray()
+        val oversized = JSONArray()
+        var firstFailureCode: String? = null
+        catalog.routes.forEach { route ->
+            val rid = route.getString("id")
+            if (routeIds != null && rid !in routeIds) return@forEach
+            if (!route.has("policy") || route.isNull("policy")) return@forEach
+            val reply = routingPolicyBudget(buildPolicyBudgetRequest(catalog, route), domain)
+            val admitted = reply.optBoolean("admitted", false)
+            if (!admitted) {
+                val code = reply.string("code").ifEmpty { ERR_BUDGET_EXCEEDED }
+                if (throwOnExceed) throw AppFailure(code)
+                if (firstFailureCode == null) firstFailureCode = code
+                oversized.put(obj("routeId" to rid, "admitted" to false, "code" to code, "counts" to reply.mapObject("counts")).apply {
+                    reply.optJSONObject("rejected")?.let { put("rejected", it) }
+                    reply.optJSONObject("limits")?.let { put("limits", it) }
+                })
+            }
+            checked.put(obj("routeId" to rid, "admitted" to admitted, "counts" to reply.mapObject("counts")))
+        }
+        return obj("admitted" to (oversized.length() == 0), "checkedRoutes" to checked.length(), "routes" to checked).apply {
+            if (oversized.length() > 0) {
+                put("code", firstFailureCode ?: ERR_BUDGET_EXCEEDED)
+                put("oversizedRoutes", oversized)
+            }
+        }
+    }
+
     fun collectTrackedBindings(
         catalog: Catalog,
         existingBindings: List<JSONObject> = catalog.policyBindings,
+        pruneAbsentGroupIds: Set<String> = emptySet(),
         digestOf: (JSONObject) -> Pair<String, String> = { cfg -> nodeIdentityDigest(cfg) to stableNodeIdentityDigest(cfg) },
     ): List<JSONObject> {
         fun keyOf(loc: JSONObject) = when (loc.string("kind")) {
@@ -796,7 +1240,7 @@ object PolicyRouting {
             val (idD, stD) = digestOf(node.getJSONObject("config"))
             return obj("server" to obj("subscriptionId" to ref.first, "nodeId" to ref.second),
                 "identityDigest" to idD, "stableIdentityDigest" to stD).apply {
-                node.string("name").filter { !it.isISOControl() }.take(256).takeIf(String::isNotEmpty)?.let { put("label", it) }
+                truncateUtf8Label(node.string("name")).takeIf(String::isNotEmpty)?.let { put("label", it) }
             }
         }
         catalog.routes.forEach { route ->
@@ -827,8 +1271,15 @@ object PolicyRouting {
                 }
             }
         }
+        // Only preserve absent group-member repair bindings for groups NOT explicitly edited/pruned by the user.
         existing.forEach { (k, prior) ->
-            if (k !in out && prior.getJSONObject("locator").let { it.string("kind") == "groupMember" && it.string("groupId") in groupIds }) out[k] = prior.copy()
+            if (k !in out) {
+                val loc = prior.getJSONObject("locator")
+                val gid = loc.string("groupId")
+                if (loc.string("kind") == "groupMember" && gid in groupIds && gid !in pruneAbsentGroupIds) {
+                    out[k] = prior.copy()
+                }
+            }
         }
         return out.values.toList()
     }
@@ -856,7 +1307,7 @@ object PolicyRouting {
                 }
                 val entry = obj("server" to obj("subscriptionId" to sid, "nodeId" to nid), "hidden" to hidden,
                     "eligibility" to elig, "identityDigest" to idD, "stableIdentityDigest" to stD)
-                node.string("name").filter { !it.isISOControl() }.take(256).takeIf(String::isNotEmpty)?.let { entry.put("label", it) }
+                truncateUtf8Label(node.string("name")).takeIf(String::isNotEmpty)?.let { entry.put("label", it) }
                 if (merge != null && merge.has("matchQuality")) {
                     entry.put("mergeEvidence", obj("matchQuality" to merge.getString("matchQuality"),
                         "ambiguous" to merge.optBoolean("ambiguous"), "unchanged" to merge.optBoolean("unchanged")).apply {
@@ -875,8 +1326,58 @@ object PolicyRouting {
     }
 
     // -----------------------------------------------------------------------
-    // Safe portable export (`exportRoutingProfile`, Plan §3.3)
+    // Unified source eligibility, route provenance & safe portable export (Plan §§3.3, 3.4)
     // -----------------------------------------------------------------------
+
+    /** Unified sharing eligibility used consistently by BOTH v1 and v2 backup and portable export. */
+    fun sourceSharingStatus(source: JSONObject): String {
+        val meta = source.mapObject("metadata")
+        val hasUrl = source.string("url").isNotEmpty()
+        val hiddenFlag = meta.optBoolean("hideURL") ||
+            (source.objects("nodes") + source.objects("hiddenNodes")).any { it.optBoolean("hideURL") }
+        return when {
+            hiddenFlag -> "sharing_disabled"
+            hasUrl && !meta.has("hideURL") -> "sharing_refresh_required"
+            hasUrl && source.string("status") in setOf("needsApproval", "pending") -> "unconfirmed"
+            else -> "eligible"
+        }
+    }
+
+    /** All subscription IDs from which [route] originates (provider subscription + chained duplicate provenance). */
+    fun routeProvenanceIds(route: JSONObject): List<String> =
+        (listOf(route.string("providerSubscriptionId")) + route.strings("derivedFromSubscriptionIds"))
+            .filter(String::isNotEmpty).distinct()
+
+    /** Whether [route] carries restricted provider provenance (`hideURL` or any non-eligible / missing provenance source). */
+    fun isRouteRestricted(catalog: Catalog, route: JSONObject): Boolean {
+        if (route.optBoolean("hideURL")) return true
+        val sourcesById = catalog.sources.associateBy { it.string("id") }
+        return routeProvenanceIds(route).any { sid ->
+            val src = sourcesById[sid]
+            src == null || sourceSharingStatus(src) != "eligible"
+        }
+    }
+
+    /** Recursively strips explicit `null` fields from a Happ routing profile so Rust `ExportProfileInput` accepts absent `Name`/`LastUpdated`. */
+    internal fun sanitizeProfileForExport(profile: JSONObject): JSONObject {
+        fun cleanObj(src: JSONObject): JSONObject = JSONObject().apply {
+            src.keys().forEach { k ->
+                if (src.isNull(k)) return@forEach
+                when (val v = src.get(k)) {
+                    is JSONObject -> put(k, cleanObj(v))
+                    is JSONArray -> put(k, JSONArray().apply {
+                        for (i in 0 until v.length()) {
+                            if (v.isNull(i)) continue
+                            val item = v.get(i)
+                            put(if (item is JSONObject) cleanObj(item) else item)
+                        }
+                    })
+                    else -> put(k, v)
+                }
+            }
+        }
+        return cleanObj(profile)
+    }
 
     fun exportRoutingProfile(
         catalog: Catalog,
@@ -887,12 +1388,11 @@ object PolicyRouting {
         allowManagedSnapshot: Boolean = false,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
     ): JSONObject {
-        val route = catalog.route(routeId); val profile = route.getJSONObject("profile")
-        val provider = route.string("providerSubscriptionId").takeIf(String::isNotEmpty)?.let { sid -> catalog.sources.firstOrNull { it.string("id") == sid } }
-        val hideUrl = provider?.let { it.mapObject("metadata").optBoolean("hideURL") || it.objects("nodes").any { n -> n.optBoolean("hideURL") } } == true
+        val route = catalog.route(routeId)
+        val profile = sanitizeProfileForExport(route.getJSONObject("profile"))
+        val hideUrl = isRouteRestricted(catalog, route)
         val restrictedUrls = catalog.sources.mapNotNull { s ->
-            val r = s.mapObject("metadata").optBoolean("hideURL") || s.objects("nodes").any { it.optBoolean("hideURL") } || (s.has("url") && !s.mapObject("metadata").has("hideURL"))
-            s.string("url").takeIf { r && it.isNotEmpty() }
+            s.string("url").takeIf { it.isNotEmpty() && sourceSharingStatus(s) != "eligible" }
         }.distinct()
         val lists = route.mapObject("lists"); val managedLists = JSONObject()
         profile.objects("ManagedSources").forEach { src ->
@@ -905,13 +1405,17 @@ object PolicyRouting {
             if (managedLists.length() > 0) put("managedLists", managedLists)
             if (restrictedUrls.isNotEmpty()) put("restrictedUrls", JSONArray(restrictedUrls))
         }
-        if (mode == "preview") return requirePolicyVersionMarker(domain("exportRoutingProfile", payload("preview")))
-        val preview = requirePolicyVersionMarker(domain("exportRoutingProfile", payload("preview")))
+        fun callExport(reqMode: String): JSONObject = try {
+            requirePolicyVersionMarker(domain("exportRoutingProfile", payload(reqMode)))
+        } catch (e: AppFailure) {
+            throw if (e.code == "invalid_input") AppFailure(ERR_EXPORT_NOT_REPRESENTABLE, e) else e
+        }
+        if (mode == "preview") return callExport("preview")
+        val preview = callExport("preview")
         if (!preview.optBoolean("representable") || preview.string("status") == "notRepresentable") {
             throw AppFailure(preview.string("refusalCode").ifEmpty { ERR_EXPORT_NOT_REPRESENTABLE })
         }
-        return try { requirePolicyVersionMarker(domain("exportRoutingProfile", payload("export"))) }
-        catch (e: AppFailure) { throw if (e.code == "invalid_input") AppFailure(ERR_EXPORT_NOT_REPRESENTABLE, e) else e }
+        return callExport("export")
     }
 
     // -----------------------------------------------------------------------
@@ -929,6 +1433,7 @@ object PolicyRouting {
 
     fun buildBackupV2Export(catalog: Catalog): BackupV2Prepared {
         val excludedUi = mutableListOf<JSONObject>(); val excludedSubs = mutableSetOf<String>(); val subscriptions = JSONArray()
+        val allSourceIds = catalog.sources.mapTo(HashSet()) { it.getString("id") }
         fun pickNode(node: JSONObject) = obj("id" to node.getString("id"), "name" to node.string("name"),
             "format" to node.getString("format"), "config" to node.getJSONObject("config").copy()).apply {
             stringMap(node.optJSONObject("groupOverrides"))?.let { put("groupOverrides", it) }
@@ -938,14 +1443,9 @@ object PolicyRouting {
             if (node.optBoolean("hideURL")) put("hideURL", true)
         }
         catalog.sources.forEach { source ->
-            val sid = source.getString("id"); val meta = source.mapObject("metadata"); val hasUrl = source.string("url").isNotEmpty()
-            val hiddenFlag = meta.optBoolean("hideURL") || (source.objects("nodes") + source.objects("hiddenNodes")).any { it.optBoolean("hideURL") }
-            val sharingStatus = when {
-                hiddenFlag -> "sharing_disabled"
-                hasUrl && !meta.has("hideURL") -> "sharing_refresh_required"
-                hasUrl && source.string("status") in setOf("needsApproval", "pending") -> "unconfirmed"
-                else -> "eligible"
-            }
+            val sid = source.getString("id")
+            val sharingStatus = sourceSharingStatus(source)
+            val hiddenFlag = sharingStatus == "sharing_disabled"
             if (sharingStatus != "eligible") { excludedSubs.add(sid); excludedUi.add(obj("name" to source.string("name"), "reason" to sharingStatus)) }
             subscriptions.put(obj("id" to sid, "name" to source.string("name"),
                 "nodes" to JSONArray(source.objects("nodes").map(::pickNode)),
@@ -962,15 +1462,21 @@ object PolicyRouting {
         val routes = JSONArray(); var eligibleRoutes = 0
         catalog.routes.forEach { route ->
             val psub = route.string("providerSubscriptionId")
+            val rawDerived = route.strings("derivedFromSubscriptionIds").filter(String::isNotEmpty).distinct()
+            val presentDerived = rawDerived.filter { it in allSourceIds }
+            val routeHideUrl = route.optBoolean("hideURL") || rawDerived.any { it !in allSourceIds }
             routes.put(obj("id" to route.getString("id"), "profile" to route.getJSONObject("profile").copy(),
                 "enabled" to route.optBoolean("enabled", true), "edited" to route.optBoolean("edited", false)).apply {
                 if (psub.isNotEmpty()) {
                     put("providerSubscriptionId", psub)
                     put("providerProfile", (route.optJSONObject("original") ?: route.getJSONObject("profile")).copy())
                 }
+                if (presentDerived.isNotEmpty()) put("derivedFromSubscriptionIds", JSONArray(presentDerived))
+                if (routeHideUrl) put("hideURL", true)
                 route.optJSONObject("policy")?.let { put("policy", it.copy()) }
             })
-            if (psub.isEmpty() || psub !in excludedSubs) eligibleRoutes++
+            val excludedByProvenance = routeHideUrl || (psub.isNotEmpty() && psub in excludedSubs) || presentDerived.any { it in excludedSubs }
+            if (!excludedByProvenance) eligibleRoutes++
         }
         val assignments = JSONObject().apply { catalog.assignments.keys().forEach { k -> put(k, catalog.assignments.getString(k)) } }
         val doc = obj("version" to BACKUP_VERSION_V2, "subscriptions" to subscriptions, "routes" to routes,
@@ -1007,6 +1513,7 @@ object PolicyRouting {
         domain: (String, JSONObject) -> JSONObject = Native::domain,
         invoke: (String, JSONObject) -> JSONObject = ::invokeLibXray,
     ): JSONObject {
+        // Unified source & provenance eligibility evaluated identically before choosing v1 vs v2.
         if (!catalog.needsBackupV2()) {
             val (rawDoc, excluded) = catalog.backup()
             val normalizedV1 = invoke("validateCatalogBackup", obj("catalog" to rawDoc)).optJSONObject("catalog") ?: throw AppFailure("invalid_backup")
@@ -1079,10 +1586,68 @@ object PolicyRouting {
         return PolicyHealthSummary(pending, unavailable, blocked, empty)
     }
 
+    /** Per-locator map of unresolved policy repair states so swapping one lost target for another is always detected. */
+    internal fun policyIssueLocators(catalog: Catalog): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        catalog.policyBindings.forEach { b ->
+            val p = b.optJSONObject("pending") ?: return@forEach
+            val loc = Catalog.canonical(b.getJSONObject("locator"))
+            out["pending:$loc"] = p.string("candidateIdentityDigest") + ":" + p.string("reason")
+        }
+        catalog.routes.forEach { r ->
+            val rid = r.string("id")
+            r.optJSONObject("policy")?.objects("rules")?.forEach { rule ->
+                val t = rule.optJSONObject("target") ?: return@forEach
+                if (t.string("kind") == "unavailable") {
+                    val key = when (rule.string("kind")) {
+                        "custom" -> "rule:$rid:c:${rule.string("id")}"
+                        "managed" -> "rule:$rid:m:${rule.string("sourceId")}"
+                        else -> "rule:$rid:${Catalog.canonical(rule)}"
+                    }
+                    out[key] = t.string("reason")
+                }
+            }
+        }
+        catalog.policyGroups.forEach { g ->
+            val gid = g.string("id")
+            if (g.objects("members").isEmpty()) out["groupEmpty:$gid"] = g.string("blockedReason", "empty")
+            if (g.string("blockedReason").isNotEmpty() || (g.string("strategy") == "select" && g.string("selectedMemberId").isEmpty())) {
+                out["groupBlocked:$gid"] = g.string("blockedReason", "blocked")
+            }
+        }
+        return out
+    }
+
+    /** True when [after] has any new or changed per-locator policy loss/pending/blocked state compared to [before]. */
     fun hasNewPolicyLosses(before: Catalog, after: Catalog): Boolean {
-        val b = summarizePolicyHealth(before); val a = summarizePolicyHealth(after)
-        return a.pendingIdentityChanges > b.pendingIdentityChanges || a.unavailableRules > b.unavailableRules ||
-            a.blockedGroups > b.blockedGroups || a.emptyGroups > b.emptyGroups
+        val b = policyIssueLocators(before); val a = policyIssueLocators(after)
+        return a.any { (k, v) -> b[k] != v }
+    }
+
+    /**
+     * State-based live-tunnel preservation rule for refreshes (Finding 7):
+     * - If the running tunnel is ALREADY preserved on the previous config ([alreadyUsingPreviousConfig]),
+     *   keep it intact across subsequent refreshes until ALL relevant running dependencies are healthy
+     *   (non-empty selection, zero unresolved policy issues, and no compile-blocking per-app targets).
+     * - Otherwise, preserve the running tunnel if the refresh introduced any new/changed per-locator
+     *   policy loss OR blocked per-app compilation on a non-empty selection.
+     */
+    fun shouldPreserveLiveTunnelOnRefresh(
+        wasRunning: Boolean,
+        refresh: Boolean,
+        alreadyUsingPreviousConfig: Boolean,
+        before: Catalog,
+        candidate: Catalog,
+        compileBlocked: () -> Boolean,
+    ): Boolean {
+        if (!wasRunning || !refresh) return false
+        val unresolvedPolicy = summarizePolicyHealth(candidate).hasIssues
+        if (alreadyUsingPreviousConfig) {
+            if (candidate.selected.isEmpty() || unresolvedPolicy) return true
+            return compileBlocked()
+        }
+        if (hasNewPolicyLosses(before, candidate)) return true
+        return candidate.selected.isNotEmpty() && compileBlocked()
     }
 
     data class LiveSessionDivergence(
@@ -1114,10 +1679,27 @@ object PolicyRouting {
         }
     }
 
-    fun recoverJournal(saved: JSONObject): Pair<Catalog, Boolean> {
+    /** Separate sibling staging envelope holding ONLY the candidate catalog + transaction metadata (full 12 MiB capacity). */
+    fun stagedPendingEnvelope(
+        pending: JSONObject,
+        kind: TransactionKind = TransactionKind.MUTATION,
+        baseRevision: Long = 0L,
+        targetRevision: Long = 0L,
+        liveTunnel: Boolean = false,
+        sourceId: String? = null,
+    ): JSONObject = obj(
+        "journalVersion" to 1,
+        "pending" to pending,
+        "transaction" to obj("kind" to kind.wire, "baseRevision" to baseRevision,
+            "targetRevision" to targetRevision, "liveTunnel" to liveTunnel, "startedAt" to now()).apply {
+            if (!sourceId.isNullOrEmpty()) put("sourceId", sourceId)
+        },
+    )
+
+    fun recoverJournal(saved: JSONObject, hasSeparatePending: Boolean = false): Pair<Catalog, Boolean> {
         if (saved.optInt("journalVersion") != 1) throw AppFailure("storage_corrupt")
         val committed = saved.optJSONObject("committed") ?: throw AppFailure("storage_corrupt")
-        return Catalog(committed) to (saved.has("pending") || saved.has("transaction"))
+        return Catalog(committed) to (hasSeparatePending || saved.has("pending") || saved.has("transaction"))
     }
 
     data class TransactionResult(
@@ -1134,36 +1716,49 @@ object PolicyRouting {
         expectedRevision: Long? = null,
         sourceId: String? = null,
         liveTunnel: Boolean = false,
+        alreadyUsingPreviousConfig: Boolean = false,
         runtimeChanged: Boolean = false,
         preserveLiveTunnel: Boolean = false,
         perAppLeft: List<String> = emptyList(),
         perAppChained: List<String> = emptyList(),
         validateCandidate: (Catalog) -> Unit = { it.validate() },
         saveJournal: (JSONObject) -> Unit,
+        stagePending: ((JSONObject) -> Unit)? = null,
+        clearPending: (() -> Unit)? = null,
         applyRuntime: (Catalog) -> Unit = {},
         rollbackRuntime: (Catalog) -> Unit = {},
     ): TransactionResult {
         if (expectedRevision != null && before.revision != expectedRevision) throw AppFailure(ERR_REVISION_CONFLICT)
         if (candidate.isV2) candidate.data.put("revision", maxOf(before.revision + 1L, candidate.revision))
         validateCandidate(candidate)
+        val isRefresh = kind == TransactionKind.MANUAL_REFRESH || kind == TransactionKind.SCHEDULED_REFRESH
         val shouldPreserve = liveTunnel && (preserveLiveTunnel ||
-            ((kind == TransactionKind.MANUAL_REFRESH || kind == TransactionKind.SCHEDULED_REFRESH) &&
-                (hasNewPolicyLosses(before, candidate) || perAppLeft.isNotEmpty() || perAppChained.isNotEmpty())))
+            shouldPreserveLiveTunnelOnRefresh(liveTunnel, isRefresh, alreadyUsingPreviousConfig, before, candidate) {
+                perAppLeft.isNotEmpty() || perAppChained.isNotEmpty()
+            })
         val applyRuntimeNow = runtimeChanged && !shouldPreserve
         val needsStage = applyRuntimeNow || kind != TransactionKind.MUTATION || candidate.isV2 || before.isV2
         var staged = false; var runtimeStarted = false
         try {
             if (needsStage) {
-                saveJournal(journalEnvelope(before.data, candidate.data, kind, before.revision, candidate.revision, liveTunnel, sourceId))
+                if (stagePending != null) {
+                    stagePending(stagedPendingEnvelope(candidate.data, kind, before.revision, candidate.revision, liveTunnel, sourceId))
+                } else {
+                    saveJournal(journalEnvelope(before.data, candidate.data, kind, before.revision, candidate.revision, liveTunnel, sourceId))
+                }
                 staged = true
             }
             if (applyRuntimeNow) { applyRuntime(candidate); runtimeStarted = true }
             saveJournal(journalEnvelope(candidate.data))
+            if (staged) clearPending?.invoke()
             val divergence = if (shouldPreserve) LiveSessionDivergence(before.revision, candidate.revision, summarizePolicyHealth(candidate), perAppLeft, perAppChained) else null
             return TransactionResult(candidate, applyRuntimeNow, shouldPreserve, divergence)
         } catch (error: Exception) {
             if (runtimeStarted) runCatching { rollbackRuntime(before) }
-            if (staged) runCatching { saveJournal(journalEnvelope(before.data)) }
+            if (staged) {
+                if (clearPending != null) runCatching { clearPending() }
+                else runCatching { saveJournal(journalEnvelope(before.data)) }
+            }
             throw error
         }
     }

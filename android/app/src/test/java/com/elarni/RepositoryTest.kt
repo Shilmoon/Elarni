@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -571,5 +572,133 @@ class RepositoryTest {
         assertFalse(Repository.shouldRecordRefreshFailure(AppFailure(PolicyRouting.ERR_RUNTIME_UNSUPPORTED), PolicyRouting.ERR_RUNTIME_UNSUPPORTED))
         assertFalse(Repository.shouldRecordRefreshFailure(AppFailure("fetch_cancelled"), "fetch_cancelled"))
         assertTrue(Repository.shouldRecordRefreshFailure(AppFailure("fetch_failed"), "fetch_failed"))
+    }
+
+    @Test fun subsequentRefreshPreservesDivergedLiveTunnelUntilAllDependenciesAreHealthy() {
+        fun policyWith(c1Kind: String, c2Kind: String) = obj("version" to 1, "rules" to JSONArray(listOf(
+            obj("kind" to "builtin", "action" to "block"),
+            obj("kind" to "custom", "id" to "c1", "domains" to JSONArray(listOf("a.example")),
+                "target" to if (c1Kind == "server") obj("kind" to "server", "server" to obj("subscriptionId" to "s1", "nodeId" to "n1"))
+                else obj("kind" to "unavailable", "reason" to "missing")),
+            obj("kind" to "custom", "id" to "c2", "domains" to JSONArray(listOf("b.example")),
+                "target" to if (c2Kind == "server") obj("kind" to "server", "server" to obj("subscriptionId" to "s1", "nodeId" to "n2"))
+                else obj("kind" to "unavailable", "reason" to "missing")),
+            obj("kind" to "builtin", "action" to "proxy"),
+            obj("kind" to "builtin", "action" to "direct"),
+        )))
+        fun catOf(rev: Long, c1: String, c2: String, selected: String? = "n1") = Catalog(obj(
+            "version" to 2, "revision" to rev,
+            "profiles" to JSONArray(listOf(obj("id" to "r1", "policy" to policyWith(c1, c2)))),
+        ).apply { if (selected != null) put("selectedNodeId", selected) })
+
+        val healthy = catOf(1L, "server", "server")
+        val lostA = catOf(2L, "unavailable", "server")
+        val lostAAgain = catOf(3L, "unavailable", "server")
+        val swappedLostB = catOf(4L, "server", "unavailable")
+        val lostANoSelection = catOf(5L, "unavailable", "server", selected = null)
+        val recovered = catOf(6L, "server", "server")
+
+        // Refresh 1: loses target A -> preserves live tunnel (usingPreviousConfig becomes true).
+        assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = false, healthy, lostA) { false })
+
+        // Refresh 2a: target A STILL lost (1 -> 1, zero count delta!) -> MUST stay preserved!
+        assertTrue("Subsequent refresh with unchanged missing target must keep live tunnel intact",
+            PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, lostAAgain) { false })
+        assertTrue(Repository.keepsTunnelOnRefresh(true, true, hasSelection = true, policyLosses = false,
+            alreadyUsingPreviousConfig = true, unresolvedPolicy = true) { false })
+
+        // Refresh 2b: recovers target A while losing target B (1 -> 1 swapped!) -> detected BOTH as new loss AND via state!
+        assertTrue("Swapping lost target A for lost target B must be detected as a new loss",
+            PolicyRouting.hasNewPolicyLosses(lostA, swappedLostB))
+        assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = false, lostA, swappedLostB) { false })
+        assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, swappedLostB) { false })
+
+        // Refresh 2c: selection becomes empty while already diverged -> MUST NOT tear down live tunnel!
+        assertTrue("Empty selection while already preserved must not tear down live tunnel",
+            PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, lostANoSelection) { false })
+        assertTrue(Repository.keepsTunnelOnRefresh(true, true, hasSelection = false, policyLosses = false,
+            alreadyUsingPreviousConfig = true, unresolvedPolicy = false) { false })
+
+        // Refresh 3: selection non-empty, all targets healthy, compile unblocked -> cleanly exits preservation!
+        assertFalse("Healthy refresh exits preservation so tunnel can reconcile",
+            PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, recovered) { false })
+        // Still preserved if per-app compilation remains blocked even after policy recovers.
+        assertTrue(PolicyRouting.shouldPreserveLiveTunnelOnRefresh(true, true, alreadyUsingPreviousConfig = true, lostA, recovered) { true })
+    }
+
+    @Test fun productionRepositorySiblingStagingHandlesFull7MiBCatalogCrashRecoveryAndRollback() {
+        val capBytes = 12 * 1024 * 1024 // EncryptedStore.MAX_BYTES
+        var committedBytes: ByteArray? = null
+        var pendingBytes: ByteArray? = null
+        fun enforceCap(data: JSONObject): ByteArray {
+            val raw = data.toString().toByteArray(Charsets.UTF_8)
+            if (raw.size > capBytes) throw AppFailure("input_too_large")
+            return raw
+        }
+        val saveCommitted: (JSONObject) -> Unit = { committedBytes = enforceCap(it) }
+        val savePending: (JSONObject) -> Unit = { pendingBytes = enforceCap(it) }
+        val loadCommitted: () -> JSONObject? = { committedBytes?.let { JSONObject(String(it, Charsets.UTF_8)) } }
+        val hasPending: () -> Boolean = { pendingBytes != null }
+        val clearPending: () -> Unit = { pendingBytes = null }
+
+        // Build 7 MiB committed catalog + 7 MiB candidate catalog (combined ~14 MiB > 12 MiB cap!).
+        val payload7MiB = "x".repeat(7 * 1024 * 1024)
+        val committedCat = Catalog(obj("version" to 2, "revision" to 10L, "installationID" to "a".repeat(64),
+            "subscriptions" to JSONArray(), "profiles" to JSONArray(), "assignments" to JSONObject(),
+            "largeMarker" to payload7MiB))
+        val candidateCat = Catalog(obj("version" to 2, "revision" to 11L, "installationID" to "a".repeat(64),
+            "subscriptions" to JSONArray(), "profiles" to JSONArray(), "assignments" to JSONObject(),
+            "largeMarker" to payload7MiB.replaceFirst('x', 'y')))
+
+        // Persist initial 7 MiB committed catalog.
+        Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat)
+        assertNotNull(committedBytes)
+        assertNull(pendingBytes)
+        val committedSize = committedBytes!!.size
+        assertTrue(committedSize in (7 * 1024 * 1024)..capBytes)
+
+        // Stage 7 MiB candidate into sibling pending file — succeeds under 12 MiB cap & leaves committed untouched!
+        Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat, candidateCat,
+            kind = PolicyRouting.TransactionKind.MANUAL_REFRESH, liveTunnel = true, sourceId = "sub-1")
+        assertNotNull(pendingBytes)
+        val pendingSize = pendingBytes!!.size
+        assertTrue("Sibling pending fits under 12 MiB cap", pendingSize in (7 * 1024 * 1024)..capBytes)
+        assertTrue("Combined single-file envelope would have exceeded 12 MiB cap",
+            committedSize + pendingSize > capBytes)
+        assertEquals(10L, loadCommitted()!!.getJSONObject("committed").getLong("revision"))
+
+        // Crash recovery via production Repository.openCatalogFromStore recovers committed rev 10 & clears sibling pending!
+        val (recovered, hadInlinePending) = Repository.openCatalogFromStore(loadCommitted, hasPending, clearPending)!!
+        assertEquals(10L, recovered.revision)
+        assertFalse(hadInlinePending)
+        assertFalse("Crash recovery clears stale sibling pending file", hasPending())
+
+        // Rollback on runtime failure via production Repository.commitStagedTransaction clears pending & rolls back runtime!
+        var rolledBack = false
+        assertEquals("start_failed", assertThrows(AppFailure::class.java) {
+            Repository.commitStagedTransaction(
+                stageJournal = true, runtimeChanged = true,
+                stage = { Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat, candidateCat) },
+                applyRuntime = { throw AppFailure("start_failed") },
+                commit = { error("must not commit after runtime failure") },
+                rollbackRuntime = { rolledBack = true },
+                clearPending = clearPending,
+            )
+        }.code)
+        assertTrue(rolledBack)
+        assertFalse("Rollback clears sibling pending file", hasPending())
+        assertEquals(10L, loadCommitted()!!.getJSONObject("committed").getLong("revision"))
+
+        // Successful production commit atomically updates committed to rev 11 & clears sibling pending!
+        Repository.commitStagedTransaction(
+            stageJournal = true, runtimeChanged = true,
+            stage = { Repository.persistCatalog(saveCommitted, savePending, clearPending, committedCat, candidateCat) },
+            applyRuntime = { assertTrue(hasPending()) },
+            commit = { Repository.persistCatalog(saveCommitted, savePending, clearPending, candidateCat) },
+            rollbackRuntime = { error("must not roll back on success") },
+            clearPending = clearPending,
+        )
+        assertFalse(hasPending())
+        assertEquals(11L, loadCommitted()!!.getJSONObject("committed").getLong("revision"))
     }
 }

@@ -554,7 +554,18 @@ class CatalogTest {
         val mockDomain: (String, JSONObject) -> JSONObject = { op, payload ->
             when (op) {
                 "decodeRouting" -> obj("import" to obj("action" to "add", "profile" to JSONObject(payload.getString("content"))))
-                "mergeManagedRouting" -> obj("routeModel" to obj("rules" to JSONArray()))
+                "mergeManagedRouting" -> {
+                    val profile = payload.getJSONObject("profile"); val lists = payload.mapObject("lists")
+                    val rules = JSONArray()
+                    profile.objects("ManagedSources").forEach { src ->
+                        val domains = lists.optJSONArray(src.string("id"))
+                        if (src.string("destination") != "dns" && domains != null && domains.length() > 0) {
+                            rules.put(obj("action" to src.string("destination"), "domains" to domains))
+                        }
+                    }
+                    obj("routeModel" to obj("rules" to rules))
+                }
+                "routingPolicyBudget" -> obj("policyVersion" to 1, "deviceClass" to "android", "policyActive" to true, "admitted" to true, "counts" to JSONObject())
                 else -> error("unexpected $op")
             }
         }
@@ -600,7 +611,7 @@ class CatalogTest {
             obj("kind" to "builtin", "action" to "proxy"),
             obj("kind" to "builtin", "action" to "direct"),
         )))
-        cat.updateRoutingPolicy(rid, policy)
+        cat.updateRoutingPolicy(rid, policy, domain = mockDomain)
         val importedId = cat.importRouting(obj("Name" to "Work", "RouteOrder" to "block-proxy-direct").toString(), domain = mockDomain)!!
         assertNotEquals("Same-name import must not overwrite route with local policy", rid, importedId)
         assertEquals("Work 2", cat.route(importedId).getString("name"))
