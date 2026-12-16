@@ -1202,8 +1202,12 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 	}
 	// Its probes leave by the servers' outbounds, whose sockets are bound to the physical network as
 	// the tunnel's are. It stops with the core. A provider's reserve policy that finds no server
-	// that works fails the start, as a core that does not start does.
-	if !startFailover(request.Failover) {
+	// that works fails the start, as a core that does not start does; closing the broker pipe
+	// cancels the wait immediately so deferred Xray stop and DNS guard cleanup still run.
+	if ok, cancelled := startFailoverUntil(context.Background(), closed, request.Failover); !ok {
+		if cancelled {
+			return 1, false, true
+		}
 		return fail("core", nil)
 	}
 	if writeFrame(pipe, map[string]any{"ready": true, "adapter": iface.Alias()}) != nil {

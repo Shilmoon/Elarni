@@ -692,21 +692,51 @@ func failoverStartBound(timings failoverTimings) time.Duration {
 // works, or when none qualified within the budget: the start is never reported as working before
 // a server qualified. Without a policy it reports true at once.
 func FailoverStartWorks() bool {
-	status, running := AwaitFailoverVerdict(failoverVerdictBudget)
-	return !running || !status.Pending && !status.Exhausted
+	return FailoverStartWorksContext(context.Background())
+}
+
+// FailoverStartWorksContext is FailoverStartWorks bounded by ctx; cancelling ctx returns false
+// promptly so callers can shut down cleanly during a pending start verdict.
+func FailoverStartWorksContext(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	status, running := AwaitFailoverVerdictContext(ctx, failoverVerdictBudget)
+	if ctx.Err() != nil {
+		return false
+	}
+	return !running || (!status.Pending && !status.Exhausted)
 }
 
 // AwaitFailoverVerdict waits, at most budget, for the first verdict of a reserve policy's start:
 // the status then, still pending when the budget ran out, and running false without a selector.
 // A selector without a policy has its verdict at once.
 func AwaitFailoverVerdict(budget time.Duration) (FailoverStatus, bool) {
+	return AwaitFailoverVerdictContext(context.Background(), budget)
+}
+
+// AwaitFailoverVerdictContext is AwaitFailoverVerdict bounded by ctx.
+func AwaitFailoverVerdictContext(ctx context.Context, budget time.Duration) (FailoverStatus, bool) {
 	deadline := time.Now().Add(budget)
+	timer := time.NewTimer(20 * time.Millisecond)
+	defer timer.Stop()
 	for {
 		status, running := ReadFailover()
-		if !running || !status.Pending || !time.Now().Before(deadline) {
+		if !running || !status.Pending || ctx.Err() != nil || !time.Now().Before(deadline) {
 			return status, running
 		}
-		time.Sleep(20 * time.Millisecond)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ReadFailover()
+		case <-timer.C:
+		}
 	}
 }
 
@@ -1201,12 +1231,7 @@ func (f *failover) round(ctx context.Context, reason string, doubted time.Time) 
 		f.reap(f.since)
 		// After the reap: what a lookup left on the failed server is closed before it is made again,
 		// and it must not wait for a query that the core's DNS client sent through that server.
-		appdns.AskAnew()
-		f.mu.Lock()
-		f.movedAt, f.doubted = time.Now(), false
-		close(f.turn)
-		f.turn = make(chan struct{})
-		f.mu.Unlock()
+		f.notifyMove()
 		return
 	}
 	if !f.settled() {
@@ -1891,8 +1916,8 @@ func (f *failover) cameBack(back failoverBack) {
 	if !f.settled() {
 		return
 	}
-	defer f.path.Unlock()
 	if back.generation != f.generation.Load() || back.epoch != f.epoch || !f.policy || !f.members[f.active].reserve || f.exhausted {
+		f.path.Unlock()
 		return
 	}
 	failed := func() {
@@ -1905,14 +1930,17 @@ func (f *failover) cameBack(back failoverBack) {
 	switch {
 	case !back.passed || back.transferred && back.verdict != nodep.TransferOK:
 		failed()
+		f.path.Unlock()
 		return
 	case !back.transferred:
 		f.backFirst, f.backAt = back.candidate, now.Add(f.timings.confirm)
+		f.path.Unlock()
 		return
 	}
 	member, left := f.members[back.candidate], f.members[f.active]
 	if _, err := f.routes.Select(f.spec.Balancer, member.tag, member.set); err != nil {
 		failed()
+		f.path.Unlock()
 		return
 	}
 	log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
@@ -1925,4 +1953,16 @@ func (f *failover) cameBack(back failoverBack) {
 	f.stalls, f.due, f.suspected, f.doubts = 0, false, false, 0
 	f.backFirst, f.backLeft = -1, now
 	f.publish()
+	f.path.Unlock()
+	// Existing reserve flows stay open, while pending/failed DNS lookups retry through the returned server.
+	f.notifyMove()
+}
+
+func (f *failover) notifyMove() {
+	appdns.AskAnew()
+	f.mu.Lock()
+	f.movedAt, f.doubted = time.Now(), false
+	close(f.turn)
+	f.turn = make(chan struct{})
+	f.mu.Unlock()
 }

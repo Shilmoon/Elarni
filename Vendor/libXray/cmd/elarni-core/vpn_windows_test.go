@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -901,5 +902,67 @@ func TestPolicyStartWaitHoldsTheVerdict(t *testing.T) {
 	if vpnPolicyStartWait < 30*time.Second+xray.FailoverVerdictBudget()+5*time.Second ||
 		vpnStartWriteWait+vpnPolicyStartWait >= 120*time.Second {
 		t.Fatalf("start wait %s, verdict budget %s", vpnPolicyStartWait, xray.FailoverVerdictBudget())
+	}
+}
+
+// Closing the broker pipe while a Windows VPN child waits on reserve qualification cancels
+// startFailoverUntil promptly and lets childGuard release the DNS guard when kill switch is off.
+func TestClosingPipeCancelsPendingFailoverAndReleasesDNSGuard(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	go func() {
+		for {
+			conn, err := silent.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+		}
+	}()
+	host, port, err := net.SplitHostPort(silent.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := fmt.Sprintf(
+		`{"log":{"loglevel":"warning"},"outbounds":[{"tag":"a","protocol":"socks","settings":{"servers":[{"address":%q,"port":%s}]}},`+
+			`{"tag":"r","protocol":"socks","settings":{"servers":[{"address":%q,"port":%s}]}}],`+
+			`"routing":{"balancers":[{"tag":"elarni-failover","selector":["elarni-exact:a"]}],`+
+			`"rules":[{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}]}}`,
+		host, port, host, port,
+	)
+	if err := xray.RunXrayFromJSON(config); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = xray.StopXray() }()
+
+	spec := &xray.FailoverSpec{
+		Balancer:  "elarni-failover",
+		Members:   []string{"a", "r"},
+		Reserve:   []string{"r"},
+		Targets:   []xray.FailoverTarget{{URL: "https://127.0.0.1:" + port + "/204", ExpectedStatus: 204}},
+		Transfers: []xray.FailoverTarget{{URL: "https://127.0.0.1:" + port + "/big"}},
+	}
+	closed := make(chan struct{})
+	time.AfterFunc(40*time.Millisecond, func() { close(closed) })
+	began := time.Now()
+	ok, cancelled := startFailoverUntil(context.Background(), closed, spec)
+	if ok || !cancelled {
+		t.Fatalf("startFailoverUntil returned ok=%v cancelled=%v, want false/true", ok, cancelled)
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Fatalf("startFailoverUntil waited %v after pipe closure", took)
+	}
+	if _, running := xray.ReadFailover(); running {
+		t.Fatal("selector still running after cancelled startup")
+	}
+	released := 0
+	guard := childGuard{installed: true, release: func() error { released++; return nil }}
+	guard.ended(1, false)
+	guard.settle()
+	if released != 1 || guard.installed {
+		t.Fatalf("DNS guard not released on cancelled start with kill switch off: released=%d installed=%v", released, guard.installed)
 	}
 }

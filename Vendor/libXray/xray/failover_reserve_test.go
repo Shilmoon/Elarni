@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,6 +15,11 @@ import (
 	"testing"
 	"time"
 
+	appdns "github.com/xtls/xray-core/app/dns"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/core"
+	featuredns "github.com/xtls/xray-core/features/dns"
+	proxydns "github.com/xtls/xray-core/proxy/dns"
 	"github.com/xtls/xray-core/transport/internet"
 )
 
@@ -601,6 +607,67 @@ func TestReserveReloadRestoresAMissingServer(t *testing.T) {
 	if err := ReloadRouting(reopen("a")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Cancelling the context during a reserve policy's pending qualification returns false promptly
+// instead of blocking for the full verdict budget.
+func TestFailoverStartWorksContextCancelsPendingQualificationPromptly(t *testing.T) {
+	c := newReserveCore(t)
+	c.quiet("a", "b", "r", "s")
+	timings := reserveTimings()
+	timings.probe = 5 * time.Second
+	if err := startFailover(reserveSpec(), timings); err != nil {
+		t.Fatal(err)
+	}
+	defer StopFailover()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(40*time.Millisecond, cancel)
+	began := time.Now()
+	if FailoverStartWorksContext(ctx) {
+		t.Fatal("cancelled pending qualification reported success")
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Fatalf("cancelled pending qualification waited %v", took)
+	}
+}
+
+// Returning from a reserve to a recovered ordinary server wakes failed DNS lookups and clears
+// cached in-flight DNS queries, matching ordinary failover without reaping existing reserve flows.
+func TestReserveReturnNotifiesFailedDNSLookup(t *testing.T) {
+	c := newReserveCore(t)
+	c.quiet("a", "b")
+	timings := reserveTimings()
+	timings.returns = []time.Duration{40 * time.Millisecond}
+	timings.confirm = 40 * time.Millisecond
+	timings.lookupWait, timings.lookupHold = time.Second, 10*time.Second
+	status := c.start(timings)
+	if status.Active != "r" {
+		t.Fatalf("did not start on reserve: %+v", status)
+	}
+	queries := &lostQueries{ids: map[uint16]bool{}}
+	names := appdns.NewClassicNameServer(xnet.UDPDestination(xnet.ParseAddress("192.0.2.53"), 53), queries, true, false, 0, nil)
+	defer names.Close()
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), core.XrayKey(1), coreServer))
+	defer cancel()
+	lookup := func() { go names.QueryIP(ctx, "return.test", featuredns.IPOption{IPv4Enable: true}) }
+	lookup()
+	queries.wait(t, 1, "the lookup before returning from reserve")
+	asked := time.Now()
+	retried := make(chan bool, 1)
+	go func() { retried <- proxydns.RetryFailedLookup(asked) }()
+	// Let a enters return checks and bring traffic back from reserve r to ordinary server a.
+	c.a.silent.Store(false)
+	waitFailover(t, "return from reserve", func(s FailoverStatus) bool { return s.Active == "a" && s.Switches >= 1 })
+	select {
+	case ok := <-retried:
+		if !ok {
+			t.Fatal("a failed lookup started before returning from reserve was not retried")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RetryFailedLookup timed out waiting for return from reserve")
+	}
+	lookup()
+	queries.wait(t, 2, "the lookup made again after returning from reserve")
 }
 
 // reconfigured is the configuration the core started with, with the outbounds of servers tags

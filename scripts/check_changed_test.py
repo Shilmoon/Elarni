@@ -221,6 +221,8 @@ class CheckChangedSelection(unittest.TestCase):
             'Vendor/libXray/share/testdata/client_input_cases.json',
             'Vendor/libXray/share/provider_policy_lists.json',
             'Vendor/libXray/share/testdata/provider_policy_cases.json',
+            'Vendor/libXray/share/testdata/xdns_cases.json',
+            'Vendor/libXray/share/testdata/xdns_capacity_cases.json',
         ):
             with self.subTest(path=path):
                 self.write(path)

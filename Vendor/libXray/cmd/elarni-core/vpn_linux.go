@@ -1155,8 +1155,10 @@ func linuxWorker(ctx context.Context, input io.Reader, output io.Writer) (code i
 			subscriptions: linuxPathSubscriptions(func() { routeChanges.Add(1) }), suspended: linuxSuspended}, defaultPathTiming, internet.SocketPathChanged)
 	}, func() bool {
 		// Its probes leave by the servers' outbounds, whose sockets carry the mark as the tunnel's
-		// do. A provider's reserve policy that finds no server that works fails the start.
-		return startFailover(command.Request.Failover)
+		// do. A provider's reserve policy that finds no server that works fails the start, and
+		// cancelling the worker context or closing the control pipe aborts qualification promptly.
+		ok, _ := startFailoverUntil(ctx, closed, command.Request.Failover)
+		return ok
 	})
 	defer stopPath()
 	if !working {

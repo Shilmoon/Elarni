@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:elarni/desktop_catalog.dart';
+import 'package:elarni/desktop_proxy.dart';
+import 'package:elarni/domain_ffi.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_rules_editor.dart';
@@ -417,5 +420,70 @@ void main() {
     ]);
     expect(calls.first.containsKey('limit'), isFalse);
     expect(calls.last['offset'], 2);
+  });
+
+  test('DesktopProxy preserves response_too_large on routingDraft so large diffs paginate', () async {
+    expect(
+      domainFailureCode('routingDraft', const ElarniDomainFailure(4, 'too large')),
+      'response_too_large',
+    );
+    expect(
+      domainFailureCode('routingDraft', const ElarniDomainFailure(2, 'bad')),
+      'native_unavailable',
+    );
+    final calls = <Map<String, Object?>>[];
+    final proxy = DesktopProxy(
+      corePath: 'unused-core',
+      domainPath: 'unused-domain',
+      catalogIO: (_, _) async => const {},
+      platformIO: (_, _) async => const {},
+      domainIO: (op, payload) async {
+        expect(op, 'routingDraft');
+        calls.add(Map<String, Object?>.of(payload));
+        final limit = payload['limit'] as int?;
+        final offset = payload['offset'] as int? ?? 0;
+        if (limit == null || limit > 1) {
+          throw desktopError(
+            domainFailureCode(
+              op,
+              const ElarniDomainFailure(4, 'response too large'),
+            ),
+          );
+        }
+        final all = [
+          {
+            'id': 'rule:add:direct:site:a.example',
+            'sign': '+',
+            'kind': 'ruleAdded',
+            'rule': 'a.example',
+            'to': 'direct',
+            'network': false,
+          },
+          {
+            'id': 'rule:add:direct:site:b.example',
+            'sign': '+',
+            'kind': 'ruleAdded',
+            'rule': 'b.example',
+            'to': 'direct',
+            'network': false,
+          },
+        ];
+        final end = (offset + limit).clamp(0, all.length);
+        return {
+          'schemaVersion': 1,
+          'changes': all.sublist(offset, end),
+          'total': all.length,
+          'hasMore': end < all.length,
+        };
+      },
+    );
+    addTearDown(proxy.dispose);
+    final described = await proxy.control.routingDraftDescribe(
+      before: const {'DirectSites': <String>[]},
+      after: const {'DirectSites': ['a.example', 'b.example']},
+    );
+    expect(described.changes.map((c) => c.rule).toList(), ['a.example', 'b.example']);
+    expect(calls.first.containsKey('limit'), isFalse);
+    expect(calls.last['limit'], 1);
   });
 }
