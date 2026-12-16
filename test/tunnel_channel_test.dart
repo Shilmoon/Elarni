@@ -27,8 +27,7 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
-  // Windows and Linux name subscription states differently from macOS, whose
-  // words the interface shows; a device answer arrives as a refresh error.
+  // Legacy Windows/Linux status words still normalize into the canonical wire vocabulary.
   test('desktop subscription states read in the interface vocabulary', () {
     String status(String status, [String? error]) => SubscriptionGroup.fromMap({
       'id': 'source',
@@ -41,9 +40,11 @@ void main() {
     expect(status('failed', 'hwid_required'), 'device_required');
     expect(status('failed', 'hwid_limit'), 'device_limit');
     expect(status('pending'), 'pending');
-    for (final same in ['ready', 'refreshing', 'device_limit']) {
+    for (final same in canonicalDesktopSubscriptionStatuses) {
       expect(status(same), same);
     }
+    expect(canonicalDesktopRoutingSource('provider'), 'subscription');
+    expect(canonicalDesktopRoutingSource('local'), 'manual');
   });
 
   // 0.3.6 stored a headless client's null as is; every snapshot then failed.

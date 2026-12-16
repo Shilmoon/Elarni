@@ -95,6 +95,12 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('test/windows_routing_qr.png')
         self.assertEqual(self.selection()[0], ['flutter', 'windows'] if DESKTOP else ['flutter'])
 
+    def test_desktop_snapshot_contract_fixture_runs_flutter_windows_and_swift(self):
+        self.write('test/fixtures/desktop_snapshot_contract.json', '{}\n')
+        selected, notes = self.selection()
+        self.assertEqual(selected, ['flutter', 'swift'] if MAC else ['flutter', 'windows'])
+        self.assertEqual(notes, '')
+
     def test_scripts_and_tun2proxy_map_to_their_own_checks(self):
         self.write('scripts/release_support.py')
         self.write('Vendor/tun2proxy/src/lib.rs')

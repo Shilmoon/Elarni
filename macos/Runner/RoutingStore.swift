@@ -1518,8 +1518,21 @@ final class RoutingStore {
       .appendingPathComponent(name + ".dat")
   }
 
+  private nonisolated static func canonicalManagedError(
+    from sources: [ManagedSourceState]?
+  ) -> (code: String?, message: String?) {
+    guard let category = (sources ?? []).compactMap(\.schedule.errorCategory).first(where: { !$0.isEmpty }) else {
+      return (nil, nil)
+    }
+    if category == "authorization" {
+      return ("approval_required", "This source needs approval before it can be contacted.")
+    }
+    return ("fetch_failed", "The download failed. Check this device’s network, then retry.")
+  }
+
   private func profileMap(_ profile: RoutingRecord) -> [String: Any] {
     let json = String(data: profile.workingProfile, encoding: .utf8) ?? "{}"
+    let managed = Self.canonicalManagedError(from: profile.managedSources)
     return [
       "id": profile.id,
       "name": profile.name,
@@ -1537,6 +1550,8 @@ final class RoutingStore {
         ["id": state.source.id, "lastSuccessfulFetch": state.lastSuccessfulFetch?.timeIntervalSince1970 ?? NSNull(),
          "error": state.schedule.errorCategory ?? NSNull()] as [String: Any]
       },
+      "managedErrorCode": managed.code ?? NSNull(),
+      "managedError": managed.message ?? NSNull(),
       "geofiles": [("geoip", profile.geoipURL, profile.geoipUpdatedAt),
                    ("geosite", profile.geositeURL, profile.geositeUpdatedAt)].map { name, source, updated in
         func fileBytes(_ file: URL?) -> Int {

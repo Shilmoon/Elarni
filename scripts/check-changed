@@ -87,7 +87,9 @@ def select(paths):
                 hits.add('windows')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
             hits |= {'flutter', 'windows'}
-        if path.startswith('test/'):
+        if path == 'test/fixtures/desktop_snapshot_contract.json':
+            hits |= {'flutter', 'windows', 'swift'}
+        elif path.startswith('test/'):
             # The desktop flow also picks the windows_*.png codes from its file dialog.
             desktop = path.startswith('test/windows_proxy') or path.startswith('test/windows_') and path.endswith('.png')
             if desktop:

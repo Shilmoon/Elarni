@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 1,
+  "subscriptions": {
+    "canonicalStatuses": ["ready", "refreshing", "pending", "approval_required", "refresh_failed", "device_required", "device_limit"],
+    "requiredGroupFields": ["id", "name", "status", "riskCodes", "lastSuccessfulFetch", "nextRefreshAt", "refreshError", "metadata", "actions", "format", "isLocal", "fallbackHosts", "fetchOptions", "hiddenNodes", "notices", "nodes"],
+    "requiredNodeFields": ["id", "name", "protocol", "transport", "security", "format", "serverRouting", "ipPreference", "groups", "selected", "favorite", "configurationRevision", "lastSuccessAt", "lastSuccessCurrent", "probeKeys", "location"],
+    "statusCases": [
+      {"name": "ready", "desktopStored": {"status": "ready", "refreshError": null}, "macosStored": {"status": "ready", "errorCategory": null}, "expectedStatus": "ready"},
+      {"name": "refreshing", "desktopStored": {"status": "refreshing", "refreshError": null}, "macosStored": {"status": "refreshing", "errorCategory": null}, "expectedStatus": "refreshing"},
+      {"name": "pending", "desktopStored": {"status": "pending", "refreshError": null}, "macosStored": {"status": "pending", "errorCategory": null}, "expectedStatus": "pending"},
+      {"name": "approval_required", "desktopStored": {"status": "needsApproval", "refreshError": null}, "macosStored": {"status": "approval_required", "errorCategory": "authorization"}, "expectedStatus": "approval_required"},
+      {"name": "refresh_failed", "desktopStored": {"status": "failed", "refreshError": "fetch_failed"}, "macosStored": {"status": "refresh_failed", "errorCategory": "refresh"}, "expectedStatus": "refresh_failed"},
+      {"name": "device_required", "desktopStored": {"status": "failed", "refreshError": "hwid_required"}, "macosStored": {"status": "device_required", "errorCategory": "authorization"}, "expectedStatus": "device_required"},
+      {"name": "device_limit", "desktopStored": {"status": "failed", "refreshError": "hwid_limit"}, "macosStored": {"status": "device_limit", "errorCategory": "authorization"}, "expectedStatus": "device_limit"}
+    ],
+    "legacyInputs": [
+      {"status": "needsApproval", "refreshError": null, "expectedStatus": "approval_required"},
+      {"status": "failed", "refreshError": "fetch_failed", "expectedStatus": "refresh_failed"},
+      {"status": "failed", "refreshError": "hwid_required", "expectedStatus": "device_required"},
+      {"status": "failed", "refreshError": "hwid_limit", "expectedStatus": "device_limit"},
+      {"status": "failed", "refreshError": null, "expectedStatus": "refresh_failed"}
+    ],
+    "legacyFetchOptions": {
+      "input": {"connectAddress": null, "timeout": 15, "verify": true, "userAgent": "Fixture/1"},
+      "expected": {"userAgent": "Fixture/1"}
+    }
+  },
+  "routingProfiles": {
+    "canonicalSources": ["subscription", "manual"],
+    "requiredProfileFields": ["id", "name", "source", "providerSubscriptionId", "edited", "enabled", "geofileStatus", "geofileError", "reductionStatus", "skippedGeodata", "geofiles", "json", "managedStatus", "managedError", "managedErrorCode"],
+    "sourceCases": [
+      {"name": "canonical_subscription", "inputSource": "subscription", "providerSubscriptionId": "sub-1", "expectedSource": "subscription", "expectedFromSubscription": true},
+      {"name": "canonical_manual", "inputSource": "manual", "providerSubscriptionId": null, "expectedSource": "manual", "expectedFromSubscription": false},
+      {"name": "legacy_provider", "inputSource": "provider", "providerSubscriptionId": "sub-1", "expectedSource": "subscription", "expectedFromSubscription": true},
+      {"name": "legacy_provider_without_owner", "inputSource": "provider", "providerSubscriptionId": null, "expectedSource": "subscription", "expectedFromSubscription": true},
+      {"name": "legacy_local", "inputSource": "local", "providerSubscriptionId": null, "expectedSource": "manual", "expectedFromSubscription": false},
+      {"name": "legacy_custom", "inputSource": "custom", "providerSubscriptionId": null, "expectedSource": "manual", "expectedFromSubscription": false}
+    ],
+    "managedCases": [
+      {
+        "name": "no_managed_lists",
+        "providerSubscriptionId": null,
+        "expectedSource": "manual",
+        "lists": [],
+        "desktopManagedError": null,
+        "expectedManagedErrorCode": null,
+        "expectedManagedError": null,
+        "expectedManagedStatus": []
+      },
+      {
+        "name": "healthy_lists",
+        "providerSubscriptionId": "sub-1",
+        "expectedSource": "subscription",
+        "lists": [
+          {"id": "direct-list", "url": "https://fixture.invalid/direct.txt", "lastSuccessfulFetch": 1700000100.0, "error": null},
+          {"id": "proxy-list", "url": "https://fixture.invalid/proxy.txt", "lastSuccessfulFetch": null, "error": null}
+        ],
+        "desktopManagedError": null,
+        "expectedManagedErrorCode": null,
+        "expectedManagedError": null,
+        "expectedManagedStatus": [{"id": "direct-list", "error": null}, {"id": "proxy-list", "error": null}]
+      },
+      {
+        "name": "approval_required",
+        "providerSubscriptionId": "sub-1",
+        "expectedSource": "subscription",
+        "lists": [
+          {"id": "ok-list", "url": "https://fixture.invalid/ok.txt", "lastSuccessfulFetch": 1700000100.0, "error": null},
+          {"id": "gated-list", "url": "https://fixture.invalid/gated.txt", "lastSuccessfulFetch": null, "error": "authorization"}
+        ],
+        "desktopManagedError": "approval_required",
+        "expectedManagedErrorCode": "approval_required",
+        "expectedManagedError": "This source needs approval before it can be contacted.",
+        "expectedManagedStatus": [{"id": "ok-list", "error": null}, {"id": "gated-list", "error": "authorization"}]
+      },
+      {
+        "name": "fetch_failed",
+        "providerSubscriptionId": null,
+        "expectedSource": "manual",
+        "lists": [{"id": "broken-list", "url": "https://fixture.invalid/broken.txt", "lastSuccessfulFetch": null, "error": "refresh"}],
+        "desktopManagedError": "fetch_failed",
+        "expectedManagedErrorCode": "fetch_failed",
+        "expectedManagedError": "The download failed. Check this device’s network, then retry.",
+        "expectedManagedStatus": [{"id": "broken-list", "error": "refresh"}]
+      },
+      {
+        "name": "mixed_refresh_and_authorization",
+        "providerSubscriptionId": "sub-1",
+        "expectedSource": "subscription",
+        "lists": [
+          {"id": "broken-list", "url": "https://fixture.invalid/broken.txt", "lastSuccessfulFetch": null, "error": "refresh"},
+          {"id": "gated-list", "url": "https://fixture.invalid/gated.txt", "lastSuccessfulFetch": null, "error": "authorization"}
+        ],
+        "desktopManagedError": "fetch_failed",
+        "expectedManagedErrorCode": "fetch_failed",
+        "expectedManagedError": "The download failed. Check this device’s network, then retry.",
+        "expectedManagedStatus": [{"id": "broken-list", "error": "refresh"}, {"id": "gated-list", "error": "authorization"}]
+      }
+    ],
+    "legacyInputs": [
+      {
+        "name": "macos_managedStatus_only_authorization",
+        "profile": {"id": "r1", "name": "R1", "source": "subscription", "providerSubscriptionId": "sub-1", "edited": false, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedStatus": [{"id": "ok", "lastSuccessfulFetch": 1700000100.0, "error": null}, {"id": "gated", "lastSuccessfulFetch": null, "error": "authorization"}]},
+        "expectedSource": "subscription",
+        "expectedManagedErrorCode": "approval_required",
+        "expectedManagedError": "This source needs approval before it can be contacted.",
+        "expectedManagedStatusCount": 2
+      },
+      {
+        "name": "macos_managedStatus_only_refresh",
+        "profile": {"id": "r2", "name": "R2", "source": "manual", "providerSubscriptionId": null, "edited": false, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedStatus": [{"id": "broken", "lastSuccessfulFetch": null, "error": "refresh"}]},
+        "expectedSource": "manual",
+        "expectedManagedErrorCode": "fetch_failed",
+        "expectedManagedError": "The download failed. Check this device’s network, then retry.",
+        "expectedManagedStatusCount": 1
+      },
+      {
+        "name": "windows_managedError_without_managedStatus",
+        "profile": {"id": "r3", "name": "R3", "source": "provider", "providerSubscriptionId": "sub-1", "edited": false, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedError": "This source needs approval before it can be contacted.", "managedErrorCode": "approval_required"},
+        "expectedSource": "subscription",
+        "expectedManagedErrorCode": "approval_required",
+        "expectedManagedError": "This source needs approval before it can be contacted.",
+        "expectedManagedStatusCount": 0
+      },
+      {
+        "name": "custom_managed_error_code_preserved",
+        "profile": {"id": "r4", "name": "R4", "source": "local", "providerSubscriptionId": null, "edited": true, "enabled": true, "geofileStatus": "ready", "json": "{}", "managedError": "native list text", "managedErrorCode": "route_model_too_large"},
+        "expectedSource": "manual",
+        "expectedManagedErrorCode": "route_model_too_large",
+        "expectedManagedError": "native list text",
+        "expectedManagedStatusCount": 0
+      }
+    ]
+  },
+  "cliProfilesProjection": {
+    "snapshot": {
+      "selectedNodeId": "n-ready",
+      "subscriptions": [
+        {
+          "id": "s-ready", "name": "Main", "status": "ready", "riskCodes": [], "lastSuccessfulFetch": 1700000000.0,
+          "nextRefreshAt": 1700014400.0, "refreshError": null, "metadata": {}, "actions": [], "format": "source",
+          "isLocal": false, "fallbackHosts": [], "fetchOptions": {}, "hiddenNodes": [], "notices": [],
+          "nodes": [
+            {
+              "id": "n-ready", "name": "Germany", "protocol": "VLESS", "transport": "tcp", "security": "tls",
+              "format": "xrayProfile", "serverRouting": false, "ipPreference": "ipv4",
+              "groups": [{"name": "Route", "options": ["Auto", "Direct"], "selected": "Auto"}],
+              "selected": true, "favorite": true, "configurationRevision": "rev-1",
+              "lastSuccessAt": 1700000050.0, "lastSuccessCurrent": true, "probeKeys": ["example.com"],
+              "location": {"code": "DE", "russianEntry": false, "displayName": "Germany"}
+            }
+          ]
+        },
+        {
+          "id": "s-approval", "name": "Waiting", "status": "approval_required", "riskCodes": ["privateTarget"],
+          "lastSuccessfulFetch": null, "nextRefreshAt": 1700007200.0, "refreshError": null, "metadata": null,
+          "actions": [], "format": "source", "isLocal": false, "fallbackHosts": [], "fetchOptions": {},
+          "hiddenNodes": [], "notices": [], "nodes": []
+        },
+        {
+          "id": "s-limit", "name": "Device Limit", "status": "device_limit", "riskCodes": [],
+          "lastSuccessfulFetch": null, "nextRefreshAt": 1700014400.0, "refreshError": "hwid_limit", "metadata": null,
+          "actions": [], "format": "source", "isLocal": false, "fallbackHosts": [], "fetchOptions": {},
+          "hiddenNodes": [], "notices": [], "nodes": []
+        }
+      ]
+    },
+    "expected": {
+      "selectedNodeId": "n-ready",
+      "subscriptions": [
+        {
+          "id": "s-ready", "name": "Main", "status": "ready",
+          "nodes": [{"id": "n-ready", "name": "Germany", "protocol": "VLESS", "transport": "tcp", "selected": true, "favorite": true, "ipPreference": "ipv4", "groups": [{"name": "Route", "options": ["Auto", "Direct"], "selected": "Auto"}]}]
+        },
+        {"id": "s-approval", "name": "Waiting", "status": "approval_required", "nodes": []},
+        {"id": "s-limit", "name": "Device Limit", "status": "device_limit", "nodes": []}
+      ]
+    }
+  }
+}
