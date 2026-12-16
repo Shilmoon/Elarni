@@ -858,6 +858,18 @@ func TestReservedPolicyTagsRejectedAtUntrustedImportBoundaries(t *testing.T) {
 				"rules": []any{map[string]any{"type": "field", "ruleTag": "elarni-policy-r0", "domain": []string{"example.com"}, "outboundTag": "proxy"}},
 			},
 		},
+		"rule inboundTag array": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"rules": []any{map[string]any{"type": "field", "inboundTag": []string{"ELARNI-POLICY-Test"}, "domain": []string{"example.com"}, "outboundTag": "proxy"}},
+			},
+		},
+		"rule inboundTag comma string": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"rules": []any{map[string]any{"type": "field", "inboundTag": "proxy,elarni-policy-test", "domain": []string{"example.com"}, "outboundTag": "proxy"}},
+			},
+		},
 		"rule outboundTag": {
 			"outbounds": []any{vlessOutbound("proxy")},
 			"routing": map[string]any{
@@ -990,10 +1002,13 @@ proxy-groups:
 		t.Fatalf("ValidateClientFileAccessWithPolicy rejected legitimate compiled policy config: %v", err)
 	}
 
-	// Untrusted JSON with arbitrary HTTP headers or top-level remarks naming elarni-policy-*
-	// remains allowed, and Recovery metadata without reserved policy tags remains allowed.
+	// Untrusted JSON with arbitrary HTTP headers, top-level remarks, or discarded provider
+	// top-level inbounds naming elarni-policy-* remains allowed.
 	headerAndRemarks := map[string]any{
 		"remarks": "elarni-policy-display-note",
+		"inbounds": []any{
+			map[string]any{"tag": "elarni-policy-discarded-inbound", "listen": "127.0.0.1", "port": float64(1080), "protocol": "socks"},
+		},
 		"outbounds": []any{
 			map[string]any{
 				"tag":      "proxy",

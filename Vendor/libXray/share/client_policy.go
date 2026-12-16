@@ -91,6 +91,24 @@ func selectorItemHasReservedPolicyTag(selector string) bool {
 	return isReservedPolicyTag(selector)
 }
 
+func stringListHasReservedPolicyTag(val any) bool {
+	switch list := val.(type) {
+	case string:
+		for _, part := range strings.Split(list, ",") {
+			if isReservedPolicyTag(part) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok && isReservedPolicyTag(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func selectorHasReservedPolicyTag(val any) bool {
 	switch sel := val.(type) {
 	case string:
@@ -765,6 +783,10 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			case "tag", "ruletag", "outboundtag", "balancertag", "fallbacktag", "dialerproxy":
 				if !opts.allowInternalPolicyMarker && isReservedPolicyTag(text) {
 					return fmt.Errorf("reserved policy tag %q is not allowed", text)
+				}
+			case "inboundtag":
+				if !opts.allowInternalPolicyMarker && stringListHasReservedPolicyTag(child) {
+					return fmt.Errorf("reserved policy tag in %q is not allowed", key)
 				}
 			case "selector", "subjectselector":
 				if !opts.allowInternalPolicyMarker && selectorHasReservedPolicyTag(child) {
