@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,7 +15,6 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/xtls/libxray/geo"
 	"github.com/xtls/xray-core/transport/internet"
 	"golang.org/x/sys/windows"
 )
@@ -53,117 +51,72 @@ func watchLocalProxyPath() {
 	})
 }
 
-func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
-	switch method {
-	case "retireRoutingAssets":
-		var request struct {
-			Keep []string `json:"keep"`
-		}
-		if json.Unmarshal(payload, &request) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
-		root, err := os.UserCacheDir()
-		if err != nil {
-			return nil, errors.New("assets_unavailable"), true
-		}
-		root = filepath.Join(root, "Elarni", "assets")
-		// The interface names originals of revisions prepared before it read them.
-		return map[string]any{"root": root}, geo.Retire(root, request.Keep, false), true
-	case "runVPN":
-		data, err := runVPN(payload)
-		return data, err, true
-	case "reloadVPN":
-		data, err := reloadVPN(payload)
-		return data, err, true
-	case "stopVPN":
-		data, err := stopVPN(payload)
-		return data, err, true
-	case "otherVPNNames":
-		return map[string]any{"names": otherVPNNames()}, nil, true
-	case "otherVPNs":
-		return map[string]any{"vpns": otherVPNs()}, nil, true
-	case "clearVPNGuard":
-		data, err := clearVPNGuard(payload)
-		return data, err, true
-	case "staleVPNGuard":
-		return map[string]any{"stale": staleGuard()}, nil, true
-	case "vpnServiceStatus":
-		return vpnServiceStatus(), nil, true
-	case "setVPNService":
-		data, err := setVPNService(payload)
-		return data, err, true
-	case "pingEndpoint":
-		var request struct {
-			Address string `json:"address"`
-			Port    int    `json:"port"`
-			Timeout int    `json:"timeout"`
-		}
-		decoder := json.NewDecoder(bytes.NewReader(payload))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&request) != nil || request.Port < 1 || request.Port > 65535 || request.Timeout < 1 || request.Timeout > 15 {
-			return nil, errors.New("invalid_request"), true
-		}
-		address, err := netip.ParseAddr(request.Address)
-		if err != nil || address.IsUnspecified() || address.IsMulticast() {
-			return nil, errors.New("invalid_request"), true
-		}
-		if bindPhysicalRoutes() != nil {
-			return nil, errors.New("ping_failed"), true
-		}
-		dialer := net.Dialer{Timeout: time.Duration(request.Timeout) * time.Second, Control: internet.RequiredSocketController}
-		started := time.Now()
-		conn, err := dialer.Dial("tcp", net.JoinHostPort(address.String(), strconv.Itoa(request.Port)))
-		if err != nil {
-			return nil, errors.New("ping_failed"), true
-		}
-		delay := time.Since(started).Milliseconds()
-		conn.Close()
-		return map[string]any{"delay": delay}, nil, true
-	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
-		var request struct {
-			AssetRevision string `json:"assetRevision"`
-			PacketPath    bool   `json:"packetPath"`
-		}
-		if json.Unmarshal(payload, &request) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
-		root, err := os.UserCacheDir()
-		if err != nil {
-			return nil, errors.New("assets_unavailable"), true
-		}
-		assets, err := readAssets(filepath.Join(root, "Elarni", "assets"), request.AssetRevision)
-		if err != nil {
-			return nil, err, true
-		}
-		// readAssets verified the files in this process.
-		useAssets(assets)
-		if method == "ping" && !request.PacketPath {
-			if bindPhysicalRoutes() != nil {
-				return nil, errors.New("ping_failed"), true
-			}
-		}
-		return nil, nil, false
-	case "prepareRoutingAssets":
-		root, err := os.UserCacheDir()
-		if err != nil {
-			return nil, errors.New("assets_unavailable"), true
-		}
-		data, err := prepareHelperAssets(filepath.Join(root, "Elarni", "assets"), payload)
-		return data, err, true
-	case "acquireCatalog", "loadCatalog", "saveCatalog", "setAsideCatalog":
-		root, err := os.UserCacheDir()
-		if err != nil {
-			return nil, errors.New("storage_unavailable"), true
-		}
-		root = filepath.Join(root, "Elarni")
-		if method == "acquireCatalog" {
-			catalogLease, err = acquireCatalog(root)
-			return map[string]any{}, err, true
-		}
-		data, err := catalogOperation(root, method, payload)
-		return data, err, true
+func windowsAssetRoot() (string, error) {
+	root, err := os.UserCacheDir()
+	if err != nil {
+		return "", errors.New("assets_unavailable")
+	}
+	return filepath.Join(root, "Elarni", "assets"), nil
+}
+
+func windowsCatalogRoot() (string, error) {
+	root, err := os.UserCacheDir()
+	if err != nil {
+		return "", errors.New("storage_unavailable")
+	}
+	return filepath.Join(root, "Elarni"), nil
+}
+
+func windowsPingEndpoint(payload json.RawMessage) (any, error) {
+	request, err := parsePingEndpointRequest(payload)
+	if err != nil {
+		return nil, err
+	}
+	if bindPhysicalRoutes() != nil {
+		return nil, errors.New("ping_failed")
+	}
+	dialer := net.Dialer{Timeout: request.timeout, Control: internet.RequiredSocketController}
+	started := time.Now()
+	conn, err := dialer.Dial("tcp", net.JoinHostPort(request.address.String(), strconv.Itoa(request.port)))
+	if err != nil {
+		return nil, errors.New("ping_failed")
+	}
+	delay := time.Since(started).Milliseconds()
+	conn.Close()
+	return map[string]any{"delay": delay}, nil
+}
+
+func windowsOnPingLoaded(_ json.RawMessage, packetPath bool, _ map[string][]byte) (any, error, bool) {
+	if !packetPath && bindPhysicalRoutes() != nil {
+		return nil, errors.New("ping_failed"), true
 	}
 	return nil, nil, false
+}
+
+var windowsPlatform = desktopPlatform{
+	assetRoot:        windowsAssetRoot,
+	catalogRoot:      windowsCatalogRoot,
+	runVPN:           runVPN,
+	reloadVPN:        reloadVPN,
+	stopVPN:          stopVPN,
+	otherVPNNames:    otherVPNNames,
+	otherVPNs:        otherVPNs,
+	staleVPNGuard:    staleGuard,
+	clearVPNGuard:    clearVPNGuard,
+	vpnServiceStatus: vpnServiceStatus,
+	setVPNService:    setVPNService,
+	pingEndpoint:     windowsPingEndpoint,
+	onPingLoaded:     windowsOnPingLoaded,
+	acquireCatalog: func(root string) error {
+		var err error
+		catalogLease, err = acquireCatalog(root)
+		return err
+	},
+	catalogOperation: catalogOperation,
+}
+
+func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
+	return dispatchDesktopRequest(windowsPlatform, method, payload)
 }
 
 func acquireCatalog(root string) (*os.File, error) {

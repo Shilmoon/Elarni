@@ -19,7 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/xtls/libxray/geo"
 	"golang.org/x/sys/unix"
 )
 
@@ -85,99 +84,66 @@ func linuxAssetRoot() (string, error) {
 	return filepath.Join(root, "Elarni", "assets"), nil
 }
 
-func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
-	switch method {
-	case "runVPN":
-		data, err := runVPN(payload)
-		return data, err, true
-	case "reloadVPN":
-		data, err := reloadVPN(payload)
-		return data, err, true
-	case "stopVPN":
-		data, err := stopVPN(payload)
-		return data, err, true
-	case "otherVPNNames":
-		return map[string]any{"names": otherVPNNames()}, nil, true
-	case "otherVPNs":
-		return map[string]any{"vpns": otherVPNs()}, nil, true
-	case "staleVPNGuard":
-		return map[string]any{"stale": linuxGuardLeft()}, nil, true
-	case "clearVPNGuard":
-		data, err := clearVPNGuard(payload)
-		return data, err, true
-	case "vpnServiceStatus":
-		return vpnServiceStatus(), nil, true
-	case "setVPNService":
-		data, err := setVPNService(payload)
-		return data, err, true
-	case "pingICMP":
-		data, err := linuxICMP(payload)
-		return data, err, true
-	case "pingEndpoint":
-		data, err := linuxPingEndpoint(payload)
-		return data, err, true
-	case "retireRoutingAssets", "prepareRoutingAssets":
-		root, err := linuxAssetRoot()
-		if err != nil {
-			return nil, err, true
-		}
-		if method == "prepareRoutingAssets" {
-			data, err := prepareHelperAssets(root, payload)
-			return data, err, true
-		}
-		var request struct {
-			Keep []string `json:"keep"`
-		}
-		if json.Unmarshal(payload, &request) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
-		// The interface names originals of revisions prepared before it read them.
-		return map[string]any{"root": root}, geo.Retire(root, request.Keep, false), true
-	case "runXrayFromJson", "ping", "validateConfig", "profileHostMappings":
-		var request struct {
-			AssetRevision string `json:"assetRevision"`
-			PacketPath    bool   `json:"packetPath"`
-			Proxy         string `json:"proxy"`
-			ConfigJSON    string `json:"configJSON"`
-		}
-		if json.Unmarshal(payload, &request) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
-		root, err := linuxAssetRoot()
-		if err != nil {
-			return nil, err, true
-		}
-		assets, err := readAssets(root, request.AssetRevision)
-		if err != nil {
-			return nil, err, true
-		}
-		// readAssets verified the files in this process.
-		useAssets(assets)
-		// A probe through the running local listener needs no bypass of the VPN. An
-		// isolated probe of another server brings its own listener and does.
-		var config struct {
-			Inbounds []json.RawMessage `json:"inbounds"`
-		}
-		_ = json.Unmarshal([]byte(request.ConfigJSON), &config)
-		if method == "ping" && !request.PacketPath && (request.Proxy == "" || len(config.Inbounds) > 0) {
-			if data, err, handled := linuxPhysicalProbe(payload, assets); handled {
-				return data, err, true
-			}
-		}
+func linuxValidateAssetRequest(payload json.RawMessage) error {
+	var request struct {
+		Proxy      string `json:"proxy"`
+		ConfigJSON string `json:"configJSON"`
+	}
+	if json.Unmarshal(payload, &request) != nil {
+		return errors.New("invalid_assets")
+	}
+	return nil
+}
+
+func linuxOnPingLoaded(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool) {
+	if packetPath {
 		return nil, nil, false
-	case "acquireCatalog", "loadCatalog", "saveCatalog", "setAsideCatalog":
-		root, err := linuxCatalogRoot()
-		if err != nil {
-			return nil, err, true
-		}
-		if method == "acquireCatalog" {
-			catalogLease, err = acquireCatalog(root)
-			return map[string]any{}, err, true
-		}
-		data, err := catalogOperation(root, method, payload)
-		return data, err, true
+	}
+	var request struct {
+		Proxy      string `json:"proxy"`
+		ConfigJSON string `json:"configJSON"`
+	}
+	if json.Unmarshal(payload, &request) != nil {
+		return nil, errors.New("invalid_assets"), true
+	}
+	// A probe through the running local listener needs no bypass of the VPN. An
+	// isolated probe of another server brings its own listener and does.
+	var config struct {
+		Inbounds []json.RawMessage `json:"inbounds"`
+	}
+	_ = json.Unmarshal([]byte(request.ConfigJSON), &config)
+	if request.Proxy == "" || len(config.Inbounds) > 0 {
+		return linuxPhysicalProbe(payload, assets)
 	}
 	return nil, nil, false
+}
+
+var linuxPlatform = desktopPlatform{
+	assetRoot:            linuxAssetRoot,
+	catalogRoot:          linuxCatalogRoot,
+	runVPN:               runVPN,
+	reloadVPN:            reloadVPN,
+	stopVPN:              stopVPN,
+	otherVPNNames:        otherVPNNames,
+	otherVPNs:            otherVPNs,
+	staleVPNGuard:        linuxGuardLeft,
+	clearVPNGuard:        clearVPNGuard,
+	vpnServiceStatus:     vpnServiceStatus,
+	setVPNService:        setVPNService,
+	pingEndpoint:         linuxPingEndpoint,
+	pingICMP:             linuxICMP,
+	validateAssetRequest: linuxValidateAssetRequest,
+	onPingLoaded:         linuxOnPingLoaded,
+	acquireCatalog: func(root string) error {
+		var err error
+		catalogLease, err = acquireCatalog(root)
+		return err
+	},
+	catalogOperation: catalogOperation,
+}
+
+func platformRequest(method string, payload json.RawMessage) (any, error, bool) {
+	return dispatchDesktopRequest(linuxPlatform, method, payload)
 }
 
 // linuxTool finds a distribution tool in fixed root-owned locations, never via
