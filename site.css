@@ -1,3 +1,5 @@
+/* Hallmark · checked · genre: modern-minimal · theme: Elarni · hero: stage · posture: committed · job: download · signature: one board in the proportions of the device pair */
+/* Hallmark · pre-emit critique: P4 H4 E4 S5 R3 V5 · weakest: R, shorten the directions on the board */
 @font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(fonts/onest-cyrillic.woff2) format('woff2');unicode-range:U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116}
 @font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(fonts/onest-latin-ext.woff2) format('woff2');unicode-range:U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF}
 @font-face {font-family:'Onest';font-style:normal;font-weight:400 800;font-display:swap;src:url(fonts/onest-latin.woff2) format('woff2');unicode-range:U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD}
@@ -63,7 +65,6 @@ a{color:inherit;text-underline-offset:3px;text-decoration-thickness:1px}
 a:hover{text-decoration-thickness:2px}
 a:active,button:active,summary:active{opacity:.8}
 button:disabled{cursor:default}
-details:not([open])>.answer{display:none}
 :focus-visible{outline:2px solid currentColor;outline-offset:4px}
 code,pre{font:400 .9em/1.55 var(--code-font)}
 pre{background:var(--surface);padding:16px;border:1px solid var(--rule);border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -183,7 +184,7 @@ footer .brand{font-size:21px}
 .wifi-map{display:grid;grid-template-rows:76px 76px 76px;align-items:center;margin-block:16px}
 .wifi-map .targets,.recovery-map .targets{grid-template-rows:1fr}
 .networks{display:flex;justify-content:space-around;align-self:stretch}
-.networks button{width:calc(50% - 24px);justify-content:center;text-align:left}
+.networks button{width:calc(50% - 12px);justify-content:center;text-align:left}
 .networks small{display:block;font-size:14px;font-weight:400}
 .networks [aria-pressed=true]{border-color:currentColor}
 .networks .vpn[aria-pressed=true]{background:var(--vpn-bg);color:var(--mint)}
@@ -236,7 +237,6 @@ footer .brand{font-size:21px}
   summary{font-size:18px}
   .demo-label span,.example-note{font-size:14px}
   .wifi-map{margin-block:8px;grid-template-rows:72px 64px 72px}
-  .networks button{width:calc(50% - 12px)}
   .networks small,.servers small{font-size:13px}
   .demo button,.targets div{font-size:15px;gap:8px;padding:12px 8px}
   .diagram i,.networks i{font-size:18px}

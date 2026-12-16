@@ -10,7 +10,8 @@ Loading the page makes no requests to other sites. The app's source is on the
   GitHub for the matching file in the latest release. No version numbers need updating here.
   Without JavaScript, or if the lookup fails, the links open the release page.
 - `assets/desktop-dark.webp` and `assets/phone.webp` are the captures on the page.
-  `assets/elarni-desktop-android.webp` is the composite for search engines.
+  Keep the light capture in `assets/desktop.webp` as a source for the search preview
+  in `assets/elarni-desktop-android.webp`.
 - `assets/og.png`: the 1200x630 link preview.
 - `fonts/`: Onest and JetBrains Mono, served from here, each with its license (SIL Open Font
   License 1.1).
