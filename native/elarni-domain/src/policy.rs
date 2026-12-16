@@ -4,12 +4,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
-use crate::model::RouteAction;
-use crate::routing::{MAX_ROUTING_TARGETS, ManagedDestination, ManagedSource, RouteOrder};
+use crate::model::{
+    EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, ROUTE_MODEL_V2_VERSION, RouteAction,
+    RouteModelV2,
+};
+use crate::routing::{
+    HappRoutingProfile, MAX_MANAGED_SOURCES, MAX_ROUTING_TARGETS, ManagedDestination,
+    ManagedSource, RouteOrder, RoutingError,
+};
 
 pub(crate) const ROUTING_POLICY_VERSION: u32 = 1;
 pub(crate) const MAX_POLICY_GROUPS: usize = 128;
@@ -499,6 +506,16 @@ impl fmt::Debug for PolicyTarget {
     }
 }
 
+impl From<RouteAction> for PolicyTarget {
+    fn from(action: RouteAction) -> Self {
+        match action {
+            RouteAction::Block => Self::Block,
+            RouteAction::Direct => Self::Direct,
+            RouteAction::Proxy => Self::Proxy,
+        }
+    }
+}
+
 impl PolicyTarget {
     pub fn validate(&self, mode: ValidationMode) -> Result<(), PolicyError> {
         match self {
@@ -769,16 +786,29 @@ impl RoutingPolicy {
                 _ => None,
             })
             .collect();
-        use RouteAction::{Block, Direct, Proxy};
-        match order.as_slice() {
-            [Block, Direct, Proxy] => Some(RouteOrder::BlockDirectProxy),
-            [Block, Proxy, Direct] => Some(RouteOrder::BlockProxyDirect),
-            [Direct, Block, Proxy] => Some(RouteOrder::DirectBlockProxy),
-            [Direct, Proxy, Block] => Some(RouteOrder::DirectProxyBlock),
-            [Proxy, Block, Direct] => Some(RouteOrder::ProxyBlockDirect),
-            [Proxy, Direct, Block] => Some(RouteOrder::ProxyDirectBlock),
-            _ => None,
+        let actions: [RouteAction; 3] = order.try_into().ok()?;
+        RouteOrder::from_actions(actions)
+    }
+
+    /// Materializes an initial local [`RoutingPolicy`] from a legacy [`HappRoutingProfile`],
+    /// preserving its `route_order` (whether decoder default `block-proxy-direct` or an explicit
+    /// order) and placing non-DNS managed sources after the three built-in sections in declaration
+    /// order. DNS managed sources never enter `policy.rules`.
+    pub fn materialize_from_profile(profile: &HappRoutingProfile) -> Result<Self, PolicyError> {
+        materialize_routing_policy(profile)
+    }
+
+    /// Normalizes all custom rule matchers (IDN punycode, CIDR canonicalization, negated GeoIP)
+    /// and deduplicates within each custom rule while preserving cross-rule duplicates.
+    pub fn normalize(&mut self) -> Result<(), PolicyError> {
+        for rule in &mut self.rules {
+            if let PolicyRule::Custom { domains, ips, .. } = rule {
+                let (norm_domains, norm_ips) = normalize_custom_matchers(domains, ips)?;
+                *domains = norm_domains;
+                *ips = norm_ips;
+            }
         }
+        Ok(())
     }
 
     pub fn referenced_groups(&self) -> BTreeSet<&str> {
@@ -1038,6 +1068,770 @@ pub fn ensure_group_unused<'a>(
     Ok(())
 }
 
+/// Materializes an initial local [`RoutingPolicy`] from a portable [`HappRoutingProfile`]
+/// (Plan §2.1), preserving `profile.route_order` (decoder default `block-proxy-direct` vs explicit
+/// new-profile order) followed by non-DNS managed sources in declaration order.
+pub fn materialize_routing_policy(
+    profile: &HappRoutingProfile,
+) -> Result<RoutingPolicy, PolicyError> {
+    ensure_limit(
+        "managedSources",
+        profile.managed_sources.len(),
+        MAX_MANAGED_SOURCES,
+    )?;
+    ManagedSourcesContext::from_sources(&profile.managed_sources)?;
+    let mut rules: Vec<PolicyRule> = profile
+        .route_order
+        .actions()
+        .into_iter()
+        .map(|action| PolicyRule::Builtin { action })
+        .collect();
+    for source in &profile.managed_sources {
+        let target = match source.destination {
+            ManagedDestination::Block => PolicyTarget::Block,
+            ManagedDestination::Direct => PolicyTarget::Direct,
+            ManagedDestination::Proxy => PolicyTarget::Proxy,
+            ManagedDestination::Dns => continue,
+        };
+        rules.push(PolicyRule::Managed {
+            source_id: source.id.clone(),
+            target,
+        });
+    }
+    ensure_limit("rules", rules.len(), MAX_POLICY_RULES)?;
+    Ok(RoutingPolicy {
+        version: ROUTING_POLICY_VERSION,
+        rules,
+    })
+}
+
+/// Synchronizes `profile.route_order` with the relative order of the three built-in rules.
+pub fn sync_profile_route_order(
+    profile: &mut HappRoutingProfile,
+    policy: &RoutingPolicy,
+) -> Result<RouteOrder, PolicyError> {
+    let order = policy
+        .route_order()
+        .ok_or(PolicyError::InvalidField("builtin"))?;
+    profile.route_order = order;
+    Ok(order)
+}
+
+/// Validates `policy` against `profile`'s managed sources and optional catalog context.
+pub fn validate_policy_for_profile(
+    profile: &HappRoutingProfile,
+    policy: &RoutingPolicy,
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<RouteOrder, PolicyError> {
+    ensure_limit(
+        "managedSources",
+        profile.managed_sources.len(),
+        MAX_MANAGED_SOURCES,
+    )?;
+    let managed = ManagedSourcesContext::from_sources(&profile.managed_sources)?;
+    policy.validate_with(mode, catalog, Some(&managed))?;
+    policy
+        .route_order()
+        .ok_or(PolicyError::InvalidField("builtin"))
+}
+
+/// Rollback/undo snapshot of a profile's rule sequence and synchronized [`RouteOrder`].
+#[derive(Clone, Eq, PartialEq)]
+pub struct PolicySequenceSnapshot {
+    rules: Vec<PolicyRule>,
+    route_order: RouteOrder,
+}
+
+impl fmt::Debug for PolicySequenceSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicySequenceSnapshot(rules={}, route_order={:?})",
+            self.rules.len(),
+            self.route_order
+        )
+    }
+}
+
+impl PolicySequenceSnapshot {
+    pub fn rules(&self) -> &[PolicyRule] {
+        &self.rules
+    }
+
+    pub const fn route_order(&self) -> RouteOrder {
+        self.route_order
+    }
+}
+
+/// Atomically replaces `policy.rules` and synchronizes `profile.route_order`, returning the prior
+/// snapshot for undo. Leaves both inputs untouched on validation failure.
+pub fn apply_policy_rules(
+    profile: &mut HappRoutingProfile,
+    policy: &mut RoutingPolicy,
+    next_rules: Vec<PolicyRule>,
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<PolicySequenceSnapshot, PolicyError> {
+    let candidate = RoutingPolicy {
+        version: policy.version,
+        rules: next_rules,
+    };
+    let next_order = validate_policy_for_profile(profile, &candidate, mode, catalog)?;
+    let prior = PolicySequenceSnapshot {
+        rules: std::mem::replace(&mut policy.rules, candidate.rules),
+        route_order: profile.route_order,
+    };
+    profile.route_order = next_order;
+    Ok(prior)
+}
+
+/// Atomically inserts a rule at `index` and synchronizes `profile.route_order`.
+pub fn insert_policy_rule(
+    profile: &mut HappRoutingProfile,
+    policy: &mut RoutingPolicy,
+    index: usize,
+    rule: PolicyRule,
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<PolicySequenceSnapshot, PolicyError> {
+    if index > policy.rules.len() {
+        return Err(PolicyError::InvalidField("index"));
+    }
+    let mut next_rules = policy.rules.clone();
+    next_rules.insert(index, rule);
+    apply_policy_rules(profile, policy, next_rules, mode, catalog)
+}
+
+/// Atomically moves the rule at `from` to `to` and synchronizes `profile.route_order`.
+pub fn move_policy_rule(
+    profile: &mut HappRoutingProfile,
+    policy: &mut RoutingPolicy,
+    from: usize,
+    to: usize,
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<PolicySequenceSnapshot, PolicyError> {
+    if from >= policy.rules.len() || to >= policy.rules.len() {
+        return Err(PolicyError::InvalidField("index"));
+    }
+    let mut next_rules = policy.rules.clone();
+    let item = next_rules.remove(from);
+    next_rules.insert(to, item);
+    apply_policy_rules(profile, policy, next_rules, mode, catalog)
+}
+
+/// Atomically removes the rule at `index` (rejecting built-ins or declared non-DNS managed lists).
+pub fn remove_policy_rule(
+    profile: &mut HappRoutingProfile,
+    policy: &mut RoutingPolicy,
+    index: usize,
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<(PolicyRule, PolicySequenceSnapshot), PolicyError> {
+    if index >= policy.rules.len() {
+        return Err(PolicyError::InvalidField("index"));
+    }
+    let mut next_rules = policy.rules.clone();
+    let removed = next_rules.remove(index);
+    let prior = apply_policy_rules(profile, policy, next_rules, mode, catalog)?;
+    Ok((removed, prior))
+}
+
+/// Atomically reorders `policy.rules` by a complete permutation of `0..len` and syncs `RouteOrder`.
+pub fn reorder_policy_rules(
+    profile: &mut HappRoutingProfile,
+    policy: &mut RoutingPolicy,
+    order: &[usize],
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<PolicySequenceSnapshot, PolicyError> {
+    let len = policy.rules.len();
+    if order.len() != len {
+        return Err(PolicyError::InvalidField("order"));
+    }
+    let mut seen = vec![false; len];
+    let mut next_rules = Vec::with_capacity(len);
+    for &idx in order {
+        let slot = seen
+            .get_mut(idx)
+            .ok_or(PolicyError::InvalidField("order"))?;
+        if std::mem::replace(slot, true) {
+            return Err(PolicyError::InvalidField("order"));
+        }
+        next_rules.push(policy.rules[idx].clone());
+    }
+    apply_policy_rules(profile, policy, next_rules, mode, catalog)
+}
+
+/// Atomically restores a prior [`PolicySequenceSnapshot`] (exact sequence and `RouteOrder`).
+pub fn undo_policy_sequence_edit(
+    profile: &mut HappRoutingProfile,
+    policy: &mut RoutingPolicy,
+    snapshot: PolicySequenceSnapshot,
+    mode: ValidationMode,
+    catalog: Option<&PolicyCatalogContext>,
+) -> Result<(), PolicyError> {
+    let candidate = RoutingPolicy {
+        version: policy.version,
+        rules: snapshot.rules,
+    };
+    let derived_order = validate_policy_for_profile(profile, &candidate, mode, catalog)?;
+    if derived_order != snapshot.route_order {
+        return Err(PolicyError::InvalidField("routeOrder"));
+    }
+    policy.rules = candidate.rules;
+    profile.route_order = snapshot.route_order;
+    Ok(())
+}
+
+/// State of a declared managed domain list (Plan §3.1): distinguishes valid empty `Ready(vec![])`
+/// from an absent or failed download (`Missing`).
+#[derive(Clone, Eq, PartialEq)]
+pub enum ManagedListState {
+    Ready(Vec<String>),
+    Missing,
+}
+
+impl fmt::Debug for ManagedListState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready(domains) => write!(f, "ManagedListState::Ready(len={})", domains.len()),
+            Self::Missing => f.write_str("ManagedListState::Missing"),
+        }
+    }
+}
+
+/// How v2 resolution handles declared managed sources lacking validated list data.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MissingManagedListBehavior {
+    #[default]
+    Reject,
+    Record,
+}
+
+/// Deterministic mapping between catalog server/group references and session-local v2 slots.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct PolicySlotMap {
+    servers: Vec<ServerRef>,
+    server_slots: BTreeMap<ServerRef, u32>,
+    groups: Vec<String>,
+    group_slots: BTreeMap<String, u32>,
+}
+
+impl fmt::Debug for PolicySlotMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicySlotMap(servers={}, groups={})",
+            self.servers.len(),
+            self.groups.len()
+        )
+    }
+}
+
+impl PolicySlotMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_slots(servers: Vec<ServerRef>, groups: Vec<String>) -> Result<Self, PolicyError> {
+        let mut map = Self::new();
+        for s in servers {
+            if map.server_slots.contains_key(&s) {
+                return Err(PolicyError::InvalidField("servers"));
+            }
+            map.intern_server(&s)?;
+        }
+        for g in groups {
+            if map.group_slots.contains_key(&g) {
+                return Err(PolicyError::InvalidField("groups"));
+            }
+            map.intern_group(&g)?;
+        }
+        Ok(map)
+    }
+
+    pub fn servers(&self) -> &[ServerRef] {
+        &self.servers
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
+    pub fn server_slot(&self, server: &ServerRef) -> Option<u32> {
+        self.server_slots.get(server).copied()
+    }
+
+    pub fn group_slot(&self, group_id: &str) -> Option<u32> {
+        self.group_slots.get(group_id).copied()
+    }
+
+    pub fn intern_server(&mut self, server: &ServerRef) -> Result<u32, PolicyError> {
+        if let Some(&slot) = self.server_slots.get(server) {
+            return Ok(slot);
+        }
+        server.validate()?;
+        intern_slot(
+            &mut self.servers,
+            &mut self.server_slots,
+            server.clone(),
+            "servers",
+        )
+    }
+
+    pub fn intern_group(&mut self, group_id: &str) -> Result<u32, PolicyError> {
+        if let Some(&slot) = self.group_slots.get(group_id) {
+            return Ok(slot);
+        }
+        validate_id(group_id, "groupId")?;
+        intern_slot(
+            &mut self.groups,
+            &mut self.group_slots,
+            group_id.to_owned(),
+            "groups",
+        )
+    }
+}
+
+fn intern_slot<K: Ord + Clone>(
+    items: &mut Vec<K>,
+    index: &mut BTreeMap<K, u32>,
+    key: K,
+    field: &'static str,
+) -> Result<u32, PolicyError> {
+    let slot = u32::try_from(items.len()).map_err(|_| PolicyError::LimitExceeded {
+        field,
+        actual: items.len(),
+        max: u32::MAX as usize,
+    })?;
+    items.push(key.clone());
+    index.insert(key, slot);
+    Ok(slot)
+}
+
+/// Strategy for mapping [`PolicyTarget::Server`] and [`PolicyTarget::Group`] to v2 slots.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TargetSlotResolution<'a> {
+    #[default]
+    Deterministic,
+    Fixed(&'a PolicySlotMap),
+}
+
+/// Options controlling [`resolve_effective_route_model_v2`].
+#[derive(Clone, Copy, Debug)]
+pub struct RouteModelV2Options<'a> {
+    pub validation_mode: ValidationMode,
+    pub catalog: Option<&'a PolicyCatalogContext>,
+    pub missing_managed_lists: MissingManagedListBehavior,
+    pub slot_resolution: TargetSlotResolution<'a>,
+}
+
+impl Default for RouteModelV2Options<'_> {
+    fn default() -> Self {
+        Self {
+            validation_mode: ValidationMode::UserEdit,
+            catalog: None,
+            missing_managed_lists: MissingManagedListBehavior::Reject,
+            slot_resolution: TargetSlotResolution::Deterministic,
+        }
+    }
+}
+
+/// Effective ordered v2 route model, reachable slot map, and any recorded missing managed sources.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ResolvedRouteModelV2 {
+    pub route_model: RouteModelV2,
+    pub slots: PolicySlotMap,
+    pub missing_managed_sources: Vec<String>,
+}
+
+impl fmt::Debug for ResolvedRouteModelV2 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ResolvedRouteModelV2(route_model={:?}, slots={:?}, missing_managed_sources={})",
+            self.route_model,
+            self.slots,
+            self.missing_managed_sources.len()
+        )
+    }
+}
+
+/// Derives an ordered [`RouteModelV2`] from a legacy [`HappRoutingProfile`] (`policy == None`)
+/// or a local [`RoutingPolicy`] (`policy == Some(...)`) plus typed managed list states.
+pub fn resolve_effective_route_model_v2(
+    profile: &HappRoutingProfile,
+    policy: Option<&RoutingPolicy>,
+    managed_lists: &BTreeMap<String, ManagedListState>,
+    options: &RouteModelV2Options<'_>,
+) -> Result<ResolvedRouteModelV2, PolicyError> {
+    ensure_limit(
+        "managedSources",
+        profile.managed_sources.len(),
+        MAX_MANAGED_SOURCES,
+    )?;
+    let raw_targets = profile
+        .raw_target_count()
+        .ok_or(PolicyError::LimitExceeded {
+            field: "matchers",
+            actual: usize::MAX,
+            max: MAX_ROUTING_TARGETS,
+        })?;
+    ensure_limit("matchers", raw_targets, MAX_ROUTING_TARGETS)?;
+
+    let base_model = profile.to_route_model().map_err(routing_error_to_policy)?;
+    let managed_ctx = ManagedSourcesContext::from_sources(&profile.managed_sources)?;
+    let materialized;
+    let active_policy = match policy {
+        Some(policy) => {
+            policy.validate_with(options.validation_mode, options.catalog, Some(&managed_ctx))?;
+            policy
+        }
+        None => {
+            materialized = materialize_routing_policy(profile)?;
+            &materialized
+        }
+    };
+    let source_ids: BTreeSet<&str> = profile
+        .managed_sources
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    if managed_lists
+        .keys()
+        .any(|id| !source_ids.contains(id.as_str()))
+    {
+        return Err(PolicyError::InvalidField("managedSources"));
+    }
+
+    let mut validated_routing_lists: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut missing_managed_sources = Vec::new();
+    let mut dns_policy = base_model.dns_policy;
+    for source in &profile.managed_sources {
+        match managed_lists.get(&source.id) {
+            None | Some(ManagedListState::Missing) => match options.missing_managed_lists {
+                MissingManagedListBehavior::Reject => {
+                    return Err(PolicyError::Code(PolicyErrorCode::PolicyAssetsMissing));
+                }
+                MissingManagedListBehavior::Record => {
+                    missing_managed_sources.push(source.id.clone())
+                }
+            },
+            Some(ManagedListState::Ready(domains)) => {
+                ensure_limit("matchers", domains.len(), MAX_ROUTING_TARGETS)?;
+                let deduped =
+                    crate::routing::validate_persisted_managed_domains(domains, source.match_mode)
+                        .map_err(routing_error_to_policy)?;
+                if source.destination == ManagedDestination::Dns {
+                    if !deduped.is_empty() {
+                        crate::routing::merge_dns_managed_list(
+                            &mut dns_policy,
+                            &source.id,
+                            deduped,
+                        )
+                        .map_err(routing_error_to_policy)?;
+                    }
+                } else {
+                    validated_routing_lists.insert(source.id.as_str(), deduped);
+                }
+            }
+        }
+    }
+    if let Some(ref dns_policy) = dns_policy {
+        validate_dns_policy_domains(dns_policy)?;
+    }
+
+    let mut builtin_rules: [Option<(Vec<String>, Vec<String>)>; 3] = [None, None, None];
+    for rule in base_model.rules {
+        builtin_rules[builtin_slot(rule.action)] = Some((rule.domains, rule.ips));
+    }
+    let mut slots = match options.slot_resolution {
+        TargetSlotResolution::Deterministic => PolicySlotMap::new(),
+        TargetSlotResolution::Fixed(fixed) => fixed.clone(),
+    };
+    let mut rules = Vec::with_capacity(active_policy.rules.len());
+    for (idx, rule) in active_policy.rules.iter().enumerate() {
+        let index = idx as u32;
+        match rule {
+            PolicyRule::Builtin { action } => {
+                if let Some((domains, ips)) = builtin_rules[builtin_slot(*action)].take() {
+                    rules.push(EffectiveRuleV2 {
+                        id: builtin_rule_id(*action).to_owned(),
+                        target: EffectiveTarget::from(*action),
+                        domains,
+                        ips,
+                        origin: EffectiveRouteOrigin::Builtin {
+                            action: *action,
+                            index,
+                        },
+                    });
+                }
+            }
+            PolicyRule::Custom {
+                id,
+                domains,
+                ips,
+                target,
+            } => {
+                let (domains, ips) = normalize_custom_matchers(domains, ips)?;
+                let target = resolve_effective_target(
+                    target,
+                    &mut slots,
+                    options.catalog,
+                    options.slot_resolution,
+                )?;
+                rules.push(EffectiveRuleV2 {
+                    id: id.clone(),
+                    target,
+                    domains,
+                    ips,
+                    origin: EffectiveRouteOrigin::Custom { index },
+                });
+            }
+            PolicyRule::Managed { source_id, target } => {
+                if let Some(domains) = validated_routing_lists.get(source_id.as_str())
+                    && !domains.is_empty()
+                {
+                    let target = resolve_effective_target(
+                        target,
+                        &mut slots,
+                        options.catalog,
+                        options.slot_resolution,
+                    )?;
+                    rules.push(EffectiveRuleV2 {
+                        id: format!("managed:{source_id}"),
+                        target,
+                        domains: domains.clone(),
+                        ips: Vec::new(),
+                        origin: EffectiveRouteOrigin::Managed {
+                            source_id: source_id.clone(),
+                            index,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    let route_model = RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules,
+        dns_servers: base_model.dns_servers,
+        static_hosts: base_model.static_hosts,
+        fallback_action: base_model.fallback_action,
+        domain_strategy: base_model.domain_strategy,
+        fake_dns: base_model.fake_dns,
+        dns_policy,
+    };
+    route_model.validate()?;
+    Ok(ResolvedRouteModelV2 {
+        route_model,
+        slots,
+        missing_managed_sources,
+    })
+}
+
+/// Validates and normalizes one custom domain matcher (IDN punycode for domain/full/keyword/bare).
+pub fn normalize_domain_matcher(target: &str) -> Result<String, PolicyError> {
+    validate_domain_matcher(target)?;
+    let normalized = crate::routing::punycode_site(target);
+    let preserve = [
+        "regexp:",
+        "geosite:",
+        "ext:",
+        "ext-domain:",
+        "ext-site:",
+        "dotless:",
+    ]
+    .iter()
+    .any(|p| target.starts_with(p));
+    if !target.is_ascii() && !preserve && !normalized.is_ascii() {
+        return Err(PolicyError::InvalidField("domains"));
+    }
+    validate_domain_matcher(&normalized)?;
+    Ok(normalized)
+}
+
+/// Validates and normalizes one custom IP/CIDR/GeoIP matcher (negated GeoIP beside code and
+/// canonical IPv4/IPv6 CIDR host-bit masking, unmapping IPv4-mapped IPv6 addresses like Xray).
+pub fn normalize_ip_matcher(target: &str) -> Result<String, PolicyError> {
+    validate_ip_matcher(target)?;
+    let bare = target.trim_start_matches('!');
+    if bare.starts_with("geoip:") || bare.starts_with("ext:") || bare.starts_with("ext-ip:") {
+        let normalized = crate::routing::negation_beside_code(target);
+        validate_ip_matcher(&normalized)?;
+        return Ok(normalized);
+    }
+    let negated = (target.len() - bare.len()) % 2 == 1;
+    let (addr_str, prefix_opt) = bare
+        .split_once('/')
+        .map_or((bare, None), |(a, p)| (a, Some(p)));
+    let parsed: IpAddr = addr_str
+        .parse()
+        .map_err(|_| PolicyError::InvalidField("ips"))?;
+    let canonical = match parsed {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+    };
+    let body = match (canonical, prefix_opt) {
+        (IpAddr::V4(v4), None) => v4.to_string(),
+        (IpAddr::V4(v4), Some(p)) => {
+            let prefix: u8 = p.parse().map_err(|_| PolicyError::InvalidField("ips"))?;
+            if prefix > 32 {
+                return Err(PolicyError::InvalidField("ips"));
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u32 << (32 - prefix)
+            };
+            format!("{}/{prefix}", Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        (IpAddr::V6(v6), None) => v6.to_string(),
+        (IpAddr::V6(v6), Some(p)) => {
+            let prefix: u8 = p.parse().map_err(|_| PolicyError::InvalidField("ips"))?;
+            if prefix > 128 {
+                return Err(PolicyError::InvalidField("ips"));
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u128 << (128 - prefix)
+            };
+            format!("{}/{prefix}", Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    };
+    let normalized = if negated { format!("!{body}") } else { body };
+    validate_ip_matcher(&normalized)?;
+    Ok(normalized)
+}
+
+fn normalize_custom_matchers(
+    domains: &[String],
+    ips: &[String],
+) -> Result<(Vec<String>, Vec<String>), PolicyError> {
+    if domains.is_empty() && ips.is_empty() {
+        return Err(PolicyError::InvalidField("matchers"));
+    }
+    let (mut norm_domains, mut seen_domains) = (Vec::with_capacity(domains.len()), BTreeSet::new());
+    for d in domains {
+        let n = normalize_domain_matcher(d)?;
+        if seen_domains.insert(n.clone()) {
+            norm_domains.push(n);
+        }
+    }
+    let (mut norm_ips, mut seen_ips) = (Vec::with_capacity(ips.len()), BTreeSet::new());
+    for ip in ips {
+        let n = normalize_ip_matcher(ip)?;
+        if seen_domains.contains(&n) {
+            return Err(PolicyError::InvalidField("ips"));
+        }
+        if seen_ips.insert(n.clone()) {
+            norm_ips.push(n);
+        }
+    }
+    Ok((norm_domains, norm_ips))
+}
+
+fn builtin_slot(action: RouteAction) -> usize {
+    match action {
+        RouteAction::Block => 0,
+        RouteAction::Direct => 1,
+        RouteAction::Proxy => 2,
+    }
+}
+
+fn builtin_rule_id(action: RouteAction) -> &'static str {
+    match action {
+        RouteAction::Block => "builtin:block",
+        RouteAction::Direct => "builtin:direct",
+        RouteAction::Proxy => "builtin:proxy",
+    }
+}
+
+fn resolve_effective_target(
+    target: &PolicyTarget,
+    slots: &mut PolicySlotMap,
+    catalog: Option<&PolicyCatalogContext>,
+    mode: TargetSlotResolution<'_>,
+) -> Result<EffectiveTarget, PolicyError> {
+    match target {
+        PolicyTarget::Block => Ok(EffectiveTarget::Block),
+        PolicyTarget::Direct => Ok(EffectiveTarget::Direct),
+        PolicyTarget::Proxy => Ok(EffectiveTarget::Proxy),
+        PolicyTarget::Unavailable { reason } => {
+            Ok(EffectiveTarget::Unavailable { reason: *reason })
+        }
+        PolicyTarget::Server { server } => Ok(EffectiveTarget::Server {
+            slot: match mode {
+                TargetSlotResolution::Deterministic => slots.intern_server(server)?,
+                TargetSlotResolution::Fixed(fixed) => fixed
+                    .server_slot(server)
+                    .ok_or(PolicyError::ReferenceMissing("server"))?,
+            },
+        }),
+        PolicyTarget::Group { group_id } => Ok(EffectiveTarget::Group {
+            slot: match mode {
+                TargetSlotResolution::Deterministic => {
+                    if let Some(catalog) = catalog {
+                        let group = catalog
+                            .groups
+                            .get(group_id)
+                            .ok_or(PolicyError::ReferenceMissing("groupId"))?;
+                        for member in &group.members {
+                            slots.intern_server(&member.server)?;
+                        }
+                    }
+                    slots.intern_group(group_id)?
+                }
+                TargetSlotResolution::Fixed(fixed) => fixed
+                    .group_slot(group_id)
+                    .ok_or(PolicyError::ReferenceMissing("groupId"))?,
+            },
+        }),
+    }
+}
+
+fn validate_dns_policy_domains(dns_policy: &crate::model::DnsPolicy) -> Result<(), PolicyError> {
+    let bad = |d: &str| {
+        d.is_empty()
+            || d.len() > MAX_POLICY_MATCHER_BYTES
+            || crate::compiler::unreadable_geodata(d)
+            || crate::compiler::invalid_regexp(d)
+            || d.chars().any(char::is_whitespace)
+            || d.parse::<IpAddr>().is_ok()
+            || d.contains('/')
+    };
+    if dns_policy
+        .domestic_domains
+        .as_ref()
+        .is_some_and(|ds| ds.iter().any(|d| bad(d)))
+    {
+        return Err(PolicyError::InvalidField("dns"));
+    }
+    if dns_policy.lookups.iter().any(|r| {
+        r.domains
+            .as_ref()
+            .is_some_and(|ds| ds.iter().any(|d| bad(d)))
+    }) {
+        return Err(PolicyError::InvalidField("dnsLookups"));
+    }
+    Ok(())
+}
+
+fn routing_error_to_policy(err: RoutingError) -> PolicyError {
+    match err {
+        RoutingError::TooLarge => PolicyError::Code(PolicyErrorCode::PolicyBudgetExceeded),
+        RoutingError::InvalidField(field) => PolicyError::InvalidField(field),
+        RoutingError::Empty
+        | RoutingError::UnsupportedLink
+        | RoutingError::InvalidBase64
+        | RoutingError::InvalidJson => PolicyError::InvalidField("profile"),
+    }
+}
+
 pub(crate) fn ensure_limit(
     field: &'static str,
     actual: usize,
@@ -1151,7 +1945,11 @@ pub(crate) fn validate_rule_matchers(
         .len()
         .checked_add(ips.len())
         .and_then(|n| total_matchers.checked_add(n))
-        .ok_or(PolicyError::InvalidField("matchers"))?;
+        .ok_or(PolicyError::LimitExceeded {
+            field: "matchers",
+            actual: usize::MAX,
+            max: MAX_ROUTING_TARGETS,
+        })?;
     ensure_limit("matchers", count, MAX_ROUTING_TARGETS)?;
     *total_matchers = count;
     let mut seen = BTreeSet::new();

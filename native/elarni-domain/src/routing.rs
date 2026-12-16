@@ -6,11 +6,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use url::Url;
 
-use crate::model::{RouteAction, RouteDomainStrategy, RouteModel, RouteRule};
+use crate::model::{
+    DnsPolicy, RouteAction, RouteDomainStrategy, RouteModel, RouteModelV2, RouteRule,
+};
 
 pub const MAX_ROUTING_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ROUTING_TARGETS: usize = 100_000;
 pub const MAX_DNS_HOSTS: usize = 4_096;
+pub(crate) const MAX_ROUTE_MODEL_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_MANAGED_SOURCES: usize = 125;
 const MAX_URL_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -110,20 +114,7 @@ pub fn merge_managed_routing(
         let Some(domains) = lists.get(&source.id) else {
             continue;
         };
-        // Revalidate persisted normalized data at the native trust boundary.
-        let prefix = match source.match_mode {
-            ManagedMatchMode::Exact => "full:",
-            ManagedMatchMode::Subdomains => "domain:",
-        };
-        for domain in domains {
-            let raw = domain
-                .strip_prefix(prefix)
-                .ok_or(RoutingError::InvalidField("managedDomain"))?;
-            if parse_managed_domains(raw, source.match_mode)? != [domain.clone()] {
-                return Err(RoutingError::InvalidField("managedDomain"));
-            }
-        }
-        let domains = deduplicate(domains);
+        let domains = validate_persisted_managed_domains(domains, source.match_mode)?;
         if domains.is_empty() {
             continue;
         }
@@ -132,22 +123,7 @@ pub fn merge_managed_routing(
             ManagedDestination::Direct => RouteAction::Direct,
             ManagedDestination::Proxy => RouteAction::Proxy,
             ManagedDestination::Dns => {
-                let policy = routes
-                    .dns_policy
-                    .as_mut()
-                    .ok_or(RoutingError::InvalidField("DNS"))?;
-                let existing = if policy.lookups.is_empty() {
-                    policy.domestic_domains.get_or_insert_with(Vec::new)
-                } else {
-                    let row = policy
-                        .lookups
-                        .iter()
-                        .position(|row| row.lists.contains(&source.id))
-                        .ok_or(RoutingError::InvalidField("DnsLookups"))?;
-                    policy.lookups[row].domains.get_or_insert_with(Vec::new)
-                };
-                existing.extend(domains);
-                *existing = deduplicate(existing);
+                merge_dns_managed_list(&mut routes.dns_policy, &source.id, domains)?;
                 continue;
             }
         };
@@ -161,6 +137,57 @@ pub fn merge_managed_routing(
     crate::compiler::validate_routing_model(&routes)
         .map_err(|_| RoutingError::InvalidField("compiler"))?;
     Ok(routes)
+}
+
+pub(crate) fn validate_persisted_managed_domains(
+    domains: &[String],
+    mode: ManagedMatchMode,
+) -> Result<Vec<String>, RoutingError> {
+    // Revalidate persisted normalized data at the native trust boundary.
+    let prefix = match mode {
+        ManagedMatchMode::Exact => "full:",
+        ManagedMatchMode::Subdomains => "domain:",
+    };
+    for domain in domains {
+        let raw = domain
+            .strip_prefix(prefix)
+            .ok_or(RoutingError::InvalidField("managedDomain"))?;
+        if parse_managed_domains(raw, mode)? != [domain.clone()] {
+            return Err(RoutingError::InvalidField("managedDomain"));
+        }
+    }
+    Ok(deduplicate(domains))
+}
+
+pub(crate) fn merge_dns_managed_list(
+    dns_policy: &mut Option<DnsPolicy>,
+    source_id: &str,
+    domains: Vec<String>,
+) -> Result<(), RoutingError> {
+    let policy = dns_policy
+        .as_mut()
+        .ok_or(RoutingError::InvalidField("DNS"))?;
+    let existing = if policy.lookups.is_empty() {
+        policy.domestic_domains.get_or_insert_with(Vec::new)
+    } else {
+        let row = policy
+            .lookups
+            .iter()
+            .position(|row| row.lists.iter().any(|id| id == source_id))
+            .ok_or(RoutingError::InvalidField("DnsLookups"))?;
+        policy.lookups[row].domains.get_or_insert_with(Vec::new)
+    };
+    existing.extend(domains);
+    *existing = deduplicate(existing);
+    Ok(())
+}
+
+pub(crate) fn checked_dns_policy_target_count(policy: &DnsPolicy) -> Option<usize> {
+    let mut total = policy.domestic_domains.as_ref().map_or(0, Vec::len);
+    for row in &policy.lookups {
+        total = total.checked_add(row.domains.as_ref().map_or(0, Vec::len))?;
+    }
+    total.checked_add(policy.system_domains.len())
 }
 
 pub fn validate_effective_targets(routes: &RouteModel) -> Result<(), RoutingError> {
@@ -180,19 +207,45 @@ pub fn validate_effective_targets(routes: &RouteModel) -> Result<(), RoutingErro
         });
     if count > MAX_ROUTING_TARGETS
         || routes.rules.len() > 128
-        || encoded_len(routes)? > 8 * 1024 * 1024
+        || encoded_json_len(routes)? > MAX_ROUTE_MODEL_BYTES
     {
         return Err(RoutingError::TooLarge);
     }
     Ok(())
 }
 
-// The size of the model as JSON, without building the JSON.
-fn encoded_len(routes: &RouteModel) -> Result<usize, RoutingError> {
+/// Checks v2 effective route model rule count (<= 128), aggregate matcher target count
+/// across all rules and DNS lists (<= 100,000, checked arithmetic), and serialized size (<= 8 MiB).
+pub fn validate_effective_targets_v2(routes: &RouteModelV2) -> Result<(), RoutingError> {
+    if routes.rules.len() > crate::policy::MAX_POLICY_RULES {
+        return Err(RoutingError::TooLarge);
+    }
+    let mut count = 0usize;
+    for rule in &routes.rules {
+        count = count
+            .checked_add(rule.domains.len())
+            .and_then(|n| n.checked_add(rule.ips.len()))
+            .ok_or(RoutingError::TooLarge)?;
+    }
+    if let Some(policy) = &routes.dns_policy {
+        let dns_count = checked_dns_policy_target_count(policy).ok_or(RoutingError::TooLarge)?;
+        count = count.checked_add(dns_count).ok_or(RoutingError::TooLarge)?;
+    }
+    if count > MAX_ROUTING_TARGETS || encoded_json_len(routes)? > MAX_ROUTE_MODEL_BYTES {
+        return Err(RoutingError::TooLarge);
+    }
+    Ok(())
+}
+
+// The size of a serializable model as JSON, without building the JSON buffer.
+pub(crate) fn encoded_json_len<T: Serialize>(value: &T) -> Result<usize, RoutingError> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("encoded length overflow"))?;
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -200,7 +253,7 @@ fn encoded_len(routes: &RouteModel) -> Result<usize, RoutingError> {
         }
     }
     let mut count = Count(0);
-    serde_json::to_writer(&mut count, routes).map_err(|_| RoutingError::InvalidJson)?;
+    serde_json::to_writer(&mut count, value).map_err(|_| RoutingError::InvalidJson)?;
     Ok(count.0)
 }
 
@@ -289,7 +342,7 @@ pub enum RouteOrder {
 }
 
 impl RouteOrder {
-    pub(crate) fn actions(self) -> [RouteAction; 3] {
+    pub fn actions(self) -> [RouteAction; 3] {
         use RouteAction::{Block, Direct, Proxy};
         match self {
             Self::BlockDirectProxy => [Block, Direct, Proxy],
@@ -298,6 +351,19 @@ impl RouteOrder {
             Self::DirectProxyBlock => [Direct, Proxy, Block],
             Self::ProxyBlockDirect => [Proxy, Block, Direct],
             Self::ProxyDirectBlock => [Proxy, Direct, Block],
+        }
+    }
+
+    pub fn from_actions(actions: [RouteAction; 3]) -> Option<Self> {
+        use RouteAction::{Block, Direct, Proxy};
+        match actions {
+            [Block, Direct, Proxy] => Some(Self::BlockDirectProxy),
+            [Block, Proxy, Direct] => Some(Self::BlockProxyDirect),
+            [Direct, Block, Proxy] => Some(Self::DirectBlockProxy),
+            [Direct, Proxy, Block] => Some(Self::DirectProxyBlock),
+            [Proxy, Block, Direct] => Some(Self::ProxyBlockDirect),
+            [Proxy, Direct, Block] => Some(Self::ProxyDirectBlock),
+            _ => None,
         }
     }
 }
@@ -901,6 +967,31 @@ impl HappRoutingProfile {
         Ok(())
     }
 
+    pub(crate) fn raw_target_count(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for list in [
+            &self.direct_sites,
+            &self.direct_ip,
+            &self.proxy_sites,
+            &self.proxy_ip,
+            &self.block_sites,
+            &self.block_ip,
+        ] {
+            total = total.checked_add(list.len())?;
+        }
+        if let Some(domains) = &self.domestic_dns_domains {
+            total = total.checked_add(domains.len())?;
+        }
+        if let Some(lookups) = &self.dns_lookups {
+            for row in &lookups.resolvers {
+                if let Some(domains) = &row.domains {
+                    total = total.checked_add(domains.len())?;
+                }
+            }
+        }
+        Some(total)
+    }
+
     /// Leaves out the names asked of the network's own resolver: only the user turns that on, so
     /// an imported or refreshed profile cannot. Whether there were any.
     pub fn without_system_dns(&mut self) -> bool {
@@ -932,7 +1023,7 @@ pub(crate) fn host_key(host: &str) -> String {
 
 /// Xray reads a leading `!` like one before the code (`!geoip:ru` is
 /// `geoip:!ru`), but geofile reducers find codes only after the prefix.
-fn negation_beside_code(target: &str) -> String {
+pub(crate) fn negation_beside_code(target: &str) -> String {
     let rest = target.trim_start_matches('!');
     let split = if rest.starts_with("geoip:") {
         Some("geoip:".len())
@@ -1114,7 +1205,7 @@ fn preferred_ip<'a>(current: &'a str, legacy: &'a str) -> &'a str {
     if current.is_empty() { legacy } else { current }
 }
 
-fn deduplicate(values: &[String]) -> Vec<String> {
+pub(crate) fn deduplicate(values: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     values
         .iter()

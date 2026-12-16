@@ -508,6 +508,16 @@ pub enum EffectiveTarget {
     Unavailable { reason: UnavailableReason },
 }
 
+impl From<RouteAction> for EffectiveTarget {
+    fn from(action: RouteAction) -> Self {
+        match action {
+            RouteAction::Block => Self::Block,
+            RouteAction::Direct => Self::Direct,
+            RouteAction::Proxy => Self::Proxy,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawEffectiveTarget {
@@ -558,6 +568,16 @@ pub enum EffectiveRouteOrigin {
     Builtin { action: RouteAction, index: u32 },
     Custom { index: u32 },
     Managed { source_id: String, index: u32 },
+}
+
+impl EffectiveRouteOrigin {
+    pub const fn index(&self) -> u32 {
+        match self {
+            Self::Builtin { index, .. } | Self::Custom { index } | Self::Managed { index, .. } => {
+                *index
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -785,6 +805,35 @@ impl RouteModelV2 {
             prev_index = Some(index);
             validate_rule_matchers(&rule.domains, &rule.ips, &mut total_matchers)?;
         }
+        if let Some(dns_policy) = &self.dns_policy {
+            let dns_targets = crate::routing::checked_dns_policy_target_count(dns_policy).ok_or(
+                PolicyError::LimitExceeded {
+                    field: "matchers",
+                    actual: usize::MAX,
+                    max: crate::routing::MAX_ROUTING_TARGETS,
+                },
+            )?;
+            total_matchers =
+                total_matchers
+                    .checked_add(dns_targets)
+                    .ok_or(PolicyError::LimitExceeded {
+                        field: "matchers",
+                        actual: usize::MAX,
+                        max: crate::routing::MAX_ROUTING_TARGETS,
+                    })?;
+            ensure_limit(
+                "matchers",
+                total_matchers,
+                crate::routing::MAX_ROUTING_TARGETS,
+            )?;
+        }
+        let encoded_bytes = crate::routing::encoded_json_len(self)
+            .map_err(|_| PolicyError::InvalidField("routeModel"))?;
+        ensure_limit(
+            "routeModelBytes",
+            encoded_bytes,
+            crate::routing::MAX_ROUTE_MODEL_BYTES,
+        )?;
         Ok(())
     }
 }

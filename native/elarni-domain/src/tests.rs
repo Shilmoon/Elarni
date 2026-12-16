@@ -2300,3 +2300,166 @@ fn custom_dns_is_checked_as_the_tunnel_reads_it() {
         ELARNI_STATUS_INVALID_ARGUMENT
     );
 }
+
+#[test]
+fn v2_legacy_derivation_and_compiler_match_all_six_orders_and_new_profile_default() {
+    use crate::compiler::{CompiledRouteArmKind, compile_routes, compile_routes_v2};
+    use crate::model::{EffectiveRouteOrigin, EffectiveTarget, RouteDomainStrategy};
+    use crate::policy::{
+        ManagedListState, RouteModelV2Options, materialize_routing_policy,
+        resolve_effective_route_model_v2,
+    };
+    use crate::routing::{RouteOrder, validate_effective_targets_v2};
+
+    let all_orders = [
+        (None, RouteOrder::BlockProxyDirect),
+        (Some("block-direct-proxy"), RouteOrder::BlockDirectProxy),
+        (Some("block-proxy-direct"), RouteOrder::BlockProxyDirect),
+        (Some("direct-block-proxy"), RouteOrder::DirectBlockProxy),
+        (Some("direct-proxy-block"), RouteOrder::DirectProxyBlock),
+        (Some("proxy-block-direct"), RouteOrder::ProxyBlockDirect),
+        (Some("proxy-direct-block"), RouteOrder::ProxyDirectBlock),
+    ];
+    for (raw_order, expected_order) in all_orders {
+        let mut value = routing_profile();
+        if let Some(order) = raw_order {
+            value["RouteOrder"] = json!(order);
+        }
+        value["GlobalProxy"] = json!("false");
+        value["DomainStrategy"] = json!("IPOnDemand");
+        value["FakeDNS"] = json!("true");
+        value["DnsHosts"] = json!({"Office.Example.Invalid": "198.51.100.10"});
+        value["BlockSites"] = json!(["geosite:category-ads-all", "domain:пример.рф"]);
+        value["BlockIp"] = json!(["!geoip:cn"]);
+        value["DirectSites"] = json!(["domain:.рф", "domain:overlap.example"]);
+        value["DirectIp"] = json!(["geoip:private", "192.0.2.0/24"]);
+        value["ProxySites"] = json!(["geosite:youtube", "domain:overlap.example"]);
+        value["ProxyIp"] = json!(["2001:db8::/32"]);
+        value["DnsLookups"] = json!({
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+                {"Type": "DoU", "IP": "8.8.8.8", "Domains": ["domain:ru"], "Lists": ["dns-list"]}
+            ],
+            "SystemDomains": ["*.internal.lan"]
+        });
+        value["ManagedSources"] = json!([
+            {"id": "dns-list", "url": "https://lists.example.invalid/dns.txt", "destination": "dns", "matchMode": "exact"},
+            {"id": "m-block", "url": "https://lists.example.invalid/b.txt", "destination": "block", "matchMode": "subdomains"},
+            {"id": "m-direct", "url": "https://lists.example.invalid/d.txt", "destination": "direct", "matchMode": "exact"}
+        ]);
+        let RoutingImport::Add { profile, .. } = decode_routing(&value.to_string()).unwrap() else {
+            panic!("expected routing profile");
+        };
+        assert_eq!(profile.route_order, expected_order);
+
+        let legacy_lists = BTreeMap::from([
+            ("dns-list".to_owned(), vec!["full:bank.example".to_owned()]),
+            ("m-block".to_owned(), vec!["domain:ads.example".to_owned()]),
+            ("m-direct".to_owned(), vec!["full:local.example".to_owned()]),
+        ]);
+        let v1 = merge_managed_routing(&profile, &legacy_lists).unwrap();
+        let v1_xray = compile_routes(&v1.rules, v1.fallback_action).unwrap();
+
+        let v2_lists: BTreeMap<_, _> = legacy_lists
+            .iter()
+            .map(|(k, v)| (k.clone(), ManagedListState::Ready(v.clone())))
+            .collect();
+        let resolved_legacy = resolve_effective_route_model_v2(
+            &profile,
+            None,
+            &v2_lists,
+            &RouteModelV2Options::default(),
+        )
+        .unwrap();
+        let materialized = materialize_routing_policy(&profile).unwrap();
+        let resolved_materialized = resolve_effective_route_model_v2(
+            &profile,
+            Some(&materialized),
+            &v2_lists,
+            &RouteModelV2Options::default(),
+        )
+        .unwrap();
+        assert_eq!(resolved_legacy, resolved_materialized);
+        validate_effective_targets_v2(&resolved_legacy.route_model).unwrap();
+
+        let m = &resolved_legacy.route_model;
+        assert_eq!(m.fallback_action, Some(RouteAction::Direct));
+        assert_eq!(m.domain_strategy, Some(RouteDomainStrategy::IpOnDemand));
+        assert!(m.fake_dns);
+        assert_eq!(m.dns_servers, v1.dns_servers);
+        assert_eq!(m.static_hosts, v1.static_hosts);
+        assert_eq!(m.dns_policy, v1.dns_policy);
+        // Built-ins follow RouteOrder; non-DNS managed lists trail in declaration order; DNS never enters rules.
+        let targets: Vec<_> = m.rules.iter().map(|r| r.target).collect();
+        let mut expected_targets: Vec<_> = expected_order
+            .actions()
+            .into_iter()
+            .map(EffectiveTarget::from)
+            .collect();
+        expected_targets.extend([EffectiveTarget::Block, EffectiveTarget::Direct]);
+        assert_eq!(targets, expected_targets, "order={raw_order:?}");
+        assert!(m.rules.iter().all(|r| r.id != "managed:dns-list"));
+        assert_eq!(
+            m.rules[3].origin,
+            EffectiveRouteOrigin::Managed {
+                source_id: "m-block".into(),
+                index: 3
+            }
+        );
+
+        let compiled_v2 = compile_routes_v2(m).unwrap();
+        assert_eq!(compiled_v2.xray_rules(), v1_xray, "order={raw_order:?}");
+        // Each mixed built-in rule expands into adjacent Domain then IP arms sharing one logical ID.
+        assert_eq!(compiled_v2.arms[0].arm, CompiledRouteArmKind::Domain);
+        assert_eq!(compiled_v2.arms[1].arm, CompiledRouteArmKind::Ip);
+        assert_eq!(
+            compiled_v2.arms[0].logical_rule_id,
+            compiled_v2.arms[1].logical_rule_id
+        );
+    }
+}
+
+#[test]
+fn validate_effective_targets_v2_enforces_exact_target_and_size_bounds() {
+    use crate::model::{
+        EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, ROUTE_MODEL_V2_VERSION,
+        RouteModelV2,
+    };
+    use crate::routing::{RoutingError, validate_effective_targets_v2};
+
+    let make_model = |domains: Vec<String>| RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules: vec![EffectiveRuleV2 {
+            id: "r0".into(),
+            target: EffectiveTarget::Block,
+            domains,
+            ips: vec![],
+            origin: EffectiveRouteOrigin::Custom { index: 0 },
+        }],
+        dns_servers: vec![],
+        static_hosts: BTreeMap::new(),
+        fallback_action: Some(RouteAction::Proxy),
+        domain_strategy: None,
+        fake_dns: false,
+        dns_policy: None,
+    };
+
+    let at_100k = make_model((0..100_000).map(|i| format!("full:{i}.a")).collect());
+    validate_effective_targets_v2(&at_100k).unwrap();
+    let over_100k = make_model((0..100_001).map(|i| format!("full:{i}.a")).collect());
+    assert_eq!(
+        validate_effective_targets_v2(&over_100k),
+        Err(RoutingError::TooLarge)
+    );
+
+    // 8 MiB serialized ceiling triggered independently of the 100,000 target count cap.
+    let pad = "a".repeat(440);
+    let under_8mib = make_model((0..17_000).map(|i| format!("full:{i}.{pad}")).collect());
+    validate_effective_targets_v2(&under_8mib).unwrap();
+    let over_8mib = make_model((0..20_000).map(|i| format!("full:{i}.{pad}")).collect());
+    assert_eq!(
+        validate_effective_targets_v2(&over_8mib),
+        Err(RoutingError::TooLarge)
+    );
+}

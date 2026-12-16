@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::model::{
-    CompileRequest, PacketBackend, PreferredIp, RouteAction, RouteDomainStrategy, RouteRule,
-    RuntimeOptions,
+    CompileRequest, EffectiveRuleV2, EffectiveTarget, PacketBackend, PreferredIp, RouteAction,
+    RouteDomainStrategy, RouteModelV2, RouteRule, RuntimeOptions,
 };
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -42,6 +42,8 @@ pub enum CompileError {
     InvalidFragmentation,
     #[error("connection idle timeout is invalid")]
     InvalidConnectionIdle,
+    #[error("policy server and group targets are not supported by this compiler path")]
+    UnsupportedPolicyTarget,
 }
 
 pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileError> {
@@ -2344,4 +2346,134 @@ pub(crate) fn compile_routes(
     };
     result.push(fallback_rule(fallback));
     Ok(result)
+}
+
+/// Kind of Xray field arm emitted for one logical [`EffectiveRuleV2`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompiledRouteArmKind {
+    Domain,
+    Ip,
+}
+
+/// One compiled Xray field routing rule paired with its logical v2 rule identity.
+#[derive(Clone, Eq, PartialEq)]
+pub struct CompiledRouteArmV2 {
+    pub logical_rule_id: String,
+    pub logical_index: u32,
+    pub arm: CompiledRouteArmKind,
+    pub rule: Value,
+}
+
+// Redacts logical rule IDs, domains, and IPs carried inside compiled routing rules.
+impl std::fmt::Debug for CompiledRouteArmV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CompiledRouteArmV2([REDACTED], logical_index={}, arm={:?})",
+            self.logical_index, self.arm
+        )
+    }
+}
+
+/// Ordered Xray routing rules expanded from a [`RouteModelV2`] in strict first-match order.
+#[derive(Clone, Eq, PartialEq)]
+pub struct CompiledRoutesV2 {
+    pub arms: Vec<CompiledRouteArmV2>,
+    pub fallback: Value,
+}
+
+impl std::fmt::Debug for CompiledRoutesV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CompiledRoutesV2(arms={})", self.arms.len())
+    }
+}
+
+impl CompiledRoutesV2 {
+    /// Flattens the ordered domain/IP arms followed by the fallback rule into Xray's rule list.
+    pub fn xray_rules(&self) -> Vec<Value> {
+        let mut out = Vec::with_capacity(self.arms.len() + 1);
+        out.extend(self.arms.iter().map(|arm| arm.rule.clone()));
+        out.push(self.fallback.clone());
+        out
+    }
+}
+
+/// Expands one logical [`EffectiveRuleV2`] into one or two adjacent Xray field rules (domain arm
+/// first, then IP arm) sharing the same logical rule ID and index.
+pub fn expand_effective_rule_v2(
+    rule: &EffectiveRuleV2,
+    outbound_tag: &str,
+) -> Result<Vec<CompiledRouteArmV2>, CompileError> {
+    if outbound_tag.is_empty() || (rule.domains.is_empty() && rule.ips.is_empty()) {
+        return Err(CompileError::InvalidRoute);
+    }
+    let mut claimed = BTreeSet::new();
+    for target in rule.domains.iter().chain(&rule.ips) {
+        if target.is_empty()
+            || target.len() > 512
+            || unreadable_geodata(target)
+            || invalid_regexp(target)
+            || !claimed.insert(target.as_str())
+        {
+            return Err(CompileError::InvalidRoute);
+        }
+    }
+    if !rule.ips.iter().all(|target| valid_ip_target(target)) {
+        return Err(CompileError::InvalidRoute);
+    }
+    let mut arms = Vec::with_capacity(2);
+    // Domain and IP matchers are alternatives; Xray ANDs fields within a single rule.
+    if !rule.domains.is_empty() {
+        let domains: Vec<_> = rule
+            .domains
+            .iter()
+            .map(|domain| {
+                domain
+                    .strip_prefix("domain:.")
+                    .map_or_else(|| domain.clone(), |suffix| format!("domain:{suffix}"))
+            })
+            .collect();
+        arms.push(CompiledRouteArmV2 {
+            logical_rule_id: rule.id.clone(),
+            logical_index: rule.origin.index(),
+            arm: CompiledRouteArmKind::Domain,
+            rule: json!({"type": "field", "outboundTag": outbound_tag, "domain": domains}),
+        });
+    }
+    if !rule.ips.is_empty() {
+        arms.push(CompiledRouteArmV2 {
+            logical_rule_id: rule.id.clone(),
+            logical_index: rule.origin.index(),
+            arm: CompiledRouteArmKind::Ip,
+            rule: json!({"type": "field", "outboundTag": outbound_tag, "ip": rule.ips}),
+        });
+    }
+    Ok(arms)
+}
+
+/// Compiles a validated [`RouteModelV2`] into ordered Xray routing arms for built-in and
+/// unavailable (fail-closed block) targets. Rejects uncompiled server/group targets until PR 08/09.
+pub fn compile_routes_v2(routes: &RouteModelV2) -> Result<CompiledRoutesV2, CompileError> {
+    routes.validate().map_err(|_| CompileError::InvalidRoute)?;
+    let mut arms = Vec::with_capacity(routes.rules.len());
+    for rule in &routes.rules {
+        let outbound = match rule.target {
+            EffectiveTarget::Proxy => "elarni-proxy",
+            EffectiveTarget::Direct => "elarni-direct",
+            EffectiveTarget::Block | EffectiveTarget::Unavailable { .. } => "elarni-block",
+            EffectiveTarget::Server { .. } | EffectiveTarget::Group { .. } => {
+                return Err(CompileError::UnsupportedPolicyTarget);
+            }
+        };
+        arms.extend(expand_effective_rule_v2(rule, outbound)?);
+    }
+    let fallback = match routes.fallback_action.unwrap_or(RouteAction::Block) {
+        RouteAction::Proxy => "elarni-proxy",
+        RouteAction::Direct => "elarni-direct",
+        RouteAction::Block => "elarni-block",
+    };
+    Ok(CompiledRoutesV2 {
+        arms,
+        fallback: fallback_rule(fallback),
+    })
 }
