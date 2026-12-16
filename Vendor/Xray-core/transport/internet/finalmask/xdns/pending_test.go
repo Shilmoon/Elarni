@@ -131,7 +131,7 @@ func newTestClient(a *account, domain *Domain, extraPoll int32, resolvers ...Res
 	for i := range endpoints {
 		endpoints[i] = fmt.Sprint("test:", i)
 	}
-	return newClient(a, []*Domain{domain}, resolvers, endpoints, extraPoll)
+	return newClient(a, []*Domain{domain}, resolvers, endpoints, extraPoll, nil)
 }
 
 // eventually waits for what another goroutine is to do.

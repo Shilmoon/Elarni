@@ -9,7 +9,10 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
+	"github.com/xtls/xray-core/transport/internet/finalmask/xdns"
 )
 
 // limitedWriter takes accept segments and answers err to every later one; without err it takes them all.
@@ -137,4 +140,29 @@ func (w *failingWriter) Write(Segment) error {
 		return io.ErrShortWrite
 	}
 	return nil
+}
+
+func TestXDNSQueryBudgetBelongsToOneStream(t *testing.T) {
+	config := &internet.StreamConfig{
+		ProtocolName: ProtocolName,
+		Udpmasks:     []*serial.TypedMessage{serial.ToTypedMessage(&xdns.Config{QueriesPerSecond: 500})},
+	}
+	stream := func() *xdns.Mask {
+		t.Helper()
+		settings, err := internet.ToMemoryStreamConfig(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mask, ok := settings.FinalMask.UDPMasks()[0].(*xdns.Mask)
+		if !ok || mask.QueriesPerSecond != 500 {
+			t.Fatal("the stream has no provider query budget")
+		}
+		if _, ok := any(mask).(interface{ HandleDial() }); !ok {
+			t.Fatal("the stream lost XDNS socket ownership")
+		}
+		return mask
+	}
+	if stream() == stream() {
+		t.Fatal("two handlers share their provider budget")
+	}
 }

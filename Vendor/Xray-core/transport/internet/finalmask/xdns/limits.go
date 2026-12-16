@@ -60,14 +60,48 @@ func SetLimits(l Limits) error {
 	}
 	process.mu.Lock()
 	defer process.mu.Unlock()
-	process.lim = l
+	process.configure(l)
 	return nil
 }
 
 var errTooManyClients = errors.New("xdns: too many clients")
 
 // process is the account of every client NewClient makes.
-var process = newAccount(DefaultLimits(runtime.GOOS == "android" || runtime.GOOS == "ios"), time.Now)
+var process = newProcessAccount(runtime.GOOS == "android" || runtime.GOOS == "ios", time.Now)
+
+// A budget belongs to one outbound, shared by every socket it opens. The
+// legacy budget is shared by all outbounds that omit queriesPerSecond.
+// The process account mutex protects these fields along with its own.
+type queryBudget struct {
+	interval        time.Duration
+	next            time.Time
+	queued, writing int
+}
+
+func (b *queryBudget) wait(now time.Time, extra int) time.Duration {
+	if b == nil || b.interval == 0 {
+		return 0
+	}
+	return delay(b.next, 0, b.interval, b.writing, extra, now)
+}
+
+func newProcessAccount(mobile bool, now func() time.Time) *account {
+	a := newAccount(DefaultLimits(mobile), now)
+	a.configure(a.lim)
+	return a
+}
+
+// A host override remains an upper bound even for a provider profile.
+// Restoring platform defaults restores both the shared legacy budget and
+// the higher ceiling available to explicitly configured profiles.
+func (a *account) configure(l Limits) {
+	a.lim, a.ceiling = l, l
+	a.legacy.interval = 0
+	if l == DefaultLimits(true) || l == DefaultLimits(false) {
+		a.legacy.interval, _ = spacing(l.Rate, 1)
+		a.ceiling.Rate, a.ceiling.EndpointRate = MaxQueriesPerSecond, MaxQueriesPerSecond
+	}
+}
 
 // class is how long a question may wait at most: an ACK or ping all of MaxWait, a data segment three quarters
 // of it, and a poll, which only lets the server answer, one quarter, so polls never hold up ACKs.
@@ -117,7 +151,9 @@ type account struct {
 	now func() time.Time
 	// sweepEvery is how often a client looks for expired questions
 	sweepEvery time.Duration
-	lim        Limits
+	lim        Limits // host settings, including the default legacy rate
+	ceiling    Limits // absolute process and endpoint bounds
+	legacy     queryBudget
 	next       time.Time
 	queued     int
 	writing    int
@@ -130,7 +166,7 @@ type account struct {
 
 // newAccount is an account on a monotonic clock.
 func newAccount(l Limits, now func() time.Time) *account {
-	return &account{now: now, sweepEvery: time.Second, lim: l, endpoints: make(map[string]*bucket)}
+	return &account{now: now, sweepEvery: time.Second, lim: l, ceiling: l, endpoints: make(map[string]*bucket)}
 }
 
 // spacing is the time between two questions at rate, and how far ahead of it a burst may go.
@@ -168,7 +204,7 @@ func (a *account) bucket(endpoint string) *bucket {
 func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now, lim := a.now(), a.lim
+	now, lim := a.now(), a.ceiling
 	budget := lim.MaxWait
 	switch cl {
 	case data:
@@ -189,6 +225,10 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 		b := a.bucket(endpoint)
 		b.newQueued, b.newInFlight = b.queued, b.inFlight
 		resolvers[i] = resolver{bucket: b, sends: c.resolverSends[i].Load()}
+	}
+	if b := c.budget; b != nil && b.wait(now, b.queued+n-1) > budget {
+		a.refused.Add(uint64(n))
+		return nil, false
 	}
 	index, queued := int(c.resolverIndex.Load()), a.queued
 	tickets := make([]ticket, 0, n)
@@ -227,6 +267,9 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 	}
 	c.resolverIndex.Store(uint32(index))
 	a.queued, a.inFlight = queued, a.inFlight+n
+	if c.budget != nil {
+		c.budget.queued += n
+	}
 	a.reserved.Add(uint64(n))
 	return tickets, true
 }
@@ -235,29 +278,33 @@ func (a *account) reserve(c *xdnsClient, n int, cl class) ([]ticket, bool) {
 // question still has to wait for it. Its write is under way from then on, until wrote. The questions that
 // leave keep the rate and the burst, in total and to each resolver, by the end of their writes, whenever they
 // ask and however long their writes take.
-func (a *account) depart(endpoint string) time.Duration {
+func (a *account) depart(endpoint string, budget *queryBudget) time.Duration {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now, b := a.now(), a.bucket(endpoint)
-	interval, tolerance := spacing(a.lim.Rate, a.lim.Burst)
-	endpointInterval, endpointTolerance := spacing(a.lim.EndpointRate, a.lim.EndpointBurst)
-	if wait := max(delay(a.next, tolerance, interval, a.writing, 0, now), delay(b.next, endpointTolerance, endpointInterval, b.writing, 0, now)); wait > 0 {
+	interval, tolerance := spacing(a.ceiling.Rate, a.ceiling.Burst)
+	endpointInterval, endpointTolerance := spacing(a.ceiling.EndpointRate, a.ceiling.EndpointBurst)
+	if wait := max(budget.wait(now, 0), delay(a.next, tolerance, interval, a.writing, 0, now), delay(b.next, endpointTolerance, endpointInterval, b.writing, 0, now)); wait > 0 {
 		return wait
 	}
 	a.writing, b.writing = a.writing+1, b.writing+1
 	a.queued, b.queued = max(a.queued-1, 0), max(b.queued-1, 0)
+	if budget != nil {
+		budget.queued--
+		budget.writing++
+	}
 	a.dispatched.Add(1)
 	return 0
 }
 
 // wrote tells that the write of a question to endpoint that took its turn has ended, whether it sent the
 // question or not: the question left now, and the next turns are counted from here.
-func (a *account) wrote(endpoint string) {
+func (a *account) wrote(endpoint string, budget *queryBudget) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now, b := a.now(), a.bucket(endpoint)
-	interval, _ := spacing(a.lim.Rate, a.lim.Burst)
-	endpointInterval, _ := spacing(a.lim.EndpointRate, a.lim.EndpointBurst)
+	interval, _ := spacing(a.ceiling.Rate, a.ceiling.Burst)
+	endpointInterval, _ := spacing(a.ceiling.EndpointRate, a.ceiling.EndpointBurst)
 	if a.next.Before(now) {
 		a.next = now
 	}
@@ -265,15 +312,22 @@ func (a *account) wrote(endpoint string) {
 		b.next = now
 	}
 	a.next, b.next = a.next.Add(interval), b.next.Add(endpointInterval)
+	if budget != nil {
+		budget.writing--
+		budget.next = now.Add(budget.interval)
+	}
 	a.writing, b.writing = max(a.writing-1, 0), max(b.writing-1, 0)
 }
 
 // unqueue takes n questions to endpoint that will not leave out of the queued ones.
-func (a *account) unqueue(endpoint string, n int) {
+func (a *account) unqueue(endpoint string, n int, budget *queryBudget) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b := a.bucket(endpoint)
 	a.queued, b.queued = max(a.queued-n, 0), max(b.queued-n, 0)
+	if budget != nil {
+		budget.queued -= n
+	}
 }
 
 // release returns the credit of n questions to endpoint that are answered, expired or not sent. It never

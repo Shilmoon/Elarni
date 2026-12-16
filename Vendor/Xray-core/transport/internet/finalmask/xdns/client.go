@@ -30,6 +30,17 @@ var pool4K = sync.Pool{
 	},
 }
 
+// Keep the packet and fragment pools at 4 KiB. Only a negotiated large
+// DNS response needs the larger buffer (Elarni).
+var largeAnswers = sync.Pool{New: func() any { return make([]byte, MaxEDNS0) }}
+
+func answerPool(size int) *sync.Pool {
+	if size > 4096 {
+		return &largeAnswers
+	}
+	return &pool4K
+}
+
 type packet struct {
 	p    []byte
 	addr net.Addr
@@ -53,6 +64,7 @@ type xdnsClient struct {
 	now     func() time.Time
 	// acct gives every question its turn. endpoints has, for each resolver, the name it has there (Elarni)
 	acct      *account
+	budget    *queryBudget
 	endpoints []string
 	// queue has, from qhead, the questions that wait for the pacer, in the order they were admitted, under
 	// mu. wake tells the pacer that there are new ones (Elarni)
@@ -80,12 +92,16 @@ type question struct {
 }
 
 func NewClient(c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
-	return newClientOn(process, c, dialer)
+	return newClientOn(process, c.newMask(), dialer)
 }
 
 // newClientOn makes a client of the account a. It takes the place of a client there before it opens a
 // socket; a client that fails to start returns it, as Close does (Elarni).
-func newClientOn(a *account, c *Config, dialer *finalmask.Dialer) (net.PacketConn, error) {
+func newClientOn(a *account, mask *Mask, dialer *finalmask.Dialer) (net.PacketConn, error) {
+	c := mask.Config
+	if c.QueriesPerSecond < 0 || c.QueriesPerSecond > MaxQueriesPerSecond {
+		return nil, errors.New("xdns: invalid queriesPerSecond")
+	}
 	if len(c.Domains) == 0 {
 		return nil, errors.New("empty domains")
 	}
@@ -97,6 +113,9 @@ func newClientOn(a *account, c *Config, dialer *finalmask.Dialer) (net.PacketCon
 	}
 	domains := make([]*Domain, 0, len(c.Domains))
 	for i := range c.Domains {
+		if c.Domains[i].Edns0 < 0 || c.Domains[i].Edns0 > MaxEDNS0 {
+			return nil, errors.New("xdns: invalid edns0")
+		}
 		types := make([]uint16, 0, len(c.Domains[i].Types))
 		for j := range c.Domains[i].Types {
 			types = append(types, uint16(c.Domains[i].Types[j]))
@@ -128,13 +147,13 @@ func newClientOn(a *account, c *Config, dialer *finalmask.Dialer) (net.PacketCon
 		// clients of the same resolver share its rate and its cap
 		endpoints = append(endpoints, c.Resolvers[i].Type+":"+c.Resolvers[i].Addr)
 	}
-	client := newClient(a, domains, resolvers, endpoints, c.ExtraPoll)
+	client := newClient(a, domains, resolvers, endpoints, c.ExtraPoll, mask.queryPace(a))
 	client.dialer = dialer
 	return client, nil
 }
 
 // newClient starts a client that has a place in the account a, and returns the place when it is closed.
-func newClient(a *account, domains []*Domain, resolvers []Resolver, endpoints []string, extraPoll int32) *xdnsClient {
+func newClient(a *account, domains []*Domain, resolvers []Resolver, endpoints []string, extraPoll int32, budget *queryBudget) *xdnsClient {
 	client := &xdnsClient{
 		clientID:  NewClientID(),
 		domains:   domains,
@@ -146,6 +165,7 @@ func newClient(a *account, domains []*Domain, resolvers []Resolver, endpoints []
 		seed:          maphash.MakeSeed(),
 		now:           a.now,
 		acct:          a,
+		budget:        budget,
 		endpoints:     endpoints,
 		wake:          make(chan struct{}, 1),
 
@@ -287,7 +307,7 @@ func (c *xdnsClient) expire() {
 				live = append(live, q)
 				continue
 			}
-			c.acct.unqueue(c.endpoints[q.resolver], 1)
+			c.acct.unqueue(c.endpoints[q.resolver], 1, c.budget)
 			c.acct.release(c.endpoints[q.resolver], 1)
 		}
 		c.queue = live
@@ -302,7 +322,7 @@ func (c *xdnsClient) expire() {
 func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	table, endpoint, deadline := &c.pending[q.resolver], c.endpoints[q.resolver], q.admitted.Add(pendingTTL)
 	if !c.now().Before(deadline) {
-		c.acct.unqueue(endpoint, 1)
+		c.acct.unqueue(endpoint, 1, c.budget)
 		c.acct.release(endpoint, 1)
 		return
 	}
@@ -346,7 +366,7 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 			if !now.Before(deadline) {
 				return errSendDeadline
 			}
-			wait := c.acct.depart(endpoint)
+			wait := c.acct.depart(endpoint, c.budget)
 			if wait == 0 {
 				departed = true
 				return nil
@@ -365,9 +385,9 @@ func (c *xdnsClient) dispatch(q *question, timer *time.Timer) {
 	// the write of a question that took its turn has ended: the next turns are counted from now, and a turn is
 	// used up whether the question left or not
 	if departed {
-		c.acct.wrote(endpoint)
+		c.acct.wrote(endpoint, c.budget)
 	} else {
-		c.acct.unqueue(endpoint, 1)
+		c.acct.unqueue(endpoint, 1, c.budget)
 	}
 	// a question that did not leave gets no answer: its credit goes back now, unless it has expired meanwhile
 	if err != nil && table.remove(id, key) {
@@ -426,8 +446,13 @@ func (c *xdnsClient) read(buf []byte, i int) bool {
 
 	resp := NewResp(msg, domain, 0)
 
-	p := pool4K.Get().([]byte)
-	n := resp.Decode(p)
+	limit := max(4096, int(domain.edns0))
+	if len(buf) > limit {
+		return false
+	}
+	pool := answerPool(limit)
+	p := pool.Get().([]byte)
+	n := resp.Decode(p[:limit:limit])
 	p = p[:n]
 
 	b := p
@@ -451,7 +476,7 @@ func (c *xdnsClient) read(buf []byte, i int) bool {
 			bs = nil
 		}
 	}
-	pool4K.Put(p[:cap(p)])
+	pool.Put(p[:cap(p)])
 
 	for j := range bs {
 		select {
@@ -479,7 +504,7 @@ func (c *xdnsClient) run() {
 	// an answer go back, and the place of the client (Elarni)
 	c.mu.Lock()
 	for _, q := range c.queue[c.qhead:] {
-		c.acct.unqueue(c.endpoints[q.resolver], 1)
+		c.acct.unqueue(c.endpoints[q.resolver], 1, c.budget)
 		c.acct.release(c.endpoints[q.resolver], 1)
 	}
 	c.queue, c.qhead = nil, 0
@@ -496,7 +521,11 @@ func (c *xdnsClient) run() {
 func (c *xdnsClient) recv(i int) {
 	defer c.wg.Done()
 
-	var buf [4096]byte
+	size := 4096
+	for _, d := range c.domains {
+		size = max(size, int(d.edns0))
+	}
+	buf := make([]byte, size)
 	for {
 		n, err := c.resolvers[i].Read(buf[:])
 		if err != nil {
