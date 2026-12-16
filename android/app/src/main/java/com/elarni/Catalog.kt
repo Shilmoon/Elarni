@@ -1127,9 +1127,9 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             val group = rawGroup.copy()
             val gid = group.getString("id")
             val oldSelected = group.string("selectedMemberId")
+            val oldMemberIds = group.objects("members").mapTo(HashSet()) { it.getString("id") }
             val newMembers = mutableListOf<JSONObject>()
             val seenServers = HashSet<Pair<String, String>>()
-            var selectedLost = false
             var memberChanged = false
             var replacementMemberId: String? = null
             group.objects("members").forEach { member ->
@@ -1140,18 +1140,20 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
                     if (seenServers.add(ref)) {
                         newMembers.add(member.copy())
                         if (ref == replacementRef) replacementMemberId = mid
+                    } else {
+                        memberChanged = true
                     }
                 } else {
                     memberChanged = true
-                    if (mid == oldSelected) selectedLost = true
                     if (replacementRef != null && seenServers.add(replacementRef)) {
                         newMembers.add(obj("id" to mid, "server" to obj("subscriptionId" to replacementRef.first, "nodeId" to replacementRef.second)))
                         replacementMemberId = mid
-                    } else {
-                        removedMemberKeys.add("g:$gid:$mid")
                     }
                 }
             }
+            val finalMemberIds = newMembers.mapTo(HashSet()) { it.getString("id") }
+            val selectedLost = oldSelected.isNotEmpty() && oldSelected !in finalMemberIds
+            (oldMemberIds - finalMemberIds).forEach { removedMemberKeys.add("g:$gid:$it") }
             if (memberChanged) touchedGroupIds.add(gid)
             group.put("members", JSONArray(newMembers))
             if (selectedLost) {

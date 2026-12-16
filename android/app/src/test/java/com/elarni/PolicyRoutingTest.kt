@@ -1349,6 +1349,46 @@ class PolicyRoutingTest {
         val withoutM2 = selectGroup("g1", listOf(Triple("m1", "sub-a", "n1")), "m1").put("name", "Renamed Group")
         cat.upsertPolicyGroup(withoutM2, domain = ::strictPolicyDomain)
         assertEquals(setOf("m1", "m3"), cat.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
+
+        // Replacing a deleted server with an EXISTING group member drops the duplicate member AND prunes its stale binding,
+        // while still preserving an unrelated absent repair binding (m4)!
+        val nodes4 = listOf(xrayNode("n1"), xrayNode("n2"), xrayNode("n3"), xrayNode("n4"))
+        val catReplace = sampleCatalog(
+            version = 2, revision = 1L,
+            sources = listOf(obj("id" to "sub-a", "name" to "A", "status" to "ready",
+                "metadata" to obj("hideURL" to false), "nodes" to JSONArray(nodes4))),
+            routes = listOf(sampleRoute("r1")),
+            assignments = obj("sub-a" to "r1"),
+            selected = "n2",
+        )
+        catReplace.upsertPolicyGroup(
+            selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3"), Triple("m4", "sub-a", "n4")), "m2"),
+            domain = ::strictPolicyDomain,
+        )
+        catReplace.updateRoutingPolicy("r1", groupPolicy("g1"), domain = ::strictPolicyDomain)
+        val fourBindings = catReplace.policyBindings.map { it.copy() }
+        // Simulate m4 temporarily missing (absent from members, repair binding kept).
+        catReplace.putPolicyGroup(selectGroup("g1", listOf(Triple("m1", "sub-a", "n1"), Triple("m2", "sub-a", "n2"), Triple("m3", "sub-a", "n3")), "m2"))
+        catReplace.data.put("policyBindings", JSONArray(fourBindings))
+
+        // Delete n1 and replace with existing member n2 -> m1 adopts n2, duplicate m2 is dropped AND its binding pruned,
+        // selectedMemberId migrates cleanly from dropped m2 to m1, and unrelated m4 repair binding stays intact!
+        catReplace.applyPolicyRemoval(
+            mutations = listOf(obj("kind" to "deleteNode", "server" to obj("subscriptionId" to "sub-a", "nodeId" to "n1"))),
+            removedServers = setOf("sub-a" to "n1"),
+            resolution = "replace",
+            replacement = obj("subscriptionId" to "sub-a", "nodeId" to "n2"),
+            domain = { op, req ->
+                if (op == "routingPolicyImpact") obj("policyVersion" to 1, "requiresResolution" to true,
+                    "affectedGroups" to JSONArray(listOf(obj("groupId" to "g1"))), "affectedProfiles" to JSONArray())
+                else strictPolicyDomain(op, req)
+            },
+        )
+        val afterGroup = catReplace.policyGroup("g1")
+        assertEquals(listOf("m1", "m3"), afterGroup.objects("members").map { it.getString("id") })
+        assertEquals("m1", afterGroup.getString("selectedMemberId"))
+        assertEquals(setOf("m1", "m3", "m4"), catReplace.policyBindings.map { it.getJSONObject("locator").getString("memberId") }.toSet())
+        PolicyRouting.validateCatalogV2(catReplace)
     }
 
     @Test fun budgetAdmissionExcludesVerifiedEmptyManagedListAndEmitsValidRouteModelV2() {
