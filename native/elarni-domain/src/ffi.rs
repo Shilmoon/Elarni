@@ -674,6 +674,14 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
+        "recoveryDecision" => match crate::recovery::handle_request(envelope.payload) {
+            Ok(response) => (ELARNI_STATUS_OK, response),
+            Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+        },
+        "recoveryLifecycle" => match crate::recovery::handle_lifecycle_request(envelope.payload) {
+            Ok(response) => (ELARNI_STATUS_OK, response),
+            Err(error) => (ELARNI_STATUS_INVALID_ARGUMENT, json!({"error": error})),
+        },
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),

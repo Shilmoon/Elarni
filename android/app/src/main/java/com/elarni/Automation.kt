@@ -6,15 +6,25 @@ import org.json.JSONObject
 import java.net.URI
 
 /** Monotonic recovery episodes match the desktop policy, independent of Activity lifetime. */
-class Automation(saved: JSONObject) {
+class Automation(
+    saved: JSONObject,
+    private val domain: (String, JSONObject) -> JSONObject = defaultDomain,
+) {
+    var epoch = 0L
     var intent = false
     var online = false
     var sleeping = false
-    var attempts = saved.optInt("attempts")
-    var exhausted = saved.optBoolean("exhausted") || saved.optBoolean("interrupted") || attempts > 0
+    // Validate saved attempts against the mobile 0..6 range before deriving episode state.
+    private val validSaved = saved.opt("attempts").let {
+        it == null || it === JSONObject.NULL || (it is Number && it !is Double && it !is Float && it.toLong() in 0L..6L)
+    }
+    var attempts = if (validSaved) saved.optInt("attempts") else 0
+    var exhausted = validSaved && (saved.optBoolean("exhausted") || saved.optBoolean("interrupted") || attempts > 0)
+    private var interrupted = validSaved && (saved.optBoolean("interrupted") || attempts > 0)
     var failures = 0
     var status = "disabled"
     var path = ""
+    private var pathKnown = false
     var episodeStarted: Double? = null
     var retryAt: Double? = null
     var healthAt: Double? = null
@@ -32,26 +42,145 @@ class Automation(saved: JSONObject) {
     var whitelist = false
     private val foreignFailures = mutableSetOf<String>()
     fun observe(id: String, passed: Boolean, russianEntry: Boolean) {
-        if (!russianEntry) { if (passed) { whitelist = false; foreignFailures.clear() } else foreignFailures.add(id) }
-        else if (passed && foreignFailures.size >= 2) whitelist = true
+        val reply = recoveryDecision(
+            obj(
+                "op" to "observe",
+                "nodeId" to id,
+                "passed" to passed,
+                "russianEntry" to russianEntry,
+                "whitelist" to whitelist,
+                "foreignFailures" to JSONArray(foreignFailures.sorted()),
+            ),
+            domain,
+        )
+        whitelist = reply.getBoolean("whitelist")
+        foreignFailures.clear()
+        foreignFailures.addAll(reply.strings("foreignFailures"))
     }
     /** Russian entries first in whitelist mode, then TCP 443 servers when the failing one is not; otherwise the user's order. */
-    fun recoveryOrder(order: List<String>, current: String, tcp443: Set<String>, russianEntry: Set<String>): List<String> {
-        fun rank(id: String) = (if (whitelist && id !in russianEntry) 2 else 0) + (if (current !in tcp443 && id !in tcp443) 1 else 0)
-        return (0..3).flatMap { value -> order.filter { rank(it) == value } }
+    fun recoveryOrder(order: List<String>, current: String, tcp443: Set<String>, russianEntry: Set<String>): List<String> =
+        recoveryDecision(
+            obj(
+                "op" to "recoveryOrder",
+                "order" to JSONArray(order),
+                "current" to current,
+                "whitelist" to whitelist,
+                "tcp443" to JSONArray(tcp443.sorted()),
+                "russianEntry" to JSONArray(russianEntry.sorted()),
+            ),
+            domain,
+        ).strings("ordered")
+    fun recoveryCandidates(policy: String, order: List<String>, current: String, time: Double, invalid: Set<String> = emptySet()): List<String> =
+        recoveryDecision(
+            obj(
+                "op" to "recoveryCandidates",
+                "policy" to policy,
+                "order" to JSONArray(order),
+                "current" to current,
+                "now" to time,
+                "cooldown" to JSONObject().apply { cooldown.forEach { (k, v) -> put(k, v) } },
+                "invalid" to JSONArray(invalid.sorted()),
+            ),
+            domain,
+        ).strings("candidates")
+    private fun lifecycleState(): JSONObject = obj(
+        "epoch" to epoch,
+        "intent" to intent,
+        "online" to online,
+        "sleeping" to sleeping,
+        "attempts" to attempts,
+        "failures" to failures,
+        "exhausted" to exhausted,
+        "exhaustions" to exhaustions,
+        "interrupted" to interrupted,
+        "episodeStarted" to (episodeStarted ?: JSONObject.NULL),
+        "retryAt" to (retryAt ?: JSONObject.NULL),
+        "healthAt" to (healthAt ?: JSONObject.NULL),
+        "status" to status,
+    )
+
+    private fun applyLifecycleState(state: JSONObject) {
+        epoch = state.getLong("epoch")
+        intent = state.getBoolean("intent")
+        online = state.getBoolean("online")
+        sleeping = state.getBoolean("sleeping")
+        attempts = state.getInt("attempts")
+        failures = state.getInt("failures")
+        exhausted = state.getBoolean("exhausted")
+        exhaustions = state.getInt("exhaustions")
+        interrupted = state.getBoolean("interrupted")
+        episodeStarted = if (state.isNull("episodeStarted")) null else state.getDouble("episodeStarted")
+        retryAt = if (state.isNull("retryAt")) null else state.getDouble("retryAt")
+        healthAt = if (state.isNull("healthAt")) null else state.getDouble("healthAt")
+        status = state.getString("status")
     }
+
+    private fun transition(
+        event: String,
+        time: Double,
+        completionEpoch: Long? = null,
+        switchCountInEvent: Int = 0,
+        initial: Boolean = false,
+        clearRetry: Boolean = false,
+        preservePendingRetry: Boolean = false,
+    ): JSONObject {
+        val payload = obj(
+            "op" to "transition",
+            "state" to lifecycleState(),
+            "event" to event,
+            "completionEpoch" to (completionEpoch ?: JSONObject.NULL),
+            "now" to time,
+            "switchCountInEvent" to switchCountInEvent,
+        )
+        if (initial) payload.put("initial", true)
+        if (clearRetry) payload.put("clearRetry", true)
+        if (preservePendingRetry) payload.put("preservePendingRetry", true)
+        val reply = recoveryLifecycle(payload, domain)
+        applyLifecycleState(reply.getJSONObject("state"))
+        return reply
+    }
+
     fun episode() = obj("attempts" to attempts, "exhausted" to exhausted, "interrupted" to (retryAt != null || attempts > 0))
     fun rearm(time: Double) {
-        rearmAt = null; attempts = 0; failures = 0; exhausted = false; exhaustions = 0
-        episodeStarted = null; retryAt = null; healthAt = time; lastOptimization = -1000.0
+        val hadIntent = intent
+        rearmAt = null; lastOptimization = -1000.0
+        transition("manualConnect", time)
+        intent = hadIntent
     }
-    fun stop() { intent = false; rearm(0.0); healthAt = null; status = "stopped" }
+    fun connect(time: Double) {
+        rearmAt = null; lastOptimization = -1000.0
+        transition("manualConnect", time)
+    }
+    fun stop() {
+        rearmAt = null; lastOptimization = -1000.0
+        try {
+            transition("manualStop", 0.0)
+        } catch (error: Exception) {
+            // Stop is mandatory even if the lifecycle bridge rejects or returns a malformed reply.
+            intent = false
+            epoch++
+            attempts = 0; failures = 0; exhaustions = 0
+            exhausted = false; interrupted = false
+            episodeStarted = null; retryAt = null; healthAt = null
+            status = "stopped"
+            throw error
+        }
+    }
     fun path(signature: String, available: Boolean, time: Double) {
         if (signature == path && available == online) return
-        val initial = path.isEmpty(); path = signature; online = available
-        healthAt = null; failures = 0; lastOptimization = -1000.0
-        if (available && !exhausted) {
-            if (!initial && attempts == 0) rearm(time) else healthAt = time
+        val initial = !pathKnown; val returned = available && !online
+        pathKnown = true; path = signature; lastOptimization = -1000.0
+        when {
+            !available -> transition("offline", time)
+            initial || returned -> {
+                if (!initial) rearmAt = null
+                transition("online", time, initial = initial)
+            }
+            else -> {
+                val resetUnspent = attempts == 0 && !exhausted
+                if (resetUnspent) rearmAt = null
+                transition("networkChange", time, clearRetry = resetUnspent)
+            }
         }
     }
     /** The path the running core's sockets take moved ([NetworkWatch.generation]): health failures seen on the old path, and
@@ -59,10 +188,20 @@ class Automation(saved: JSONObject) {
      *  episode keeps its budget ([attempts] and [episodeStarted]), as for [path]; an unspent episode starts over and the new
      *  path's health is checked at [time]. An exhausted one stays. */
     fun pathMoved(time: Double) {
-        failures = 0
-        if (exhausted) return
-        retryAt = null; healthAt = time
-        if (attempts == 0) episodeStarted = null
+        transition("networkChange", time, clearRetry = true)
+    }
+    fun sleepChanged(value: Boolean, time: Double) {
+        if (sleeping == value) return
+        lastOptimization = -1000.0
+        transition(if (value) "sleep" else "wake", time)
+    }
+    fun coreSwitch(time: Double, switchCountInEvent: Int = 0): Boolean {
+        lastSwitch = time; rearmAt = null; lastOptimization = -1000.0
+        return transition("coreSwitch", time, switchCountInEvent = switchCountInEvent).getBoolean("allowSwitch")
+    }
+    fun acceptCompletion(completionEpoch: Long, time: Double, switchCountInEvent: Int = 0): Pair<Boolean, Boolean> {
+        val reply = transition("staleCompletion", time, completionEpoch = completionEpoch, switchCountInEvent = switchCountInEvent)
+        return reply.getBoolean("accepted") to reply.getBoolean("allowSwitch")
     }
     fun unattended(time: Double) {
         if (!intent || !exhausted || !online || sleeping) { rearmAt = null; return }
@@ -72,8 +211,31 @@ class Automation(saved: JSONObject) {
         if (time >= rearmAt!!) { val count = exhaustions + 1; rearm(time); exhaustions = count }
     }
     fun healthy(time: Double) {
-        attempts = 0; failures = 0; exhausted = false; exhaustions = 0; episodeStarted = null; retryAt = null
-        healthAt = time + healthInterval; status = "healthy"
+        classifyHealth("none", time, healthInterval = healthInterval)
+    }
+    fun failedHealth(time: Double, failureKind: String = "endpointFailure", failureThreshold: Int = 3): Boolean =
+        classifyHealth(failureKind, time, healthInterval = healthInterval, failureThreshold = failureThreshold)
+    fun classifyHealth(
+        failureKind: String,
+        time: Double,
+        healthInterval: Double = Companion.healthInterval,
+        jitter: Double = 0.0,
+        failureThreshold: Int = 3,
+    ): Boolean {
+        val reply = recoveryLifecycle(
+            obj(
+                "op" to "classifyHealth",
+                "state" to lifecycleState(),
+                "failureKind" to failureKind,
+                "now" to time,
+                "healthInterval" to healthInterval,
+                "jitter" to jitter,
+                "failureThreshold" to failureThreshold,
+            ),
+            domain,
+        )
+        applyLifecycleState(reply.getJSONObject("state"))
+        return reply.getBoolean("triggerRecovery")
     }
     /** Whether the health check runs at [time]. A server that [passed] its last check and has carried no [traffic]
      *  since needs none: each check wakes the radio, and after any sleep the first tick is due. */
@@ -82,47 +244,104 @@ class Automation(saved: JSONObject) {
         if (failures > 0 || !passed || traffic()) return true
         healthAt = time + healthInterval; return false
     }
-    fun schedule(time: Double) {
-        if (retryAt != null || exhausted || !online || sleeping || !intent) return
-        if (episodeStarted == null) episodeStarted = time
-        val delays = listOf(1, 2, 4, 8, 16, 30)
-        if (attempts >= delays.size || time + delays[attempts] >= episodeStarted!! + 120) {
-            exhausted = true; healthAt = null; status = "exhausted"; return
-        }
-        retryAt = time + delays[attempts]; healthAt = null; status = "retrying"
+    fun schedule(time: Double, jitter: Double = 0.0, applyJitter: Boolean = false, allowOffline: Boolean = false) {
+        val reply = recoveryLifecycle(
+            obj(
+                "op" to "scheduleRetry",
+                "state" to lifecycleState(),
+                "now" to time,
+                "jitter" to jitter,
+                "exhaustionMode" to "stopAtExhaustion",
+                "applyJitter" to applyJitter,
+                "allowOffline" to allowOffline,
+            ),
+            domain,
+        )
+        applyLifecycleState(reply.getJSONObject("state"))
     }
-    fun begin(time: Double): Boolean {
-        if (!intent || !online || sleeping || exhausted || retryAt == null || time < retryAt!!) return false
-        retryAt = null
-        if (attempts >= 6 || time >= (episodeStarted ?: time) + 120) { exhausted = true; status = "exhausted"; return false }
-        attempts++; return true
+    fun begin(time: Double, allowOffline: Boolean = false): Boolean {
+        val reply = recoveryLifecycle(
+            obj(
+                "op" to "beginRetry",
+                "state" to lifecycleState(),
+                "now" to time,
+                "exhaustionMode" to "stopAtExhaustion",
+                "allowOffline" to allowOffline,
+            ),
+            domain,
+        )
+        applyLifecycleState(reply.getJSONObject("state"))
+        return reply.getBoolean("proceed")
     }
     fun round(order: List<String>, current: String, time: Double): List<String> {
-        val eligible = order.filter { (cooldown[it] ?: 0.0) <= time }
-        val rest = eligible.filter { it != current }
-        val resume = resumeAt?.let(rest::indexOf) ?: -1
-        resumeAt = null
-        val offset = if (rest.isEmpty()) 0 else if (resume >= 0) resume else rotation % rest.size
-        val output = (eligible.filter { it == current } + rest.drop(offset) + rest.take(offset)).take(10)
-        if (rest.isNotEmpty()) rotation = (offset + output.count { it != current }) % rest.size
-        return output
+        val payload = obj(
+            "op" to "round",
+            "nodes" to JSONArray(order),
+            "current" to current,
+            "now" to time,
+            "cooldown" to JSONObject().apply { cooldown.forEach { (k, v) -> put(k, v) } },
+            "rotation" to rotation,
+        )
+        resumeAt?.let { payload.put("resumeAt", it) }
+        val reply = recoveryDecision(payload, domain)
+        rotation = reply.getInt("nextRotation")
+        resumeAt = if (reply.isNull("nextResumeAt")) null else reply.optString("nextResumeAt").takeIf(String::isNotEmpty)
+        return reply.strings("selected")
     }
     private var resumeAt: String? = null
     /** The last round ended before measuring [id]: the next starts with it, so servers after a deadline's cut are not
      *  left out round after round. */
     fun roundStopped(id: String) { resumeAt = id }
     fun choose(policy: String, order: List<String>, current: String, scores: Map<String, Double>, healthy: Boolean, time: Double): String? {
-        val eligible = order.filter { scores.containsKey(it) && (healthy || it != current) }
-        if (policy == "fixed") return current.takeIf { it in eligible }
-        if (policy == "orderedFallback") return if (healthy && current in eligible) current else eligible.firstOrNull()
-        val best = eligible.minWithOrNull(compareBy<String> { scores[it]!! }.thenBy { it != current }) ?: return null
-        if (healthy && best != current) {
-            val old = scores[current] ?: return current
-            if (time - lastSwitch < 60 || old - scores[best]!! < 20 || old - scores[best]!! < old * 0.2) return current
-        }
-        return best
+        val reply = recoveryDecision(
+            obj(
+                "op" to "choose",
+                "policy" to policy,
+                "order" to JSONArray(order),
+                "current" to current,
+                "scores" to JSONObject().apply { scores.forEach { (k, v) -> put(k, v) } },
+                "healthy" to healthy,
+                "now" to time,
+                "lastSwitch" to lastSwitch,
+                "requireHealthyCurrentScore" to true,
+                "excludeUnhealthyCurrent" to true,
+            ),
+            domain,
+        )
+        return if (reply.isNull("chosen")) null else reply.optString("chosen").takeIf(String::isNotEmpty)
     }
     companion object {
+        @Volatile internal var defaultDomain: (String, JSONObject) -> JSONObject = Native::domain
+        private val keptSecondPlaceholder = obj(
+            "id" to "",
+            "url" to "https://saved.invalid/",
+            "expectedStatus" to 204,
+            "expectedBody" to "",
+        )
+        internal fun recoveryDecision(
+            payload: JSONObject,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): JSONObject {
+            val reply = domain("recoveryDecision", payload)
+            val version = reply.opt("schemaVersion")
+            if (version !is Int || version != 1) throw AppFailure("invalid_automation")
+            return reply
+        }
+        internal fun recoveryLifecycle(
+            payload: JSONObject,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): JSONObject {
+            val reply = domain("recoveryLifecycle", payload)
+            val version = reply.opt("schemaVersion")
+            if (version !is Int || version != 1) throw AppFailure("invalid_automation")
+            return reply
+        }
+        private fun editorTarget(target: JSONObject) = obj(
+            "id" to target.string("id"),
+            "url" to target.string("url"),
+            "expectedStatus" to ((target.opt("expectedStatus") as? Number)?.toInt() ?: -1),
+            "expectedBody" to target.string("expectedBody"),
+        )
         /** Seconds between health probes; instrumentation shortens it instead of waiting out production timing. */
         @Volatile var healthInterval = 30.0
         /** Timeout in seconds for each candidate probe in a recovery/optimization round; instrumentation shortens it. */
@@ -136,17 +355,29 @@ class Automation(saved: JSONObject) {
         fun targetHost(url: String): String? = runCatching {
             URI(url).host?.lowercase()?.trimEnd('.')?.takeIf(String::isNotEmpty)
         }.getOrNull()
-        private fun sameTarget(a: JSONObject, b: JSONObject) =
-            a.string("url") == b.string("url") &&
-                a.opt("expectedStatus") == b.opt("expectedStatus") &&
-                a.string("expectedBody") == b.string("expectedBody")
         /** Whether saved [targets] open in Automatic mode: empty, or default primary alone or with default second. */
-        fun targetsAreAutomatic(targets: List<JSONObject>): Boolean {
-            if (targets.isEmpty()) return true
-            val defaults = defaultTargets.objects()
-            return targets.size <= 2 && sameTarget(targets[0], defaults[0]) &&
-                (targets.size == 1 || sameTarget(targets[1], defaults[1]))
-        }
+        fun targetsAreAutomatic(
+            targets: List<JSONObject>,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): Boolean = recoveryDecision(
+            obj(
+                "op" to "planEditor",
+                "defaultPrimaryId" to "gstatic",
+                "defaultSecondaryId" to "cloudflare",
+                "saved" to obj("enabled" to false, "policy" to "fixed", "nodeIds" to JSONArray(), "targets" to JSONArray()),
+                "enabled" to false,
+                "planEdited" to false,
+                "fastest" to false,
+                "ownAddress" to false,
+                "draftNodes" to JSONArray(),
+                "selectedId" to JSONObject.NULL,
+                "availableIds" to JSONArray(),
+                "typedTarget" to JSONObject.NULL,
+                "savedTargets" to JSONArray(targets.map(::editorTarget)),
+                "preserveTargetIds" to true,
+            ),
+            domain,
+        ).getBoolean("targetsAreAutomatic")
         /** Resolved check targets for the recovery plan editor, plus the second check's host when one will be sent. */
         fun planTargets(
             automatic: Boolean,
@@ -154,24 +385,30 @@ class Automation(saved: JSONObject) {
             primary: JSONObject? = null,
             keptSecond: JSONObject? = null,
             nextId: () -> String = ::newId,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
         ): PlannedTargets {
-            val defaults = defaultTargets.objects()
-            if (automatic) return PlannedTargets(if (hasBackups) defaults else listOf(defaults[0]))
-            val typed = primary ?: obj("id" to "", "url" to "", "expectedStatus" to 204, "expectedBody" to "")
-            val primaryHost = targetHost(typed.string("url"))
-            val keptHost = keptSecond?.let { targetHost(it.string("url")) }
-            val (second, secondHost, secondAutomatic) = when {
-                keptSecond != null && keptHost != null && keptHost != primaryHost ->
-                    Triple(keptSecond.copy(), keptHost, false)
-                hasBackups -> {
-                    val auto = if (primaryHost == targetHost(defaults[1].string("url"))) defaults[0] else defaults[1]
-                    Triple(auto, targetHost(auto.string("url")), true)
-                }
-                else -> Triple(null, null, false)
-            }
-            val secondId = second?.string("id")
-            val primaryId = typed.string("id").takeIf { it.isNotEmpty() && it != secondId } ?: nextId()
-            return PlannedTargets(listOfNotNull(typed.copy().put("id", primaryId), second), secondHost, secondAutomatic)
+            val savedTargets = if (keptSecond != null) listOf(keptSecondPlaceholder, editorTarget(keptSecond)) else emptyList()
+            val typed = if (automatic) JSONObject.NULL else editorTarget(primary ?: obj("id" to "", "url" to "", "expectedStatus" to 204, "expectedBody" to ""))
+            val payload = obj(
+                "op" to "planEditor",
+                "defaultPrimaryId" to "gstatic",
+                "defaultSecondaryId" to "cloudflare",
+                "saved" to obj("enabled" to false, "policy" to "fixed", "nodeIds" to JSONArray(), "targets" to JSONArray()),
+                "enabled" to true,
+                "planEdited" to true,
+                "fastest" to false,
+                "ownAddress" to !automatic,
+                "draftNodes" to JSONArray(if (hasBackups) listOf("_backup") else emptyList()),
+                "selectedId" to "_selected",
+                "availableIds" to JSONArray(listOf("_selected", "_backup")),
+                "typedTarget" to typed,
+                "savedTargets" to JSONArray(savedTargets),
+                "preserveTargetIds" to true,
+            )
+            if (!automatic) payload.put("fallbackPrimaryId", nextId())
+            val reply = recoveryDecision(payload, domain)
+            val secondHost = if (reply.isNull("secondHost")) null else reply.optString("secondHost").takeIf(String::isNotEmpty)
+            return PlannedTargets(reply.objects("targets"), secondHost, reply.getBoolean("secondAutomatic"))
         }
         /** Initial draft server list loaded from [saved] for the recovery plan editor; a fixed plan has no backups. */
         fun planDraftNodes(saved: JSONObject, available: Set<String>): List<String> =
@@ -193,36 +430,56 @@ class Automation(saved: JSONObject) {
             available: Set<String>,
             plannedTargets: List<JSONObject>,
             planEdited: Boolean,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
         ): PlannedSave {
-            if (!enabled && !planEdited) {
-                return PlannedSave(
-                    nodeIDs = saved.strings("nodeIDs").filter { it in available },
-                    policy = saved.string("policy", "fixed"),
-                    targets = saved.objects("targets"),
-                )
+            val savedPlan = obj(
+                "enabled" to saved.optBoolean("enabled"),
+                "policy" to saved.string("policy", "fixed"),
+                "nodeIds" to JSONArray(saved.strings("nodeIDs")),
+                "targets" to JSONArray(saved.objects("targets").map(::editorTarget)),
+            )
+            val typed = plannedTargets.firstOrNull()?.let(::editorTarget) ?: JSONObject.NULL
+            val savedTargets = if (plannedTargets.size >= 2) listOf(keptSecondPlaceholder, editorTarget(plannedTargets[1])) else emptyList()
+            val selectedId: Any = if (selected in available) selected else JSONObject.NULL
+            val reply = recoveryDecision(
+                obj(
+                    "op" to "planEditor",
+                    "defaultPrimaryId" to "gstatic",
+                    "defaultSecondaryId" to "cloudflare",
+                    "saved" to savedPlan,
+                    "enabled" to enabled,
+                    "planEdited" to planEdited,
+                    "fastest" to fastest,
+                    "ownAddress" to true,
+                    "draftNodes" to JSONArray(draftNodes),
+                    "selectedId" to selectedId,
+                    "availableIds" to JSONArray(available.toList()),
+                    "typedTarget" to typed,
+                    "savedTargets" to JSONArray(savedTargets),
+                    "preserveTargetIds" to true,
+                ),
+                domain,
+            )
+            val candidateTargets = reply.objects("targets")
+            val finalTargets = if (!enabled && planEdited && runCatching { validateTargets(candidateTargets) }.isFailure) {
+                saved.objects("targets")
+            } else {
+                candidateTargets
             }
-            val backups = planBackups(draftNodes, selected, available)
-            val ids = listOf(selected).filter { it in available } + backups
-            val policy = when {
-                backups.isEmpty() -> "fixed"
-                fastest -> "lowestLatency"
-                else -> "orderedFallback"
-            }
-            val targets = if (!enabled && runCatching { validateTargets(plannedTargets) }.isFailure) saved.objects("targets") else plannedTargets
-            return PlannedSave(nodeIDs = ids, policy = policy, targets = targets)
+            return PlannedSave(
+                nodeIDs = reply.strings("nodeIds"),
+                policy = reply.getString("policy"),
+                targets = finalTargets,
+            )
         }
         /** Liveness targets when failover names none; instrumentation points them at its fixture. */
         @Volatile var livenessTargets: JSONArray = defaultTargets
         fun clock() = SystemClock.elapsedRealtime() / 1000.0
         /** DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS. */
-        fun tcp443(config: JSONObject) = runCatching {
-            val outbound = config.objects("outbounds").first()
-            val settings = outbound.mapObject("settings"); val stream = outbound.mapObject("streamSettings")
-            val server = (settings.optJSONArray("vnext") ?: settings.optJSONArray("servers"))?.optJSONObject(0)
-            outbound.string("protocol") !in listOf("hysteria", "tuic", "shadowquic", "wireguard", "amneziawg") &&
-                stream.string("network") !in listOf("kcp", "mkcp", "quic", "hysteria") &&
-                stream.mapObject("tlsSettings").strings("alpn") != listOf("h3") && (server ?: settings).opt("port")?.toString() == "443"
-        }.getOrDefault(false)
+        fun tcp443(
+            config: JSONObject,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): Boolean = recoveryDecision(obj("op" to "tcp443", "config" to config), domain).getBoolean("tcp443")
         fun defaults() = obj("schemaVersion" to 1, "enabled" to false, "policy" to "fixed", "subscriptionID" to "", "nodeIDs" to JSONArray(), "targets" to JSONArray())
 
         // The core changes servers by itself, without a restart, among the servers it was started with

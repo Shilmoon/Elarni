@@ -768,43 +768,140 @@ extension AutomationConfiguration {
   static let defaultPrimaryTarget = Target(id: "primary", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
   static let defaultSecondaryTarget = Target(id: "secondary", url: "https://cp.cloudflare.com/generate_204", expectedStatus: 204, expectedBody: "")
 
+  struct EditorPlan: Equatable {
+    let targetsAreAutomatic: Bool
+    let backups: [String]
+    let nodeIDs: [String]
+    let policy: Policy
+    let targets: [Target]
+    let secondHost: String?
+    let secondAutomatic: Bool
+  }
+
   static func targetHost(_ raw: String) -> String? {
     guard let host = URL(string: raw)?.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")), !host.isEmpty else { return nil }
     return host
   }
 
-  private static func sameProbe(_ lhs: Target, _ rhs: Target) -> Bool {
-    lhs.url == rhs.url && lhs.expectedStatus == rhs.expectedStatus && lhs.expectedBody == rhs.expectedBody
+  private static func encodeTarget(_ target: Target) -> [String: Any] {
+    [
+      "id": target.id,
+      "url": target.url,
+      "expectedStatus": target.expectedStatus,
+      "expectedBody": target.expectedBody,
+    ]
   }
 
-  static func usesAutomaticTargets(_ saved: [Target]) -> Bool {
-    if saved.isEmpty { return true }
-    guard saved.count <= 2, sameProbe(saved[0], defaultPrimaryTarget) else { return false }
-    return saved.count == 1 || sameProbe(saved[1], defaultSecondaryTarget)
+  private static func decodeTarget(_ raw: [String: Any]) -> Target? {
+    guard let id = raw["id"] as? String,
+          let url = raw["url"] as? String,
+          let expectedStatus = raw["expectedStatus"] as? Int,
+          let expectedBody = raw["expectedBody"] as? String else { return nil }
+    return Target(id: id, url: url, expectedStatus: expectedStatus, expectedBody: expectedBody)
   }
 
-  static func keptSecondaryTarget(typed: Target, saved: [Target]) -> Target? {
-    guard !usesAutomaticTargets(saved), saved.count > 1,
-          let savedHost = targetHost(saved[1].url),
-          savedHost != targetHost(typed.url) else { return nil }
-    return Target(id: "secondary", url: saved[1].url, expectedStatus: saved[1].expectedStatus, expectedBody: saved[1].expectedBody)
+  static func planEditor(
+    saved: AutomationConfiguration,
+    enabled: Bool,
+    planEdited: Bool,
+    fastest: Bool,
+    ownAddress: Bool,
+    draftNodes: [String],
+    selectedID: String?,
+    availableIDs: [String],
+    typedTarget: Target?,
+    savedTargets: [Target],
+    hooks: DomainBridge.Hooks = .live
+  ) -> EditorPlan? {
+    let payload: [String: Any] = [
+      "op": "planEditor",
+      "defaultPrimaryId": "primary",
+      "defaultSecondaryId": "secondary",
+      "saved": [
+        "enabled": saved.enabled,
+        "policy": saved.policy.rawValue,
+        "nodeIds": saved.nodeIDs,
+        "targets": saved.targets.map(encodeTarget),
+      ],
+      "enabled": enabled,
+      "planEdited": planEdited,
+      "fastest": fastest,
+      "ownAddress": ownAddress,
+      "draftNodes": draftNodes,
+      "selectedId": selectedID as Any? ?? NSNull(),
+      "availableIds": availableIDs,
+      "typedTarget": typedTarget.map(encodeTarget) as Any? ?? NSNull(),
+      "savedTargets": savedTargets.map(encodeTarget),
+      "keepUnavailableSavedNodes": true,
+    ]
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: hooks),
+          let targetsAreAutomatic = reply["targetsAreAutomatic"] as? Bool,
+          let backups = reply["backups"] as? [String],
+          let nodeIDs = reply["nodeIds"] as? [String],
+          let policyRaw = reply["policy"] as? String,
+          let policy = Policy(rawValue: policyRaw),
+          let rawTargets = reply["targets"] as? [[String: Any]],
+          let secondAutomatic = reply["secondAutomatic"] as? Bool else { return nil }
+    let targets = rawTargets.compactMap(decodeTarget)
+    guard targets.count == rawTargets.count else { return nil }
+    return EditorPlan(
+      targetsAreAutomatic: targetsAreAutomatic,
+      backups: backups,
+      nodeIDs: nodeIDs,
+      policy: policy,
+      targets: targets,
+      secondHost: reply["secondHost"] as? String,
+      secondAutomatic: secondAutomatic
+    )
   }
 
-  static func resolvedTargets(ownAddress: Bool, typed: Target, saved: [Target], hasBackups: Bool) -> [Target] {
-    if !ownAddress {
-      return hasBackups ? [defaultPrimaryTarget, defaultSecondaryTarget] : [defaultPrimaryTarget]
-    }
-    let primary = Target(id: "primary", url: typed.url, expectedStatus: typed.expectedStatus, expectedBody: typed.expectedBody)
-    if let kept = keptSecondaryTarget(typed: primary, saved: saved) {
-      return [primary, kept]
-    }
-    if hasBackups {
-      let secondary = targetHost(primary.url) == targetHost(defaultSecondaryTarget.url)
-        ? Target(id: "secondary", url: defaultPrimaryTarget.url, expectedStatus: defaultPrimaryTarget.expectedStatus, expectedBody: defaultPrimaryTarget.expectedBody)
-        : defaultSecondaryTarget
-      return [primary, secondary]
-    }
-    return [primary]
+  static func usesAutomaticTargets(_ saved: [Target], hooks: DomainBridge.Hooks = .live) -> Bool {
+    planEditor(
+      saved: AutomationConfiguration(),
+      enabled: false,
+      planEdited: false,
+      fastest: false,
+      ownAddress: false,
+      draftNodes: [],
+      selectedID: nil,
+      availableIDs: [],
+      typedTarget: nil,
+      savedTargets: saved,
+      hooks: hooks
+    )?.targetsAreAutomatic ?? true
+  }
+
+  static func keptSecondaryTarget(typed: Target, saved: [Target], hooks: DomainBridge.Hooks = .live) -> Target? {
+    guard let plan = planEditor(
+      saved: AutomationConfiguration(),
+      enabled: true,
+      planEdited: true,
+      fastest: false,
+      ownAddress: true,
+      draftNodes: [],
+      selectedID: "_selected",
+      availableIDs: ["_selected"],
+      typedTarget: typed,
+      savedTargets: saved,
+      hooks: hooks
+    ), !plan.secondAutomatic, plan.targets.count == 2 else { return nil }
+    return plan.targets[1]
+  }
+
+  static func resolvedTargets(ownAddress: Bool, typed: Target, saved: [Target], hasBackups: Bool, hooks: DomainBridge.Hooks = .live) -> [Target] {
+    planEditor(
+      saved: AutomationConfiguration(),
+      enabled: true,
+      planEdited: true,
+      fastest: false,
+      ownAddress: ownAddress,
+      draftNodes: hasBackups ? ["_backup"] : [],
+      selectedID: "_selected",
+      availableIDs: ["_selected", "_backup"],
+      typedTarget: typed,
+      savedTargets: saved,
+      hooks: hooks
+    )?.targets ?? [defaultPrimaryTarget]
   }
 
   static func draftServers(from saved: AutomationConfiguration) -> [String] {
@@ -813,10 +910,20 @@ extension AutomationConfiguration {
     return saved.nodeIDs.filter { seen.insert($0).inserted }
   }
 
-  static func activeBackups(from draftServers: [String], selectedID: String?, availableNodeIDs: Set<String>) -> [String] {
-    var seen = Set<String>()
-    if let selectedID { seen.insert(selectedID) }
-    return draftServers.filter { availableNodeIDs.contains($0) && seen.insert($0).inserted }
+  static func activeBackups(from draftServers: [String], selectedID: String?, availableNodeIDs: Set<String>, hooks: DomainBridge.Hooks = .live) -> [String] {
+    planEditor(
+      saved: AutomationConfiguration(),
+      enabled: true,
+      planEdited: true,
+      fastest: false,
+      ownAddress: false,
+      draftNodes: draftServers,
+      selectedID: selectedID,
+      availableIDs: Array(availableNodeIDs),
+      typedTarget: nil,
+      savedTargets: [],
+      hooks: hooks
+    )?.backups ?? []
   }
 
   static func derived(
@@ -831,20 +938,38 @@ extension AutomationConfiguration {
     fastest: Bool,
     ownAddress: Bool,
     typedTarget: Target,
-    initialTargets: [Target]
+    initialTargets: [Target],
+    hooks: DomainBridge.Hooks = .live
   ) -> AutomationConfiguration {
     var config = saved
     config.enabled = enabled
-    if enabled || draftEdited {
-      let backups = activeBackups(from: draftServers, selectedID: selectedID, availableNodeIDs: availableNodeIDs)
-      config.nodeIDs = (selectedID.map { [$0] } ?? []) + backups
-      config.policy = backups.isEmpty ? .fixed : (fastest ? .lowestLatency : .orderedFallback)
-      let targets = resolvedTargets(ownAddress: ownAddress, typed: typedTarget, saved: initialTargets, hasBackups: !backups.isEmpty)
-      // Off with an address that cannot be saved: the saved checks stay, so the switch itself still saves.
-      if enabled || targets.allSatisfy({ (try? $0.validate()) != nil }) { config.targets = targets }
-    }
     config.subscriptionID = selectedSubscriptionID
-    config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
+    if let plan = planEditor(
+      saved: saved,
+      enabled: enabled,
+      planEdited: draftEdited,
+      fastest: fastest,
+      ownAddress: ownAddress,
+      draftNodes: draftServers,
+      selectedID: selectedID,
+      availableIDs: Array(availableNodeIDs),
+      typedTarget: typedTarget,
+      savedTargets: initialTargets,
+      hooks: hooks
+    ) {
+      config.nodeIDs = plan.nodeIDs
+      config.policy = plan.policy
+      config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
+      if !enabled && draftEdited {
+        var candidate = config
+        candidate.targets = plan.targets
+        config.targets = (try? candidate.validate()) != nil ? plan.targets : saved.targets
+      } else {
+        config.targets = plan.targets
+      }
+    } else {
+      config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }
+    }
     return config
   }
 }
