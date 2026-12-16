@@ -1458,7 +1458,7 @@ impl OutboundRegistry {
                         })
                     });
                 if let Some(rule_set) = matched_rule_set {
-                    eff_ip = infer_rule_set_preferred_ip(rule_set, outbounds, eff_ip);
+                    eff_ip = infer_rule_set_preferred_ip(rule_set, outbounds, base_prefix, eff_ip);
                     entry_dns_view = crate::profile::outbound_dns_view(
                         &all_endpoints,
                         idx,
@@ -2804,9 +2804,40 @@ pub(crate) fn classify_helper_kind(
     }
 }
 
+fn is_preference_bearing_direct_helper(outbound: &Value, base_prefix: &str) -> bool {
+    let Some(tag) = outbound["tag"].as_str() else {
+        return false;
+    };
+    let direct_tag = format!("{base_prefix}direct");
+    let rule_set_prefix = format!("{base_prefix}{RULE_SET_HELPER_ROLE_SEGMENT}");
+    if tag != direct_tag && !tag.starts_with(&rule_set_prefix) {
+        return false;
+    }
+    if outbound["protocol"] != "freedom" {
+        return false;
+    }
+    if outbound
+        .get("streamSettings")
+        .is_some_and(|value| !value.is_null())
+    {
+        return false;
+    }
+    let Some(settings) = outbound.get("settings").and_then(Value::as_object) else {
+        return false;
+    };
+    if settings.contains_key("redirect") || settings.contains_key("fragment") {
+        return false;
+    }
+    let Some(domain_strategy) = settings.get("domainStrategy").and_then(Value::as_str) else {
+        return false;
+    };
+    outbound.get("targetStrategy").and_then(Value::as_str) == Some(domain_strategy)
+}
+
 fn infer_rule_set_preferred_ip(
     rule_set: &Value,
     outbounds: &[Value],
+    base_prefix: &str,
     fallback: PreferredIp,
 ) -> PreferredIp {
     let referenced_tags: BTreeSet<&str> = rule_set
@@ -2817,24 +2848,18 @@ fn infer_rule_set_preferred_ip(
         .filter_map(|rule| rule.get("outboundTag").and_then(Value::as_str))
         .collect();
     for outbound in outbounds {
-        if outbound["protocol"] != "freedom" {
-            continue;
-        }
         let Some(tag) = outbound["tag"].as_str() else {
             continue;
         };
-        if !referenced_tags.contains(tag) {
+        if !referenced_tags.contains(tag)
+            || !is_preference_bearing_direct_helper(outbound, base_prefix)
+        {
             continue;
         }
-        let strategy = outbound
-            .get("targetStrategy")
+        match outbound
+            .pointer("/settings/domainStrategy")
             .and_then(Value::as_str)
-            .or_else(|| {
-                outbound
-                    .pointer("/settings/domainStrategy")
-                    .and_then(Value::as_str)
-            });
-        match strategy {
+        {
             Some("ForceIPv4") => return PreferredIp::Ipv4,
             Some("ForceIPv6") => return PreferredIp::Ipv6,
             Some("AsIs") => return PreferredIp::Automatic,

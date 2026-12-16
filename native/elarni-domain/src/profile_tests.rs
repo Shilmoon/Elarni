@@ -7976,3 +7976,135 @@ fn retained_snapshots_preserve_asymmetric_candidate_ip_and_rule_set_dns_across_r
         );
     }
 }
+
+#[test]
+fn retained_snapshots_preserve_ipv6_named_doh_candidate_without_direct_routes() {
+    use crate::profile::compile_profile_with_retained;
+
+    let primary = json!({
+        "outbounds": [node("proxy", "primary.example.com")],
+        "dns": {"hosts": {"primary.example.com": "192.0.2.10"}}
+    });
+    let candidate_server = json!({
+        "outbounds": [node("backup", "backup-doh-v6.example.com")],
+        "dns": {"hosts": {"backup-doh-v6.example.com": "2001:db8::77"}}
+    });
+    let own_routes: RouteModel = serde_json::from_value(json!({
+        "rules": [],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    }))
+    .unwrap();
+    // Named DoH via `dnsPolicy` with no direct routing rules: the rule set references the `AsIs`
+    // DNS bootstrap freedom helper (`elarni-dns-bootstrap-0`), never the direct freedom helper.
+    let candidate_routes = json!({
+        "rules": [],
+        "dnsServers": ["1.1.1.1"],
+        "dnsPolicy": {
+            "remote": {
+                "address": "https://doh.example.test/dns-query"
+            },
+            "domestic": {
+                "address": "1.1.1.1"
+            }
+        },
+        "fallbackAction": "proxy"
+    });
+    for (primary_ip, candidate_ip_str) in [
+        (Some(PreferredIp::Ipv4), "ipv6"),
+        (Some(PreferredIp::Automatic), "ipv6"),
+        (Some(PreferredIp::Ipv4), "automatic"),
+    ] {
+        let runtime: RuntimeOptions = serde_json::from_value(json!({
+            "failoverCandidates": [{
+                "server": candidate_server,
+                "routes": candidate_routes,
+                "preferredIp": candidate_ip_str
+            }]
+        }))
+        .unwrap();
+
+        let first = compile_profile_with_retained(
+            primary.clone(),
+            Some(&own_routes),
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            primary_ip,
+            &[],
+        )
+        .unwrap();
+        let first_cfg: Value = serde_json::from_slice(&first.profile.config).unwrap();
+        let first_failover = first.profile.failover.as_ref().expect("failover");
+        assert_eq!(first_failover.members.len(), 2);
+        let first_backup_tag = first_failover.members[1].tag.clone();
+        assert!(
+            first_failover.members[1].set.is_some(),
+            "named DoH candidate must have its own rule set"
+        );
+        // Confirm the candidate's rule set actually references a DNS bootstrap freedom helper.
+        let rule_set = &first_cfg["elarniRuleSets"]["sets"][0];
+        let rules = rule_set["routing"]["rules"].as_array().unwrap();
+        assert!(
+            rules.iter().any(|rule| {
+                rule["outboundTag"]
+                    .as_str()
+                    .is_some_and(|tag| tag.contains("dns-bootstrap-") || tag.contains("set-"))
+            }),
+            "expected DNS bootstrap freedom helper in candidate rule set: {rules:?}"
+        );
+
+        let recovery_tags = vec![first_backup_tag.clone()];
+        let reconstructed_from_json =
+            crate::outbound_registry::OutboundRegistry::from_compiled_config_with_options(
+                &first_cfg,
+                &first.profile.prefix,
+                primary_ip.unwrap_or(PreferredIp::Automatic),
+                &recovery_tags,
+            )
+            .unwrap()
+            .retained_snapshot();
+
+        for (label, retained_snapshot) in [
+            ("reconciled.retained", first.retained.clone()),
+            (
+                "profile.retained_outbounds()",
+                first.profile.retained_outbounds().unwrap(),
+            ),
+            ("from_compiled_config_with_options", reconstructed_from_json),
+        ] {
+            let second = compile_profile_with_retained(
+                primary.clone(),
+                Some(&own_routes),
+                1080,
+                PacketBackend::XrayTun,
+                1500,
+                &runtime,
+                primary_ip,
+                &retained_snapshot,
+            )
+            .unwrap();
+            let second_failover = second.profile.failover.as_ref().expect("second failover");
+            assert_eq!(
+                second_failover.members[1].tag, first_backup_tag,
+                "({primary_ip:?} -> {candidate_ip_str}) {label}: unchanged named-DoH candidate must retain its exact tag"
+            );
+            assert!(
+                !second.reconciliation.requires_restart,
+                "({primary_ip:?} -> {candidate_ip_str}) {label}: must not require restart: {:?}",
+                second.reconciliation.restart_reasons
+            );
+            assert!(
+                second.reconciliation.restart_reasons.is_empty(),
+                "({primary_ip:?} -> {candidate_ip_str}) {label}: unexpected restart reasons: {:?}",
+                second.reconciliation.restart_reasons
+            );
+            assert!(
+                second.reconciliation.retired_tags.is_empty(),
+                "({primary_ip:?} -> {candidate_ip_str}) {label}: unexpected retired tags: {:?}",
+                second.reconciliation.retired_tags
+            );
+        }
+    }
+}
