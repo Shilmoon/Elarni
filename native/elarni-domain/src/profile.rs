@@ -3445,7 +3445,62 @@ fn rule_tcp_udp_coverage(rule: &Value) -> (bool, bool) {
             }
             (tcp, udp)
         }
-        _ => (true, true),
+        _ => (false, false),
+    }
+}
+
+fn port_value_covers_all_ports(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(raw) => {
+            if raw.trim().is_empty() {
+                return true;
+            }
+            let mut ranges: Vec<(u32, u32)> = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let (from, to) = if let Some((a, b)) = trimmed.split_once('-') {
+                    let Ok(from) = a.trim().parse::<u16>() else {
+                        return false;
+                    };
+                    let Ok(to) = b.trim().parse::<u16>() else {
+                        return false;
+                    };
+                    if from > to {
+                        return false;
+                    }
+                    (u32::from(from), u32::from(to))
+                } else {
+                    let Ok(port) = trimmed.parse::<u16>() else {
+                        return false;
+                    };
+                    (u32::from(port), u32::from(port))
+                };
+                ranges.push((from, to));
+            }
+            if ranges.is_empty() {
+                return false;
+            }
+            ranges.sort_unstable();
+            let mut cur_start = ranges[0].0;
+            let mut cur_end = ranges[0].1;
+            for (start, end) in ranges.into_iter().skip(1) {
+                if start <= cur_end.saturating_add(1) {
+                    cur_end = cur_end.max(end);
+                } else {
+                    if cur_start <= 1 && cur_end >= 65_535 {
+                        return true;
+                    }
+                    cur_start = start;
+                    cur_end = end;
+                }
+            }
+            cur_start <= 1 && cur_end >= 65_535
+        }
+        _ => false,
     }
 }
 
@@ -3487,9 +3542,7 @@ fn provider_default_target_uses_proxy(
     };
     let catchall = provider_rules.iter().find(|rule| {
         rule_is_unconditional_catchall(rule)
-            && rule
-                .get("inboundTag")
-                .is_none_or(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty))
+            && rule.get("inboundTag").is_none_or(value_is_empty_condition)
     });
     if let Some(rule) = catchall {
         if let Some(out_tag) = nonempty_tag(rule.get("outboundTag")) {
@@ -3895,8 +3948,19 @@ fn compile_imported_auto_groups(
             .push(rt.clone());
         if *all_http {
             vec![
-                json!({"type": "field", "network": "udp", "outboundTag": policy_block_tag}),
-                json!({"type": "field", "network": "tcp", "balancerTag": balancer_tag, "ruleTag": rt}),
+                json!({
+                    "type": "field",
+                    "network": "udp",
+                    "outboundTag": policy_block_tag,
+                    "fallback": true,
+                }),
+                json!({
+                    "type": "field",
+                    "network": "tcp",
+                    "balancerTag": balancer_tag,
+                    "ruleTag": rt,
+                    "fallback": true,
+                }),
             ]
         } else {
             vec![json!({
@@ -3904,6 +3968,7 @@ fn compile_imported_auto_groups(
                 "network": "tcp,udp",
                 "balancerTag": balancer_tag,
                 "ruleTag": rt,
+                "fallback": true,
             })]
         }
     } else {
@@ -5470,18 +5535,11 @@ fn value_is_empty_condition(v: &Value) -> bool {
 }
 
 fn rule_has_only_catchall_keys(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.iter().all(|(k, v)| {
-        matches!(
-            k.as_str(),
-            "type"
-                | "network"
-                | "inboundTag"
-                | "outboundTag"
-                | "balancerTag"
-                | "ruleTag"
-                | "fallback"
-                | "domainMatcher"
-        ) || value_is_empty_condition(v)
+    obj.iter().all(|(k, v)| match k.as_str() {
+        "type" | "network" | "inboundTag" | "outboundTag" | "balancerTag" | "ruleTag"
+        | "fallback" | "domainMatcher" => true,
+        "port" | "sourcePort" | "localPort" => port_value_covers_all_ports(v),
+        _ => value_is_empty_condition(v),
     })
 }
 
@@ -7342,16 +7400,8 @@ fn effective_dns_proxy_with_imported(
             let Some(obj) = rule.as_object() else {
                 continue;
             };
-            let is_match_all = obj.get("network").is_none_or(|n| n == "tcp,udp")
-                && obj
-                    .get("port")
-                    .is_none_or(|p| p == "0-65535" || p == "1-65535")
-                && obj.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "type" | "network" | "port" | "outboundTag" | "balancerTag" | "ruleTag"
-                    )
-                });
+            let is_match_all = rule_is_unconditional_catchall(rule)
+                && obj.get("inboundTag").is_none_or(value_is_empty_condition);
             if !is_match_all {
                 continue;
             }

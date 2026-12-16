@@ -668,4 +668,68 @@ rules:
 	if err := ValidateClientFileAccessWithPolicy([]byte(refreshedCfg)); err != nil {
 		t.Fatalf("refreshed compiled config failed ValidateClientFileAccessWithPolicy: %v", err)
 	}
+
+	// 6. Finding 4: profile whose first outbound is AUTO, with IPIfNonMatch and an earlier IP rule,
+	//    emits fallback:true on the trailing managed-balancer arm so Xray runs pass 2 and matches
+	//    the earlier IP rule instead of short-circuiting to AUTO on pass 1.
+	ipIfNonMatchProfile := object{
+		"dns": object{
+			"hosts": object{
+				"ip-rule.test":  "198.51.100.7",
+				"anywhere.test": "203.0.113.9",
+			},
+		},
+		"outbounds": []any{
+			object{"tag": "AUTO", "protocol": "blackhole", "settings": object{}},
+			object{"tag": "one", "protocol": "socks", "settings": object{"servers": []any{object{"address": "127.0.0.1", "port": portOne}}}},
+			object{"tag": "two", "protocol": "socks", "settings": object{"servers": []any{object{"address": "127.0.0.1", "port": portTwo}}}},
+			object{"tag": "DIRECT", "protocol": "freedom", "settings": object{}},
+		},
+		"elarniGroups": []any{
+			object{"name": "AUTO", "type": "url-test", "options": []string{"one", "two"}, "intervalSeconds": 180},
+		},
+		"routing": object{
+			"domainStrategy": "IPIfNonMatch",
+			"rules": []any{
+				object{"type": "field", "ip": []string{"198.51.100.7/32"}, "outboundTag": "DIRECT"},
+			},
+		},
+	}
+	ipCfgJSON, ipMan := compileV1(ipIfNonMatchProfile, nil)
+	var parsedIPCfg object
+	if err := json.Unmarshal([]byte(ipCfgJSON), &parsedIPCfg); err != nil {
+		t.Fatal(err)
+	}
+	ipGroups := ipMan["groups"].([]any)
+	ipGroup := ipGroups[0].(object)
+	ipBlockTag := ipMan["blockTag"].(string)
+	ipMem0 := ipGroup["members"].([]any)[0].(object)["tag"].(string)
+	ipMem1 := ipGroup["members"].([]any)[1].(object)["tag"].(string)
+
+	ipClient, stopIPClient := startTrafficCore(t, parsedIPCfg)
+	defer stopIPClient()
+	ipRouter := ipClient.GetFeature(routing.RouterType()).(*router.Router)
+	if _, err := ipRouter.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 1,
+		BlockTag: ipBlockTag,
+		Groups: []router.PolicyGroupConfig{
+			{Balancer: ipGroup["balancer"].(string), BlockTag: ipBlockTag, Members: []string{ipMem0, ipMem1}},
+		},
+	}); err != nil {
+		t.Fatalf("InstallPolicyGroups(IPIfNonMatch) failed: %v", err)
+	}
+	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.DomainAddress("ip-rule.test")); got != "DIRECT" {
+		t.Fatalf("IPIfNonMatch ip-rule.test routed to %q, want DIRECT via pass-2 IP rule", got)
+	}
+	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.DomainAddress("anywhere.test")); got != ipBlockTag {
+		t.Fatalf("IPIfNonMatch unselected fallback routed to %q, want fail-closed %q", got, ipBlockTag)
+	}
+	if _, err := ipRouter.UpdatePolicySelections([]router.PolicySelectionUpdate{
+		{Balancer: ipGroup["balancer"].(string), Member: ipMem0, ExpectedGeneration: 1},
+	}); err != nil {
+		t.Fatalf("UpdatePolicySelections(IPIfNonMatch) failed: %v", err)
+	}
+	if got := pickCompiledRoute(t, ipRouter, "elarni-socks", net.DomainAddress("anywhere.test")); got != ipMem0 {
+		t.Fatalf("IPIfNonMatch selected fallback routed to %q, want %q", got, ipMem0)
+	}
 }

@@ -14320,4 +14320,331 @@ mod endpoint_ownership_readiness_tests {
             PolicyManifest::from_json_bytes(&serde_json::to_vec(&valid_m_val).unwrap()).is_ok()
         );
     }
+
+    #[test]
+    fn imported_auto_catchall_network_port_dns_pinning_readiness_and_ip_if_non_match_fallback() {
+        use crate::model::{ROUTE_MODEL_V2_VERSION, RouteModel};
+        use crate::profile::POLICY_GROUP_IMPORT_V1;
+        let rt_v1 = RuntimeOptions {
+            policy_group_import_version: POLICY_GROUP_IMPORT_V1,
+            ..Default::default()
+        };
+        let socks = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": host, "port": port}]}});
+        let http = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "http", "settings": {"servers": [{"address": host, "port": port}]}});
+        let legacy_routes: RouteModel = serde_json::from_value(json!({
+            "rules": [],
+            "dnsServers": ["198.51.100.53"],
+            "dnsPolicy": {
+                "remote": {"address": "198.51.100.53"},
+                "domestic": {"address": "203.0.113.53"}
+            },
+            "fallbackAction": "proxy"
+        }))
+        .unwrap();
+        let v2_routes: RouteModelV2 = serde_json::from_value(json!({
+            "version": ROUTE_MODEL_V2_VERSION,
+            "rules": [],
+            "dnsServers": ["198.51.100.53"],
+            "dnsPolicy": {
+                "remote": {"address": "198.51.100.53"},
+                "domestic": {"address": "203.0.113.53"}
+            },
+            "staticHosts": {}
+        }))
+        .unwrap();
+
+        // Findings 3 & 5: unrelated healthy first outbound ("other") + MATCH,AUTO catch-all using
+        // alternate Xray NetworkList encodings and full PortList ranges must BOTH pin owned DNS to
+        // the managed automatic balancer AND fail closed readiness when all AUTO members are dead
+        // (across both legacy and v2 routes).
+        for (label, catchall_rule) in [
+            (
+                "udp,tcp",
+                json!({"type": "field", "network": "udp,tcp", "outboundTag": "AUTO"}),
+            ),
+            (
+                "array tcp,udp",
+                json!({"type": "field", "network": ["tcp", "udp"], "outboundTag": "AUTO"}),
+            ),
+            (
+                "array udp,tcp",
+                json!({"type": "field", "network": ["udp", "tcp"], "outboundTag": "AUTO"}),
+            ),
+            (
+                "port 1-65535",
+                json!({"type": "field", "network": "tcp,udp", "port": "1-65535", "outboundTag": "AUTO"}),
+            ),
+            (
+                "port 0-65535",
+                json!({"type": "field", "network": "udp,tcp", "port": "0-65535", "outboundTag": "AUTO"}),
+            ),
+            (
+                "merged full port range + array network",
+                json!({"type": "field", "network": ["UDP", "TCP"], "port": "1025-65535,1-1024", "outboundTag": "AUTO"}),
+            ),
+            (
+                "omitted network + port 1-65535",
+                json!({"type": "field", "port": "1-65535", "outboundTag": "AUTO"}),
+            ),
+        ] {
+            let prof = json!({
+                "outbounds": [
+                    socks("other", "other.test", 1080),
+                    socks("one", "one.test", 1081),
+                    socks("two", "two.test", 1082),
+                    {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+                ],
+                "elarniGroups": [
+                    {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 180, "toleranceMs": 50}
+                ],
+                "routing": {"rules": [catchall_rule]}
+            });
+
+            let compiled_legacy = compile_profile(
+                prof.clone(),
+                Some(&legacy_routes),
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_v1,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label} legacy compile failed: {e:?}"));
+            let compiled_v2 = compile_profile_v2(
+                prof,
+                &v2_routes,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_v1,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label} v2 compile failed: {e:?}"));
+
+            for (route_kind, compiled) in [("legacy", &compiled_legacy), ("v2", &compiled_v2)] {
+                let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+                let manifest = compiled
+                    .policy_manifest
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{label}/{route_kind} missing policy_manifest"));
+                let expected_bal = &manifest.groups[0].balancer;
+
+                // Finding 3: owned elarni-dns-client rule must be pinned to the managed balancer,
+                // never to the unrelated first outbound ("other").
+                let dns_rule = cfg["routing"]["rules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["inboundTag"] == json!(["elarni-dns-client"]))
+                    .unwrap_or_else(|| {
+                        panic!("{label}/{route_kind} missing elarni-dns-client rule")
+                    });
+                assert_eq!(
+                    dns_rule["balancerTag"].as_str(),
+                    Some(expected_bal.as_str()),
+                    "{label}/{route_kind} DNS rule bypassed imported auto balancer: {dns_rule}"
+                );
+                assert!(
+                    dns_rule.get("outboundTag").is_none(),
+                    "{label}/{route_kind} DNS rule must not pin to unrelated outboundTag: {dns_rule}"
+                );
+
+                // Finding 5: with healthy unrelated `other.test` and ALL AUTO members dead,
+                // readiness must report default_ready=false, primary_usable=false, and prepare
+                // must fail closed (`NoUsableOutbound`).
+                let prep_opts = PrepareOptions {
+                    policy_manifest: Some(manifest),
+                    failover: compiled.failover.as_ref(),
+                    raw_config_bytes: Some(&compiled.config),
+                    allow_recovery_fallback: false,
+                };
+                let resolved = BTreeMap::from([("other.test".into(), "127.0.0.1".into())]);
+                let unavailable = BTreeSet::from(["one.test".into(), "two.test".into()]);
+                let eval = evaluate_prepare_config(
+                    cfg.clone(),
+                    &resolved,
+                    &unavailable,
+                    true,
+                    &BTreeSet::new(),
+                    &prep_opts,
+                )
+                .expect("evaluate_prepare_config");
+                assert!(
+                    !eval.readiness.default_ready && !eval.readiness.primary_usable,
+                    "{label}/{route_kind} dead default AUTO reported ready: {:?}",
+                    eval.readiness
+                );
+                assert!(
+                    matches!(
+                        prepare_config_with_manifest(
+                            cfg,
+                            &resolved,
+                            &unavailable,
+                            true,
+                            &BTreeSet::new(),
+                            &prep_opts,
+                        ),
+                        Err(CompileError::InvalidOutbound)
+                    ),
+                    "{label}/{route_kind} prepare_config_with_manifest must fail closed"
+                );
+            }
+        }
+
+        // Finding 5 sibling: all-HTTP AUTO catch-all with `port: "1-65535"` must also fail closed
+        // readiness when both HTTP members are dead despite a healthy unrelated first outbound.
+        let http_port_prof = json!({
+            "outbounds": [
+                socks("other", "other.test", 1080),
+                http("h1", "h1.test", 8081),
+                http("h2", "h2.test", 8082),
+                {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "AUTO", "type": "url-test", "options": ["h1", "h2"], "intervalSeconds": 180}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "port": "1-65535", "outboundTag": "AUTO"}]}
+        });
+        let http_compiled = compile_profile(
+            http_port_prof,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None,
+        )
+        .expect("http port catchall compile");
+        let http_cfg: Value = serde_json::from_slice(&http_compiled.config).unwrap();
+        let http_manifest = http_compiled.policy_manifest.as_ref().unwrap();
+        let http_eval = evaluate_prepare_config(
+            http_cfg,
+            &BTreeMap::from([("other.test".into(), "127.0.0.1".into())]),
+            &BTreeSet::from(["h1.test".into(), "h2.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions {
+                policy_manifest: Some(http_manifest),
+                failover: http_compiled.failover.as_ref(),
+                raw_config_bytes: Some(&http_compiled.config),
+                allow_recovery_fallback: false,
+            },
+        )
+        .expect("http eval");
+        assert!(
+            !http_eval.readiness.default_ready && !http_eval.readiness.primary_usable,
+            "all-HTTP dead catch-all with port 1-65535 must fail readiness: {:?}",
+            http_eval.readiness
+        );
+
+        // Negative control for Finding 5: partial port range (`1-52,54-65535`) is NOT a catch-all,
+        // so unrelated healthy `other` remains the effective default target and stays ready.
+        let partial_port_prof = json!({
+            "outbounds": [
+                socks("other", "other.test", 1080),
+                socks("one", "one.test", 1081),
+                {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "AUTO", "type": "fallback", "options": ["one"], "intervalSeconds": 120}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "port": "1-52,54-65535", "outboundTag": "AUTO"}]}
+        });
+        let partial_compiled = compile_profile(
+            partial_port_prof,
+            None,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_v1,
+            None,
+        )
+        .expect("partial port compile");
+        let partial_cfg: Value = serde_json::from_slice(&partial_compiled.config).unwrap();
+        let partial_eval = evaluate_prepare_config(
+            partial_cfg,
+            &BTreeMap::from([("other.test".into(), "127.0.0.1".into())]),
+            &BTreeSet::from(["one.test".into()]),
+            true,
+            &BTreeSet::new(),
+            &PrepareOptions {
+                policy_manifest: partial_compiled.policy_manifest.as_ref(),
+                failover: partial_compiled.failover.as_ref(),
+                raw_config_bytes: Some(&partial_compiled.config),
+                allow_recovery_fallback: false,
+            },
+        )
+        .expect("partial eval");
+        assert!(
+            partial_eval.readiness.default_ready && partial_eval.readiness.primary_usable,
+            "partial port range rule must not steal default readiness from healthy first outbound"
+        );
+
+        // Finding 4: profile whose first outbound is AUTO, with `IPIfNonMatch` and an earlier IP
+        // rule, must emit `"fallback": true` on EVERY generated trailing automatic fallback arm
+        // (both normal `tcp,udp` balancer and all-HTTP `udp` block + `tcp` balancer split).
+        for (label, members, expected_fallback_arms) in [
+            (
+                "normal auto first outbound",
+                vec![
+                    socks("one", "one.test", 1081),
+                    socks("two", "two.test", 1082),
+                ],
+                1usize,
+            ),
+            (
+                "all-HTTP auto first outbound",
+                vec![http("h1", "h1.test", 8081), http("h2", "h2.test", 8082)],
+                2usize,
+            ),
+        ] {
+            let mut obs = vec![json!({"tag": "AUTO", "protocol": "blackhole", "settings": {}})];
+            let opt_names: Vec<String> = members
+                .iter()
+                .map(|m| m["tag"].as_str().unwrap().to_owned())
+                .collect();
+            obs.extend(members);
+            obs.push(json!({"tag": "DIRECT", "protocol": "freedom", "settings": {}}));
+            let first_auto_prof = json!({
+                "outbounds": obs,
+                "elarniGroups": [
+                    {"name": "AUTO", "type": "url-test", "options": opt_names, "intervalSeconds": 180}
+                ],
+                "routing": {
+                    "domainStrategy": "IPIfNonMatch",
+                    "rules": [
+                        {"type": "field", "ip": ["198.51.100.7/32"], "outboundTag": "DIRECT"}
+                    ]
+                }
+            });
+            let compiled = compile_profile(
+                first_auto_prof,
+                None,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_v1,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label} compile failed: {e:?}"));
+            let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+            let manifest = compiled.policy_manifest.as_ref().unwrap();
+            let rules = cfg["routing"]["rules"].as_array().unwrap();
+            let tail = &rules[rules.len() - expected_fallback_arms..];
+            for arm in tail {
+                assert_eq!(
+                    arm.get("fallback"),
+                    Some(&json!(true)),
+                    "{label}: trailing automatic fallback arm missing fallback:true: {arm}"
+                );
+            }
+            let last = tail.last().unwrap();
+            assert_eq!(last["balancerTag"], manifest.groups[0].balancer);
+            if expected_fallback_arms == 2 {
+                assert_eq!(tail[0]["network"], "udp");
+                assert_eq!(tail[0]["outboundTag"], manifest.block_tag);
+                assert_eq!(tail[1]["network"], "tcp");
+            }
+        }
+    }
 }

@@ -995,3 +995,292 @@ fn refresh_preserves_overrides_validates_group_changes_and_blocks_silent_direct(
         "automatic PROXY must not carry selected: {swapped_cfg}"
     );
 }
+
+#[test]
+fn refresh_blocks_indirect_direct_retarget_fake_reject_1024_limits_and_preserves_explicit_direct() {
+    let socks = |tag: &str, host: &str, port: u16| json!({"tag": tag, "protocol": "socks", "settings": {"servers": [{"address": host, "port": port}]}});
+    let compiled_proxy_protocol = |cfg: &Value, cap: u32| -> String {
+        let rt = crate::model::RuntimeOptions {
+            policy_group_import_version: cap,
+            ..Default::default()
+        };
+        let compiled = crate::profile::compile_profile(
+            cfg.clone(),
+            None,
+            1080,
+            crate::model::PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt,
+            None,
+        )
+        .expect("merged config must compile");
+        let out: Value = serde_json::from_slice(&compiled.config).unwrap();
+        out["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|ob| ob["tag"] == "PROXY")
+            .expect("PROXY outbound")["protocol"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    for cap in [0u32, 1u32] {
+        // Finding 1 (caps 0 & 1): previous PROXY -> one (SOCKS); refresh keeps option name "one"
+        // but replaces "one" with a manual select group selecting DIRECT. Must NOT silently emit
+        // PROXY as freedom.
+        let prev_cfg = json!({
+            "outbounds": [
+                socks("one", "one.test", 1081),
+                socks("two", "two.test", 1082),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": ["one", "two", "DIRECT"], "selected": "one"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let retargeted_group_cfg = json!({
+            "outbounds": [
+                {"tag": "one", "protocol": "blackhole", "settings": {}},
+                socks("two", "two.test", 1082),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "one", "type": "select", "options": ["DIRECT", "two"], "selected": "DIRECT"},
+                {"name": "PROXY", "type": "select", "options": ["one", "two", "DIRECT"], "selected": "one"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        for overrides in [json!({"PROXY": "one"}), json!({})] {
+            let (st, reply) = call(
+                "subscriptionMerge",
+                json!({
+                    "policyGroupImportVersion": cap,
+                    "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                                  "groupOverrides": overrides}],
+                    "imported": [{"format": "xrayProfile", "config": retargeted_group_cfg, "name": "Clash"}],
+                    "now": 100.0
+                }),
+            );
+            assert_eq!(st, ELARNI_STATUS_OK, "cap={cap} {reply}");
+            let merged = &reply["nodes"][0]["config"];
+            assert_eq!(
+                merged["elarniGroups"][1]["selected"], "two",
+                "cap={cap} must replace retargeted DIRECT group with non-Direct option: {merged}"
+            );
+            assert_ne!(
+                compiled_proxy_protocol(merged, cap),
+                "freedom",
+                "cap={cap} compiled PROXY must not become freedom"
+            );
+        }
+
+        // Finding 1 sibling: option "one" keeps its name but becomes a `freedom` outbound directly,
+        // with no surviving client options in PROXY -> synthesizes true terminal blackhole.
+        let retargeted_freedom_only = json!({
+            "outbounds": [
+                {"tag": "one", "protocol": "freedom", "settings": {}},
+                socks("two", "two.test", 1082),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": ["one", "DIRECT"], "selected": "one"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let (st, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "policyGroupImportVersion": cap,
+                "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                              "groupOverrides": {"PROXY": "one"}}],
+                "imported": [{"format": "xrayProfile", "config": retargeted_freedom_only, "name": "Clash"}],
+                "now": 100.0
+            }),
+        );
+        assert_eq!(st, ELARNI_STATUS_OK, "cap={cap} {reply}");
+        let merged_bh = &reply["nodes"][0]["config"];
+        assert_eq!(
+            compiled_proxy_protocol(merged_bh, cap),
+            "blackhole",
+            "cap={cap} must fail closed to terminal blackhole: {merged_bh}"
+        );
+
+        // Finding 2a (caps 0 & 1): remove selected client, leave only DIRECT in PROXY, and supply a
+        // manual select group named REJECT whose placeholder outbound is blackhole and whose
+        // selection is DIRECT -> merge must NOT reuse group REJECT; must synthesize terminal blackhole.
+        let fake_reject_cfg = json!({
+            "outbounds": [
+                socks("two", "two.test", 1082),
+                {"tag": "REJECT", "protocol": "blackhole", "settings": {}},
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "REJECT", "type": "select", "options": ["DIRECT"], "selected": "DIRECT"},
+                {"name": "PROXY", "type": "select", "options": ["DIRECT"], "selected": "DIRECT"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let (st, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "policyGroupImportVersion": cap,
+                "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                              "groupOverrides": {"PROXY": "one"}}],
+                "imported": [{"format": "xrayProfile", "config": fake_reject_cfg, "name": "Clash"}],
+                "now": 100.0
+            }),
+        );
+        assert_eq!(st, ELARNI_STATUS_OK, "cap={cap} {reply}");
+        let merged_fake = &reply["nodes"][0]["config"];
+        let selected = merged_fake["elarniGroups"][1]["selected"].as_str().unwrap();
+        assert_ne!(
+            selected, "REJECT",
+            "cap={cap} must never reuse manual select group REJECT: {merged_fake}"
+        );
+        assert_ne!(selected, "DIRECT");
+        assert_eq!(
+            compiled_proxy_protocol(merged_fake, cap),
+            "blackhole",
+            "cap={cap} synthesized replacement must compile to blackhole, not freedom: {merged_fake}"
+        );
+
+        // Finding 2b (caps 0 & 1): 1,024-option boundary prevents inserting a synthesized blackhole ->
+        // refresh MUST fail closed with INVALID_ARGUMENT instead of silently leaving DIRECT selected.
+        let full_1024_options: Vec<Value> = (0..1024).map(|_| json!("DIRECT")).collect();
+        let max_options_cfg = json!({
+            "outbounds": [
+                socks("two", "two.test", 1082),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": full_1024_options, "selected": "DIRECT"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let (st, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "policyGroupImportVersion": cap,
+                "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                              "groupOverrides": {"PROXY": "one"}}],
+                "imported": [{"format": "xrayProfile", "config": max_options_cfg, "name": "Clash"}],
+                "now": 100.0
+            }),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_INVALID_ARGUMENT,
+            "cap={cap} 1,024-option boundary must fail closed: {reply}"
+        );
+
+        // Finding 2b sibling (caps 0 & 1): 1,024 outbounds with NO terminal blackhole outbound ->
+        // cannot synthesize another outbound, so refresh MUST fail closed.
+        let mut full_1024_outbounds = Vec::with_capacity(1024);
+        full_1024_outbounds.push(socks("two", "two.test", 1082));
+        full_1024_outbounds.push(json!({"tag": "PROXY", "protocol": "blackhole", "settings": {}}));
+        full_1024_outbounds.push(json!({"tag": "DIRECT", "protocol": "freedom", "settings": {}}));
+        for i in 0..1021 {
+            full_1024_outbounds
+                .push(json!({"tag": format!("d-{i}"), "protocol": "freedom", "settings": {}}));
+        }
+        let max_outbounds_cfg = json!({
+            "outbounds": full_1024_outbounds,
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": ["DIRECT"], "selected": "DIRECT"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let (st, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "policyGroupImportVersion": cap,
+                "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                              "groupOverrides": {"PROXY": "one"}}],
+                "imported": [{"format": "xrayProfile", "config": max_outbounds_cfg, "name": "Clash"}],
+                "now": 100.0
+            }),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_INVALID_ARGUMENT,
+            "cap={cap} 1,024-outbound boundary without terminal blackhole must fail closed: {reply}"
+        );
+
+        // Finding 6 (caps 0 & 1): previous config selects "one", stored groupOverrides has
+        // PROXY -> DIRECT, and refresh removes "one" while offering ["DIRECT", "two"] ->
+        // explicit manual DIRECT override MUST be preserved instead of replaced with "two".
+        let removed_one_offers_direct = json!({
+            "outbounds": [
+                socks("two", "two.test", 1082),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": ["DIRECT", "two"], "selected": "two"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let (st, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "policyGroupImportVersion": cap,
+                "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                              "groupOverrides": {"PROXY": "DIRECT"}}],
+                "imported": [{"format": "xrayProfile", "config": removed_one_offers_direct, "name": "Clash"}],
+                "now": 100.0
+            }),
+        );
+        assert_eq!(st, ELARNI_STATUS_OK, "cap={cap} {reply}");
+        assert_eq!(
+            reply["nodes"][0]["config"]["elarniGroups"][0]["selected"], "DIRECT",
+            "cap={cap} valid explicit DIRECT override must be preserved when stale config option is removed: {reply}"
+        );
+
+        // Finding 6 symmetry: when old.config defaulted to DIRECT but explicit groupOverrides chose
+        // non-Direct "one", removing "one" MUST still block silent switch to DIRECT and pick "two".
+        let prev_direct_default = json!({
+            "outbounds": [
+                socks("one", "one.test", 1081),
+                socks("two", "two.test", 1082),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": ["DIRECT", "one"], "selected": "DIRECT"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let refreshed_direct_default = json!({
+            "outbounds": [
+                socks("two", "two.test", 1082),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": ["DIRECT", "two"], "selected": "DIRECT"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let (st, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "policyGroupImportVersion": cap,
+                "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_direct_default, "name": "Clash",
+                              "groupOverrides": {"PROXY": "one"}}],
+                "imported": [{"format": "xrayProfile", "config": refreshed_direct_default, "name": "Clash"}],
+                "now": 100.0
+            }),
+        );
+        assert_eq!(st, ELARNI_STATUS_OK, "cap={cap} {reply}");
+        assert_eq!(
+            reply["nodes"][0]["config"]["elarniGroups"][0]["selected"], "two",
+            "cap={cap} prior non-Direct override must still prevent implicit DIRECT fallback: {reply}"
+        );
+    }
+}
