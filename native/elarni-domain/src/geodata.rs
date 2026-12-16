@@ -99,6 +99,7 @@ pub struct GeoIndex {
     pub path: String,
     pub kind: ListKind,
     stamp: Option<Stamp>,
+    content_digest: Option<String>,
     lists: Vec<(String, GeoListInfo)>,
     codes: HashMap<String, usize>,
     attributes: HashMap<String, Vec<GeoAttributeGroup>>,
@@ -111,6 +112,7 @@ impl GeoIndex {
             path: path.to_owned(),
             kind,
             stamp: None,
+            content_digest: None,
             lists: Vec::new(),
             codes: HashMap::new(),
             attributes: HashMap::new(),
@@ -131,6 +133,7 @@ impl GeoIndex {
         let mut attributes = HashMap::new();
         let lists = index_file(bytes, kind, Some(&mut attributes))?;
         let mut index = Self::new(path, kind, Vec::new());
+        index.content_digest = Some(crate::catalog::sha256_hex(bytes));
         for (code, info) in lists {
             index.codes.insert(code.clone(), index.lists.len());
             index.lists.push((code, info));
@@ -152,6 +155,11 @@ impl GeoIndex {
     /// Byte length of the indexed file on disk, when loaded from disk.
     pub fn byte_length(&self) -> Option<u64> {
         self.stamp.map(|stamp| stamp.len)
+    }
+
+    /// SHA-256 content digest of the raw geofile bytes, when read from bytes or disk.
+    pub fn content_digest(&self) -> Option<&str> {
+        self.content_digest.as_deref()
     }
 
     /// The list [code] names, whatever its case.

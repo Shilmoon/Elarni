@@ -500,7 +500,12 @@ pub enum RoutingError {
     InvalidField(&'static str),
 }
 
-pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
+enum ExtractedRouting {
+    Off,
+    Payload { activate: bool, bytes: Vec<u8> },
+}
+
+fn extract_routing_payload(input: &str) -> Result<ExtractedRouting, RoutingError> {
     if input.len() > MAX_ROUTING_INPUT_BYTES {
         return Err(RoutingError::TooLarge);
     }
@@ -518,7 +523,7 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
     .iter()
     .find_map(|prefix| input.strip_prefix(prefix));
     if command == Some("off") || input.eq_ignore_ascii_case("off") {
-        return Ok(RoutingImport::Off);
+        return Ok(ExtractedRouting::Off);
     }
     // Happ's query form: .../add?data=<base64>, the base64 possibly percent-encoded.
     let query = |value: &str| -> Result<Vec<u8>, RoutingError> {
@@ -528,7 +533,7 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
         decode_base64(&data)
     };
 
-    let (activate, payload) =
+    let (activate, bytes) =
         if let Some(payload) = command.and_then(|value| value.strip_prefix("add/")) {
             (false, decode_base64(payload)?)
         } else if let Some(payload) = command.and_then(|value| value.strip_prefix("onadd/")) {
@@ -549,9 +554,17 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
             (false, decode_base64(input)?)
         };
 
-    if payload.len() > MAX_ROUTING_INPUT_BYTES {
+    if bytes.len() > MAX_ROUTING_INPUT_BYTES {
         return Err(RoutingError::TooLarge);
     }
+    Ok(ExtractedRouting::Payload { activate, bytes })
+}
+
+pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
+    let (activate, payload) = match extract_routing_payload(input)? {
+        ExtractedRouting::Off => return Ok(RoutingImport::Off),
+        ExtractedRouting::Payload { activate, bytes } => (activate, bytes),
+    };
     // Defaults fill missing fields and other fields are ignored, so JSON without one of the
     // profile's own fields (a server config, `{}`) would pass; every app tries pasted text as
     // routing first.
@@ -564,6 +577,46 @@ pub fn decode_routing(input: &str) -> Result<RoutingImport, RoutingError> {
     canonical_values(&mut fields);
     let mut profile: HappRoutingProfile =
         serde_json::from_value(fields.into()).map_err(|_| RoutingError::InvalidJson)?;
+    profile.fill_happ_defaults();
+    let route_model = profile.to_route_model()?;
+    crate::compiler::validate_routing_model(&route_model)
+        .map_err(|_| RoutingError::InvalidField("compiler"))?;
+    Ok(RoutingImport::Add {
+        activate,
+        profile,
+        route_model,
+    })
+}
+
+/// Strict versioned decoder for embedded routing profiles (Plan §3.5): rejects duplicate JSON
+/// keys anywhere in the document, unknown or wrong-cased top-level keys, conflicting field
+/// aliases (e.g. `FakeDNS` + `FakeDns`), and unrecognized enum spellings, while leaving legacy
+/// v1 [`decode_routing`] untouched.
+pub(crate) fn decode_routing_strict(input: &str) -> Result<RoutingImport, RoutingError> {
+    let (activate, payload) = match extract_routing_payload(input)? {
+        ExtractedRouting::Off => return Ok(RoutingImport::Off),
+        ExtractedRouting::Payload { activate, bytes } => (activate, bytes),
+    };
+    let unique: crate::policy::UniqueJsonValue =
+        serde_json::from_slice(&payload).map_err(|_| RoutingError::InvalidJson)?;
+    let serde_json::Value::Object(fields) = unique.0 else {
+        return Err(RoutingError::InvalidJson);
+    };
+    if fields.is_empty() {
+        return Err(RoutingError::InvalidJson);
+    }
+    let own = profile_field_names();
+    let mut folded_keys = BTreeSet::new();
+    for key in fields.keys() {
+        if !own.contains(&key.as_str()) {
+            return Err(RoutingError::InvalidJson);
+        }
+        if !folded_keys.insert(key.to_ascii_lowercase()) {
+            return Err(RoutingError::InvalidJson);
+        }
+    }
+    let mut profile: HappRoutingProfile = serde_json::from_value(serde_json::Value::Object(fields))
+        .map_err(|_| RoutingError::InvalidJson)?;
     profile.fill_happ_defaults();
     let route_model = profile.to_route_model()?;
     crate::compiler::validate_routing_model(&route_model)

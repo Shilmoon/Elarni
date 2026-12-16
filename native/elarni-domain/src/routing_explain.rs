@@ -1265,6 +1265,32 @@ struct NetworkCover {
     joined: Option<[Vec<(u128, u128)>; 2]>,
 }
 
+fn inverted_set_ranges(set: &[(usize, &IpEntry)], v6: bool) -> Vec<(u128, u128)> {
+    let held = merge_ranges(
+        set.iter().flat_map(|(_, entry)| entry.ranges(v6)).collect(),
+        v6,
+    );
+    if held.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::with_capacity(held.len() + 1);
+    let mut start = Some(0u128);
+    for (first, last) in held {
+        let from = start.expect("checked below");
+        if first > from {
+            ranges.push((from, first - 1));
+        }
+        start = next_address(last, v6);
+        if start.is_none() {
+            break;
+        }
+    }
+    if let Some(from) = start {
+        ranges.push((from, last_address(v6)));
+    }
+    ranges
+}
+
 impl NetworkCover {
     /// Adds what [rule] takes, its entries ranked by [ranks].
     fn add(&mut self, rule: &IpRule, ranks: &[usize]) {
@@ -1291,35 +1317,9 @@ impl NetworkCover {
             }
             let by = ranks[set[0].0];
             for v6 in [false, true] {
-                let held = merge_ranges(
-                    set.iter().flat_map(|(_, entry)| entry.ranges(v6)).collect(),
-                    v6,
-                );
-                if held.is_empty() {
-                    continue;
-                }
                 let pieces = &mut self.pieces[usize::from(v6)];
-                let mut start = Some(0u128);
-                for (first, last) in held {
-                    let from = start.expect("checked below");
-                    if first > from {
-                        pieces.push(Segment {
-                            first: from,
-                            last: first - 1,
-                            by,
-                        });
-                    }
-                    start = next_address(last, v6);
-                    if start.is_none() {
-                        break;
-                    }
-                }
-                if let Some(from) = start {
-                    pieces.push(Segment {
-                        first: from,
-                        last: last_address(v6),
-                        by,
-                    });
+                for (first, last) in inverted_set_ranges(&set, v6) {
+                    pieces.push(Segment { first, last, by });
                 }
             }
         }
@@ -1481,6 +1481,68 @@ fn network_overlap_raw(
         taken,
         whole,
         checked: networks.len(),
+        complete: true,
+        examples,
+    })
+}
+
+/// Exact set-difference overlap for an inverted IP set (CIDR or geoip list) in [ip_rule] against
+/// earlier rules in [cover], matching Xray's `HeuristicIPMatcher` semantics where all negated
+/// entries of the same kind in one rule combine into a single complement set.
+fn inverted_network_overlap_raw(
+    ip_rule: &IpRule,
+    entry: &IpEntry,
+    cover: &NetworkCover,
+    mut on_hit: impl FnMut(usize),
+) -> Option<RawOverlap> {
+    if !entry.inverted {
+        return None;
+    }
+    let set = ip_rule.set(entry.is_list, true);
+    if set.is_empty() || !set.iter().all(|(_, e)| e.known()) {
+        return None;
+    }
+    let (mut taken, mut whole, mut checked) = (0usize, 0usize, 0usize);
+    let mut examples = Vec::new();
+    for v6 in [false, true] {
+        for (first, last) in inverted_set_ranges(&set, v6) {
+            checked += 1;
+            let (covered, from, to) = cover.find(first, last, v6);
+            if from >= to {
+                continue;
+            }
+            let segments = cover.segments(v6);
+            for run in &segments[from..to] {
+                on_hit(run.by);
+            }
+            if covered {
+                whole += 1;
+                taken += 1;
+                if examples.len() < 3 {
+                    examples.push((range_text(first, last, v6), segments[from].by));
+                }
+                continue;
+            }
+            taken += to - from;
+            for run in &segments[from..to] {
+                if examples.len() >= 3 {
+                    break;
+                }
+                examples.push((
+                    range_text(run.first.max(first), run.last.min(last), v6),
+                    run.by,
+                ));
+            }
+        }
+    }
+    if taken == 0 {
+        return None;
+    }
+    Some(RawOverlap {
+        sites: false,
+        taken,
+        whole,
+        checked,
         complete: true,
         examples,
     })
@@ -1651,6 +1713,44 @@ impl<'a> ProfileLists<'a> {
             Some(files) => files.examples(self.of(list.kind)?, &list.code, &list.attributes, limit),
             None => Some(info.examples.iter().take(limit).cloned().collect()),
         }
+    }
+
+    /// Content digest of the loaded geofile of [kind] for cache invalidation when callers omit an
+    /// explicit `assetRevision`. Uses the raw file SHA-256 when read from disk/bytes, or hashes
+    /// in-memory list contents deterministically for [`ProfileLists::memory`].
+    pub(crate) fn content_digest(&self, kind: ListKind) -> Option<String> {
+        let index = self.of(kind)?;
+        if let Some(digest) = index.content_digest() {
+            return Some(digest.to_owned());
+        }
+        let mut hasher = crate::catalog::Sha256Hasher::new();
+        for (code, info) in index.lists() {
+            hasher.update(code.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(&(info.count as u64).to_be_bytes());
+            for ex in &info.examples {
+                hasher.update(ex.as_bytes());
+                hasher.update(&[1]);
+            }
+            if let Some(entries) = self.memory.get(&(kind, code.to_owned())) {
+                for site in &entries.sites {
+                    hasher.update(&[site.kind as u8]);
+                    hasher.update(site.value.as_bytes());
+                    hasher.update(&[2]);
+                    for attr in &site.attributes {
+                        hasher.update(attr.as_bytes());
+                        hasher.update(&[3]);
+                    }
+                }
+                for net in &entries.networks {
+                    hasher.update(&[u8::from(net.address.v6)]);
+                    hasher.update(&net.address.bits.to_be_bytes());
+                    hasher.update(&net.prefix.to_be_bytes());
+                }
+            }
+            hasher.update(&[0xff]);
+        }
+        Some(hasher.finish_hex())
     }
 }
 
@@ -2079,7 +2179,7 @@ fn resolver_host(resolver: &ProfileResolver) -> String {
 
 /// The network routes of the VPN (the app's included and excluded routes). Omit them where they
 /// do not apply (outside the VPN mode): nothing is then outside the VPN.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkRoutes {
     /// Networks ("0.0.0.0/0", "10.0.0.0/8", an address alone) that go into the VPN.
@@ -2818,6 +2918,7 @@ const MAX_EXPLAIN_SERVERS: usize = 16_384;
 pub enum PolicyExplainError {
     Policy(PolicyError),
     Routing(RoutingError),
+    ResponseTooLarge,
 }
 
 impl From<PolicyError> for PolicyExplainError {
@@ -3814,6 +3915,70 @@ impl ExplainTarget {
     }
 }
 
+/// Compact destination summary without full group member lists, used inside repeated overlap,
+/// example, alternate-match, unchecked, and resolver-route views to avoid O(matchers × members)
+/// memory blowup.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ExplainTargetSummary {
+    Block,
+    Direct,
+    Proxy {
+        default_proxy_kind: DefaultProxyKind,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_label: Option<String>,
+    },
+    Server {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        slot: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        server: Option<ServerRef>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_label: Option<String>,
+        available: bool,
+        blocked: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Group {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        slot: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        strategy: Option<PolicyGroupStrategy>,
+        state: ExplainGroupState,
+        blocked: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        member_count: usize,
+    },
+    Unavailable {
+        reason: UnavailableReason,
+        blocked: bool,
+    },
+}
+
+/// DNS resolver protocol kind reported by policy-aware explanations (`DoH`, `DoU`, or plain `Tcp`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub enum PolicyDnsType {
+    DoH,
+    DoU,
+    Tcp,
+}
+
 /// Concrete egress choice (actual, intended, or possible) for a `routingCheck` decision.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(
@@ -3925,7 +4090,7 @@ pub struct PolicyOverlapExampleView {
     pub item: String,
     pub rule_id: String,
     pub origin: ExplainRuleOrigin,
-    pub target: ExplainTarget,
+    pub target: ExplainTargetSummary,
     pub matcher: String,
     pub normalized_matcher: String,
 }
@@ -3937,7 +4102,7 @@ pub struct PolicyOverlapExampleView {
 pub struct PolicyOverlapView {
     pub rule_id: String,
     pub origin: ExplainRuleOrigin,
-    pub target: ExplainTarget,
+    pub target: ExplainTargetSummary,
     pub field: RuleField,
     pub matcher: String,
     pub normalized_matcher: String,
@@ -4021,10 +4186,10 @@ pub struct RuntimeOverviewMeta {
 #[serde(rename_all = "camelCase")]
 pub struct PolicyResolverView {
     #[serde(rename = "type")]
-    pub kind: DnsType,
+    pub kind: PolicyDnsType,
     pub address: String,
     pub host: String,
-    pub route: Option<ExplainTarget>,
+    pub route: Option<ExplainTargetSummary>,
     pub forced: bool,
     pub answers: ResolverAnswers,
     pub sites: Vec<PolicyMatcherView>,
@@ -4085,7 +4250,7 @@ pub struct PolicyRuleHit {
 pub struct PolicyAlternateHit {
     pub rule_id: String,
     pub origin: ExplainRuleOrigin,
-    pub target: ExplainTarget,
+    pub target: ExplainTargetSummary,
     pub field: RuleField,
     pub matcher: String,
     pub normalized_matcher: String,
@@ -4108,7 +4273,7 @@ pub enum UncheckedReason {
 pub struct UncheckedEntry {
     pub rule_id: String,
     pub origin: ExplainRuleOrigin,
-    pub target: ExplainTarget,
+    pub target: ExplainTargetSummary,
     pub matcher: String,
     pub reason: UncheckedReason,
 }
@@ -4280,11 +4445,91 @@ fn validate_safe_text(
 }
 
 fn domain_strategy_from_v2(strategy: Option<RouteDomainStrategy>) -> DomainStrategy {
-    match strategy {
-        Some(RouteDomainStrategy::AsIs) => DomainStrategy::AsIs,
-        Some(RouteDomainStrategy::IpOnDemand) => DomainStrategy::IPOnDemand,
-        Some(RouteDomainStrategy::IpIfNonMatch) | None => DomainStrategy::IPIfNonMatch,
+    match strategy.unwrap_or(RouteDomainStrategy::AsIs) {
+        RouteDomainStrategy::AsIs => DomainStrategy::AsIs,
+        RouteDomainStrategy::IpIfNonMatch => DomainStrategy::IPIfNonMatch,
+        RouteDomainStrategy::IpOnDemand => DomainStrategy::IPOnDemand,
     }
+}
+
+/// Incremental serialized JSON byte budget enforced while assembling policy explanations so
+/// oversized responses fail closed with `ResponseTooLarge` BEFORE large heap allocations.
+struct ExplainByteBudget {
+    used: u64,
+    limit: u64,
+}
+
+impl ExplainByteBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            // Reserve 18 bytes for `,"schemaVersion":1` injected at the FFI boundary.
+            used: 18,
+            limit: limit as u64,
+        }
+    }
+
+    fn charge_json<T: Serialize>(
+        &mut self,
+        value: &T,
+        extra: u64,
+    ) -> Result<(), PolicyExplainError> {
+        let remaining = self.limit.saturating_sub(self.used);
+        if extra > remaining {
+            return Err(PolicyExplainError::ResponseTooLarge);
+        }
+        let len = crate::policy_budget::serialized_json_len_within(
+            value,
+            remaining - extra,
+            crate::policy_budget::BudgetDimension::FfiResponseBytes,
+        )
+        .map_err(|_| PolicyExplainError::ResponseTooLarge)?;
+        self.used = self
+            .used
+            .checked_add(len)
+            .and_then(|v| v.checked_add(extra))
+            .filter(|&v| v <= self.limit)
+            .ok_or(PolicyExplainError::ResponseTooLarge)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CanonicalGroupKey {
+    Id(String),
+    SlotOnly(u32),
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CanonicalServerKey {
+    Ref(ServerRef),
+    SlotOnly(u32),
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CanonicalMemberKey {
+    Id(String),
+    SlotOnly(u32),
+}
+
+struct ResolvedGroupSnapshot {
+    raw: RuntimeGroupSnapshot,
+    members: BTreeMap<CanonicalMemberKey, RuntimeMemberSnapshot>,
+}
+
+struct ResolvedRuntimeSnapshot {
+    raw: RuntimeExplainSnapshot,
+    groups: BTreeMap<CanonicalGroupKey, ResolvedGroupSnapshot>,
+    servers: BTreeMap<CanonicalServerKey, RuntimeServerSnapshot>,
+}
+
+struct PreparedPolicyResolver {
+    kind: PolicyDnsType,
+    transport: crate::compiler::DnsServerTransport,
+    address: String,
+    host: String,
+    bootstrap_ips: Vec<String>,
+    domains: Option<Vec<String>>,
+    lists: Vec<String>,
 }
 
 fn ext_selector_parts(rule: &str, field: RuleField) -> Option<(ListKind, String, String)> {
@@ -4309,6 +4554,16 @@ fn ext_selector_parts(rule: &str, field: RuleField) -> Option<(ListKind, String,
 
 // --- Unified prepared policy explanation context ---
 
+struct EvaluatedGroupStatus {
+    state: ExplainGroupState,
+    active_idx: Option<usize>,
+    intended_idx: Option<usize>,
+    blocked: bool,
+    reason: Option<String>,
+    generation: Option<u64>,
+    member_count: usize,
+}
+
 struct PreparedPolicyExplain {
     route_model: RouteModelV2,
     slots: PolicySlotMap,
@@ -4318,10 +4573,10 @@ struct PreparedPolicyExplain {
     groups_by_id: BTreeMap<String, PolicyGroup>,
     default_proxy: DefaultProxyMeta,
     system_dns_unavailable: bool,
-    runtime_snapshot: Option<RuntimeExplainSnapshot>,
+    runtime_snapshot: Option<ResolvedRuntimeSnapshot>,
     draft_revision: Option<String>,
     asset_revision: Option<String>,
-    resolvers: Vec<ProfileResolver>,
+    resolvers: Vec<PreparedPolicyResolver>,
     system_names: Vec<String>,
     hosts: Vec<(String, String)>,
     missing_dns_lists: BTreeSet<String>,
@@ -4478,9 +4733,10 @@ impl PreparedPolicyExplain {
         }
 
         // Resolve the single effective RouteModelV2 sequence (same entry point as compilation).
+        let mut has_explicit_routes = true;
         let (route_model, slots, managed_sources, parsed_profile) = if let Some(text) = profile_text
         {
-            let profile = match decode_routing(text)? {
+            let profile = match crate::routing::decode_routing_strict(text)? {
                 RoutingImport::Add { profile, .. } => profile,
                 RoutingImport::Off => return Err(RoutingError::InvalidJson.into()),
             };
@@ -4508,38 +4764,42 @@ impl PreparedPolicyExplain {
             }
             model.validate()?;
             let slots = fixed_slots.unwrap_or_default();
-            if policy_catalog.is_some() {
-                for rule in &model.rules {
-                    match rule.target {
-                        EffectiveTarget::Server { slot } => {
+            let mode: ValidationMode = validation_mode.into();
+            for rule in &model.rules {
+                match rule.target {
+                    EffectiveTarget::Block | EffectiveTarget::Direct | EffectiveTarget::Proxy => {}
+                    EffectiveTarget::Unavailable { reason } => {
+                        PolicyTarget::Unavailable { reason }.validate(mode)?;
+                    }
+                    EffectiveTarget::Server { slot } => {
+                        if let Some(cat) = policy_catalog.as_ref() {
                             let server = slots
                                 .servers()
                                 .get(slot as usize)
                                 .ok_or(PolicyError::ReferenceMissing("server"))?;
-                            if !servers_by_ref.contains_key(server) {
-                                return Err(PolicyError::ReferenceMissing("server").into());
+                            PolicyTarget::Server {
+                                server: server.clone(),
                             }
+                            .validate_in_catalog(mode, cat)?;
                         }
-                        EffectiveTarget::Group { slot } => {
+                    }
+                    EffectiveTarget::Group { slot } => {
+                        if let Some(cat) = policy_catalog.as_ref() {
                             let group_id = slots
                                 .groups()
                                 .get(slot as usize)
                                 .ok_or(PolicyError::ReferenceMissing("groupId"))?;
-                            if !groups_by_id.contains_key(group_id) {
-                                return Err(PolicyError::ReferenceMissing("groupId").into());
+                            PolicyTarget::Group {
+                                group_id: group_id.clone(),
                             }
+                            .validate_in_catalog(mode, cat)?;
                         }
-                        EffectiveTarget::Unavailable { .. }
-                            if validation_mode == PolicyValidationMode::UserEdit =>
-                        {
-                            return Err(PolicyError::InvalidField("target").into());
-                        }
-                        _ => {}
                     }
                 }
             }
             (model.clone(), slots, Vec::new(), None)
         } else {
+            has_explicit_routes = false;
             let empty = RouteModelV2 {
                 version: ROUTE_MODEL_V2_VERSION,
                 rules: Vec::new(),
@@ -4553,16 +4813,27 @@ impl PreparedPolicyExplain {
             (empty, PolicySlotMap::new(), Vec::new(), None)
         };
 
-        // Validate optional live runtime snapshot (never probes or advances selection).
+        // Enforce compiler-identical strict DNS resolver & host syntax validation across ALL
+        // versioned paths (`profile` and `routesV2`) before constructing any explanation views
+        // (rejecting credentials, malformed URLs, invalid bootstrap IPs, and invalid hosts).
+        if has_explicit_routes {
+            crate::compiler::validate_policy_model_dns_syntax(&route_model)?;
+        }
+
+        // Validate optional live runtime snapshot (never probes or advances selection) and index
+        // every group, server, and member by one canonical identity.
         let validated_snapshot = if let Some(snap) = runtime_snapshot {
-            validate_runtime_snapshot(snap, &slots, &groups_by_id)?;
-            Some(snap.clone())
+            Some(resolve_runtime_snapshot(snap, &slots, &groups_by_id)?)
         } else {
             None
         };
 
         // Build DNS resolver & host views directly from the resolved RouteModelV2.
-        let resolvers = build_resolvers_v2(&route_model, parsed_profile.as_ref());
+        let resolvers = if has_explicit_routes {
+            build_resolvers_v2(&route_model, parsed_profile.as_ref())?
+        } else {
+            Vec::new()
+        };
         let system_names = route_model
             .dns_policy
             .as_ref()
@@ -4658,28 +4929,166 @@ impl PreparedPolicyExplain {
         slot: Option<u32>,
     ) -> Option<&RuntimeServerSnapshot> {
         let snap = self.runtime_snapshot.as_ref()?;
-        snap.servers.iter().find(|entry| {
-            entry
-                .server
-                .as_ref()
-                .is_some_and(|s| server.is_some_and(|wanted| s == wanted))
-                || entry.slot.is_some_and(|s| slot == Some(s))
-        })
+        let key = match (server, slot) {
+            (Some(s), _) => CanonicalServerKey::Ref(s.clone()),
+            (None, Some(s)) => match self.slots.servers().get(s as usize) {
+                Some(known) => CanonicalServerKey::Ref(known.clone()),
+                None => CanonicalServerKey::SlotOnly(s),
+            },
+            (None, None) => return None,
+        };
+        snap.servers.get(&key)
     }
 
     fn find_runtime_group(
         &self,
         group_id: Option<&str>,
         slot: Option<u32>,
-    ) -> Option<&RuntimeGroupSnapshot> {
+    ) -> Option<&ResolvedGroupSnapshot> {
         let snap = self.runtime_snapshot.as_ref()?;
-        snap.groups.iter().find(|entry| {
-            entry
-                .group_id
-                .as_deref()
-                .is_some_and(|id| group_id == Some(id))
-                || entry.slot.is_some_and(|s| slot == Some(s))
-        })
+        let key = match (group_id, slot) {
+            (Some(id), _) => CanonicalGroupKey::Id(id.to_owned()),
+            (None, Some(s)) => match self.slots.groups().get(s as usize) {
+                Some(known) => CanonicalGroupKey::Id(known.clone()),
+                None => CanonicalGroupKey::SlotOnly(s),
+            },
+            (None, None) => return None,
+        };
+        snap.groups.get(&key)
+    }
+
+    fn evaluate_group_status(
+        group: Option<&PolicyGroup>,
+        rt: Option<&ResolvedGroupSnapshot>,
+    ) -> EvaluatedGroupStatus {
+        let member_count = group.map_or_else(
+            || rt.map_or(0, |g| g.raw.members.len()),
+            |g| g.members.len(),
+        );
+        let member_state = |idx: usize| -> Option<ExplainMemberState> {
+            match (group, rt) {
+                (Some(g), Some(rt)) => {
+                    let member = g.members.get(idx)?;
+                    rt.members
+                        .get(&CanonicalMemberKey::Id(member.id.clone()))
+                        .map(|rm| rm.state)
+                }
+                (None, Some(rt)) => rt.raw.members.get(idx).map(|rm| rm.state),
+                _ => None,
+            }
+        };
+        let intended_idx = group.and_then(|g| {
+            let selected = g.selected_member_id.as_deref()?;
+            g.members.iter().position(|m| m.id == selected)
+        });
+        let (state, active_idx, blocked, reason, generation) = if let Some(rt) = rt {
+            let find_active =
+                || -> Option<usize> {
+                    if let Some(id) = rt.raw.active_member_id.as_deref() {
+                        return match group {
+                            Some(g) => g.members.iter().position(|m| m.id == id),
+                            None => rt
+                                .raw
+                                .members
+                                .iter()
+                                .position(|rm| rm.member_id.as_deref() == Some(id)),
+                        };
+                    }
+                    if let Some(s) = rt.raw.active_slot {
+                        return match group {
+                            Some(g) => ((s as usize) < g.members.len()).then_some(s as usize),
+                            None => rt.raw.members.iter().enumerate().find_map(|(i, rm)| {
+                                (rm.slot.unwrap_or(i as u32) == s).then_some(i)
+                            }),
+                        };
+                    }
+                    (0..member_count)
+                        .find(|&idx| member_state(idx) == Some(ExplainMemberState::Active))
+                };
+            match rt.raw.state {
+                ExplainGroupState::Ready | ExplainGroupState::Degraded => {
+                    if let Some(active) = find_active()
+                        .filter(|&idx| member_state(idx) != Some(ExplainMemberState::Unavailable))
+                    {
+                        (
+                            rt.raw.state,
+                            Some(active),
+                            false,
+                            rt.raw.reason.clone(),
+                            Some(rt.raw.generation),
+                        )
+                    } else {
+                        (
+                            ExplainGroupState::Blocked,
+                            None,
+                            true,
+                            rt.raw
+                                .reason
+                                .clone()
+                                .or_else(|| Some("noAvailableServers".to_owned())),
+                            Some(rt.raw.generation),
+                        )
+                    }
+                }
+                ExplainGroupState::Blocked
+                | ExplainGroupState::Checking
+                | ExplainGroupState::Inactive => {
+                    let default_reason = match rt.raw.state {
+                        ExplainGroupState::Checking => "checking",
+                        ExplainGroupState::Inactive => "inactive",
+                        _ => group
+                            .and_then(|g| g.blocked_reason.map(unavailable_reason_str))
+                            .unwrap_or(if member_count == 0 {
+                                "groupEmpty"
+                            } else {
+                                "noAvailableServers"
+                            }),
+                    };
+                    (
+                        rt.raw.state,
+                        None,
+                        true,
+                        rt.raw
+                            .reason
+                            .clone()
+                            .or_else(|| Some(default_reason.to_owned())),
+                        Some(rt.raw.generation),
+                    )
+                }
+            }
+        } else if let Some(group) = group {
+            if group.is_repair_blocked()
+                || (group.strategy == PolicyGroupStrategy::Select && intended_idx.is_none())
+            {
+                let reason = group.blocked_reason.map(unavailable_reason_str).unwrap_or(
+                    if group.members.is_empty() {
+                        "groupEmpty"
+                    } else {
+                        "missing"
+                    },
+                );
+                (
+                    ExplainGroupState::Blocked,
+                    None,
+                    true,
+                    Some(reason.to_owned()),
+                    None,
+                )
+            } else {
+                (ExplainGroupState::Inactive, None, false, None, None)
+            }
+        } else {
+            (ExplainGroupState::Inactive, None, false, None, None)
+        };
+        EvaluatedGroupStatus {
+            state,
+            active_idx,
+            intended_idx,
+            blocked,
+            reason,
+            generation,
+            member_count,
+        }
     }
 
     fn resolve_server_target(
@@ -4706,6 +5115,30 @@ impl PreparedPolicyExplain {
         }
     }
 
+    fn resolve_server_target_summary(
+        &self,
+        server: Option<&ServerRef>,
+        slot: Option<u32>,
+    ) -> ExplainTargetSummary {
+        let meta = server.and_then(|s| self.servers_by_ref.get(s));
+        let rt = self.find_runtime_server(server, slot);
+        let available = rt.is_none_or(|r| r.available);
+        let blocked = !available;
+        let reason = (!available).then(|| {
+            rt.and_then(|r| r.reason.clone())
+                .unwrap_or_else(|| "unresolved".to_owned())
+        });
+        ExplainTargetSummary::Server {
+            slot,
+            server: server.cloned(),
+            label: meta.map(|m| m.label.clone()),
+            source_label: meta.and_then(|m| m.source_label.clone()),
+            available,
+            blocked,
+            reason,
+        }
+    }
+
     fn resolve_group_target(&self, group_id: Option<&str>, slot: Option<u32>) -> ExplainTarget {
         let group = group_id.and_then(|id| self.groups_by_id.get(id));
         let rt = self.find_runtime_group(group_id, slot);
@@ -4713,15 +5146,12 @@ impl PreparedPolicyExplain {
 
         let mut members = Vec::new();
         if let Some(group) = group {
+            members.reserve(group.members.len());
             for (idx, member) in group.members.iter().enumerate() {
                 let m_slot = idx as u32;
                 let meta = self.servers_by_ref.get(&member.server);
-                let rt_member = rt.and_then(|g| {
-                    g.members.iter().find(|rm| {
-                        rm.member_id.as_deref() == Some(member.id.as_str())
-                            || rm.slot == Some(m_slot)
-                    })
-                });
+                let rt_member =
+                    rt.and_then(|g| g.members.get(&CanonicalMemberKey::Id(member.id.clone())));
                 members.push(ExplainGroupMember {
                     member_id: Some(member.id.clone()),
                     slot: m_slot,
@@ -4736,7 +5166,8 @@ impl PreparedPolicyExplain {
                 });
             }
         } else if let Some(rt) = rt {
-            for (idx, rm) in rt.members.iter().enumerate() {
+            members.reserve(rt.raw.members.len());
+            for (idx, rm) in rt.raw.members.iter().enumerate() {
                 members.push(ExplainGroupMember {
                     member_id: rm.member_id.clone(),
                     slot: rm.slot.unwrap_or(idx as u32),
@@ -4752,116 +5183,47 @@ impl PreparedPolicyExplain {
             }
         }
 
-        let intended_member = group.and_then(|g| {
-            let selected = g.selected_member_id.as_deref()?;
-            members
-                .iter()
-                .find(|m| m.member_id.as_deref() == Some(selected))
-                .cloned()
-        });
-
-        let (state, active_member, blocked, reason, generation) = if let Some(rt) = rt {
-            let find_active = || {
-                if let Some(id) = rt.active_member_id.as_deref() {
-                    return members
-                        .iter()
-                        .find(|m| m.member_id.as_deref() == Some(id))
-                        .cloned();
-                }
-                if let Some(s) = rt.active_slot {
-                    return members.iter().find(|m| m.slot == s).cloned();
-                }
-                members
-                    .iter()
-                    .find(|m| m.state == Some(ExplainMemberState::Active))
-                    .cloned()
-            };
-            match rt.state {
-                ExplainGroupState::Ready | ExplainGroupState::Degraded => {
-                    if let Some(active) =
-                        find_active().filter(|m| m.state != Some(ExplainMemberState::Unavailable))
-                    {
-                        (
-                            rt.state,
-                            Some(active),
-                            false,
-                            rt.reason.clone(),
-                            Some(rt.generation),
-                        )
-                    } else {
-                        (
-                            ExplainGroupState::Blocked,
-                            None,
-                            true,
-                            rt.reason
-                                .clone()
-                                .or_else(|| Some("noAvailableServers".to_owned())),
-                            Some(rt.generation),
-                        )
-                    }
-                }
-                ExplainGroupState::Blocked
-                | ExplainGroupState::Checking
-                | ExplainGroupState::Inactive => {
-                    let default_reason = match rt.state {
-                        ExplainGroupState::Checking => "checking",
-                        ExplainGroupState::Inactive => "inactive",
-                        _ => group
-                            .and_then(|g| g.blocked_reason.map(unavailable_reason_str))
-                            .unwrap_or(if members.is_empty() {
-                                "groupEmpty"
-                            } else {
-                                "noAvailableServers"
-                            }),
-                    };
-                    (
-                        rt.state,
-                        None,
-                        true,
-                        rt.reason
-                            .clone()
-                            .or_else(|| Some(default_reason.to_owned())),
-                        Some(rt.generation),
-                    )
-                }
-            }
-        } else if let Some(group) = group {
-            if group.is_repair_blocked()
-                || (group.strategy == PolicyGroupStrategy::Select && intended_member.is_none())
-            {
-                let reason = group.blocked_reason.map(unavailable_reason_str).unwrap_or(
-                    if group.members.is_empty() {
-                        "groupEmpty"
-                    } else {
-                        "missing"
-                    },
-                );
-                (
-                    ExplainGroupState::Blocked,
-                    None,
-                    true,
-                    Some(reason.to_owned()),
-                    None,
-                )
-            } else {
-                (ExplainGroupState::Inactive, None, false, None, None)
-            }
-        } else {
-            (ExplainGroupState::Inactive, None, false, None, None)
-        };
+        let evaluated = Self::evaluate_group_status(group, rt);
+        let active_member = evaluated
+            .active_idx
+            .and_then(|idx| members.get(idx).cloned());
+        let intended_member = evaluated
+            .intended_idx
+            .and_then(|idx| members.get(idx).cloned());
 
         ExplainTarget::Group {
             slot,
             group_id: group_id.map(str::to_owned),
             name: group.map(|g| g.name.clone()),
             strategy,
-            state,
-            blocked,
-            reason,
-            generation,
+            state: evaluated.state,
+            blocked: evaluated.blocked,
+            reason: evaluated.reason,
+            generation: evaluated.generation,
             active_member: active_member.map(Box::new),
             intended_member: intended_member.map(Box::new),
             members,
+        }
+    }
+
+    fn resolve_group_target_summary(
+        &self,
+        group_id: Option<&str>,
+        slot: Option<u32>,
+    ) -> ExplainTargetSummary {
+        let group = group_id.and_then(|id| self.groups_by_id.get(id));
+        let rt = self.find_runtime_group(group_id, slot);
+        let evaluated = Self::evaluate_group_status(group, rt);
+        ExplainTargetSummary::Group {
+            slot,
+            group_id: group_id.map(str::to_owned),
+            name: group.map(|g| g.name.clone()),
+            strategy: group.map(|g| g.strategy),
+            state: evaluated.state,
+            blocked: evaluated.blocked,
+            reason: evaluated.reason,
+            generation: evaluated.generation,
+            member_count: evaluated.member_count,
         }
     }
 
@@ -4889,6 +5251,30 @@ impl PreparedPolicyExplain {
         }
     }
 
+    fn explain_effective_target_summary(&self, target: EffectiveTarget) -> ExplainTargetSummary {
+        match target {
+            EffectiveTarget::Block => ExplainTargetSummary::Block,
+            EffectiveTarget::Direct => ExplainTargetSummary::Direct,
+            EffectiveTarget::Proxy => ExplainTargetSummary::Proxy {
+                default_proxy_kind: self.default_proxy.kind,
+                label: self.default_proxy.label.clone(),
+                source_label: self.default_proxy.source_label.clone(),
+            },
+            EffectiveTarget::Server { slot } => {
+                let server = self.slots.servers().get(slot as usize);
+                self.resolve_server_target_summary(server, Some(slot))
+            }
+            EffectiveTarget::Group { slot } => {
+                let group_id = self.slots.groups().get(slot as usize).map(String::as_str);
+                self.resolve_group_target_summary(group_id, Some(slot))
+            }
+            EffectiveTarget::Unavailable { reason } => ExplainTargetSummary::Unavailable {
+                reason,
+                blocked: true,
+            },
+        }
+    }
+
     fn explain_policy_target(&self, target: &PolicyTarget) -> ExplainTarget {
         match target {
             PolicyTarget::Block => ExplainTarget::Block,
@@ -4901,6 +5287,24 @@ impl PreparedPolicyExplain {
                 self.resolve_group_target(Some(group_id), self.slots.group_slot(group_id))
             }
             PolicyTarget::Unavailable { reason } => ExplainTarget::Unavailable {
+                reason: *reason,
+                blocked: true,
+            },
+        }
+    }
+
+    fn explain_policy_target_summary(&self, target: &PolicyTarget) -> ExplainTargetSummary {
+        match target {
+            PolicyTarget::Block => ExplainTargetSummary::Block,
+            PolicyTarget::Direct => ExplainTargetSummary::Direct,
+            PolicyTarget::Proxy => self.explain_effective_target_summary(EffectiveTarget::Proxy),
+            PolicyTarget::Server { server } => {
+                self.resolve_server_target_summary(Some(server), self.slots.server_slot(server))
+            }
+            PolicyTarget::Group { group_id } => {
+                self.resolve_group_target_summary(Some(group_id), self.slots.group_slot(group_id))
+            }
+            PolicyTarget::Unavailable { reason } => ExplainTargetSummary::Unavailable {
                 reason: *reason,
                 blocked: true,
             },
@@ -5093,10 +5497,10 @@ impl PreparedPolicyExplain {
         self.runtime_snapshot
             .as_ref()
             .map(|snap| RuntimeOverviewMeta {
-                revision: snap.revision,
-                policy_sequence: snap.policy_sequence,
-                route_generation: snap.route_generation,
-                using_previous_config: snap.using_previous_config,
+                revision: snap.raw.revision,
+                policy_sequence: snap.raw.policy_sequence,
+                route_generation: snap.raw.route_generation,
+                using_previous_config: snap.raw.using_previous_config,
             })
     }
 
@@ -5170,8 +5574,34 @@ impl PreparedPolicyExplain {
         }
     }
 
-    fn compute_cache_key(&self, assets: &AssetStatusSummary) -> String {
+    fn compute_cache_key(
+        &self,
+        assets: &AssetStatusSummary,
+        lists: &ProfileLists,
+        capture_routes: Option<&NetworkRoutes>,
+    ) -> String {
         let servers: Vec<&ExplainServerMeta> = self.servers_by_ref.values().collect();
+        let geo_digests = self.asset_revision.is_none().then(|| {
+            (
+                lists.content_digest(ListKind::Sites),
+                lists.content_digest(ListKind::Networks),
+            )
+        });
+        let managed_sources: Vec<_> = self
+            .managed_sources
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "sourceId": &s.source_id,
+                    "url": &s.url,
+                    "destination": s.destination,
+                    "status": s.status,
+                    "count": s.count,
+                    "index": s.index,
+                    "target": &s.target,
+                })
+            })
+            .collect();
         let payload = serde_json::json!({
             "policyVersion": ROUTING_POLICY_VERSION,
             "routeModel": &self.route_model,
@@ -5181,21 +5611,24 @@ impl PreparedPolicyExplain {
             "systemDnsUnavailable": self.system_dns_unavailable,
             "draftRevision": &self.draft_revision,
             "assetRevision": &self.asset_revision,
+            "geoDigests": geo_digests,
             "assets": assets,
+            "managedSources": managed_sources,
+            "captureRoutes": capture_routes,
             "groups": &self.groups_by_id,
             "servers": servers,
-            "runtimeSnapshot": &self.runtime_snapshot,
+            "runtimeSnapshot": self.runtime_snapshot.as_ref().map(|s| &s.raw),
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         crate::catalog::sha256_hex(&bytes)
     }
 }
 
-fn validate_runtime_snapshot(
+fn resolve_runtime_snapshot(
     snap: &RuntimeExplainSnapshot,
     slots: &PolicySlotMap,
     groups_by_id: &BTreeMap<String, PolicyGroup>,
-) -> Result<(), PolicyError> {
+) -> Result<ResolvedRuntimeSnapshot, PolicyError> {
     if snap.version != ROUTING_POLICY_VERSION {
         return Err(PolicyError::UnsupportedVersion {
             field: "runtimeSnapshot.version",
@@ -5212,29 +5645,31 @@ fn validate_runtime_snapshot(
         snap.servers.len(),
         crate::policy_budget::COMMON_MAX_OUTBOUNDS,
     )?;
-    let mut seen_group_ids = BTreeSet::new();
-    let mut seen_group_slots = BTreeSet::new();
+    let mut resolved_groups = BTreeMap::new();
     for group in &snap.groups {
-        if group.group_id.is_none() && group.slot.is_none() {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-        }
-        if let Some(id) = &group.group_id {
-            validate_id(id, "groupId")?;
-            if !seen_group_ids.insert(id.as_str()) {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
+        let group_key = match (&group.group_id, group.slot) {
+            (Some(id), Some(slot)) => {
+                validate_id(id, "groupId")?;
+                let slot_matches = slots
+                    .groups()
+                    .get(slot as usize)
+                    .is_some_and(|known| known == id)
+                    && slots.group_slot(id) == Some(slot);
+                if !slot_matches {
+                    return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
+                }
+                CanonicalGroupKey::Id(id.clone())
             }
-            if let Some(slot) = group.slot
-                && let Some(expected_slot) = slots.group_slot(id)
-                && slot != expected_slot
-            {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
+            (Some(id), None) => {
+                validate_id(id, "groupId")?;
+                CanonicalGroupKey::Id(id.clone())
             }
-        }
-        if let Some(slot) = group.slot
-            && !seen_group_slots.insert(slot)
-        {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
-        }
+            (None, Some(slot)) => match slots.groups().get(slot as usize) {
+                Some(known) => CanonicalGroupKey::Id(known.clone()),
+                None => CanonicalGroupKey::SlotOnly(slot),
+            },
+            (None, None) => return Err(PolicyError::InvalidField("runtimeSnapshot.groups")),
+        };
         if let Some(reason) = &group.reason {
             validate_safe_text(
                 reason,
@@ -5248,32 +5683,47 @@ fn validate_runtime_snapshot(
             group.members.len(),
             MAX_POLICY_GROUP_MEMBERS,
         )?;
-        let catalog_group = group
-            .group_id
-            .as_deref()
-            .or_else(|| {
-                group
-                    .slot
-                    .and_then(|s| slots.groups().get(s as usize).map(String::as_str))
-            })
-            .and_then(|id| groups_by_id.get(id));
-        let mut seen_m_ids = BTreeSet::new();
-        let mut seen_m_slots = BTreeSet::new();
+        let catalog_group = match &group_key {
+            CanonicalGroupKey::Id(id) => groups_by_id.get(id),
+            CanonicalGroupKey::SlotOnly(_) => None,
+        };
+        let mut resolved_members = BTreeMap::new();
         for member in &group.members {
-            if member.member_id.is_none() && member.slot.is_none() {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
-            }
-            if let Some(mid) = &member.member_id {
-                validate_id(mid, "memberId")?;
-                if !seen_m_ids.insert(mid.as_str()) {
-                    return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
+            let member_key = match (member.member_id.as_deref(), member.slot) {
+                (Some(mid), Some(mslot)) => {
+                    validate_id(mid, "memberId")?;
+                    let Some(cg) = catalog_group else {
+                        return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
+                    };
+                    if cg.member(mid).is_none() {
+                        return Err(PolicyError::ReferenceMissing("memberId"));
+                    }
+                    if cg.members.get(mslot as usize).is_none_or(|m| m.id != mid) {
+                        return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
+                    }
+                    CanonicalMemberKey::Id(mid.to_owned())
                 }
-            }
-            if let Some(mslot) = member.slot
-                && !seen_m_slots.insert(mslot)
-            {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
-            }
+                (Some(mid), None) => {
+                    validate_id(mid, "memberId")?;
+                    if let Some(cg) = catalog_group
+                        && cg.member(mid).is_none()
+                    {
+                        return Err(PolicyError::ReferenceMissing("memberId"));
+                    }
+                    CanonicalMemberKey::Id(mid.to_owned())
+                }
+                (None, Some(mslot)) => match catalog_group {
+                    Some(cg) => {
+                        let m = cg
+                            .members
+                            .get(mslot as usize)
+                            .ok_or(PolicyError::InvalidField("runtimeSnapshot.members"))?;
+                        CanonicalMemberKey::Id(m.id.clone())
+                    }
+                    None => CanonicalMemberKey::SlotOnly(mslot),
+                },
+                (None, None) => return Err(PolicyError::InvalidField("runtimeSnapshot.members")),
+            };
             if let Some(reason) = &member.reason {
                 validate_safe_text(
                     reason,
@@ -5281,6 +5731,12 @@ fn validate_runtime_snapshot(
                     false,
                     "runtimeSnapshot.members.reason",
                 )?;
+            }
+            if resolved_members
+                .insert(member_key, member.clone())
+                .is_some()
+            {
+                return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
             }
         }
         if let Some(active_id) = &group.active_member_id {
@@ -5294,23 +5750,6 @@ fn validate_runtime_snapshot(
             return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
         }
         if let Some(cg) = catalog_group {
-            for member in &group.members {
-                if let Some(mid) = member.member_id.as_deref()
-                    && cg.member(mid).is_none()
-                {
-                    return Err(PolicyError::ReferenceMissing("memberId"));
-                }
-                if let Some(mslot) = member.slot
-                    && (mslot as usize) >= cg.members.len()
-                {
-                    return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
-                }
-                if let (Some(mid), Some(mslot)) = (member.member_id.as_deref(), member.slot)
-                    && cg.members.get(mslot as usize).is_none_or(|m| m.id != mid)
-                {
-                    return Err(PolicyError::InvalidField("runtimeSnapshot.members"));
-                }
-            }
             if let Some(active_id) = group.active_member_id.as_deref()
                 && cg.member(active_id).is_none()
             {
@@ -5330,31 +5769,44 @@ fn validate_runtime_snapshot(
             {
                 return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
             }
+        } else if group.active_member_id.is_some() && group.active_slot.is_some() {
+            return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
+        }
+        if resolved_groups
+            .insert(
+                group_key,
+                ResolvedGroupSnapshot {
+                    raw: group.clone(),
+                    members: resolved_members,
+                },
+            )
+            .is_some()
+        {
+            return Err(PolicyError::InvalidField("runtimeSnapshot.groups"));
         }
     }
-    let mut seen_srv_refs = BTreeSet::new();
-    let mut seen_srv_slots = BTreeSet::new();
+    let mut resolved_servers = BTreeMap::new();
     for srv in &snap.servers {
-        if srv.server.is_none() && srv.slot.is_none() {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
-        }
-        if let Some(server) = &srv.server {
-            server.validate()?;
-            if !seen_srv_refs.insert(server) {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
+        let server_key = match (&srv.server, srv.slot) {
+            (Some(server), Some(slot)) => {
+                server.validate()?;
+                let slot_matches = slots.servers().get(slot as usize) == Some(server)
+                    && slots.server_slot(server) == Some(slot);
+                if !slot_matches {
+                    return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
+                }
+                CanonicalServerKey::Ref(server.clone())
             }
-            if let Some(slot) = srv.slot
-                && let Some(expected_slot) = slots.server_slot(server)
-                && slot != expected_slot
-            {
-                return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
+            (Some(server), None) => {
+                server.validate()?;
+                CanonicalServerKey::Ref(server.clone())
             }
-        }
-        if let Some(slot) = srv.slot
-            && !seen_srv_slots.insert(slot)
-        {
-            return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
-        }
+            (None, Some(slot)) => match slots.servers().get(slot as usize) {
+                Some(known) => CanonicalServerKey::Ref(known.clone()),
+                None => CanonicalServerKey::SlotOnly(slot),
+            },
+            (None, None) => return Err(PolicyError::InvalidField("runtimeSnapshot.servers")),
+        };
         if let Some(reason) = &srv.reason {
             validate_safe_text(
                 reason,
@@ -5363,31 +5815,57 @@ fn validate_runtime_snapshot(
                 "runtimeSnapshot.servers.reason",
             )?;
         }
+        if resolved_servers.insert(server_key, srv.clone()).is_some() {
+            return Err(PolicyError::InvalidField("runtimeSnapshot.servers"));
+        }
     }
-    Ok(())
+    Ok(ResolvedRuntimeSnapshot {
+        raw: snap.clone(),
+        groups: resolved_groups,
+        servers: resolved_servers,
+    })
+}
+
+fn classify_policy_resolver(
+    address: &str,
+) -> Result<(PolicyDnsType, crate::compiler::DnsServerTransport, String), PolicyError> {
+    let transport = crate::compiler::validate_dns_resolver_address(address, false)
+        .map_err(|_| PolicyError::InvalidField("dnsServers"))?;
+    if let Some(url) = crate::compiler::valid_doh_dns_server(address) {
+        let host = match url.host() {
+            Some(url::Host::Domain(domain)) => domain.to_owned(),
+            Some(url::Host::Ipv4(ip)) => ip.to_string(),
+            Some(url::Host::Ipv6(ip)) => ip.to_string(),
+            None => String::new(),
+        };
+        return Ok((PolicyDnsType::DoH, transport, host));
+    }
+    if let Some((ip, _)) = crate::compiler::valid_tcp_dns_server(address) {
+        return Ok((PolicyDnsType::Tcp, transport, ip.to_string()));
+    }
+    Ok((PolicyDnsType::DoU, transport, address.to_owned()))
 }
 
 fn build_resolvers_v2(
     model: &RouteModelV2,
     profile: Option<&HappRoutingProfile>,
-) -> Vec<ProfileResolver> {
-    let infer_kind = |address: &str| {
-        if address.starts_with("https://") {
-            DnsType::DoH
-        } else {
-            DnsType::DoU
-        }
-    };
+) -> Result<Vec<PreparedPolicyResolver>, PolicyError> {
     let Some(policy) = model.dns_policy.as_ref() else {
-        return model
+        let scaffold = model.dns_scaffold();
+        return scaffold
             .dns_servers
-            .iter()
-            .map(|address| ProfileResolver {
-                kind: infer_kind(address),
-                address: address.clone(),
-                bootstrap_ips: Vec::new(),
-                domains: None,
-                lists: Vec::new(),
+            .into_iter()
+            .map(|address| {
+                let (kind, transport, host) = classify_policy_resolver(&address)?;
+                Ok(PreparedPolicyResolver {
+                    kind,
+                    transport,
+                    address,
+                    host,
+                    bootstrap_ips: Vec::new(),
+                    domains: None,
+                    lists: Vec::new(),
+                })
             })
             .collect();
     };
@@ -5397,40 +5875,29 @@ fn build_resolvers_v2(
         .filter(|s| s.destination == ManagedDestination::Dns)
         .collect();
     let ordered = policy.ordered();
-    let kinds: Vec<DnsType> = match profile {
-        Some(p) => match &p.dns_lookups {
-            Some(lookups) => lookups.resolvers.iter().map(|r| r.kind).collect(),
-            None => vec![p.remote_dns_type, p.domestic_dns_type],
-        },
-        None => ordered.iter().map(|l| infer_kind(&l.address)).collect(),
-    };
-    let mut resolvers: Vec<ProfileResolver> = ordered
-        .into_iter()
-        .enumerate()
-        .map(|(idx, lookup)| {
-            let kind = kinds
-                .get(idx)
-                .copied()
-                .unwrap_or_else(|| infer_kind(&lookup.address));
-            ProfileResolver {
-                kind,
-                address: lookup.address,
-                bootstrap_ips: lookup.bootstrap_ips,
-                domains: lookup.domains,
-                lists: dns_sources
-                    .iter()
-                    .filter(|s| lookup.lists.contains(&s.id))
-                    .map(|s| s.url.clone())
-                    .collect(),
-            }
-        })
-        .collect();
+    let mut resolvers = Vec::with_capacity(ordered.len());
+    for lookup in ordered {
+        let (kind, transport, host) = classify_policy_resolver(&lookup.address)?;
+        resolvers.push(PreparedPolicyResolver {
+            kind,
+            transport,
+            address: lookup.address,
+            host,
+            bootstrap_ips: lookup.bootstrap_ips,
+            domains: lookup.domains,
+            lists: dns_sources
+                .iter()
+                .filter(|s| lookup.lists.contains(&s.id))
+                .map(|s| s.url.clone())
+                .collect(),
+        });
+    }
     if policy.lookups.is_empty()
         && let Some(home) = resolvers.get_mut(1)
     {
         home.lists.extend(dns_sources.iter().map(|s| s.url.clone()));
     }
-    resolvers
+    Ok(resolvers)
 }
 
 fn policy_matcher_view(text: &str, field: RuleField, lists: &ProfileLists) -> PolicyMatcherView {
@@ -5474,12 +5941,14 @@ struct HitRefV2 {
     target: EffectiveTarget,
     matcher: String,
     normalized: String,
+    inverted_set_len: usize,
 }
 
 fn find_overlaps_v2(
     prepared: &PreparedPolicyExplain,
     entries: Lookup,
-) -> (Vec<PolicyOverlapView>, bool) {
+    budget: &mut ExplainByteBudget,
+) -> Result<(Vec<PolicyOverlapView>, bool), PolicyExplainError> {
     let mut complete = !prepared.managed_sources.iter().any(|s| {
         s.destination != ManagedDestination::Dns && s.status == ManagedSourceStatus::Missing
     });
@@ -5502,6 +5971,10 @@ fn find_overlaps_v2(
             }
         }
         let ip_rule = IpRule::new(&rule.ips, entries);
+        let inverted_cidr_set = ip_rule.set(false, true);
+        let inverted_list_set = ip_rule.set(true, true);
+        let inverted_cidr_known = inverted_cidr_set.iter().all(|(_, e)| e.known());
+        let inverted_list_known = inverted_list_set.iter().all(|(_, e)| e.known());
         if !hits.is_empty() {
             networks.prepare();
             for text in &rule.domains {
@@ -5519,11 +5992,14 @@ fn find_overlaps_v2(
                     RuleField::Sites,
                     text,
                     &norm,
+                    false,
+                    true,
                     exact_earlier,
                     raw,
                     any_different,
                     &hits,
                 ) {
+                    budget.charge_json(&view, u64::from(!overlaps.is_empty()))?;
                     overlaps.push(view);
                 }
             }
@@ -5531,22 +6007,40 @@ fn find_overlaps_v2(
                 let norm = normalize_explain_matcher(RuleField::Ips, &entry.text);
                 let exact_earlier = exact_seen.get(&(RuleField::Ips, norm.clone())).copied();
                 let mut any_different = false;
-                let raw = network_overlap_raw(entry, &networks, |by| {
-                    if hits[by].target != rule.target {
-                        any_different = true;
-                    }
-                });
+                let (entry_set_known, raw) = if entry.inverted {
+                    let known = if entry.is_list {
+                        inverted_list_known
+                    } else {
+                        inverted_cidr_known
+                    };
+                    let raw = inverted_network_overlap_raw(&ip_rule, entry, &networks, |by| {
+                        if hits[by].target != rule.target {
+                            any_different = true;
+                        }
+                    });
+                    (known, raw)
+                } else {
+                    let raw = network_overlap_raw(entry, &networks, |by| {
+                        if hits[by].target != rule.target {
+                            any_different = true;
+                        }
+                    });
+                    (entry.known(), raw)
+                };
                 if let Some(view) = build_overlap_view_v2(
                     prepared,
                     rule,
                     RuleField::Ips,
                     &entry.text,
                     &norm,
+                    entry.inverted,
+                    entry_set_known,
                     exact_earlier,
                     raw,
                     any_different,
                     &hits,
                 ) {
+                    budget.charge_json(&view, u64::from(!overlaps.is_empty()))?;
                     overlaps.push(view);
                 }
             }
@@ -5564,6 +6058,7 @@ fn find_overlaps_v2(
                 target: rule.target,
                 matcher: text.clone(),
                 normalized: norm,
+                inverted_set_len: 0,
             });
         }
         let ranks: Vec<usize> = (hits.len()..hits.len() + ip_rule.entries.len()).collect();
@@ -5573,18 +6068,28 @@ fn find_overlaps_v2(
             exact_seen
                 .entry((RuleField::Ips, norm.clone()))
                 .or_insert(order);
+            let inverted_set_len = if entry.inverted {
+                if entry.is_list {
+                    inverted_list_set.len()
+                } else {
+                    inverted_cidr_set.len()
+                }
+            } else {
+                0
+            };
             hits.push(HitRefV2 {
                 rule_id: rule.id.clone(),
                 origin: rule.origin.clone(),
                 target: rule.target,
                 matcher: entry.text.clone(),
                 normalized: norm,
+                inverted_set_len,
             });
         }
         networks.add(&ip_rule, &ranks);
     }
 
-    (overlaps, complete)
+    Ok((overlaps, complete))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5594,6 +6099,8 @@ fn build_overlap_view_v2(
     field: RuleField,
     text: &str,
     norm: &str,
+    entry_inverted: bool,
+    entry_set_known: bool,
     exact_earlier: Option<usize>,
     raw: Option<RawOverlap>,
     any_different: bool,
@@ -5603,39 +6110,76 @@ fn build_overlap_view_v2(
         item,
         rule_id: hits[by].rule_id.clone(),
         origin: prepared.origin_view(&hits[by].origin),
-        target: prepared.explain_effective_target(hits[by].target),
+        target: prepared.explain_effective_target_summary(hits[by].target),
         matcher: hits[by].matcher.clone(),
         normalized_matcher: hits[by].normalized.clone(),
     };
     if let Some(earlier_idx) = exact_earlier {
-        let kind = if hits[earlier_idx].target == rule.target {
-            OverlapKind::DuplicateSameTarget
-        } else {
+        let kind = if hits[earlier_idx].target != rule.target {
             OverlapKind::IdenticalTextDifferentTarget
+        } else if any_different {
+            OverlapKind::Shadowed
+        } else {
+            OverlapKind::DuplicateSameTarget
         };
-        let (taken, whole, checked, complete, examples) = match raw {
-            Some(raw) => (
-                raw.taken,
-                raw.whole.max(raw.checked),
-                raw.checked,
-                true,
-                raw.examples
-                    .into_iter()
-                    .map(|(item, by)| to_example(item, by))
-                    .collect(),
-            ),
-            None => (
-                1,
-                1,
-                1,
-                true,
-                vec![to_example(norm.to_owned(), earlier_idx)],
-            ),
+        let (taken, whole, checked, complete, never, examples) = if entry_inverted {
+            match raw {
+                Some(raw) => {
+                    let never = raw.complete && raw.checked > 0 && raw.whole == raw.checked;
+                    (
+                        raw.taken,
+                        raw.whole,
+                        raw.checked,
+                        raw.complete,
+                        never,
+                        raw.examples
+                            .into_iter()
+                            .map(|(item, by)| to_example(item, by))
+                            .collect(),
+                    )
+                }
+                None if entry_set_known => return None,
+                None => {
+                    // Unread inverted geoip list: only provably covered when the earlier rule had
+                    // no additional inverted list entries shrinking its complement set.
+                    let complete = hits[earlier_idx].inverted_set_len == 1;
+                    (
+                        1,
+                        usize::from(complete),
+                        1,
+                        complete,
+                        complete,
+                        vec![to_example(norm.to_owned(), earlier_idx)],
+                    )
+                }
+            }
+        } else {
+            match raw {
+                Some(raw) => (
+                    raw.taken,
+                    raw.whole.max(raw.checked),
+                    raw.checked,
+                    true,
+                    true,
+                    raw.examples
+                        .into_iter()
+                        .map(|(item, by)| to_example(item, by))
+                        .collect(),
+                ),
+                None => (
+                    1,
+                    1,
+                    1,
+                    true,
+                    true,
+                    vec![to_example(norm.to_owned(), earlier_idx)],
+                ),
+            }
         };
         return Some(PolicyOverlapView {
             rule_id: rule.id.clone(),
             origin: prepared.origin_view(&rule.origin),
-            target: prepared.explain_effective_target(rule.target),
+            target: prepared.explain_effective_target_summary(rule.target),
             field,
             matcher: text.to_owned(),
             normalized_matcher: norm.to_owned(),
@@ -5646,7 +6190,7 @@ fn build_overlap_view_v2(
             whole,
             checked,
             complete,
-            never: true,
+            never,
             examples,
         });
     }
@@ -5660,7 +6204,7 @@ fn build_overlap_view_v2(
     Some(PolicyOverlapView {
         rule_id: rule.id.clone(),
         origin: prepared.origin_view(&rule.origin),
-        target: prepared.explain_effective_target(rule.target),
+        target: prepared.explain_effective_target_summary(rule.target),
         field,
         matcher: text.to_owned(),
         normalized_matcher: norm.to_owned(),
@@ -5693,7 +6237,8 @@ fn check_target_route_v2(
     prepared: &PreparedPolicyExplain,
     target: &Target,
     entries: Lookup,
-) -> RouteCheckV2Result {
+    mut budget: Option<&mut ExplainByteBudget>,
+) -> Result<RouteCheckV2Result, PolicyExplainError> {
     enum Step<'a> {
         Rule(&'a EffectiveRuleV2),
         MissingManaged(&'a ResolvedManagedSource),
@@ -5735,21 +6280,23 @@ fn check_target_route_v2(
         hit: &mut Option<(PolicyRuleHit, EffectiveTarget)>,
         also_match: &mut Vec<PolicyAlternateHit>,
         rule_matched: &mut bool,
-    ) {
+        budget: &mut Option<&mut ExplainByteBudget>,
+    ) -> Result<(), PolicyExplainError> {
         let norm = normalize_explain_matcher(field, raw_matcher);
         match hit {
             None => {
-                *hit = Some((
-                    PolicyRuleHit {
-                        rule_id: rule.id.clone(),
-                        origin: prepared.origin_view(&rule.origin),
-                        target: prepared.explain_effective_target(rule.target),
-                        field,
-                        matcher: raw_matcher.to_owned(),
-                        normalized_matcher: norm,
-                    },
-                    rule.target,
-                ));
+                let first_hit = PolicyRuleHit {
+                    rule_id: rule.id.clone(),
+                    origin: prepared.origin_view(&rule.origin),
+                    target: prepared.explain_effective_target(rule.target),
+                    field,
+                    matcher: raw_matcher.to_owned(),
+                    normalized_matcher: norm,
+                };
+                if let Some(b) = budget.as_deref_mut() {
+                    b.charge_json(&first_hit, 0)?;
+                }
+                *hit = Some((first_hit, rule.target));
             }
             Some((first, first_target)) if !*rule_matched => {
                 let identical = first.field == field && first.normalized_matcher == norm;
@@ -5760,20 +6307,25 @@ fn check_target_route_v2(
                 } else {
                     OverlapKind::Shadowed
                 };
-                also_match.push(PolicyAlternateHit {
+                let alt = PolicyAlternateHit {
                     rule_id: rule.id.clone(),
                     origin: prepared.origin_view(&rule.origin),
-                    target: prepared.explain_effective_target(rule.target),
+                    target: prepared.explain_effective_target_summary(rule.target),
                     field,
                     matcher: raw_matcher.to_owned(),
                     normalized_matcher: norm,
                     kind,
                     identical_matcher: identical,
-                });
+                };
+                if let Some(b) = budget.as_deref_mut() {
+                    b.charge_json(&alt, u64::from(!also_match.is_empty()))?;
+                }
+                also_match.push(alt);
             }
             Some(_) => {}
         }
         *rule_matched = true;
+        Ok(())
     }
 
     for (_, step) in steps {
@@ -5781,21 +6333,21 @@ fn check_target_route_v2(
             Step::MissingManaged(source) => {
                 if matches!(target, Target::Name(_)) && hit.is_none() {
                     let policy_target = source.target.clone().unwrap_or(PolicyTarget::Block);
-                    unchecked.push((
-                        UncheckedEntry {
-                            rule_id: format!("managed:{}", source.source_id),
-                            origin: ExplainRuleOrigin::Managed {
-                                source_id: source.source_id.clone(),
-                                url: Some(source.url.clone()),
-                                index: source.index.unwrap_or(0),
-                            },
-                            target: prepared.explain_policy_target(&policy_target),
-                            matcher: source.url.clone(),
-                            reason: UncheckedReason::MissingManagedList,
+                    let entry = UncheckedEntry {
+                        rule_id: format!("managed:{}", source.source_id),
+                        origin: ExplainRuleOrigin::Managed {
+                            source_id: source.source_id.clone(),
+                            url: Some(source.url.clone()),
+                            index: source.index.unwrap_or(0),
                         },
-                        None,
-                        Some(policy_target),
-                    ));
+                        target: prepared.explain_policy_target_summary(&policy_target),
+                        matcher: source.url.clone(),
+                        reason: UncheckedReason::MissingManagedList,
+                    };
+                    if let Some(b) = budget.as_deref_mut() {
+                        b.charge_json(&entry, u64::from(!unchecked.is_empty()))?;
+                    }
+                    unchecked.push((entry, None, Some(policy_target)));
                 }
             }
             Step::Rule(rule) => {
@@ -5814,7 +6366,8 @@ fn check_target_route_v2(
                                         &mut hit,
                                         &mut also_match,
                                         &mut rule_matched,
-                                    );
+                                        &mut budget,
+                                    )?;
                                 }
                                 None if hit.is_none() => {
                                     let reason = if ext_selector_parts(matcher, RuleField::Sites)
@@ -5856,26 +6409,27 @@ fn check_target_route_v2(
                                 &mut hit,
                                 &mut also_match,
                                 &mut rule_matched,
-                            );
+                                &mut budget,
+                            )?;
                         }
                     }
                     Target::Address(_) => {}
                 }
                 if !rule_matched && !rule_unchecked.is_empty() {
                     let origin = prepared.origin_view(&rule.origin);
-                    let target_view = prepared.explain_effective_target(rule.target);
+                    let target_view = prepared.explain_effective_target_summary(rule.target);
                     for (matcher, reason) in rule_unchecked {
-                        unchecked.push((
-                            UncheckedEntry {
-                                rule_id: rule.id.clone(),
-                                origin: origin.clone(),
-                                target: target_view.clone(),
-                                matcher,
-                                reason,
-                            },
-                            Some(rule.target),
-                            None,
-                        ));
+                        let entry = UncheckedEntry {
+                            rule_id: rule.id.clone(),
+                            origin: origin.clone(),
+                            target: target_view.clone(),
+                            matcher,
+                            reason,
+                        };
+                        if let Some(b) = budget.as_deref_mut() {
+                            b.charge_json(&entry, u64::from(!unchecked.is_empty()))?;
+                        }
+                        unchecked.push((entry, Some(rule.target), None));
                     }
                 }
                 if !rule.ips.is_empty() {
@@ -5929,47 +6483,60 @@ fn check_target_route_v2(
         reasons.insert(UncertaintyReason::AddressNext);
     }
 
-    RouteCheckV2Result {
+    Ok(RouteCheckV2Result {
         winning_target,
         hit,
         also_match,
         unchecked: unchecked.into_iter().map(|(e, _, _)| e).collect(),
         note,
         uncertainty_reasons: reasons.into_iter().collect(),
-    }
+    })
 }
 
 fn resolver_route_v2(
     prepared: &PreparedPolicyExplain,
-    index: usize,
-    resolver: &ProfileResolver,
+    resolver: &PreparedPolicyResolver,
     entries: Lookup,
-) -> (Option<ExplainTarget>, bool) {
-    let primary = prepared.resolvers.iter().position(|r| r.domains.is_none());
-    let udp = resolver.kind == DnsType::DoU;
-    let host = resolver_host(resolver);
-    let address = host.parse::<IpAddr>();
-    if udp && Some(index) == primary && prepared.default_proxy.carries_udp {
+) -> (Option<ExplainTargetSummary>, bool) {
+    let address = resolver.host.parse::<IpAddr>();
+    // Align strictly with compiler.rs:1404-1547:
+    // 1. Named DoH or any DoH with explicit bootstrap IPs dials through a bootstrap outbound
+    //    pinned via `dialerProxy: elarni-proxy` regardless of routing rules.
+    let named_doh =
+        resolver.kind == PolicyDnsType::DoH && address.is_err() && !resolver.host.is_empty();
+    if named_doh || !resolver.bootstrap_ips.is_empty() {
         return (
-            Some(prepared.explain_effective_target(EffectiveTarget::Proxy)),
+            Some(prepared.explain_effective_target_summary(EffectiveTarget::Proxy)),
             true,
         );
     }
-    if !udp && address.is_err() && !host.is_empty() {
-        return (
-            Some(prepared.explain_effective_target(EffectiveTarget::Proxy)),
-            true,
-        );
+    // 2. In policy v2 (`compiler.rs:1467`), ALL general resolvers (`domains.is_none()`) are pinned
+    //    through `elarni-proxy` (TCP and IP-literal DoH always; plain-IP UDP when default proxy
+    //    carries UDP).
+    if resolver.domains.is_none() {
+        let pinned_proxy = match resolver.kind {
+            PolicyDnsType::Tcp | PolicyDnsType::DoH => true,
+            PolicyDnsType::DoU => prepared.default_proxy.carries_udp,
+        };
+        if pinned_proxy {
+            return (
+                Some(prepared.explain_effective_target_summary(EffectiveTarget::Proxy)),
+                true,
+            );
+        }
     }
     let Ok(address) = address else {
         return (None, false);
     };
-    let check = check_target_route_v2(prepared, &Target::Address(address), entries);
+    let Ok(check) = check_target_route_v2(prepared, &Target::Address(address), entries, None)
+    else {
+        return (None, false);
+    };
     (
         check
             .unchecked
             .is_empty()
-            .then(|| prepared.explain_effective_target(check.winning_target)),
+            .then(|| prepared.explain_effective_target_summary(check.winning_target)),
         false,
     )
 }
@@ -6001,7 +6568,7 @@ fn dns_check_v2(
         .collect();
     let bootstrap = prepared.resolvers.iter().find_map(|resolver| {
         let address = resolver.bootstrap_ips.first()?;
-        let url = url::Url::parse(&resolver.address).ok()?;
+        let url = crate::compiler::valid_doh_dns_server(&resolver.address)?;
         (url.scheme() == "https" && url.host_str() == Some(name)).then(|| HostView {
             name: name.to_owned(),
             address: address.clone(),
@@ -6040,6 +6607,10 @@ fn dns_check_v2(
         };
     }
 
+    let preliminary_lookup = matches!(
+        check.note,
+        Some(CheckNote::AddressNext | CheckNote::AddressFirst)
+    );
     let mut warnings = Vec::new();
     let raw_system = prepared
         .system_names
@@ -6072,16 +6643,23 @@ fn dns_check_v2(
                         source_id: None,
                         domain: Some(matched.clone()),
                     });
-                    if check.hit.is_some() && check.winning_target != EffectiveTarget::Direct {
+                    if preliminary_lookup
+                        || (check.hit.is_some() && check.winning_target != EffectiveTarget::Direct)
+                    {
                         (
                             None,
-                            true,
-                            check.hit.as_ref().map(|(h, _)| h.rule_id.clone()),
+                            !preliminary_lookup,
+                            (!preliminary_lookup)
+                                .then(|| check.hit.as_ref().map(|(h, _)| h.rule_id.clone()))
+                                .flatten(),
                             false,
                         )
                     } else {
                         (Some(matched), false, None, false)
                     }
+                } else if preliminary_lookup {
+                    // Xray skips System DNS for policy preliminary lookups (router.go:419).
+                    (None, false, None, false)
                 } else {
                     (Some(matched), false, None, false)
                 }
@@ -6148,25 +6726,24 @@ fn dns_check_v2(
         )
     };
 
-    let preliminary_lookup = matches!(
-        check.note,
-        Some(CheckNote::AddressNext | CheckNote::AddressFirst)
-    );
     let unique_protected = check.hit.is_some()
         && !preliminary_lookup
         && check.winning_target != EffectiveTarget::Direct;
 
-    let has_doh = resolvers.iter().any(|&idx| {
-        prepared
-            .resolvers
-            .get(idx)
-            .is_some_and(|r| r.kind == DnsType::DoH)
-    });
-    if !resolvers.is_empty()
-        && !has_doh
-        && !prepared.target_carries_udp(check.winning_target)
-        && check.winning_target != EffectiveTarget::Direct
-    {
+    // Align strictly with compiler.rs:4422,5549: every applicable resolver on the path must be
+    // TCP-capable (`DoH` or `tcp://`) whenever the target (or preliminary default proxy) is
+    // TCP-only.
+    let all_tcp_capable = !resolvers.is_empty()
+        && resolvers.iter().all(|&idx| {
+            prepared
+                .resolvers
+                .get(idx)
+                .is_some_and(|r| r.transport == crate::compiler::DnsServerTransport::TcpCapable)
+        });
+    let target_needs_tcp = (!prepared.target_carries_udp(check.winning_target)
+        && check.winning_target != EffectiveTarget::Direct)
+        || (preliminary_lookup && !prepared.default_proxy.carries_udp);
+    if !prepared.resolvers.is_empty() && target_needs_tcp && !all_tcp_capable {
         warnings.push(ExplainDiagnostic {
             code: PolicyErrorCode::PolicyDnsConflict.as_str().to_owned(),
             rule_id: check.hit.as_ref().map(|(h, _)| h.rule_id.clone()),
@@ -6179,15 +6756,17 @@ fn dns_check_v2(
         });
     }
 
-    let (path, pinned_target) = if system.is_some() {
+    let (path, pinned_target) = if preliminary_lookup {
+        // Policy preliminary lookups skip System DNS and query the protected primary remote path
+        // (router.go:419).
+        (DnsResolutionPath::PreliminaryPrimaryRemote, None)
+    } else if system.is_some() {
         (DnsResolutionPath::SystemThenResolvers, None)
     } else if fake {
         (
             DnsResolutionPath::FakeDns,
             unique_protected.then(|| decision.target.clone()),
         )
-    } else if preliminary_lookup {
-        (DnsResolutionPath::PreliminaryPrimaryRemote, None)
     } else if unique_protected && decision.blocked {
         (DnsResolutionPath::Blocked, Some(decision.target.clone()))
     } else if unique_protected {
@@ -6238,19 +6817,123 @@ fn collect_overview_warnings(
             domain: None,
         });
     }
-    let has_doh = prepared.resolvers.iter().any(|r| r.kind == DnsType::DoH);
-    if !prepared.resolvers.is_empty() && !has_doh {
-        for rule in &prepared.route_model.rules {
-            if !prepared.target_carries_udp(rule.target) {
+    if !prepared.resolvers.is_empty() {
+        let dns_json = crate::compiler::policy_model_dns_json(&prepared.route_model);
+        let requires_default_proxy = prepared.fallback_effective_target() == EffectiveTarget::Proxy
+            || prepared
+                .route_model
+                .rules
+                .iter()
+                .any(|r| r.target == EffectiveTarget::Proxy);
+        let preliminary_possible = prepared.route_model.rules.iter().any(|r| !r.ips.is_empty())
+            && prepared.domain_strategy() != DomainStrategy::AsIs;
+        let default_is_http =
+            !prepared.default_proxy.carries_udp && (requires_default_proxy || preliminary_possible);
+        let http_server_slots: BTreeSet<u32> = prepared
+            .slots
+            .servers()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, sref)| {
+                prepared
+                    .servers_by_ref
+                    .get(sref)
+                    .is_some_and(|m| !m.carries_udp)
+                    .then_some(idx as u32)
+            })
+            .collect();
+        let http_group_slots: BTreeSet<u32> = prepared
+            .slots
+            .groups()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, gid)| {
+                prepared
+                    .groups_by_id
+                    .get(gid)
+                    .is_some_and(|g| {
+                        g.members.iter().any(|m| {
+                            prepared
+                                .servers_by_ref
+                                .get(&m.server)
+                                .is_some_and(|meta| !meta.carries_udp)
+                        })
+                    })
+                    .then_some(idx as u32)
+            })
+            .collect();
+        let full_targets = crate::compiler::PolicyHttpTargets {
+            default_is_http,
+            http_server_slots,
+            http_group_slots,
+        };
+        if matches!(
+            crate::compiler::validate_policy_dns_compatibility_with_http_targets(
+                &dns_json,
+                &prepared.route_model,
+                &full_targets,
+                false,
+            ),
+            Err(crate::compiler::CompileError::PolicyDnsConflict(_))
+        ) {
+            let mut attributed = false;
+            for (idx, rule) in prepared.route_model.rules.iter().enumerate() {
+                if prepared.target_carries_udp(rule.target) {
+                    continue;
+                }
+                let mut single_targets = crate::compiler::PolicyHttpTargets {
+                    default_is_http: rule.target == EffectiveTarget::Proxy,
+                    http_server_slots: BTreeSet::new(),
+                    http_group_slots: BTreeSet::new(),
+                };
+                match rule.target {
+                    EffectiveTarget::Server { slot } => {
+                        single_targets.http_server_slots.insert(slot);
+                    }
+                    EffectiveTarget::Group { slot } => {
+                        single_targets.http_group_slots.insert(slot);
+                    }
+                    _ => {}
+                }
+                let mut prefix_rules: Vec<EffectiveRuleV2> = prepared.route_model.rules[..idx]
+                    .iter()
+                    .filter(|r| r.target == EffectiveTarget::Direct)
+                    .cloned()
+                    .collect();
+                prefix_rules.push(rule.clone());
+                let slice_model = RouteModelV2 {
+                    rules: prefix_rules,
+                    ..prepared.route_model.clone()
+                };
+                if matches!(
+                    crate::compiler::validate_policy_dns_compatibility_with_http_targets(
+                        &dns_json,
+                        &slice_model,
+                        &single_targets,
+                        false,
+                    ),
+                    Err(crate::compiler::CompileError::PolicyDnsConflict(_))
+                ) {
+                    attributed = true;
+                    warnings.push(ExplainDiagnostic {
+                        code: PolicyErrorCode::PolicyDnsConflict.as_str().to_owned(),
+                        rule_id: Some(rule.id.clone()),
+                        group_id: match rule.target {
+                            EffectiveTarget::Group { slot } => {
+                                prepared.slots.groups().get(slot as usize).cloned()
+                            }
+                            _ => None,
+                        },
+                        source_id: None,
+                        domain: None,
+                    });
+                }
+            }
+            if !attributed {
                 warnings.push(ExplainDiagnostic {
                     code: PolicyErrorCode::PolicyDnsConflict.as_str().to_owned(),
-                    rule_id: Some(rule.id.clone()),
-                    group_id: match rule.target {
-                        EffectiveTarget::Group { slot } => {
-                            prepared.slots.groups().get(slot as usize).cloned()
-                        }
-                        _ => None,
-                    },
+                    rule_id: None,
+                    group_id: None,
                     source_id: None,
                     domain: None,
                 });
@@ -6258,28 +6941,30 @@ fn collect_overview_warnings(
         }
     }
     for rule in &prepared.route_model.rules {
-        match prepared.explain_effective_target(rule.target) {
-            ExplainTarget::Unavailable { .. } => warnings.push(ExplainDiagnostic {
+        match prepared.explain_effective_target_summary(rule.target) {
+            ExplainTargetSummary::Unavailable { .. } => warnings.push(ExplainDiagnostic {
                 code: PolicyErrorCode::PolicyReferenceMissing.as_str().to_owned(),
                 rule_id: Some(rule.id.clone()),
                 group_id: None,
                 source_id: None,
                 domain: None,
             }),
-            ExplainTarget::Server { blocked: true, .. } => warnings.push(ExplainDiagnostic {
-                code: PolicyErrorCode::PolicyMemberUnavailable.as_str().to_owned(),
-                rule_id: Some(rule.id.clone()),
-                group_id: None,
-                source_id: None,
-                domain: None,
-            }),
-            ExplainTarget::Group {
+            ExplainTargetSummary::Server { blocked: true, .. } => {
+                warnings.push(ExplainDiagnostic {
+                    code: PolicyErrorCode::PolicyMemberUnavailable.as_str().to_owned(),
+                    rule_id: Some(rule.id.clone()),
+                    group_id: None,
+                    source_id: None,
+                    domain: None,
+                })
+            }
+            ExplainTargetSummary::Group {
                 blocked: true,
                 group_id,
-                members,
+                member_count,
                 ..
             } => warnings.push(ExplainDiagnostic {
-                code: if members.is_empty() {
+                code: if member_count == 0 {
                     PolicyErrorCode::PolicyGroupEmpty.as_str().to_owned()
                 } else {
                     PolicyErrorCode::PolicyMemberUnavailable.as_str().to_owned()
@@ -6320,7 +7005,7 @@ fn collect_overview_warnings(
     if prepared
         .runtime_snapshot
         .as_ref()
-        .is_some_and(|s| s.using_previous_config)
+        .is_some_and(|s| s.raw.using_previous_config)
     {
         warnings.push(ExplainDiagnostic {
             code: "using_previous_config".to_owned(),
@@ -6354,40 +7039,43 @@ pub fn policy_overview_with_lists(
         request.asset_revision.as_deref(),
         false,
     )?;
+    let mut budget = ExplainByteBudget::new(crate::ffi::MAX_RESPONSE_BYTES);
     let lookup = |kind: ListKind, code: &str| lists.lookup(kind, code);
-    let mut ordered_rules: Vec<(u32, PolicyRuleOverview)> = prepared
-        .route_model
-        .rules
-        .iter()
-        .map(|rule| {
-            let matchers: Vec<PolicyMatcherView> = rule
-                .domains
-                .iter()
-                .map(|text| policy_matcher_view(text, RuleField::Sites, lists))
-                .chain(
-                    rule.ips
-                        .iter()
-                        .map(|text| policy_matcher_view(text, RuleField::Ips, lists)),
-                )
-                .collect();
-            let managed_status = match &rule.origin {
-                EffectiveRouteOrigin::Managed { .. } => Some(ManagedSourceStatus::Ready),
-                _ => None,
-            };
-            let matcher_count = matchers.len();
-            (
-                rule.origin.index(),
-                PolicyRuleOverview {
-                    id: rule.id.clone(),
-                    origin: prepared.origin_view(&rule.origin),
-                    target: prepared.explain_effective_target(rule.target),
-                    matchers,
-                    matcher_count,
-                    managed_status,
-                },
-            )
-        })
-        .collect();
+    let mut ordered_rules: Vec<(u32, PolicyRuleOverview)> =
+        Vec::with_capacity(prepared.route_model.rules.len());
+    for rule in &prepared.route_model.rules {
+        let target = prepared.explain_effective_target(rule.target);
+        budget.charge_json(&target, 0)?;
+        let origin = prepared.origin_view(&rule.origin);
+        budget.charge_json(&origin, 0)?;
+        let mut matchers = Vec::with_capacity(rule.domains.len() + rule.ips.len());
+        for text in &rule.domains {
+            let view = policy_matcher_view(text, RuleField::Sites, lists);
+            budget.charge_json(&view, u64::from(!matchers.is_empty()))?;
+            matchers.push(view);
+        }
+        for text in &rule.ips {
+            let view = policy_matcher_view(text, RuleField::Ips, lists);
+            budget.charge_json(&view, u64::from(!matchers.is_empty()))?;
+            matchers.push(view);
+        }
+        let managed_status = match &rule.origin {
+            EffectiveRouteOrigin::Managed { .. } => Some(ManagedSourceStatus::Ready),
+            _ => None,
+        };
+        let matcher_count = matchers.len();
+        ordered_rules.push((
+            rule.origin.index(),
+            PolicyRuleOverview {
+                id: rule.id.clone(),
+                origin,
+                target,
+                matchers,
+                matcher_count,
+                managed_status,
+            },
+        ));
+    }
     for source in &prepared.managed_sources {
         if source.destination != ManagedDestination::Dns
             && source.status != ManagedSourceStatus::Ready
@@ -6398,70 +7086,66 @@ pub fn policy_overview_with_lists(
                 .as_ref()
                 .map(|t| prepared.explain_policy_target(t))
                 .unwrap_or(ExplainTarget::Block);
-            ordered_rules.push((
-                index,
-                PolicyRuleOverview {
-                    id: format!("managed:{}", source.source_id),
-                    origin: ExplainRuleOrigin::Managed {
-                        source_id: source.source_id.clone(),
-                        url: Some(source.url.clone()),
-                        index,
-                    },
-                    target,
-                    matchers: Vec::new(),
-                    matcher_count: 0,
-                    managed_status: Some(source.status),
+            let row = PolicyRuleOverview {
+                id: format!("managed:{}", source.source_id),
+                origin: ExplainRuleOrigin::Managed {
+                    source_id: source.source_id.clone(),
+                    url: Some(source.url.clone()),
+                    index,
                 },
-            ));
+                target,
+                matchers: Vec::new(),
+                matcher_count: 0,
+                managed_status: Some(source.status),
+            };
+            budget.charge_json(&row, u64::from(!ordered_rules.is_empty()))?;
+            ordered_rules.push((index, row));
         }
     }
     ordered_rules.sort_by_key(|(index, _)| *index);
     let rules: Vec<PolicyRuleOverview> = ordered_rules.into_iter().map(|(_, r)| r).collect();
 
-    let resolvers = prepared
-        .resolvers
-        .iter()
-        .enumerate()
-        .map(|(index, resolver)| {
-            let (route, forced) = resolver_route_v2(&prepared, index, resolver, &lookup);
-            let sites: Vec<PolicyMatcherView> = resolver
-                .domains
-                .iter()
-                .flatten()
-                .map(|text| policy_matcher_view(text, RuleField::Sites, lists))
-                .collect();
-            let has_missing_list = resolver
-                .lists
-                .iter()
-                .any(|url| prepared.missing_dns_lists.contains(url));
-            let answers = if !sites.is_empty() || has_missing_list {
-                ResolverAnswers::Sites
-            } else if resolver.domains.is_none() {
-                ResolverAnswers::All
-            } else {
-                ResolverAnswers::None
-            };
-            PolicyResolverView {
-                kind: resolver.kind,
-                address: resolver.address.clone(),
-                host: resolver_host(resolver),
-                route,
-                forced,
-                answers,
-                sites,
-                lists: resolver.lists.clone(),
-            }
-        })
-        .collect();
+    let mut resolvers = Vec::with_capacity(prepared.resolvers.len());
+    for resolver in &prepared.resolvers {
+        let (route, forced) = resolver_route_v2(&prepared, resolver, &lookup);
+        let mut sites = Vec::new();
+        for text in resolver.domains.iter().flatten() {
+            let view = policy_matcher_view(text, RuleField::Sites, lists);
+            budget.charge_json(&view, u64::from(!sites.is_empty()))?;
+            sites.push(view);
+        }
+        let has_missing_list = resolver
+            .lists
+            .iter()
+            .any(|url| prepared.missing_dns_lists.contains(url));
+        let answers = if !sites.is_empty() || has_missing_list {
+            ResolverAnswers::Sites
+        } else if resolver.domains.is_none() {
+            ResolverAnswers::All
+        } else {
+            ResolverAnswers::None
+        };
+        let row = PolicyResolverView {
+            kind: resolver.kind,
+            address: resolver.address.clone(),
+            host: resolver.host.clone(),
+            route,
+            forced,
+            answers,
+            sites,
+            lists: resolver.lists.clone(),
+        };
+        resolvers.push(row);
+    }
 
     let has_ip_rules = prepared.route_model.rules.iter().any(|r| !r.ips.is_empty());
     let domain_strategy = prepared.domain_strategy();
-    let (overlaps, overlaps_complete) = find_overlaps_v2(&prepared, &lookup);
+    let (overlaps, overlaps_complete) = find_overlaps_v2(&prepared, &lookup, &mut budget)?;
     let assets = prepared.collect_assets(lists);
     let warnings = collect_overview_warnings(&prepared, &assets);
-    let cache_key = prepared.compute_cache_key(&assets);
+    let cache_key = prepared.compute_cache_key(&assets, lists, None);
 
-    Ok(PolicyOverviewResponse {
+    let response = PolicyOverviewResponse {
         policy_version: ROUTING_POLICY_VERSION,
         rules,
         fallback: prepared.explain_effective_target(prepared.fallback_effective_target()),
@@ -6495,7 +7179,14 @@ pub fn policy_overview_with_lists(
         draft_revision: prepared.draft_revision,
         asset_revision: prepared.asset_revision,
         cache_key,
-    })
+    };
+    crate::policy_budget::serialized_json_len_within(
+        &response,
+        (crate::ffi::MAX_RESPONSE_BYTES - 18) as u64,
+        crate::policy_budget::BudgetDimension::FfiResponseBytes,
+    )
+    .map_err(|_| PolicyExplainError::ResponseTooLarge)?;
+    Ok(response)
 }
 
 /// Policy-aware `routingOverview` reading geofiles through [`GEODATA`].
@@ -6527,8 +7218,10 @@ pub fn policy_check_with_lists(
         request.asset_revision.as_deref(),
         true,
     )?;
+    let mut budget = ExplainByteBudget::new(crate::ffi::MAX_RESPONSE_BYTES);
     let assets = prepared.collect_assets(lists);
-    let cache_key = prepared.compute_cache_key(&assets);
+    budget.charge_json(&assets, 0)?;
+    let cache_key = prepared.compute_cache_key(&assets, lists, request.routes.as_ref());
     let runtime = prepared.runtime_meta();
     let draft_revision = prepared.draft_revision.clone();
     let asset_revision = prepared.asset_revision.clone();
@@ -6562,7 +7255,7 @@ pub fn policy_check_with_lists(
     }
 
     let lookup = |kind: ListKind, code: &str| lists.lookup(kind, code);
-    let check = check_target_route_v2(&prepared, &target, &lookup);
+    let check = check_target_route_v2(&prepared, &target, &lookup, Some(&mut budget))?;
     let decision_origin = check
         .hit
         .as_ref()
@@ -6576,7 +7269,7 @@ pub fn policy_check_with_lists(
     };
     let uncertain = !check.uncertainty_reasons.is_empty();
 
-    Ok(PolicyCheckResponse {
+    let response = PolicyCheckResponse {
         policy_version: ROUTING_POLICY_VERSION,
         target: Some(target),
         outside_vpn: false,
@@ -6593,7 +7286,14 @@ pub fn policy_check_with_lists(
         draft_revision,
         asset_revision,
         cache_key,
-    })
+    };
+    crate::policy_budget::serialized_json_len_within(
+        &response,
+        (crate::ffi::MAX_RESPONSE_BYTES - 18) as u64,
+        crate::policy_budget::BudgetDimension::FfiResponseBytes,
+    )
+    .map_err(|_| PolicyExplainError::ResponseTooLarge)?;
+    Ok(response)
 }
 
 /// Policy-aware `routingCheck` reading geofiles through [`GEODATA`].

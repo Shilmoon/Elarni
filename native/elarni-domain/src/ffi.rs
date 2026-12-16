@@ -243,18 +243,71 @@ fn default_tun_mtu() -> u16 {
     1500
 }
 
-/// A routing explanation's response object with "schemaVersion": 1.
-fn explained(response: impl serde::Serialize) -> (ElarniStatus, Value) {
-    match serde_json::to_value(response) {
-        Ok(Value::Object(mut fields)) => {
-            fields.insert("schemaVersion".to_owned(), json!(1));
-            (ELARNI_STATUS_OK, Value::Object(fields))
+enum ExecuteBody {
+    Json(Value),
+    Bytes(Vec<u8>),
+}
+
+/// A routing explanation's response object with `"schemaVersion": 1`, measured and serialized
+/// directly into UTF-8 JSON bytes without allocating an intermediate `serde_json::Value` tree.
+fn explained(response: impl serde::Serialize) -> (ElarniStatus, ExecuteBody) {
+    const SCHEMA_SUFFIX: &[u8] = b",\"schemaVersion\":1}";
+    const EMPTY_SCHEMA: &[u8] = b"{\"schemaVersion\":1}";
+    let max_inner = MAX_RESPONSE_BYTES.saturating_sub(SCHEMA_SUFFIX.len() - 1) as u64;
+    let exact_len = match crate::policy_budget::serialized_json_len_within(
+        &response,
+        max_inner,
+        crate::policy_budget::BudgetDimension::FfiResponseBytes,
+    ) {
+        Ok(len) => match usize::try_from(len) {
+            Ok(len) => len,
+            Err(_) => {
+                return (
+                    ELARNI_STATUS_RESPONSE_TOO_LARGE,
+                    ExecuteBody::Json(Value::Null),
+                );
+            }
+        },
+        Err(
+            crate::policy_budget::BudgetError::Exceeded { .. }
+            | crate::policy_budget::BudgetError::Overflow { .. },
+        ) => {
+            return (
+                ELARNI_STATUS_RESPONSE_TOO_LARGE,
+                ExecuteBody::Json(Value::Null),
+            );
         }
-        _ => (
+        Err(crate::policy_budget::BudgetError::Policy(_)) => {
+            return (
+                ELARNI_STATUS_PANIC,
+                ExecuteBody::Json(json!({"error": "unserializable routing explanation"})),
+            );
+        }
+    };
+    let mut bytes = Vec::with_capacity(exact_len.saturating_add(SCHEMA_SUFFIX.len()));
+    if serde_json::to_writer(&mut bytes, &response).is_err()
+        || bytes.first() != Some(&b'{')
+        || bytes.last() != Some(&b'}')
+    {
+        return (
             ELARNI_STATUS_PANIC,
-            json!({"error": "unserializable routing explanation"}),
-        ),
+            ExecuteBody::Json(json!({"error": "unserializable routing explanation"})),
+        );
     }
+    if bytes.len() == 2 {
+        bytes.clear();
+        bytes.extend_from_slice(EMPTY_SCHEMA);
+    } else {
+        bytes.pop();
+        bytes.extend_from_slice(SCHEMA_SUFFIX);
+    }
+    if crate::policy_budget::check_ffi_response_size(bytes.len()).is_err() {
+        return (
+            ELARNI_STATUS_RESPONSE_TOO_LARGE,
+            ExecuteBody::Json(Value::Null),
+        );
+    }
+    (ELARNI_STATUS_OK, ExecuteBody::Bytes(bytes))
 }
 
 #[unsafe(no_mangle)]
@@ -320,12 +373,12 @@ pub unsafe extern "C" fn elarni_request(
     }
 
     let request = unsafe { slice::from_raw_parts(request, request_len) };
-    let result = catch_unwind(AssertUnwindSafe(|| execute(request)));
+    let result = catch_unwind(AssertUnwindSafe(|| execute_request(request)));
     let (status, response) = match result {
         Ok(value) => value,
         Err(_) => (
             ELARNI_STATUS_PANIC,
-            json!({"error": "internal panic contained"}),
+            ExecuteBody::Json(json!({"error": "internal panic contained"})),
         ),
     };
     // Refused without a response, whether this one or the one an operation stands in for is too
@@ -334,28 +387,39 @@ pub unsafe extern "C" fn elarni_request(
     if status == ELARNI_STATUS_RESPONSE_TOO_LARGE {
         return ELARNI_STATUS_RESPONSE_TOO_LARGE;
     }
-    let exact_len = match crate::policy_budget::serialized_json_len_within(
-        &response,
-        MAX_RESPONSE_BYTES as u64,
-        crate::policy_budget::BudgetDimension::FfiResponseBytes,
-    ) {
-        Ok(len) => match usize::try_from(len) {
-            Ok(len) => len,
-            Err(_) => return ELARNI_STATUS_RESPONSE_TOO_LARGE,
-        },
-        Err(
-            crate::policy_budget::BudgetError::Exceeded { .. }
-            | crate::policy_budget::BudgetError::Overflow { .. },
-        ) => return ELARNI_STATUS_RESPONSE_TOO_LARGE,
-        Err(crate::policy_budget::BudgetError::Policy(_)) => return ELARNI_STATUS_PANIC,
+    let mut bytes = match response {
+        ExecuteBody::Bytes(bytes) => {
+            if crate::policy_budget::check_ffi_response_size(bytes.len()).is_err() {
+                return ELARNI_STATUS_RESPONSE_TOO_LARGE;
+            }
+            bytes
+        }
+        ExecuteBody::Json(response) => {
+            let exact_len = match crate::policy_budget::serialized_json_len_within(
+                &response,
+                MAX_RESPONSE_BYTES as u64,
+                crate::policy_budget::BudgetDimension::FfiResponseBytes,
+            ) {
+                Ok(len) => match usize::try_from(len) {
+                    Ok(len) => len,
+                    Err(_) => return ELARNI_STATUS_RESPONSE_TOO_LARGE,
+                },
+                Err(
+                    crate::policy_budget::BudgetError::Exceeded { .. }
+                    | crate::policy_budget::BudgetError::Overflow { .. },
+                ) => return ELARNI_STATUS_RESPONSE_TOO_LARGE,
+                Err(crate::policy_budget::BudgetError::Policy(_)) => return ELARNI_STATUS_PANIC,
+            };
+            let mut bytes = Vec::with_capacity(exact_len);
+            if serde_json::to_writer(&mut bytes, &response).is_err() {
+                return ELARNI_STATUS_PANIC;
+            }
+            if crate::policy_budget::check_ffi_response_size(bytes.len()).is_err() {
+                return ELARNI_STATUS_RESPONSE_TOO_LARGE;
+            }
+            bytes
+        }
     };
-    let mut bytes = Vec::with_capacity(exact_len);
-    if serde_json::to_writer(&mut bytes, &response).is_err() {
-        return ELARNI_STATUS_PANIC;
-    }
-    if crate::policy_budget::check_ffi_response_size(bytes.len()).is_err() {
-        return ELARNI_STATUS_RESPONSE_TOO_LARGE;
-    }
     output.data = bytes.as_mut_ptr();
     output.len = bytes.len();
     output.capacity = bytes.capacity();
@@ -363,26 +427,77 @@ pub unsafe extern "C" fn elarni_request(
     status
 }
 
-fn execute(request: &[u8]) -> (ElarniStatus, Value) {
+fn execute_request(request: &[u8]) -> (ElarniStatus, ExecuteBody) {
     let envelope: RequestEnvelope = match serde_json::from_slice(request) {
         Ok(envelope) => envelope,
         Err(_) => {
             return (
                 ELARNI_STATUS_INVALID_ARGUMENT,
-                json!({"error": "invalid request envelope"}),
+                ExecuteBody::Json(json!({"error": "invalid request envelope"})),
             );
         }
     };
     if !(ELARNI_SCHEMA_MIN..=ELARNI_SCHEMA_MAX).contains(&envelope.schema_version) {
         return (
             ELARNI_STATUS_UNSUPPORTED_VERSION,
-            json!({
+            ExecuteBody::Json(json!({
                 "error": "unsupported schema version",
                 "schemaMin": ELARNI_SCHEMA_MIN,
                 "schemaMax": ELARNI_SCHEMA_MAX
-            }),
+            })),
         );
     }
+    match envelope.operation.as_str() {
+        // Routing explanations stream directly into UTF-8 bytes without an intermediate Value tree.
+        "routingOverview" => handle_routing_overview(request, envelope.payload),
+        "routingCheck" => handle_routing_check(request, envelope.payload),
+        "routingLists" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::ListsRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    ExecuteBody::Json(json!({"code":"invalidPayload"})),
+                );
+            };
+            explained(crate::routing_explain::routing_lists(&payload))
+        }
+        "routingEntries" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::EntriesRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    ExecuteBody::Json(json!({"code":"invalidPayload"})),
+                );
+            };
+            match crate::routing_explain::routing_entries(&payload) {
+                Some(entries) => explained(entries),
+                None => (
+                    ELARNI_STATUS_PARSE_ERROR,
+                    ExecuteBody::Json(json!({"code":"notAListRule"})),
+                ),
+            }
+        }
+        "routingDescribe" => {
+            let Ok(payload) =
+                serde_json::from_value::<crate::routing_explain::DescribeRequest>(envelope.payload)
+            else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    ExecuteBody::Json(json!({"code":"invalidPayload"})),
+                );
+            };
+            explained(crate::routing_explain::routing_describe(&payload))
+        }
+        _ => {
+            let (status, value) = execute(request, envelope);
+            (status, ExecuteBody::Json(value))
+        }
+    }
+}
+
+fn execute(request: &[u8], envelope: RequestEnvelope) -> (ElarniStatus, Value) {
     match envelope.operation.as_str() {
         "catalogIdentity" => (
             ELARNI_STATUS_OK,
@@ -629,45 +744,6 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     json!({"code":"invalidClientInput", "error": error.to_string()}),
                 ),
             }
-        }
-        // Routing explanations (routing_explain.rs documents each request and response).
-        "routingOverview" => handle_routing_overview(request, envelope.payload),
-        "routingCheck" => handle_routing_check(request, envelope.payload),
-        "routingLists" => {
-            let Ok(payload) =
-                serde_json::from_value::<crate::routing_explain::ListsRequest>(envelope.payload)
-            else {
-                return (
-                    ELARNI_STATUS_INVALID_ARGUMENT,
-                    json!({"code":"invalidPayload"}),
-                );
-            };
-            explained(crate::routing_explain::routing_lists(&payload))
-        }
-        "routingEntries" => {
-            let Ok(payload) =
-                serde_json::from_value::<crate::routing_explain::EntriesRequest>(envelope.payload)
-            else {
-                return (
-                    ELARNI_STATUS_INVALID_ARGUMENT,
-                    json!({"code":"invalidPayload"}),
-                );
-            };
-            match crate::routing_explain::routing_entries(&payload) {
-                Some(entries) => explained(entries),
-                None => (ELARNI_STATUS_PARSE_ERROR, json!({"code":"notAListRule"})),
-            }
-        }
-        "routingDescribe" => {
-            let Ok(payload) =
-                serde_json::from_value::<crate::routing_explain::DescribeRequest>(envelope.payload)
-            else {
-                return (
-                    ELARNI_STATUS_INVALID_ARGUMENT,
-                    json!({"code":"invalidPayload"}),
-                );
-            };
-            explained(crate::routing_explain::routing_describe(&payload))
         }
         "compileHy2Uri" => match compiled_hy2_uri(request, envelope.payload) {
             Ok((config, endpoint_host, policy_version, manifest, budget, dns_warnings)) => (
@@ -1089,77 +1165,89 @@ fn probe_policy_explain_request(raw_request: &[u8]) -> Result<(), (ElarniStatus,
     Ok(())
 }
 
-fn handle_routing_overview(raw_request: &[u8], payload: Value) -> (ElarniStatus, Value) {
+fn handle_routing_overview(raw_request: &[u8], payload: Value) -> (ElarniStatus, ExecuteBody) {
     if !payload_requests_policy_explain(&payload) {
         let Ok(payload) =
             serde_json::from_value::<crate::routing_explain::OverviewRequest>(payload)
         else {
             return (
                 ELARNI_STATUS_INVALID_ARGUMENT,
-                json!({"code":"invalidPayload"}),
+                ExecuteBody::Json(json!({"code":"invalidPayload"})),
             );
         };
         return match crate::routing_explain::routing_overview(&payload) {
             Ok(overview) => explained(overview),
             Err(error) => (
                 ELARNI_STATUS_PARSE_ERROR,
-                json!({"code": "invalidRouting", "error": error.to_string()}),
+                ExecuteBody::Json(json!({"code": "invalidRouting", "error": error.to_string()})),
             ),
         };
     }
-    if let Err(refused) = probe_policy_explain_request(raw_request) {
-        return refused;
+    if let Err((status, value)) = probe_policy_explain_request(raw_request) {
+        return (status, ExecuteBody::Json(value));
     }
     let Ok(typed) = serde_json::from_slice::<
         TypedRequestEnvelope<crate::routing_explain::PolicyOverviewRequest>,
     >(raw_request) else {
-        return policy_invalid_response("invalid policy routing overview payload");
+        let (status, value) = policy_invalid_response("invalid policy routing overview payload");
+        return (status, ExecuteBody::Json(value));
     };
     match crate::routing_explain::routing_overview_policy(&typed.payload) {
         Ok(overview) => explained(overview),
         Err(crate::routing_explain::PolicyExplainError::Policy(error)) => {
-            policy_error_response(error)
+            let (status, value) = policy_error_response(error);
+            (status, ExecuteBody::Json(value))
         }
         Err(crate::routing_explain::PolicyExplainError::Routing(error)) => (
             ELARNI_STATUS_PARSE_ERROR,
-            json!({"code": "invalidRouting", "error": error.to_string()}),
+            ExecuteBody::Json(json!({"code": "invalidRouting", "error": error.to_string()})),
+        ),
+        Err(crate::routing_explain::PolicyExplainError::ResponseTooLarge) => (
+            ELARNI_STATUS_RESPONSE_TOO_LARGE,
+            ExecuteBody::Json(Value::Null),
         ),
     }
 }
 
-fn handle_routing_check(raw_request: &[u8], payload: Value) -> (ElarniStatus, Value) {
+fn handle_routing_check(raw_request: &[u8], payload: Value) -> (ElarniStatus, ExecuteBody) {
     if !payload_requests_policy_explain(&payload) {
         let Ok(payload) = serde_json::from_value::<crate::routing_explain::CheckRequest>(payload)
         else {
             return (
                 ELARNI_STATUS_INVALID_ARGUMENT,
-                json!({"code":"invalidPayload"}),
+                ExecuteBody::Json(json!({"code":"invalidPayload"})),
             );
         };
         return match crate::routing_explain::routing_check(&payload) {
             Ok(check) => explained(check),
             Err(error) => (
                 ELARNI_STATUS_PARSE_ERROR,
-                json!({"code": "invalidRouting", "error": error.to_string()}),
+                ExecuteBody::Json(json!({"code": "invalidRouting", "error": error.to_string()})),
             ),
         };
     }
-    if let Err(refused) = probe_policy_explain_request(raw_request) {
-        return refused;
+    if let Err((status, value)) = probe_policy_explain_request(raw_request) {
+        return (status, ExecuteBody::Json(value));
     }
     let Ok(typed) = serde_json::from_slice::<
         TypedRequestEnvelope<crate::routing_explain::PolicyCheckRequest>,
     >(raw_request) else {
-        return policy_invalid_response("invalid policy routing check payload");
+        let (status, value) = policy_invalid_response("invalid policy routing check payload");
+        return (status, ExecuteBody::Json(value));
     };
     match crate::routing_explain::routing_check_policy(&typed.payload) {
         Ok(check) => explained(check),
         Err(crate::routing_explain::PolicyExplainError::Policy(error)) => {
-            policy_error_response(error)
+            let (status, value) = policy_error_response(error);
+            (status, ExecuteBody::Json(value))
         }
         Err(crate::routing_explain::PolicyExplainError::Routing(error)) => (
             ELARNI_STATUS_PARSE_ERROR,
-            json!({"code": "invalidRouting", "error": error.to_string()}),
+            ExecuteBody::Json(json!({"code": "invalidRouting", "error": error.to_string()})),
+        ),
+        Err(crate::routing_explain::PolicyExplainError::ResponseTooLarge) => (
+            ELARNI_STATUS_RESPONSE_TOO_LARGE,
+            ExecuteBody::Json(Value::Null),
         ),
     }
 }
