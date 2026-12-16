@@ -566,6 +566,98 @@ final class ElarniTests: XCTestCase {
     XCTAssertNoThrow(try partial.validate())
   }
 
+  func testTunnelSettingsFactoryMakeUsesRustRoutePlan() throws {
+    func makePlan(
+      included: [String] = ["0.0.0.0/0", "::/0"],
+      excluded: [String] = [],
+      dns: [String] = ["198.18.0.1", "2001:2::1"],
+      hideVPNIcon: Bool = false
+    ) throws -> TunnelPlan {
+      var settings = IOSTunnelSettings()
+      settings.includedRoutes = included
+      settings.excludedRoutes = excluded
+      settings.hideVPNIcon = hideVPNIcon
+      return TunnelPlan(
+        schemaVersion: 1, secretRef: "fixture", socksPort: 10890, mtu: 1500,
+        dnsServers: dns, controlledRoutes: [], staticHosts: [:],
+        outboundFormat: .xrayOutbound, fallbackAction: .proxy,
+        routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: try settings.runtime()
+      )
+    }
+
+    // 1. Custom IPv4 & IPv6 DNS servers are protected from overlapping user exclusions in dual-stack.
+    let dualCustomDNS = try TunnelSettingsFactory.make(
+      plan: makePlan(excluded: ["1.0.0.0/8", "2606:4700::/32"], dns: ["1.1.1.1", "2606:4700:4700::1111"]),
+      excludedEndpointAddresses: ["192.0.2.10", "2001:db8::10"]
+    )
+    XCTAssertEqual(dualCustomDNS.dnsSettings?.servers, ["1.1.1.1", "2606:4700:4700::1111"])
+    let dualV4Excl = dualCustomDNS.ipv4Settings?.excludedRoutes ?? []
+    XCTAssertFalse(dualV4Excl.contains { $0.destinationAddress == "1.0.0.0" && $0.destinationSubnetMask == "255.0.0.0" })
+    XCTAssertTrue(dualV4Excl.contains { $0.destinationAddress == "1.128.0.0" })
+    let dualV6Excl = dualCustomDNS.ipv6Settings?.excludedRoutes ?? []
+    XCTAssertFalse(dualV6Excl.contains { $0.destinationAddress == "2606:4700::" && $0.destinationNetworkPrefixLength == 32 })
+    XCTAssertTrue(dualV6Excl.contains { $0.destinationAddress == "2606:4700:8000::" })
+
+    // 2. IPv4-only custom routes omit ipv6Settings, drop IPv6 DNS, and keep IPv6 exclusions uncarved.
+    let ipv4Only = try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["10.0.0.0/8"], excluded: ["1.0.0.0/8", "2606:4700::/32"], dns: ["1.1.1.1", "2606:4700:4700::1111"]),
+      excludedEndpointAddresses: ["192.0.2.10"]
+    )
+    XCTAssertNil(ipv4Only.ipv6Settings)
+    XCTAssertEqual(ipv4Only.dnsSettings?.servers, ["1.1.1.1"])
+    XCTAssertEqual(ipv4Only.ipv4Settings?.includedRoutes?.map(\.destinationAddress), ["10.0.0.0", "198.18.0.0"])
+    XCTAssertTrue(
+      TunnelSettingsFactory.protectedExclusions(["2606:4700::/32"], routesIPv6: false, dnsServers: ["2606:4700:4700::1111"])
+        .contains("2606:4700::/32")
+    )
+
+    // 3. keepDiscovery omits discovery routes while keeping custom included routes (without duplicating 198.18.0.0/15 under 0.0.0.0/0).
+    let keepDiscovery = try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["0.0.0.0/0", "2001:db8::/32"], excluded: ["192.0.2.0/24", "2001:db8:1::/48"]),
+      excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"],
+      keepDiscovery: true
+    )
+    XCTAssertEqual(keepDiscovery.ipv4Settings?.includedRoutes?.count, 1)
+    XCTAssertEqual(keepDiscovery.ipv6Settings?.includedRoutes?.map(\.destinationAddress), ["2001:db8::", "fc00::", "2001:2::1"])
+    XCTAssertEqual(keepDiscovery.ipv4Settings?.excludedRoutes?.map(\.destinationAddress), ["203.0.113.1", "192.0.2.0"])
+    XCTAssertEqual(keepDiscovery.ipv6Settings?.excludedRoutes?.map(\.destinationNetworkPrefixLength), [128, 48])
+
+    // 4. Error semantics preserved: noEffectiveRoutes, noReachableDNS, missingEndpointExclusion.
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["10.0.0.0/8"], excluded: ["10.0.0.0/9", "10.128.0.0/9"]),
+      excludedEndpointAddresses: ["192.0.2.10"]
+    )) { error in
+      XCTAssertEqual(error as? SettingsError, .noEffectiveRoutes)
+    }
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["10.0.0.0/8"], dns: ["2001:2::1"]),
+      excludedEndpointAddresses: ["192.0.2.10"]
+    )) { error in
+      XCTAssertEqual(error as? SettingsError, .noReachableDNS)
+    }
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(
+      plan: makePlan(),
+      excludedEndpointAddresses: []
+    )) { error in
+      XCTAssertEqual(error as? SettingsError, .missingEndpointExclusion)
+    }
+
+    // 5. Max 64 user exclusions combined with discovery + hideVPNIcon remain valid via splitBuiltins.
+    var maxExclusions = IOSTunnelSettings()
+    maxExclusions.excludedRoutes = (0..<64).map { "10.0.\($0).0/24" }
+    maxExclusions.hideVPNIcon = true
+    XCTAssertNoThrow(try maxExclusions.validate())
+    XCTAssertTrue(TunnelSettingsFactory.hasEffectiveUserRoutes(
+      included: maxExclusions.includedRoutes,
+      excluded: maxExclusions.effectiveExcludedRoutes
+    ))
+    XCTAssertEqual(
+      TunnelSettingsFactory.dnsServers(includedRoutes: maxExclusions.includedRoutes, excludedRoutes: maxExclusions.effectiveExcludedRoutes),
+      ["198.18.0.1", "2001:2::1"]
+    )
+  }
+
   func testLegacyCoveredRoutesLoadIntactAllowEditingAndRefuseStart() async throws {
     let file = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
       .appendingPathComponent("Elarni/ios-settings.json")
@@ -593,6 +685,58 @@ final class ElarniTests: XCTestCase {
     XCTAssertTrue(model.settings.includeAllNetworks && model.settings.muxEnabled)
     XCTAssertEqual(model.settings.excludedRoutes, ["10.0.0.0/9"])
     _ = try await model.makePlan(nodeID: node.id)
+  }
+
+  func testLegacyLeadingZeroAndMappedIPv6RoutesLoadWithoutCorruptingIOSSettings() async throws {
+    let file = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      .appendingPathComponent("Elarni/ios-settings.json")
+    try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let saved = try? Data(contentsOf: file)
+    defer { if let saved { try? saved.write(to: file) } else { try? FileManager.default.removeItem(at: file) } }
+
+    // 1. Legacy leading-zero prefix normalizes safely on load while strict save still rejects /08.
+    var zero = IOSTunnelSettings()
+    zero.includeAllNetworks = true
+    zero.protectOnFailure = true
+    zero.muxEnabled = true
+    zero.includedRoutes = ["10.0.0.0/08"]
+    try JSONEncoder().encode(zero).write(to: file)
+    let zeroModel = IOSAppModel(); await zeroModel.start()
+    XCTAssertTrue(zeroModel.loaded)
+    XCTAssertNil(zeroModel.storageFailure)
+    XCTAssertTrue(zeroModel.settings.includeAllNetworks && zeroModel.settings.protectOnFailure == true && zeroModel.settings.muxEnabled)
+    XCTAssertEqual(zeroModel.settings.includedRoutes, ["10.0.0.0/8"])
+    var strictZero = zeroModel.settings
+    strictZero.includedRoutes = ["10.0.0.0/08"]
+    XCTAssertThrowsError(try strictZero.validate())
+
+    // 2. Legacy IPv4-mapped IPv6 routes (dotted and hexadecimal) load intact for correction, preserve protection, and refuse start/save until fixed.
+    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:192.0.2.1/128"))
+    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:c000:201/128"))
+    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR(":::::192.0.2.1/128"))
+    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("2001:db8::1/128"))
+    var mapped = IOSTunnelSettings()
+    mapped.includeAllNetworks = true
+    mapped.protectOnFailure = true
+    mapped.muxEnabled = true
+    mapped.includedRoutes = ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/08"]
+    try JSONEncoder().encode(mapped).write(to: file)
+    let mappedModel = IOSAppModel(); await mappedModel.start()
+    XCTAssertTrue(mappedModel.loaded)
+    XCTAssertNil(mappedModel.storageFailure)
+    XCTAssertTrue(mappedModel.settings.includeAllNetworks && mappedModel.settings.protectOnFailure == true && mappedModel.settings.muxEnabled)
+    XCTAssertEqual(mappedModel.settings.includedRoutes, ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/8"])
+    let group = try await importLocal(mappedModel, "socks://127.0.0.1:1080#LegacyMapped")
+    let node = try XCTUnwrap(group.nodes.first)
+    do { _ = try await mappedModel.makePlan(nodeID: node.id); XCTFail("makePlan accepted legacy mapped IPv6 route") }
+    catch IOSAppError.invalidSettings {}
+    var stillMapped = mappedModel.settings; stillMapped.muxEnabled = false
+    do { try await mappedModel.saveSettings(stillMapped); XCTFail("saveSettings accepted legacy mapped IPv6 route") }
+    catch IOSAppError.invalidSettings {}
+    var fixed = mappedModel.settings; fixed.includedRoutes = ["10.0.0.0/8"]
+    try await mappedModel.saveSettings(fixed)
+    XCTAssertTrue(mappedModel.settings.includeAllNetworks && mappedModel.settings.protectOnFailure == true && mappedModel.settings.muxEnabled)
+    _ = try await mappedModel.makePlan(nodeID: node.id)
   }
 
   func testChangedIPPreferenceRequiresProviderRestart() throws {

@@ -80,6 +80,22 @@ impl CidrPrefix {
         }
     }
 
+    /// Parses a strict numeric IPv4 or IPv6 host address into a `/32` or `/128` prefix.
+    /// Rejects CIDR slashes, whitespace, IPv4-mapped IPv6, zone IDs, and non-IP hostnames.
+    pub fn parse_host(text: &str) -> Option<Self> {
+        match text.parse::<IpAddr>().ok()? {
+            IpAddr::V4(v4) => Some(Self::V4 {
+                addr: u32::from(v4),
+                bits: 32,
+            }),
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() => Some(Self::V6 {
+                addr: u128::from(v6),
+                bits: 128,
+            }),
+            IpAddr::V6(_) => None,
+        }
+    }
+
     fn must_parse(text: &str) -> Self {
         Self::parse(text).expect("hardcoded CIDR constant must be valid")
     }
@@ -290,6 +306,8 @@ pub struct RoutePlanRequest {
     pub keep_discovery: bool,
     #[serde(default)]
     pub enforce_routes: bool,
+    #[serde(default)]
+    pub extra_protected_dns: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -370,6 +388,18 @@ fn parse_canonical_list(raw: &[String]) -> Option<Vec<CidrPrefix>> {
     Some(out)
 }
 
+fn parse_host_list(raw: &[String]) -> Option<Vec<CidrPrefix>> {
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let prefix = CidrPrefix::parse_host(entry)?;
+        if seen.insert(prefix) {
+            out.push(prefix);
+        }
+    }
+    Some(out)
+}
+
 fn parse_constants(values: &[&str]) -> Vec<CidrPrefix> {
     values.iter().map(|s| CidrPrefix::must_parse(s)).collect()
 }
@@ -392,6 +422,7 @@ fn contains_both_defaults(prefixes: &[CidrPrefix]) -> bool {
 pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
     if req.included_routes.len() > MAX_ROUTE_ENTRIES
         || req.excluded_routes.len() > MAX_ROUTE_ENTRIES
+        || req.extra_protected_dns.len() > MAX_ROUTE_ENTRIES
     {
         return RoutePlanResponse::failure(RoutePlanError::TooManyRoutes, Vec::new(), Vec::new());
     }
@@ -413,9 +444,10 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
         );
     }
 
-    let (Some(included_prefixes), Some(excluded_prefixes)) = (
+    let (Some(included_prefixes), Some(excluded_prefixes), Some(extra_dns_prefixes)) = (
         parse_canonical_list(&req.included_routes),
         parse_canonical_list(&req.excluded_routes),
+        parse_host_list(&req.extra_protected_dns),
     ) else {
         return RoutePlanResponse::failure(RoutePlanError::InvalidCidr, Vec::new(), Vec::new());
     };
@@ -441,7 +473,7 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
         RoutePlatform::Windows | RoutePlatform::Linux => {
             req.block_without_vpn || req.keep_discovery
         }
-        RoutePlatform::Macos | RoutePlatform::Ios => req.include_all_networks,
+        RoutePlatform::Macos | RoutePlatform::Ios => req.include_all_networks || req.keep_discovery,
         RoutePlatform::Android => req.keep_discovery,
     };
 
@@ -549,6 +581,18 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
 
     let preview_included = if preview_include_all {
         vec!["0.0.0.0/0".to_owned(), "::/0".to_owned()]
+    } else if matches!(req.platform, RoutePlatform::Macos | RoutePlatform::Ios) {
+        dedup_prefixes(
+            included_prefixes.iter().copied().chain(
+                required_prefixes
+                    .iter()
+                    .copied()
+                    .filter(|needed| !included_prefixes.iter().any(|inc| inc.covers(*needed))),
+            ),
+        )
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect()
     } else {
         dedup_prefixes(
             included_prefixes
@@ -560,6 +604,13 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
         .map(|p| p.to_string())
         .collect()
     };
+
+    let mut protected_prefixes = required_prefixes;
+    for host in extra_dns_prefixes {
+        if (!host.is_ipv6() || routes_ipv6) && !protected_prefixes.iter().any(|p| p.covers(host)) {
+            protected_prefixes.push(host);
+        }
+    }
 
     let mut raw_preview_excluded = excluded_prefixes;
     if req.platform == RoutePlatform::Android {
@@ -576,13 +627,13 @@ pub fn plan_routes(req: &RoutePlanRequest) -> RoutePlanResponse {
     let mut preview_excluded = Vec::new();
     let mut seen_preview_excluded = HashSet::new();
     for entry in raw_preview_excluded {
-        if !required_prefixes.iter().any(|r| entry.overlaps(*r)) {
+        if !protected_prefixes.iter().any(|r| entry.overlaps(*r)) {
             if seen_preview_excluded.insert(entry) {
                 preview_excluded.push(entry.to_string());
             }
             continue;
         }
-        for kept in subtract_cidrs(&[entry], &required_prefixes) {
+        for kept in subtract_cidrs(&[entry], &protected_prefixes) {
             if seen_preview_excluded.insert(kept) {
                 preview_excluded.push(kept.to_string());
             }

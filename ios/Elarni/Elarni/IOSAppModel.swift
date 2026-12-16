@@ -304,10 +304,12 @@ final class IOSAppModel {
   }
 
   private func loadValidatedSettings() throws -> IOSTunnelSettings? {
-    let saved = try read(IOSTunnelSettings.self, name: "ios-settings.json")
+    var saved = try read(IOSTunnelSettings.self, name: "ios-settings.json")
+    saved?.normalizeLegacyPersistedRoutes()
     let candidate = saved ?? IOSTunnelSettings()
-    // A saved list without an effective route still opens; Save and connect refuse it.
-    do { try candidate.validate(requireEffectiveRoutes: false) }
+    // A saved list without an effective route or with legacy mapped IPv6 routes still opens;
+    // Save and connect refuse it until corrected.
+    do { try candidate.validate(requireEffectiveRoutes: false, allowLegacyRoutes: saved != nil) }
     catch {
       if saved != nil, error is IOSAppError || error is TunnelPlanError || error is DecodingError {
         throw StorageFailure(code: StorageFailure.corrupt)
