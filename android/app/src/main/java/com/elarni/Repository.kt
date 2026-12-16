@@ -564,6 +564,7 @@ class Repository(private val app: ElarniApplication) {
             args: JSONObject,
             legacyTextOnly: Boolean,
             domain: (String, JSONObject) -> JSONObject = Native::domain,
+            qr: (String) -> String = { text -> runCatching { Native.call("clientQR", obj("text" to text)).string("png") }.getOrDefault("") },
         ): JSONObject {
             val mode = if (legacyTextOnly) "export" else args.string("mode", "export")
             val format = args.string("format", "json")
@@ -573,13 +574,134 @@ class Repository(private val app: ElarniApplication) {
                 allowManagedSnapshot = args.optBoolean("allowManagedSnapshot", false),
                 domain = domain,
             )
-            if (!legacyTextOnly) return reply
+            if (!legacyTextOnly) {
+                if (args.optBoolean("includeQR") && reply.string("status") == "exported") {
+                    val content = reply.optJSONObject("exported")?.string("content").orEmpty()
+                    if (content.isNotEmpty()) {
+                        val png = qr(content)
+                        if (png.isNotEmpty()) return reply.copy().put("png", png)
+                    }
+                }
+                return reply
+            }
             val status = reply.string("status")
             val content = reply.optJSONObject("exported")?.string("content").orEmpty()
             if (status != "exported" || content.isEmpty()) {
                 throw AppFailure(reply.string("refusalCode").ifEmpty { PolicyRouting.ERR_EXPORT_NOT_REPRESENTABLE })
             }
             return obj("text" to content, "status" to status, "loss" to reply.mapObject("loss"))
+        }
+
+        private fun profileWithoutPolicySyncedFields(profile: JSONObject): JSONObject = profile.copy().apply {
+            remove("RouteOrder")
+            optJSONArray("ManagedSources")?.let { arr ->
+                val normalized = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val src = arr.optJSONObject(i)?.copy() ?: continue
+                    if (src.string("destination") != "dns") src.put("destination", "block")
+                    normalized.put(src)
+                }
+                put("ManagedSources", normalized)
+            }
+        }
+
+        private fun managedSourceIdentityKey(profile: JSONObject): List<Triple<String, String, String>> =
+            profile.objects("ManagedSources").map { Triple(it.string("id"), it.string("url"), it.string("matchMode")) }
+
+        /** Atomically saves portable Happ routing [text] and optional local [policy] v1 onto [candidate].
+         *  Pure policy/target-only edits reuse verified managed list contents, revisions, and schedule untouched. */
+        internal fun saveRoutingWithPolicy(
+            candidate: Catalog,
+            id: String,
+            text: String,
+            policy: JSONObject?,
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ): String? {
+            if (policy == null) {
+                return candidate.importRouting(text, update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true, domain = domain)
+            }
+            if (id.isNotEmpty()) {
+                val existing = candidate.route(id)
+                val existingProfile = existing.getJSONObject("profile")
+                PolicyRouting.rejectUntrustedRoutingInput(text)
+                val decoded = domain("decodeRouting", obj("content" to text, "keepSystemDns" to (existing.string("providerSubscriptionId").isEmpty())))
+                    .getJSONObject("import").optJSONObject("profile")
+                if (decoded != null && RoutingChanges.same(profileWithoutPolicySyncedFields(existingProfile), profileWithoutPolicySyncedFields(decoded))) {
+                    candidate.updateRoutingPolicy(id, policy, domain = domain)
+                    return id
+                }
+                val prevKeys = managedSourceIdentityKey(existingProfile)
+                val prevRefreshAt = existing.opt("nextManagedRefreshAt")
+                val savedId = candidate.importRouting(text, update = id, forceNew = false, own = true, domain = domain)
+                    ?: throw AppFailure("invalid_input")
+                val updated = candidate.route(savedId)
+                if (prevKeys.isNotEmpty() && prevKeys == managedSourceIdentityKey(updated.getJSONObject("profile")) && prevRefreshAt != null) {
+                    updated.put("nextManagedRefreshAt", prevRefreshAt)
+                }
+                candidate.updateRoutingPolicy(savedId, policy, domain = domain)
+                return savedId
+            }
+            val savedId = candidate.importRouting(text, update = null, forceNew = true, own = true, domain = domain)
+                ?: throw AppFailure("invalid_input")
+            candidate.updateRoutingPolicy(savedId, policy, domain = domain)
+            return savedId
+        }
+
+        /** Aggregates one or more `routingPolicyImpact` reports (used for multi-server hide/delete confirmations). */
+        internal fun routingPolicyImpactBatch(
+            catalog: Catalog,
+            mutations: List<JSONObject>,
+            uid: (String) -> Int? = { null },
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ): JSONObject {
+            if (mutations.size == 1) return PolicyRouting.routingPolicyImpact(catalog, mutations.single(), uid, domain)
+            val reports = mutations.map { PolicyRouting.routingPolicyImpact(catalog, it, uid, domain) }
+            val profiles = LinkedHashMap<String, JSONObject>()
+            val groups = LinkedHashMap<String, JSONObject>()
+            val perApp = LinkedHashMap<String, JSONObject>()
+            val assignments = LinkedHashMap<String, JSONObject>()
+            var hasImpact = false; var requiresResolution = false; var blockingError: String? = null
+            reports.forEach { r ->
+                if (r.optBoolean("hasImpact")) hasImpact = true
+                if (r.optBoolean("requiresResolution")) requiresResolution = true
+                if (blockingError == null && r.string("blockingError").isNotEmpty()) blockingError = r.string("blockingError")
+                r.objects("affectedProfiles").forEach { p ->
+                    val pid = p.string("profileId") + ":" + p.optBoolean("isProviderOriginal")
+                    val existing = profiles[pid]
+                    if (existing == null) profiles[pid] = p.copy()
+                    else {
+                        val mergedRules = (existing.objects("affectedRules") + p.objects("affectedRules"))
+                            .distinctBy { "${it.string("ruleKind")}:${it.string("ruleId")}:${it.string("sourceId")}:${it.optInt("position")}" }
+                        existing.put("affectedRules", JSONArray(mergedRules))
+                    }
+                }
+                r.objects("affectedGroups").forEach { g ->
+                    val gid = g.string("groupId")
+                    val existing = groups[gid]
+                    if (existing == null) groups[gid] = g.copy()
+                    else {
+                        val memberIds = (existing.strings("affectedMemberIds") + g.strings("affectedMemberIds")).distinct()
+                        existing.put("affectedMemberIds", JSONArray(memberIds))
+                        if (g.optBoolean("selectedMemberAffected")) existing.put("selectedMemberAffected", true)
+                        if (g.optBoolean("wouldEmptyGroup")) existing.put("wouldEmptyGroup", true)
+                        if (g.optBoolean("wouldBlockGroup")) existing.put("wouldBlockGroup", true)
+                    }
+                }
+                r.objects("affectedPerApp").forEach { perApp[it.string("appId")] = it.copy() }
+                r.objects("affectedAssignments").forEach { assignments["${it.string("subscriptionId")}:${it.string("profileId")}"] = it.copy() }
+            }
+            return obj(
+                "policyVersion" to PolicyRouting.ROUTING_POLICY_VERSION,
+                "revision" to catalog.revision,
+                "hasImpact" to hasImpact,
+                "requiresResolution" to requiresResolution,
+                "affectedProfiles" to JSONArray(profiles.values),
+                "affectedGroups" to JSONArray(groups.values),
+                "affectedPerApp" to JSONArray(perApp.values),
+                "affectedAssignments" to JSONArray(assignments.values),
+            ).apply {
+                if (blockingError != null) put("blockingError", blockingError)
+            }
         }
         internal fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
             val chained = LinkedHashSet<String>()
@@ -866,7 +988,11 @@ class Repository(private val app: ElarniApplication) {
     }
     suspend fun awaitReady() = ready.await()
     private fun check(generation: Long) { if (generation != epoch.get()) throw AppFailure("cancelled") }
-    private fun code(error: Exception) = (error as? AppFailure)?.code ?: "operation_failed"
+    private fun code(error: Exception): String = when {
+        error is AppFailure && error.cause is PolicyRouting.PolicyGroupImportRefusedException -> PolicyRouting.ERR_STRATEGY_UNSUPPORTED
+        error is AppFailure -> error.code
+        else -> "operation_failed"
+    }
     /** Makes [error] the state's error; [refused] marks it as a refused command's ([execute]), and any other report clears the mark. */
     fun report(error: Exception, source: String? = null, refused: String? = null) {
         val code = code(error)
@@ -1647,7 +1773,11 @@ class Repository(private val app: ElarniApplication) {
                 candidate.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
                 return apply(candidate, generation)
             }
-            "routingPolicyImpact" -> return PolicyRouting.routingPolicyImpact(catalog, args.getJSONObject("mutation"), uid = ::appUid)
+            "routingPolicyImpact" -> {
+                val mutations = args.optJSONArray("mutations")?.objects()?.takeIf { it.isNotEmpty() }
+                    ?: listOf(args.getJSONObject("mutation"))
+                return routingPolicyImpactBatch(catalog, mutations, uid = ::appUid)
+            }
             "exportRouting" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = true)
             "exportRoutingProfile" -> return exportRoutingResult(catalog, id, args, legacyTextOnly = false)
             "decodeRouting" -> {
@@ -1902,7 +2032,7 @@ class Repository(private val app: ElarniApplication) {
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
-            "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true) }
+            "saveRouting" -> { saveRoutingWithPolicy(candidate, id, args.getString("text"), args.optJSONObject("policy")) }
             "duplicateRouting" -> { candidate.duplicateRouting(id) }
             "assignRouting" -> {
                 val route = args.string("routeId")
@@ -1918,7 +2048,7 @@ class Repository(private val app: ElarniApplication) {
                 candidate.resetRouting(id, preview = false)
             }
             "upsertPolicyGroup" -> candidate.upsertPolicyGroup(args.getJSONObject("group"))
-            "deletePolicyGroup" -> candidate.deletePolicyGroup(id)
+            "deletePolicyGroup" -> candidate.deletePolicyGroup(id.ifEmpty { args.string("groupId") })
             "updateRoutingPolicy" -> candidate.updateRoutingPolicy(id, args.getJSONObject("policy"))
             "confirmPolicyTarget" -> candidate.confirmPolicyTarget(args.getJSONObject("confirmation"))
             "deleteRouting" -> {

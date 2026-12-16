@@ -55,7 +55,12 @@ import org.json.JSONObject
 
 private const val SHOWN_SINGLES = 8
 private fun isLink(text: String) = Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(text)
-private fun destinationName(value: String?) = PathAction.of(value)?.let(::actionName) ?: tr(R.string.direct_dns)
+private fun destinationName(value: String?) = when {
+    value == null -> tr(R.string.direct_dns)
+    PathAction.of(value) != null -> actionName(PathAction.of(value)!!)
+    value == "dns" -> tr(R.string.direct_dns)
+    else -> value
+}
 
 /** What a typed rule matches, in words (desktop describeRule). */
 internal fun meaningText(meaning: PathMeaning): String = when (meaning.form) {
@@ -94,6 +99,7 @@ private fun settingName(label: String) = when (label) {
     "staticDnsHosts" -> tr(R.string.static_dns_hosts); "resolveDomainsForRouting" -> tr(R.string.resolve_domains_for_routing)
     "reduceRoutingDataSize" -> tr(R.string.reduce_routing_data_size); "geoipUrl" -> tr(R.string.geoip_url); "geositeUrl" -> tr(R.string.geosite_url)
     "managedSourcesOrder" -> tr(R.string.downloaded_lists_order); "dnsLookups" -> tr(R.string.routing_dns_lookups)
+    "policyRuleOrder" -> tr(R.string.policy_rule_order)
     else -> label
 }
 /** A change in words, as the desktop's change list says it; [name] names a rule. */
@@ -200,23 +206,55 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun RoutingRulesEditor(catalog: Catalog, record: JSONObject?, busy: Boolean, activity: MainActivity, initialSection: String = "") {
+@Composable fun RoutingRulesEditor(
+    catalog: Catalog,
+    record: JSONObject?,
+    busy: Boolean,
+    activity: MainActivity,
+    initialSection: String = "",
+    navigate: (String, String) -> Unit = { _, _ -> },
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val id = record?.string("id") ?: ""
     val original = record?.mapObject("profile")
-    var encoded by rememberDraft(activity, "routing-draft-$id") { RoutingDraft.open(original).encode() }
+    val originalPolicy = record?.optJSONObject("policy")
+    var encoded by rememberDraft(activity, "routing-draft-$id") { RoutingDraft.open(original, originalPolicy).encode() }
+    var historyEncoded by rememberDraft(activity, "routing-history-$id") { RoutingDraftHistory().encode() }
     val draft = remember(encoded) { RoutingDraft.decode(encoded) }
-    fun update(next: RoutingDraft) { encoded = next.encode() }
+    val history = remember(historyEncoded) { RoutingDraftHistory.decode(historyEncoded) }
+    fun update(next: RoutingDraft) {
+        val nextEncoded = next.encode()
+        if (nextEncoded != encoded) {
+            historyEncoded = RoutingDraftHistory.decode(historyEncoded).push(encoded).encode()
+            encoded = nextEncoded
+        }
+    }
+    fun undoStep() {
+        RoutingDraftHistory.decode(historyEncoded).undo(encoded)?.let { (prev, nextHistory) ->
+            encoded = prev; historyEncoded = nextHistory.encode()
+        }
+    }
+    fun redoStep() {
+        RoutingDraftHistory.decode(historyEncoded).redo(encoded)?.let { (next, nextHistory) ->
+            encoded = next; historyEncoded = nextHistory.encode()
+        }
+    }
     // What Save compares with: the profile as it opened, moved along by each switch that saved itself.
-    var baselineText by rememberDraft(activity, "routing-base-$id") { RoutingDraft.open(original).compose().toString() }
+    var baselineText by rememberDraft(activity, "routing-base-$id") { RoutingDraft.open(original, originalPolicy).compose().toString() }
+    var baselinePolicyText by rememberDraft(activity, "routing-base-policy-$id") { RoutingDraft.open(original, originalPolicy).composePolicy()?.toString().orEmpty() }
     var section by rememberDraft(activity, "routing-section-$id") { if (initialSection == "dns") "dns" else "rules" }
     val composed = remember(encoded) { draft.compose() }
     val composedText = remember(composed) { composed.toString() }
+    val composedPolicy = remember(encoded) { draft.composePolicy() }
+    val composedPolicyText = remember(composedPolicy) { composedPolicy?.toString().orEmpty() }
     val baseline = remember(baselineText) { JSONObject(baselineText) }
-    val changes = remember(composedText, baselineText) { RoutingChanges.describe(baseline, composed) }
+    val baselinePolicy = remember(baselinePolicyText) { baselinePolicyText.takeIf(String::isNotEmpty)?.let(::JSONObject) }
+    val changes = remember(composedText, baselineText, composedPolicyText, baselinePolicyText, catalog) {
+        RoutingChanges.describe(baseline, composed, baselinePolicy, composedPolicy) { policyDestinationLabel(it, catalog) }
+    }
     // What Save would write, whether or not the change list names it.
-    val dirty = changes.isNotEmpty() || !RoutingChanges.same(composed, baseline)
+    val dirty = changes.isNotEmpty() || !RoutingChanges.same(composed, baseline) || !RoutingChanges.same(composedPolicy, baselinePolicy)
 
     // The full geofiles of the profile; a list file whose link is edited here is not downloaded yet.
     val revision = record?.let { it.string("assetRevision") + "/" + it.string("originalAssetRevision") }
@@ -285,10 +323,22 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
             }
             section = "dns"; return
         }
+        if (current.hasUnavailableTargets) {
+            error = tr(R.string.policy_repair_unavailable_before_save)
+            section = "rules"; return
+        }
         val text = try { current.compose(strict = true).toString() }
             catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
+        val policy = try { current.composePolicy(strict = true) }
+            catch (failure: AppFailure) { error = errorMessage(failure.code); section = "rules"; return }
         error = null
-        activity.saveReviewed("saveRouting", obj("id" to id, "text" to text))
+        val args = obj("id" to id, "text" to text).apply {
+            if (policy != null) {
+                put("policy", policy)
+                if (catalog.isV2) put("expectedRevision", catalog.revision)
+            }
+        }
+        activity.saveReviewed("saveRouting", args)
     }
     val latestSave by rememberUpdatedState(::save)
     DisposableEffect(activity.interaction) {
@@ -306,17 +356,54 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     var chip by rememberSaveable { mutableStateOf<List<String>?>(null) }
     var asText by rememberSaveable { mutableStateOf<String?>(null) }
     var showChanges by rememberSaveable { mutableStateOf(false) }
+    var customRuleEditId by rememberSaveable { mutableStateOf<String?>(null) } // "" for new custom rule, else existing rule ID
+    var pickingManagedTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickingCustomTargetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickingChipTarget by rememberSaveable { mutableStateOf<List<String>?>(null) } // [actionName, rule]
+    var advancedSurfaced by rememberSaveable { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().testTag("routing-editor")) {
         Segments(listOf("rules" to tr(R.string.rules), "dns" to tr(R.string.dns_label), "advanced" to tr(R.string.advanced)), section, true, "routing-editor-section",
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) { section = it }
+        if (history.canUndo || history.canRedo) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalAlignment = Alignment.CenterVertically) {
+                TextButton(::undoStep, Modifier.testTag("routing-undo-step"), enabled = !busy && history.canUndo) {
+                    RouteIcon("reset", null, iconSize = 16.dp); Spacer(Modifier.width(4.dp)); Text(tr(R.string.undo_change))
+                }
+                TextButton(::redoStep, Modifier.testTag("routing-redo-step"), enabled = !busy && history.canRedo) {
+                    Text(tr(R.string.policy_redo))
+                }
+            }
+        }
         error?.let { Text(it, Modifier.padding(horizontal = 20.dp, vertical = 4.dp).testTag("routing-editor-error"), color = MaterialTheme.colorScheme.error) }
         Box(Modifier.weight(1f)) {
             when (section) {
-                "rules" -> RulesTab(draft, overview, labels, unreadable, composedText, draftFiles, busy, ::nameOf, ::update, { flip(listOf("GlobalProxy"), it) },
-                    { adding = it.name }, { action, rule -> chip = listOf(action.name, rule) }, { asText = it.name })
+                "rules" -> RulesTab(
+                    catalog = catalog,
+                    draft = draft,
+                    overview = overview,
+                    labels = labels,
+                    unreadable = unreadable,
+                    profileText = composedText,
+                    files = draftFiles,
+                    busy = busy,
+                    showGroupsCard = catalog.policyGroups.isNotEmpty() || draft.usesAdvancedTargets || advancedSurfaced,
+                    nameOf = ::nameOf,
+                    update = ::update,
+                    fallback = { flip(listOf("GlobalProxy"), it) },
+                    add = { adding = it.name },
+                    open = { action, rule -> chip = listOf(action.name, rule) },
+                    asText = { asText = it.name },
+                    addCustomRule = { advancedSurfaced = true; customRuleEditId = "" },
+                    editCustomRule = { advancedSurfaced = true; customRuleEditId = it },
+                    pickCustomTarget = { advancedSurfaced = true; pickingCustomTargetId = it },
+                    pickManagedTarget = { advancedSurfaced = true; pickingManagedTargetId = it },
+                    openGroups = { navigate("policyGroups", "") },
+                )
                 "dns" -> DnsTab(draft, overview, labels, busy, ::update) { keys, next -> flip(keys, next) }
-                else -> AdvancedTab(draft, busy, ::update) { keys, next -> flip(keys, next) }
+                else -> AdvancedTab(catalog, draft, busy, ::update, { keys, next -> flip(keys, next) }) { sid ->
+                    advancedSurfaced = true; pickingManagedTargetId = sid
+                }
             }
         }
         if (dirty) Surface({ showChanges = true }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("routing-changes-bar"),
@@ -332,7 +419,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     adding?.let { name ->
         val action = PathAction.valueOf(name)
         ModalBottomSheet({ adding = null }, Modifier.testTag("routing-add-sheet")) {
-            AddSheet(action, draft, draftFiles, { adding = null }) { encoded = it(RoutingDraft.decode(encoded)).encode() }
+            AddSheet(action, draft, draftFiles, { adding = null }) { editFn -> update(editFn(RoutingDraft.decode(encoded))) }
         }
     }
     chip?.let { (name, rule) ->
@@ -343,8 +430,73 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
             ChipSheet(action, rule, RoutingExplain.editorView(rule, draft.sites(action), labels), overview?.overlaps?.get(action to rule), draftFiles, busy, ::nameOf,
                 { to -> update(RoutingDraft.decode(encoded).move(action, to, rule)); chip = listOf(to.name, rule) },
                 { next -> update(RoutingDraft.decode(encoded).replace(action, rule, next)); chip = null },
-                { update(RoutingDraft.decode(encoded).remove(action, rule)); chip = null })
+                { update(RoutingDraft.decode(encoded).remove(action, rule)); chip = null },
+                { chip = null; advancedSurfaced = true; pickingChipTarget = listOf(action.name, rule) })
         }
+    }
+    pickingChipTarget?.let { (actionName, rule) ->
+        val from = PathAction.valueOf(actionName)
+        val isNetwork = rule !in draft.sites(from) && rule in draft.list(RoutingDraft.key(from, true))
+        PolicyDestinationPickerSheet(
+            catalog = catalog,
+            title = tr(R.string.policy_choose_destination),
+            current = PolicyDestination.fromAction(from),
+            busy = busy,
+            onDismiss = { pickingChipTarget = null },
+            onPick = { target ->
+                pickingChipTarget = null
+                try { update(RoutingDraft.decode(encoded).moveChipToTarget(from, rule, isNetwork, target)); error = null }
+                catch (failure: AppFailure) { error = errorMessage(failure.code) }
+            },
+            onManageGroups = { navigate("policyGroups", "") },
+        )
+    }
+    pickingManagedTargetId?.let { sid ->
+        PolicyDestinationPickerSheet(
+            catalog = catalog,
+            title = tr(R.string.policy_choose_destination),
+            current = draft.managedTarget(sid),
+            busy = busy,
+            onDismiss = { pickingManagedTargetId = null },
+            onPick = { target ->
+                pickingManagedTargetId = null
+                try { update(RoutingDraft.decode(encoded).setManagedTarget(sid, target)); error = null }
+                catch (failure: AppFailure) { error = errorMessage(failure.code) }
+            },
+            onManageGroups = { navigate("policyGroups", "") },
+        )
+    }
+    pickingCustomTargetId?.let { rid ->
+        val currentTarget = draft.policyRules().firstOrNull { it.string("kind") == "custom" && it.string("id") == rid }
+            ?.optJSONObject("target")?.let(PolicyDestination::fromJson)
+        PolicyDestinationPickerSheet(
+            catalog = catalog,
+            title = tr(R.string.policy_choose_destination),
+            current = currentTarget,
+            busy = busy,
+            onDismiss = { pickingCustomTargetId = null },
+            onPick = { target ->
+                pickingCustomTargetId = null
+                try { update(RoutingDraft.decode(encoded).setCustomRuleTarget(rid, target)); error = null }
+                catch (failure: AppFailure) { error = errorMessage(failure.code) }
+            },
+            onManageGroups = { navigate("policyGroups", "") },
+        )
+    }
+    customRuleEditId?.let { rid ->
+        val existingRule = if (rid.isEmpty()) null else draft.policyRules().firstOrNull { it.string("kind") == "custom" && it.string("id") == rid }
+        CustomRuleSheet(
+            catalog = catalog,
+            existingRule = existingRule,
+            busy = busy,
+            onDismiss = { customRuleEditId = null },
+            onManageGroups = { customRuleEditId = null; navigate("policyGroups", "") },
+            onSave = { domains, ips, target ->
+                val next = if (rid.isEmpty()) RoutingDraft.decode(encoded).addCustomRule(domains, ips, target)
+                else RoutingDraft.decode(encoded).updateCustomRule(rid, domains, ips, target)
+                update(next); error = null; customRuleEditId = null
+            },
+        )
     }
     asText?.let { name ->
         val action = PathAction.valueOf(name)
@@ -368,11 +520,11 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("routing-change:$index"), verticalAlignment = Alignment.CenterVertically) {
                     Text("${change.sign} ${changeText(change, ::nameOf)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,
                         color = when (change.sign) { '+' -> MaterialTheme.colorScheme.primary; '−' -> MaterialTheme.colorScheme.error; else -> MaterialTheme.colorScheme.onSurface })
-                    TextButton({ update(RoutingDraft.load(change.revert(), RoutingDraft.decode(encoded))) }, Modifier.testTag("routing-undo:$index")) { Text(tr(R.string.undo_change)) }
+                    TextButton({ update(change.revertDraft(RoutingDraft.decode(encoded))) }, Modifier.testTag("routing-undo:$index")) { Text(tr(R.string.undo_change)) }
                 }
             }
             Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
-                OutlinedButton({ update(RoutingDraft.load(baseline, RoutingDraft.decode(encoded))); showChanges = false }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
+                OutlinedButton({ update(RoutingDraft.load(baseline, RoutingDraft.decode(encoded), baselinePolicy)); showChanges = false }, Modifier.testTag("routing-changes-discard")) { Text(tr(R.string.discard_all)) }
                 Button({ showChanges = false; save() }, enabled = !busy, modifier = Modifier.testTag("routing-changes-save"), colors = accentButtonColors()) { Text(tr(R.string.save)) }
             }
         }
@@ -430,66 +582,215 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     }
 }
 
-/** The Rules tab: a check of a site, the groups in the order they are checked, the downloaded lists and what no rule takes. */
-@Composable private fun RulesTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, unreadable: Boolean, profileText: String, files: JSONObject,
-    busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, add: (PathAction) -> Unit,
-    open: (PathAction, String) -> Unit, asText: (PathAction) -> Unit) {
+/** The Rules tab: a check of a site, ordered built-in/custom/managed rules, server groups entry point, and fallback. */
+@Composable private fun RulesTab(
+    catalog: Catalog,
+    draft: RoutingDraft,
+    overview: PathOverview?,
+    labels: Map<Pair<String, String>, PathRule>,
+    unreadable: Boolean,
+    profileText: String,
+    files: JSONObject,
+    busy: Boolean,
+    showGroupsCard: Boolean,
+    nameOf: (String) -> String,
+    update: (RoutingDraft) -> Unit,
+    fallback: (RoutingDraft) -> Unit,
+    add: (PathAction) -> Unit,
+    open: (PathAction, String) -> Unit,
+    asText: (PathAction) -> Unit,
+    addCustomRule: () -> Unit,
+    editCustomRule: (String) -> Unit,
+    pickCustomTarget: (String) -> Unit,
+    pickManagedTarget: (String) -> Unit,
+    openGroups: () -> Unit,
+) {
     var showAll by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val order = draft.order
+    val sourcesById = remember(draft) { draft.sources.associateBy { it.string("id") } }
+    val policyRules = remember(draft) { if (draft.hasPolicy) draft.policyRules() else emptyList() }
+
+    @Composable fun BuiltinGroupCard(action: PathAction, canUp: Boolean, canDown: Boolean, onUp: () -> Unit, onDown: () -> Unit) {
+        val rules = draft.rules(action)
+        val sites = draft.sites(action)
+        val (named, singles) = rules.partition { RoutingExplain.editorView(it, sites, labels)?.listKind != null }
+        val collapse = singles.size > SHOWN_SINGLES && action.name !in showAll
+        var menu by remember { mutableStateOf(false) }
+        Column(Modifier.fillMaxWidth().testTag("routing-editor-group:${action.name.lowercase()}").clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Outcome(action)
+                Text(if (rules.isEmpty()) tr(R.string.routing_no_rules) else trPlural(R.plurals.profile_rule_count, rules.size, rules.size), Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Box {
+                    IconButton({ menu = true }, Modifier.testTag("routing-editor-menu:${action.name.lowercase()}"), enabled = !busy, colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, actionName(action))) }
+                    AppMenu(menu, { menu = false }) {
+                        DropdownMenuItem({ Text(tr(R.string.move_group_up)) }, { menu = false; onUp() }, enabled = canUp)
+                        DropdownMenuItem({ Text(tr(R.string.move_group_down)) }, { menu = false; onDown() }, enabled = canDown)
+                        DropdownMenuItem({ Text(tr(R.string.edit_as_text)) }, { menu = false; asText(action) })
+                        if (action == PathAction.Direct) DropdownMenuItem({ Column {
+                            Text(tr(R.string.russian_sites_direct))
+                            Text(tr(R.string.russian_sites_preset_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } }, { menu = false; update(draft.addRussianSites()) })
+                    }
+                }
+            }
+            if (rules.isNotEmpty()) FlowRow(Modifier.padding(end = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                (named + if (collapse) singles.take(SHOWN_SINGLES) else singles).forEach { rule ->
+                    val view = RoutingExplain.editorView(rule, sites, labels)
+                    val plain = view?.plain == true
+                    RuleChip(view?.let(::ruleLabelText) ?: rule, if (plain) tr(R.string.routing_contains) else view?.let(::ruleSize), overview?.overlaps?.get(action to rule),
+                        plain, "routing-editor-chip:${action.name.lowercase()}:$rule") { open(action, rule) }
+                }
+                if (collapse) RuleChip(trPlural(R.plurals.routing_more_rules, singles.size - SHOWN_SINGLES, singles.size - SHOWN_SINGLES), null, null, false,
+                    "routing-editor-more:${action.name.lowercase()}") { showAll = showAll + action.name }
+            }
+            TextButton({ add(action) }, Modifier.testTag("routing-editor-add:${action.name.lowercase()}"), enabled = !busy) {
+                RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_rule))
+            }
+        }
+    }
+
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item(key = "check") { RuleCheck(profileText, files, unreadable, draft.proxyFallback, overview?.dns, nameOf) }
         item(key = "hint") { Subtle(tr(R.string.routing_lanes_hint)) }
-        items(order, key = { "group:${it.name}" }) { action ->
-            val rules = draft.rules(action)
-            val sites = draft.sites(action)
-            val (named, singles) = rules.partition { RoutingExplain.editorView(it, sites, labels)?.listKind != null }
-            val collapse = singles.size > SHOWN_SINGLES && action.name !in showAll
-            var menu by remember { mutableStateOf(false) }
-            Column(Modifier.fillMaxWidth().testTag("routing-editor-group:${action.name.lowercase()}").clip(RoundedCornerShape(16.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Outcome(action)
-                    Text(if (rules.isEmpty()) tr(R.string.routing_no_rules) else trPlural(R.plurals.profile_rule_count, rules.size, rules.size), Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Box {
-                        IconButton({ menu = true }, Modifier.testTag("routing-editor-menu:${action.name.lowercase()}"), enabled = !busy, colors = actionIconColors()) { RouteIcon("more", tr(R.string.actions_for, actionName(action))) }
-                        AppMenu(menu, { menu = false }) {
-                            DropdownMenuItem({ Text(tr(R.string.move_group_up)) }, { menu = false; update(draft.shift(action, -1)) }, enabled = order.first() != action)
-                            DropdownMenuItem({ Text(tr(R.string.move_group_down)) }, { menu = false; update(draft.shift(action, 1)) }, enabled = order.last() != action)
-                            DropdownMenuItem({ Text(tr(R.string.edit_as_text)) }, { menu = false; asText(action) })
-                            if (action == PathAction.Direct) DropdownMenuItem({ Column {
-                                Text(tr(R.string.russian_sites_direct))
-                                Text(tr(R.string.russian_sites_preset_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            } }, { menu = false; update(draft.addRussianSites()) })
+        if (draft.hasUnavailableTargets) item(key = "unavailable-warn") {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Palette.dangerBackground.current).padding(12.dp).testTag("routing-editor-unavailable-banner"),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(tr(R.string.policy_traffic_is_blocked), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = Palette.danger.current)
+                Text(tr(R.string.policy_repair_unavailable_before_save), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+            }
+        }
+
+        if (!draft.hasPolicy) {
+            items(order, key = { "group:${it.name}" }) { action ->
+                BuiltinGroupCard(action, order.first() != action, order.last() != action, { update(draft.shift(action, -1)) }, { update(draft.shift(action, 1)) })
+            }
+            val managed = draft.sources.filter { it.string("destination") != "dns" }
+            if (managed.isNotEmpty()) item(key = "managed") {
+                EditorSection(tr(R.string.routing_managed_section), tag = "routing-editor-managed") {
+                    managed.forEach { source ->
+                        val sid = source.string("id")
+                        val url = source.string("url").trim()
+                        val target = draft.managedTarget(sid)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PolicyTargetTag(target, catalog, compact = true, modifier = Modifier.minimumInteractiveComponentSize().clickable(enabled = !busy, role = Role.Button) { pickManagedTarget(sid) }.testTag("routing-managed-target:$sid"))
+                            Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            TextButton({ pickManagedTarget(sid) }, enabled = !busy, modifier = Modifier.testTag("routing-managed-pick:$sid")) { Text(tr(R.string.policy_change_destination)) }
                         }
                     }
                 }
-                if (rules.isNotEmpty()) FlowRow(Modifier.padding(end = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    (named + if (collapse) singles.take(SHOWN_SINGLES) else singles).forEach { rule ->
-                        val view = RoutingExplain.editorView(rule, sites, labels)
-                        val plain = view?.plain == true
-                        RuleChip(view?.let(::ruleLabelText) ?: rule, if (plain) tr(R.string.routing_contains) else view?.let(::ruleSize), overview?.overlaps?.get(action to rule),
-                            plain, "routing-editor-chip:${action.name.lowercase()}:$rule") { open(action, rule) }
-                    }
-                    if (collapse) RuleChip(trPlural(R.plurals.routing_more_rules, singles.size - SHOWN_SINGLES, singles.size - SHOWN_SINGLES), null, null, false,
-                        "routing-editor-more:${action.name.lowercase()}") { showAll = showAll + action.name }
+            }
+        } else {
+            items(policyRules.indices.toList(), key = { idx ->
+                val r = policyRules[idx]
+                when (r.string("kind")) {
+                    "builtin" -> "group:${r.string("action")}"
+                    "custom" -> "custom:${r.string("id")}"
+                    "managed" -> "managed:${r.string("sourceId")}"
+                    else -> "rule:$idx"
                 }
-                TextButton({ add(action) }, Modifier.testTag("routing-editor-add:${action.name.lowercase()}"), enabled = !busy) {
-                    RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_rule))
+            }) { index ->
+                val rule = policyRules[index]
+                val canUp = !busy && index > 0
+                val canDown = !busy && index < policyRules.lastIndex
+                when (rule.string("kind")) {
+                    "builtin" -> {
+                        val action = PathAction.of(rule.string("action")) ?: return@items
+                        BuiltinGroupCard(action, canUp, canDown, { update(draft.shiftPolicyRule(index, -1)) }, { update(draft.shiftPolicyRule(index, 1)) })
+                    }
+                    "custom" -> {
+                        val rid = rule.string("id")
+                        val target = PolicyDestination.fromJson(rule.optJSONObject("target")) ?: PolicyDestination.Block
+                        val matchers = rule.strings("domains") + rule.strings("ips")
+                        var menu by remember { mutableStateOf(false) }
+                        Column(Modifier.fillMaxWidth().testTag("routing-editor-custom:$rid").clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PolicyTargetTag(target, catalog, modifier = Modifier.minimumInteractiveComponentSize().clickable(enabled = !busy, role = Role.Button) { pickCustomTarget(rid) }.testTag("routing-custom-target:$rid"))
+                                Text(trPlural(R.plurals.profile_rule_count, matchers.size, matchers.size), Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Box {
+                                    IconButton({ menu = true }, Modifier.testTag("routing-custom-menu:$rid"), enabled = !busy, colors = actionIconColors()) {
+                                        RouteIcon("more", tr(R.string.actions_for, policyDestinationLabel(target, catalog)))
+                                    }
+                                    AppMenu(menu, { menu = false }) {
+                                        DropdownMenuItem({ Text(tr(R.string.move_group_up)) }, { menu = false; update(draft.shiftPolicyRule(index, -1)) }, enabled = canUp)
+                                        DropdownMenuItem({ Text(tr(R.string.move_group_down)) }, { menu = false; update(draft.shiftPolicyRule(index, 1)) }, enabled = canDown)
+                                        DropdownMenuItem({ Text(tr(R.string.policy_change_destination)) }, { menu = false; pickCustomTarget(rid) })
+                                        DropdownMenuItem({ Text(tr(R.string.policy_edit_rule)) }, { menu = false; editCustomRule(rid) })
+                                        DropdownMenuItem({ Text(tr(R.string.remove), color = MaterialTheme.colorScheme.error) }, { menu = false; update(draft.removeCustomRule(rid)) })
+                                    }
+                                }
+                            }
+                            FlowRow(Modifier.padding(end = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                matchers.forEach { m ->
+                                    RuleChip(m, null, null, false, "routing-custom-chip:$rid:$m") { editCustomRule(rid) }
+                                }
+                            }
+                            if (target is PolicyDestination.Unavailable) {
+                                Row(Modifier.fillMaxWidth().padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(policyUnavailableReasonText(target.reason), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+                                    TextButton({ pickCustomTarget(rid) }, Modifier.testTag("routing-custom-replace:$rid"), enabled = !busy) { Text(tr(R.string.policy_choose_replacement)) }
+                                }
+                            }
+                        }
+                    }
+                    "managed" -> {
+                        val sid = rule.string("sourceId")
+                        val src = sourcesById[sid]
+                        val url = src?.string("url").orEmpty().trim()
+                        val target = PolicyDestination.fromJson(rule.optJSONObject("target")) ?: PolicyDestination.Block
+                        Column(Modifier.fillMaxWidth().testTag("routing-editor-managed-rule:$sid").clip(RoundedCornerShape(16.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainer).padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PolicyTargetTag(target, catalog, compact = true, modifier = Modifier.minimumInteractiveComponentSize().clickable(enabled = !busy, role = Role.Button) { pickManagedTarget(sid) }.testTag("routing-managed-target:$sid"))
+                                Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                IconButton({ update(draft.shiftPolicyRule(index, -1)) }, Modifier.testTag("routing-managed-up:$sid"), enabled = canUp, colors = actionIconColors()) {
+                                    RouteIcon("collapse", tr(R.string.move_group_up), iconSize = 18.dp)
+                                }
+                                IconButton({ update(draft.shiftPolicyRule(index, 1)) }, Modifier.testTag("routing-managed-down:$sid"), enabled = canDown, colors = actionIconColors()) {
+                                    RouteIcon("expand", tr(R.string.move_group_down), iconSize = 18.dp)
+                                }
+                            }
+                            if (target is PolicyDestination.Unavailable) {
+                                Row(Modifier.fillMaxWidth().padding(end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(policyUnavailableReasonText(target.reason), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = Palette.danger.current)
+                                    TextButton({ pickManagedTarget(sid) }, Modifier.testTag("routing-managed-replace:$sid"), enabled = !busy) { Text(tr(R.string.policy_choose_replacement)) }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        // Runs of downloaded lists that go the same way, after every rule above; they are edited on the Advanced tab.
-        val managed = draft.sources.mapNotNull { source -> PathAction.of(source.string("destination"))?.let { it to source.string("url").trim() } }
-        if (managed.isNotEmpty()) item(key = "managed") {
-            EditorSection(tr(R.string.routing_managed_section), tag = "routing-editor-managed") {
-                managed.forEach { (action, url) ->
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Outcome(action, compact = true)
-                        Text(if (url.isEmpty()) tr(R.string.routing_downloaded_list) else listName(url), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
+
+        item(key = "add-custom") {
+            OutlinedButton(addCustomRule, Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("routing-editor-add-custom"), enabled = !busy) {
+                RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(8.dp)); Text(tr(R.string.policy_add_destination_rule))
             }
+        }
+        if (showGroupsCard) item(key = "server-groups") {
+            val groupCount = catalog.policyGroups.size
+            val blockedCount = catalog.policyGroups.count { g ->
+                g.objects("members").isEmpty() || g.string("blockedReason").isNotEmpty() || (g.string("strategy") == "select" && g.string("selectedMemberId").isEmpty())
+            }
+            SettingsTile(
+                title = tr(R.string.policy_server_groups),
+                summary = if (groupCount == 0) tr(R.string.policy_no_groups_yet)
+                else listOfNotNull(
+                    trPlural(R.plurals.policy_group_count, groupCount, groupCount),
+                    if (blockedCount > 0) tr(R.string.policy_no_available_servers) else null,
+                ).joinToString(" · "),
+                icon = "routing",
+                enabled = !busy,
+                modifier = Modifier.clip(RoundedCornerShape(16.dp)).testTag("routing-editor-server-groups"),
+                trailing = { RouteIcon("forward", color = MaterialTheme.colorScheme.onSurfaceVariant, iconSize = 18.dp) },
+                onClick = openGroups,
+            )
         }
         item(key = "fallback") {
             Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 14.dp).testTag("routing-fallback")) {
@@ -500,6 +801,94 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     }
 }
 private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
+
+/** Sheet for adding or editing a custom policy rule with a typed destination and validated domain/IP matchers. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun CustomRuleSheet(
+    catalog: Catalog,
+    existingRule: JSONObject?,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onManageGroups: () -> Unit,
+    onSave: (domains: List<String>, ips: List<String>, target: PolicyDestination) -> Unit,
+) {
+    val initialTarget = remember(existingRule) {
+        existingRule?.optJSONObject("target")?.let(PolicyDestination::fromJson)?.takeIf { it.isUserSelectable }
+    }
+    var targetJson by rememberSaveable(existingRule?.string("id")) { mutableStateOf(initialTarget?.toJson()?.toString().orEmpty()) }
+    var domainsText by rememberSaveable(existingRule?.string("id")) { mutableStateOf(existingRule?.strings("domains")?.joinToString("\n").orEmpty()) }
+    var ipsText by rememberSaveable(existingRule?.string("id")) { mutableStateOf(existingRule?.strings("ips")?.joinToString("\n").orEmpty()) }
+    var error by rememberSaveable { mutableStateOf<String?>(null) }
+    var pickingDestination by rememberSaveable { mutableStateOf(false) }
+
+    val target = remember(targetJson) { targetJson.takeIf(String::isNotEmpty)?.let { runCatching { PolicyDestination.fromJson(JSONObject(it)) }.getOrNull() } }
+
+    if (pickingDestination) {
+        PolicyDestinationPickerSheet(
+            catalog = catalog,
+            title = tr(R.string.policy_choose_destination),
+            current = target,
+            busy = busy,
+            onDismiss = { pickingDestination = false },
+            onPick = { picked -> targetJson = picked.toJson().toString(); pickingDestination = false; error = null },
+            onManageGroups = { pickingDestination = false; onManageGroups() },
+        )
+        return
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, modifier = Modifier.testTag("routing-custom-rule-sheet"),
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (existingRule == null) tr(R.string.policy_add_destination_rule) else tr(R.string.policy_edit_rule),
+                    Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                IconButton(onDismiss, colors = actionIconColors()) { RouteIcon("close", tr(R.string.close), iconSize = 20.dp) }
+            }
+            SettingsTile(
+                title = tr(R.string.policy_destination),
+                summary = target?.let { policyDestinationLabel(it, catalog) } ?: tr(R.string.policy_choose_destination),
+                icon = "routing",
+                enabled = !busy,
+                modifier = Modifier.clip(RoundedCornerShape(14.dp)).testTag("routing-custom-rule-dest"),
+                trailing = { RouteIcon("unfold", color = MaterialTheme.colorScheme.primary, iconSize = 18.dp) },
+            ) { pickingDestination = true }
+            OutlinedTextField(
+                domainsText, { domainsText = it; error = null },
+                Modifier.fillMaxWidth().testTag("routing-custom-rule-domains"),
+                label = { Text(tr(R.string.domains)) },
+                supportingText = { Text(tr(R.string.domain_rules_hint)) },
+                minLines = 2, maxLines = 6,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+            )
+            OutlinedTextField(
+                ipsText, { ipsText = it; error = null },
+                Modifier.fillMaxWidth().testTag("routing-custom-rule-ips"),
+                label = { Text(tr(R.string.ip_addresses_and_networks)) },
+                supportingText = { Text(tr(R.string.ip_rules_hint)) },
+                minLines = 2, maxLines = 6,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+            )
+            error?.let { Text(it, Modifier.testTag("routing-custom-rule-error"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
+                TextButton(onDismiss) { Text(tr(R.string.cancel)) }
+                Button({
+                    val chosen = target
+                    if (chosen == null || !chosen.isUserSelectable) { error = tr(R.string.policy_choose_destination); return@Button }
+                    val domains = RoutingDraft.lines(domainsText)
+                    val ips = RoutingDraft.lines(ipsText)
+                    if (domains.isEmpty() && ips.isEmpty()) { error = tr(R.string.policy_enter_rule_matcher); return@Button }
+                    val badDomain = domains.firstOrNull { !PolicyRouting.validMatcher(it, false) }
+                    if (badDomain != null) { error = tr(R.string.rule_invalid_address, badDomain); return@Button }
+                    val badIp = ips.firstOrNull { !PolicyRouting.validMatcher(it, true) }
+                    if (badIp != null) { error = tr(R.string.rule_invalid_address, badIp); return@Button }
+                    try { onSave(domains, ips, chosen) }
+                    catch (failure: AppFailure) { error = errorMessage(failure.code) }
+                }, Modifier.testTag("routing-custom-rule-save"), enabled = !busy, colors = accentButtonColors()) { Text(tr(R.string.save)) }
+            }
+        }
+    }
+}
 
 /** Checks where a site or an address goes under the rules as edited. */
 @Composable private fun RuleCheck(profileText: String, files: JSONObject, unreadable: Boolean, proxyFallback: Boolean, dns: PathDns?, nameOf: (String) -> String) {
@@ -553,7 +942,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
 
 /** What a chip's rule is, and where it can go. */
 @Composable private fun ChipSheet(action: PathAction, rule: String, view: PathRule?, overlap: PathOverlap?, files: JSONObject, busy: Boolean, nameOf: (String) -> String,
-    move: (PathAction) -> Unit, replace: (String) -> Unit, remove: () -> Unit) {
+    move: (PathAction) -> Unit, replace: (String) -> Unit, remove: () -> Unit, moveAdvanced: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val entries by produceState<PathEntries?>(null, rule, files.toString()) {
         value = if (view?.listKind == null) null else withContext(Dispatchers.IO) {
@@ -580,6 +969,9 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
         }
         overlap?.let { OverlapBox(it, nameOf) }
         Segments(PathAction.entries.map { it to actionName(it) }, action, !busy, "routing-chip-move", Modifier.fillMaxWidth(), pick = move)
+        OutlinedButton(moveAdvanced, Modifier.fillMaxWidth().testTag("routing-chip-move-advanced"), enabled = !busy) {
+            RouteIcon("routing", iconSize = 18.dp); Spacer(Modifier.width(8.dp)); Text(tr(R.string.policy_send_to_server_or_group))
+        }
         TextButton(remove, Modifier.testTag("routing-chip-remove"), enabled = !busy, colors = ButtonDefaults.textButtonColors(contentColor = scheme.error)) { Text(tr(R.string.remove)) }
     }
 }
@@ -871,7 +1263,14 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
 }
 
 /** The Advanced tab: the name, when network lists see a site's address, the list files, and the downloaded lists. */
-@Composable private fun AdvancedTab(draft: RoutingDraft, busy: Boolean, update: (RoutingDraft) -> Unit, flip: (List<String>, RoutingDraft) -> Unit) {
+@Composable private fun AdvancedTab(
+    catalog: Catalog,
+    draft: RoutingDraft,
+    busy: Boolean,
+    update: (RoutingDraft) -> Unit,
+    flip: (List<String>, RoutingDraft) -> Unit,
+    pickManagedTarget: (String) -> Unit,
+) {
     val scheme = MaterialTheme.colorScheme
     // The core resolves a name when no rule matches it unless told otherwise.
     val strategy = draft.string("DomainStrategy").takeIf { it == "AsIs" || it == "IPOnDemand" } ?: "IPIfNonMatch"
@@ -908,7 +1307,10 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 key(source.string("id")) {
                     fun change(key: String, value: String) = update(draft.sources(sources.mapIndexed { at, item -> if (at == index) item.copy().put(key, value) else item }))
                     if (index > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                    val sid = source.string("id")
                     val url = source.string("url").trim()
+                    val isDns = source.string("destination") == "dns"
+                    val managedTarget = if (isDns) null else draft.managedTarget(sid)
                     val canUp = !busy && index > 0
                     val canDown = !busy && index < sources.lastIndex
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -925,8 +1327,21 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                         }
                     }
                     EditorField(tr(R.string.list_url), source.string("url"), "routing-source-url:$index") { change("url", it) }
-                    ChoiceField(tr(R.string.sites_go_to), source.string("destination"), listOf("block", "direct", "proxy", "dns"),
-                        listOf(tr(R.string.block), tr(R.string.direct), tr(R.string.proxy), tr(R.string.direct_dns)), enabled = !busy) { change("destination", it) }
+                    if (managedTarget != null && managedTarget.isLocalBinding) {
+                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(tr(R.string.sites_go_to), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                            PolicyTargetTag(managedTarget, catalog, compact = true)
+                            TextButton({ pickManagedTarget(sid) }, enabled = !busy, modifier = Modifier.testTag("routing-source-policy-target:$index")) { Text(tr(R.string.policy_change_destination)) }
+                        }
+                    } else {
+                        ChoiceField(tr(R.string.sites_go_to), source.string("destination"), listOf("block", "direct", "proxy", "dns"),
+                            listOf(tr(R.string.block), tr(R.string.direct), tr(R.string.policy_target_default_proxy), tr(R.string.direct_dns)), enabled = !busy) { change("destination", it) }
+                        if (!isDns) {
+                            TextButton({ pickManagedTarget(sid) }, enabled = !busy, modifier = Modifier.testTag("routing-source-policy-target:$index")) {
+                                RouteIcon("routing", iconSize = 16.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.policy_send_to_server_or_group))
+                            }
+                        }
+                    }
                     ChoiceField(tr(R.string.match), source.string("matchMode"), listOf("exact", "subdomains"), listOf(tr(R.string.exact_domains), tr(R.string.include_subdomains)), enabled = !busy) {
                         change("matchMode", it)
                     }

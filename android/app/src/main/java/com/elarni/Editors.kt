@@ -234,7 +234,7 @@ internal fun settingUnitSummary(
         Button(save, enabled = !busy, colors = accentButtonColors()) { Text(label) }
     }
 }
-@Composable private fun SaveBar(busy: Boolean, cancel: () -> Unit, save: () -> Unit) {
+@Composable internal fun SaveBar(busy: Boolean, cancel: () -> Unit, save: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth()) {
             HorizontalDivider()
@@ -1115,6 +1115,7 @@ internal fun prettyJson(value: JSONObject): String =
 /** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
 @Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     val original = record?.mapObject("profile") ?: RoutingDraft.DEFAULTS
+    val hasLocalPolicy = record?.optJSONObject("policy") != null
     val id = record?.string("id") ?: ""
     var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
@@ -1123,6 +1124,15 @@ internal fun prettyJson(value: JSONObject): String =
     SaveOnLeave(activity, dirty) { move -> save(move) }
     Column(Modifier.fillMaxSize()) {
         FormColumn(Modifier.weight(1f), bottomPadding = 24.dp) {
+            if (hasLocalPolicy) {
+                Text(
+                    tr(R.string.policy_json_portable_only_note),
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Palette.infoBackground.current)
+                        .padding(12.dp).testTag("routing-json-policy-note"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.info.current,
+                )
+            }
             OutlinedTextField(raw, { raw = it }, Modifier.fillMaxWidth(), label = { Text(tr(R.string.routing_json)) }, minLines = 12, maxLines = 22,
                 textStyle = LocalTextStyle.current.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace), keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
         }

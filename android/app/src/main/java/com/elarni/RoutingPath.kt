@@ -350,3 +350,205 @@ object RoutingPathCheck {
         return PathFound(app, word, rule, site, siteStep, if (own) 2 else if (rule != null) 3 else siteStep, needsSite && check == null)
     }
 }
+
+/** Typed local routing destination used in drafts, pickers, and shared policy rules (Plan §3.1). */
+sealed interface PolicyDestination {
+    val kind: String
+    /** Users may never construct an [Unavailable] repair state as a new destination choice. */
+    val isUserSelectable: Boolean get() = this !is Unavailable
+    val isLocalBinding: Boolean get() = this is Server || this is Group || this is Unavailable
+    val isAdvanced: Boolean get() = this is Server || this is Group
+    fun toJson(): JSONObject
+
+    data object Block : PolicyDestination {
+        override val kind = "block"
+        override fun toJson() = obj("kind" to "block")
+    }
+
+    data object Direct : PolicyDestination {
+        override val kind = "direct"
+        override fun toJson() = obj("kind" to "direct")
+    }
+
+    data object Proxy : PolicyDestination {
+        override val kind = "proxy"
+        override fun toJson() = obj("kind" to "proxy")
+    }
+
+    data class Server(val subscriptionId: String, val nodeId: String) : PolicyDestination {
+        override val kind = "server"
+        override fun toJson() = obj("kind" to "server", "server" to obj("subscriptionId" to subscriptionId, "nodeId" to nodeId))
+    }
+
+    data class Group(val groupId: String) : PolicyDestination {
+        override val kind = "group"
+        override fun toJson() = obj("kind" to "group", "groupId" to groupId)
+    }
+
+    data class Unavailable(val reason: String) : PolicyDestination {
+        override val kind = "unavailable"
+        override fun toJson() = obj("kind" to "unavailable", "reason" to reason)
+    }
+
+    companion object {
+        fun fromAction(action: PathAction): PolicyDestination = when (action) {
+            PathAction.Block -> Block
+            PathAction.Direct -> Direct
+            PathAction.Proxy -> Proxy
+        }
+
+        fun toAction(target: PolicyDestination): PathAction? = when (target) {
+            Block -> PathAction.Block
+            Direct -> PathAction.Direct
+            Proxy -> PathAction.Proxy
+            else -> null
+        }
+
+        fun fromJson(target: JSONObject?): PolicyDestination? {
+            if (target == null) return null
+            return when (target.string("kind")) {
+                "block" -> Block
+                "direct" -> Direct
+                "proxy" -> Proxy
+                "server" -> target.optJSONObject("server")?.let { s ->
+                    val sid = s.string("subscriptionId"); val nid = s.string("nodeId")
+                    if (sid.isNotEmpty() && nid.isNotEmpty()) Server(sid, nid) else null
+                }
+                "group" -> target.string("groupId").takeIf(String::isNotEmpty)?.let(::Group)
+                "unavailable" -> target.string("reason").takeIf { it in PolicyRouting.VALID_UNAVAILABLE_REASONS }?.let(::Unavailable)
+                else -> null
+            }
+        }
+    }
+}
+
+/** One catalog server entry presented in searchable policy server and group-member pickers. */
+data class PolicyServerCandidate(
+    val subscriptionId: String,
+    val nodeId: String,
+    val name: String,
+    val subscriptionName: String,
+    val endpoint: String,
+    val displayLabel: String,
+    val disambiguation: String?,
+    val eligible: Boolean,
+    val ineligibleReason: String?,
+) {
+    val ref: Pair<String, String> get() = subscriptionId to nodeId
+}
+
+/** Pure helper for disambiguating servers across subscriptions and classifying policy-target eligibility. */
+object PolicyPickerHelper {
+    private val nonClientProtocols = setOf("", "freedom", "blackhole", "dns", "loopback")
+
+    private fun hasGroupCycle(config: JSONObject): Boolean {
+        val groups = config.optJSONArray("elarniGroups") ?: return false
+        val byName = HashMap<String, List<String>>()
+        for (i in 0 until groups.length()) {
+            val g = groups.optJSONObject(i) ?: continue
+            val name = g.string("name")
+            if (name.isNotEmpty()) byName[name] = g.strings("options")
+        }
+        val state = HashMap<String, Int>()
+        fun dfs(node: String): Boolean {
+            when (state[node]) { 1 -> return true; 2 -> return false }
+            state[node] = 1
+            for (next in byName[node].orEmpty()) if (next in byName && dfs(next)) return true
+            state[node] = 2
+            return false
+        }
+        return byName.keys.any(::dfs)
+    }
+
+    /** Mirrors Rust `compiler.rs` / `profile.rs` ambiguity check for standalone policy targets. */
+    internal fun isAmbiguousTarget(config: JSONObject): Boolean {
+        val outbounds = config.objects("outbounds")
+        if (outbounds.isEmpty()) return true
+        val firstProto = outbounds.first().string("protocol")
+        if (firstProto in nonClientProtocols) return true
+        val otherClients = outbounds.drop(1)
+            .filter { it.string("protocol") !in nonClientProtocols }
+            .map { it.string("tag") }.filter(String::isNotEmpty).toSet()
+        val routing = config.mapObject("routing")
+        if (routing.objects("rules").any { it.string("balancerTag").isNotEmpty() || it.string("outboundTag") in otherClients }) return true
+        return false
+    }
+
+    /** Why [node] cannot be chosen as a fixed policy target or group member, or null when eligible. */
+    fun nodeIneligibilityReason(
+        node: JSONObject,
+        hidden: Boolean = false,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+    ): String? {
+        if (hidden) return "hidden"
+        if (node.string("format") != "xrayProfile") return "unsupported"
+        val cfg = node.optJSONObject("config") ?: return "unsupported"
+        if (runCatching { PolicyRouting.validateElarniGroupsGate(cfg, policyGroupImportVersion) }.isFailure) return "unsupported"
+        if (hasGroupCycle(cfg)) return "cycle"
+        if (Catalog.dialsThrough(cfg) || cfg.objects("outbounds").firstOrNull()?.optJSONObject("proxySettings")?.string("tag")?.isNotEmpty() == true) return "chained"
+        if (isAmbiguousTarget(cfg)) return "ambiguous"
+        return null
+    }
+
+    /** Builds catalog server candidates in catalog order with cross-subscription disambiguation labels. */
+    fun serverCandidates(
+        catalog: Catalog,
+        includeHidden: Boolean = true,
+        policyGroupImportVersion: Int = PolicyRouting.RELEASE_GROUP_IMPORT_CAPABILITY,
+    ): List<PolicyServerCandidate> {
+        data class Raw(val subId: String, val subName: String, val node: JSONObject, val hidden: Boolean, val endpoint: String)
+        val raw = mutableListOf<Raw>()
+        catalog.sources.forEach { source ->
+            val sid = source.string("id"); val sname = source.string("name")
+            source.objects("nodes").forEach { raw += Raw(sid, sname, it, false, Catalog.endpoint(it)) }
+            if (includeHidden) source.objects("hiddenNodes").forEach { raw += Raw(sid, sname, it, true, Catalog.endpoint(it)) }
+        }
+        val targets = raw.map { PerAppList.TargetServer("${it.subId}\u0000${it.node.string("id")}", it.node.string("name"), it.subName, it.endpoint) }
+        val details = HashMap<String, String>()
+        val labels = PerAppList.serverLabels(targets, { it }) { name, detail ->
+            "$name ($detail)"
+        }
+        val byName = targets.groupBy { it.name }
+        targets.forEach { item ->
+            val named = byName.getValue(item.name)
+            if (named.size > 1) {
+                val inSub = named.filter { it.subscription == item.subscription }
+                val sameEp = inSub.filter { it.endpoint == item.endpoint }
+                val parts = listOfNotNull(
+                    item.subscription.takeIf(String::isNotEmpty),
+                    item.endpoint.takeIf { inSub.size > 1 && it.isNotEmpty() },
+                    "#${sameEp.indexOfFirst { it.id == item.id } + 1}".takeIf { sameEp.size > 1 },
+                )
+                if (parts.isNotEmpty()) details[item.id] = parts.joinToString(", ")
+            }
+        }
+        return raw.map { item ->
+            val nid = item.node.string("id")
+            val key = "${item.subId}\u0000$nid"
+            val reason = nodeIneligibilityReason(item.node, item.hidden, policyGroupImportVersion)
+            PolicyServerCandidate(
+                subscriptionId = item.subId,
+                nodeId = nid,
+                name = item.node.string("name"),
+                subscriptionName = item.subName,
+                endpoint = item.endpoint,
+                displayLabel = labels[key] ?: item.node.string("name"),
+                disambiguation = details[key],
+                eligible = reason == null,
+                ineligibleReason = reason,
+            )
+        }
+    }
+
+    fun filterCandidates(candidates: List<PolicyServerCandidate>, query: String): List<PolicyServerCandidate> {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) return candidates
+        return candidates.filter {
+            needle in it.name.lowercase() || needle in it.subscriptionName.lowercase() ||
+                needle in it.endpoint.lowercase() || needle in it.displayLabel.lowercase()
+        }
+    }
+
+    fun serverLabel(catalog: Catalog, subscriptionId: String, nodeId: String): String? =
+        serverCandidates(catalog, includeHidden = true).firstOrNull { it.subscriptionId == subscriptionId && it.nodeId == nodeId }?.displayLabel
+}

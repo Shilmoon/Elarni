@@ -427,4 +427,159 @@ class RoutingDraftTest {
         assertTrue(RoutingChanges.describe(before, allUndone).isEmpty())
         assertTrue(RoutingChanges.same(before, allUndone))
     }
+
+    @Test fun legacyV1OpenAndDismissNeverRewritesOrMaterializesPolicy() {
+        val original = JSONObject(profile)
+        val opened = RoutingDraft.open(original)
+        assertFalse(opened.hasPolicy)
+        assertNull(opened.composePolicy())
+        assertFalse("Encoded v1 draft must omit policy", JSONObject(opened.encode()).has("policy"))
+        val restored = RoutingDraft.decode(opened.encode())
+        assertFalse(restored.hasPolicy)
+        assertNull(restored.composePolicy())
+        assertTrue(RoutingChanges.describe(opened.compose(), restored.compose(), null, restored.composePolicy()).isEmpty())
+
+        // Ordinary legacy edits (chip moves, RouteOrder shift, built-in managed destination change) stay v1.
+        val legacyEdited = opened
+            .add(PathAction.Direct, "domain:stay-v1.example", false)
+            .moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, PolicyDestination.Direct)
+            .setManagedTarget("a", PolicyDestination.Proxy)
+            .shift(PathAction.Proxy, -1)
+        assertFalse(legacyEdited.hasPolicy)
+        assertNull(legacyEdited.composePolicy())
+        assertEquals("proxy", legacyEdited.sources.single().string("destination"))
+    }
+
+    @Test fun policyMaterializationCustomRulesManagedTargetsAndRouteOrderSync() {
+        val withDns = JSONObject(profile).put("ManagedSources", JSONArray(listOf(
+            obj("id" to "m-ads", "url" to "https://lists.example/ads.txt", "destination" to "direct", "matchMode" to "subdomains"),
+            obj("id" to "m-dns", "url" to "https://lists.example/dns.txt", "destination" to "dns", "matchMode" to "exact"),
+        )))
+        val base = RoutingDraft.open(withDns)
+        val office = PolicyDestination.Server("sub-1", "node-office")
+        val media = PolicyDestination.Group("g-media")
+
+        // First local binding materializes 3 built-ins + non-DNS managed sources (never DNS lists) and adds custom rule.
+        val d1 = base.addCustomRule(listOf("domain:office.example.invalid"), listOf("10.20.0.0/16"), office, id = "r-office")
+        assertTrue(d1.hasPolicy)
+        val pol1 = d1.composePolicy(strict = true)!!
+        val rules1 = pol1.objects("rules")
+        assertEquals(listOf("builtin", "builtin", "builtin", "custom", "managed"), rules1.map { it.string("kind") })
+        assertTrue("DNS list must never enter policy rules", rules1.none { it.string("sourceId") == "m-dns" })
+        assertEquals("block-direct-proxy", d1.compose().string("RouteOrder"))
+
+        // Target-only edit on managed list binds it to Media group, sets base Happ destination to "block",
+        // and preserves id/url/matchMode untouched.
+        val d2 = d1.setManagedTarget("m-ads", media)
+        val managedSrc = d2.compose().objects("ManagedSources").first { it.string("id") == "m-ads" }
+        assertEquals("block", managedSrc.string("destination"))
+        assertEquals("https://lists.example/ads.txt", managedSrc.string("url"))
+        assertEquals("subdomains", managedSrc.string("matchMode"))
+        assertEquals(media, d2.managedTarget("m-ads"))
+
+        // Move custom rule above built-in proxy and shift built-in proxy up: RouteOrder stays synced!
+        val d3 = d2.shiftPolicyRule(3, -1).shiftPolicyRule(2, -1) // move r-office up, then move r-office/proxy
+        val pol3 = d3.composePolicy(strict = true)!!
+        assertEquals(PolicyRouting.deriveRouteOrder(pol3), d3.compose().string("RouteOrder"))
+
+        // Shift built-in Direct up above Block -> RouteOrder flips to direct-block-proxy.
+        val d4 = d2.shift(PathAction.Direct, -1)
+        assertEquals("direct-block-proxy", d4.compose().string("RouteOrder"))
+        assertEquals("direct-block-proxy", PolicyRouting.deriveRouteOrder(d4.composePolicy(strict = true)!!))
+
+        // Single fixed server target works without any group; moving chip to Server materializes cleanly.
+        val chipMoved = base.moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, office, customRuleId = "r-yt")
+        assertTrue(chipMoved.hasPolicy)
+        assertFalse("geosite:youtube" in chipMoved.rules(PathAction.Proxy))
+        val ytRule = chipMoved.composePolicy(strict = true)!!.objects("rules").single { it.string("id") == "r-yt" }
+        assertEquals(listOf("geosite:youtube"), ytRule.strings("domains"))
+        assertEquals("server", ytRule.getJSONObject("target").string("kind"))
+
+        // Never allow constructing an unavailable target as a new user edit shortcut.
+        val unavail = PolicyDestination.Unavailable("missing")
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            base.addCustomRule(listOf("domain:x.example"), emptyList(), unavail)
+        }.code)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            d1.setCustomRuleTarget("r-office", unavail)
+        }.code)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            d1.setManagedTarget("m-ads", unavail)
+        }.code)
+        assertEquals(PolicyRouting.ERR_POLICY_INVALID, assertThrows(AppFailure::class.java) {
+            base.moveChipToTarget(PathAction.Direct, "domain:ru", false, unavail)
+        }.code)
+
+        // Rotation / Activity recreation round-trip preserves full policy and matchers.
+        val decoded = RoutingDraft.decode(d4.encode())
+        assertTrue(RoutingChanges.same(d4.compose(), decoded.compose()))
+        assertTrue(RoutingChanges.same(d4.composePolicy(), decoded.composePolicy()))
+    }
+
+    @Test fun undoRedoAndPerChangeRevertWorkForTargetOnlyEditsChipMovesAndReorders() {
+        val original = JSONObject(profile)
+        val serverA = PolicyDestination.Server("s1", "n1")
+        val serverB = PolicyDestination.Server("s2", "n2")
+        val start = RoutingDraft.open(original)
+        var history = RoutingDraftHistory()
+        var current = start
+
+        fun applyEdit(next: RoutingDraft) {
+            history = history.push(current.encode())
+            current = next
+        }
+
+        // 1. Target-only edit on managed list (materializes policy from legacy v1)
+        applyEdit(current.setManagedTarget("a", serverA))
+        assertTrue(current.hasPolicy)
+        assertEquals(serverA, current.managedTarget("a"))
+
+        // 2. Move chip to fixed server B
+        applyEdit(current.moveChipToTarget(PathAction.Proxy, "geosite:youtube", false, serverB, customRuleId = "r-yt"))
+        // 3. Reorder custom rule up
+        val ytIdx = current.policyRules().indexOfFirst { it.string("id") == "r-yt" }
+        applyEdit(current.shiftPolicyRule(ytIdx, -1))
+        // 4. Target-only edit on custom rule (server B -> server A)
+        applyEdit(current.setCustomRuleTarget("r-yt", serverA))
+
+        // History survives rotation via encode/decode.
+        history = RoutingDraftHistory.decode(history.encode())
+        assertTrue(history.canUndo)
+        assertFalse(history.canRedo)
+
+        // Step-by-step Undo returns through every edit all the way back to pure v1 (hasPolicy == false).
+        val (u1, h1) = history.undo(current.encode())!!
+        current = RoutingDraft.decode(u1); history = h1
+        assertEquals(serverB, PolicyDestination.fromJson(current.policyRules().single { it.string("id") == "r-yt" }.getJSONObject("target")))
+        assertTrue(history.canRedo)
+
+        // Redo restores the target-only edit cleanly.
+        val (r1, hr1) = history.redo(current.encode())!!
+        current = RoutingDraft.decode(r1); history = hr1
+        assertEquals(serverA, PolicyDestination.fromJson(current.policyRules().single { it.string("id") == "r-yt" }.getJSONObject("target")))
+
+        // Undo all 4 edits -> back to original v1 profile with policy == null!
+        repeat(4) {
+            val (prev, nextH) = history.undo(current.encode())!!
+            current = RoutingDraft.decode(prev); history = nextH
+        }
+        assertFalse(history.canUndo)
+        assertFalse("Undoing back to legacy baseline restores null policy", current.hasPolicy)
+        assertTrue(RoutingChanges.same(start.compose(), current.compose()))
+
+        // Per-change revert via RoutingChanges.describe(..., beforePolicy, afterPolicy)
+        val afterTarget = start.setManagedTarget("a", serverA)
+        val changes = RoutingChanges.describe(start.compose(), afterTarget.compose(), null, afterTarget.composePolicy()) {
+            when (it) {
+                is PolicyDestination.Server -> "Server ${it.nodeId}"
+                else -> it.kind
+            }
+        }
+        assertEquals(1, changes.size)
+        assertEquals(ChangeKind.Moved, changes.single().kind)
+        assertEquals("Server n1", changes.single().to)
+        val reverted = changes.single().revertDraft(afterTarget)
+        assertFalse("Reverting the only policy edit restores legacy v1 (null policy)", reverted.hasPolicy)
+        assertTrue(RoutingChanges.same(start.compose(), reverted.compose()))
+    }
 }
