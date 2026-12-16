@@ -646,9 +646,8 @@ fn dns_domain_ops_fixture_matches_the_library() {
     assert_eq!(latest, expected);
 }
 
-#[test]
-fn dns_flutter_replay_fixture_matches_the_library() {
-    let path = fixture_path("dns_flutter_replay.json");
+fn verify_replay_fixture(file_name: &str) {
+    let path = fixture_path(file_name);
     let committed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let handle = Handle::new();
     let (mut seen, mut ops, mut lines) = (HashSet::new(), HashSet::new(), Vec::new());
@@ -678,6 +677,16 @@ fn dns_flutter_replay_fixture_matches_the_library() {
         .unwrap()
         .replace("\r\n", "\n");
     assert_eq!(latest, expected);
+}
+
+#[test]
+fn dns_flutter_replay_fixture_matches_the_library() {
+    verify_replay_fixture("dns_flutter_replay.json");
+}
+
+#[test]
+fn dns_android_replay_fixture_matches_the_library() {
+    verify_replay_fixture("dns_android_replay.json");
 }
 
 #[test]

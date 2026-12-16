@@ -170,9 +170,19 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     }
 }
 
-@Composable private fun EditorField(label: String, value: String, tag: String, placeholder: String? = null, keyboard: KeyboardType = KeyboardType.Uri, change: (String) -> Unit) =
-    OutlinedTextField(value, change, Modifier.fillMaxWidth().testTag(tag), label = { Text(label) }, placeholder = placeholder?.let { { Text(it) } }, singleLine = true,
+@Composable private fun EditorField(label: String, value: String, tag: String, placeholder: String? = null, keyboard: KeyboardType = KeyboardType.Uri, enabled: Boolean = true, change: (String) -> Unit) =
+    OutlinedTextField(value, change, Modifier.fillMaxWidth().testTag(tag), enabled = enabled, label = { Text(label) }, placeholder = placeholder?.let { { Text(it) } }, singleLine = true,
         keyboardOptions = KeyboardOptions(keyboardType = keyboard, autoCorrectEnabled = false))
+
+internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
+    DnsProblem.NoGeneral -> tr(R.string.dns_keep_one_general)
+    DnsProblem.MissingListOwner -> tr(R.string.dns_move_lists_first)
+    DnsProblem.NoSystemName -> tr(R.string.dns_system_needs_name)
+    DnsProblem.TooManySystemNames -> tr(R.string.dns_system_too_many, DnsDomain.MAX_SYSTEM_NAMES)
+    is DnsProblem.BadName -> tr(R.string.dns_name_invalid, problem.name)
+    is DnsProblem.InvalidHost -> tr(R.string.enter_a_unique_hostname_and_an)
+    DnsProblem.Unsupported, is DnsProblem.InvalidResolver, is DnsProblem.Other -> tr(R.string.check_the_entered_value_and_try_again)
+}
 
 /** A row of choices with one chosen, such as DoH | UDP. A longer label ("Дополнительно" on a phone) fits by narrower
  *  padding, then by a smaller size down to 12 sp, before it is cut. */
@@ -206,7 +216,8 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     val id = record?.string("id") ?: ""
     val original = record?.mapObject("profile")
     var encoded by rememberDraft(activity, "routing-draft-$id") { RoutingDraft.open(original).encode() }
-    val draft = remember(encoded) { RoutingDraft.decode(encoded) }
+    val draftState = remember(encoded) { encoded to RoutingDraft.decode(encoded) }
+    val draft = draftState.second
     fun update(next: RoutingDraft) { encoded = next.encode() }
     // What Save compares with: the profile as it opened, moved along by each switch that saved itself.
     var baselineText by rememberDraft(activity, "routing-base-$id") { RoutingDraft.open(original).compose().toString() }
@@ -275,18 +286,13 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 
     var error by remember { mutableStateOf<String?>(null) }
     fun save() {
-        val current = RoutingDraft.decode(encoded)
+        val current = if (draftState.first == encoded) draft else RoutingDraft.decode(encoded)
         current.dnsProblem()?.let { problem ->
-            error = when (problem) {
-                DnsProblem.NoGeneral -> tr(R.string.dns_keep_one_general)
-                DnsProblem.NoSystemName -> tr(R.string.dns_system_needs_name)
-                DnsProblem.TooManySystemNames -> tr(R.string.dns_system_too_many, DnsLookups.MAX_SYSTEM_NAMES)
-                is DnsProblem.BadName -> tr(R.string.dns_name_invalid, problem.name)
-            }
+            error = dnsProblemText(problem)
             section = "dns"; return
         }
         val text = try { current.compose(strict = true).toString() }
-            catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
+            catch (_: AppFailure) { error = tr(R.string.check_the_entered_value_and_try_again); section = "dns"; return }
         error = null
         activity.saveReviewed("saveRouting", obj("id" to id, "text" to text))
     }
@@ -392,15 +398,18 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun CustomDnsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity) {
     val original = remember { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: DnsChoice.CUSTOM_DEFAULTS) }
-    var encoded by rememberDraft(activity, "custom-dns-draft") { RoutingDraft.open(original).encode() }
-    val draft = remember(encoded) { RoutingDraft.decode(encoded) }
+    var encoded by rememberDraft(activity, "custom-dns-draft") { RoutingDraft.open(original, customDns = true).encode() }
+    val draftState = remember(encoded) { encoded to RoutingDraft.decode(encoded) }
+    val draft = draftState.second
     fun update(next: RoutingDraft) { encoded = next.encode() }
-    val baseline = remember { canonical(DnsChoice.customFields(RoutingDraft.open(original).compose()).toString()) }
-    val dirty = remember(encoded) { canonical(DnsChoice.customFields(draft.compose()).toString()) != baseline }
+    val baseline = remember { canonical(RoutingDraft.open(original, customDns = true).compose().toString()) }
+    val dirty = remember(encoded) { canonical(draft.compose().toString()) != baseline }
     var error by remember { mutableStateOf<String?>(null) }
     fun save() {
-        val fields = try { DnsChoice.customFields(RoutingDraft.decode(encoded).compose(strict = true)) }
-            catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
+        val current = if (draftState.first == encoded) draft else RoutingDraft.decode(encoded)
+        current.dnsProblem()?.let { problem -> error = dnsProblemText(problem); return }
+        val fields = try { current.compose(strict = true) }
+            catch (_: AppFailure) { error = tr(R.string.check_the_entered_value_and_try_again); return }
         error = null
         // The settings check refuses resolvers the tunnel could not read; the editor then stays open with the draft.
         activity.saveReviewed("settings", obj("settings" to obj("customDNS" to fields, "profileDNSMode" to "custom")))
@@ -700,6 +709,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
  *  lookups go; the addresses answered without a lookup; and Fake DNS. Resolver edits wait for Save, as typed values do. */
 @Composable private fun DnsTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, busy: Boolean, update: (RoutingDraft) -> Unit, flip: (List<String>, RoutingDraft) -> Unit) {
     val scheme = MaterialTheme.colorScheme
+    val dnsLocked = busy || draft.dns.unsupported
     val rows = draft.dnsRows
     val generals = rows.count(DnsRow::general)
     val listUrls = draft.sources.filter { it.string("destination") == "dns" }.associate { it.string("id") to it.string("url").trim() }
@@ -711,13 +721,13 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
     // Names typed into a field, added by the button or the keyboard's Done.
     @Composable fun Adder(value: String, change: (String) -> Unit, hint: String, tag: String, add: () -> Unit) =
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(value, change, Modifier.fillMaxWidth().testTag("$tag-field"), label = { Text(hint) }, singleLine = true,
+            OutlinedTextField(value, change, Modifier.fillMaxWidth().testTag("$tag-field"), enabled = !dnsLocked, label = { Text(hint) }, singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done, autoCorrectEnabled = false),
-                keyboardActions = KeyboardActions(onDone = { if (value.isNotBlank()) add() }))
-            FilledTonalButton(add, Modifier.align(Alignment.End).testTag(tag), enabled = !busy && value.isNotBlank()) { Text(tr(R.string.add_rule)) }
+                keyboardActions = KeyboardActions(onDone = { if (!dnsLocked && value.isNotBlank()) add() }))
+            FilledTonalButton(add, Modifier.align(Alignment.End).testTag(tag), enabled = !dnsLocked && value.isNotBlank()) { Text(tr(R.string.add_rule)) }
         }
     @Composable fun Chip(label: String, removal: String, tag: String, remove: () -> Unit) =
-        InputChip(true, remove, { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }, Modifier.testTag(tag), enabled = !busy,
+        InputChip(true, remove, { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }, Modifier.testTag(tag), enabled = !dnsLocked,
             trailingIcon = { RouteIcon("close", tr(R.string.remove_name, removal), iconSize = 16.dp) },
             colors = InputChipDefaults.inputChipColors(selectedContainerColor = scheme.surfaceContainerHigh, selectedTrailingIconColor = scheme.onSurfaceVariant))
 
@@ -746,19 +756,19 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                             Text(tr(R.string.dns_lookups_go), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant); Outcome(goes, compact = true)
                         }
                     }
-                    Action("collapse", tr(R.string.dns_move_up), "routing-dns-up:$index", !busy && index > 0) { update(draft.moveDnsRow(index, -1)) }
-                    Action("expand", tr(R.string.dns_move_down), "routing-dns-down:$index", !busy && index < rows.lastIndex) { update(draft.moveDnsRow(index, 1)) }
+                    Action("collapse", tr(R.string.dns_move_up), "routing-dns-up:$index", !dnsLocked && index > 0) { update(draft.moveDnsRow(index, -1)) }
+                    Action("expand", tr(R.string.dns_move_down), "routing-dns-down:$index", !dnsLocked && index < rows.lastIndex) { update(draft.moveDnsRow(index, 1)) }
                     Action("close", when { lastGeneral -> tr(R.string.dns_keep_one_general); row.lists.isNotEmpty() -> tr(R.string.dns_move_lists_first); else -> tr(R.string.dns_remove_resolver) },
-                        "routing-dns-remove:$index", !busy && !lastGeneral && row.lists.isEmpty() && rows.size > 1) { update(draft.removeDnsRow(index)) }
+                        "routing-dns-remove:$index", !dnsLocked && !lastGeneral && row.lists.isEmpty() && rows.size > 1) { update(draft.removeDnsRow(index)) }
                 }
-                Segments(listOf("DoH" to tr(R.string.dns_type_doh), "DoU" to tr(R.string.dns_type_udp)), row.type.takeIf { it == "DoH" || it == "DoU" }, !busy, "routing-dns-type:$index") { picked ->
+                Segments(listOf("DoH" to tr(R.string.dns_type_doh), "DoU" to tr(R.string.dns_type_udp)), row.type.takeIf { it == "DoH" || it == "DoU" }, !dnsLocked, "routing-dns-type:$index") { picked ->
                     update(draft.dnsRow(index) { it.copy(type = picked) })
                 }
                 if (type == "DoH") {
-                    EditorField(tr(R.string.https_url), row.url, "routing-dns-url:$index") { text -> update(draft.dnsRow(index) { it.copy(url = text) }) }
-                    EditorField(tr(R.string.bootstrap_ip), row.ip, "routing-dns-ip:$index") { text -> update(draft.dnsRow(index) { it.copy(ip = text) }) }
-                } else EditorField(tr(R.string.resolver_ip), row.ip, "routing-dns-ip:$index") { text -> update(draft.dnsRow(index) { it.copy(ip = text) }) }
-                EditorSwitch(tr(R.string.dns_only_some_sites), !row.general, !busy && !lastGeneral && row.lists.isEmpty(), "routing-dns-explicit:$index",
+                    EditorField(tr(R.string.https_url), row.url, "routing-dns-url:$index", enabled = !dnsLocked) { text -> update(draft.dnsRow(index) { it.copy(url = text) }) }
+                    EditorField(tr(R.string.bootstrap_ip), row.ip, "routing-dns-ip:$index", enabled = !dnsLocked) { text -> update(draft.dnsRow(index) { it.copy(ip = text) }) }
+                } else EditorField(tr(R.string.resolver_ip), row.ip, "routing-dns-ip:$index", enabled = !dnsLocked) { text -> update(draft.dnsRow(index) { it.copy(ip = text) }) }
+                EditorSwitch(tr(R.string.dns_only_some_sites), !row.general, !dnsLocked && !lastGeneral && row.lists.isEmpty(), "routing-dns-explicit:$index",
                     help = when { lastGeneral -> tr(R.string.dns_keep_one_general); row.lists.isNotEmpty() -> tr(R.string.dns_move_lists_first); else -> tr(R.string.dns_only_some_sites_help) }) {
                     update(draft.dnsScope(index, it))
                 }
@@ -773,7 +783,7 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                         Box {
                             AssistChip({ open = true }, { Text(listLabel(id), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                 Modifier.testTag("routing-dns-list:$index:$id").semantics { contentDescription = tr(if (others.isEmpty()) R.string.dns_list_only_here else R.string.dns_list_move) },
-                                enabled = !busy && others.isNotEmpty(), trailingIcon = if (others.isEmpty()) null else {{ RouteIcon("expand", null, iconSize = 16.dp) }},
+                                enabled = !dnsLocked && others.isNotEmpty(), trailingIcon = if (others.isEmpty()) null else {{ RouteIcon("expand", null, iconSize = 16.dp) }},
                                 colors = AssistChipDefaults.assistChipColors(trailingIconContentColor = scheme.onSurfaceVariant))
                             DropdownMenu(open, { open = false }) {
                                 others.forEach { other ->
@@ -800,29 +810,29 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(Modifier.heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr(R.string.dns_system_title), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                    Action("close", tr(R.string.dns_system_remove), "routing-dns-system-remove", !busy) { update(draft.system(null)) }
+                    Action("close", tr(R.string.dns_system_remove), "routing-dns-system-remove", !dnsLocked) { update(draft.system(null)) }
                 }
                 Subtle(tr(R.string.dns_system_only)); Subtle(tr(R.string.dns_system_fallback))
                 if (names.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     names.forEach { name -> Chip(name, name, "routing-dns-system:$name") { update(draft.system(names - name)) } }
                 }
-                // Each name once, ignoring case and a final dot; the first that is no name stays in the field.
+                // Each name once, ignoring case and a final dot; invalid input stays in the field.
                 Adder(add, { add = it; invalid = null }, tr(R.string.dns_system_add_hint), "routing-dns-system-add") {
-                    val next = names.toMutableList(); val keys = names.mapNotNull(DnsLookups::nameKey).toMutableSet()
-                    for (item in add.split(Regex("[\\s,]+")).filter(String::isNotEmpty)) {
-                        val key = DnsLookups.nameKey(item)
-                        if (key == null) { invalid = item; return@Adder }
-                        if (keys.add(key)) next += item.trim()
+                    when (val result = runCatching { draft.addSystemNames(add) }.getOrElse { AddSystemNamesResult.Rejected(DnsProblem.Other("invalid_input")) }) {
+                        is AddSystemNamesResult.Added -> { update(result.draft); add = ""; invalid = null }
+                        is AddSystemNamesResult.Rejected -> invalid = dnsProblemText(result.problem)
                     }
-                    update(draft.system(next)); add = ""; invalid = null
                 }
-                invalid?.let { Text(tr(R.string.dns_name_invalid, it), Modifier.testTag("routing-dns-system-error"), style = MaterialTheme.typography.bodySmall, color = scheme.error) }
+                invalid?.let { Text(it, Modifier.testTag("routing-dns-system-error"), style = MaterialTheme.typography.bodySmall, color = scheme.error) }
             }
         }
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         EditorSection(tr(R.string.routing_dns_lookups), tr(R.string.dns_lookups_hint)) {
+            if (draft.dns.unsupported) {
+                Text(tr(R.string.check_the_entered_value_and_try_again), Modifier.testTag("routing-dns-unsupported"), style = MaterialTheme.typography.bodySmall, color = scheme.error)
+            }
             draft.dns.system?.let { System(it); HorizontalDivider(Modifier.padding(vertical = 6.dp)) }
             rows.forEachIndexed { index, row ->
                 if (index > 0) HorizontalDivider(Modifier.padding(vertical = 6.dp))
@@ -831,14 +841,14 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
             if (listUrls.isNotEmpty() && rows.all(DnsRow::general)) Subtle(tr(R.string.dns_lists_need_sites), Modifier.testTag("routing-dns-lists-unused"))
             var adding by remember { mutableStateOf(false) }
             Box {
-                TextButton({ adding = true }, Modifier.testTag("routing-dns-add-lookup"), enabled = !busy) {
+                TextButton({ adding = true }, Modifier.testTag("routing-dns-add-lookup"), enabled = !dnsLocked) {
                     RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.dns_add_lookup))
                 }
                 DropdownMenu(adding, { adding = false }) {
                     DropdownMenuItem({ Text(tr(R.string.dns_add_resolver)) }, { adding = false; draft.addDnsRow()?.let(update) }, Modifier.testTag("routing-dns-add-resolver"),
-                        enabled = rows.size < DnsLookups.MAX_ROWS)
+                        enabled = !draft.dns.unsupported && rows.size < DnsDomain.MAX_ROWS)
                     DropdownMenuItem({ Column { Text(tr(R.string.dns_system_title)); Text(tr(R.string.dns_system_only), style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant) } },
-                        { adding = false; update(draft.system(emptyList())) }, Modifier.testTag("routing-dns-add-system"), enabled = draft.dns.system == null)
+                        { adding = false; update(draft.system(emptyList())) }, Modifier.testTag("routing-dns-add-system"), enabled = !draft.dns.unsupported && draft.dns.system == null)
                 }
             }
         }
@@ -848,22 +858,22 @@ private fun RoutingDraft.fallbackTo(proxy: Boolean) = flag("GlobalProxy", proxy)
                 if (index > 0) HorizontalDivider(Modifier.padding(vertical = 4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedTextField(host, { row(it to address) }, Modifier.fillMaxWidth().testTag("routing-host:$index"), label = { Text(tr(R.string.hostname)) }, placeholder = { Text(tr(R.string.dns_host_name_hint)) },
+                        OutlinedTextField(host, { row(it to address) }, Modifier.fillMaxWidth().testTag("routing-host:$index"), enabled = !dnsLocked, label = { Text(tr(R.string.hostname)) }, placeholder = { Text(tr(R.string.dns_host_name_hint)) },
                             singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
-                        OutlinedTextField(address, { row(host to it) }, Modifier.fillMaxWidth().testTag("routing-host-address:$index"), label = { Text(tr(R.string.ipv4_or_ipv6_address)) }, singleLine = true,
+                        OutlinedTextField(address, { row(host to it) }, Modifier.fillMaxWidth().testTag("routing-host-address:$index"), enabled = !dnsLocked, label = { Text(tr(R.string.ipv4_or_ipv6_address)) }, singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false))
                     }
-                    IconButton({ update(draft.hosts(draft.hosts.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-host-remove:$index"), enabled = !busy, colors = actionIconColors()) {
+                    IconButton({ update(draft.hosts(draft.hosts.filterIndexed { at, _ -> at != index })) }, Modifier.testTag("routing-host-remove:$index"), enabled = !dnsLocked, colors = actionIconColors()) {
                         RouteIcon("close", tr(R.string.remove_host), iconSize = 18.dp)
                     }
                 }
             }
-            TextButton({ update(draft.hosts(draft.hosts + ("" to ""))) }, Modifier.testTag("routing-host-add"), enabled = !busy) {
+            TextButton({ update(draft.hosts(draft.hosts + ("" to ""))) }, Modifier.testTag("routing-host-add"), enabled = !dnsLocked) {
                 RouteIcon("add", iconSize = 18.dp); Spacer(Modifier.width(6.dp)); Text(tr(R.string.add_dns_host))
             }
         }
         EditorSection {
-            EditorSwitch(tr(R.string.routing_dns_fake), draft.flag("FakeDNS"), !busy, "routing-fake-dns", tr(R.string.fake_dns_help), tr(R.string.keep_domain_identity_help)) {
+            EditorSwitch(tr(R.string.routing_dns_fake), draft.flag("FakeDNS"), !dnsLocked, "routing-fake-dns", tr(R.string.fake_dns_help), tr(R.string.keep_domain_identity_help)) {
                 flip(listOf("FakeDNS", "FakeDns"), draft.flag("FakeDNS", it))
             }
         }

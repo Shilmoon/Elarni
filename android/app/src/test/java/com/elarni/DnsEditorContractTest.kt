@@ -4,12 +4,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.io.File
 
-/** Replays native/elarni-domain/tests/fixtures/dns_editor.json against DnsLookups and RoutingDraft (JVM only, no JNI). */
+/** Replays native/elarni-domain/tests/fixtures/dns_editor.json against Rust-backed DnsDomain and RoutingDraft (JVM only, zero JNI). */
 class DnsEditorContractTest {
-    private fun loadFixture(): JSONObject = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
-        .map { File(it, "native/elarni-domain/tests/fixtures/dns_editor.json") }.first { it.isFile }.let { JSONObject(it.readText()) }
+    private val replay = DnsReplayFixture.domain
+
+    private fun loadFixture(): JSONObject =
+        JSONObject(DnsReplayFixture.locateFixture("native/elarni-domain/tests/fixtures/dns_editor.json").readText())
 
     private fun draftJson(rows: List<DnsRow>, system: List<String>?, absent: Boolean) = JSONObject().apply {
         put("rows", JSONArray(rows.map { row ->
@@ -73,12 +74,12 @@ class DnsEditorContractTest {
             }
             "checkpoint" -> draft to draft.compose()
             "undoRemovedSource" -> {
-                val before = checkpoint ?: RoutingDraft.open(initial).compose()
+                val before = checkpoint ?: RoutingDraft.open(initial, domain = replay).compose()
                 val host = edit.string("host")
-                val change = RoutingChanges.describe(before, draft.compose()).single { it.kind == ChangeKind.Removed && it.subject.contains(host) }
-                RoutingDraft.load(change.revert(), draft) to checkpoint
+                val change = RoutingChanges.describe(before, draft.compose(), domain = replay).single { it.kind == ChangeKind.Removed && it.subject.contains(host) }
+                RoutingDraft.load(change.revert(), draft, domain = replay) to checkpoint
             }
-            "reload" -> RoutingDraft.load(draft.compose(), draft) to checkpoint
+            "reload" -> RoutingDraft.load(draft.compose(), draft, domain = replay) to checkpoint
             else -> error("Unsupported editor op: $op")
         }
 
@@ -89,14 +90,24 @@ class DnsEditorContractTest {
     @Test fun nameChecksMatchSharedFixture() {
         val checks = loadFixture().objects("nameChecks")
         assertTrue(checks.isNotEmpty())
+        val baseDraft = RoutingDraft.open(null, domain = replay)
         for (entry in checks) {
             val input = entry.getString("input")
-            val expected = if (entry.isNull("key")) null else entry.getString("key")
-            assertEquals("nameCheck '$input'", expected, DnsLookups.nameKey(input))
+            val expectedRust = if (entry.isNull("rust")) null else entry.getString("rust")
+            if (expectedRust == null) {
+                assertEquals("nameCheck '$input' rejected", DnsProblem.BadName(input.trim()), baseDraft.system(listOf(input)).dnsProblem())
+            } else {
+                assertNull("nameCheck '$input' accepted", baseDraft.system(listOf(input)).dnsProblem())
+                assertEquals(
+                    "nameCheck '$input' canonical key matches '$expectedRust'",
+                    DnsProblem.BadName(expectedRust),
+                    baseDraft.system(listOf(input, expectedRust)).dnsProblem(),
+                )
+            }
         }
     }
 
-    @Test fun editorCasesReplayAgainstDnsLookupsAndRoutingDraft() {
+    @Test fun editorCasesReplayAgainstDnsDomainAndRoutingDraft() {
         val cases = loadFixture().objects("cases")
         assertTrue(cases.isNotEmpty())
         for (entry in cases) {
@@ -112,19 +123,41 @@ class DnsEditorContractTest {
 
             if (mode == "helper") {
                 val working = initial.copy()
-                var draft = DnsLookups.read(working)
+                var draft = DnsDomain.dnsDraft(working, domain = replay).toDraft()
                 for (edit in edits) draft = applyHelperEdit(draft, edit)
+                val composed = DnsDomain.dnsCompose(
+                    original = working,
+                    rows = draft.rows,
+                    system = draft.system,
+                    domesticDomainsAbsent = draft.domesticDomainsAbsent,
+                    implicitOwnerId = draft.implicitOwnerId,
+                    unsupported = draft.unsupported,
+                    managedListIds = DnsDomain.listIds(working),
+                    domain = replay,
+                )
                 if (expectedDraft != null) {
-                    val placed = DnsLookups.place(draft, DnsLookups.listIds(working))
-                    assertSameJson("$name (draft)", expectedDraft, draftJson(placed, draft.system, draft.domesticDomainsAbsent))
+                    assertSameJson("$name (draft)", expectedDraft, draftJson(composed.placedRows, draft.system, draft.domesticDomainsAbsent))
                 }
-                assertTrue("$name: helper expected ok=true on Kotlin", expectedOutcome.getBoolean("ok"))
-                DnsLookups.write(working, draft)
-                assertSameJson("$name (saved)", expectedOutcome.getJSONObject("saved"), working)
+                if (expectedOutcome.getBoolean("ok")) {
+                    assertTrue("$name: expected ok=true, got ${composed.issues}", composed.ok)
+                    DnsDomain.applyDnsPatch(working, composed.set, composed.remove)
+                    assertSameJson("$name (saved)", expectedOutcome.getJSONObject("saved"), working)
+                } else {
+                    assertFalse("$name: expected ok=false", composed.ok)
+                    assertEquals("$name: empty set on failure", 0, composed.set.length())
+                    assertTrue("$name: empty remove on failure", composed.remove.isEmpty())
+                    val expectedCode = when (val issue = expectedOutcome.getString("issue")) {
+                        "missingListOwner" -> "missingListOwner"
+                        "unsupportedVersion" -> "unsupportedDnsLookups"
+                        else -> issue
+                    }
+                    assertTrue("$name: expected $expectedCode in ${composed.issues}", composed.issues.any { it.code == expectedCode })
+                    assertEquals("$name: original mutated on rejected Save", initialBefore, initial.toString())
+                }
                 continue
             }
 
-            var draft = RoutingDraft.open(initial)
+            var draft = RoutingDraft.open(initial, domain = replay)
             var checkpoint: JSONObject? = null
             for (edit in edits) {
                 val (next, nextCheckpoint) = applyEditorEdit(initial, draft, checkpoint, edit)
@@ -139,12 +172,26 @@ class DnsEditorContractTest {
                 assertSameJson("$name (saved)", expectedOutcome.getJSONObject("saved"), saved)
                 if (entry.optBoolean("projectCustomDns")) {
                     assertSameJson("$name (customDns)", entry.getJSONObject("expectedCustomDns"), DnsChoice.customFields(saved))
+                    var customDraft = RoutingDraft.open(initial, customDns = true, domain = replay)
+                    var customCheckpoint: JSONObject? = null
+                    for (edit in edits) {
+                        val (next, nextCheckpoint) = applyEditorEdit(initial, customDraft, customCheckpoint, edit)
+                        customDraft = next; customCheckpoint = nextCheckpoint
+                    }
+                    assertSameJson("$name (customDns compose)", entry.getJSONObject("expectedCustomDns"), customDraft.compose(strict = true))
                 }
             } else {
-                when (expectedOutcome.getString("issue")) {
+                when (val issue = expectedOutcome.getString("issue")) {
                     "noGeneral" -> assertEquals(name, DnsProblem.NoGeneral, draft.dnsProblem())
                     "emptySystem" -> assertEquals(name, DnsProblem.NoSystemName, draft.dnsProblem())
                     "invalidSystemName", "duplicateSystemName" -> assertTrue("$name: expected BadName", draft.dnsProblem() is DnsProblem.BadName)
+                    "unsupportedVersion" -> assertEquals(name, DnsProblem.Unsupported, draft.dnsProblem())
+                    "invalidHost", "duplicateHost", "emptyHostAddress", "invalidHostAddress" ->
+                        assertTrue("$name: expected InvalidHost, got ${draft.dnsProblem()}", draft.dnsProblem() is DnsProblem.InvalidHost)
+                    "blankDohUrl", "blankDouIp", "invalidResolver" ->
+                        assertTrue("$name: expected InvalidResolver, got ${draft.dnsProblem()}", draft.dnsProblem() is DnsProblem.InvalidResolver)
+                    "missingListOwner" -> assertEquals(name, DnsProblem.MissingListOwner, draft.dnsProblem())
+                    else -> fail("$name: unexpected expectedOutcome.issue '$issue'")
                 }
                 val failure = assertThrows(name, AppFailure::class.java) { draft.compose(strict = true) }
                 assertEquals(name, "invalid_input", failure.code)

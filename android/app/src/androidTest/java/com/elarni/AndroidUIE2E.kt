@@ -270,11 +270,10 @@ class AndroidUIE2E {
         ui.onNodeWithTag("routing-host-address:0").performTextInput("not-an-address")
         dismissKeyboard()
         ui.onNodeWithTag("routing-editor-save").performClick()
-        ui.waitUntil(5000) { repo.state.value.error != null }
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-editor-error").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithTag("custom-dns-editor").assertExists()
         assertNull(customDns())
         assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
-        ui.onNodeWithContentDescription("Dismiss").performClick()
 
         ui.onNodeWithTag("routing-host-remove:0").performScrollTo().performClick()
         ui.onNodeWithTag("routing-dns-ip:0").performScrollTo().performTextReplacement("203.0.113.53")

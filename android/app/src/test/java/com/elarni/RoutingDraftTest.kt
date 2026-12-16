@@ -6,6 +6,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RoutingDraftTest {
+    private val replay = DnsReplayFixture.domain
+
     private val profile = """{"Name": "Home", "RouteOrder": "block-direct-proxy", "GlobalProxy": "true",
         "DirectSites": ["domain:ru", " domain:example.ru ", "domain:ru", ""], "DirectIp": ["geoip:ru"],
         "ProxySites": ["geosite:youtube"], "ProxyIp": [], "BlockSites": ["geosite:category-ads"],
@@ -42,32 +44,35 @@ class RoutingDraftTest {
     }.toMutableMap()
 
     @Test fun aNewProfileOpensWithTheEarlierEditorsDefaults() {
-        val draft = RoutingDraft.open(null).compose()
+        val draft = RoutingDraft.open(null, domain = replay).compose()
         assertEquals("block-direct-proxy", draft.string("RouteOrder"))
         assertEquals("AsIs", draft.string("DomainStrategy"))
         assertEquals("My routing", draft.string("Name"))
-        assertEquals(earlierSave(earlierOpen(RoutingDraft.DEFAULTS), earlierInputs(RoutingDraft.DEFAULTS)).toString(), draft.toString())
+        // Rust dnsCompose omits DnsHosts when absent in the opening profile and still empty.
+        assertFalse(draft.has("DnsHosts"))
+        val expected = earlierSave(earlierOpen(RoutingDraft.DEFAULTS), earlierInputs(RoutingDraft.DEFAULTS)).apply { remove("DnsHosts") }
+        assertTrue("Expected $expected\nGot $draft", RoutingChanges.same(expected, draft))
     }
 
     @Test fun legacyDnsKeysFillAnEmptyAddressAndGo() {
-        val draft = RoutingDraft.open(JSONObject(profile)).compose()
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay).compose()
         assertFalse(draft.has("RemoteDns")); assertFalse(draft.has("DomesticDns"))
         assertEquals("An empty address takes the legacy one", "9.9.9.9", draft.string("RemoteDNSIP"))
         assertEquals("A set address stays", "77.88.8.8", draft.string("DomesticDNSIP"))
         // Cleared here, the legacy address does not come back on Save.
-        val opened = RoutingDraft.open(JSONObject(profile))
+        val opened = RoutingDraft.open(JSONObject(profile), domain = replay)
         val cleared = opened.dnsRow(0) { it.copy(ip = "") }.compose(strict = true)
         assertEquals("", cleared.string("RemoteDNSIP")); assertFalse(cleared.has("RemoteDns"))
     }
 
     @Test fun keysTheEditorDoesNotKnowStay() {
-        val saved = RoutingDraft.open(JSONObject(profile)).add(PathAction.Proxy, "domain:example.org", false).flag("GlobalProxy", false)
+        val saved = RoutingDraft.open(JSONObject(profile), domain = replay).add(PathAction.Proxy, "domain:example.org", false).flag("GlobalProxy", false)
             .set("DomainStrategy", "IPOnDemand").shift(PathAction.Proxy, -1).compose(strict = true)
         assertTrue(RoutingChanges.same(JSONObject(profile).getJSONObject("ProviderNote"), saved.getJSONObject("ProviderNote")))
         assertEquals("https://dns.example/dns-query", saved.string("RemoteDNSDomain"))
         assertEquals("a", saved.getJSONArray("ManagedSources").getJSONObject(0).string("id"))
         // Survives the trip through the saved state too.
-        val again = RoutingDraft.decode(RoutingDraft.open(JSONObject(profile)).encode()).compose()
+        val again = RoutingDraft.decode(RoutingDraft.open(JSONObject(profile), domain = replay).encode(), domain = replay).compose()
         assertTrue(again.has("ProviderNote"))
     }
 
@@ -84,7 +89,7 @@ class RoutingDraftTest {
         inputs["DomesticDNSDomains"] = "domain:ru"
         val earlier = earlierSave(earlierDraft, inputs)
         // The same edits here.
-        val draft = RoutingDraft.open(original).add(PathAction.Direct, "domain:new.ru", false).remove(PathAction.Block, "geosite:category-ads")
+        val draft = RoutingDraft.open(original, domain = replay).add(PathAction.Direct, "domain:new.ru", false).remove(PathAction.Block, "geosite:category-ads")
             .add(PathAction.Proxy, "10.0.0.0/8", true).flag("GlobalProxy", false).dnsRow(0) { it.copy(type = "DoU") }.flag("FakeDNS", true)
             .dnsScope(1, true).dnsSites(1, listOf("domain:ru"))
         val now = draft.hosts(draft.hosts + ("printer.lan" to "192.168.1.3")).compose(strict = true)
@@ -93,7 +98,7 @@ class RoutingDraftTest {
     }
 
     @Test fun hostsAreCheckedOnSaveOnly() {
-        val draft = RoutingDraft.open(JSONObject(profile))
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
         for (rows in listOf(listOf("" to "1.1.1.1"), listOf("a.lan" to " "), listOf("A.lan" to "1.1.1.1", " a.LAN " to "1.1.1.2"))) {
             val edited = draft.hosts(rows)
             val failure = assertThrows(AppFailure::class.java) { edited.compose(strict = true) }
@@ -107,7 +112,7 @@ class RoutingDraftTest {
     }
 
     @Test fun rulesMoveBetweenGroupsAsSitesOrNetworks() {
-        val draft = RoutingDraft.open(JSONObject(profile))
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
         val moved = draft.move(PathAction.Direct, PathAction.Proxy, "domain:ru").move(PathAction.Direct, PathAction.Block, "geoip:ru")
         assertEquals(listOf("domain:example.ru"), moved.list("DirectSites").filter(String::isNotBlank).map(String::trim))
         assertEquals(listOf("geosite:youtube", "domain:ru"), moved.list("ProxySites"))
@@ -120,11 +125,11 @@ class RoutingDraftTest {
         // A plain rule's domain: replaces it in place.
         val plain = draft.add(PathAction.Direct, "example", false).add(PathAction.Direct, "geosite:x", false).replace(PathAction.Direct, "example", "domain:example")
         assertEquals(listOf("domain:example", "geosite:x"), plain.list("DirectSites").takeLast(2))
-        assertEquals(listOf("domain:ru", "domain:example.ru", "geoip:ru"), RoutingDraft.open(JSONObject(profile)).compose().let { RoutingDraft.load(it) }.rules(PathAction.Direct))
+        assertEquals(listOf("domain:ru", "domain:example.ru", "geoip:ru"), RoutingDraft.open(JSONObject(profile), domain = replay).compose().let { RoutingDraft.load(it, domain = replay) }.rules(PathAction.Direct))
     }
 
     @Test fun groupOrderMovesAndFallsBackToTheDecodersDefault() {
-        val draft = RoutingDraft.open(JSONObject(profile))
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
         assertEquals(listOf(PathAction.Block, PathAction.Direct, PathAction.Proxy), draft.order)
         assertEquals("proxy-block-direct", draft.shift(PathAction.Proxy, -1).shift(PathAction.Proxy, -1).string("RouteOrder"))
         assertSame(draft, draft.shift(PathAction.Block, -1))
@@ -136,7 +141,7 @@ class RoutingDraftTest {
     }
 
     @Test fun editAsTextRoundTrips() {
-        val draft = RoutingDraft.open(JSONObject(profile))
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
         val sites = draft.text(PathAction.Direct, false); val networks = draft.text(PathAction.Direct, true)
         val same = draft.text(PathAction.Direct, sites, networks)
         assertEquals(draft.compose().toString(), same.compose().toString())
@@ -147,17 +152,17 @@ class RoutingDraftTest {
     }
 
     @Test fun aResolversSitesComeBackWhenTurnedOnAgain() {
-        val on = RoutingDraft.open(JSONObject(profile)).dnsScope(1, true).dnsSites(1, listOf("domain:ru", "geosite:x"))
+        val on = RoutingDraft.open(JSONObject(profile), domain = replay).dnsScope(1, true).dnsSites(1, listOf("domain:ru", "geosite:x"))
         val off = on.dnsScope(1, false)
         assertFalse(off.compose().has("DomesticDNSDomains"))
-        assertEquals(listOf("domain:ru", "geosite:x"), RoutingDraft.decode(off.encode()).dnsScope(1, true).dnsRows[1].domains)
-        assertEquals(emptyList<String>(), RoutingDraft.open(JSONObject(profile)).dnsScope(1, true).compose().strings("DomesticDNSDomains"))
+        assertEquals(listOf("domain:ru", "geosite:x"), RoutingDraft.decode(off.encode(), domain = replay).dnsScope(1, true).dnsRows[1].domains)
+        assertEquals(emptyList<String>(), RoutingDraft.open(JSONObject(profile), domain = replay).dnsScope(1, true).compose().strings("DomesticDNSDomains"))
         // An undo that loads a profile without them keeps them too.
         assertEquals(listOf("domain:ru", "geosite:x"), RoutingDraft.load(off.compose(), off).dnsScope(1, true).dnsRows[1].domains)
     }
 
     @Test fun resolversAreAddedMovedAndRemoved() {
-        val draft = RoutingDraft.open(JSONObject(profile))
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
         val third = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = "203.0.113.53") }.dnsScope(2, true).dnsSites(2, listOf(" full:corp.example ", "full:corp.example"))
         val saved = third.compose(strict = true)
         val resolvers = saved.getJSONObject("DnsLookups").getJSONArray("Resolvers")
@@ -184,12 +189,12 @@ class RoutingDraftTest {
         val lists = JSONObject(profile).put("ManagedSources", JSONArray(listOf(
             obj("id" to "a", "url" to "https://lists.example/a.txt", "destination" to "dns", "matchMode" to "subdomains"),
             obj("id" to "b", "url" to "https://lists.example/b.txt", "destination" to "dns", "matchMode" to "subdomains"))))
-        val draft = RoutingDraft.open(lists)
+        val draft = RoutingDraft.open(lists, domain = replay)
         assertEquals("The second answers them, as the decoder reads it", listOf("a", "b"), draft.dnsRows[1].lists)
-        assertTrue("Saved as it came", RoutingChanges.same(RoutingDraft.open(lists).compose(), draft.dnsRow(0) { it }.compose()))
+        assertTrue("Saved as it came", RoutingChanges.same(RoutingDraft.open(lists, domain = replay).compose(), draft.dnsRow(0) { it }.compose()))
         assertFalse(draft.compose().has("DomesticDNSDomains"))
         // A list added to a profile that names no sites for the second resolver goes to it, as before.
-        val plain = RoutingDraft.open(JSONObject(profile))
+        val plain = RoutingDraft.open(JSONObject(profile), domain = replay)
         assertTrue(plain.dnsRows[1].general)
         val added = plain.addSource("https://lists.example/c.txt", "dns")!!
         assertEquals(emptyList<String>(), added.dnsRows[1].domains)
@@ -197,7 +202,7 @@ class RoutingDraftTest {
         val saved = added.dnsRow(0) { it.copy(ip = "192.0.2.1") }.compose(strict = true)
         assertFalse(saved.has("DnsLookups")); assertFalse(saved.has("DomesticDNSDomains"))
         // Removed again, it answers every name again.
-        assertTrue(RoutingDraft.load(saved).sources(emptyList()).dnsRows[1].general)
+        assertTrue(RoutingDraft.load(saved, domain = replay).sources(emptyList()).dnsRows[1].general)
         val three = draft.addDnsRow()!!.dnsScope(2, true).moveDnsList("b", 2)
         assertEquals(listOf(listOf("a"), listOf("b")), three.dnsRows.drop(1).map(DnsRow::lists))
         val resolvers = three.compose().getJSONObject("DnsLookups").getJSONArray("Resolvers")
@@ -208,79 +213,81 @@ class RoutingDraftTest {
     }
 
     @Test fun systemDnsNamesAreCheckedOnSave() {
-        val draft = RoutingDraft.open(JSONObject(profile))
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
         assertEquals(DnsProblem.NoSystemName, draft.system(emptyList()).dnsProblem())
         assertEquals(DnsProblem.BadName("a.*.lan"), draft.system(listOf("*.internal.lan", "a.*.lan")).dnsProblem())
         assertEquals("Twice, ignoring case and a final dot", DnsProblem.BadName("NAS.lan."), draft.system(listOf("nas.lan", "NAS.lan.")).dnsProblem())
-        assertEquals(DnsProblem.TooManySystemNames, draft.system((0..DnsLookups.MAX_SYSTEM_NAMES).map { "n$it.lan" }).dnsProblem())
+        assertEquals(DnsProblem.TooManySystemNames, draft.system((0..DnsDomain.MAX_SYSTEM_NAMES).map { "n$it.lan" }).dnsProblem())
         val saved = draft.system(listOf(" *.internal.lan ", "nas.home.arpa")).compose(strict = true)
         assertEquals(listOf("*.internal.lan", "nas.home.arpa"), saved.getJSONObject("DnsLookups").strings("SystemDomains"))
         // Off again: the profile goes back to Remote and Domestic.
-        assertFalse(RoutingDraft.load(saved).system(null).compose().has("DnsLookups"))
+        assertFalse(RoutingDraft.load(saved, domain = replay).system(null).compose().has("DnsLookups"))
         // Through the saved state.
-        assertEquals(listOf("nas.home.arpa"), RoutingDraft.decode(draft.system(listOf("nas.home.arpa")).encode()).dns.system)
+        assertEquals(listOf("nas.home.arpa"), RoutingDraft.decode(draft.system(listOf("nas.home.arpa")).encode(), domain = replay).dns.system)
     }
 
     @Test fun explicitDnsScopeSurvivesEmptyListsAndUndoRestoresTheOwner() {
-        val draft = RoutingDraft.open(JSONObject(profile)).dnsScope(1,true).addSource("https://lists.example/a.txt","dns")!!
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay).dnsScope(1, true).addSource("https://lists.example/a.txt", "dns")!!
         assertTrue(draft.compose(strict = true).has("DomesticDNSDomains"))
         val id = draft.dnsRows[1].lists.single()
-        val three = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = "127.0.0.3") }.dnsScope(2,true).moveDnsList(id,2)
-        val duplicate = three.dnsRow(2) { it.copy(ip = three.dnsRows[1].ip) }.dnsSites(2,listOf("full:internal.lan"))
-        val undo = RoutingChanges.describe(duplicate.compose(),duplicate.sources(three.sources.filterNot { it.string("id") == id }).compose()).single { it.kind == ChangeKind.Removed }.revert()
-        assertEquals(listOf(id),RoutingDraft.load(undo).dnsRows[2].lists)
+        val three = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = "127.0.0.3") }.dnsScope(2, true).moveDnsList(id, 2)
+        val duplicate = three.dnsRow(2) { it.copy(ip = three.dnsRows[1].ip) }.dnsSites(2, listOf("full:internal.lan"))
+        val undo = RoutingChanges.describe(duplicate.compose(), duplicate.sources(three.sources.filterNot { it.string("id") == id }).compose(), domain = replay)
+            .single { it.kind == ChangeKind.Removed }.revert()
+        assertEquals(listOf(id), RoutingDraft.load(undo, domain = replay).dnsRows[2].lists)
         val edited = duplicate.dnsRow(2) { it.copy(ip = "127.0.0.4") }.sources(duplicate.sources.filterNot { it.string("id") == id })
-        val restoredEdit = RoutingChanges.describe(duplicate.compose(),edited.compose()).single { it.kind == ChangeKind.Removed }.revert()
-        assertEquals(listOf(id),RoutingDraft.load(restoredEdit).dnsRows[2].lists)
+        val restoredEdit = RoutingChanges.describe(duplicate.compose(), edited.compose(), domain = replay)
+            .single { it.kind == ChangeKind.Removed }.revert()
+        assertEquals(listOf(id), RoutingDraft.load(restoredEdit, domain = replay).dnsRows[2].lists)
         val before = three.compose()
         val after = three.sources(three.sources.filterNot { it.string("id") == id }).compose()
-        val restored = RoutingChanges.describe(before, after).single { it.kind == ChangeKind.Removed }.revert()
-        assertEquals(listOf(id), RoutingDraft.load(restored).dnsRows[2].lists)
+        val restored = RoutingChanges.describe(before, after, domain = replay).single { it.kind == ChangeKind.Removed }.revert()
+        assertEquals(listOf(id), RoutingDraft.load(restored, domain = replay).dnsRows[2].lists)
     }
 
     @Test fun rejectBlankResolversAndNewMalformedFixedNames() {
-        val draft = RoutingDraft.open(JSONObject(profile))
-        for (row in listOf(DnsRow("DoU"), DnsRow("DoH", ip = "127.0.0.1"))) {
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
+        for (row in listOf(DnsRow(type = "DoU"), DnsRow(type = "DoH", ip = "127.0.0.1"))) {
             assertThrows(AppFailure::class.java) { draft.dnsRow(1) { row }.compose(strict = true) }
         }
         assertThrows(AppFailure::class.java) { draft.hosts(listOf("a..lan" to "127.0.0.1")).compose(strict = true) }
-        val original = JSONObject(profile).put("DnsHosts",obj("bad!name" to "127.0.0.1"))
-        assertTrue(RoutingDraft.open(original).compose(strict = true).getJSONObject("DnsHosts").has("bad!name"))
+        val original = JSONObject(profile).put("DnsHosts", obj("bad!name" to "127.0.0.1"))
+        assertTrue(RoutingDraft.open(original, domain = replay).compose(strict = true).getJSONObject("DnsHosts").has("bad!name"))
     }
 
     @Test fun unsubmittedSitesStayWithTheResolver() {
-        val draft = RoutingDraft.open(JSONObject(profile)).dnsScope(1,true)
-            .dnsRow(1) { it.copy(pending = "private.lan") }.moveDnsRow(1,-1)
-        val moved = RoutingDraft.decode(draft.encode())
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay).dnsScope(1, true)
+            .dnsRow(1) { it.copy(pending = "private.lan") }.moveDnsRow(1, -1)
+        val moved = RoutingDraft.decode(draft.encode(), domain = replay)
         assertEquals("private.lan", moved.dnsRows.first().pending)
         assertEquals("", moved.dnsRows.last().pending)
-        assertEquals("private.lan", RoutingDraft.load(moved.moveDnsRow(0,1).compose(), moved).dnsRows.last().pending)
+        assertEquals("private.lan", RoutingDraft.load(moved.moveDnsRow(0, 1).compose(), moved).dnsRows.last().pending)
     }
 
     @Test fun unrelatedUndoPreservesPendingInputAndImportedKeys() {
-        val edited = RoutingDraft.open(null).dnsScope(1,true).dnsRow(1) { it.copy(pending = "private.lan") }
+        val edited = RoutingDraft.open(null, domain = replay).dnsScope(1, true).dnsRow(1) { it.copy(pending = "private.lan") }
             .hosts(listOf("a..lan" to "127.0.0.1"))
-        val loaded = RoutingDraft.load(edited.compose(),edited)
-        assertEquals("private.lan",loaded.dnsRows[1].pending)
+        val loaded = RoutingDraft.load(edited.compose(), edited)
+        assertEquals("private.lan", loaded.dnsRows[1].pending)
         assertThrows(AppFailure::class.java) { loaded.compose(strict = true) }
     }
 
     @Test fun sameEndpointReorderKeepsRemainingListsAndSites() {
-        var draft = RoutingDraft.open(null).dnsScope(1,true)
-        for (name in listOf("a","b","c")) draft = draft.addSource("https://lists.example/$name","dns")!!
+        var draft = RoutingDraft.open(null, domain = replay).dnsScope(1, true)
+        for (name in listOf("a", "b", "c")) draft = draft.addSource("https://lists.example/$name", "dns")!!
         val ids = draft.dnsRows[1].lists
-        draft = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = draft.dnsRows[1].ip) }.dnsScope(2,true)
-            .moveDnsList(ids[1],2).moveDnsList(ids[2],2)
-        val moved = draft.moveDnsRow(2,-1).sources(draft.sources.dropLast(1))
-        val undo = RoutingChanges.describe(draft.compose(),moved.compose()).single { it.kind == ChangeKind.Removed }.revert()
-        assertEquals(ids.drop(1), RoutingDraft.load(undo).dnsRows[1].lists)
-        val pending = RoutingDraft.open(null).dnsScope(1,true).dnsSites(1,listOf("full:a.lan","full:a.lan"))
+        draft = draft.addDnsRow()!!.dnsRow(2) { it.copy(ip = draft.dnsRows[1].ip) }.dnsScope(2, true)
+            .moveDnsList(ids[1], 2).moveDnsList(ids[2], 2)
+        val moved = draft.moveDnsRow(2, -1).sources(draft.sources.dropLast(1))
+        val undo = RoutingChanges.describe(draft.compose(), moved.compose(), domain = replay).single { it.kind == ChangeKind.Removed }.revert()
+        assertEquals(ids.drop(1), RoutingDraft.load(undo, domain = replay).dnsRows[1].lists)
+        val pending = RoutingDraft.open(null, domain = replay).dnsScope(1, true).dnsSites(1, listOf("full:a.lan", "full:a.lan"))
             .dnsRow(1) { it.copy(pending = "private.lan") }
-        assertEquals("private.lan",RoutingDraft.load(pending.compose(),pending).dnsRows[1].pending)
+        assertEquals("private.lan", RoutingDraft.load(pending.compose(), pending).dnsRows[1].pending)
     }
 
     @Test fun wildcardHostsAreNamesAndExactOnesStayDistinct() {
-        val draft = RoutingDraft.open(JSONObject(profile))
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
         val hosts = draft.hosts(listOf("*.internal.lan" to "192.0.2.11", "db.internal.lan" to "192.0.2.10", "*.dev.internal.lan" to "192.0.2.12")).compose(strict = true)
         assertEquals(setOf("*.internal.lan", "db.internal.lan", "*.dev.internal.lan"), hosts.getJSONObject("DnsHosts").keys().asSequence().toSet())
         for (rows in listOf(listOf("a.*.lan" to "192.0.2.1"), listOf("*.lan" to "192.0.2.1", "*.LAN." to "192.0.2.2"), listOf("nas.lan" to "192.0.2.1", "nas.lan." to "192.0.2.2")))
@@ -288,17 +295,17 @@ class RoutingDraftTest {
     }
 
     @Test fun dnsLookupsChangesAreOneLineUndoneTogether() {
-        val before = RoutingDraft.open(JSONObject(profile)).compose()
-        val after = RoutingDraft.load(before).addDnsRow()!!.dnsRow(2) { it.copy(ip = "203.0.113.53") }.set("Name", "Away").compose()
-        val changes = RoutingChanges.describe(before, after)
+        val before = RoutingDraft.open(JSONObject(profile), domain = replay).compose()
+        val after = RoutingDraft.load(before, domain = replay).addDnsRow()!!.dnsRow(2) { it.copy(ip = "203.0.113.53") }.set("Name", "Away").compose()
+        val changes = RoutingChanges.describe(before, after, domain = replay)
         assertEquals(setOf("~ Setting dnsLookups → []", "~ Setting profileName → []"), changes.map { it.toString() }.toSet())
         val undone = changes.single { it.subject == "dnsLookups" }.revert()
-        assertEquals(listOf("~ Setting profileName → []"), RoutingChanges.describe(before, undone).map { it.toString() })
+        assertEquals(listOf("~ Setting profileName → []"), RoutingChanges.describe(before, undone, domain = replay).map { it.toString() })
         assertEquals("dnsLookups", RoutingChanges.settingLabel("DnsLookups"))
     }
 
     @Test fun flagsReadAsTheDecoderReadsThem() {
-        val draft = RoutingDraft.open(JSONObject("""{"FakeDns": true, "GlobalProxy": false}"""))
+        val draft = RoutingDraft.open(JSONObject("""{"FakeDns": true, "GlobalProxy": false}"""), domain = replay)
         assertTrue("The legacy key counts", draft.flag("FakeDNS"))
         assertFalse(draft.flag("GlobalProxy"))
         assertTrue("Missing: the decoder's default", draft.flag("UseChunkFiles"))
@@ -307,20 +314,20 @@ class RoutingDraftTest {
     }
 
     @Test fun downloadedListsStopAtTheLimit() {
-        var draft = RoutingDraft.open(null)
+        var draft = RoutingDraft.open(null, domain = replay)
         repeat(RoutingDraft.MAX_SOURCES) { draft = draft.addSource("https://lists.example/$it.txt", "proxy")!! }
         assertNull(draft.addSource("https://lists.example/more.txt", "proxy"))
         assertEquals("subdomains", draft.sources.first().string("matchMode"))
     }
 
     @Test fun eachChangeIsListedAndUndoneAlone() {
-        val before = RoutingDraft.open(JSONObject(profile)).compose()
-        val after = RoutingDraft.load(before).add(PathAction.Direct, "domain:example.org", false).move(PathAction.Proxy, PathAction.Direct, "geosite:youtube")
+        val before = RoutingDraft.open(JSONObject(profile), domain = replay).compose()
+        val after = RoutingDraft.load(before, domain = replay).add(PathAction.Direct, "domain:example.org", false).move(PathAction.Proxy, PathAction.Direct, "geosite:youtube")
             .remove(PathAction.Direct, "domain:ru").shift(PathAction.Proxy, -1).flag("GlobalProxy", false)
             .dnsRow(0) { it.copy(type = "DoU", ip = "1.1.1.1") }.set("Name", "Away")
             .sources(listOf(JSONObject(before.getJSONArray("ManagedSources").getJSONObject(0).toString()).put("destination", "proxy"),
                 obj("id" to "b", "url" to "https://other.example/list.txt", "destination" to "dns", "matchMode" to "exact"))).compose()
-        val changes = RoutingChanges.describe(before, after)
+        val changes = RoutingChanges.describe(before, after, domain = replay)
         assertEquals(listOf("+ Added domain:example.org →direct []", "→ Moved geosite:youtube proxy→direct []", "− Removed domain:ru direct→ []",
             "→ Moved lists.example block→proxy []", "+ Added other.example →dns []", "~ Order RouteOrder → [Block, Proxy, Direct]",
             "~ Fallback GlobalProxy → []"), changes.take(7).map { it.toString() })
@@ -331,7 +338,7 @@ class RoutingDraftTest {
         // Each undo takes back its own change and leaves the others.
         for (change in changes) {
             val undone = change.revert()
-            val left = RoutingChanges.describe(before, undone)
+            val left = RoutingChanges.describe(before, undone, domain = replay)
             assertEquals("Undo of $change", changes.filter { it !== change }.map { it.toString() }, left.map { it.toString() })
         }
         // A removal comes back where it was.
@@ -339,23 +346,23 @@ class RoutingDraftTest {
         // A moved rule goes back into its own group.
         assertEquals(listOf("geosite:youtube"), changes.first { it.kind == ChangeKind.Moved }.revert().strings("ProxySites"))
         // Everything undone: nothing left.
-        val all = changes.fold(after) { value, change -> RoutingChanges.describe(before, value).first { it.toString() == change.toString() }.revert() }
-        assertTrue(RoutingChanges.describe(before, all).isEmpty())
+        val all = changes.fold(after) { value, change -> RoutingChanges.describe(before, value, domain = replay).first { it.toString() == change.toString() }.revert() }
+        assertTrue(RoutingChanges.describe(before, all, domain = replay).isEmpty())
         assertTrue(RoutingChanges.same(before, all))
     }
 
     @Test fun otherSourceEditsAndRemovalsAreListed() {
-        val before = RoutingDraft.open(JSONObject(profile)).compose()
-        val edited = RoutingDraft.load(before).sources(listOf(JSONObject(before.getJSONArray("ManagedSources").getJSONObject(0).toString()).put("matchMode", "exact"))).compose()
-        assertEquals(listOf("~ Edited lists.example → []"), RoutingChanges.describe(before, edited).map { it.toString() })
-        val removed = RoutingDraft.load(before).sources(emptyList()).compose()
-        val line = RoutingChanges.describe(before, removed).single()
+        val before = RoutingDraft.open(JSONObject(profile), domain = replay).compose()
+        val edited = RoutingDraft.load(before, domain = replay).sources(listOf(JSONObject(before.getJSONArray("ManagedSources").getJSONObject(0).toString()).put("matchMode", "exact"))).compose()
+        assertEquals(listOf("~ Edited lists.example → []"), RoutingChanges.describe(before, edited, domain = replay).map { it.toString() })
+        val removed = RoutingDraft.load(before, domain = replay).sources(emptyList()).compose()
+        val line = RoutingChanges.describe(before, removed, domain = replay).single()
         assertEquals("− Removed lists.example block→ []", line.toString())
         assertEquals(1, line.revert().getJSONArray("ManagedSources").length())
         // Hosts, Fake DNS and the list files each have their own name.
-        val settings = RoutingDraft.load(before).flag("FakeDNS", true).set("UseChunkFiles", "false").set("Geoipurl", "https://x/geoip.dat").compose()
-        assertEquals(setOf("keepDomainIdentity", "reduceRoutingDataSize", "geoipUrl"), RoutingChanges.describe(before, settings).map { it.subject }.toSet())
-        assertTrue(RoutingChanges.describe(before, RoutingDraft.load(before).compose()).isEmpty())
+        val settings = RoutingDraft.load(before, domain = replay).flag("FakeDNS", true).set("UseChunkFiles", "false").set("Geoipurl", "https://x/geoip.dat").compose()
+        assertEquals(setOf("keepDomainIdentity", "reduceRoutingDataSize", "geoipUrl"), RoutingChanges.describe(before, settings, domain = replay).map { it.subject }.toSet())
+        assertTrue(RoutingChanges.describe(before, RoutingDraft.load(before, domain = replay).compose(), domain = replay).isEmpty())
     }
 
     @Test fun largeRuleListsDiffInLinearTime() {
@@ -365,7 +372,7 @@ class RoutingDraftTest {
         val before = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(beforeDirect), "ProxySites" to JSONArray(listOf("domain:keep.example")))
         val after = obj("RouteOrder" to "block-direct-proxy", "DirectSites" to JSONArray(afterDirect), "ProxySites" to JSONArray(listOf("domain:keep.example", beforeDirect[count - 2])))
         val start = System.nanoTime()
-        val changes = RoutingChanges.describe(before, after)
+        val changes = RoutingChanges.describe(before, after, domain = replay)
         val elapsedMs = (System.nanoTime() - start) / 1_000_000
         assertEquals(listOf(
             "+ Added domain:added.example →direct []",
@@ -381,8 +388,8 @@ class RoutingDraftTest {
             obj("id" to "b", "url" to "https://b.example/list.txt", "destination" to "direct", "matchMode" to "subdomains"),
             obj("id" to "c", "url" to "https://c.example/list.txt", "destination" to "proxy", "matchMode" to "exact"),
         )))
-        val before = RoutingDraft.open(base).compose()
-        val draft = RoutingDraft.load(before)
+        val before = RoutingDraft.open(base, domain = replay).compose()
+        val draft = RoutingDraft.load(before, domain = replay)
 
         // Bounds and zero-step no-ops keep the same draft instance.
         assertSame(draft, draft.shiftSource(0, -1))
@@ -396,24 +403,24 @@ class RoutingDraftTest {
         assertEquals(listOf("c", "a", "b"), reordered.sources.map { it.string("id") })
         val reorderedComposed = reordered.compose()
         assertFalse(RoutingChanges.same(before, reorderedComposed))
-        val onlyOrder = RoutingChanges.describe(before, reorderedComposed)
+        val onlyOrder = RoutingChanges.describe(before, reorderedComposed, domain = replay)
         assertEquals(listOf("~ Setting managedSourcesOrder → []"), onlyOrder.map { it.toString() })
         val undoneOrder = onlyOrder.single().revert()
-        assertTrue(RoutingChanges.describe(before, undoneOrder).isEmpty())
+        assertTrue(RoutingChanges.describe(before, undoneOrder, domain = replay).isEmpty())
         assertTrue(RoutingChanges.same(before, undoneOrder))
 
         // Adding or removing without reordering surviving sources does not report an order change.
         val addedOnly = draft.addSource("https://d.example/list.txt", "block")!!.compose()
-        assertFalse(RoutingChanges.describe(before, addedOnly).any { it.subject == "managedSourcesOrder" })
+        assertFalse(RoutingChanges.describe(before, addedOnly, domain = replay).any { it.subject == "managedSourcesOrder" })
         val removedOnly = draft.sources(draft.sources.filterIndexed { index, _ -> index != 1 }).compose()
-        assertFalse(RoutingChanges.describe(before, removedOnly).any { it.subject == "managedSourcesOrder" })
+        assertFalse(RoutingChanges.describe(before, removedOnly, domain = replay).any { it.subject == "managedSourcesOrder" })
 
         // Reorder + edit + add: each change undoes independently and undoing all returns to baseline.
         val editedSources = draft.shiftSource(2, -1).sources.map { item ->
             if (item.string("id") == "b") item.copy().put("matchMode", "exact") else item
         } + obj("id" to "d", "url" to "https://d.example/list.txt", "destination" to "dns", "matchMode" to "exact")
         val combined = draft.sources(editedSources).compose()
-        val changes = RoutingChanges.describe(before, combined)
+        val changes = RoutingChanges.describe(before, combined, domain = replay)
         assertEquals(listOf(
             "~ Edited b.example → []",
             "+ Added d.example →dns []",
@@ -421,10 +428,147 @@ class RoutingDraftTest {
         ), changes.map { it.toString() })
         for (change in changes) {
             val undone = change.revert()
-            assertEquals("Undo of $change", changes.filter { it !== change }.map { it.toString() }, RoutingChanges.describe(before, undone).map { it.toString() })
+            assertEquals("Undo of $change", changes.filter { it !== change }.map { it.toString() }, RoutingChanges.describe(before, undone, domain = replay).map { it.toString() })
         }
-        val allUndone = changes.fold(combined) { value, change -> RoutingChanges.describe(before, value).first { it.toString() == change.toString() }.revert() }
-        assertTrue(RoutingChanges.describe(before, allUndone).isEmpty())
+        val allUndone = changes.fold(combined) { value, change -> RoutingChanges.describe(before, value, domain = replay).first { it.toString() == change.toString() }.revert() }
+        assertTrue(RoutingChanges.describe(before, allUndone, domain = replay).isEmpty())
         assertTrue(RoutingChanges.same(before, allUndone))
+    }
+
+    @Test fun unsupportedDnsLookupsArePreservedAndRefuseOverwrite() {
+        val v2 = JSONObject(profile).put("DnsLookups", JSONObject("""{"Version": 2, "Resolvers": [{"Type": "DoU", "IP": "192.0.2.1"}]}"""))
+        val before = v2.toString()
+        val draft = RoutingDraft.open(v2, domain = replay)
+        assertTrue(draft.dns.unsupported)
+        assertEquals(DnsProblem.Unsupported, draft.dnsProblem())
+        assertNull(draft.addDnsRow())
+        assertSame(draft, draft.removeDnsRow(0))
+        assertSame(draft, draft.moveDnsRow(1, -1))
+        assertSame(draft, draft.dnsScope(1, true))
+        // Non-strict preview preserves the unknown DnsLookups verbatim.
+        val preview = draft.compose(strict = false)
+        assertEquals(2, preview.getJSONObject("DnsLookups").getInt("Version"))
+        // Strict save refuses without mutating the original profile.
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { draft.compose(strict = true) }.code)
+        assertEquals(before, v2.toString())
+        assertEquals(AddSystemNamesResult.Rejected(DnsProblem.Unsupported), draft.addSystemNames("one.lan"))
+        // Encoded/decoded draft preserves unsupported state.
+        val restored = RoutingDraft.decode(draft.encode(), domain = replay)
+        assertTrue(restored.dns.unsupported)
+        assertEquals(DnsProblem.Unsupported, restored.dnsProblem())
+    }
+
+    @Test fun encodeDecodeRemainsBackwardCompatibleWithLegacySavedDrafts() {
+        val legacySaved = """{
+            "profile": {"Name": "Old", "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "DnsHosts": {"bad!name": "127.0.0.1"}},
+            "hosts": [["bad!name", "127.0.0.1"]],
+            "dns": {
+                "rows": [
+                    {"type": "DoU", "url": "", "ip": "1.1.1.1", "lists": [], "stash": [], "pending": ""},
+                    {"type": "DoU", "url": "", "ip": "8.8.8.8", "lists": [], "stash": ["domain:ru"], "pending": "wip.lan"}
+                ],
+                "domesticDomainsAbsent": true
+            }
+        }"""
+        val decoded = RoutingDraft.decode(legacySaved, domain = replay)
+        assertEquals(listOf("r0", "r1"), decoded.dns.rows.map(DnsRow::id))
+        assertFalse(decoded.dns.unsupported)
+        assertFalse(decoded.customDns)
+        assertEquals(listOf("bad!name"), decoded.importedHosts)
+        assertEquals(listOf("domain:ru"), decoded.dnsRows[1].stash)
+        assertEquals("wip.lan", decoded.dnsRows[1].pending)
+        assertEquals("r2", decoded.addDnsRow()!!.dns.rows.last().id)
+        val composed = decoded.compose(strict = true)
+        assertEquals("127.0.0.1", composed.getJSONObject("DnsHosts").string("bad!name"))
+    }
+
+    @Test fun stashAndPendingRestoreByRowIdentityAcrossReorderAndScopeUndo() {
+        val opened = RoutingDraft.open(JSONObject(profile), domain = replay)
+            .dnsScope(1, true).dnsSites(1, listOf("domain:ru")).dnsRow(1) { it.copy(pending = "stay-on-domestic") }
+            .dnsScope(1, false)
+            .moveDnsRow(1, -1)
+        // Reorder in composed profile swaps positions back so row identity must NOT follow r0/r1 index.
+        val swappedBack = opened.moveDnsRow(0, 1).compose()
+        val reloaded = RoutingDraft.load(swappedBack, opened)
+        assertEquals("", reloaded.dnsRows[0].pending)
+        assertEquals(emptyList<String>(), reloaded.dnsRows[0].stash)
+        assertEquals("stay-on-domestic", reloaded.dnsRows[1].pending)
+        assertEquals(listOf("domain:ru"), reloaded.dnsRows[1].stash)
+        // Unique endpoint fallback when Undo changes a row's domains.
+        val scoped = RoutingDraft.open(JSONObject(profile), domain = replay)
+            .dnsScope(1, true).dnsSites(1, listOf("domain:a.example")).dnsRow(1) { it.copy(pending = "keep-me") }
+        val changedDomains = scoped.dnsSites(1, listOf("domain:b.example")).compose()
+        val afterDomainUndo = RoutingDraft.load(changedDomains, scoped)
+        assertEquals("keep-me", afterDomainUndo.dnsRows[1].pending)
+    }
+
+    @Test fun addSystemNamesDeduplicatesAndRejectsInvalidWithoutMutating() {
+        val base = RoutingDraft.open(JSONObject(profile), domain = replay).system(listOf("nas.lan"))
+        val added = base.addSystemNames("NAS.lan., *.internal.lan   пример.рф, xn--e1afmkfd.xn--p1ai")
+        assertTrue(added is AddSystemNamesResult.Added)
+        val next = (added as AddSystemNamesResult.Added).draft
+        assertEquals(listOf("nas.lan", "*.internal.lan", "пример.рф"), next.dns.system)
+        // Invalid entry returns typed error without mutating draft.dns.system.
+        val rejected = next.addSystemNames("good.lan a.*.lan")
+        assertEquals(AddSystemNamesResult.Rejected(DnsProblem.BadName("a.*.lan")), rejected)
+        assertEquals(listOf("nas.lan", "*.internal.lan", "пример.рф"), next.dns.system)
+        // Over-limit rejects cleanly without mutating.
+        val atLimit = base.system((0 until DnsDomain.MAX_SYSTEM_NAMES).map { "s$it.lan" })
+        assertEquals(AddSystemNamesResult.Rejected(DnsProblem.TooManySystemNames), atLimit.addSystemNames("overflow.lan"))
+        // Blank input is a no-op.
+        val blank = next.addSystemNames(" ,  ")
+        assertTrue(blank is AddSystemNamesResult.Added && blank.draft === next)
+    }
+
+    @Test fun customDnsProjectsOnlyCustomFieldsAndEnforcesCustomInvariants() {
+        val custom = RoutingDraft.open(JSONObject(profile), customDns = true, domain = replay)
+        assertTrue(custom.customDns)
+        assertTrue(RoutingDraft.decode(custom.encode(), domain = replay).customDns)
+        val saved = custom.compose(strict = true)
+        assertTrue(DnsChoice.CUSTOM_FIELDS.containsAll(saved.keys().asSequence().toList()))
+        assertFalse(saved.has("Name"))
+        assertFalse(saved.has("DirectSites"))
+        assertFalse(saved.has("ProviderNote"))
+        // Custom DNS rejects geodata rules in resolver domains.
+        val geo = custom.dnsScope(1, true).dnsSites(1, listOf("geosite:cn"))
+        assertTrue(geo.dnsProblem() is DnsProblem.InvalidResolver)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { geo.compose(strict = true) }.code)
+        // Custom DNS rejects managed DNS lists.
+        val withList = custom.addSource("https://lists.example/a.txt", "dns")!!
+        assertEquals(DnsProblem.Other("customDnsListsForbidden"), withList.dnsProblem())
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { withList.compose(strict = true) }.code)
+    }
+
+    @Test fun dnsComposeIsCachedOncePerImmutableRevision() {
+        var composeCalls = 0
+        val counting: (String, JSONObject) -> JSONObject = { op, payload ->
+            if (op == "dnsCompose") composeCalls++
+            replay(op, payload)
+        }
+        val draft = RoutingDraft.open(JSONObject(profile), domain = counting)
+        assertEquals(0, composeCalls)
+        assertEquals(2, draft.dnsRows.size)
+        assertNull(draft.dnsProblem())
+        val preview = draft.compose(strict = false)
+        val saved = draft.compose(strict = true)
+        assertTrue(RoutingChanges.same(preview, saved))
+        assertEquals("dnsRows, dnsProblem, preview compose, and strict compose must share one dnsCompose call", 1, composeCalls)
+    }
+
+    @Test fun domainTransportErrorsPropagateWithoutFallback() {
+        val failing: (String, JSONObject) -> JSONObject = { _, _ -> throw AppFailure("invalid_input") }
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { RoutingDraft.open(JSONObject(profile), domain = failing) }.code)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { RoutingDraft.load(JSONObject(profile), domain = failing) }.code)
+        val draft = RoutingDraft.open(JSONObject(profile), domain = replay)
+        val decodedFailing = RoutingDraft.decode(draft.system(listOf("nas.lan")).encode(), domain = failing)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { decodedFailing.dnsRows }.code)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { decodedFailing.dnsProblem() }.code)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { decodedFailing.compose(strict = false) }.code)
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { decodedFailing.addSystemNames("extra.lan") }.code)
+        // RoutingChanges.describe propagates domain errors when reverting a removed DNS source with DnsLookups.
+        val before = draft.dnsScope(1, true).addSource("https://lists.example/a.txt", "dns")!!.addDnsRow()!!.dnsRow(2) { it.copy(ip = "203.0.113.53") }.compose()
+        val after = RoutingDraft.load(before, domain = replay).sources(emptyList()).compose()
+        val removed = RoutingChanges.describe(before, after, domain = failing).single { it.kind == ChangeKind.Removed && it.from == "dns" }
+        assertEquals("invalid_input", assertThrows(AppFailure::class.java) { removed.revert() }.code)
     }
 }
