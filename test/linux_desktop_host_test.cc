@@ -92,6 +92,7 @@ static int autostart_after_upgrade(const std::string& installed) {
 #include "../native/shared/version_folder_fixture_json.h"
 
 static void replay_version_folder_fixture() {
+  using elarni::test_fixture::FixtureJson;
   const std::string relative = "native/elarni-domain/tests/fixtures/version_folder_cases.json";
   g_autofree char* contents = nullptr;
   gsize length = 0;
@@ -105,8 +106,8 @@ static void replay_version_folder_fixture() {
   }
   std::string raw(contents, length);
   size_t pos = 0;
-  elarni::test_fixture::FixtureJson root;
-  assert(elarni::test_fixture::Parse(raw, pos, root) && root.kind == elarni::test_fixture::FixtureJson::Kind::kObject);
+  FixtureJson root;
+  assert(elarni::test_fixture::Parse(raw, pos, root) && root.kind == FixtureJson::Kind::kObject);
   const auto& name_cases = root.fields.at("versionNameCases").items;
   assert(name_cases.size() >= 20);
   for (const auto& entry : name_cases) {
