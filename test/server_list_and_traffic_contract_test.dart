@@ -18,6 +18,91 @@ String _fnv1a32(List<String> ids) {
 
 String _dartSort(String order) => order == 'name' ? 'alphabet' : order;
 
+typedef _OrderedServerList = ({
+  List<({SubscriptionGroup group, List<OrderedCountryGroup> countries})>
+  sources,
+  List<OrderedCountryGroup> countries,
+  List<ServerEntry> visible,
+});
+
+_OrderedServerList _orderDesktopServerList(
+  List<SubscriptionGroup> subscriptions, {
+  required String filter,
+  required String sort,
+  required bool favoritesFirst,
+  required Set<String> pinned,
+  required Map<String, PingResult> pingResults,
+  required DateTime now,
+}) {
+  int latencyOf(SubscriptionNode node) =>
+      serverLatencyScore(node, pingResults, now);
+  List<SubscriptionNode> nodesOf(SubscriptionGroup group) =>
+      orderSubscriptionNodes(
+        group,
+        [
+          for (final node in group.nodes)
+            if (filter != 'favorites' || node.favorite) node,
+        ],
+        sort: sort,
+        favoritesFirst: favoritesFirst,
+        latencyOf: latencyOf,
+      );
+  final orderedGroups = orderSubscriptionGroups(subscriptions, pinned);
+  if (filter == 'favorites') {
+    final entries = <ServerEntry>[
+      for (final group in orderedGroups)
+        for (final node in nodesOf(group)) (node: node, group: group),
+    ];
+    sortServerEntries(
+      entries,
+      sort: sort,
+      favoritesFirst: favoritesFirst,
+      pinned: pinned,
+      latencyOf: latencyOf,
+    );
+    return (sources: const [], countries: const [], visible: entries);
+  }
+  if (filter == 'country') {
+    final countries = groupServersByCountry(
+      orderedGroups,
+      owner: '',
+      nodesOf: nodesOf,
+      sort: sort,
+      favoritesFirst: favoritesFirst,
+      pinned: pinned,
+      latencyOf: latencyOf,
+    );
+    return (
+      sources: const [],
+      countries: countries,
+      visible: [for (final country in countries) ...country.nodes],
+    );
+  }
+  final sources = [
+    for (final group in orderedGroups)
+      (
+        group: group,
+        countries: groupServersByCountry(
+          [group],
+          owner: group.id,
+          nodesOf: nodesOf,
+          sort: sort,
+          favoritesFirst: favoritesFirst,
+          pinned: pinned,
+          latencyOf: latencyOf,
+        ),
+      ),
+  ];
+  return (
+    sources: sources,
+    countries: const [],
+    visible: [
+      for (final source in sources)
+        for (final country in source.countries) ...country.nodes,
+    ],
+  );
+}
+
 void main() {
   final fixture =
       jsonDecode(
@@ -107,7 +192,7 @@ void main() {
           );
         }
 
-        final result = orderDesktopServerList(
+        final result = _orderDesktopServerList(
           subscriptions,
           filter: item['filter']! as String,
           sort: _dartSort(item['order']! as String),
@@ -182,7 +267,7 @@ void main() {
           final code = countryCycle[g % countryCycle.length];
           final name =
               '${nameBuckets[g % nameBuckets.length]} ${code ?? 'Other'}';
-          final omitLocation = code == null && i.isEven;
+          final omitLocation = code == null && s.isEven;
           final node = SubscriptionNode(
             id: nid,
             name: name,
@@ -224,7 +309,7 @@ void main() {
         final order = combo['order']! as String;
         final favFirst = combo['favoritesFirst']! as bool;
         final label = '$filter/$order/fav=$favFirst';
-        final result = orderDesktopServerList(
+        final result = _orderDesktopServerList(
           subscriptions,
           filter: filter,
           sort: _dartSort(order),

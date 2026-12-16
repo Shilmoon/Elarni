@@ -29,8 +29,10 @@ struct ServerLocation: Hashable {
     return Set(reply.codes)
   }()
 
+  static var locale: Locale = .current
+
   private static func localizedName(_ code: String) -> String {
-    Locale.current.localizedString(forRegionCode: code) ?? code
+    locale.localizedString(forRegionCode: code) ?? code
   }
 
   private static func formatDisplayName(_ name: String, parsed: Parsed) -> String {

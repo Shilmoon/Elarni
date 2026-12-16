@@ -8,13 +8,6 @@ typedef OrderedCountryGroup = ({
   List<ServerEntry> nodes,
 });
 
-typedef OrderedServerList = ({
-  List<({SubscriptionGroup group, List<OrderedCountryGroup> countries})>
-  sources,
-  List<OrderedCountryGroup> countries,
-  List<ServerEntry> visible,
-});
-
 typedef _CountryGroup = ({
   String key,
   ServerLocation? location,
@@ -149,85 +142,6 @@ List<OrderedCountryGroup> groupServersByCountry(
         return (key: '$owner:$code', location: countries[code], nodes: entries);
       }(),
   ];
-}
-
-/// Builds Desktop Home's server list for [filter] using the UI ordering helpers.
-OrderedServerList orderDesktopServerList(
-  List<SubscriptionGroup> subscriptions, {
-  required String filter,
-  required String sort,
-  required bool favoritesFirst,
-  required Set<String> pinned,
-  required Map<String, PingResult> pingResults,
-  required DateTime now,
-}) {
-  int latencyOf(SubscriptionNode node) =>
-      serverLatencyScore(node, pingResults, now);
-  List<SubscriptionNode> nodesOf(SubscriptionGroup group) =>
-      orderSubscriptionNodes(
-        group,
-        [
-          for (final node in group.nodes)
-            if (filter != 'favorites' || node.favorite) node,
-        ],
-        sort: sort,
-        favoritesFirst: favoritesFirst,
-        latencyOf: latencyOf,
-      );
-  final orderedGroups = orderSubscriptionGroups(subscriptions, pinned);
-  if (filter == 'favorites') {
-    final entries = <ServerEntry>[
-      for (final group in orderedGroups)
-        for (final node in nodesOf(group)) (node: node, group: group),
-    ];
-    sortServerEntries(
-      entries,
-      sort: sort,
-      favoritesFirst: favoritesFirst,
-      pinned: pinned,
-      latencyOf: latencyOf,
-    );
-    return (sources: const [], countries: const [], visible: entries);
-  }
-  if (filter == 'country') {
-    final countries = groupServersByCountry(
-      orderedGroups,
-      owner: '',
-      nodesOf: nodesOf,
-      sort: sort,
-      favoritesFirst: favoritesFirst,
-      pinned: pinned,
-      latencyOf: latencyOf,
-    );
-    return (
-      sources: const [],
-      countries: countries,
-      visible: [for (final country in countries) ...country.nodes],
-    );
-  }
-  final sources = [
-    for (final group in orderedGroups)
-      (
-        group: group,
-        countries: groupServersByCountry(
-          [group],
-          owner: group.id,
-          nodesOf: nodesOf,
-          sort: sort,
-          favoritesFirst: favoritesFirst,
-          pinned: pinned,
-          latencyOf: latencyOf,
-        ),
-      ),
-  ];
-  return (
-    sources: sources,
-    countries: const [],
-    visible: [
-      for (final source in sources)
-        for (final country in source.countries) ...country.nodes,
-    ],
-  );
 }
 
 /// [subscriptionFailures] in the interface language, and other refresh

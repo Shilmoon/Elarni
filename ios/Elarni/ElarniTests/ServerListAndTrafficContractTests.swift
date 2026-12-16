@@ -6,11 +6,13 @@ import XCTest
 final class ServerListAndTrafficContractTests: XCTestCase {
   override func setUp() {
     super.setUp()
+    ServerLocation.locale = Locale(identifier: "en_US_POSIX")
     ServerLocation.clearCache()
   }
 
   override func tearDown() {
     ServerLocation.clearCache()
+    ServerLocation.locale = .current
     super.tearDown()
   }
 
@@ -159,7 +161,7 @@ final class ServerListAndTrafficContractTests: XCTestCase {
           "favorite": g % favEvery == 0,
           "configurationRevision": nid,
         ]
-        if !(code == nil && i % 2 == 0) {
+        if !(code == nil && s % 2 == 0) {
           var location: [String: Any] = ["russianEntry": false, "displayName": name]
           if let code {
             location["code"] = code

@@ -131,7 +131,7 @@ class ServerListAndTrafficContractTest {
             val nodesArr = JSONArray()
             for (i in 0 until perSub) {
                 val g = s * perSub + i
-                val nid = "s${s}_n%02d".format(i)
+                val nid = String.format(java.util.Locale.ROOT, "s%d_n%02d", s, i)
                 val code = if (countryCycle.isNull(g % countryCycle.length())) null else countryCycle.getString(g % countryCycle.length())
                 val name = "${nameBuckets[g % nameBuckets.size]} ${code ?: "Other"}"
                 nodesArr.put(obj("id" to nid, "name" to name, "favorite" to (g % favEvery == 0)))
