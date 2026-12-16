@@ -76,6 +76,10 @@ func Invoke(requestJSON string) (response string) {
 	if err := json.Unmarshal([]byte(requestJSON), &request); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}
+	if isStrictPolicyMethod(request.Method) ||
+		(request.Method == LibXrayMethodRunXrayFromJson && payloadHasPolicyManifestKey(request.Payload)) {
+		return encodeInvokeResponse(nil, errInvalidPolicyEnvelope)
+	}
 	return InvokeRequest(request)
 }
 
@@ -682,6 +686,7 @@ var (
 	errInvalidPolicyEnvelope       = fmt.Errorf("%w: invalid invoke envelope", xray.ErrPolicyInvalid)
 	errTrailingPolicyEnvelope      = fmt.Errorf("%w: unexpected trailing token in invoke envelope", xray.ErrPolicyInvalid)
 	errUnsupportedPolicyAPIVersion = fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid)
+	errJSONNestingDepthExceeded    = fmt.Errorf("%w: JSON nesting depth exceeds limit", xray.ErrPolicyInvalid)
 	errInvalidReloadPolicyPayload  = fmt.Errorf("%w: invalid reloadRoutingWithPolicy payload", xray.ErrPolicyInvalid)
 	errTrailingReloadPolicyPayload = fmt.Errorf("%w: unexpected trailing token in reloadRoutingWithPolicy payload", xray.ErrPolicyInvalid)
 )
@@ -892,6 +897,9 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 		}
 		valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
 		if err != nil {
+			if errors.Is(err, errJSONNestingDepthExceeded) {
+				return LibXrayInvokeRequest{}, true, err
+			}
 			return syntaxFail()
 		}
 		valSlice := trimmed[valStart:valEnd]
@@ -914,7 +922,7 @@ func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
 				}
 			}
 		case "payload":
-			if payloadHasPolicyManifestKey(valSlice) {
+			if !sawPolicyMethod && payloadHasPolicyManifestKey(valSlice) {
 				sawPolicyManifest = true
 			}
 			if key == "payload" {
@@ -1033,7 +1041,11 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 	if len(trimmed) == 0 {
 		return request, false, nil
 	}
-	hasPolicyManifest := false
+	var (
+		hasPolicyManifest bool
+		configSpan        []byte
+		failoverSpan      []byte
+	)
 	err := scanStrictJSONObject(trimmed, "runXrayFromJson", errInvalidRunXrayPayload,
 		errTrailingRunXrayPayload,
 		func(key string, pos int) (int, error) {
@@ -1047,9 +1059,7 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 				if bytes.Equal(valSlice, []byte("null")) {
 					return pos, errors.New("invalid runXrayFromJson configJSON")
 				}
-				if err := json.Unmarshal(valSlice, &request.ConfigJSON); err != nil {
-					return pos, err
-				}
+				configSpan = valSlice
 				return valEnd, nil
 			case "failover":
 				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
@@ -1058,11 +1068,7 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 				}
 				valSlice := trimmed[valStart:valEnd]
 				if !bytes.Equal(valSlice, []byte("null")) {
-					var spec xray.FailoverSpec
-					if err := json.Unmarshal(valSlice, &spec); err != nil {
-						return pos, err
-					}
-					request.Failover = &spec
+					failoverSpan = valSlice
 				}
 				return valEnd, nil
 			case "policyManifest":
@@ -1093,6 +1099,18 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 		})
 	if err != nil {
 		return request, false, err
+	}
+	if len(configSpan) > 0 {
+		if err := json.Unmarshal(configSpan, &request.ConfigJSON); err != nil {
+			return request, false, err
+		}
+	}
+	if len(failoverSpan) > 0 {
+		var spec xray.FailoverSpec
+		if err := json.Unmarshal(failoverSpan, &spec); err != nil {
+			return request, false, err
+		}
+		request.Failover = &spec
 	}
 	return request, hasPolicyManifest, nil
 }
@@ -1128,13 +1146,16 @@ func scanJSONValueSpan(src []byte, start int, maxLen int) (int, int, bool, error
 
 func scanJSONValue(window []byte, pos int, depth int) (int, bool, error) {
 	if depth > maxRunXrayJSONDepth {
-		return pos, false, errInvalidRunXrayPayload
+		return pos, false, errJSONNestingDepthExceeded
 	}
 	if pos >= len(window) {
 		return pos, true, io.ErrUnexpectedEOF
 	}
 	switch window[pos] {
 	case '{':
+		if depth >= maxRunXrayJSONDepth {
+			return pos, false, errJSONNestingDepthExceeded
+		}
 		pos = skipJSONWS(window, pos+1)
 		if pos >= len(window) {
 			return pos, true, io.ErrUnexpectedEOF
@@ -1183,6 +1204,9 @@ func scanJSONValue(window []byte, pos int, depth int) (int, bool, error) {
 			return pos, false, errInvalidRunXrayPayload
 		}
 	case '[':
+		if depth >= maxRunXrayJSONDepth {
+			return pos, false, errJSONNestingDepthExceeded
+		}
 		pos = skipJSONWS(window, pos+1)
 		if pos >= len(window) {
 			return pos, true, io.ErrUnexpectedEOF
@@ -1405,7 +1429,10 @@ func invokeReloadRoutingWithPolicy(payload json.RawMessage) string {
 func decodeReloadRoutingWithPolicyPayload(payload json.RawMessage) (ReloadRoutingWithPolicyRequest, error) {
 	var request ReloadRoutingWithPolicyRequest
 	trimmed := bytes.TrimSpace(payload)
-	var hasConfig, hasManifest, hasSession, hasRevision bool
+	var (
+		hasConfig, hasManifest, hasSession, hasRevision bool
+		configSpan, sessionSpan, revisionSpan           []byte
+	)
 	err := scanStrictJSONObject(trimmed, "reloadRoutingWithPolicy", errInvalidReloadPolicyPayload, errTrailingReloadPolicyPayload,
 		func(key string, pos int) (int, error) {
 			switch key {
@@ -1414,9 +1441,7 @@ func decodeReloadRoutingWithPolicyPayload(payload json.RawMessage) (ReloadRoutin
 				if err != nil || valStart >= valEnd || trimmed[valStart] != '"' {
 					return pos, fmt.Errorf("%w: configJSON must be a string", xray.ErrPolicyInvalid)
 				}
-				if err := json.Unmarshal(trimmed[valStart:valEnd], &request.ConfigJSON); err != nil || request.ConfigJSON == "" {
-					return pos, fmt.Errorf("%w: configJSON must be a non-empty string", xray.ErrPolicyInvalid)
-				}
+				configSpan = trimmed[valStart:valEnd]
 				hasConfig = true
 				return valEnd, nil
 			case "policyManifest":
@@ -1439,9 +1464,7 @@ func decodeReloadRoutingWithPolicyPayload(payload json.RawMessage) (ReloadRoutin
 				if err != nil || valStart >= valEnd || trimmed[valStart] != '"' {
 					return pos, fmt.Errorf("%w: session must be a string", xray.ErrPolicyInvalid)
 				}
-				if err := json.Unmarshal(trimmed[valStart:valEnd], &request.Session); err != nil || request.Session == "" {
-					return pos, fmt.Errorf("%w: session must be a non-empty string", xray.ErrPolicyInvalid)
-				}
+				sessionSpan = trimmed[valStart:valEnd]
 				hasSession = true
 				return valEnd, nil
 			case "expectedRevision":
@@ -1449,11 +1472,7 @@ func decodeReloadRoutingWithPolicyPayload(payload json.RawMessage) (ReloadRoutin
 				if err != nil {
 					return pos, fmt.Errorf("%w: invalid expectedRevision", xray.ErrPolicyInvalid)
 				}
-				rev, err := parseStrictUint64Bytes(trimmed[valStart:valEnd])
-				if err != nil {
-					return pos, fmt.Errorf("%w: expectedRevision must be an unsigned integer", xray.ErrPolicyInvalid)
-				}
-				request.ExpectedRevision = rev
+				revisionSpan = trimmed[valStart:valEnd]
 				hasRevision = true
 				return valEnd, nil
 			default:
@@ -1465,6 +1484,17 @@ func decodeReloadRoutingWithPolicyPayload(payload json.RawMessage) (ReloadRoutin
 	}
 	if !hasConfig || !hasManifest || !hasSession || !hasRevision {
 		return request, fmt.Errorf("%w: reloadRoutingWithPolicy payload missing required fields", xray.ErrPolicyInvalid)
+	}
+	rev, err := parseStrictUint64Bytes(revisionSpan)
+	if err != nil {
+		return request, fmt.Errorf("%w: expectedRevision must be an unsigned integer", xray.ErrPolicyInvalid)
+	}
+	request.ExpectedRevision = rev
+	if err := json.Unmarshal(sessionSpan, &request.Session); err != nil || request.Session == "" {
+		return request, fmt.Errorf("%w: session must be a non-empty string", xray.ErrPolicyInvalid)
+	}
+	if err := json.Unmarshal(configSpan, &request.ConfigJSON); err != nil || request.ConfigJSON == "" {
+		return request, fmt.Errorf("%w: configJSON must be a non-empty string", xray.ErrPolicyInvalid)
 	}
 	return request, nil
 }

@@ -418,38 +418,63 @@ func TestInvokePublicBoundaryZeroCopyOversizedManifestAndStrictOuterEnvelope(t *
 	}
 
 	// 1. Public Invoke(...) rejects 4 MiB oversized manifests for both reloadRoutingWithPolicy and
-	// runXrayFromJson (with payload after or before method) with constant bounded allocations and
-	// without copying the 4 MiB manifest bytes.
+	// runXrayFromJson (with payload after or before method, and even when preceded by a 4 MiB
+	// configJSON) with constant bounded allocations and without copying either large field.
 	pad4MiB := strings.Repeat("a", 4*1024*1024)
+	cfg4MiB := strings.Repeat("x", 4*1024*1024)
 	oversizedEnvelopes := map[string]string{
-		"reload payload after method":  `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10}}`,
-		"reload payload before method": `{"payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10},"method":"reloadRoutingWithPolicy","apiVersion":1}`,
-		"runXray payload after method": `{"apiVersion":1,"method":"runXrayFromJson","payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}"}}`,
+		"reload payload after method":               `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10}}`,
+		"reload payload before method":              `{"payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10},"method":"reloadRoutingWithPolicy","apiVersion":1}`,
+		"reload 4MiB configJSON before manifest":    `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"session":"s","expectedRevision":10}}`,
+		"runXray payload after method":              `{"apiVersion":1,"method":"runXrayFromJson","payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}"}}`,
+		"runXray 4MiB configJSON before manifest":   `{"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"}}}`,
+		"runXray payload before method 4MiB config": `{"payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"}},"method":"runXrayFromJson","apiVersion":1}`,
+	}
+	assertBoundedInvoke := func(t *testing.T, name, env, wantErr string) {
+		t.Helper()
+		resp, _ := invokePolicyCallRaw(t, env)
+		if resp.Success || !strings.Contains(resp.Err, wantErr) {
+			t.Fatalf("%s: got %+v, want error containing %q", name, resp, wantErr)
+		}
+		// Warm up once, then measure both allocation count and total bytes allocated.
+		_ = Invoke(env)
+		allocs := testing.AllocsPerRun(5, func() {
+			_ = Invoke(env)
+		})
+		if allocs > 48 {
+			t.Fatalf("%s: Invoke triggered %v allocations (expected <= 48)", name, allocs)
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range 5 {
+			_ = Invoke(env)
+		}
+		runtime.ReadMemStats(&after)
+		bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / 5
+		if bytesPerCall >= 64*1024 {
+			t.Fatalf("%s: Invoke allocated %d bytes/call (expected < 64 KiB; large field was copied)", name, bytesPerCall)
+		}
 	}
 	for name, env := range oversizedEnvelopes {
 		t.Run("oversized_"+name, func(t *testing.T) {
-			resp, _ := invokePolicyCallRaw(t, env)
-			if resp.Success || !strings.Contains(resp.Err, "policy_manifest_oversized") {
-				t.Fatalf("%s: got %+v, want policy_manifest_oversized", name, resp)
-			}
-			// Warm up once, then measure both allocation count and total bytes allocated.
-			_ = Invoke(env)
-			allocs := testing.AllocsPerRun(5, func() {
-				_ = Invoke(env)
-			})
-			if allocs > 48 {
-				t.Fatalf("%s: Invoke triggered %v allocations (expected <= 48)", name, allocs)
-			}
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			for range 5 {
-				_ = Invoke(env)
-			}
-			runtime.ReadMemStats(&after)
-			bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / 5
-			if bytesPerCall >= 64*1024 {
-				t.Fatalf("%s: Invoke allocated %d bytes/call (expected < 64 KiB; 4 MiB manifest was copied)", name, bytesPerCall)
-			}
+			assertBoundedInvoke(t, name, env, "policy_manifest_oversized")
+		})
+	}
+
+	// 1b. Incomplete outer envelope scan (129 nested arrays in an unknown outer field preceding
+	// method) must reject directly without falling back to permissive json.Unmarshal or copying
+	// a subsequent 4 MiB manifest.
+	deep129Empty := strings.Repeat("[", 129) + strings.Repeat("]", 129)
+	deep129Val := strings.Repeat("[", 129) + "0" + strings.Repeat("]", 129)
+	deepOuterCases := map[string]string{
+		"129-deep empty unknown before policyCapabilities":   `{"extra":` + deep129Empty + `,"apiVersion":1,"method":"policyCapabilities"}`,
+		"129-deep value unknown before policyCapabilities":   `{"extra":` + deep129Val + `,"apiVersion":1,"method":"policyCapabilities"}`,
+		"129-deep unknown before reload with 4MiB manifest":  `{"extra":` + deep129Val + `,"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"session":"s","expectedRevision":10}}`,
+		"129-deep unknown before runXray with 4MiB manifest": `{"extra":` + deep129Empty + `,"apiVersion":1,"method":"runXrayFromJson","payload":{"configJSON":"` + cfg4MiB + `","policyManifest":{"version":1,"pad":"` + pad4MiB + `"}}}`,
+	}
+	for name, env := range deepOuterCases {
+		t.Run("deep_outer_"+name, func(t *testing.T) {
+			assertBoundedInvoke(t, name, env, "policy_invalid")
 		})
 	}
 
