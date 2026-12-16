@@ -115,7 +115,8 @@ class CheckChangedSelection(unittest.TestCase):
         self.write(path, '{}\n')
         self.assertEqual(
             self.selection()[0],
-            sorted(['flutter', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'ios', 'rust', 'swift'],
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
         )
         (self.root / path).unlink()
 

@@ -372,6 +372,7 @@ class RecoveryDecisionsTest {
                 ?: throw AssertionError("Unexpected recoveryDecision request: $op $payload")
         }
         val opCounts = HashMap<String, Int>()
+        var chooseReplayed = 0
 
         for (case in cases) {
             val name = case.getString("name")
@@ -426,6 +427,7 @@ class RecoveryDecisionsTest {
                     !payload.isNull("current") &&
                     payload.has("lastSwitch")
                 ) {
+                    chooseReplayed++
                     val automation = Automation(JSONObject(), exactFixture).apply {
                         lastSwitch = payload.getDouble("lastSwitch")
                     }
@@ -452,12 +454,16 @@ class RecoveryDecisionsTest {
         for (op in listOf("round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor")) {
             assertTrue("Expected >= 3 cases for $op", (opCounts[op] ?: 0) >= 3)
         }
+        assertTrue("Expected at least one Android Automation.choose replay case", chooseReplayed > 0)
     }
 
     @Test fun hostDecoderRejectsUnsupportedSchemaVersion() {
         for (bad in listOf(
             obj("schemaVersion" to 2, "tcp443" to true),
             obj("schemaVersion" to 0, "tcp443" to true),
+            obj("schemaVersion" to 1.5, "tcp443" to true),
+            obj("schemaVersion" to "1", "tcp443" to true),
+            obj("schemaVersion" to true, "tcp443" to true),
             obj("tcp443" to true),
         )) {
             val error = runCatching { Automation.tcp443(JSONObject()) { _, _ -> bad } }.exceptionOrNull()

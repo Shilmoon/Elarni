@@ -324,6 +324,11 @@ bool _validTargets(List<Map> targets) {
     final status = (t['expectedStatus'] as num?)?.toInt() ?? -1;
     final body = t['expectedBody'] as String? ?? '';
     if (!RegExp(r'^[A-Za-z0-9._-]{1,64}$').hasMatch(id) || !ids.add(id)) return false;
+    final lower = url.toLowerCase();
+    if (!(lower.startsWith('http://') || lower.startsWith('https://')) ||
+        url.contains('\\')) {
+      return false;
+    }
     final uri = Uri.tryParse(url);
     final host = _targetHost(url);
     if (uri == null ||

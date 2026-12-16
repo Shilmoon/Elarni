@@ -209,6 +209,7 @@ class RecoveryTargetsTest {
         for (invalidPrimary in listOf(
             target("own-1", "", 204, ""),
             target("own-1", "https://new.example/204", "abc", ""),
+            target("own-1", "https:/example.com/", 204, ""),
         )) {
             val planned = Automation.planTargets(automatic = false, hasBackups = false, primary = invalidPrimary)
             val result = Automation.planSave(saved, enabled = false, fastest = false, draftNodes = emptyList(),

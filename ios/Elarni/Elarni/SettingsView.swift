@@ -958,7 +958,13 @@ extension AutomationConfiguration {
     ) {
       config.nodeIDs = plan.nodeIDs
       config.policy = plan.policy
-      config.targets = plan.targets
+      if !enabled && draftEdited {
+        var candidate = config
+        candidate.targets = plan.targets
+        config.targets = (try? candidate.validate()) != nil ? plan.targets : saved.targets
+      } else {
+        config.targets = plan.targets
+      }
     }
     config.subscriptionID = selectedSubscriptionID
     config.russianEntryNodeIDs = config.nodeIDs.filter { russianEntryNodeIDs.contains($0) }

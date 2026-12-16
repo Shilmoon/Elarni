@@ -736,6 +736,13 @@ fn validate_targets(targets: &[EditorTarget]) -> bool {
         {
             return false;
         }
+        let prefix = target.url.get(..8).unwrap_or(&target.url);
+        if !(prefix.len() >= 7 && prefix[..7].eq_ignore_ascii_case("http://")
+            || prefix.len() >= 8 && prefix[..8].eq_ignore_ascii_case("https://"))
+            || target.url.contains('\\')
+        {
+            return false;
+        }
         let Ok(parsed) = Url::parse(&target.url) else {
             return false;
         };

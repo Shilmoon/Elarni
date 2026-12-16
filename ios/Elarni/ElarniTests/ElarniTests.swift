@@ -5667,23 +5667,25 @@ final class ElarniTests: XCTestCase {
   func testRecoverySwitchedOffWithAnUnusableAddressKeepsTheSavedChecks() throws {
     let custom = AutomationConfiguration.Target(id: "primary", url: "https://check.example/ok", expectedStatus: 200, expectedBody: "ok")
     let saved = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["A"], targets: [custom])
-    // "My own address" with the URL cleared, then the switch turned off.
-    let off = AutomationConfiguration.derived(
-      saved: saved,
-      enabled: false,
-      draftEdited: true,
-      draftServers: [],
-      selectedID: "A",
-      selectedSubscriptionID: "s1",
-      availableNodeIDs: ["A"],
-      fastest: false,
-      ownAddress: true,
-      typedTarget: .init(id: "primary", url: "", expectedStatus: 200, expectedBody: "ok"),
-      initialTargets: saved.targets
-    )
-    XCTAssertFalse(off.enabled)
-    XCTAssertEqual(off.targets, [custom])
-    try off.validate()
+    // "My own address" with an empty or single-slash URL, then the switch turned off.
+    for invalidURL in ["", "https:/example.com/"] {
+      let off = AutomationConfiguration.derived(
+        saved: saved,
+        enabled: false,
+        draftEdited: true,
+        draftServers: [],
+        selectedID: "A",
+        selectedSubscriptionID: "s1",
+        availableNodeIDs: ["A"],
+        fastest: false,
+        ownAddress: true,
+        typedTarget: .init(id: "primary", url: invalidURL, expectedStatus: 200, expectedBody: "ok"),
+        initialTargets: saved.targets
+      )
+      XCTAssertFalse(off.enabled)
+      XCTAssertEqual(off.targets, [custom], "invalidURL=\(invalidURL)")
+      try off.validate()
+    }
   }
 
   func testRecoveryDecisionsFixtureReplayAndSchemaGuard() throws {

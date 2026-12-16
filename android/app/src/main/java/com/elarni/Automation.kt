@@ -183,7 +183,7 @@ class Automation(
             domain: (String, JSONObject) -> JSONObject = defaultDomain,
         ): JSONObject {
             val reply = domain("recoveryDecision", payload)
-            if (reply.optInt("schemaVersion", -1) != 1) throw AppFailure("invalid_automation")
+            if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_automation")
             return reply
         }
         private fun editorTarget(target: JSONObject) = obj(
@@ -310,10 +310,16 @@ class Automation(
                 ),
                 domain,
             )
+            val candidateTargets = reply.objects("targets")
+            val finalTargets = if (!enabled && planEdited && runCatching { validateTargets(candidateTargets) }.isFailure) {
+                saved.objects("targets")
+            } else {
+                candidateTargets
+            }
             return PlannedSave(
                 nodeIDs = reply.strings("nodeIds"),
                 policy = reply.getString("policy"),
-                targets = reply.objects("targets"),
+                targets = finalTargets,
             )
         }
         /** Liveness targets when failover names none; instrumentation points them at its fixture. */

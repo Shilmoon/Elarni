@@ -12,10 +12,6 @@ DomainRequest? recoveryDomainOverride;
 ElarniDomainFfi? _defaultRecoveryFfi;
 
 ElarniDomainFfi _openDefaultRecoveryFfi() {
-  final envPath = Platform.environment['ELARNI_TEST_DOMAIN'];
-  if (envPath != null && envPath.isNotEmpty) {
-    return ElarniDomainFfi.openLibrary(envPath);
-  }
   if (Platform.isMacOS) return ElarniDomainFfi.openProcess();
   if (Platform.isLinux) {
     return ElarniDomainFfi.openLibrary(
