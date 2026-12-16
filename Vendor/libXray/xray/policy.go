@@ -116,6 +116,7 @@ type PolicySession struct {
 	sessionID        string
 	manifest         PolicyManifest
 	groupsByBalancer map[string]int
+	memberTags       map[string]struct{}
 	ruleSlotByTag    map[string]int
 	ownersByTag      map[string][]PolicyOwner
 }
@@ -202,6 +203,28 @@ func (s *PolicySession) OwnersByTag(tag string) []PolicyOwner {
 	return slices.Clone(s.ownersByTag[tag])
 }
 
+// OwnsBalancer reports whether balancer is a managed policy balancer in this session.
+func (s *PolicySession) OwnsBalancer(balancer string) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.groupsByBalancer[balancer]
+	return ok
+}
+
+// OwnsOutbound reports whether tag is reserved by this policy session (blockTag or any
+// declared policy group member tag).
+func (s *PolicySession) OwnsOutbound(tag string) bool {
+	if s == nil || tag == "" {
+		return false
+	}
+	if tag == s.manifest.BlockTag {
+		return true
+	}
+	_, ok := s.memberTags[tag]
+	return ok
+}
+
 func (g PolicyGroup) clone() PolicyGroup {
 	out := g
 	out.Members = slices.Clone(g.Members)
@@ -236,8 +259,12 @@ func newPolicySession(manifest *PolicyManifest) *PolicySession {
 	_, _ = rand.Read(id)
 	cloned := manifest.clone()
 	groupsByBalancer := make(map[string]int, len(cloned.Groups))
+	memberTags := make(map[string]struct{})
 	for _, g := range cloned.Groups {
 		groupsByBalancer[g.Balancer] = g.Slot
+		for _, m := range g.Members {
+			memberTags[m.Tag] = struct{}{}
+		}
 	}
 	ruleSlotByTag := make(map[string]int, len(cloned.Rules))
 	for _, r := range cloned.Rules {
@@ -251,7 +278,8 @@ func newPolicySession(manifest *PolicyManifest) *PolicySession {
 	}
 	return &PolicySession{
 		sessionID: hex.EncodeToString(id), manifest: cloned,
-		groupsByBalancer: groupsByBalancer, ruleSlotByTag: ruleSlotByTag, ownersByTag: ownersByTag,
+		groupsByBalancer: groupsByBalancer, memberTags: memberTags,
+		ruleSlotByTag: ruleSlotByTag, ownersByTag: ownersByTag,
 	}
 }
 
@@ -284,14 +312,22 @@ func DecodePolicyManifest(raw json.RawMessage) (*PolicyManifest, error) {
 		return nil, fmt.Errorf("%w: %w: unsupported version %d", ErrPolicyInvalid, ErrPolicyManifestVersion, ver)
 	}
 	if err := checkClosedKeys(root,
-		[]string{"version", "revision", "blockTag", "requiresDefaultProxy", "groups", "rules", "owners"},
-		[]string{"configDigest", "requiredRuleSets"}, "policyManifest"); err != nil {
+		[]string{"version", "revision", "configDigest", "blockTag", "requiresDefaultProxy", "groups", "rules", "owners"},
+		[]string{"requiredRuleSets"}, "policyManifest"); err != nil {
 		return nil, err
 	}
 	manifest := PolicyManifest{Version: ver}
 	if manifest.Revision, err = strictUint64(root["revision"], "revision"); err != nil {
 		return nil, err
 	}
+	digest, err := strictNonEmptyString(root["configDigest"], "configDigest")
+	if err != nil {
+		return nil, err
+	}
+	if !isLowerHexSHA256(digest) {
+		return nil, fmt.Errorf("%w: configDigest must be 64 lowercase hex characters", ErrPolicyInvalid)
+	}
+	manifest.ConfigDigest = digest
 	if manifest.BlockTag, err = strictValidTag(root["blockTag"], "blockTag"); err != nil {
 		return nil, err
 	}
@@ -299,16 +335,6 @@ func DecodePolicyManifest(raw json.RawMessage) (*PolicyManifest, error) {
 		manifest.RequiresDefaultProxy = reqProxy
 	} else {
 		return nil, fmt.Errorf("%w: requiresDefaultProxy must be a boolean", ErrPolicyInvalid)
-	}
-	if rawDigest, ok := root["configDigest"]; ok {
-		digest, err := strictNonEmptyString(rawDigest, "configDigest")
-		if err != nil {
-			return nil, err
-		}
-		if !isLowerHexSHA256(digest) {
-			return nil, fmt.Errorf("%w: configDigest must be 64 lowercase hex characters", ErrPolicyInvalid)
-		}
-		manifest.ConfigDigest = digest
 	}
 	if rawSets, ok := root["requiredRuleSets"]; ok {
 		sets, err := strictStringSlice(rawSets, "requiredRuleSets", maxPolicyRequiredRuleSets)
@@ -379,7 +405,10 @@ func decodePolicyGroups(val any) ([]PolicyGroup, error) {
 		if g.Members, err = decodePolicyMembers(obj["members"]); err != nil {
 			return nil, err
 		}
-		if selRaw, ok := obj["selected"]; ok && selRaw != nil {
+		if selRaw, ok := obj["selected"]; ok {
+			if selRaw == nil {
+				return nil, fmt.Errorf("%w: groups.selected must be omitted when unset, not null", ErrPolicyInvalid)
+			}
 			n, err := strictNonNegInt(selRaw, "groups.selected")
 			if err != nil {
 				return nil, err
@@ -497,10 +526,19 @@ func decodePolicyOwners(val any) ([]PolicyOwner, error) {
 }
 
 func validatePolicyManifestStructure(m *PolicyManifest) error {
+	if !isLowerHexSHA256(m.ConfigDigest) {
+		return fmt.Errorf("%w: configDigest must be a 64-character lowercase hex SHA-256", ErrPolicyInvalid)
+	}
+	if !isValidPolicyOwnedTag(m.BlockTag) {
+		return fmt.Errorf("%w: blockTag %q must use the reserved %q namespace", ErrPolicyInvalid, m.BlockTag, policyManagedPrefix)
+	}
 	balancers := make(map[string]struct{}, len(m.Groups))
 	for i, g := range m.Groups {
 		if g.Slot != i {
 			return fmt.Errorf("%w: group slot %d must be contiguous at index %d", ErrPolicyInvalid, g.Slot, i)
+		}
+		if !isValidPolicyOwnedTag(g.Balancer) {
+			return fmt.Errorf("%w: group balancer %q must use the reserved %q namespace", ErrPolicyInvalid, g.Balancer, policyManagedPrefix)
 		}
 		if _, dup := balancers[g.Balancer]; dup {
 			return fmt.Errorf("%w: duplicate group balancer %q", ErrPolicyInvalid, g.Balancer)
@@ -510,6 +548,9 @@ func validatePolicyManifestStructure(m *PolicyManifest) error {
 		for j, mem := range g.Members {
 			if mem.Slot != j {
 				return fmt.Errorf("%w: group %d member slot %d must be contiguous at index %d", ErrPolicyInvalid, g.Slot, mem.Slot, j)
+			}
+			if !isValidPolicyOwnedTag(mem.Tag) {
+				return fmt.Errorf("%w: policy member %q must use the reserved %q namespace", ErrPolicyInvalid, mem.Tag, policyManagedPrefix)
 			}
 			if _, dup := seenMembers[mem.Tag]; dup {
 				return fmt.Errorf("%w: group %d contains duplicate member tag %q", ErrPolicyInvalid, g.Slot, mem.Tag)
@@ -581,6 +622,7 @@ func validatePolicyManifestStructure(m *PolicyManifest) error {
 type compiledBalancer struct {
 	tag                 string
 	selectors           []string
+	selectorIsArray     bool
 	selectorInvalid     bool
 	fallbackTag         string
 	hasExplicitStrategy bool
@@ -649,7 +691,7 @@ func parseCompiledPolicyGraph(configJSON string) (*compiledPolicyGraph, error) {
 					return nil, fmt.Errorf("duplicate outbound tag %q", tag)
 				}
 				graph.outbounds[tag] = strings.ToLower(proto)
-				if strings.HasPrefix(tag, policyManagedPrefix) {
+				if hasPolicyPrefixFold(tag) {
 					graph.hasPolicyTag = true
 				}
 			}
@@ -712,23 +754,39 @@ func parseCompiledRouting(obj map[string]any) (compiledRouting, bool) {
 			if _, dup := cr.balancers[tag]; dup && cr.dupBalancer == "" {
 				cr.dupBalancer = tag
 			}
-			if strings.HasPrefix(tag, policyManagedPrefix) {
+			if hasPolicyPrefixFold(tag) {
 				hasPolicyTag = true
 			}
 			cb := compiledBalancer{tag: tag}
 			cb.fallbackTag, _ = foldedString(bObj, "fallbacktag")
+			if hasPolicyPrefixFold(cb.fallbackTag) {
+				hasPolicyTag = true
+			}
 			if rawSel, present := foldedEntry(bObj, "selector"); present {
-				if list, ok := rawSel.([]any); ok {
-					cb.selectors = make([]string, 0, len(list))
-					for _, el := range list {
+				switch sel := rawSel.(type) {
+				case []any:
+					cb.selectorIsArray = true
+					cb.selectors = make([]string, 0, len(sel))
+					for _, el := range sel {
 						s, ok := el.(string)
 						if !ok {
 							cb.selectorInvalid = true
 							break
 						}
+						if hasPolicySelectorFold(s) {
+							hasPolicyTag = true
+						}
 						cb.selectors = append(cb.selectors, s)
 					}
-				} else {
+				case string:
+					// Xray's conf.StringList splits bare strings on commas.
+					cb.selectors = strings.Split(sel, ",")
+					for _, s := range cb.selectors {
+						if hasPolicySelectorFold(s) {
+							hasPolicyTag = true
+						}
+					}
+				default:
 					cb.selectorInvalid = true
 				}
 			} else {
@@ -758,7 +816,7 @@ func parseCompiledRouting(obj map[string]any) (compiledRouting, bool) {
 			ruleTag, _ := foldedString(rObj, "ruletag")
 			balancerTag, _ := foldedString(rObj, "balancertag")
 			outboundTag, _ := foldedString(rObj, "outboundtag")
-			if strings.HasPrefix(balancerTag, policyManagedPrefix) {
+			if hasPolicyPrefixFold(ruleTag) || hasPolicyPrefixFold(balancerTag) || hasPolicyPrefixFold(outboundTag) {
 				hasPolicyTag = true
 			}
 			cr.rules = append(cr.rules, compiledRule{ruleTag: ruleTag, balancerTag: balancerTag, outboundTag: outboundTag})
@@ -794,17 +852,16 @@ func ValidatePolicyManifestConfig(configJSON string, manifest *PolicyManifest) e
 }
 
 func validatePolicyGraph(configJSON string, graph *compiledPolicyGraph, manifest *PolicyManifest) error {
-	if manifest.ConfigDigest != "" {
-		sum := sha256.Sum256([]byte(configJSON))
-		actual := hex.EncodeToString(sum[:])
-		if subtle.ConstantTimeCompare([]byte(manifest.ConfigDigest), []byte(actual)) != 1 {
-			return fmt.Errorf("%w: configDigest does not match configJSON", ErrPolicyInvalid)
-		}
+	sum := sha256.Sum256([]byte(configJSON))
+	actual := hex.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(manifest.ConfigDigest), []byte(actual)) != 1 {
+		return fmt.Errorf("%w: configDigest does not match configJSON", ErrPolicyInvalid)
 	}
-	if graph.hasMarker {
-		if err := validatePolicyMarker(graph.markerValue, manifest); err != nil {
-			return err
-		}
+	if !graph.hasMarker {
+		return fmt.Errorf("%w: compiled config missing required %s marker", ErrPolicyInvalid, policyMarkerKey)
+	}
+	if err := validatePolicyMarker(graph.markerValue, manifest); err != nil {
+		return err
 	}
 	if manifest.RequiresDefaultProxy && graph.outboundCount == 0 {
 		return fmt.Errorf("%w: requiresDefaultProxy requires at least one outbound", ErrPolicyInvalid)
@@ -815,12 +872,6 @@ func validatePolicyGraph(configJSON string, graph *compiledPolicyGraph, manifest
 	}
 	if blockProto != "blackhole" {
 		return fmt.Errorf("%w: blockTag %q must use blackhole protocol, got %q", ErrPolicyInvalid, manifest.BlockTag, blockProto)
-	}
-	if !graph.baseRouting.hasSection {
-		return fmt.Errorf("%w: compiled config requires a routing section", ErrPolicyInvalid)
-	}
-	if graph.baseRouting.dupBalancer != "" {
-		return fmt.Errorf("%w: duplicate balancer tag %q in routing.balancers", ErrPolicyInvalid, graph.baseRouting.dupBalancer)
 	}
 
 	reservedTags, reservedBalancers := collectReservedPolicyTags(graph, manifest.BlockTag)
@@ -837,19 +888,14 @@ func validatePolicyGraph(configJSON string, graph *compiledPolicyGraph, manifest
 	}
 
 	declaredBalancers := make(map[string]int, len(manifest.Groups))
+	policyOwnedTags := map[string]bool{manifest.BlockTag: true}
 	for _, g := range manifest.Groups {
 		if reservedBalancers[g.Balancer] {
 			return fmt.Errorf("%w: policy balancer %q collides with reserved recovery balancer", ErrPolicyInvalid, g.Balancer)
 		}
-		bal, found := graph.baseRouting.balancers[g.Balancer]
-		if !found {
-			return fmt.Errorf("%w: declared policy balancer %q not found in routing.balancers", ErrPolicyInvalid, g.Balancer)
-		}
-		if err := validateManagedBalancer(bal, manifest.BlockTag); err != nil {
-			return err
-		}
 		declaredBalancers[g.Balancer] = g.Slot
 		for _, mem := range g.Members {
+			policyOwnedTags[mem.Tag] = true
 			if reservedTags[mem.Tag] {
 				return fmt.Errorf("%w: policy member %q collides with reserved tag", ErrPolicyInvalid, mem.Tag)
 			}
@@ -866,54 +912,79 @@ func validatePolicyGraph(configJSON string, graph *compiledPolicyGraph, manifest
 			}
 		}
 	}
-	for btag := range graph.baseRouting.balancers {
-		if strings.HasPrefix(btag, policyManagedPrefix) {
-			if _, declared := declaredBalancers[btag]; !declared {
-				return fmt.Errorf("%w: undeclared policy balancer %q in routing.balancers", ErrPolicyInvalid, btag)
-			}
-		}
-	}
-	if len(manifest.RequiredRuleSets) > 0 {
-		required := make(map[string]struct{}, len(manifest.RequiredRuleSets))
-		for _, req := range manifest.RequiredRuleSets {
-			required[req] = struct{}{}
-		}
-		available := make(map[string]struct{}, len(graph.ruleSets))
-		for _, rs := range graph.ruleSets {
-			if rs.name == "" {
-				continue
-			}
-			available[rs.name] = struct{}{}
-			if _, isReq := required[rs.name]; isReq && rs.routing.hasSection {
-				if err := validateRuleSetPolicyBalancers(rs, declaredBalancers, manifest.BlockTag); err != nil {
-					return err
-				}
-			}
-		}
-		for _, req := range manifest.RequiredRuleSets {
-			if _, ok := available[req]; !ok {
-				return fmt.Errorf("%w: required rule set %q is missing from elarniRuleSets", ErrPolicyInvalid, req)
-			}
-		}
-	}
 
-	allRoutings := make([]compiledRouting, 0, 1+len(graph.ruleSets))
-	allRoutings = append(allRoutings, graph.baseRouting)
+	// Enforce non-policy balancer isolation across primary routing and every declared rule set
+	// using Xray's exact selector decoding and matching semantics (including "" matching all tags).
+	if err := validateNonPolicyBalancerIsolation("primary", graph.baseRouting, declaredBalancers, policyOwnedTags); err != nil {
+		return err
+	}
 	for _, rs := range graph.ruleSets {
 		if rs.routing.hasSection {
-			allRoutings = append(allRoutings, rs.routing)
+			if err := validateNonPolicyBalancerIsolation("rule set "+rs.name, rs.routing, declaredBalancers, policyOwnedTags); err != nil {
+				return err
+			}
 		}
 	}
-	return validateManifestRulesAgainstRoutings(manifest, allRoutings)
+
+	// Independently validate primary routing and every required rule set scope so no required
+	// scope may omit a mandatory policy balancer or protected rule.
+	if err := validateScopeRouting("primary", graph.baseRouting, manifest, declaredBalancers); err != nil {
+		return err
+	}
+	if len(manifest.RequiredRuleSets) > 0 {
+		byName := make(map[string][]compiledRuleSet, len(graph.ruleSets))
+		for _, rs := range graph.ruleSets {
+			if rs.name != "" {
+				byName[rs.name] = append(byName[rs.name], rs)
+			}
+		}
+		for _, req := range manifest.RequiredRuleSets {
+			entries := byName[req]
+			if len(entries) == 0 {
+				return fmt.Errorf("%w: required rule set %q is missing from elarniRuleSets", ErrPolicyInvalid, req)
+			}
+			if len(entries) > 1 {
+				return fmt.Errorf("%w: duplicate required rule set %q in elarniRuleSets", ErrPolicyInvalid, req)
+			}
+			if err := validateScopeRouting("rule set "+req, entries[0].routing, manifest, declaredBalancers); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-func validateManifestRulesAgainstRoutings(manifest *PolicyManifest, routings []compiledRouting) error {
-	ruleTargets := make(map[string][]compiledRule)
-	for _, rt := range routings {
-		for _, rule := range rt.rules {
-			if rule.ruleTag != "" {
-				ruleTargets[rule.ruleTag] = append(ruleTargets[rule.ruleTag], rule)
+func validateScopeRouting(scope string, rt compiledRouting, manifest *PolicyManifest, declaredBalancers map[string]int) error {
+	if !rt.hasSection {
+		return fmt.Errorf("%w: %s requires a routing section", ErrPolicyInvalid, scope)
+	}
+	if rt.dupBalancer != "" {
+		return fmt.Errorf("%w: duplicate balancer tag %q in %s routing.balancers", ErrPolicyInvalid, rt.dupBalancer, scope)
+	}
+	for _, g := range manifest.Groups {
+		bal, found := rt.balancers[g.Balancer]
+		if !found {
+			return fmt.Errorf("%w: declared policy balancer %q not found in %s routing.balancers", ErrPolicyInvalid, g.Balancer, scope)
+		}
+		if err := validateManagedBalancer(bal, manifest.BlockTag); err != nil {
+			return fmt.Errorf("%s: %w", scope, err)
+		}
+	}
+	for btag := range rt.balancers {
+		if hasPolicyPrefixFold(btag) {
+			if _, declared := declaredBalancers[btag]; !declared {
+				return fmt.Errorf("%w: undeclared policy balancer %q in %s routing.balancers", ErrPolicyInvalid, btag, scope)
 			}
+		}
+	}
+	return validateManifestRulesForScope(scope, rt, manifest)
+}
+
+func validateManifestRulesForScope(scope string, rt compiledRouting, manifest *PolicyManifest) error {
+	ruleTargets := make(map[string][]compiledRule, len(rt.rules))
+	for _, rule := range rt.rules {
+		if rule.ruleTag != "" {
+			ruleTargets[rule.ruleTag] = append(ruleTargets[rule.ruleTag], rule)
 		}
 	}
 	for _, pr := range manifest.Rules {
@@ -921,17 +992,51 @@ func validateManifestRulesAgainstRoutings(manifest *PolicyManifest, routings []c
 		for _, tag := range pr.Tags {
 			matched := ruleTargets[tag]
 			if len(matched) == 0 {
-				return fmt.Errorf("%w: declared rule tag %q not found in active compiled routing rules", ErrPolicyInvalid, tag)
+				return fmt.Errorf("%w: declared rule tag %q not found in %s routing rules", ErrPolicyInvalid, tag, scope)
 			}
 			for _, cr := range matched {
 				if cr.outboundTag != "" || cr.balancerTag != wantBalancer {
-					return fmt.Errorf("%w: rule tag %q targets balancer=%q outbound=%q, want balancer %q",
-						ErrPolicyInvalid, tag, cr.balancerTag, cr.outboundTag, wantBalancer)
+					return fmt.Errorf("%w: %s rule tag %q targets balancer=%q outbound=%q, want balancer %q",
+						ErrPolicyInvalid, scope, tag, cr.balancerTag, cr.outboundTag, wantBalancer)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func validateNonPolicyBalancerIsolation(scope string, rt compiledRouting, declaredBalancers map[string]int, policyOwnedTags map[string]bool) error {
+	if rt.dupBalancer != "" {
+		return fmt.Errorf("%w: duplicate balancer tag %q in %s routing.balancers", ErrPolicyInvalid, rt.dupBalancer, scope)
+	}
+	for btag, bal := range rt.balancers {
+		if _, managed := declaredBalancers[btag]; managed {
+			continue
+		}
+		if bal.selectorInvalid {
+			return fmt.Errorf("%w: non-policy balancer %q in %s has invalid selector", ErrPolicyInvalid, btag, scope)
+		}
+		for _, sel := range bal.selectors {
+			for policyTag := range policyOwnedTags {
+				if xraySelectorMatches(policyTag, sel) {
+					return fmt.Errorf("%w: non-policy balancer %q in %s selector %q matches policy-owned tag %q",
+						ErrPolicyInvalid, btag, scope, sel, policyTag)
+				}
+			}
+		}
+		if bal.fallbackTag != "" && policyOwnedTags[bal.fallbackTag] {
+			return fmt.Errorf("%w: non-policy balancer %q in %s fallbackTag %q targets policy-owned tag",
+				ErrPolicyInvalid, btag, scope, bal.fallbackTag)
+		}
+	}
+	return nil
+}
+
+func xraySelectorMatches(tag, selector string) bool {
+	if exact, isExact := strings.CutPrefix(selector, exactSelectorPrefix); isExact {
+		return tag == exact
+	}
+	return strings.HasPrefix(tag, selector)
 }
 
 func validatePolicyMarker(val any, manifest *PolicyManifest) error {
@@ -945,17 +1050,15 @@ func validatePolicyMarker(val any, manifest *PolicyManifest) error {
 	if !ok {
 		return fmt.Errorf("%w: %s marker must be true or an object", ErrPolicyInvalid, policyMarkerKey)
 	}
-	if err := checkClosedKeys(obj, nil, []string{"version", "revision", "blockTag"}, policyMarkerKey+" marker"); err != nil {
+	if err := checkClosedKeys(obj, []string{"version"}, []string{"revision", "blockTag"}, policyMarkerKey+" marker"); err != nil {
 		return err
 	}
-	if v, ok := obj["version"]; ok {
-		n, err := strictNonNegInt(v, policyMarkerKey+".version")
-		if err != nil {
-			return err
-		}
-		if n != manifest.Version {
-			return fmt.Errorf("%w: %s version %d does not match manifest version %d", ErrPolicyInvalid, policyMarkerKey, n, manifest.Version)
-		}
+	n, err := strictNonNegInt(obj["version"], policyMarkerKey+".version")
+	if err != nil {
+		return err
+	}
+	if n != manifest.Version {
+		return fmt.Errorf("%w: %s version %d does not match manifest version %d", ErrPolicyInvalid, policyMarkerKey, n, manifest.Version)
 	}
 	if v, ok := obj["revision"]; ok {
 		n, err := strictUint64(v, policyMarkerKey+".revision")
@@ -995,40 +1098,12 @@ func collectReservedPolicyTags(graph *compiledPolicyGraph, blockTag string) (tag
 			tags[mem] = true
 		}
 	}
-	addTargets := func(rt compiledRouting) {
-		for btag := range balancers {
-			bal, ok := rt.balancers[btag]
-			if !ok || bal.selectorInvalid {
-				continue
-			}
-			for _, sel := range bal.selectors {
-				if exact, isExact := strings.CutPrefix(sel, exactSelectorPrefix); isExact {
-					if exact != "" {
-						tags[exact] = true
-					}
-					continue
-				}
-				if sel == "" {
-					continue
-				}
-				for obTag := range graph.outbounds {
-					if strings.HasPrefix(obTag, sel) {
-						tags[obTag] = true
-					}
-				}
-			}
-		}
-	}
-	addTargets(graph.baseRouting)
-	for _, rs := range graph.ruleSets {
-		addTargets(rs.routing)
-	}
 	return tags, balancers
 }
 
 func validateManagedBalancer(bal compiledBalancer, blockTag string) error {
 	wantSelector := exactSelectorPrefix + blockTag
-	if bal.selectorInvalid || len(bal.selectors) != 1 || bal.selectors[0] != wantSelector {
+	if bal.selectorInvalid || !bal.selectorIsArray || len(bal.selectors) != 1 || bal.selectors[0] != wantSelector {
 		return fmt.Errorf("%w: policy balancer %q must have exact initial selector [%q]", ErrPolicyInvalid, bal.tag, wantSelector)
 	}
 	if bal.fallbackTag != "" {
@@ -1040,51 +1115,41 @@ func validateManagedBalancer(bal compiledBalancer, blockTag string) error {
 	return nil
 }
 
-func validateRuleSetPolicyBalancers(rs compiledRuleSet, declaredBalancers map[string]int, blockTag string) error {
-	for btag, bal := range rs.routing.balancers {
-		_, declared := declaredBalancers[btag]
-		if !declared && !strings.HasPrefix(btag, policyManagedPrefix) {
-			continue
-		}
-		if !declared {
-			return fmt.Errorf("%w: rule set %q contains undeclared policy balancer %q", ErrPolicyInvalid, rs.name, btag)
-		}
-		if err := validateManagedBalancer(bal, blockTag); err != nil {
-			return fmt.Errorf("rule set %q: %w", rs.name, err)
-		}
-	}
-	return nil
-}
-
 // installPolicyManifest validates manifest against the constructed core instance and installed
 // rule sets, then installs managed policy groups into the router strictly before server.Start().
 func installPolicyManifest(server *core.Instance, sets *ruleSets, graph *compiledPolicyGraph, manifest *PolicyManifest) (*PolicySession, error) {
+	declaredBalancers := make(map[string]int, len(manifest.Groups))
+	for _, g := range manifest.Groups {
+		declaredBalancers[g.Balancer] = g.Slot
+	}
+	if err := validateScopeRouting("primary", graph.baseRouting, manifest, declaredBalancers); err != nil {
+		return nil, err
+	}
+	requiredPlaces := make(map[int]struct{}, len(manifest.RequiredRuleSets))
 	for _, req := range manifest.RequiredRuleSets {
-		if !sets.hasInstalled(req) {
+		place, ok := sets.placeOf(req)
+		if !ok {
 			if reason := sets.omittedReason(req); reason != "" {
 				return nil, fmt.Errorf("%w: %w: required rule set %q failed to install: %s", ErrPolicyInvalid, ErrPolicyInstallFailed, req, reason)
 			}
 			return nil, fmt.Errorf("%w: %w: required rule set %q was not installed", ErrPolicyInvalid, ErrPolicyInstallFailed, req)
 		}
-	}
-	declaredBalancers := make(map[string]int, len(manifest.Groups))
-	for _, g := range manifest.Groups {
-		declaredBalancers[g.Balancer] = g.Slot
-	}
-	activeRoutings := make([]compiledRouting, 0, 1+len(sets.places))
-	activeRoutings = append(activeRoutings, graph.baseRouting)
-	for _, place := range sets.places {
 		if place < 0 || place >= len(graph.ruleSets) {
+			return nil, fmt.Errorf("%w: %w: required rule set %q resolved to invalid index", ErrPolicyInvalid, ErrPolicyInstallFailed, req)
+		}
+		if err := validateScopeRouting("rule set "+req, graph.ruleSets[place].routing, manifest, declaredBalancers); err != nil {
+			return nil, err
+		}
+		requiredPlaces[place] = struct{}{}
+	}
+	for _, place := range sets.places {
+		if _, isReq := requiredPlaces[place]; isReq || place < 0 || place >= len(graph.ruleSets) {
 			continue
 		}
 		rs := graph.ruleSets[place]
-		if err := validateRuleSetPolicyBalancers(rs, declaredBalancers, manifest.BlockTag); err != nil {
+		if err := validateScopeRouting("rule set "+rs.name, rs.routing, manifest, declaredBalancers); err != nil {
 			return nil, err
 		}
-		activeRoutings = append(activeRoutings, rs.routing)
-	}
-	if err := validateManifestRulesAgainstRoutings(manifest, activeRoutings); err != nil {
-		return nil, err
 	}
 
 	routes, ok := server.GetFeature(routing.RouterType()).(*router.Router)
@@ -1277,4 +1342,19 @@ func isLowerHexSHA256(s string) bool {
 		}
 	}
 	return true
+}
+
+func isValidPolicyOwnedTag(tag string) bool {
+	return strings.HasPrefix(tag, policyManagedPrefix) && len(tag) > len(policyManagedPrefix)
+}
+
+func hasPolicyPrefixFold(tag string) bool {
+	return len(tag) >= len(policyManagedPrefix) && strings.EqualFold(tag[:len(policyManagedPrefix)], policyManagedPrefix)
+}
+
+func hasPolicySelectorFold(selector string) bool {
+	if len(selector) >= len(exactSelectorPrefix) && strings.EqualFold(selector[:len(exactSelectorPrefix)], exactSelectorPrefix) {
+		selector = selector[len(exactSelectorPrefix):]
+	}
+	return hasPolicyPrefixFold(selector)
 }

@@ -3,7 +3,10 @@ package libXray
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	stdlog "log"
 	"math/rand/v2"
@@ -18,6 +21,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/xtls/libxray/share"
 	"github.com/xtls/libxray/xray"
@@ -858,8 +862,10 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 		`{"type":"field","ruleTag":"elarni-rule-0","domain":["full:media.test"],"balancerTag":"elarni-policy-media"},` +
 		`{"type":"field","network":"tcp,udp","balancerTag":"elarni-failover"}` +
 		`]}}`
+	sum := sha256.Sum256([]byte(policyConfig))
+	policyDigest := hex.EncodeToString(sum[:])
 	validManifest := map[string]any{
-		"version": 1, "revision": 12, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+		"version": 1, "revision": 12, "configDigest": policyDigest, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
 		"groups": []any{map[string]any{
 			"slot": 0, "balancer": "elarni-policy-media", "strategy": "select", "selected": 0,
 			"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
@@ -896,7 +902,7 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 
 	// 2. Policy validation failure must abort BEFORE StartFailover runs.
 	badManifest := map[string]any{
-		"version": 1, "revision": 12, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+		"version": 1, "revision": 12, "configDigest": policyDigest, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
 		"groups": []any{map[string]any{
 			"slot": 0, "balancer": "elarni-policy-media", "strategy": "fallback", "selected": 0,
 			"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
@@ -931,23 +937,40 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 		t.Fatal("policy session lingered after stopXray")
 	}
 
-	// 4. Optional failover targeting a policy balancer is refused without failing the policy core.
-	collidingFailover := map[string]any{
-		"balancer": "elarni-policy-media",
-		"members":  []string{"primary", "backup"},
-		"targets":  []map[string]string{{"url": "http://probe.test/"}},
+	// 4. Optional failover colliding with policy balancer or policy members (first or standby)
+	// is refused without failing or disturbing the running policy core.
+	collidingFailovers := map[string]map[string]any{
+		"policy balancer": {
+			"balancer": "elarni-policy-media",
+			"members":  []string{"primary", "backup"},
+			"targets":  []map[string]string{{"url": "http://probe.test/"}},
+		},
+		"policy member first": {
+			"balancer": "elarni-failover",
+			"members":  []string{"elarni-policy-client-a", "backup"},
+			"targets":  []map[string]string{{"url": "http://probe.test/"}},
+		},
+		"policy member standby": {
+			"balancer": "elarni-failover",
+			"members":  []string{"primary", "elarni-policy-client-a"},
+			"targets":  []map[string]string{{"url": "http://probe.test/"}},
+		},
 	}
-	if resp := call("runXrayFromJson", map[string]any{"configJSON": policyConfig, "policyManifest": validManifest, "failover": collidingFailover}); !resp.Success {
-		t.Fatalf("policy core failed when optional failover collided: %+v", resp)
-	}
-	if !xray.GetXrayState() || xray.ActivePolicySession() == nil {
-		t.Fatal("policy core should still be running when optional failover is refused")
-	}
-	if _, running := xray.ReadFailover(); running {
-		t.Fatal("colliding failover unexpectedly started on policy balancer")
-	}
-	if err := xray.StopXray(); err != nil {
-		t.Fatal(err)
+	for name, spec := range collidingFailovers {
+		t.Run("colliding_failover_"+name, func(t *testing.T) {
+			if resp := call("runXrayFromJson", map[string]any{"configJSON": policyConfig, "policyManifest": validManifest, "failover": spec}); !resp.Success {
+				t.Fatalf("policy core failed when optional failover (%s) collided: %+v", name, resp)
+			}
+			if !xray.GetXrayState() || xray.ActivePolicySession() == nil {
+				t.Fatalf("policy core should still be running when optional failover (%s) is refused", name)
+			}
+			if _, running := xray.ReadFailover(); running {
+				t.Fatalf("colliding failover (%s) unexpectedly started", name)
+			}
+			if err := xray.StopXray(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 
 	// 5. Legacy runXrayFromJson with elarni-core passthrough options and no policy remains unchanged.
@@ -966,11 +989,135 @@ func TestInvokeRunXrayFromJSONWithPolicyManifestAndOptionalFailover(t *testing.T
 		t.Fatal(err)
 	}
 
-	// 6. Untrusted provider input smuggling forged internal policy fields is rejected through importClientProfiles.
+	// 6. Untrusted provider input smuggling forged internal policy fields or reserved
+	// elarni-policy-* tags (JSON or Clash YAML) is rejected through importClientProfiles.
 	for _, key := range []string{"elarniPolicy", "elarniPolicyManifest", "policyManifest", "elarniRuleSets"} {
 		profile := fmt.Sprintf(`{"outbounds":[{"tag":"p","protocol":"socks","settings":{"servers":[{"address":"10.0.0.1","port":1080}]}}],%q:{"version":1}}`, key)
 		if resp := call("importClientProfiles", map[string]any{"text": profile}); resp.Success {
 			t.Fatalf("importClientProfiles accepted forged provider field %q: %+v", key, resp)
 		}
+	}
+	for name, text := range map[string]string{
+		"json reserved tag":  `{"outbounds":[{"tag":"elarni-policy-client-a","protocol":"socks","settings":{"servers":[{"address":"10.0.0.1","port":1080}]}}]}`,
+		"clash reserved tag": "proxies:\n  - name: elarni-policy-client-a\n    type: vless\n    server: 198.51.100.1\n    port: 443\n    uuid: 00000000-0000-4000-8000-000000000001\n    tls: true\n",
+	} {
+		if resp := call("importClientProfiles", map[string]any{"text": text}); resp.Success {
+			t.Fatalf("importClientProfiles accepted %s: %+v", name, resp)
+		}
+	}
+}
+
+func TestInvokeRunXrayFromJSONPolicyManifestSizeBoundary(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	policyConfig := `{` +
+		`"log":{"loglevel":"none"},` +
+		`"elarniPolicy":true,` +
+		`"outbounds":[` +
+		`{"tag":"primary","protocol":"http","settings":{"address":"127.0.0.1","port":18080}},` +
+		`{"tag":"elarni-policy-block","protocol":"blackhole","settings":{}},` +
+		`{"tag":"elarni-policy-client-a","protocol":"http","settings":{"address":"127.0.0.1","port":18082}}` +
+		`],` +
+		`"routing":{` +
+		`"domainStrategy":"AsIs",` +
+		`"balancers":[` +
+		`{"tag":"elarni-policy-media","selector":["elarni-exact:elarni-policy-block"]}` +
+		`],` +
+		`"rules":[` +
+		`{"type":"field","ruleTag":"elarni-rule-0","domain":["full:media.test"],"balancerTag":"elarni-policy-media"}` +
+		`]}}`
+	sum := sha256.Sum256([]byte(policyConfig))
+	baseManifestBytes, err := json.Marshal(map[string]any{
+		"version": 1, "revision": 12, "configDigest": hex.EncodeToString(sum[:]),
+		"blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+		"groups": []any{map[string]any{
+			"slot": 0, "balancer": "elarni-policy-media", "strategy": "select", "selected": 0,
+			"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
+		}},
+		"rules":  []any{map[string]any{"slot": 0, "tags": []string{"elarni-rule-0"}, "group": 0}},
+		"owners": []any{map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 0}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	padManifest := func(targetLen int) []byte {
+		pad := targetLen - len(baseManifestBytes)
+		if pad < 0 {
+			t.Fatalf("base manifest %d exceeds targetLen %d", len(baseManifestBytes), targetLen)
+		}
+		out := make([]byte, 0, targetLen)
+		out = append(out, baseManifestBytes[:len(baseManifestBytes)-1]...)
+		out = append(out, bytes.Repeat([]byte(" "), pad)...)
+		out = append(out, '}')
+		if len(out) != targetLen {
+			t.Fatalf("padded length = %d, want %d", len(out), targetLen)
+		}
+		return out
+	}
+	buildPayload := func(manifest []byte) []byte {
+		cfgQuoted, _ := json.Marshal(policyConfig)
+		var buf bytes.Buffer
+		buf.Grow(len(cfgQuoted) + len(manifest) + 64)
+		buf.WriteString(`{"configJSON":`)
+		buf.Write(cfgQuoted)
+		buf.WriteString(`,"policyManifest":`)
+		buf.Write(manifest)
+		buf.WriteByte('}')
+		return buf.Bytes()
+	}
+
+	// 1. Exact MaxPolicyManifestBytes passes bounded zero-copy scan AND succeeds end-to-end via Invoke.
+	exactPayload := buildPayload(padManifest(xray.MaxPolicyManifestBytes))
+	req, hasManifest, err := decodeRunXrayFromJSONPayload(exactPayload)
+	if err != nil || !hasManifest || len(req.PolicyManifest) != xray.MaxPolicyManifestBytes {
+		t.Fatalf("exact boundary decode = (has=%v, len=%d, err=%v)", hasManifest, len(req.PolicyManifest), err)
+	}
+	pStart := uintptr(unsafe.Pointer(&exactPayload[0]))
+	pEnd := pStart + uintptr(len(exactPayload))
+	mStart := uintptr(unsafe.Pointer(&req.PolicyManifest[0]))
+	if mStart < pStart || mStart >= pEnd {
+		t.Fatal("exact boundary decode copied policyManifest instead of slicing payload zero-copy")
+	}
+	exactEnvelope := `{"apiVersion":1,"method":"runXrayFromJson","payload":` + string(exactPayload) + `}`
+	var exactResp invokeResponse
+	if err := json.Unmarshal([]byte(Invoke(exactEnvelope)), &exactResp); err != nil {
+		t.Fatal(err)
+	}
+	if !exactResp.Success {
+		t.Fatalf("exact MaxPolicyManifestBytes Invoke failed: %+v", exactResp)
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. MaxPolicyManifestBytes + 1 is rejected immediately with ErrPolicyManifestOversized.
+	overOnePayload := buildPayload(padManifest(xray.MaxPolicyManifestBytes + 1))
+	if _, _, err := decodeRunXrayFromJSONPayload(overOnePayload); !stderrors.Is(err, xray.ErrPolicyManifestOversized) {
+		t.Fatalf("MaxPolicyManifestBytes+1 decode err = %v, want ErrPolicyManifestOversized", err)
+	}
+	overOneEnvelope := `{"apiVersion":1,"method":"runXrayFromJson","payload":` + string(overOnePayload) + `}`
+	var overOneResp invokeResponse
+	if err := json.Unmarshal([]byte(Invoke(overOneEnvelope)), &overOneResp); err != nil {
+		t.Fatal(err)
+	}
+	if overOneResp.Success || !strings.Contains(overOneResp.Err, "policy_manifest_oversized") {
+		t.Fatalf("MaxPolicyManifestBytes+1 Invoke = %+v, want policy_manifest_oversized", overOneResp)
+	}
+	if xray.GetXrayState() || xray.ActivePolicySession() != nil {
+		t.Fatal("oversized manifest left running state behind")
+	}
+
+	// 3. Multi-MiB policyManifest aborts during bounded scanning without copying the manifest.
+	multiMiB := make([]byte, 0, 4*1024*1024+64)
+	multiMiB = append(multiMiB, `{"policyManifest":{"version":1,"pad":"`...)
+	multiMiB = append(multiMiB, bytes.Repeat([]byte("a"), 4*1024*1024)...)
+	multiMiB = append(multiMiB, `"},"configJSON":"{}"}`...)
+	if _, _, err := decodeRunXrayFromJSONPayload(multiMiB); !stderrors.Is(err, xray.ErrPolicyManifestOversized) {
+		t.Fatalf("multi-MiB decode err = %v, want ErrPolicyManifestOversized", err)
+	}
+	if allocs := testing.AllocsPerRun(5, func() {
+		_, _, _ = decodeRunXrayFromJSONPayload(multiMiB)
+	}); allocs > 16 {
+		t.Fatalf("multi-MiB oversized manifest triggered %v allocations (expected bounded constant overhead)", allocs)
 	}
 }

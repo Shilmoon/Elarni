@@ -74,7 +74,40 @@ func ValidateClientFileAccessWithPolicy(raw []byte) error {
 	})
 }
 
-const maxJSONNestingDepth = 128
+const (
+	maxJSONNestingDepth     = 128
+	reservedPolicyTagPrefix = "elarni-policy-"
+	exactSelectorPrefix     = "elarni-exact:"
+)
+
+func isReservedPolicyTag(tag string) bool {
+	return len(tag) >= len(reservedPolicyTagPrefix) && strings.EqualFold(tag[:len(reservedPolicyTagPrefix)], reservedPolicyTagPrefix)
+}
+
+func selectorItemHasReservedPolicyTag(selector string) bool {
+	if len(selector) >= len(exactSelectorPrefix) && strings.EqualFold(selector[:len(exactSelectorPrefix)], exactSelectorPrefix) {
+		selector = selector[len(exactSelectorPrefix):]
+	}
+	return isReservedPolicyTag(selector)
+}
+
+func selectorHasReservedPolicyTag(val any) bool {
+	switch sel := val.(type) {
+	case string:
+		for _, part := range strings.Split(sel, ",") {
+			if selectorItemHasReservedPolicyTag(part) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range sel {
+			if s, ok := item.(string); ok && selectorItemHasReservedPolicyTag(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // decodeStrictJSON decodes raw JSON bytes using a token stream so duplicate object keys
 // (identical, case-folded, or Unicode-folded) are rejected before Go map or typed struct
@@ -728,6 +761,14 @@ func validateClientPolicy(value any, field string, opts clientPolicyOptions) err
 			case "elarnirulesets":
 				if opts.ignoreTopLevelInbounds || opts.nested {
 					return fmt.Errorf("internal field %q is not allowed", key)
+				}
+			case "tag", "ruletag", "outboundtag", "balancertag", "fallbacktag", "dialerproxy":
+				if !opts.allowInternalPolicyMarker && isReservedPolicyTag(text) {
+					return fmt.Errorf("reserved policy tag %q is not allowed", text)
+				}
+			case "selector", "subjectselector":
+				if !opts.allowInternalPolicyMarker && selectorHasReservedPolicyTag(child) {
+					return fmt.Errorf("reserved policy tag in %q is not allowed", key)
 				}
 			case "masterkeylog":
 				if child != nil && child != "" {

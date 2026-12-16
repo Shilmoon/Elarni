@@ -259,6 +259,16 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 		len(spec.Targets) == 0 || len(spec.Targets) > failoverPages || len(spec.Transfers) > failoverPages {
 		return errors.New("failover_invalid")
 	}
+	if corePolicy != nil {
+		if corePolicy.OwnsBalancer(spec.Balancer) || corePolicy.OwnsOutbound(spec.Balancer) || hasPolicyPrefixFold(spec.Balancer) {
+			return errors.New("failover_invalid")
+		}
+		for _, tag := range spec.Members {
+			if corePolicy.OwnsOutbound(tag) || corePolicy.OwnsBalancer(tag) || hasPolicyPrefixFold(tag) {
+				return errors.New("failover_invalid")
+			}
+		}
+	}
 	for _, target := range append(append([]FailoverTarget{}, spec.Targets...), spec.Transfers...) {
 		page, err := url.Parse(target.URL)
 		if err != nil || page.Scheme != "http" && page.Scheme != "https" || page.Hostname() == "" {

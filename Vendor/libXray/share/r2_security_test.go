@@ -787,3 +787,235 @@ func TestClientPolicyRejectsForgedInternalPolicyFields(t *testing.T) {
 		}
 	}
 }
+
+func TestReservedPolicyTagsRejectedAtUntrustedImportBoundaries(t *testing.T) {
+	mustMarshal := func(v any) []byte {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	vlessOutbound := func(tag string) map[string]any {
+		return map[string]any{
+			"tag":      tag,
+			"protocol": "vless",
+			"settings": map[string]any{
+				"address": "127.0.0.1", "port": float64(443),
+				"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+			},
+		}
+	}
+
+	// Untrusted JSON profiles declaring elarni-policy-* (any case) in outbound tags, balancer
+	// tags/selectors/fallbackTag, routing rule tags/targets, or dialerProxy must be rejected.
+	badJSONCases := map[string]map[string]any{
+		"outbound tag lowercase": {
+			"outbounds": []any{vlessOutbound("elarni-policy-client-a")},
+		},
+		"outbound tag mixed case": {
+			"outbounds": []any{vlessOutbound("ELARNI-POLICY-Client-A")},
+		},
+		"balancer tag": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"tag": "elarni-policy-media", "selector": []string{"proxy"}}},
+			},
+		},
+		"balancer tag mixed case": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"tag": "Elarni-Policy-Media", "selector": []string{"proxy"}}},
+			},
+		},
+		"balancer selector array": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"tag": "bal", "selector": []string{"elarni-policy-client-a"}}},
+			},
+		},
+		"balancer selector exact": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"tag": "bal", "selector": []string{"elarni-exact:ELARNI-POLICY-block"}}},
+			},
+		},
+		"balancer selector comma string": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"tag": "bal", "selector": "proxy,elarni-policy-client-a"}},
+			},
+		},
+		"balancer fallbackTag": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"tag": "bal", "selector": []string{"proxy"}, "fallbackTag": "elarni-policy-block"}},
+			},
+		},
+		"rule ruleTag": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"rules": []any{map[string]any{"type": "field", "ruleTag": "elarni-policy-r0", "domain": []string{"example.com"}, "outboundTag": "proxy"}},
+			},
+		},
+		"rule outboundTag": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"rules": []any{map[string]any{"type": "field", "domain": []string{"example.com"}, "outboundTag": "elarni-policy-client-a"}},
+			},
+		},
+		"rule balancerTag": {
+			"outbounds": []any{vlessOutbound("proxy")},
+			"routing": map[string]any{
+				"rules": []any{map[string]any{"type": "field", "domain": []string{"example.com"}, "balancerTag": "ELARNI-POLICY-MEDIA"}},
+			},
+		},
+		"dialerProxy": {
+			"outbounds": []any{
+				map[string]any{
+					"tag":      "proxy",
+					"protocol": "vless",
+					"settings": map[string]any{
+						"address": "127.0.0.1", "port": float64(443),
+						"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+					},
+					"streamSettings": map[string]any{
+						"sockopt": map[string]any{"dialerProxy": "elarni-policy-hop"},
+					},
+				},
+			},
+		},
+	}
+	for name, cfg := range badJSONCases {
+		t.Run("json_"+name, func(t *testing.T) {
+			raw := mustMarshal(cfg)
+			if _, err := ImportClientProfiles(string(raw)); err == nil {
+				t.Fatalf("ImportClientProfiles accepted reserved policy tag (%s)", name)
+			}
+			if _, err := ConvertShareLinksToXrayJson(string(raw)); err == nil {
+				t.Fatalf("ConvertShareLinksToXrayJson accepted reserved policy tag (%s)", name)
+			}
+			if err := ValidateClientFileAccess(raw); err == nil {
+				t.Fatalf("ValidateClientFileAccess accepted reserved policy tag (%s)", name)
+			}
+			if _, err := WindowsTunnelConfig(raw, "elarni-fixture"); err == nil {
+				t.Fatalf("WindowsTunnelConfig accepted reserved policy tag (%s)", name)
+			}
+		})
+	}
+
+	// Clash YAML proxies and proxy-groups declaring elarni-policy-* (any case) must be rejected
+	// even when another legitimate proxy is present in the file.
+	badClashCases := map[string]string{
+		"clash proxy lowercase": `
+proxies:
+  - name: elarni-policy-client-a
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+`,
+		"clash proxy mixed case alongside valid proxy": `
+proxies:
+  - name: Elarni-Policy-Client-A
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+  - name: legit-proxy
+    type: vless
+    server: 198.51.100.2
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000002
+    tls: true
+`,
+		"clash group lowercase": `
+proxies:
+  - name: legit-proxy
+    type: vless
+    server: 198.51.100.2
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000002
+    tls: true
+proxy-groups:
+  - name: elarni-policy-media
+    type: select
+    proxies:
+      - legit-proxy
+`,
+		"clash group mixed case": `
+proxies:
+  - name: legit-proxy
+    type: vless
+    server: 198.51.100.2
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000002
+    tls: true
+proxy-groups:
+  - name: ELARNI-POLICY-MEDIA
+    type: select
+    proxies:
+      - legit-proxy
+`,
+	}
+	for name, yamlText := range badClashCases {
+		t.Run("clash_"+name, func(t *testing.T) {
+			if _, err := ImportClientProfiles(yamlText); err == nil {
+				t.Fatalf("ImportClientProfiles accepted reserved policy tag in %s", name)
+			}
+		})
+	}
+
+	// Trusted compiled policy config passes ValidateClientFileAccessWithPolicy.
+	compiledPolicyCfg := map[string]any{
+		"elarniPolicy": true,
+		"outbounds": []any{
+			vlessOutbound("primary"),
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole"},
+			vlessOutbound("elarni-policy-client-a"),
+		},
+		"routing": map[string]any{
+			"balancers": []any{
+				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:primary"}},
+				map[string]any{"tag": "elarni-policy-media", "selector": []string{"elarni-exact:elarni-policy-block"}},
+			},
+			"rules": []any{
+				map[string]any{"type": "field", "ruleTag": "elarni-rule-0", "domain": []string{"example.com"}, "balancerTag": "elarni-policy-media"},
+			},
+		},
+	}
+	if err := ValidateClientFileAccessWithPolicy(mustMarshal(compiledPolicyCfg)); err != nil {
+		t.Fatalf("ValidateClientFileAccessWithPolicy rejected legitimate compiled policy config: %v", err)
+	}
+
+	// Untrusted JSON with arbitrary HTTP headers or top-level remarks naming elarni-policy-*
+	// remains allowed, and Recovery metadata without reserved policy tags remains allowed.
+	headerAndRemarks := map[string]any{
+		"remarks": "elarni-policy-display-note",
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "proxy",
+				"protocol": "vless",
+				"settings": map[string]any{
+					"address": "127.0.0.1", "port": float64(443),
+					"id": "00000000-0000-4000-8000-000000000001", "encryption": "none",
+				},
+				"streamSettings": map[string]any{
+					"network": "ws",
+					"wsSettings": map[string]any{
+						"path": "/ws",
+						"headers": map[string]any{
+							"tag":                  "elarni-policy-header-value",
+							"elarni-policy-header": "ok",
+						},
+					},
+				},
+			},
+		},
+	}
+	if _, err := ImportClientProfiles(string(mustMarshal(headerAndRemarks))); err != nil {
+		t.Fatalf("ImportClientProfiles rejected HTTP headers / remarks containing elarni-policy-*: %v", err)
+	}
+}

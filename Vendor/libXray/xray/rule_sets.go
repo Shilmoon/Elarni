@@ -262,6 +262,18 @@ func (s *ruleSets) hasInstalled(name string) bool {
 	return s != nil && slices.Contains(s.installed, name)
 }
 
+// placeOf returns the configuration index of the installed rule set named name.
+func (s *ruleSets) placeOf(name string) (int, bool) {
+	if s == nil {
+		return -1, false
+	}
+	idx := slices.Index(s.installed, name)
+	if idx < 0 || idx >= len(s.places) {
+		return -1, false
+	}
+	return s.places[idx], true
+}
+
 // omittedReason returns the omission reason for name if installRuleSets left it out.
 func (s *ruleSets) omittedReason(name string) string {
 	if s == nil {

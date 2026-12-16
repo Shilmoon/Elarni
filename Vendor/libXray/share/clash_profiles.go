@@ -83,6 +83,11 @@ func importClashProfiles(text string) (*ClientImport, error) {
 	var skipped skippedMembers
 	dropped := map[string]bool{}
 	for _, node := range source.Proxies {
+		var rawFields map[string]any
+		_ = node.Decode(&rawFields)
+		if rawName, _ := rawFields["name"].(string); isReservedPolicyTag(rawName) {
+			return nil, fmt.Errorf("reserved Clash proxy name %q", rawName)
+		}
 		outbound, err := clashClientOutbound(node)
 		if err == nil {
 			// Checked alone too, so a proxy the core refuses is skipped instead of failing the file.
@@ -92,10 +97,8 @@ func importClashProfiles(text string) (*ClientImport, error) {
 			}
 		}
 		if err != nil {
-			var fields map[string]any
-			_ = node.Decode(&fields)
-			name, _ := fields["name"].(string)
-			kind, _ := fields["type"].(string)
+			name, _ := rawFields["name"].(string)
+			kind, _ := rawFields["type"].(string)
 			skipped.add(name, kind, "clash", err)
 			if name != "" {
 				dropped[name] = true
@@ -103,8 +106,8 @@ func importClashProfiles(text string) (*ClientImport, error) {
 			continue
 		}
 		name, _ := outbound["tag"].(string)
-		if name == "" || names[name] {
-			return nil, fmt.Errorf("duplicate or empty Clash proxy name")
+		if name == "" || names[name] || isReservedPolicyTag(name) {
+			return nil, fmt.Errorf("duplicate, empty, or reserved Clash proxy name")
 		}
 		names[name] = true
 		outbounds = append(outbounds, outbound)
@@ -116,7 +119,7 @@ func importClashProfiles(text string) (*ClientImport, error) {
 		delete(dropped, name) // a kept proxy of the same name stays reachable
 	}
 	for _, group := range source.Groups {
-		if group.Name == "" || names[group.Name] || dropped[group.Name] || len(group.Options) == 0 || len(group.Options) > maxClashGroupOptions {
+		if group.Name == "" || names[group.Name] || dropped[group.Name] || isReservedPolicyTag(group.Name) || len(group.Options) == 0 || len(group.Options) > maxClashGroupOptions {
 			return nil, fmt.Errorf("invalid Clash group")
 		}
 		names[group.Name] = true
