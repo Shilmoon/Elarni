@@ -1,7 +1,6 @@
 package xdns
 
 import (
-	"errors"
 	"io"
 	"sync"
 
@@ -20,6 +19,9 @@ type UDPResolver struct {
 	closeCh chan struct{}
 	wg      sync.WaitGroup
 	mu      sync.Mutex
+	// dialing is open while a redial runs. The redial has a goroutine of its own, so that neither a send,
+	// which waits for it or for Close, nor Close waits for a dial that hangs (Elarni)
+	dialing chan struct{}
 }
 
 func NewUDPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, error) {
@@ -33,10 +35,14 @@ func NewUDPResolver(config *ResolverProto, dialer *finalmask.Dialer) (Resolver, 
 		readCh:  make(chan []byte),
 		closeCh: make(chan struct{}),
 	}
-	if err := r.dial(); err != nil {
+	conn, err := dialer.DialUDP(dest)
+	if err != nil {
 		r.Close()
 		return nil, err
 	}
+	r.mu.Lock()
+	r.install(conn)
+	r.mu.Unlock()
 	return r, nil
 }
 
@@ -49,32 +55,70 @@ func (r *UDPResolver) closed() bool {
 	}
 }
 
-func (r *UDPResolver) dial() error {
-	if r.closed() {
-		return errors.New("closed")
+// socket returns the socket and the address it sends to. Without a socket it starts a redial, if none runs,
+// and waits for it or for Close: it returns nil after Close and after a dial that failed (Elarni).
+func (r *UDPResolver) socket() (net.PacketConn, *net.UDPAddr) {
+	r.mu.Lock()
+	if r.conn != nil || r.closed() {
+		defer r.mu.Unlock()
+		return r.conn, r.udpAddr
 	}
-	if r.conn != nil {
-		return nil
+	if r.dialing == nil {
+		r.dialing = make(chan struct{})
+		go r.redial(r.dialing)
 	}
-	conn, err := r.dialer.DialUDP(r.dest)
-	if err != nil {
-		return err
+	dialing := r.dialing
+	r.mu.Unlock()
+	select {
+	case <-r.closeCh:
+		return nil, nil
+	case <-dialing:
 	}
-	r.conn = conn.(*net.PacketConnWrapper).PacketConn
-	r.udpAddr = conn.RemoteAddr().(*net.UDPAddr)
-	r.wg.Add(1)
-	go r.recv(conn.(*net.PacketConnWrapper).PacketConn)
-	return nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conn, r.udpAddr
 }
 
-func (r *UDPResolver) recv(conn net.PacketConn) {
+// redial dials a socket in place of a dead one. Close does not wait for it (Elarni).
+func (r *UDPResolver) redial(dialing chan struct{}) {
+	conn, err := r.dialer.DialUDP(r.dest)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err == nil {
+		r.install(conn)
+	}
+	r.dialing = nil
+	close(dialing)
+}
+
+// install takes the socket of a dial and starts its reader, under mu. A socket that comes after Close is
+// closed and gets no reader (Elarni).
+func (r *UDPResolver) install(c net.Conn) {
+	conn := c.(*net.PacketConnWrapper).PacketConn
+	if r.closed() {
+		_ = conn.Close()
+		return
+	}
+	r.conn = conn
+	r.udpAddr = c.RemoteAddr().(*net.UDPAddr)
+	r.wg.Add(1)
+	go r.recv(conn, r.udpAddr)
+}
+
+func (r *UDPResolver) recv(conn net.PacketConn, udpAddr *net.UDPAddr) {
 	defer r.wg.Done()
 
+	// the placeholder address of a dialerProxy stream, which has one peer already
+	anySource := udpAddr.Port == 0 && udpAddr.IP.IsUnspecified()
 	var buf [4096]byte
 	for {
-		n, _, err := conn.ReadFrom(buf[:])
+		n, addr, err := conn.ReadFrom(buf[:])
 		if err != nil {
 			break
+		}
+		// the socket is not connected, so anyone can send to it: only the resolver answers (Elarni)
+		if from, ok := addr.(*net.UDPAddr); !anySource && (!ok || from.Port != udpAddr.Port || !from.IP.Equal(udpAddr.IP)) {
+			continue
 		}
 		p := pool4K.Get().([]byte)
 		copy(p, buf[:n])
@@ -89,10 +133,15 @@ func (r *UDPResolver) recv(conn net.PacketConn) {
 	defer r.mu.Unlock()
 
 	_ = conn.Close()
-	r.conn = nil
+	// a redial may have put its socket here already
+	if r.conn == conn {
+		r.conn = nil
+	}
 }
 
 func (r *UDPResolver) Addr() *net.UDPAddr {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return r.udpAddr
 }
 
@@ -107,12 +156,9 @@ func (r *UDPResolver) Read(p []byte) (n int, err error) {
 }
 
 func (r *UDPResolver) Send(p []byte) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.dial(); err != nil {
-		return
+	if conn, udpAddr := r.socket(); conn != nil {
+		_, _ = conn.WriteTo(p, udpAddr)
 	}
-	_, _ = r.conn.WriteTo(p, r.udpAddr)
 }
 
 func (r *UDPResolver) Close() {

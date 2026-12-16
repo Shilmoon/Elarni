@@ -49,6 +49,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Fixed
 
+- For contributors: the XDNS client now takes a DNS answer only when it answers a question it sent to that resolver and still waits for (DNS ID, exact question, class IN, within 10 s, at most 2048 waiting per resolver), a UDP resolver takes datagrams from its resolver's address only, an answer that decodes to more than the 4 KiB buffer is dropped instead of crashing the process, and closing the client ends a send blocked on a busy resolver or a UDP redial and returns when its goroutines have ended. The app still refuses XDNS profiles.
 - For contributors: the XDNS transport no longer looks up or opens a UDP socket toward the logical server address of its outbound, which it never used or closed; it opens sockets to its resolvers only, and its config build no longer logs the tunnel suffix. The app still refuses XDNS profiles.
 - Windows: a DNS answer too large for one UDP packet, sent without the truncation flag, is asked again over TCP instead of failing the lookup.
 - All platforms: clearing out old routing geofile downloads no longer stops at the first folder it cannot delete (for example one an antivirus holds open), so the other unused downloads are still removed and stop taking disk space.
