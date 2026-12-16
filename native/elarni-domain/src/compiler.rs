@@ -3039,14 +3039,20 @@ fn extract_fixed_server_target(
         if !is_client_protocol(protocol) {
             return Err(CompileError::PolicyTargetUnsupportedProtocol);
         }
-        if protocol == "hysteria"
-            && obj
+        if protocol == "hysteria" {
+            let settings = obj
                 .get("settings")
-                .and_then(|s| s.get("version"))
-                .and_then(Value::as_i64)
-                != Some(2)
-        {
-            return Err(CompileError::PolicyTargetUnsupportedProtocol);
+                .and_then(Value::as_object)
+                .ok_or(CompileError::PolicyTargetMalformed)?;
+            let version = settings
+                .get("version")
+                .ok_or(CompileError::PolicyTargetMalformed)?;
+            if !(version.is_i64() || version.is_u64()) {
+                return Err(CompileError::PolicyTargetMalformed);
+            }
+            if version.as_u64() != Some(2) {
+                return Err(CompileError::PolicyTargetUnsupportedProtocol);
+            }
         }
         Ok(())
     };
@@ -3506,13 +3512,16 @@ pub(crate) fn compile_policy_fixed_layer(
 }
 
 /// Enforces the device-class combined serialized input byte budget (e.g. 768 KiB on iOS)
-/// before profile/target extraction or expansion (Plan §2.2).
+/// for required inputs before profile/target extraction or expansion (Plan §2.2).
+///
+/// Optional Recovery inputs (`failoverServers` and `failoverCandidates`) are staged individually
+/// via [`stage_optional_policy_input_bytes`] and committed only after successful admission.
 pub(crate) fn check_policy_input_budget(
     primary_input: &Value,
     routes_v2: &RouteModelV2,
     runtime: &RuntimeOptions,
     budget_class: DeviceClass,
-) -> Result<(), CompileError> {
+) -> Result<usize, CompileError> {
     fn charge<T: serde::Serialize>(
         total: &mut usize,
         value: &T,
@@ -3530,7 +3539,7 @@ pub(crate) fn check_policy_input_budget(
 
     let limits = crate::policy_budget::PolicyBudgetLimits::for_device_class(budget_class, true);
     let Some(max_input_bytes) = limits.input_bytes else {
-        return Ok(());
+        return Ok(0);
     };
     let max_input_bytes = usize::try_from(max_input_bytes).unwrap_or(usize::MAX);
     let mut total = 0usize;
@@ -3544,15 +3553,6 @@ pub(crate) fn check_policy_input_budget(
             }
         }
     }
-    for backup in &runtime.failover_servers {
-        charge(&mut total, &backup.0, max_input_bytes)?;
-    }
-    for candidate in &runtime.failover_candidates {
-        charge(&mut total, &candidate.server, max_input_bytes)?;
-        if let Some(cand_routes) = &candidate.routes {
-            charge(&mut total, cand_routes, max_input_bytes)?;
-        }
-    }
     for per_app in &runtime.per_app_targets {
         if let Some(server) = &per_app.server {
             charge(&mut total, server, max_input_bytes)?;
@@ -3561,7 +3561,38 @@ pub(crate) fn check_policy_input_budget(
     if let Some(custom_dns) = &runtime.custom_dns {
         charge(&mut total, custom_dns, max_input_bytes)?;
     }
-    Ok(())
+    Ok(total)
+}
+
+/// Stages one optional Recovery candidate's serialized input bytes against `limits.input_bytes`
+/// without mutating `used`, returning the new total to commit only on successful admission.
+pub(crate) fn stage_optional_policy_input_bytes(
+    used: usize,
+    server: &Value,
+    routes: Option<&RouteModel>,
+    limits: &crate::policy_budget::PolicyBudgetLimits,
+) -> Result<usize, CompileError> {
+    let Some(max_input_bytes) = limits.input_bytes else {
+        return Ok(used);
+    };
+    let max_input_bytes = usize::try_from(max_input_bytes).unwrap_or(usize::MAX);
+    let mut staged = crate::policy_budget::checked_add_serialized_json_bytes(
+        used,
+        server,
+        max_input_bytes,
+        crate::policy_budget::BudgetDimension::InputBytes,
+    )
+    .map_err(budget_error_to_compile)?;
+    if let Some(cand_routes) = routes {
+        staged = crate::policy_budget::checked_add_serialized_json_bytes(
+            staged,
+            cand_routes,
+            max_input_bytes,
+            crate::policy_budget::BudgetDimension::InputBytes,
+        )
+        .map_err(budget_error_to_compile)?;
+    }
+    Ok(staged)
 }
 
 pub(crate) fn enforce_policy_compile_budget(

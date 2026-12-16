@@ -302,6 +302,8 @@ pub(crate) struct Tunnel {
     /// Compile-scoped outbound ownership registry tracking permanently reserved primary/Recovery
     /// tags, placed outbounds, full effective configurations, endpoints, and logical owners.
     pub(crate) registry: crate::outbound_registry::OutboundRegistry,
+    /// Committed combined input bytes accounted against the active device-class input budget.
+    pub(crate) input_bytes: usize,
 }
 
 impl Tunnel {
@@ -1099,15 +1101,25 @@ fn compile_tunnel_internal(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
-    if let Some(v2) = routes_v2 {
+    let mut used_input_bytes = 0usize;
+    let policy_limits = if let Some(v2) = routes_v2 {
         crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
         if let Some(pr) = &runtime.policy_routing {
-            crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
+            used_input_bytes =
+                crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
+            Some(crate::policy_budget::PolicyBudgetLimits::for_device_class(
+                pr.budget_class,
+                true,
+            ))
+        } else {
+            None
         }
     } else if runtime.policy_routing.is_some() {
         return Err(CompileError::InvalidPolicy("routesV2"));
-    }
+    } else {
+        None
+    };
     let scaffold_routes = routes_v2.map(RouteModelV2::dns_scaffold);
     let routes = scaffold_routes.as_ref().or(routes);
     crate::compiler::reject_ambiguous_keys(&profile)?;
@@ -1312,6 +1324,18 @@ fn compile_tunnel_internal(
             if pending_recovery.len() == FAILOVER_SERVERS {
                 break;
             }
+            let staged_input_bytes = match policy_limits {
+                Some(limits) => match crate::compiler::stage_optional_policy_input_bytes(
+                    used_input_bytes,
+                    &server.0,
+                    None,
+                    &limits,
+                ) {
+                    Ok(staged) => staged,
+                    Err(_) => continue,
+                },
+                None => used_input_bytes,
+            };
             let Some((outbound, hosts)) = failover_outbound(&server.0, &profile_own_rules) else {
                 continue;
             };
@@ -1345,6 +1369,7 @@ fn compile_tunnel_internal(
             }
             let pre_runtime_hash = crate::outbound_registry::sanitized_outbound_hash(&outbound);
             let outbound_index = outbounds.len();
+            used_input_bytes = staged_input_bytes;
             known.push(identity);
             outbounds.push(outbound);
             pending_recovery.push(PendingRecoveryServer {
@@ -2026,6 +2051,7 @@ fn compile_tunnel_internal(
             own_rules: profile_own_rules,
             preferred_ip,
             registry,
+            input_bytes: used_input_bytes,
         },
         restart_reasons,
     ))

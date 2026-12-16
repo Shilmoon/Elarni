@@ -9745,4 +9745,158 @@ mod policy_fixed_server_tests {
             .count();
         assert_eq!(additional_23, 24);
     }
+
+    #[test]
+    fn ios_optional_recovery_candidates_stage_input_budget_transactionally_without_failing_compile()
+    {
+        let primary = json!({"outbounds": [vless_node(
+            "primary",
+            "primary.tx.test",
+            "00000000-0000-4000-8000-000000000001",
+            None,
+        )]});
+        let fixed_srv = vless_node(
+            "fixed",
+            "fixed.tx.test",
+            "00000000-0000-4000-8000-000000000002",
+            None,
+        );
+        let routes_v2 = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:fixed.tx.test"],
+                &[],
+            )],
+            Some(RouteAction::Proxy),
+            None,
+        );
+
+        let make_ws_cand =
+            |idx: u8, path_len: usize, same_routes: bool| -> crate::model::FailoverCandidate {
+                let mut srv = vless_node(
+                    &format!("cand-{idx}"),
+                    &format!("cand-{idx}.tx.test"),
+                    &format!("00000000-0000-4000-8000-0000000000{idx:02x}"),
+                    None,
+                );
+                srv["streamSettings"] = json!({
+                    "network": "ws",
+                    "security": "tls",
+                    "wsSettings": {"path": format!("/{}", "a".repeat(path_len))}
+                });
+                crate::model::FailoverCandidate {
+                    server: json!({"outbounds": [srv]}),
+                    routes: None,
+                    same_routes,
+                    preferred_ip: None,
+                    same_geofiles: true,
+                }
+            };
+
+        // 1) 800,000-byte optional candidate followed by a valid small candidate:
+        // candidate 0 is excluded ("budget"), candidate 1 is admitted, compile succeeds.
+        let mut rt_oversized = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(0, fixed_srv.clone(), None, BTreeMap::new())],
+        );
+        rt_oversized.failover_candidates =
+            vec![make_ws_cand(10, 800_000, true), make_ws_cand(11, 16, true)];
+        let compiled_1 = compile_profile_v2(
+            primary.clone(),
+            &routes_v2,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_oversized,
+            None,
+        )
+        .expect("oversized optional candidate must be excluded, not fail compile");
+        assert_eq!(compiled_1.left_out.len(), 1);
+        assert_eq!(compiled_1.left_out[0].candidate, 0);
+        assert_eq!(compiled_1.left_out[0].reason, "budget");
+        let failover_1 = compiled_1.failover.as_ref().expect("failover");
+        assert_eq!(failover_1.members.len(), 2);
+        assert_eq!(failover_1.members[1].candidate, Some(1));
+
+        // 2) Same with an 800,000-byte `sameRoutes: false` candidate followed by a valid candidate.
+        let mut rt_other_routes = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(0, fixed_srv.clone(), None, BTreeMap::new())],
+        );
+        rt_other_routes.failover_candidates =
+            vec![make_ws_cand(12, 800_000, false), make_ws_cand(13, 16, true)];
+        let compiled_2 = compile_profile_v2(
+            primary.clone(),
+            &routes_v2,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_other_routes,
+            None,
+        )
+        .expect("oversized sameRoutes=false candidate must be excluded, not fail compile");
+        assert_eq!(compiled_2.left_out.len(), 1);
+        assert_eq!(compiled_2.left_out[0].candidate, 0);
+        assert_eq!(compiled_2.left_out[0].reason, "budget");
+        let failover_2 = compiled_2.failover.as_ref().expect("failover");
+        assert_eq!(failover_2.members.len(), 2);
+        assert_eq!(failover_2.members[1].candidate, Some(1));
+
+        // 3) Two 400,000-byte candidates followed by a small candidate:
+        // candidate 0 is admitted (~400 KiB), candidate 1 is excluded ("budget"), candidate 2 is admitted.
+        let mut rt_cumulative = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(0, fixed_srv.clone(), None, BTreeMap::new())],
+        );
+        rt_cumulative.failover_candidates = vec![
+            make_ws_cand(20, 400_000, true),
+            make_ws_cand(21, 400_000, true),
+            make_ws_cand(22, 16, true),
+        ];
+        let compiled_3 = compile_profile_v2(
+            primary.clone(),
+            &routes_v2,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_cumulative,
+            None,
+        )
+        .expect("cumulative optional budget overflow must exclude only offending candidate");
+        assert_eq!(compiled_3.left_out.len(), 1);
+        assert_eq!(compiled_3.left_out[0].candidate, 1);
+        assert_eq!(compiled_3.left_out[0].reason, "budget");
+        let failover_3 = compiled_3.failover.as_ref().expect("failover");
+        assert_eq!(failover_3.members.len(), 3);
+        assert_eq!(failover_3.members[1].candidate, Some(0));
+        assert_eq!(failover_3.members[2].candidate, Some(2));
+
+        // 4) A 400,000-byte rejected candidate (`sameRoutes: false` -> "policy") must NOT commit
+        // its input bytes, leaving room for a subsequent 400,000-byte valid candidate.
+        let mut rt_rollback = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(0, fixed_srv, None, BTreeMap::new())],
+        );
+        rt_rollback.failover_candidates = vec![
+            make_ws_cand(30, 400_000, false),
+            make_ws_cand(31, 400_000, true),
+        ];
+        let compiled_4 = compile_profile_v2(
+            primary,
+            &routes_v2,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_rollback,
+            None,
+        )
+        .expect("rejected candidate must not consume optional input budget");
+        assert_eq!(compiled_4.left_out.len(), 1);
+        assert_eq!(compiled_4.left_out[0].candidate, 0);
+        assert_eq!(compiled_4.left_out[0].reason, "policy");
+        let failover_4 = compiled_4.failover.as_ref().expect("failover");
+        assert_eq!(failover_4.members.len(), 2);
+        assert_eq!(failover_4.members[1].candidate, Some(1));
+    }
 }

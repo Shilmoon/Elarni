@@ -3067,6 +3067,26 @@ fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
     assert_eq!(r_malformed["code"], "policy_invalid");
     assert!(r_malformed["error"].as_str().unwrap().contains("malformed"));
 
+    // Malformed Hysteria settings shapes must classify as `policy_invalid`, whereas an integer
+    // unsupported version (e.g. version 1) classifies as `policy_runtime_unsupported`.
+    for malformed_hy in [
+        json!({"protocol": "hysteria", "settings": []}),
+        json!({"protocol": "hysteria", "settings": null}),
+        json!({"protocol": "hysteria", "settings": {"version": "2"}}),
+        json!({"protocol": "hysteria", "settings": {}}),
+    ] {
+        let (status, body) = compile_target(malformed_hy.clone());
+        assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR, "case: {malformed_hy}");
+        let body = body.unwrap();
+        assert_eq!(body["code"], "policy_invalid", "case: {malformed_hy}");
+    }
+    let (s_hy_v1, r_hy_v1) = compile_target(json!({
+        "protocol": "hysteria",
+        "settings": {"version": 1, "address": "hy1.strict.test", "port": 443}
+    }));
+    assert_eq!(s_hy_v1, ELARNI_STATUS_COMPILE_ERROR);
+    assert_eq!(r_hy_v1.unwrap()["code"], "policy_runtime_unsupported");
+
     // Finding 3 (FFI): 800,000-byte target transport path on iOS returns policy_budget_exceeded / inputBytes.
     let huge_req = json!({
         "schemaVersion": 1,

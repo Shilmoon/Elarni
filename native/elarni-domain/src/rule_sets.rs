@@ -85,6 +85,8 @@ struct Combined {
     servers: Vec<ServerIdentity>,
     /// Total serialized bytes of newly materialized rule sets so far.
     rule_set_bytes: usize,
+    /// Committed combined input bytes accounted against the active device-class input budget.
+    input_bytes: usize,
     /// Compile-scoped outbound ownership registry carried across primary + backup rule sets
     /// (F1: permanently reserves primary and Recovery tags; F4: full effective-config dedup).
     registry: OutboundRegistry,
@@ -142,6 +144,7 @@ where
         failover: tunnel.failover,
         servers: tunnel.servers,
         rule_set_bytes: 0,
+        input_bytes: tunnel.input_bytes,
         registry: tunnel.registry,
         restart_reasons: initial_restart_reasons,
     };
@@ -193,6 +196,16 @@ impl Combined {
             Option<PreferredIp>,
         ) -> Result<Tunnel, CompileError>,
     {
+        let staged_input_bytes = match policy_limits {
+            Some(limits) => crate::compiler::stage_optional_policy_input_bytes(
+                self.input_bytes,
+                &candidate.server,
+                candidate.routes.as_ref(),
+                &limits,
+            )
+            .map_err(|_| "budget")?,
+            None => self.input_bytes,
+        };
         let profile = server_profile(&candidate.server);
         let mut chosen = profile.clone();
         if crate::compiler::reject_ambiguous_keys(&chosen).is_err()
@@ -253,6 +266,7 @@ impl Combined {
         }
 
         let mut next = self.clone();
+        next.input_bytes = staged_input_bytes;
         let balancer = next.lead(own)?;
         let its_preferred_ip = its.preferred_ip.unwrap_or(PreferredIp::Automatic);
         // The outbounds its rules lead to, and those its server dials through.
