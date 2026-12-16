@@ -4437,6 +4437,91 @@ struct SubscriptionChecks {
         try expect(err.code == "policy_budget_exceeded" && err.dimension == "effectiveRouteModelBytes" && err.allowed == 2_097_152,
           "expected effectiveRouteModelBytes budget error on iOS restore, got \(err)")
       }
+
+      // Verify-3 #6: effectiveRouteModelBytes uses Rust routingOverview target.slot directly,
+      // accounting for server slots interned by group members across the slot 9 -> 10 boundary.
+      let slotDir = dir.appendingPathComponent("r2-slot-boundary-\(UUID().uuidString)")
+      let slotStore = try openStore(at: slotDir, secrets: MemorySecrets(), policyGroupsEnabled: true)
+      slotStore.budgetDeviceClass = "desktop"
+      var elevenLinks: [String] = []
+      for i in 0..<11 {
+        elevenLinks.append("vless://33333333-3333-4000-8000-0000000000\(String(format: "%02d", i))@198.51.100.\(50 + i):443?encryption=none&security=tls&sni=slot\(i).example.invalid&type=tcp#Slot\(i)")
+      }
+      let slotSub = try await slotStore.registerProfiles(elevenLinks.joined(separator: "\n"))
+      _ = try await slotStore.refresh(id: slotSub)
+      let slotNodes = nodeIDs(in: slotStore, subID: slotSub)
+      try expect(slotNodes.count == 11, "expected 11 nodes for slot boundary test, got \(slotNodes.count)")
+      let tenGroup = PolicyGroup(
+        id: "g-ten-slots",
+        name: "TenSlots",
+        strategy: .select,
+        members: slotNodes.prefix(10).enumerated().map {
+          PolicyGroupMember(id: "m\($0.offset)", server: PolicyServerRef(subscriptionId: slotSub, nodeId: $0.element))
+        },
+        selectedMemberId: "m0",
+        blockedReason: nil
+      )
+      _ = try slotStore.savePolicyGroup(tenGroup, expectedRevision: slotStore.coordinatedRevision)
+      let slotProfileID = try slotStore.routing.create(profileV1JSON)
+      let slot9Policy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-group", domains: ["domain:group.example.invalid"], ips: [], target: .group("g-ten-slots")),
+        .custom(id: "r-server", domains: ["domain:server.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: slotSub, nodeId: slotNodes[9]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      let slot10Policy = RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-group", domains: ["domain:group.example.invalid"], ips: [], target: .group("g-ten-slots")),
+        .custom(id: "r-server", domains: ["domain:server.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: slotSub, nodeId: slotNodes[10]))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ])
+      let slotCatalog: [String: Any] = [
+        "servers": slotNodes.enumerated().map { idx, nodeID in
+          [
+            "server": ["subscriptionId": slotSub, "nodeId": nodeID],
+            "label": "Slot\(idx)",
+            "sourceLabel": "SlotSub",
+            "hidden": false,
+            "eligibility": "eligible",
+            "carriesUdp": true,
+          ] as [String: Any]
+        },
+        "groups": [try RoutingDomainDecoder.encodeJSONObject(tenGroup)],
+      ]
+      let slot9Overview = try RoutingDomainDecoder.validateAndResolvePolicy(
+        profileJSON: profileV1JSON,
+        policy: slot9Policy,
+        catalog: slotCatalog,
+        managedLists: [:],
+        validationMode: "userEdit"
+      )
+      let slot10Overview = try RoutingDomainDecoder.validateAndResolvePolicy(
+        profileJSON: profileV1JSON,
+        policy: slot10Policy,
+        catalog: slotCatalog,
+        managedLists: [:],
+        validationMode: "userEdit"
+      )
+      let slot9Row = (slot9Overview["rules"] as? [[String: Any]])?.first(where: { ($0["id"] as? String) == "r-server" })
+      let slot10Row = (slot10Overview["rules"] as? [[String: Any]])?.first(where: { ($0["id"] as? String) == "r-server" })
+      try expect(((slot9Row?["target"] as? [String: Any])?["slot"] as? Int) == 9, "expected Rust overview server slot 9")
+      try expect(((slot10Row?["target"] as? [String: Any])?["slot"] as? Int) == 10, "expected Rust overview server slot 10")
+      let bytesSlot9 = try slotStore.routing.effectiveRouteModelBytes(
+        profileID: slotProfileID,
+        policy: slot9Policy,
+        managedLists: [:],
+        overview: slot9Overview
+      )
+      let bytesSlot10 = try slotStore.routing.effectiveRouteModelBytes(
+        profileID: slotProfileID,
+        policy: slot10Policy,
+        managedLists: [:],
+        overview: slot10Overview
+      )
+      try expect(bytesSlot10 == bytesSlot9 + 1,
+        "slot 10 must serialize 1 byte larger than slot 9 (got slot9=\(bytesSlot9), slot10=\(bytesSlot10))")
     }
 
     return count

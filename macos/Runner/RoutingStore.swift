@@ -595,7 +595,7 @@ final class RoutingStore {
     managedLists: [String: [String: Any]],
     overview: [String: Any]
   ) throws -> UInt64 {
-    var normalizedByRuleID: [String: (domains: [String], ips: [String])] = [:]
+    var normalizedByRuleID: [String: (domains: [String], ips: [String], targetSlot: Int?)] = [:]
     for row in overview["rules"] as? [[String: Any]] ?? [] {
       guard let rid = row["id"] as? String else { continue }
       var domains: [String] = []
@@ -605,24 +605,45 @@ final class RoutingStore {
         if field == "sites" { domains.append(text) }
         else if field == "ips" { ips.append(text) }
       }
-      normalizedByRuleID[rid] = (domains, ips)
+      let targetSlot: Int?
+      if let num = (row["target"] as? [String: Any])?["slot"] as? NSNumber,
+         CFGetTypeID(num) != CFBooleanGetTypeID() {
+        targetSlot = num.intValue
+      } else {
+        targetSlot = nil
+      }
+      normalizedByRuleID[rid] = (domains, ips, targetSlot)
     }
     var serverSlots: [PolicyServerRef: Int] = [:]
     var groupSlots: [String: Int] = [:]
-    func encodeTarget(_ target: PolicyTarget) -> [String: Any] {
+    func encodeTarget(_ target: PolicyTarget, overviewSlot: Int?) -> [String: Any] {
       switch target {
       case .block: return ["kind": "block"]
       case .proxy: return ["kind": "proxy"]
       case .direct: return ["kind": "direct"]
       case .server(let ref):
         let slot: Int
-        if let existing = serverSlots[ref] { slot = existing }
-        else { slot = serverSlots.count; serverSlots[ref] = slot }
+        if let overviewSlot {
+          slot = overviewSlot
+          serverSlots[ref] = overviewSlot
+        } else if let existing = serverSlots[ref] {
+          slot = existing
+        } else {
+          slot = serverSlots.count
+          serverSlots[ref] = slot
+        }
         return ["kind": "server", "slot": slot]
       case .group(let gid):
         let slot: Int
-        if let existing = groupSlots[gid] { slot = existing }
-        else { slot = groupSlots.count; groupSlots[gid] = slot }
+        if let overviewSlot {
+          slot = overviewSlot
+          groupSlots[gid] = overviewSlot
+        } else if let existing = groupSlots[gid] {
+          slot = existing
+        } else {
+          slot = groupSlots.count
+          groupSlots[gid] = slot
+        }
         return ["kind": "group", "slot": slot]
       case .unavailable(let reason):
         return ["kind": "unavailable", "reason": reason.rawValue]
@@ -643,12 +664,12 @@ final class RoutingStore {
           ])
         }
       case .custom(let id, let rawDomains, let rawIps, let target):
-        let norm = normalizedByRuleID[id] ?? (rawDomains, rawIps)
+        let norm = normalizedByRuleID[id]
         effectiveRules.append([
           "id": id,
-          "target": encodeTarget(target),
-          "domains": norm.domains,
-          "ips": norm.ips,
+          "target": encodeTarget(target, overviewSlot: norm?.targetSlot),
+          "domains": norm?.domains ?? rawDomains,
+          "ips": norm?.ips ?? rawIps,
           "origin": ["kind": "custom", "index": idx],
         ])
       case .managed(let sid, let target):
@@ -656,10 +677,11 @@ final class RoutingStore {
            state["state"] as? String == "ready",
            let rawDomains = state["domains"] as? [String], !rawDomains.isEmpty {
           let rid = "managed:\(sid)"
-          let domains = normalizedByRuleID[rid]?.domains ?? rawDomains
+          let norm = normalizedByRuleID[rid]
+          let domains = norm?.domains ?? rawDomains
           effectiveRules.append([
             "id": rid,
-            "target": encodeTarget(target),
+            "target": encodeTarget(target, overviewSlot: norm?.targetSlot),
             "domains": domains,
             "ips": [String](),
             "origin": ["kind": "managed", "sourceId": sid, "index": idx],
@@ -685,7 +707,7 @@ final class RoutingStore {
     if let dnsPolicy = legacyModel["dnsPolicy"], !(dnsPolicy is NSNull) {
       routeModelV2["dnsPolicy"] = dnsPolicy
     }
-    let data = try JSONSerialization.data(withJSONObject: routeModelV2, options: [.sortedKeys])
+    let data = try JSONSerialization.data(withJSONObject: routeModelV2, options: [.sortedKeys, .withoutEscapingSlashes])
     return UInt64(data.count)
   }
 
