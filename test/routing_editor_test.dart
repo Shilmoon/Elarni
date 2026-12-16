@@ -26,13 +26,14 @@ Future<void> openEditor(
   String? systemDnsNotice,
   bool customDns = false,
   RoutingExplainClient? explain,
+  RoutingExplain? backend,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final client =
       explain ??
       RoutingExplainClient(
-        StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+        backend ?? StandaloneFakeRoutingExplain(handler: editorDraftOverview),
       );
   await tester.pumpWidget(
     MaterialApp(
@@ -1352,5 +1353,215 @@ void main() {
       expect(ed.draft.dirty, isFalse);
       expect(find.byKey(const ValueKey('routing-undo:0')), findsNothing);
     });
+
+    testWidgets(
+      'undo preserves pending site text on two identical resolver addresses with different lists via matchPending',
+      (tester) async {
+        final value = profile()
+          ..['ManagedSources'] = [
+            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+          ]
+          ..['DnsLookups'] = {
+            'Version': 1,
+            'Resolvers': [
+              {'Type': 'DoU', 'IP': '1.1.1.1'},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l1']},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l2']},
+            ],
+          };
+        await openEditor(tester, value, (_) {});
+        await section(tester, 'DNS');
+        // Type pending text on resolver 2 (lists: [l2]), reorder it up to index 1, then undo the reorder.
+        await type(tester, 'routing-field:dns-add:2', 'pending.internal');
+        await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          'pending.internal',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          '',
+        );
+        // Undo the Lookups reorder; Rust matchPending keeps pending text on [l2] alone (now back at index 2).
+        final undo = find.byKey(const ValueKey('routing-undo:0'));
+        await tapShown(tester, undo);
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          'pending.internal',
+        );
+      },
+    );
+
+    testWidgets(
+      'undo preserves pending site text typed while the undo request is in flight',
+      (tester) async {
+        final undoGate = Completer<void>();
+        final undoStarted = Completer<void>();
+        final fake = StandaloneFakeRoutingExplain(
+          handler: editorDraftOverview,
+          gate: (operation, payload) async {
+            if (operation == 'routingDraft' && payload['op'] == 'undo') {
+              if (!undoStarted.isCompleted) undoStarted.complete();
+              await undoGate.future;
+            }
+          },
+        );
+        final value = profile()
+          ..['ManagedSources'] = [
+            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+          ]
+          ..['DnsLookups'] = {
+            'Version': 1,
+            'Resolvers': [
+              {'Type': 'DoU', 'IP': '1.1.1.1'},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l1']},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l2']},
+            ],
+          };
+        await openEditor(tester, value, (_) {}, backend: fake);
+        await section(tester, 'DNS');
+        // Reorder resolver 2 up to index 1 while pending text is empty.
+        await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        // Start Undo; pause it at the gate, then type into the pending field before Undo completes.
+        final undo = find.byKey(const ValueKey('routing-undo:0'));
+        await tester.ensureVisible(undo);
+        await tester.tap(undo);
+        await tester.pump();
+        await undoStarted.future;
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-field:dns-add:1')),
+          'typed-during-undo.example',
+        );
+        await tester.pump();
+        undoGate.complete();
+        await tester.pumpAndSettle();
+        // Text typed while Undo was in flight must survive onto the moved-back resolver (index 2).
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          'typed-during-undo.example',
+        );
+      },
+    );
+
+    testWidgets(
+      'failed routingDraft describe surfaces error instead of claiming No changes',
+      (tester) async {
+        final fake = StandaloneFakeRoutingExplain(
+          handler: (operation, payload) {
+            if (operation == 'routingDraft' && payload['op'] == 'describe') {
+              throw PlatformException(code: 'native_unavailable');
+            }
+            return editorDraftOverview(operation, payload);
+          },
+        );
+        await openEditor(tester, profile(), (_) {}, backend: fake);
+        expect(find.byKey(const Key('routing-changes-error')), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('routing-changes')),
+            matching: find.text('No changes'),
+          ),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets(
+      'delayed normalization preserves DNS undo convergence and pending-text ownership with duplicate domains',
+      (tester) async {
+        final normalizeGate = Completer<void>();
+        final normalizeStarted = Completer<void>();
+        final fake = StandaloneFakeRoutingExplain(
+          handler: editorDraftOverview,
+          gate: (operation, payload) async {
+            if (operation == 'routingDraft' && payload['op'] == 'normalize') {
+              if (!normalizeStarted.isCompleted) normalizeStarted.complete();
+              await normalizeGate.future;
+            }
+          },
+        );
+        final value = profile()
+          ..['ManagedSources'] = [
+            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+          ]
+          ..['DnsLookups'] = {
+            'Version': 1,
+            'Resolvers': [
+              {'Type': 'DoU', 'IP': '1.1.1.1'},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': ['a.example', 'a.example'], 'Lists': ['l1']},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': ['a.example', 'a.example'], 'Lists': ['l2']},
+            ],
+          };
+        await tester.binding.setSurfaceSize(const Size(1100, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final explain = RoutingExplainClient(fake);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(16),
+                child: RoutingEditor(
+                  json: jsonEncode(value),
+                  explain: explain,
+                  overviewSettle: Duration.zero,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await normalizeStarted.future;
+        // Let async dnsDraft + dnsCompose finish loading the editor while initial normalization stays gated.
+        await tester.pump();
+        await tester.pump();
+        // Switch to DNS and type pending text BEFORE initial normalization completes.
+        await tester.tap(find.text('DNS'));
+        await tester.pump();
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-field:dns-add:2')),
+          'delayed.internal',
+        );
+        await tester.pump();
+        // Release delayed normalization, then reorder resolver 2 up and undo the reorder.
+        normalizeGate.complete();
+        await tester.pumpAndSettle();
+        await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          'delayed.internal',
+        );
+        await tapShown(tester, find.byKey(const ValueKey('routing-undo:0')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          'delayed.internal',
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('routing-changes')),
+            matching: find.text('No changes'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

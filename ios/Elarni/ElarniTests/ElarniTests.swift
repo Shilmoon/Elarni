@@ -3490,7 +3490,7 @@ final class ElarniTests: XCTestCase {
     let loaded = try RoutingPresets.load()
     let defaultDraft = RoutingDraft.draft(nil)
     XCTAssertTrue(RoutingDraft(nil).proxyFallback)
-    XCTAssertTrue(RoutingChanges.same(defaultDraft["GlobalProxy"], true))
+    XCTAssertEqual(defaultDraft["GlobalProxy"] as? String, "true")
     for (source, response) in [("fixture", fixture), ("live", live)] {
       let decoded = try RoutingPresets.decode(response)
       XCTAssertEqual(response["schemaVersion"] as? Int, 1, source)

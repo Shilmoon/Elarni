@@ -258,8 +258,9 @@ void main() {
     expect(domainFailureCode('dnsDraft', parse), 'native_unavailable');
     expect(domainFailureCode('dnsCompose', parse), 'native_unavailable');
     expect(domainFailureCode('routingPresets', parse), 'native_unavailable');
+    expect(domainFailureCode('routingDraft', parse), 'native_unavailable');
 
-    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'dnsDraft', 'dnsCompose', 'routingPresets']) {
+    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'dnsDraft', 'dnsCompose', 'routingPresets', 'routingDraft']) {
       for (final err in const <Object>[invalidArg, panic, FormatException('bad')]) {
         expect(domainFailureCode(op, err), 'native_unavailable', reason: '$op $err');
       }
@@ -283,6 +284,10 @@ void main() {
         if (operation == 'routingPresets' && payload.isEmpty) {
           return routingPresetsFixture;
         }
+        if (operation == 'routingDraft') {
+          return RoutingChangesFixture.shared.lookup(operation, payload) ??
+              (throw PlatformException(code: 'native_unavailable'));
+        }
         return fixture.lookup(operation, payload) ??
             DnsDomainReplay.shared.call(operation, payload);
       },
@@ -292,15 +297,16 @@ void main() {
     expect(await proxy.control.routingDescribe('domain:ru'), const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru'));
     expect(await proxy.control.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
     expect(await proxy.control.routingPresets(), RoutingPresetsData.fromMap(routingPresetsFixture));
+    final draftNorm = RoutingChangesFixture.shared.cases.firstWhere((c) => c.payload['op'] == 'normalize');
+    final normResult = await proxy.control.routingDraftNormalize(
+      Map<String, Object?>.from(draftNorm.payload['profile']! as Map),
+    );
+    expect(normResult.routeOrder, [RuleAction.direct, RuleAction.block, RuleAction.proxy]);
     await expectLater(
       proxy.control.routingOverview(profile: '{bad'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
     );
-    expect(domainFailureCode('dnsDraft', parse), 'native_unavailable');
-    expect(domainFailureCode('dnsCompose', parse), 'native_unavailable');
-    expect(domainFailureCode('routingPresets', parse), 'native_unavailable');
-
-    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'dnsDraft', 'dnsCompose', 'routingPresets']) {
+    expect(calls, ['routingDescribe', 'routingEntries', 'routingPresets', 'routingDraft', 'routingOverview']);
   });
 
   test('DTO decoders reject unsupported schemaVersion or malformed shapes', () {

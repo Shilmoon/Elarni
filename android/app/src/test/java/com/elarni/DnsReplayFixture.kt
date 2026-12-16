@@ -126,4 +126,77 @@ object DnsReplayFixture {
         }
         else -> value
     }
+
+    /** Unified JNI-free test domain dispatching `dnsDraft`/`dnsCompose` to Rust-pinned `dns_android_replay.json`
+     *  and `routingDraft` (`normalize`, `matchPending`) to minimal JVM stand-ins (full Rust parity is pinned in
+     *  [RoutingChangesContractTest]). */
+    val routingDomain: (String, JSONObject) -> JSONObject = { operation, payload ->
+        if (operation == "routingDraft") routingDraftStandIn(payload) else call(operation, payload)
+    }
+
+    internal fun routingDraftStandIn(payload: JSONObject): JSONObject = when (val op = payload.getString("op")) {
+        "normalize" -> {
+            val p = payload.getJSONObject("profile").copy()
+            for (key in RoutingDraft.LIST_KEYS) {
+                if (p.has(key)) {
+                    val raw = p.opt(key)
+                    val items = when (raw) {
+                        is JSONArray -> (0 until raw.length()).mapNotNull { raw.opt(it) as? String }
+                        is String -> raw.lines()
+                        else -> emptyList()
+                    }
+                    p.put(key, JSONArray(items.map(String::trim).filter(String::isNotEmpty).distinct()))
+                }
+            }
+            for ((canonical, aliases) in listOf(
+                "RemoteDNSIP" to listOf("RemoteDNSIp", "RemoteDns"),
+                "DomesticDNSIP" to listOf("DomesticDNSIp", "DomesticDns"),
+            )) {
+                val empty = p.string(canonical).isEmpty()
+                var promoted: String? = null
+                for (alias in aliases) {
+                    val v = p.opt(alias)
+                    p.remove(alias)
+                    if (empty && promoted == null && v is String && v.isNotEmpty()) promoted = v
+                }
+                if (promoted != null) p.put(canonical, promoted)
+            }
+            val legacyFake = p.opt("FakeDns").also { p.remove("FakeDns") }
+            if ((!p.has("FakeDNS") || p.isNull("FakeDNS")) && legacyFake != null && legacyFake != JSONObject.NULL) {
+                p.put("FakeDNS", legacyFake)
+            }
+            val rawOrder = p.string("RouteOrder").lowercase().replace('_', '-').split('-')
+            val validOrder = rawOrder.size == 3 && rawOrder.toSet().size == 3 && rawOrder.all { it in setOf("block", "direct", "proxy") }
+            val routeOrder = if (validOrder) rawOrder else listOf("block", "proxy", "direct")
+            val gp = p.opt("GlobalProxy")
+            val fallback: Any = when {
+                gp == null || gp == JSONObject.NULL || gp == true || gp == "true" -> true
+                gp == false || gp == "false" -> false
+                else -> JSONObject.NULL
+            }
+            obj("schemaVersion" to 1, "profile" to p, "routeOrder" to JSONArray(routeOrder), "proxyFallback" to fallback)
+        }
+        "matchPending" -> {
+            val prev = payload.getJSONArray("previous").let { a -> (0 until a.length()).map(a::getJSONObject) }
+            val next = payload.getJSONArray("next").let { a -> (0 until a.length()).map(a::getJSONObject) }
+            val matchedOld = BooleanArray(prev.size)
+            val matchedNew = BooleanArray(next.size)
+            val out = arrayOfNulls<Int>(next.size)
+            fun link(o: Int, n: Int) { matchedOld[o] = true; matchedNew[n] = true; out[n] = o }
+            fun exact(r: JSONObject) = canonicalJson(r)
+            fun endpoint(r: JSONObject) = Triple(if (r.isNull("type")) null else r.opt("type") as? String, r.optString("url"), r.optString("ip"))
+            val oldExact = linkedMapOf<String, MutableList<Int>>()
+            val newExact = linkedMapOf<String, MutableList<Int>>()
+            prev.forEachIndexed { i, r -> oldExact.getOrPut(exact(r)) { mutableListOf() } += i }
+            next.forEachIndexed { i, r -> newExact.getOrPut(exact(r)) { mutableListOf() } += i }
+            for ((k, os) in oldExact) newExact[k]?.takeIf { it.size == os.size }?.let { ns -> for (i in os.indices) link(os[i], ns[i]) }
+            val oldEp = linkedMapOf<Triple<String?, String, String>, MutableList<Int>>()
+            val newEp = linkedMapOf<Triple<String?, String, String>, MutableList<Int>>()
+            prev.forEachIndexed { i, r -> if (!matchedOld[i]) oldEp.getOrPut(endpoint(r)) { mutableListOf() } += i }
+            next.forEachIndexed { i, r -> if (!matchedNew[i]) newEp.getOrPut(endpoint(r)) { mutableListOf() } += i }
+            for ((k, os) in oldEp) if (os.size == 1 && newEp[k]?.size == 1) link(os.single(), newEp[k]!!.single())
+            obj("schemaVersion" to 1, "matches" to JSONArray(out.map { it ?: JSONObject.NULL }))
+        }
+        else -> error("Unexpected routingDraft op in DnsReplayFixture.routingDomain: $op")
+    }
 }

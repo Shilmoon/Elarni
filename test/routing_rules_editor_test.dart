@@ -151,44 +151,125 @@ Future<void> _save(WidgetTester tester) async {
 }
 
 void main() {
-  test('DNS list undo follows independent site edits and reordered identical endpoints', () {
-    Map<String,dynamic> profile(List<Map> rows, List<String> ids) => {
-      'ManagedSources':[for(final id in ids) {'id':id,'destination':'dns','url':'https://lists.example/$id'}],
-      'DnsLookups':{'Version':1,'Resolvers':[{'Type':'DoU','IP':'127.0.0.1'},...rows]},
-    };
-    Map row(String ip,List<String> lists,[List<String> domains=const []]) =>
-        {'Type':'DoU','IP':ip,'Domains':domains,if(lists.isNotEmpty)'Lists':lists};
-    final sibling=row('127.0.0.2',[],['x']);
-    final original=profile([sibling,row('127.0.0.2',['c'],['y'])],['c']);
-    final moved=profile([row('127.0.0.2',[],['y','z']),sibling],[]);
-    final result=describeChanges(original,moved).firstWhere((change)=>change.toString().contains('lists.example')).revert();
-    expect(result,profile([row('127.0.0.2',['c'],['y','z']),sibling],['c']));
-    for(final duplicate in [false,true]) {
-      final first=row('127.0.0.2',['a']);
-      final ip=duplicate?'127.0.0.2':'127.0.0.3';
-      final before=profile([first,row(ip,['b','c'])],['a','b','c']);
-      final sites=duplicate?<String>[]:['full:site.example'];
-      final after=profile([row(ip,['b'],sites),first],['a','b']);
-      final undo=describeChanges(before,after).firstWhere((change)=>change.toString().contains('lists.example')).revert();
-      expect(undo,profile([row(ip,['b','c'],sites),first],['a','b','c']));
-    }
-  });
-
-  test('undo restores the managed list on its original DNS resolver', () {
-    Map<String,dynamic> profile(bool owned, String? destination) => {
-      'ManagedSources':[if(destination!=null) {'id':'corp','destination':destination,'url':'https://lists.example/corp'}],
-      'DnsLookups':{'Version':1,'Resolvers':[
-        {'Type':'DoU','IP':'127.0.0.1'},
-        {'Type':'DoU','IP':'127.0.0.2','Domains':[]},
-        {'Type':'DoU','IP':'127.0.0.3','Domains':[],if(owned)'Lists':['corp']},
-      ]},
-    };
-    final before=profile(true,'dns');
-    for(final destination in [null,'block']) {
-      final changes=describeChanges(before,profile(false,destination));
-      final undo=changes.firstWhere((change)=>change.toString().contains('lists.example')).revert();
-      expect(undo,before);
-    }
+  test('formatRoutingDraftChanges formats all Rust change kinds and disambiguates site vs IP rules', () {
+    String nameOf(String rule, {bool network = false}) =>
+        '${network ? 'ip' : 'site'}:$rule';
+    final changes = [
+      RoutingDraftChange.fromMap({
+        'id': 'rule:add:BlockSites:geosite:whitelist',
+        'sign': '+',
+        'kind': 'ruleAdded',
+        'rule': 'geosite:whitelist',
+        'to': 'block',
+        'network': false,
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'rule:move:DirectSites->BlockSites:192.0.2.1',
+        'sign': '→',
+        'kind': 'ruleMoved',
+        'rule': '192.0.2.1',
+        'from': 'direct',
+        'to': 'block',
+        'network': false,
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'rule:move:ProxyIp->DirectIp:192.0.2.1',
+        'sign': '→',
+        'kind': 'ruleMoved',
+        'rule': '192.0.2.1',
+        'from': 'proxy',
+        'to': 'direct',
+        'network': true,
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'rule:remove:BlockSites:geosite:ads',
+        'sign': '−',
+        'kind': 'ruleRemoved',
+        'rule': 'geosite:ads',
+        'from': 'block',
+        'network': false,
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'source:add:d',
+        'sign': '+',
+        'kind': 'sourceAdded',
+        'sourceId': 'd',
+        'host': 'fourth.example',
+        'to': 'dns',
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'source:move:b',
+        'sign': '→',
+        'kind': 'sourceMoved',
+        'sourceId': 'b',
+        'host': 'second.example',
+        'from': 'direct',
+        'to': 'proxy',
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'source:edit:a',
+        'sign': '~',
+        'kind': 'sourceEdited',
+        'sourceId': 'a',
+        'host': 'first.example',
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'source:remove:e',
+        'sign': '−',
+        'kind': 'sourceRemoved',
+        'sourceId': 'e',
+        'host': 'fifth.example',
+        'from': 'block',
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'source:order',
+        'sign': '~',
+        'kind': 'managedSourcesOrder',
+        'orderHosts': ['b.example', 'a.example'],
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'order',
+        'sign': '~',
+        'kind': 'order',
+        'order': ['direct', 'block', 'proxy'],
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'fallback',
+        'sign': '~',
+        'kind': 'fallback',
+        'proxy': false,
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'setting:profileName',
+        'sign': '~',
+        'kind': 'setting',
+        'settingId': 'profileName',
+      }),
+      RoutingDraftChange.fromMap({
+        'id': 'setting:raw:profileName',
+        'sign': '~',
+        'kind': 'setting',
+        'settingId': 'profileName',
+        'rawKey': true,
+      }),
+    ];
+    final formatted = formatRoutingDraftChanges(changes, nameOf);
+    expect(formatted.map((c) => '$c'), [
+      '+ site:geosite:whitelist, in Block',
+      '→ site:192.0.2.1: Direct to Block',
+      '→ ip:192.0.2.1: Proxy to Direct',
+      '− site:geosite:ads, from Block',
+      '+ fourth.example, in Direct DNS',
+      '→ second.example: Direct to Proxy',
+      '~ first.example changed',
+      '− fifth.example, from Block',
+      '~ Downloaded lists order changed',
+      '~ Order: Direct → Block → Proxy',
+      '~ Everything else: Connect directly',
+      '~ Profile name changed',
+      '~ profileName changed',
+    ]);
+    expect(formatted.map((c) => c.id), changes.map((c) => c.id));
   });
 
   testWidgets('groups show in the order they run, each rule by its name', (
@@ -260,7 +341,14 @@ void main() {
   testWidgets('a rule says what it matches, moves and is removed', (
     tester,
   ) async {
-    final editor = await _open(tester);
+    final initial = _profile()
+      ..['DirectSites'] = [
+        'domain:ru',
+        'lkfl2.nalog.ru',
+        'lkfl2.nalog.ru',
+        'geosite:whitelist',
+      ];
+    final editor = await _open(tester, initial);
     final details = find.byKey(const Key('routing-rule-details'));
     final height = tester.getSize(_lane('direct')).height;
     await tester.tap(find.text('whitelist · 2 sites'));
@@ -551,7 +639,10 @@ void main() {
     expect(editor.saved, isNull);
   });
 
-  test('changes outside the rules are named by their setting', () {
+  test('routingDraft client replays golden setting changes and independent undo', () async {
+    final client = RoutingExplainClient(
+      StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+    );
     final before = {
       'Name': 'A',
       'RemoteDNSIP': '1.1.1.1',
@@ -564,101 +655,24 @@ void main() {
       'RemoteDNSType': 'DoH',
       'DnsHosts': {'a.example': '192.0.2.1'},
     };
-    final changes = describeChanges(before, after);
+    final described = await client.routingDraftDescribe(before: before, after: after);
+    final changes = formatRoutingDraftChanges(described.changes);
     expect(changes.map((change) => '$change'), [
       '~ Profile name changed',
       '~ Remote DNS changed',
     ]);
-    expect(describeChanges(before, before), isEmpty);
-    // Each undoes alone, every key its name covers.
-    expect(changes[0].revert(), {...after, 'Name': 'A'});
-    expect(changes[1].revert(), {
-      ...after,
-      'RemoteDNSIP': '1.1.1.1',
-      'RemoteDNSType': 'DoU',
-    });
-  });
-
-  test('a rule change undoes to where the rule was', () {
-    final before = {
-      'BlockSites': ['geosite:ads', 'keyword:tracker'],
-      'DirectSites': ['domain:ru', 'geosite:whitelist', 'full:a.example'],
-      'ProxySites': ['geosite:youtube'],
-      'RouteOrder': 'block-direct-proxy',
-      'ManagedSources': [
-        {
-          'id': 'one',
-          'url': 'https://lists.example/a.txt',
-          'destination': 'block',
-        },
-        {
-          'id': 'two',
-          'url': 'https://lists.example/b.txt',
-          'destination': 'direct',
-        },
-      ],
-    };
-    final after = {
-      'BlockSites': ['keyword:tracker'],
-      'DirectSites': ['domain:ru', 'full:a.example'],
-      'ProxySites': ['geosite:youtube', 'geosite:whitelist', 'geosite:twitch'],
-      'RouteOrder': 'direct-block-proxy',
-      'ManagedSources': [
-        {
-          'id': 'two',
-          'url': 'https://lists.example/b.txt',
-          'destination': 'proxy',
-        },
-      ],
-    };
-    const names = {
-      'geosite:whitelist': 'whitelist · sites',
-      'geosite:twitch': 'Twitch · sites',
-      'geosite:ads': 'ads · sites',
-    };
-    String nameOf(String rule, {bool network = false}) => names[rule] ?? rule;
-    final changes = {
-      for (final change in describeChanges(before, after, nameOf))
-        '$change': change,
-    };
-    expect(changes.keys, [
-      '→ whitelist · sites: Direct to Proxy',
-      '+ Twitch · sites, in Proxy',
-      '− ads · sites, from Block',
-      '→ lists.example: Direct to Proxy',
-      '− lists.example, from Block',
-      '~ Order: Direct → Block → Proxy',
-    ]);
-    Map<String, dynamic> undo(String line) => changes[line]!.revert();
-    // A moved rule goes back to its place in its old group.
-    expect(undo('→ whitelist · sites: Direct to Proxy'), {
-      ...after,
-      'DirectSites': ['domain:ru', 'geosite:whitelist', 'full:a.example'],
-      'ProxySites': ['geosite:youtube', 'geosite:twitch'],
-    });
-    expect(undo('+ Twitch · sites, in Proxy')['ProxySites'], [
-      'geosite:youtube',
-      'geosite:whitelist',
-    ]);
-    expect(undo('− ads · sites, from Block')['BlockSites'], [
-      'geosite:ads',
-      'keyword:tracker',
-    ]);
-    expect(undo('− lists.example, from Block')['ManagedSources'], [
-      (before['ManagedSources']! as List)[0],
-      (after['ManagedSources']! as List)[0],
-    ]);
-    expect(undo('→ lists.example: Direct to Proxy')['ManagedSources'], [
-      (before['ManagedSources']! as List)[1],
-    ]);
     expect(
-      undo('~ Order: Direct → Block → Proxy')['RouteOrder'],
-      'block-direct-proxy',
+      (await client.routingDraftDescribe(before: before, after: before)).changes,
+      isEmpty,
     );
-    // Undoing leaves the other changes as they are.
+    // Each undoes alone, every key its name covers.
     expect(
-      describeChanges(before, undo('+ Twitch · sites, in Proxy'), nameOf),
-      hasLength(5),
+      (await client.routingDraftUndo(before: before, after: after, changeId: changes[0].id)).profile,
+      {...after, 'Name': 'A'},
+    );
+    expect(
+      (await client.routingDraftUndo(before: before, after: after, changeId: changes[1].id)).profile,
+      {...after, 'RemoteDNSIP': '1.1.1.1', 'RemoteDNSType': 'DoU'},
     );
   });
 
@@ -778,7 +792,10 @@ void main() {
     );
   });
 
-  test('a rule kept in one group and added to another is a change', () {
+  test('routingDraft client handles multi-group rules, IP moves, and group order changes', () async {
+    final client = RoutingExplainClient(
+      StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+    );
     final before = {
       'BlockSites': ['geosite:ads'],
       'ProxySites': ['geosite:whitelist'],
@@ -789,54 +806,24 @@ void main() {
     };
     String nameOf(String rule, {bool network = false}) =>
         rule == 'geosite:whitelist' ? 'whitelist · sites' : rule;
-    final changes = describeChanges(before, after, nameOf);
-    expect(changes.map((change) => '$change'), [
-      '+ whitelist · sites, in Block',
-    ]);
-    expect(changes.single.revert(), before);
-    // Taken out of that group again, it is a removal from it alone.
-    final back = describeChanges(after, before, nameOf);
-    expect(back.map((change) => '$change'), [
-      '− whitelist · sites, from Block',
-    ]);
-    expect(back.single.revert(), after);
-  });
-
-  test('an IP rule moved to another group undoes into its IP list', () {
-    final before = {
-      'DirectIp': ['ext:custom.dat:!ru'],
-      'ProxySites': ['geosite:whitelist'],
-    };
-    final after = {
-      'ProxyIp': ['ext:custom.dat:!ru'],
-      'ProxySites': ['geosite:whitelist'],
-    };
-    final changes = describeChanges(before, after);
-    expect(changes.map((change) => '$change'), hasLength(1));
-    expect(changes.single.sign, '→');
-    expect(changes.single.revert(), {...before, 'ProxyIp': <Object?>[]});
-  });
-
-  test('the order of the groups is a change whatever they hold', () {
-    // Two empty groups swapped around the one that holds rules.
-    final before = {
-      'ProxySites': ['geosite:whitelist'],
-      'RouteOrder': 'block-proxy-direct',
-    };
-    final swapped = {...before, 'RouteOrder': 'direct-proxy-block'};
-    expect(describeChanges(before, swapped).map((change) => '$change'), [
-      '~ Order: Direct → Proxy → Block',
-    ]);
-    // A first rule in an empty group leaves the order as it was.
-    final added = {
-      ...before,
-      'BlockSites': ['geosite:ads'],
-    };
-    String nameOf(String rule, {bool network = false}) =>
-        rule == 'geosite:ads' ? 'ads · sites' : rule;
-    expect(describeChanges(before, added, nameOf).map((change) => '$change'), [
-      '+ ads · sites, in Block',
-    ]);
+    final changes = formatRoutingDraftChanges(
+      (await client.routingDraftDescribe(before: before, after: after)).changes,
+      nameOf,
+    );
+    expect(changes.map((change) => '$change'), ['+ whitelist · sites, in Block']);
+    expect(
+      (await client.routingDraftUndo(before: before, after: after, changeId: changes.single.id)).profile,
+      before,
+    );
+    final back = formatRoutingDraftChanges(
+      (await client.routingDraftDescribe(before: after, after: before)).changes,
+      nameOf,
+    );
+    expect(back.map((change) => '$change'), ['− whitelist · sites, from Block']);
+    expect(
+      (await client.routingDraftUndo(before: after, after: before, changeId: back.single.id)).profile,
+      after,
+    );
   });
 
   testWidgets('a rule whose sites a group above takes is marked', (
@@ -1043,74 +1030,6 @@ void main() {
     expect(find.text('May be'), findsOneWidget);
   });
 
-  test('describeChanges indexes large rule lists in O(N)', () {
-    const count = 20000;
-    final beforeDirect = [for (var i = 0; i < count; i++) 'domain:s$i.example'];
-    final afterDirect = [
-      ...beforeDirect.sublist(0, count - 2),
-      'domain:added.example',
-    ];
-    final before = {
-      'RouteOrder': 'block-direct-proxy',
-      'DirectSites': beforeDirect,
-      'ProxySites': ['domain:keep.example'],
-    };
-    final after = {
-      'RouteOrder': 'block-direct-proxy',
-      'DirectSites': afterDirect,
-      'ProxySites': ['domain:keep.example', beforeDirect[count - 2]],
-    };
-    final watch = Stopwatch()..start();
-    final changes = describeChanges(
-      before,
-      after,
-      (rule, {network = false}) =>
-          rule.startsWith('domain:') ? rule.substring(7) : rule,
-    );
-    watch.stop();
-    expect(changes.map((c) => '${c.sign} ${c.text}'), [
-      '+ added.example, in Direct',
-      '→ s${count - 2}.example: Direct to Proxy',
-      '− s${count - 1}.example, from Direct',
-    ]);
-    // O(N) on 20,000 rules runs well under a second even in unoptimized debug mode.
-    expect(watch.elapsedMilliseconds, lessThan(2000));
-  });
-
-  test('describeChanges disambiguates site vs IP rules and reads GlobalProxy', () {
-    final before = <String, dynamic>{
-      'DirectSites': ['192.0.2.1'],
-      'ProxyIp': ['192.0.2.1'],
-      'GlobalProxy': 'true',
-    };
-    final after = <String, dynamic>{
-      'DirectSites': <String>[],
-      'ProxyIp': <String>[],
-      'BlockSites': ['192.0.2.1'],
-      'DirectIp': ['192.0.2.1'],
-      'GlobalProxy': 'false',
-    };
-    String nameOf(String rule, {bool network = false}) =>
-        '${network ? 'ip' : 'site'}:$rule';
-    final lines = describeChanges(before, after, nameOf)
-        .map((c) => '$c')
-        .toList();
-    expect(lines, [
-      '→ site:192.0.2.1: Direct to Block',
-      '→ ip:192.0.2.1: Proxy to Direct',
-      '~ Everything else: Connect directly',
-    ]);
-    // Invalid GlobalProxy values produce no fallback line.
-    expect(
-      describeChanges(
-        {'GlobalProxy': 'true'},
-        {'GlobalProxy': 'invalid'},
-        nameOf,
-      ),
-      isEmpty,
-    );
-  });
-
   testWidgets(
     'settled overview debounces edits and updates chips, overlaps, and DNS from DTOs',
     (tester) async {
@@ -1120,7 +1039,7 @@ void main() {
         null,
         const Size(1300, 1100),
         (op, payload) {
-          if (op != 'routingOverview') return null;
+          if (op != 'routingOverview') return editorDraftOverview(op, payload);
           final map = jsonDecode(payload['profile']! as String) as Map;
           // Initial profile replays the verbatim Rust golden fixture response.
           if (map['Name'] == 'Fixture' &&

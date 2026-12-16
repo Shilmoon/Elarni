@@ -59,7 +59,7 @@ class RoutingPresetTest {
         val once = withSites(input, sites)
         assertEquals(expected, once.lines())
         assertEquals("Applying it again adds nothing", once, withSites(once, sites))
-        val applied = RoutingDraft.open(null).text(PathAction.Direct, input, "").addRussianSites()
+        val applied = RoutingDraft.open(null, domain = DnsReplayFixture.routingDomain).text(PathAction.Direct, input, "").addRussianSites()
         assertEquals(expected, applied.list("DirectSites"))
         assertEquals(expected, applied.addRussianSites().list("DirectSites"))
     }

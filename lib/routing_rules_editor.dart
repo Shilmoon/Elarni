@@ -1,8 +1,7 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:convert' show utf8;
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter/services.dart';
@@ -1670,428 +1669,127 @@ class _RuleCheckPanelState extends State<RuleCheckPanel> {
 }
 
 /// A change Save makes: '+' added, '−' removed, '→' moved, '~' changed;
-/// [revert] gives the profile with this change alone undone.
+/// [id] names the change for Rust `routingDraft` `op: "undo"`.
 final class ChangeLine {
-  const ChangeLine(this.sign, this.text, this.revert);
+  const ChangeLine(this.sign, this.text, {required this.id});
 
-  final String sign, text;
-  final Map<String, dynamic> Function() revert;
+  final String id, sign, text;
 
   @override
   String toString() => '$sign $text';
 }
 
-const _ruleKeys = {
-  'BlockSites',
-  'BlockIp',
-  'DirectSites',
-  'DirectIp',
-  'ProxySites',
-  'ProxyIp',
-  'RouteOrder',
-  'GlobalProxy',
-  'ManagedSources',
+String _destinationLabel(String value) => switch (value) {
+  'block' => actionName(RuleAction.block),
+  'direct' => actionName(RuleAction.direct),
+  'proxy' => actionName(RuleAction.proxy),
+  _ => l10n.directDns,
 };
 
-/// The keys that name a profile's resolvers.
-const _dnsKeys = {
-  'RemoteDNSType',
-  'RemoteDNSIP',
-  'RemoteDNSDomain',
-  'DomesticDNSType',
-  'DomesticDNSIP',
-  'DomesticDNSDomain',
-  'DomesticDNSDomains',
-  'DnsLookups',
+String _settingLabelForId(String settingId) => switch (settingId) {
+  'profileName' => l10n.profileName,
+  'remoteDns' => l10n.remoteDns,
+  'directDns' => l10n.directDns,
+  'domainsUsingDirectDns' => l10n.domainsUsingDirectDns,
+  'dnsLookups' => l10n.routingDnsLookups,
+  'keepDomainIdentity' => l10n.keepDomainIdentity,
+  'staticDnsHosts' => l10n.staticDnsHosts,
+  'resolveDomainsForRouting' => l10n.resolveDomainsForRouting,
+  'reduceRoutingDataSize' => l10n.reduceRoutingDataSize,
+  'geoipUrl' => l10n.geoipUrl,
+  'geositeUrl' => l10n.geositeUrl,
+  _ => settingId,
 };
 
-String _settingLabel(String key) => switch (key) {
-  'Name' => l10n.profileName,
-  'RemoteDNSType' || 'RemoteDNSIP' || 'RemoteDNSDomain' => l10n.remoteDns,
-  'DomesticDNSType' || 'DomesticDNSIP' || 'DomesticDNSDomain' => l10n.directDns,
-  'DomesticDNSDomains' => l10n.domainsUsingDirectDns,
-  'FakeDNS' => l10n.keepDomainIdentity,
-  'DnsHosts' => l10n.staticDnsHosts,
-  'DnsLookups' => l10n.routingDnsLookups,
-  'DomainStrategy' => l10n.resolveDomainsForRouting,
-  'UseChunkFiles' => l10n.reduceRoutingDataSize,
-  'Geoipurl' || 'GeoipUrl' => l10n.geoipUrl,
-  'Geositeurl' || 'GeositeUrl' => l10n.geositeUrl,
-  _ => key,
-};
-
-/// The groups in the order [profile] checks them, as its RouteOrder names
-/// them, else the decoder's default.
-List<RuleAction> routeOrder(Map<String, dynamic> profile) {
-  final names = '${profile['RouteOrder'] ?? ''}'.toLowerCase().split('-');
-  if (names.length == 3 &&
-      names.toSet().length == 3 &&
-      names.every(RuleAction.values.map((action) => action.name).contains)) {
-    return names.map(RuleAction.values.byName).toList();
-  }
-  return const [RuleAction.block, RuleAction.proxy, RuleAction.direct];
-}
-
-/// Default rule formatter for [describeChanges] when no labels map is supplied.
+/// Default rule formatter for [formatRoutingDraftChange] when no labels map is supplied.
 String _rawRuleName(String rule, {bool network = false}) => rule;
 
-/// Where what no rule takes goes: true to the server; null when the decoder
-/// would refuse the value.
-bool? _proxyFallback(Map<String, dynamic> profile) =>
-    switch (profile['GlobalProxy']) {
-      null || true || 'true' => true,
-      false || 'false' => false,
-      _ => null,
-    };
-
-/// What saving [after] changes in [before], both as the editor saves a
-/// profile, in words, each with how to undo it.
-List<ChangeLine> describeChanges(
-  Map<String, dynamic> before,
-  Map<String, dynamic> after, [
+/// Formats a Rust `routingDraft` change into a localized [ChangeLine].
+ChangeLine formatRoutingDraftChange(
+  RoutingDraftChange change, [
   String Function(String rule, {bool network}) nameOf = _rawRuleName,
 ]) {
-  final lines = <ChangeLine>[];
-  // [after] with [edit] made to a copy of it.
-  Map<String, dynamic> Function() undo(
-    void Function(Map<String, dynamic>) edit,
-  ) => () {
-    final profile = Map<String, dynamic>.from(
-      jsonDecode(jsonEncode(after)) as Map,
-    );
-    edit(profile);
-    return profile;
+  final text = switch (change.kind) {
+    RoutingDraftChangeKind.ruleAdded => l10n.changeAdded(
+      nameOf(change.rule!, network: change.network!),
+      actionName(RuleAction.values.byName(change.to!)),
+    ),
+    RoutingDraftChangeKind.ruleMoved => l10n.changeMoved(
+      nameOf(change.rule!, network: change.network!),
+      actionName(RuleAction.values.byName(change.from!)),
+      actionName(RuleAction.values.byName(change.to!)),
+    ),
+    RoutingDraftChangeKind.ruleRemoved => l10n.changeRemoved(
+      nameOf(change.rule!, network: change.network!),
+      actionName(RuleAction.values.byName(change.from!)),
+    ),
+    RoutingDraftChangeKind.sourceAdded => l10n.changeAdded(
+      change.host!,
+      _destinationLabel(change.to!),
+    ),
+    RoutingDraftChangeKind.sourceMoved => l10n.changeMoved(
+      change.host!,
+      _destinationLabel(change.from!),
+      _destinationLabel(change.to!),
+    ),
+    RoutingDraftChangeKind.sourceEdited => l10n.changeSetting(change.host!),
+    RoutingDraftChangeKind.sourceRemoved => l10n.changeRemoved(
+      change.host!,
+      _destinationLabel(change.from!),
+    ),
+    RoutingDraftChangeKind.managedSourcesOrder => l10n.changeManagedOrder,
+    RoutingDraftChangeKind.order => l10n.changeOrder(
+      change.order.map(actionName).join(' → '),
+    ),
+    RoutingDraftChangeKind.fallback => l10n.changeFallback(
+      change.proxy! ? l10n.useProxy : l10n.connectDirectly,
+    ),
+    RoutingDraftChangeKind.setting => l10n.changeSetting(
+      change.rawKey
+          ? change.settingId!
+          : _settingLabelForId(change.settingId!),
+    ),
   };
-  // Puts [rule] back into [key] where [before] had it.
-  void restore(Map<String, dynamic> profile, String key, String rule) {
-    final rules = [...?profile[key] as List?];
-    final at = (before[key] as List).indexOf(rule);
-    rules.insert(at.clamp(0, rules.length), rule);
-    profile[key] = rules;
-  }
-
-  void drop(Map<String, dynamic> profile, String key, String rule) {
-    if (profile[key] case final List rules) {
-      profile[key] = [...rules]..remove(rule);
-    }
-  }
-
-  // Each rule in each list that holds it: one rule may be in several groups.
-  List<({String rule, String key, RuleAction action, bool network})> placed(
-    Map<String, dynamic> profile,
-  ) => [
-    for (final action in RuleAction.values)
-      for (final network in [false, true])
-        if (profile['${ruleKey(action)}${network ? 'Ip' : 'Sites'}']
-            case final List rules)
-          for (final rule in rules.toSet())
-            if (rule is String)
-              (
-                rule: rule,
-                key: '${ruleKey(action)}${network ? 'Ip' : 'Sites'}',
-                action: action,
-                network: network,
-              ),
-  ];
-  final was = placed(before), now = placed(after);
-  final wasSet = was.toSet(), nowSet = now.toSet();
-  final added = [
-    for (final item in now)
-      if (!wasSet.contains(item)) item,
-  ];
-  final removed = [
-    for (final item in was)
-      if (!nowSet.contains(item)) item,
-  ];
-  // Index removed entries by rule text so move detection stays O(N) on large profiles.
-  final removedByRule = <String, List<int>>{};
-  for (final (index, item) in removed.indexed) {
-    (removedByRule[item.rule] ??= []).add(index);
-  }
-  final matchedRemoved = List<bool>.filled(removed.length, false);
-  for (final to in added) {
-    // Taken out of one group and put into another: a move.
-    int? matchIndex;
-    if (removedByRule[to.rule] case final candidates?) {
-      for (final index in candidates) {
-        if (!matchedRemoved[index] && removed[index].action != to.action) {
-          matchIndex = index;
-          break;
-        }
-      }
-    }
-    if (matchIndex == null) {
-      lines.add(
-        ChangeLine(
-          '+',
-          l10n.changeAdded(
-            nameOf(to.rule, network: to.network),
-            actionName(to.action),
-          ),
-          undo((profile) => drop(profile, to.key, to.rule)),
-        ),
-      );
-      continue;
-    }
-    matchedRemoved[matchIndex] = true;
-    final from = removed[matchIndex];
-    lines.add(
-      ChangeLine(
-        '→',
-        l10n.changeMoved(
-          nameOf(to.rule, network: to.network),
-          actionName(from.action),
-          actionName(to.action),
-        ),
-        undo((profile) {
-          drop(profile, to.key, to.rule);
-          restore(profile, from.key, from.rule);
-        }),
-      ),
-    );
-  }
-  for (final (index, from) in removed.indexed) {
-    if (matchedRemoved[index]) continue;
-    lines.add(
-      ChangeLine(
-        '−',
-        l10n.changeRemoved(
-          nameOf(from.rule, network: from.network),
-          actionName(from.action),
-        ),
-        undo((profile) => restore(profile, from.key, from.rule)),
-      ),
-    );
-  }
-  List<Map> sources(Map<String, dynamic> profile) => [
-    if (profile['ManagedSources'] case final List items)
-      for (final item in items)
-        if (item is Map) item,
-  ];
-  String destination(Object? value) => switch (value) {
-    'block' => actionName(RuleAction.block),
-    'direct' => actionName(RuleAction.direct),
-    'proxy' => actionName(RuleAction.proxy),
-    _ => l10n.directDns,
-  };
-  final oldSources = {
-    for (final item in sources(before)) '${item['id']}': item,
-  };
-  final newSources = {for (final item in sources(after)) '${item['id']}': item};
-  // The downloaded lists of [profile] with [id]'s as [before] had it, or
-  // without it when [before] had none.
-  void putBack(Map<String, dynamic> profile, String id) {
-    final current = sources(profile);
-    final at = sources(before).indexWhere((item) => '${item['id']}' == id);
-    final currentAt = current.indexWhere((item) => '${item['id']}' == id);
-    final List<Map> items;
-    if (at >= 0 && currentAt >= 0) {
-      items = [...current];
-      items[currentAt] = {...sources(before)[at]};
-    } else {
-      items = [
-        for (final item in current)
-          if ('${item['id']}' != id) item,
-      ];
-      if (at >= 0) {
-        items.insert(at.clamp(0, items.length), {...sources(before)[at]});
-      }
-    }
-    if (items.isEmpty && !before.containsKey('ManagedSources')) {
-      profile.remove('ManagedSources');
-    } else {
-      profile['ManagedSources'] = items;
-    }
-    // Restore the reference too. Missing references are otherwise assigned
-    // to the first scoped resolver when the editor reloads the profile.
-    final previous = (before['DnsLookups'] as Map?)?['Resolvers'] as List?;
-    final rows = (profile['DnsLookups'] as Map?)?['Resolvers'] as List?;
-    if (previous == null || rows == null) return;
-    final owner = previous.indexWhere((row) => (row['Lists'] as List?)?.contains(id) ?? false);
-    if (owner < 0 || rows.any((row) => (row['Lists'] as List?)?.contains(id) ?? false)) return;
-    final old = previous[owner] as Map;
-    final others = [...?old['Lists'] as List?]..remove(id);
-    // Exclude unchanged siblings first. The owner itself may have moved
-    // and had its address or sites edited since the profile was opened.
-    final scoped = rows.whereType<Map>().where((row) => row['Domains'] is List).toList();
-    for (final sibling in previous.whereType<Map>()) {
-      if (identical(sibling, old)) continue;
-      final unchanged = scoped.where((row) =>
-          row['Type'] == sibling['Type'] && row['IP'] == sibling['IP'] && row['Url'] == sibling['Url'] &&
-          listEquals(row['Domains'] as List, sibling['Domains'] as List?) &&
-          listEquals(row['Lists'] as List?, sibling['Lists'] as List?)).toList();
-      if (unchanged.length == 1) scoped.remove(unchanged.single);
-    }
-    if (scoped.isEmpty) return;
-    final matches = scoped.where((row) => row['Type'] == old['Type'] &&
-        row['IP'] == old['IP'] && row['Url'] == old['Url']).toList();
-    final possible = matches.isEmpty ? scoped : matches;
-    final sameLists = possible.where((row) =>
-        listEquals((row['Lists'] as List?) ?? const [], others)).toList();
-    final candidates = sameLists.isEmpty ? possible : sameLists;
-    final sameSites = candidates.where((row) =>
-        listEquals(row['Domains'] as List, old['Domains'] as List)).toList();
-    final owners = sameSites.isEmpty ? candidates : sameSites;
-    final target = owner < rows.length && owners.contains(rows[owner]) ? rows[owner] as Map : owners.first;
-    final lists = [...?target['Lists'] as List?];
-    lists.insert((old['Lists'] as List).indexOf(id).clamp(0, lists.length), id);
-    target['Lists'] = lists;
-  }
-
-  for (final MapEntry(key: id, value: source) in newSources.entries) {
-    final old = oldSources[id];
-    final host = _host('${source['url'] ?? ''}');
-    final revert = undo((profile) => putBack(profile, id));
-    if (old == null) {
-      lines.add(
-        ChangeLine(
-          '+',
-          l10n.changeAdded(host, destination(source['destination'])),
-          revert,
-        ),
-      );
-    } else if (old['destination'] != source['destination']) {
-      lines.add(
-        ChangeLine(
-          '→',
-          l10n.changeMoved(
-            host,
-            destination(old['destination']),
-            destination(source['destination']),
-          ),
-          revert,
-        ),
-      );
-    } else if (jsonEncode(old) != jsonEncode(source)) {
-      lines.add(ChangeLine('~', l10n.changeSetting(host), revert));
-    }
-  }
-  for (final MapEntry(key: id, value: source) in oldSources.entries) {
-    if (!newSources.containsKey(id)) {
-      lines.add(
-        ChangeLine(
-          '−',
-          l10n.changeRemoved(
-            _host('${source['url'] ?? ''}'),
-            destination(source['destination']),
-          ),
-          undo((profile) => putBack(profile, id)),
-        ),
-      );
-    }
-  }
-  final oldOrder = [
-    for (final id in oldSources.keys)
-      if (newSources.containsKey(id)) id,
-  ];
-  final newOrder = [
-    for (final id in newSources.keys)
-      if (oldSources.containsKey(id)) id,
-  ];
-  if ([
-    for (var i = 0; i < oldOrder.length; i++) oldOrder[i] != newOrder[i],
-  ].any((changed) => changed)) {
-    lines.add(
-      ChangeLine(
-        '~',
-        l10n.changeManagedOrder,
-        undo((profile) {
-          final current = sources(profile);
-          final byId = {for (final item in current) '${item['id']}': item};
-          final restored = [
-            for (final id in oldOrder)
-              if (byId[id] case final item?) item,
-          ];
-          var cursor = 0;
-          final placed = <String>{};
-          profile['ManagedSources'] = [
-            for (final item in current)
-              if (oldSources.containsKey('${item['id']}') &&
-                  placed.add('${item['id']}') &&
-                  cursor < restored.length)
-                restored[cursor++]
-              else
-                item,
-          ];
-        }),
-      ),
-    );
-  }
-  // Sets [keys] of a copy of [after] as [before] has them.
-  Map<String, dynamic> Function() reset(Iterable<String> keys) =>
-      undo((profile) {
-        for (final key in keys) {
-          if (before.containsKey(key)) {
-            profile[key] = jsonDecode(jsonEncode(before[key]));
-          } else {
-            profile.remove(key);
-          }
-        }
-      });
-  // All three groups, empty or not: the order is saved as it is shown.
-  final to = routeOrder(after);
-  if (routeOrder(before).join() != to.join()) {
-    lines.add(
-      ChangeLine(
-        '~',
-        l10n.changeOrder(to.map(actionName).join(' → ')),
-        reset(['RouteOrder']),
-      ),
-    );
-  }
-  final beforeFallback = _proxyFallback(before);
-  final afterFallback = _proxyFallback(after);
-  if (beforeFallback != null &&
-      afterFallback != null &&
-      beforeFallback != afterFallback) {
-    lines.add(
-      ChangeLine(
-        '~',
-        l10n.changeFallback(
-          afterFallback ? l10n.useProxy : l10n.connectDirectly,
-        ),
-        reset(['GlobalProxy']),
-      ),
-    );
-  }
-  // Settings changed, by their name: one name may cover several keys. With
-  // DnsLookups the Remote and Domestic fields only repeat it for older
-  // readers: the resolvers are one change, undone together.
-  final listed =
-      before.containsKey('DnsLookups') || after.containsKey('DnsLookups');
-  final settings = <String, List<String>>{};
-  for (final key in {...before.keys, ...after.keys}) {
-    if (_ruleKeys.contains(key)) continue;
-    if (jsonEncode(before[key]) != jsonEncode(after[key])) {
-      final label = listed && _dnsKeys.contains(key)
-          ? l10n.routingDnsLookups
-          : _settingLabel(key);
-      (settings[label] ??= []).add(key);
-    }
-  }
-  if (listed && settings[l10n.routingDnsLookups] != null) {
-    settings[l10n.routingDnsLookups] = _dnsKeys.toList();
-  }
-  for (final MapEntry(key: label, value: keys) in settings.entries) {
-    lines.add(ChangeLine('~', l10n.changeSetting(label), reset(keys)));
-  }
-  return lines;
+  return ChangeLine(change.sign, text, id: change.id);
 }
+
+/// Formats Rust `routingDraft` changes into localized [ChangeLine]s.
+List<ChangeLine> formatRoutingDraftChanges(
+  List<RoutingDraftChange> changes, [
+  String Function(String rule, {bool network}) nameOf = _rawRuleName,
+]) => [
+  for (final change in changes) formatRoutingDraftChange(change, nameOf),
+];
 
 /// What Save will change, each with a button that undoes it.
 class ChangesPanel extends StatelessWidget {
-  const ChangesPanel({super.key, required this.changes, this.onUndo});
+  const ChangesPanel({
+    super.key,
+    required this.changes,
+    this.onUndo,
+    this.failed = false,
+  });
 
   final List<ChangeLine> changes;
   final ValueChanged<ChangeLine>? onUndo;
+  final bool failed;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return EditorPanel(
       key: const Key('routing-changes'),
-      title: l10n.routingChanges(changes.length),
+      title: failed ? l10n.routingDataFailed : l10n.routingChanges(changes.length),
       children: [
+        if (failed)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Text(
+              l10n.routingChangeFailed,
+              key: const Key('routing-changes-error'),
+              style: TextStyle(color: scheme.error),
+            ),
+          ),
         for (final (index, change) in changes.indexed)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 1),

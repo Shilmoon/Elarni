@@ -97,15 +97,15 @@ private fun settingName(label: String) = when (label) {
     else -> label
 }
 /** A change in words, as the desktop's change list says it; [name] names a rule. */
-internal fun changeText(change: RoutingChange, name: (String) -> String): String {
-    val subject = if (change.rule) name(change.subject) else change.subject
+internal fun changeText(change: RoutingChange, name: (String, Boolean) -> String): String {
+    val subject = if (change.rule) name(change.subject, change.network) else change.subject
     return when (change.kind) {
         ChangeKind.Added -> tr(R.string.change_added, subject, destinationName(change.to))
         ChangeKind.Removed -> tr(R.string.change_removed, subject, destinationName(change.from))
         ChangeKind.Moved -> tr(R.string.change_moved, subject, destinationName(change.from), destinationName(change.to))
         ChangeKind.Order -> tr(R.string.change_order, change.order.joinToString(" → ", transform = ::actionName))
         ChangeKind.Fallback -> tr(R.string.change_fallback, tr(if (change.proxy) R.string.use_proxy else R.string.connect_directly))
-        ChangeKind.Setting -> tr(R.string.change_setting, settingName(change.subject))
+        ChangeKind.Setting -> tr(R.string.change_setting, if (change.rawKey) change.subject else settingName(change.subject))
         ChangeKind.Edited -> tr(R.string.change_setting, subject)
     }
 }
@@ -289,7 +289,11 @@ internal sealed interface PresetsState {
     val composed = dnsPreview.profile
     val composedText = remember(composed) { composed.toString() }
     val baseline = remember(baselineText) { JSONObject(baselineText) }
-    val changes = remember(composedText, baselineText) { RoutingChanges.describe(baseline, composed) }
+    val changesResult = remember(composedText, baselineText) {
+        runCatching { RoutingChanges.describe(baseline, composed) }
+    }
+    val changes = changesResult.getOrDefault(emptyList())
+    val describeFailed = changesResult.isFailure
     // What Save would write, whether or not the change list names it, plus uncomposed DNS/host edits on preview failure.
     val dirty = DnsEditorBoundary.isDirty(draft, dnsPreview, baseline, openedDraft, hasChanges = changes.isNotEmpty())
 
@@ -327,7 +331,12 @@ internal sealed interface PresetsState {
     val current = read?.takeIf { it.first == overviewKey }
     val unreadable = current != null && current.second == null
     val overview = if (unreadable) null else current?.second ?: lastGood
-    fun nameOf(rule: String) = if (isLink(rule)) listName(rule) else (labels["sites" to rule] ?: labels["ips" to rule])?.let(::ruleName) ?: rule
+    fun nameOf(rule: String, network: Boolean) = if (isLink(rule)) listName(rule) else {
+        val primary = if (network) "ips" else "sites"
+        val fallback = if (network) "sites" else "ips"
+        (labels[primary to rule] ?: labels[fallback to rule])?.let(::ruleName) ?: rule
+    }
+    fun nameOf(rule: String) = nameOf(rule, false)
 
     // A saved profile's switch saves itself onto the stored profile; the rest waits for Save, as in the earlier editor.
     var flippedKeys by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -408,8 +417,15 @@ internal sealed interface PresetsState {
         if (dirty) Surface({ showChanges = true }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("routing-changes-bar"),
             shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.inverseSurface) {
             Row(Modifier.padding(start = 16.dp, end = 8.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (changes.isEmpty()) tr(R.string.routing_no_changes) else trPlural(R.plurals.routing_changes, changes.size, changes.size), Modifier.weight(1f),
-                    color = MaterialTheme.colorScheme.inverseOnSurface)
+                Text(
+                    when {
+                        describeFailed -> tr(R.string.could_not_load_try_again)
+                        changes.isEmpty() -> tr(R.string.routing_no_changes)
+                        else -> trPlural(R.plurals.routing_changes, changes.size, changes.size)
+                    },
+                    Modifier.weight(1f),
+                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                )
                 Text(tr(R.string.show), Modifier.padding(horizontal = 8.dp), color = MaterialTheme.colorScheme.inversePrimary, fontWeight = FontWeight.SemiBold)
             }
         }
@@ -448,8 +464,18 @@ internal sealed interface PresetsState {
     }
     if (showChanges) ModalBottomSheet({ showChanges = false }, Modifier.testTag("routing-changes-sheet")) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(if (changes.isEmpty()) tr(R.string.routing_no_changes) else trPlural(R.plurals.routing_changes, changes.size, changes.size),
-                Modifier.padding(bottom = 6.dp).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+            Text(
+                when {
+                    describeFailed -> tr(R.string.could_not_load_try_again)
+                    changes.isEmpty() -> tr(R.string.routing_no_changes)
+                    else -> trPlural(R.plurals.routing_changes, changes.size, changes.size)
+                },
+                Modifier.padding(bottom = 6.dp).semantics { heading() }.let {
+                    if (describeFailed) it.testTag("routing-changes-error") else it
+                },
+                style = MaterialTheme.typography.titleLarge,
+                color = if (describeFailed) MaterialTheme.colorScheme.error else Color.Unspecified,
+            )
             changes.forEachIndexed { index, change ->
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("routing-change:$index"), verticalAlignment = Alignment.CenterVertically) {
                     Text("${change.sign} ${changeText(change, ::nameOf)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,

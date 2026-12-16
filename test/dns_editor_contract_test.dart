@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:elarni/elarni_widgets.dart' show ElarniSwitch, ElarniSwitchTile, SegmentSwitch;
-import 'package:elarni/routing_editor.dart' show RoutingEditor, customDnsFields;
+import 'package:elarni/routing_editor.dart' show RoutingEditor;
 import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_rules_editor.dart' show RuleChip;
 import 'package:elarni/strings.dart' show l10n;
@@ -215,7 +215,13 @@ void main() {
   final fixture = jsonDecode(File('native/elarni-domain/tests/fixtures/dns_editor.json').readAsStringSync())
       as Map<String, dynamic>;
 
-  test('customDnsFields matches shared fixture', () => expect(customDnsFields, fixture['customDnsFields']));
+  test(
+    'customDnsFields matches shared fixture',
+    () => expect(
+      RoutingPresetsData.fromMap(routingPresetsFixture).customDnsFields,
+      fixture['customDnsFields'],
+    ),
+  );
 
   // Helper-only cases and nameChecks are verified directly against Rust FFI in
   // `native/elarni-domain/src/dns_editor_tests.rs` and `dns_lookups_tests.rs`.

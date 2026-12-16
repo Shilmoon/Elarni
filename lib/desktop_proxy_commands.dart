@@ -157,8 +157,9 @@ extension _ProxyCommands on DesktopProxy {
       'dnsDraft',
       'dnsCompose',
       'routingPresets',
+      'routingDraft',
     }.contains(method)) {
-      // Routing explanations, presets, and DNS editor operations are pure domain operations.
+      // Routing explanations, presets, DNS editor, and routing draft operations are pure domain operations.
       return _domainOffCall(method, arguments ?? const <String, Object?>{});
     }
     final readOnly = {

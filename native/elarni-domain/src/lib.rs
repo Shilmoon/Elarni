@@ -10,6 +10,7 @@ pub mod model;
 pub mod parser;
 pub mod profile;
 pub mod routing;
+pub mod routing_draft;
 pub mod routing_explain;
 mod rule_sets;
 pub mod server_location;
@@ -56,3 +57,6 @@ mod dns_lookups_tests;
 
 #[cfg(test)]
 mod dns_editor_tests;
+
+#[cfg(test)]
+mod routing_draft_tests;

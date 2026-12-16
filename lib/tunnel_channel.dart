@@ -933,8 +933,95 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<DnsComposeData> dnsCompose(DnsComposeInput input) async =>
       DnsComposeData.fromMap(await _mapResult('dnsCompose', input.toMap()));
+
+  @override
   Future<RoutingPresetsData> routingPresets() async =>
       RoutingPresetsData.fromMap(await _mapResult('routingPresets', const {}));
+
+  @override
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) async =>
+      RoutingDraftNormalizeData.fromMap(
+        await _mapResult('routingDraft', routingDraftNormalizePayload(profile)),
+      );
+
+  @override
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) async {
+    try {
+      return RoutingDraftDescribeData.fromMap(
+        await _mapResult(
+          'routingDraft',
+          routingDraftDescribePayload(before: before, after: after),
+        ),
+      );
+    } on PlatformException catch (error) {
+      if (error.code != 'response_too_large') rethrow;
+      return _routingDraftDescribePaged(before: before, after: after);
+    }
+  }
+
+  Future<RoutingDraftDescribeData> _routingDraftDescribePaged({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) async {
+    final changes = <RoutingDraftChange>[];
+    var offset = 0;
+    var limit = 10000;
+    while (true) {
+      final RoutingDraftDescribePage page;
+      try {
+        page = RoutingDraftDescribePage.fromMap(
+          await _mapResult(
+            'routingDraft',
+            routingDraftDescribePayload(
+              before: before,
+              after: after,
+              offset: offset,
+              limit: limit,
+            ),
+          ),
+        );
+      } on PlatformException catch (error) {
+        if (error.code == 'response_too_large' && limit > 1) {
+          limit = limit ~/ 2;
+          continue;
+        }
+        rethrow;
+      }
+      if (page.changes.isEmpty && page.hasMore) {
+        throw const FormatException('RoutingDraftDescribePage: stalled pagination');
+      }
+      changes.addAll(page.changes);
+      offset += page.changes.length;
+      if (!page.hasMore) break;
+    }
+    return RoutingDraftDescribeData(changes: changes);
+  }
+
+  @override
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) async => RoutingDraftUndoData.fromMap(
+    await _mapResult(
+      'routingDraft',
+      routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+    ),
+  );
+
+  @override
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) async => RoutingDraftMatchPendingData.fromMap(
+    await _mapResult(
+      'routingDraft',
+      routingDraftMatchPendingPayload(previous: previous, next: next),
+    ),
+  );
 
   @override
   Future<List<DirectSource>?> directSources() async {

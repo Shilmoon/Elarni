@@ -67,6 +67,7 @@ object Native {
         // A chained per-app target keeps its own code, which names what to change. A merge whose every server the compiler
         // refused fails as the refused servers do (the JNI glue names the compile status unsupported_profile).
         throw AppFailure(if (error is IllegalArgumentException && error.message == "per_app_target_chained") "per_app_target_chained"
+            else if (error is IllegalArgumentException && error.message == "response_too_large") "response_too_large"
             else if (operation == "compileProfile" || operation == "subscriptionMerge" && error is IllegalArgumentException && error.message == "unsupported_profile") "unsupported_profile"
             else "invalid_input")
     }

@@ -187,7 +187,7 @@ final class TunnelMethodChannel {
       // main actor on a serial queue and never wait on the catalog or command coordinator.
       switch call.method {
       case "routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe",
-           "dnsDraft", "dnsCompose", "routingPresets":
+           "dnsDraft", "dnsCompose", "routingPresets", "routingDraft":
         Task { @MainActor in
           do {
             let arguments: [String: Any]

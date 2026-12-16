@@ -218,7 +218,6 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
     let cases = fixture["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 51);
     let h = Handle::new();
-    let dart_saved = "editor-implicit-lists-reorder-to-first helper-implicit-lists-direct-reorder editor-reassign-only-list-to-third-row editor-hosts-omitted-vs-empty-map editor-undo-keeps-list-owner-and-explicit-empty-scope";
 
     for case in cases {
         let (name, initial) = (case["name"].as_str().unwrap(), case["initial"].clone());
@@ -242,10 +241,11 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
         assert!(!has_key(&reply["set"], "id"), "{name}: id leaked");
         let set = reply["set"].as_object().unwrap();
         assert!(set.keys().all(|k| CUSTOM_DNS_FIELDS.contains(&k.as_str())));
-        let dart = &case["divergences"]["dart"];
-        let dart_div = name == "helper-implicit-lists-direct-reorder";
-        let src = if dart_div { dart } else { case };
-        if let Some(exp) = src.get("expectedDraft") {
+        assert!(
+            case.get("divergences").is_none(),
+            "{name}: all platforms now share Rust dnsDraft/dnsCompose — no divergences expected"
+        );
+        if let Some(exp) = case.get("expectedDraft") {
             let mut stripped = reply["placedRows"].clone();
             for r in stripped.as_array_mut().unwrap() {
                 r.as_object_mut().unwrap().remove("id");
@@ -271,12 +271,10 @@ fn all_51_dns_editor_fixture_cases_replay_through_ffi_and_compile() {
         assert_eq!(reply["ok"], true, "{name}: {reply}");
         assert_eq!(reply["issues"], json!([]), "{name}");
         let composed = drv.patched(&reply);
-        let use_dart = dart_saved.split_whitespace().any(|n| n == name);
-        let exp_saved = &(if use_dart { dart } else { case })["outcome"]["saved"];
-        assert_eq!(&composed, exp_saved, "{name}: saved");
+        assert_eq!(&composed, &case["outcome"]["saved"], "{name}: saved");
 
         let compiled = compile_editor_dns(&composed, &lists).expect(name);
-        assert_eq!(&compiled, &src["compiledDns"], "{name}: compiledDns");
+        assert_eq!(&compiled, &case["compiledDns"], "{name}: compiledDns");
         if case.get("unchangedLegacy") == Some(&json!(true)) {
             let base = compile_editor_dns(&initial, &lists).expect(name);
             assert_eq!(base, compiled, "{name}");
