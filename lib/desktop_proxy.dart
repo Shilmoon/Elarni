@@ -319,7 +319,10 @@ final class DesktopProxy {
   // change; a new core (epoch) starts over. Cleared when the tunnel stops.
   int _connectionsEpoch = 0;
   final Map<int, CatalogMap> _connections = {};
-  DesktopAutomation _automation = DesktopAutomation({});
+  late DesktopAutomation _automation = DesktopAutomation(
+    {},
+    domain: _domainRequest,
+  );
   final Stopwatch _clock = Stopwatch()..start();
   Timer? _automationTimer;
   Duration? _lastAutomationDelay;
@@ -602,6 +605,7 @@ final class DesktopProxy {
             final Map episode => catalogMap(episode),
             _ => {},
           },
+          domain: _domainRequest,
         );
         _automation.intent = _catalog!.data['connectionIntent'] == true;
         try {
@@ -1354,6 +1358,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         ? 'unsupported_profile'
         : 'invalid_profile',
   'subscriptionSchedule' => 'invalid_profile',
+  'recoveryDecision' => 'invalid_automation',
   'routingOverview' || 'routingCheck' =>
     error is ElarniDomainFailure && error.parseError
         ? 'invalid_routing'

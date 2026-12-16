@@ -8,6 +8,8 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 
+import 'support/recovery_domain.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -866,6 +868,9 @@ void main() {
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
+      domainSync: (op, payload) => op == 'recoveryDecision'
+          ? recoveryTestDomain(op, payload)
+          : const {},
       domainIO: (op, payload) async => switch (op) {
         'compileTunnel' || 'compileProfile' => {
           'configUtf8': jsonEncode({

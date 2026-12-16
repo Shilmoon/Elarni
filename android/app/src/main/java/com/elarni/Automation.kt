@@ -6,7 +6,10 @@ import org.json.JSONObject
 import java.net.URI
 
 /** Monotonic recovery episodes match the desktop policy, independent of Activity lifetime. */
-class Automation(saved: JSONObject) {
+class Automation(
+    saved: JSONObject,
+    private val domain: (String, JSONObject) -> JSONObject = defaultDomain,
+) {
     var intent = false
     var online = false
     var sleeping = false
@@ -32,14 +35,47 @@ class Automation(saved: JSONObject) {
     var whitelist = false
     private val foreignFailures = mutableSetOf<String>()
     fun observe(id: String, passed: Boolean, russianEntry: Boolean) {
-        if (!russianEntry) { if (passed) { whitelist = false; foreignFailures.clear() } else foreignFailures.add(id) }
-        else if (passed && foreignFailures.size >= 2) whitelist = true
+        val reply = recoveryDecision(
+            obj(
+                "op" to "observe",
+                "nodeId" to id,
+                "passed" to passed,
+                "russianEntry" to russianEntry,
+                "whitelist" to whitelist,
+                "foreignFailures" to JSONArray(foreignFailures.sorted()),
+            ),
+            domain,
+        )
+        whitelist = reply.getBoolean("whitelist")
+        foreignFailures.clear()
+        foreignFailures.addAll(reply.strings("foreignFailures"))
     }
     /** Russian entries first in whitelist mode, then TCP 443 servers when the failing one is not; otherwise the user's order. */
-    fun recoveryOrder(order: List<String>, current: String, tcp443: Set<String>, russianEntry: Set<String>): List<String> {
-        fun rank(id: String) = (if (whitelist && id !in russianEntry) 2 else 0) + (if (current !in tcp443 && id !in tcp443) 1 else 0)
-        return (0..3).flatMap { value -> order.filter { rank(it) == value } }
-    }
+    fun recoveryOrder(order: List<String>, current: String, tcp443: Set<String>, russianEntry: Set<String>): List<String> =
+        recoveryDecision(
+            obj(
+                "op" to "recoveryOrder",
+                "order" to JSONArray(order),
+                "current" to current,
+                "whitelist" to whitelist,
+                "tcp443" to JSONArray(tcp443.sorted()),
+                "russianEntry" to JSONArray(russianEntry.sorted()),
+            ),
+            domain,
+        ).strings("ordered")
+    fun recoveryCandidates(policy: String, order: List<String>, current: String, time: Double, invalid: Set<String> = emptySet()): List<String> =
+        recoveryDecision(
+            obj(
+                "op" to "recoveryCandidates",
+                "policy" to policy,
+                "order" to JSONArray(order),
+                "current" to current,
+                "now" to time,
+                "cooldown" to JSONObject().apply { cooldown.forEach { (k, v) -> put(k, v) } },
+                "invalid" to JSONArray(invalid.sorted()),
+            ),
+            domain,
+        ).strings("candidates")
     fun episode() = obj("attempts" to attempts, "exhausted" to exhausted, "interrupted" to (retryAt != null || attempts > 0))
     fun rearm(time: Double) {
         rearmAt = null; attempts = 0; failures = 0; exhausted = false; exhaustions = 0
@@ -98,31 +134,64 @@ class Automation(saved: JSONObject) {
         attempts++; return true
     }
     fun round(order: List<String>, current: String, time: Double): List<String> {
-        val eligible = order.filter { (cooldown[it] ?: 0.0) <= time }
-        val rest = eligible.filter { it != current }
-        val resume = resumeAt?.let(rest::indexOf) ?: -1
-        resumeAt = null
-        val offset = if (rest.isEmpty()) 0 else if (resume >= 0) resume else rotation % rest.size
-        val output = (eligible.filter { it == current } + rest.drop(offset) + rest.take(offset)).take(10)
-        if (rest.isNotEmpty()) rotation = (offset + output.count { it != current }) % rest.size
-        return output
+        val payload = obj(
+            "op" to "round",
+            "nodes" to JSONArray(order),
+            "current" to current,
+            "now" to time,
+            "cooldown" to JSONObject().apply { cooldown.forEach { (k, v) -> put(k, v) } },
+            "rotation" to rotation,
+        )
+        resumeAt?.let { payload.put("resumeAt", it) }
+        val reply = recoveryDecision(payload, domain)
+        rotation = reply.getInt("nextRotation")
+        resumeAt = if (reply.isNull("nextResumeAt")) null else reply.optString("nextResumeAt").takeIf(String::isNotEmpty)
+        return reply.strings("selected")
     }
     private var resumeAt: String? = null
     /** The last round ended before measuring [id]: the next starts with it, so servers after a deadline's cut are not
      *  left out round after round. */
     fun roundStopped(id: String) { resumeAt = id }
     fun choose(policy: String, order: List<String>, current: String, scores: Map<String, Double>, healthy: Boolean, time: Double): String? {
-        val eligible = order.filter { scores.containsKey(it) && (healthy || it != current) }
-        if (policy == "fixed") return current.takeIf { it in eligible }
-        if (policy == "orderedFallback") return if (healthy && current in eligible) current else eligible.firstOrNull()
-        val best = eligible.minWithOrNull(compareBy<String> { scores[it]!! }.thenBy { it != current }) ?: return null
-        if (healthy && best != current) {
-            val old = scores[current] ?: return current
-            if (time - lastSwitch < 60 || old - scores[best]!! < 20 || old - scores[best]!! < old * 0.2) return current
-        }
-        return best
+        val reply = recoveryDecision(
+            obj(
+                "op" to "choose",
+                "policy" to policy,
+                "order" to JSONArray(order),
+                "current" to current,
+                "scores" to JSONObject().apply { scores.forEach { (k, v) -> put(k, v) } },
+                "healthy" to healthy,
+                "now" to time,
+                "lastSwitch" to lastSwitch,
+                "requireHealthyCurrentScore" to true,
+                "excludeUnhealthyCurrent" to true,
+            ),
+            domain,
+        )
+        return if (reply.isNull("chosen")) null else reply.optString("chosen").takeIf(String::isNotEmpty)
     }
     companion object {
+        @Volatile internal var defaultDomain: (String, JSONObject) -> JSONObject = Native::domain
+        private val keptSecondPlaceholder = obj(
+            "id" to "",
+            "url" to "https://saved.invalid/",
+            "expectedStatus" to 204,
+            "expectedBody" to "",
+        )
+        internal fun recoveryDecision(
+            payload: JSONObject,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): JSONObject {
+            val reply = domain("recoveryDecision", payload)
+            if (reply.optInt("schemaVersion", -1) != 1) throw AppFailure("invalid_automation")
+            return reply
+        }
+        private fun editorTarget(target: JSONObject) = obj(
+            "id" to target.string("id"),
+            "url" to target.string("url"),
+            "expectedStatus" to ((target.opt("expectedStatus") as? Number)?.toInt() ?: -1),
+            "expectedBody" to target.string("expectedBody"),
+        )
         /** Seconds between health probes; instrumentation shortens it instead of waiting out production timing. */
         @Volatile var healthInterval = 30.0
         /** Timeout in seconds for each candidate probe in a recovery/optimization round; instrumentation shortens it. */
@@ -136,17 +205,29 @@ class Automation(saved: JSONObject) {
         fun targetHost(url: String): String? = runCatching {
             URI(url).host?.lowercase()?.trimEnd('.')?.takeIf(String::isNotEmpty)
         }.getOrNull()
-        private fun sameTarget(a: JSONObject, b: JSONObject) =
-            a.string("url") == b.string("url") &&
-                a.opt("expectedStatus") == b.opt("expectedStatus") &&
-                a.string("expectedBody") == b.string("expectedBody")
         /** Whether saved [targets] open in Automatic mode: empty, or default primary alone or with default second. */
-        fun targetsAreAutomatic(targets: List<JSONObject>): Boolean {
-            if (targets.isEmpty()) return true
-            val defaults = defaultTargets.objects()
-            return targets.size <= 2 && sameTarget(targets[0], defaults[0]) &&
-                (targets.size == 1 || sameTarget(targets[1], defaults[1]))
-        }
+        fun targetsAreAutomatic(
+            targets: List<JSONObject>,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): Boolean = recoveryDecision(
+            obj(
+                "op" to "planEditor",
+                "defaultPrimaryId" to "gstatic",
+                "defaultSecondaryId" to "cloudflare",
+                "saved" to obj("enabled" to false, "policy" to "fixed", "nodeIds" to JSONArray(), "targets" to JSONArray()),
+                "enabled" to false,
+                "planEdited" to false,
+                "fastest" to false,
+                "ownAddress" to false,
+                "draftNodes" to JSONArray(),
+                "selectedId" to JSONObject.NULL,
+                "availableIds" to JSONArray(),
+                "typedTarget" to JSONObject.NULL,
+                "savedTargets" to JSONArray(targets.map(::editorTarget)),
+                "preserveTargetIds" to true,
+            ),
+            domain,
+        ).getBoolean("targetsAreAutomatic")
         /** Resolved check targets for the recovery plan editor, plus the second check's host when one will be sent. */
         fun planTargets(
             automatic: Boolean,
@@ -154,24 +235,30 @@ class Automation(saved: JSONObject) {
             primary: JSONObject? = null,
             keptSecond: JSONObject? = null,
             nextId: () -> String = ::newId,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
         ): PlannedTargets {
-            val defaults = defaultTargets.objects()
-            if (automatic) return PlannedTargets(if (hasBackups) defaults else listOf(defaults[0]))
-            val typed = primary ?: obj("id" to "", "url" to "", "expectedStatus" to 204, "expectedBody" to "")
-            val primaryHost = targetHost(typed.string("url"))
-            val keptHost = keptSecond?.let { targetHost(it.string("url")) }
-            val (second, secondHost, secondAutomatic) = when {
-                keptSecond != null && keptHost != null && keptHost != primaryHost ->
-                    Triple(keptSecond.copy(), keptHost, false)
-                hasBackups -> {
-                    val auto = if (primaryHost == targetHost(defaults[1].string("url"))) defaults[0] else defaults[1]
-                    Triple(auto, targetHost(auto.string("url")), true)
-                }
-                else -> Triple(null, null, false)
-            }
-            val secondId = second?.string("id")
-            val primaryId = typed.string("id").takeIf { it.isNotEmpty() && it != secondId } ?: nextId()
-            return PlannedTargets(listOfNotNull(typed.copy().put("id", primaryId), second), secondHost, secondAutomatic)
+            val savedTargets = if (keptSecond != null) listOf(keptSecondPlaceholder, editorTarget(keptSecond)) else emptyList()
+            val typed = if (automatic) JSONObject.NULL else editorTarget(primary ?: obj("id" to "", "url" to "", "expectedStatus" to 204, "expectedBody" to ""))
+            val payload = obj(
+                "op" to "planEditor",
+                "defaultPrimaryId" to "gstatic",
+                "defaultSecondaryId" to "cloudflare",
+                "saved" to obj("enabled" to false, "policy" to "fixed", "nodeIds" to JSONArray(), "targets" to JSONArray()),
+                "enabled" to true,
+                "planEdited" to true,
+                "fastest" to false,
+                "ownAddress" to !automatic,
+                "draftNodes" to JSONArray(if (hasBackups) listOf("_backup") else emptyList()),
+                "selectedId" to "_selected",
+                "availableIds" to JSONArray(listOf("_selected", "_backup")),
+                "typedTarget" to typed,
+                "savedTargets" to JSONArray(savedTargets),
+                "preserveTargetIds" to true,
+            )
+            if (!automatic) payload.put("fallbackPrimaryId", nextId())
+            val reply = recoveryDecision(payload, domain)
+            val secondHost = if (reply.isNull("secondHost")) null else reply.optString("secondHost").takeIf(String::isNotEmpty)
+            return PlannedTargets(reply.objects("targets"), secondHost, reply.getBoolean("secondAutomatic"))
         }
         /** Initial draft server list loaded from [saved] for the recovery plan editor; a fixed plan has no backups. */
         fun planDraftNodes(saved: JSONObject, available: Set<String>): List<String> =
@@ -193,36 +280,50 @@ class Automation(saved: JSONObject) {
             available: Set<String>,
             plannedTargets: List<JSONObject>,
             planEdited: Boolean,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
         ): PlannedSave {
-            if (!enabled && !planEdited) {
-                return PlannedSave(
-                    nodeIDs = saved.strings("nodeIDs").filter { it in available },
-                    policy = saved.string("policy", "fixed"),
-                    targets = saved.objects("targets"),
-                )
-            }
-            val backups = planBackups(draftNodes, selected, available)
-            val ids = listOf(selected).filter { it in available } + backups
-            val policy = when {
-                backups.isEmpty() -> "fixed"
-                fastest -> "lowestLatency"
-                else -> "orderedFallback"
-            }
-            val targets = if (!enabled && runCatching { validateTargets(plannedTargets) }.isFailure) saved.objects("targets") else plannedTargets
-            return PlannedSave(nodeIDs = ids, policy = policy, targets = targets)
+            val savedPlan = obj(
+                "enabled" to saved.optBoolean("enabled"),
+                "policy" to saved.string("policy", "fixed"),
+                "nodeIds" to JSONArray(saved.strings("nodeIDs")),
+                "targets" to JSONArray(saved.objects("targets").map(::editorTarget)),
+            )
+            val typed = plannedTargets.firstOrNull()?.let(::editorTarget) ?: JSONObject.NULL
+            val savedTargets = if (plannedTargets.size >= 2) listOf(keptSecondPlaceholder, editorTarget(plannedTargets[1])) else emptyList()
+            val selectedId: Any = if (selected in available) selected else JSONObject.NULL
+            val reply = recoveryDecision(
+                obj(
+                    "op" to "planEditor",
+                    "defaultPrimaryId" to "gstatic",
+                    "defaultSecondaryId" to "cloudflare",
+                    "saved" to savedPlan,
+                    "enabled" to enabled,
+                    "planEdited" to planEdited,
+                    "fastest" to fastest,
+                    "ownAddress" to true,
+                    "draftNodes" to JSONArray(draftNodes),
+                    "selectedId" to selectedId,
+                    "availableIds" to JSONArray(available.toList()),
+                    "typedTarget" to typed,
+                    "savedTargets" to JSONArray(savedTargets),
+                    "preserveTargetIds" to true,
+                ),
+                domain,
+            )
+            return PlannedSave(
+                nodeIDs = reply.strings("nodeIds"),
+                policy = reply.getString("policy"),
+                targets = reply.objects("targets"),
+            )
         }
         /** Liveness targets when failover names none; instrumentation points them at its fixture. */
         @Volatile var livenessTargets: JSONArray = defaultTargets
         fun clock() = SystemClock.elapsedRealtime() / 1000.0
         /** DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS. */
-        fun tcp443(config: JSONObject) = runCatching {
-            val outbound = config.objects("outbounds").first()
-            val settings = outbound.mapObject("settings"); val stream = outbound.mapObject("streamSettings")
-            val server = (settings.optJSONArray("vnext") ?: settings.optJSONArray("servers"))?.optJSONObject(0)
-            outbound.string("protocol") !in listOf("hysteria", "tuic", "shadowquic", "wireguard", "amneziawg") &&
-                stream.string("network") !in listOf("kcp", "mkcp", "quic", "hysteria") &&
-                stream.mapObject("tlsSettings").strings("alpn") != listOf("h3") && (server ?: settings).opt("port")?.toString() == "443"
-        }.getOrDefault(false)
+        fun tcp443(
+            config: JSONObject,
+            domain: (String, JSONObject) -> JSONObject = defaultDomain,
+        ): Boolean = recoveryDecision(obj("op" to "tcp443", "config" to config), domain).getBoolean("tcp443")
         fun defaults() = obj("schemaVersion" to 1, "enabled" to false, "policy" to "fixed", "subscriptionID" to "", "nodeIDs" to JSONArray(), "targets" to JSONArray())
 
         // The core changes servers by itself, without a restart, among the servers it was started with

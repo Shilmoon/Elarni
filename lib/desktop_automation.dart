@@ -1,7 +1,63 @@
 import 'dart:convert';
+import 'dart:io' show File, Platform;
 import 'dart:math';
 import 'desktop_catalog.dart';
+import 'domain_ffi.dart';
 import 'tunnel_channel.dart';
+
+/// Test-only override for [defaultRecoveryDomain] when running pure-Dart tests
+/// without a compiled native library. Production always invokes Rust FFI.
+DomainRequest? recoveryDomainOverride;
+
+ElarniDomainFfi? _defaultRecoveryFfi;
+
+ElarniDomainFfi _openDefaultRecoveryFfi() {
+  final envPath = Platform.environment['ELARNI_TEST_DOMAIN'];
+  if (envPath != null && envPath.isNotEmpty) {
+    return ElarniDomainFfi.openLibrary(envPath);
+  }
+  if (Platform.isMacOS) return ElarniDomainFfi.openProcess();
+  if (Platform.isLinux) {
+    return ElarniDomainFfi.openLibrary(
+      File(Platform.resolvedExecutable).parent.uri
+          .resolve('lib/libelarni_domain.so')
+          .toFilePath(),
+    );
+  }
+  if (Platform.isWindows) {
+    return ElarniDomainFfi.openLibrary(
+      File(Platform.resolvedExecutable).parent.uri
+          .resolve('elarni_domain.dll')
+          .toFilePath(),
+    );
+  }
+  return ElarniDomainFfi.openProcess();
+}
+
+/// Default synchronous domain dispatcher for recovery decisions (Rust FFI).
+CatalogMap defaultRecoveryDomain(String operation, CatalogMap payload) {
+  if (recoveryDomainOverride case final override?) {
+    return override(operation, payload);
+  }
+  final ffi = _defaultRecoveryFfi ??= _openDefaultRecoveryFfi();
+  return ffi.request({
+    'schemaVersion': 1,
+    'operation': operation,
+    'payload': payload,
+  });
+}
+
+/// Calls Rust `"recoveryDecision"` through [domain] (defaulting to Rust FFI)
+/// and verifies `schemaVersion == 1` on the reply.
+CatalogMap recoveryDecision(CatalogMap payload, {DomainRequest? domain}) {
+  final reply = (domain ?? defaultRecoveryDomain)('recoveryDecision', payload);
+  if (reply['schemaVersion'] != 1) {
+    throw FormatException(
+      'Unsupported recoveryDecision schemaVersion: ${reply['schemaVersion']}.',
+    );
+  }
+  return reply;
+}
 
 // Monotonic policy state; the owning backend serializes I/O and persists episodes.
 final class DesktopAutomation {
@@ -9,7 +65,8 @@ final class DesktopAutomation {
       !name.toLowerCase().startsWith('elarni-') &&
       !(linux && RegExp(r'^rv[0-9a-f]{12}$').hasMatch(name));
 
-  DesktopAutomation(CatalogMap saved) {
+  DesktopAutomation(CatalogMap saved, {DomainRequest? domain})
+    : _domain = domain {
     // A saved episode that cannot be read is no episode.
     attempts = switch (saved['attempts']) {
       final int count => count,
@@ -20,6 +77,7 @@ final class DesktopAutomation {
         saved['interrupted'] == true ||
         attempts > 0;
   }
+  final DomainRequest? _domain;
   bool intent = false, online = false, sleeping = false, exhausted = false;
   int epoch = 0, attempts = 0, failures = 0, rotation = 0;
   // Exhausted episodes since the last passing check or user action.
@@ -708,24 +766,18 @@ final class DesktopAutomation {
   }
 
   List<String> round(List<String> nodes, String? current, double now) {
-    final eligible = nodes.where((id) => (cooldown[id] ?? 0) <= now).toList();
-    final rest = eligible.where((id) => id != current).toList();
-    final resume = _resumeAt == null ? -1 : rest.indexOf(_resumeAt!);
-    _resumeAt = null;
-    final offset = rest.isEmpty
-        ? 0
-        : resume >= 0
-        ? resume
-        : rotation % rest.length;
-    final result = [
-      if (eligible.contains(current)) current!,
-      ...rest.skip(offset),
-      ...rest.take(offset),
-    ].take(10).toList();
-    if (rest.isNotEmpty)
-      rotation =
-          (offset + result.where((id) => id != current).length) % rest.length;
-    return result;
+    final reply = recoveryDecision({
+      'op': 'round',
+      'nodes': nodes,
+      'current': current,
+      'now': now,
+      'cooldown': cooldown,
+      'rotation': rotation,
+      if (_resumeAt != null) 'resumeAt': _resumeAt,
+    }, domain: _domain);
+    rotation = (reply['nextRotation']! as num).toInt();
+    _resumeAt = reply['nextResumeAt'] as String?;
+    return (reply['selected']! as List).cast<String>().toList();
   }
 
   String? _resumeAt;
@@ -735,42 +787,27 @@ final class DesktopAutomation {
   void roundStopped(String id) => _resumeAt = id;
 
   // DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
-  static bool tcp443(CatalogMap config) {
-    try {
-      final outbound = catalogList(config['outbounds']).first;
-      final settings = catalogMap(outbound['settings'] ?? {});
-      final stream = catalogMap(outbound['streamSettings'] ?? {});
-      final servers = settings['vnext'] ?? settings['servers'];
-      final port = servers is List
-          ? catalogMap(servers.first)['port']
-          : settings['port'];
-      final alpn = catalogMap(stream['tlsSettings'] ?? {})['alpn'];
-      return !{
-            'hysteria',
-            'tuic',
-            'shadowquic',
-            'wireguard',
-            'amneziawg',
-          }.contains(outbound['protocol']) &&
-          !{'kcp', 'mkcp', 'quic', 'hysteria'}.contains(stream['network']) &&
-          !(alpn is List && alpn.length == 1 && alpn.first == 'h3') &&
-          '$port' == '443';
-    } on Object {
-      return false;
-    }
+  static bool tcp443(CatalogMap config, {DomainRequest? domain}) {
+    final reply = recoveryDecision({
+      'op': 'tcp443',
+      'config': config,
+    }, domain: domain);
+    return reply['tcp443']! as bool;
   }
 
   void observe(String id, bool passed, bool russianEntry) {
-    if (!russianEntry) {
-      if (passed) {
-        whitelist = false;
-        _foreignFailures.clear();
-      } else {
-        _foreignFailures.add(id);
-      }
-    } else if (passed && _foreignFailures.length >= 2) {
-      whitelist = true;
-    }
+    final reply = recoveryDecision({
+      'op': 'observe',
+      'nodeId': id,
+      'passed': passed,
+      'russianEntry': russianEntry,
+      'whitelist': whitelist,
+      'foreignFailures': _foreignFailures.toList(),
+    }, domain: _domain);
+    whitelist = reply['whitelist']! as bool;
+    _foreignFailures
+      ..clear()
+      ..addAll((reply['foreignFailures']! as List).cast<String>());
   }
 
   // Russian entries first in whitelist mode, then TCP 443 servers when the
@@ -781,13 +818,15 @@ final class DesktopAutomation {
     Set<String> tcp443,
     Set<String> russianEntry,
   ) {
-    int rank(String id) =>
-        (whitelist && !russianEntry.contains(id) ? 2 : 0) +
-        (!tcp443.contains(current) && !tcp443.contains(id) ? 1 : 0);
-    return [
-      for (var value = 0; value < 4; value++)
-        ...order.where((id) => rank(id) == value),
-    ];
+    final reply = recoveryDecision({
+      'op': 'recoveryOrder',
+      'order': order,
+      'current': current,
+      'whitelist': whitelist,
+      'tcp443': tcp443.toList(),
+      'russianEntry': russianEntry.toList(),
+    }, domain: _domain);
+    return (reply['ordered']! as List).cast<String>().toList();
   }
 
   List<String> recoveryCandidates(
@@ -795,12 +834,17 @@ final class DesktopAutomation {
     List<String> order,
     String current,
     double now,
-  ) => policy == 'fixed'
-      ? []
-      : order
-            .where((id) => id != current && (cooldown[id] ?? 0) <= now)
-            .take(10)
-            .toList();
+  ) {
+    final reply = recoveryDecision({
+      'op': 'recoveryCandidates',
+      'policy': policy,
+      'order': order,
+      'current': current,
+      'now': now,
+      'cooldown': cooldown,
+    }, domain: _domain);
+    return (reply['candidates']! as List).cast<String>().toList();
+  }
 
   String? choose(
     String policy,
@@ -810,32 +854,19 @@ final class DesktopAutomation {
     bool healthy,
     double now,
   ) {
-    final eligible = order
-        .where((id) => scores.containsKey(id) && (healthy || id != current))
-        .toList();
-    if (policy == 'fixed') return eligible.contains(current) ? current : null;
-    // A failed latency sample must not move a connection that passed its health check.
-    if (policy == 'orderedFallback')
-      return healthy && current != null ? current : eligible.firstOrNull;
-    eligible.sort(
-      (a, b) => scores[a] == scores[b]
-          ? (a == current
-                ? -1
-                : b == current
-                ? 1
-                : 0)
-          : scores[a]!.compareTo(scores[b]!),
-    );
-    final best = eligible.firstOrNull;
-    if (healthy && current != null && best != null && best != current) {
-      final old = scores[current];
-      if (old == null ||
-          now - (lastSwitch ?? -1000) < 60 ||
-          old - scores[best]! < 20 ||
-          old - scores[best]! < old * .2)
-        return current;
-    }
-    return best;
+    final reply = recoveryDecision({
+      'op': 'choose',
+      'policy': policy,
+      'order': order,
+      'current': current,
+      'scores': scores,
+      'healthy': healthy,
+      'now': now,
+      if (lastSwitch != null) 'lastSwitch': lastSwitch,
+      'requireHealthyCurrentScore': false,
+      'excludeUnhealthyCurrent': true,
+    }, domain: _domain);
+    return reply['chosen'] as String?;
   }
 }
 

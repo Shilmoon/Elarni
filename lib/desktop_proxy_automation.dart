@@ -363,6 +363,7 @@ extension _ProxyAutomation on DesktopProxy {
         for (final id in order)
           if (DesktopAutomation.tcp443(
             catalogMap(_catalog!.node(id)['config'] ?? {}),
+            domain: _domainRequest,
           ))
             id,
       },

@@ -8,6 +8,7 @@ pub mod geodata;
 pub mod model;
 pub mod parser;
 pub mod profile;
+pub mod recovery;
 pub mod routing;
 pub mod routing_explain;
 mod rule_sets;
@@ -52,3 +53,6 @@ mod dns_legacy_tests;
 
 #[cfg(test)]
 mod dns_lookups_tests;
+
+#[cfg(test)]
+mod recovery_tests;

@@ -5686,6 +5686,92 @@ final class ElarniTests: XCTestCase {
     try off.validate()
   }
 
+  func testRecoveryDecisionsFixtureReplayAndSchemaGuard() throws {
+    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/recovery_decisions.json")
+      if FileManager.default.fileExists(atPath: candidate.path) {
+        fixtureURL = candidate
+        break
+      }
+      dir.deleteLastPathComponent()
+    }
+    let resolvedURL = try XCTUnwrap(fixtureURL, "recovery_decisions.json not found relative to \(#filePath)")
+    let raw = try Data(contentsOf: resolvedURL)
+    let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any])
+    XCTAssertEqual(doc["schemaVersion"] as? Int, 1)
+    let cases = try XCTUnwrap(doc["cases"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(cases.count, 60)
+
+    var opCounts: [String: Int] = [:]
+    for entry in cases {
+      let name = entry["name"] as? String ?? "unnamed"
+      let payload = try XCTUnwrap(entry["payload"] as? [String: Any], name)
+      let expected = try XCTUnwrap(entry["response"] as? [String: Any], name)
+      let op = payload["op"] as? String ?? ""
+      opCounts[op, default: 0] += 1
+      let actual = try RecoveryDecisionBridge.call(payload)
+      XCTAssertTrue(NSDictionary(dictionary: actual).isEqual(to: expected), "\(name): got \(actual), want \(expected)")
+    }
+    for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor"] {
+      XCTAssertGreaterThanOrEqual(opCounts[op] ?? 0, 3, op)
+    }
+
+    for badJSON in [#"{"schemaVersion":2,"tcp443":true}"#, #"{"schemaVersion":0,"tcp443":true}"#, #"{"tcp443":true}"#] {
+      let bytes = Array(badJSON.utf8)
+      let badHooks = DomainBridge.Hooks(
+        abiVersion: { DomainBridge.expectedABIVersion },
+        handleNew: { OpaquePointer(bitPattern: 0x1000) },
+        handleFree: { _ in },
+        request: { _, _, _, out in
+          let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
+          bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
+          out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
+          return DomainBridge.okStatus
+        },
+        bufferFree: { $0.data?.deallocate() }
+      )
+      XCTAssertThrowsError(try RecoveryDecisionBridge.call(["op": "tcp443", "config": [:]], hooks: badHooks)) {
+        XCTAssertEqual($0 as? RecoveryDecisionBridge.Failure, .invalidSchemaVersion)
+      }
+    }
+  }
+
+  func testAfterManualChoiceSharedAcrossDisabledFixedAndReorderedBackups() throws {
+    let target = AutomationConfiguration.defaultPrimaryTarget
+    let disabled = AutomationConfiguration(
+      enabled: false, policy: .orderedFallback, subscriptionID: "s1",
+      nodeIDs: ["a", "b", "c"], targets: [target], russianEntryNodeIDs: ["b"]
+    )
+    XCTAssertEqual(disabled.afterManualChoice(nodeID: "d", subscriptionID: "s2"), disabled)
+
+    let fixed = AutomationConfiguration(
+      enabled: true, policy: .fixed, subscriptionID: "s1",
+      nodeIDs: ["a", "b"], targets: [target], russianEntryNodeIDs: ["a", "b"]
+    )
+    let fixedNext = fixed.afterManualChoice(nodeID: "c", subscriptionID: "s2")
+    XCTAssertEqual(fixedNext.nodeIDs, ["c"])
+    XCTAssertEqual(fixedNext.subscriptionID, "s2")
+    XCTAssertEqual(fixedNext.russianEntryNodeIDs, [])
+    try fixedNext.validate()
+
+    let reordered = AutomationConfiguration(
+      enabled: true, policy: .orderedFallback, subscriptionID: "s1",
+      nodeIDs: ["a", "c", "b"], targets: [target], russianEntryNodeIDs: ["c", "b"]
+    )
+    let promoted = reordered.afterManualChoice(nodeID: "b", subscriptionID: "s2")
+    XCTAssertEqual(promoted.nodeIDs, ["b", "a", "c"])
+    XCTAssertEqual(promoted.subscriptionID, "s2")
+    XCTAssertEqual(promoted.russianEntryNodeIDs, ["c", "b"])
+    try promoted.validate()
+
+    let newServer = reordered.afterManualChoice(nodeID: "d", subscriptionID: "s3")
+    XCTAssertEqual(newServer.nodeIDs, ["d", "a", "c", "b"])
+    XCTAssertEqual(newServer.subscriptionID, "s3")
+    try newServer.validate()
+  }
+
   func testRecoveryDraftIgnoresOldFixedServerAsBackup() throws {
     let available: Set<String> = ["A", "B", "C"]
 

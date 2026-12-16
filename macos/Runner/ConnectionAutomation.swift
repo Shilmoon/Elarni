@@ -66,6 +66,17 @@ struct AutomationConfiguration: Codable, Equatable {
     }
   }
 
+  /// Recovery's configuration once the user picked `nodeID` by hand: it becomes the primary, and the
+  /// allowed backups stay. Shared across macOS and iOS.
+  func afterManualChoice(nodeID: String, subscriptionID: String) -> AutomationConfiguration {
+    guard enabled else { return self }
+    var next = self
+    next.nodeIDs = [nodeID] + (next.policy == .fixed ? [] : next.nodeIDs.filter { $0 != nodeID }.prefix(999))
+    next.russianEntryNodeIDs = next.russianEntryNodeIDs?.filter(next.nodeIDs.contains)
+    next.subscriptionID = subscriptionID
+    return next
+  }
+
   /// Probe timeouts that make a health check an endpoint failure. Switching servers
   /// needs both targets to time out when there are two, as on desktop and Android.
   var endpointFailureTimeouts: Int { policy == .fixed || targets.count == 1 ? 1 : 2 }
@@ -177,8 +188,28 @@ struct ProbeDiagnostic {
   }
 }
 
+enum RecoveryDecisionBridge {
+  enum Failure: Error, Equatable, Sendable {
+    case requestFailed(UInt32)
+    case invalidSchemaVersion
+    case malformedResponse
+  }
+
+  nonisolated static func call(
+    _ payload: [String: Any],
+    hooks: DomainBridge.Hooks = .live
+  ) throws -> [String: Any] {
+    let reply = try DomainBridge.request("recoveryDecision", payload: payload, hooks: hooks)
+    guard reply.status == DomainBridge.okStatus else { throw Failure.requestFailed(reply.status) }
+    guard let object = reply.jsonObject() else { throw Failure.malformedResponse }
+    guard (object["schemaVersion"] as? Int) == 1 else { throw Failure.invalidSchemaVersion }
+    return object
+  }
+}
+
 // Pure policy. All scheduling uses monotonic seconds supplied by the owning app.
 struct AutomationPolicy {
+  var domainHooks: DomainBridge.Hooks = .live
   /// A lowest-latency round times this many samples over one probe's connection, after a warm-up request.
   static let roundSamples = 3
   /// How long a probe of `samples` requests may take: its warm-up and each sample keep `timeout` seconds
@@ -409,16 +440,25 @@ struct AutomationPolicy {
   }
 
   mutating func round(nodes: [String], current: String?, now: Double) -> [String] {
-    let eligible = nodes.filter { !invalid.contains($0) && (cooldown[$0] ?? 0) <= now }
-    let rest = eligible.filter { $0 != current }
-    let resume = resumeAt.flatMap { rest.firstIndex(of: $0) }
-    resumeAt = nil
-    let offset = rest.isEmpty ? 0 : resume ?? rotation % rest.count
-    let ordered = Array(rest.dropFirst(offset)) + Array(rest.prefix(offset))
-    let first = current.flatMap { eligible.contains($0) ? [$0] : nil } ?? []
-    let result = Array((first + ordered).prefix(10))
-    if !rest.isEmpty { rotation = (offset + max(0, result.count - first.count)) % rest.count }
-    return result
+    var payload: [String: Any] = [
+      "op": "round",
+      "nodes": nodes,
+      "current": current as Any? ?? NSNull(),
+      "now": now,
+      "cooldown": cooldown.filter { $0.value.isFinite },
+      "invalid": Array(invalid).sorted(),
+      "rotation": rotation,
+    ]
+    if let resumeAt { payload["resumeAt"] = resumeAt }
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let selected = reply["selected"] as? [String],
+          let nextRotation = reply["nextRotation"] as? Int else {
+      resumeAt = nil
+      return []
+    }
+    rotation = nextRotation
+    resumeAt = reply["nextResumeAt"] as? String
+    return selected
   }
 
   /// The last round ended before measuring `id`: the next starts with it, so servers after a
@@ -427,66 +467,81 @@ struct AutomationPolicy {
 
   /// DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static func tcp443(_ outbound: [String: Any]) -> Bool {
-    let outbound = (outbound["outbounds"] as? [[String: Any]])?.first ?? outbound
-    let settings = outbound["settings"] as? [String: Any] ?? [:]
-    let stream = outbound["streamSettings"] as? [String: Any] ?? [:]
-    let server = ((settings["vnext"] ?? settings["servers"]) as? [[String: Any]])?.first
-    guard let protocolName = outbound["protocol"] as? String,
-          !["hysteria", "tuic", "shadowquic", "wireguard", "amneziawg"].contains(protocolName),
-          !["kcp", "mkcp", "quic", "hysteria"].contains(stream["network"] as? String ?? ""),
-          (stream["tlsSettings"] as? [String: Any])?["alpn"] as? [String] != ["h3"] else { return false }
-    return (server?["port"] ?? settings["port"]).map { "\($0)" } == "443"
+    tcp443(outbound, hooks: .live)
+  }
+
+  static func tcp443(_ outbound: [String: Any], hooks: DomainBridge.Hooks) -> Bool {
+    guard let reply = try? RecoveryDecisionBridge.call(["op": "tcp443", "config": outbound], hooks: hooks),
+          let value = reply["tcp443"] as? Bool else { return false }
+    return value
   }
 
   mutating func observe(node: String, passed: Bool, russianEntry: Bool) {
-    if !russianEntry {
-      if passed { whitelist = false; foreignFailures.removeAll() }
-      else { foreignFailures.insert(node) }
-    } else if passed && foreignFailures.count >= 2 {
-      whitelist = true
-    }
+    let payload: [String: Any] = [
+      "op": "observe",
+      "nodeId": node,
+      "passed": passed,
+      "russianEntry": russianEntry,
+      "whitelist": whitelist,
+      "foreignFailures": Array(foreignFailures).sorted(),
+    ]
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let nextWhitelist = reply["whitelist"] as? Bool,
+          let nextFailures = reply["foreignFailures"] as? [String] else { return }
+    whitelist = nextWhitelist
+    foreignFailures = Set(nextFailures)
   }
 
   /// Russian entries first in whitelist mode, then TCP 443 servers when the
   /// failing one is not; otherwise the user's order.
   func recoveryOrder(_ order: [String], current: String, tcp443: Set<String>, russianEntry: Set<String>) -> [String] {
-    func rank(_ id: String) -> Int {
-      (whitelist && !russianEntry.contains(id) ? 2 : 0) + (!tcp443.contains(current) && !tcp443.contains(id) ? 1 : 0)
-    }
-    return (0..<4).flatMap { value in order.filter { rank($0) == value } }
+    let payload: [String: Any] = [
+      "op": "recoveryOrder",
+      "order": order,
+      "current": current,
+      "whitelist": whitelist,
+      "tcp443": Array(tcp443).sorted(),
+      "russianEntry": Array(russianEntry).sorted(),
+    ]
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let ordered = reply["ordered"] as? [String] else { return order }
+    return ordered
   }
 
   // Outage recovery tries only explicitly allowed alternatives. Measurements
   // optimize a healthy connection; they are not permission to use a backup.
   func recoveryCandidates(policy: AutomationConfiguration.Policy, order: [String],
                           current: String, now: Double) -> [String] {
-    guard policy != .fixed else { return [] }
-    return Array(order.filter {
-      $0 != current && !invalid.contains($0) && (cooldown[$0] ?? 0) <= now
-    }.prefix(10))
+    let payload: [String: Any] = [
+      "op": "recoveryCandidates",
+      "policy": policy.rawValue,
+      "order": order,
+      "current": current,
+      "now": now,
+      "cooldown": cooldown.filter { $0.value.isFinite },
+      "invalid": Array(invalid).sorted(),
+    ]
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let candidates = reply["candidates"] as? [String] else { return [] }
+    return candidates
   }
 
   func choose(policy: AutomationConfiguration.Policy, order: [String], current: String?,
               scores: [String: Double], healthy: Bool, now: Double) -> String? {
-    let eligible = order.filter { scores[$0]?.isFinite == true && scores[$0]! >= 0 }
-    if policy == .fixed { return current.flatMap { eligible.contains($0) ? $0 : nil } }
-    if policy == .orderedFallback {
-      if healthy, let current, eligible.contains(current) { return current }
-      return eligible.first
-    }
-    let best = eligible.min { a, b in
-      if scores[a] == scores[b] { return a == current && b != current }
-      return scores[a]! < scores[b]!
-    }
-    if healthy, let current, order.contains(current), best != nil,
-        !(scores[current].map { $0.isFinite && $0 >= 0 } ?? false) {
-      return current // No comparable baseline means no proven healthy improvement.
-    }
-    guard healthy, let current, let old = scores[current], old.isFinite, old >= 0,
-          let best, best != current else { return best }
-    guard now - (lastSwitch ?? -.infinity) >= 60,
-          old - scores[best]! >= max(20, old * 0.2) else { return current }
-    return best
+    var payload: [String: Any] = [
+      "op": "choose",
+      "policy": policy.rawValue,
+      "order": order,
+      "current": current as Any? ?? NSNull(),
+      "scores": scores.filter { $0.value.isFinite },
+      "healthy": healthy,
+      "now": now,
+      "requireHealthyCurrentScore": true,
+      "excludeUnhealthyCurrent": false,
+    ]
+    if let lastSwitch, lastSwitch.isFinite { payload["lastSwitch"] = lastSwitch }
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks) else { return nil }
+    return reply["chosen"] as? String
   }
 
   /// Whether the running core changes servers by itself and has one left to try, by the provider's

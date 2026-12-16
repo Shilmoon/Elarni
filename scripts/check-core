@@ -5,8 +5,11 @@ cd "$ROOT"
 if [ -z "${ELARNI_CHECK_REPORT:-}" ]; then
   exec python3 scripts/check_report.py -- sh "$ROOT/scripts/check-core" "$@"
 fi
+python3 scripts/native-build rust --release
 mkdir -p .build/checks
 swiftc -swift-version 5 -D DEBUG -parse-as-library \
+  -import-objc-header include/elarni_ffi.h \
+  macos/ElarniPacketTunnel/DomainBridge.swift \
   macos/ElarniPacketTunnel/ProviderLifecycleCoordinator.swift \
   macos/ElarniPacketTunnel/ProviderLifecycleRuntime.swift \
   macos/ElarniPacketTunnel/ProviderSwitchCancellation.swift \
@@ -21,5 +24,7 @@ swiftc -swift-version 5 -D DEBUG -parse-as-library \
   macos/ElarniPacketTunnel/TunnelComponents.swift \
   macos/Runner/ConnectionAutomation.swift \
   macos/Runner/TunnelCommandCoordinator.swift \
-  macos/Checks/CoreChecks.swift -o .build/checks/core
+  macos/Checks/CoreChecks.swift \
+  .build/rust-macos/current/libelarni_domain.a \
+  -o .build/checks/core
 .build/checks/core

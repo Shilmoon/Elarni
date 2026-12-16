@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: connection-recovery decisions (`round`, `observe`, `recoveryOrder`, `recoveryCandidates`, `choose`, `tcp443`) and editor backup/target plan derivation (`planEditor`) now share one Rust `elarni-domain` operation (`recoveryDecision`, pinned by `native/elarni-domain/tests/fixtures/recovery_decisions.json`) across Desktop, Android, and Apple, and macOS/iOS share one `AutomationConfiguration.afterManualChoice` implementation.
 - For contributors: Apple Swift `elarni_request` calls (`RoutingStore`, `RoutingExplain`, `NativeAdapters`, `TunnelMethodChannel+Probes`) and routing asset revision checks (`RoutingStore`, `TunnelPlan`) now share `DomainBridge.swift` and `AssetRevision.swift` across the macOS and iOS app and PacketTunnel targets without pulling the rest of the PacketTunnel provider into the macOS GUI.
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.

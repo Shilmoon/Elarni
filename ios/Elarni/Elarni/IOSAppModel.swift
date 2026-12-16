@@ -963,7 +963,8 @@ final class IOSAppModel {
     if vpn.connected || waiting {
       try await changingTunnel { [self] in
         // For recovery as this choice leaves it, so that the tunnel is not switched a second time for it.
-        let plan = try await makePlan(nodeID: node.id, automation: manual ? Self.afterManualChoice(preferences.automation, node: node) : nil,
+        let plan = try await makePlan(nodeID: node.id,
+                                      automation: manual ? preferences.automation.afterManualChoice(nodeID: node.id, subscriptionID: node.subscriptionID) : nil,
                                       edited: manual)
         let previous = vpn.savedPlan
         try store.beginSelectionPublication()
@@ -997,20 +998,10 @@ final class IOSAppModel {
       recovery.invalidate(configuration: true)
       if preferences.automation.enabled {
         var next = preferences
-        next.automation = Self.afterManualChoice(preferences.automation, node: node)
+        next.automation = preferences.automation.afterManualChoice(nodeID: node.id, subscriptionID: node.subscriptionID)
         try savePreferences(next)
       }
     }
-  }
-
-  /// Recovery's configuration once the user picked `node` by hand: it becomes the primary, and the allowed backups stay.
-  static func afterManualChoice(_ configuration: AutomationConfiguration, node: ServerNode) -> AutomationConfiguration {
-    guard configuration.enabled else { return configuration }
-    var next = configuration
-    let backups = next.policy == .fixed ? [] : next.nodeIDs.filter { $0 != node.id }.prefix(999)
-    next.subscriptionID = node.subscriptionID; next.nodeIDs = [node.id] + backups
-    next.russianEntryNodeIDs = next.russianEntryNodeIDs?.filter(next.nodeIDs.contains)
-    return next
   }
 
   func connect() async {

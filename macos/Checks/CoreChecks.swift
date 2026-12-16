@@ -1657,6 +1657,135 @@ struct CoreChecks {
       do { try configuration.validate(); throw Failure(message: "a Russian entry outside the allowed servers was accepted") }
       catch AutomationFailure.invalidConfiguration {}
     }
+    try check("recovery_decisions.json replays through live Rust FFI and rejects unsupported schemaVersion") {
+      let fixturePath = "native/elarni-domain/tests/fixtures/recovery_decisions.json"
+      let raw = try Data(contentsOf: URL(fileURLWithPath: fixturePath))
+      let doc = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+      try expect(doc?["schemaVersion"] as? Int == 1, "fixture schemaVersion")
+      let cases = doc?["cases"] as? [[String: Any]] ?? []
+      try expect(cases.count >= 60, "expected >= 60 golden cases, got \(cases.count)")
+      var opCounts: [String: Int] = [:]
+      for entry in cases {
+        let name = entry["name"] as? String ?? "unnamed"
+        let payload = entry["payload"] as? [String: Any] ?? [:]
+        let expected = entry["response"] as? [String: Any] ?? [:]
+        let op = payload["op"] as? String ?? ""
+        opCounts[op, default: 0] += 1
+        let actual = try RecoveryDecisionBridge.call(payload)
+        try expect(NSDictionary(dictionary: actual).isEqual(to: expected), "mismatch on \(name): got \(actual), want \(expected)")
+      }
+      for op in ["round", "observe", "recoveryOrder", "recoveryCandidates", "choose", "tcp443", "planEditor"] {
+        try expect((opCounts[op] ?? 0) >= 3, "missing coverage for \(op)")
+      }
+      for badJSON in [#"{"schemaVersion":2,"tcp443":true}"#, #"{"schemaVersion":0,"tcp443":true}"#, #"{"tcp443":true}"#] {
+        let bytes = Array(badJSON.utf8)
+        let badHooks = DomainBridge.Hooks(
+          abiVersion: { DomainBridge.expectedABIVersion },
+          handleNew: { OpaquePointer(bitPattern: 0x1000) },
+          handleFree: { _ in },
+          request: { _, _, _, out in
+            let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(bytes.count, 1))
+            bytes.withUnsafeBufferPointer { ptr.initialize(from: $0.baseAddress!, count: bytes.count) }
+            out = DomainBridge.OutputBuffer(data: ptr, len: bytes.count, capacity: max(bytes.count, 1))
+            return DomainBridge.okStatus
+          },
+          bufferFree: { $0.data?.deallocate() }
+        )
+        do {
+          _ = try RecoveryDecisionBridge.call(["op": "tcp443", "config": [:]], hooks: badHooks)
+          throw Failure(message: "accepted invalid schemaVersion payload: \(badJSON)")
+        } catch RecoveryDecisionBridge.Failure.invalidSchemaVersion {}
+      }
+    }
+    try check("shared AutomationConfiguration.afterManualChoice handles disabled, fixed, and reordered backups") {
+      let target = AutomationConfiguration.Target(id: "t1", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: "")
+      let disabled = AutomationConfiguration(enabled: false, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["a", "b"], targets: [target], russianEntryNodeIDs: ["b"])
+      try expect(disabled.afterManualChoice(nodeID: "c", subscriptionID: "s2") == disabled, "disabled recovery changed on manual choice")
+
+      let fixed = AutomationConfiguration(enabled: true, policy: .fixed, subscriptionID: "s1", nodeIDs: ["a", "b"], targets: [target], russianEntryNodeIDs: ["a", "b"])
+      let fixedNext = fixed.afterManualChoice(nodeID: "c", subscriptionID: "s2")
+      try expect(fixedNext.nodeIDs == ["c"] && fixedNext.subscriptionID == "s2" && fixedNext.russianEntryNodeIDs == [], "fixed afterManualChoice failed")
+
+      let ordered = AutomationConfiguration(enabled: true, policy: .orderedFallback, subscriptionID: "s1", nodeIDs: ["a", "c", "b"], targets: [target], russianEntryNodeIDs: ["c", "b"])
+      let promoted = ordered.afterManualChoice(nodeID: "b", subscriptionID: "s2")
+      try expect(promoted.nodeIDs == ["b", "a", "c"] && promoted.subscriptionID == "s2" && promoted.russianEntryNodeIDs == ["c", "b"], "reordered backup list lost order")
+
+      let added = ordered.afterManualChoice(nodeID: "d", subscriptionID: "s3")
+      try expect(added.nodeIDs == ["d", "a", "c", "b"] && added.subscriptionID == "s3", "new manual server dropped backups")
+
+      let huge = AutomationConfiguration(enabled: true, policy: .lowestLatency, subscriptionID: "s1", nodeIDs: (0..<1005).map { "n\($0)" }, targets: [target])
+      try expect(huge.afterManualChoice(nodeID: "fresh", subscriptionID: "s2").nodeIDs.count == 1000, "afterManualChoice did not cap at 1000 nodes")
+    }
+    try check("backup isolation, per-backup routing rules, and address preference parity match Rust compiler") {
+      func vless(_ host: String) -> [String: Any] {
+        ["outbounds": [[
+          "protocol": "vless", "tag": "proxy",
+          "settings": ["vnext": [["address": host, "port": 443, "users": [["id": "11111111-1111-1111-1111-111111111111", "encryption": "none"]]]]],
+          "streamSettings": ["network": "tcp", "security": "tls"],
+        ]]]
+      }
+      let primaryRoutes: [String: Any] = ["rules": [["action": "direct", "domains": ["full:primary.example"], "ips": [] as [String]]], "dnsServers": ["1.1.1.1"]]
+      let backupRoutes: [String: Any] = ["rules": [["action": "block", "domains": ["full:backup-only.example"], "ips": [] as [String]]], "dnsServers": ["8.8.8.8"]]
+      let compileReply = try DomainBridge.request("compileProfile", payload: [
+        "profile": vless("primary.example"),
+        "routes": primaryRoutes,
+        "socksPort": 10808,
+        "runtime": [
+          "failoverCandidates": [
+            ["server": vless("backup-ruled.example"), "routes": backupRoutes, "sameGeofiles": true],
+            ["server": ["outbounds": [["protocol": "unsupported-proto"]]], "sameGeofiles": true],
+            ["server": vless("backup-offline.example"), "routes": primaryRoutes, "sameGeofiles": true],
+          ],
+        ],
+      ])
+      try expect(compileReply.status == DomainBridge.okStatus, "compileProfile failed")
+      guard let compiledObj = compileReply.jsonObject(),
+            let configJSON = compiledObj["configUtf8"] as? String,
+            let config = (try JSONSerialization.jsonObject(with: Data(configJSON.utf8))) as? [String: Any] else {
+        throw Failure(message: "compileProfile response missing configUtf8")
+      }
+      let epReply = try DomainBridge.request("profileEndpoints", payload: ["config": config])
+      let endpoints = (epReply.jsonObject()?["endpoints"] as? [[String: Any]]) ?? []
+      var resolved: [String: String] = [:], unavailable: [String] = []
+      for ep in endpoints {
+        let host = ep["host"] as? String ?? "", path = ep["addressPath"] as? String ?? ""
+        if host == "backup-offline.example" { unavailable.append(path) }
+        else if host == "primary.example" { resolved[path] = "192.0.2.1" }
+        else if host == "backup-ruled.example" { resolved[path] = "192.0.2.2" }
+      }
+      let prepReply = try DomainBridge.request("prepareConfig", payload: [
+        "config": config, "resolved": resolved, "unavailable": unavailable, "pin": true,
+      ])
+      try expect(prepReply.status == DomainBridge.okStatus, "prepareConfig failed when only a backup was unavailable")
+      guard let prepared = prepReply.jsonObject()?["config"] as? [String: Any] else {
+        throw Failure(message: "prepareConfig missing config")
+      }
+      guard let failover = PreparedFailover(
+        compiled: compiledObj["failover"],
+        config: prepared,
+        selected: "primary-ref",
+        backups: [],
+        candidates: ["ruled-ref", "broken-ref", "offline-ref"],
+        order: ["ruled-ref", "broken-ref", "offline-ref"],
+        targets: ["https://www.gstatic.com/generate_204"],
+        transfers: []
+      ) else {
+        throw Failure(message: "PreparedFailover dropped valid ruled backup")
+      }
+      try expect(failover.members.count == 2 && Set(failover.servers.values) == ["primary-ref", "ruled-ref"], "offline/broken backup was not isolated from primary")
+      let setsData = try JSONSerialization.data(withJSONObject: prepared["elarniRuleSets"] ?? [:])
+      let setsText = String(data: setsData, encoding: .utf8) ?? ""
+      try expect(setsText.contains("full:backup-only.example"), "per-backup routing rules lost after prepareConfig")
+
+      // Address preference parity with Android Engine.select.
+      let mixed = ["2001:db8::1", "192.0.2.1", "192.0.2.2"]
+      try expect(TunnelSettingsFactory.endpointAddresses(mixed, strategy: "AsIs", preferredIP: "ipv4") == ["192.0.2.1", "192.0.2.2"], "ipv4 preference")
+      try expect(TunnelSettingsFactory.endpointAddresses(mixed, strategy: "ForceIPv4", preferredIP: "ipv6") == ["2001:db8::1"], "ipv6 overrides strategy")
+      try expect(TunnelSettingsFactory.endpointAddresses(["2001:db8::1"], strategy: "ForceIPv4", preferredIP: "automatic").isEmpty, "ForceIPv4 empty")
+      try expect(TunnelSettingsFactory.endpointAddresses(["2001:db8::1"], strategy: "UseIPv4", preferredIP: "automatic") == ["2001:db8::1"], "UseIPv4 fallback")
+      try expect(TunnelSettingsFactory.endpointAddresses(mixed, strategy: "UseIPv4v6", preferredIP: "automatic") == ["192.0.2.1", "192.0.2.2", "2001:db8::1"], "UseIPv4v6 order")
+      try expect(TunnelSettingsFactory.endpointAddresses(mixed, strategy: "UseIPv6v4", preferredIP: "automatic") == ["2001:db8::1", "192.0.2.1", "192.0.2.2"], "UseIPv6v4 order")
+    }
     try check("support snapshots retain useful counters and exclude injected secrets") {
       let secret = "synthetic-private-secret"
       let snapshot = ConnectionSupportSnapshot.make(state: secret,

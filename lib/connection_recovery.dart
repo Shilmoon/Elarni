@@ -5,6 +5,8 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import 'connection_support.dart';
+import 'desktop_automation.dart' show recoveryDecision;
+import 'desktop_catalog.dart' show DomainRequest;
 import 'elarni_widgets.dart';
 import 'server_locations.dart';
 import 'strings.dart';
@@ -23,29 +25,6 @@ const defaultRecoverySecondTarget = AutomationTarget(
   expectedBody: '',
 );
 
-String _host(String url) {
-  final h = Uri.tryParse(url)?.host.toLowerCase() ?? '';
-  return h.endsWith('.') ? h.substring(0, h.length - 1) : h;
-}
-
-bool _sameTarget(AutomationTarget a, AutomationTarget b) =>
-    a.url == b.url &&
-    a.expectedStatus == b.expectedStatus &&
-    a.expectedBody == b.expectedBody;
-
-bool recoveryTargetsAreAutomatic(List<AutomationTarget> saved) =>
-    saved.isEmpty ||
-    (_sameTarget(saved.first, defaultRecoveryPrimaryTarget) &&
-        (saved.length == 1 ||
-            (saved.length == 2 &&
-                _sameTarget(saved[1], defaultRecoverySecondTarget))));
-
-bool _keepsSavedSecond(String primaryUrl, List<AutomationTarget> saved) {
-  if (recoveryTargetsAreAutomatic(saved) || saved.length < 2) return false;
-  final savedHost = _host(saved[1].url);
-  return savedHost.isNotEmpty && savedHost != _host(primaryUrl);
-}
-
 AutomationTarget _target(
   String id,
   String url, [
@@ -58,34 +37,115 @@ AutomationTarget _target(
   expectedBody: body,
 );
 
-AutomationTarget _withId(String id, AutomationTarget t) =>
-    _target(id, t.url, t.expectedStatus, t.expectedBody);
+AutomationTarget _decodeTarget(Object? raw) {
+  final map = raw! as Map;
+  return AutomationTarget(
+    id: map['id']! as String,
+    url: map['url']! as String,
+    expectedStatus: (map['expectedStatus']! as num).toInt(),
+    expectedBody: map['expectedBody']! as String,
+  );
+}
+
+typedef RecoveryEditorPlan = ({
+  bool targetsAreAutomatic,
+  List<String> backups,
+  List<String> nodeIds,
+  AutomationSelectionPolicy policy,
+  List<AutomationTarget> targets,
+  String? secondHost,
+  bool secondAutomatic,
+});
+
+RecoveryEditorPlan planRecoveryEditor({
+  required bool savedEnabled,
+  required AutomationSelectionPolicy savedPolicy,
+  required List<String> savedNodeIds,
+  required List<AutomationTarget> savedPlanTargets,
+  required bool enabled,
+  required bool planEdited,
+  required bool fastest,
+  required bool ownAddress,
+  required List<String> draftNodes,
+  required String? selectedId,
+  required List<String> availableIds,
+  required AutomationTarget? typedTarget,
+  required List<AutomationTarget> savedTargets,
+  DomainRequest? domain,
+}) {
+  final reply = recoveryDecision({
+    'op': 'planEditor',
+    'defaultPrimaryId': 'target1',
+    'defaultSecondaryId': 'target2',
+    'saved': {
+      'enabled': savedEnabled,
+      'policy': savedPolicy.name,
+      'nodeIds': savedNodeIds,
+      'targets': [for (final t in savedPlanTargets) t.toMap()],
+    },
+    'enabled': enabled,
+    'planEdited': planEdited,
+    'fastest': fastest,
+    'ownAddress': ownAddress,
+    'draftNodes': draftNodes,
+    'selectedId': selectedId,
+    'availableIds': availableIds,
+    'typedTarget': typedTarget?.toMap(),
+    'savedTargets': [for (final t in savedTargets) t.toMap()],
+  }, domain: domain);
+  return (
+    targetsAreAutomatic: reply['targetsAreAutomatic']! as bool,
+    backups: (reply['backups']! as List).cast<String>().toList(),
+    nodeIds: (reply['nodeIds']! as List).cast<String>().toList(),
+    policy: _parsePolicy(reply['policy']),
+    targets: [for (final item in reply['targets']! as List) _decodeTarget(item)],
+    secondHost: reply['secondHost'] as String?,
+    secondAutomatic: reply['secondAutomatic']! as bool,
+  );
+}
+
+bool recoveryTargetsAreAutomatic(
+  List<AutomationTarget> saved, {
+  DomainRequest? domain,
+}) => planRecoveryEditor(
+  savedEnabled: false,
+  savedPolicy: AutomationSelectionPolicy.fixed,
+  savedNodeIds: const [],
+  savedPlanTargets: saved,
+  enabled: false,
+  planEdited: false,
+  fastest: false,
+  ownAddress: false,
+  draftNodes: const [],
+  selectedId: null,
+  availableIds: const [],
+  typedTarget: null,
+  savedTargets: saved,
+  domain: domain,
+).targetsAreAutomatic;
 
 List<AutomationTarget> resolveRecoveryTargets({
   required bool ownAddress,
   AutomationTarget? typedTarget,
   List<AutomationTarget> savedTargets = const [],
   required bool hasBackups,
-}) {
-  if (!ownAddress) {
-    return [
-      defaultRecoveryPrimaryTarget,
-      if (hasBackups) defaultRecoverySecondTarget,
-    ];
-  }
-  final primary = _withId(
-    'target1',
-    typedTarget ?? defaultRecoveryPrimaryTarget,
-  );
-  if (_keepsSavedSecond(primary.url, savedTargets)) {
-    return [primary, _withId('target2', savedTargets[1])];
-  }
-  if (!hasBackups) return [primary];
-  final second = _host(primary.url) == 'cp.cloudflare.com'
-      ? defaultRecoveryPrimaryTarget
-      : defaultRecoverySecondTarget;
-  return [primary, _withId('target2', second)];
-}
+  DomainRequest? domain,
+}) => planRecoveryEditor(
+  savedEnabled: false,
+  savedPolicy: AutomationSelectionPolicy.fixed,
+  savedNodeIds: const [],
+  savedPlanTargets: savedTargets,
+  enabled: true,
+  planEdited: true,
+  fastest: false,
+  ownAddress: ownAddress,
+  draftNodes: hasBackups ? const ['_backup'] : const [],
+  selectedId: '_selected',
+  availableIds: const ['_selected', '_backup'],
+  typedTarget: typedTarget,
+  savedTargets: savedTargets,
+  domain: domain,
+).targets;
 
 AutomationTarget? _parseOwnTarget(
   String rawUrl,
@@ -94,11 +154,12 @@ AutomationTarget? _parseOwnTarget(
 ) {
   final text = rawUrl.trim(), url = Uri.tryParse(text);
   final status = int.tryParse(rawStatus.trim());
+  final host = (url?.host.toLowerCase() ?? '').replaceFirst(RegExp(r'\.$'), '');
   if (url == null ||
       utf8.encode(text).length > 4096 ||
       utf8.encode(body).length > 4096 ||
       !{'https', 'http'}.contains(url.scheme) ||
-      _host(text).isEmpty ||
+      host.isEmpty ||
       url.userInfo.isNotEmpty ||
       url.hasFragment ||
       RegExp(r'[\x00-\x20\x7f]').hasMatch(text) ||
@@ -141,49 +202,43 @@ AutomationConfiguration deriveRecoveryConfiguration({
   required AutomationSelectionPolicy savedPolicy,
   required List<String> savedNodeIds,
   required List<AutomationTarget> savedTargets,
+  DomainRequest? domain,
 }) {
-  final available = _vpnNodeIds(groups);
-  final preserve = !enabled && !planEdited;
-  final seen = preserve ? <String>{} : {selectedId};
-  final filtered = [
-    for (final id in preserve ? savedNodeIds : backups)
-      if (available.contains(id) && seen.add(id)) id,
-  ];
-  final nodeIds = preserve ? filtered : [selectedId, ...filtered];
-  final policy = preserve
-      ? savedPolicy
-      : filtered.isEmpty
-      ? AutomationSelectionPolicy.fixed
-      : fastest
-      ? AutomationSelectionPolicy.lowestLatency
-      : AutomationSelectionPolicy.orderedFallback;
-  final targets = preserve || (!enabled && ownAddress && typedTarget == null)
-      ? List.of(savedTargets)
-      : resolveRecoveryTargets(
-          ownAddress: ownAddress,
-          typedTarget: typedTarget,
-          savedTargets: savedTargets,
-          hasBackups: filtered.isNotEmpty,
-        );
+  final plan = planRecoveryEditor(
+    savedEnabled: enabled,
+    savedPolicy: savedPolicy,
+    savedNodeIds: savedNodeIds,
+    savedPlanTargets: savedTargets,
+    enabled: enabled,
+    planEdited: planEdited,
+    fastest: fastest,
+    ownAddress: ownAddress,
+    draftNodes: backups,
+    selectedId: selectedId,
+    availableIds: _vpnNodeIds(groups).toList(),
+    typedTarget: typedTarget,
+    savedTargets: savedTargets,
+    domain: domain,
+  );
   final nodes = {
     for (final g in groups)
       for (final n in g.nodes) n.id: n,
   };
   return AutomationConfiguration(
     enabled: enabled,
-    policy: policy,
+    policy: plan.policy,
     subscriptionId: groups
         .firstWhere(
           (g) => g.nodes.any((n) => n.id == selectedId),
           orElse: () => groups.first,
         )
         .id,
-    nodeIds: nodeIds,
+    nodeIds: plan.nodeIds,
     russianEntryNodeIds: [
-      for (final id in nodeIds)
+      for (final id in plan.nodeIds)
         if (nodes[id] case final n? when ServerLocation.isRussianEntry(n)) id,
     ],
-    targets: targets,
+    targets: plan.targets,
   );
 }
 
@@ -200,11 +255,13 @@ class ConnectionRecoveryDialog extends StatefulWidget {
     required this.selectedId,
     required this.snapshot,
     required this.save,
+    this.domain,
   });
   final List<SubscriptionGroup> groups;
   final String selectedId;
   final Map<String, Object?> snapshot;
   final Future<void> Function(AutomationConfiguration) save;
+  final DomainRequest? domain;
 
   @override
   State<ConnectionRecoveryDialog> createState() =>
@@ -256,7 +313,10 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
           m['expectedBody'] as String? ?? '',
         ),
     ];
-    _ownAddress = !recoveryTargetsAreAutomatic(_savedTargets);
+    _ownAddress = !recoveryTargetsAreAutomatic(
+      _savedTargets,
+      domain: widget.domain,
+    );
     final first = _ownAddress ? _savedTargets.first : null;
     _url = TextEditingController(text: first?.url ?? '')
       ..addListener(_onUrlChanged);
@@ -278,25 +338,28 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
     super.dispose();
   }
 
-  List<AutomationTarget> _ownTargets(
-    String url, [
-    int status = 204,
-    String body = '',
-  ]) => resolveRecoveryTargets(
-    ownAddress: true,
-    typedTarget: _target('target1', url, status, body),
-    savedTargets: _savedTargets,
-    hasBackups: _backups.isNotEmpty,
-  );
-
   String? _secondCheckNote() {
-    final primaryUrl = _url.text.trim();
-    final targets = _ownTargets(primaryUrl);
-    if (targets.length < 2) return null;
-    final host = _host(targets[1].url);
-    return _keepsSavedSecond(primaryUrl, _savedTargets)
-        ? l10n.recoverySecondCheckSaved(host)
-        : l10n.recoverySecondCheckAuto(host);
+    final plan = planRecoveryEditor(
+      savedEnabled: _enabled,
+      savedPolicy: _savedPolicy,
+      savedNodeIds: _savedNodeIds,
+      savedPlanTargets: _savedTargets,
+      enabled: true,
+      planEdited: true,
+      fastest: _fastest,
+      ownAddress: true,
+      draftNodes: _backups,
+      selectedId: widget.selectedId,
+      availableIds: _vpnNodeIds(widget.groups).toList(),
+      typedTarget: _target('target1', _url.text.trim()),
+      savedTargets: _savedTargets,
+      domain: widget.domain,
+    );
+    final host = plan.secondHost;
+    if (host == null) return null;
+    return plan.secondAutomatic
+        ? l10n.recoverySecondCheckAuto(host)
+        : l10n.recoverySecondCheckSaved(host);
   }
 
   void _moveBackup(int i, int delta) {
@@ -346,6 +409,7 @@ class _ConnectionRecoveryDialogState extends State<ConnectionRecoveryDialog> {
           savedPolicy: _savedPolicy,
           savedNodeIds: _savedNodeIds,
           savedTargets: _savedTargets,
+          domain: widget.domain,
         ),
       );
       if (mounted) Navigator.pop(context);
