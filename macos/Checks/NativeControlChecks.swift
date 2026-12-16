@@ -416,6 +416,7 @@ struct NativeControlChecks {
     await record("protectionLevelStandardGuardsCheck") { try await protectionLevelStandardGuardsCheck(defaults: defaults) }
     await record("protectionLevelAutomaticReconnectCheck") { try await protectionLevelAutomaticReconnectCheck(defaults: defaults) }
     await record("protectionLevelRecoveryMatrixCheck") { try await protectionLevelRecoveryMatrixCheck(defaults: defaults) }
+    await record("protectionAndWifiContractCheck") { try await protectionAndWifiContractCheck(defaults: defaults) }
     await record("perAppTargetStoreErrorCheck") { try await perAppTargetStoreErrorCheck(defaults: defaults) }
     await record("perAppTargetSelectionRefreshCheck") { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
     await record("probePolicyRefreshHandoverCheck") { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
@@ -6279,6 +6280,233 @@ struct NativeControlChecks {
     }
     print("PASS Strict stays Strict whatever protectOnFailure says; Standard changes no plan or profile; an older " +
       "build's save reads as Off; an update without the key keeps it")
+  }
+
+  // Replays native/elarni-domain/tests/fixtures/protection_and_wifi.json against AppleProtectionPolicy,
+  // AppTunnelSettings, and TunnelCommandCoordinator across kill switch levels, On Demand, Wi-Fi trust,
+  // manual Stop, relaunch, and downgrade.
+  static func protectionAndWifiContractCheck(defaults: UserDefaults) async throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    guard let fixtureURL else { throw Failure(message: "protection_and_wifi.json fixture not found") }
+    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
+    guard root["schemaVersion"] as? Int == 1 else {
+      throw Failure(message: "unexpected protection_and_wifi.json schemaVersion")
+    }
+
+    func parseLevel(_ value: Any?) throws -> AppleKillSwitchLevel {
+      guard let raw = value as? String, let level = AppleKillSwitchLevel(rawValue: raw) else {
+        throw Failure(message: "invalid kill switch level: \(value ?? "nil")")
+      }
+      return level
+    }
+    func optionalBool(_ value: Any?) -> Bool? {
+      if value == nil || value is NSNull { return nil }
+      return value as? Bool
+    }
+    func expectedRule(_ raw: [String: Any]) throws -> NEOnDemandRule {
+      let action = raw["action"] as? String ?? ""
+      let rule: NEOnDemandRule
+      switch action {
+      case "connect": rule = NEOnDemandRuleConnect()
+      case "ignore": rule = NEOnDemandRuleIgnore()
+      default: throw Failure(message: "unexpected rule action: \(action)")
+      }
+      switch raw["interfaceType"] as? String {
+      case "any": rule.interfaceTypeMatch = .any
+      case "wifi": rule.interfaceTypeMatch = .wiFi
+      default: throw Failure(message: "unexpected rule interfaceType: \(raw["interfaceType"] ?? "nil")")
+      }
+      if let ssids = raw["ssidMatch"] as? [String] { rule.ssidMatch = ssids }
+      return rule
+    }
+    func evaluate(_ rules: [NEOnDemandRule], onWiFi: Bool, ssid: String?) -> NEOnDemandRuleAction {
+      for rule in rules {
+        let interfaceOK: Bool
+        switch rule.interfaceTypeMatch {
+        case .any: interfaceOK = true
+        case .wiFi: interfaceOK = onWiFi
+        default: interfaceOK = false
+        }
+        guard interfaceOK else { continue }
+        if let allowed = rule.ssidMatch {
+          guard onWiFi, let ssid, allowed.contains(ssid) else { continue }
+        }
+        return rule.action
+      }
+      return .ignore
+    }
+
+    var killSwitchChecked = 0
+    for testCase in root["killSwitchCases"] as? [[String: Any]] ?? [] {
+      killSwitchChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let kind = testCase["kind"] as? String ?? ""
+      let expect = testCase["expect"] as? [String: Any] ?? [:]
+      let expectedLevel = try parseLevel(expect["level"])
+      let expectedRetains = expect["retainsProtection"] as? Bool == true
+      switch kind {
+      case "derive":
+        let includeAll = testCase["includeAllNetworks"] as? Bool == true
+        let protect = optionalBool(testCase["protectOnFailure"])
+        let derived = AppleKillSwitchLevel.level(includeAllNetworks: includeAll, protectOnFailure: protect)
+        let retains = AppleKillSwitchLevel.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect)
+        guard derived == expectedLevel, retains == expectedRetains else {
+          throw Failure(message: "\(name): got (\(derived.rawValue), \(retains))")
+        }
+        var args: [String: Any] = ["includeAllNetworks": includeAll]
+        if let protect { args["protectOnFailure"] = protect }
+        let appSettings = try AppTunnelSettings(arguments: args)
+        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): AppTunnelSettings mismatch (\(appSettings.killSwitchLevel.rawValue), \(appSettings.retainsProtection))")
+        }
+      case "transition":
+        let initial = testCase["initial"] as? [String: Any] ?? [:]
+        var includeAll = initial["includeAllNetworks"] as? Bool == true
+        var protect = optionalBool(initial["protectOnFailure"])
+        for rawStep in testCase["steps"] as? [String] ?? [] {
+          let flags = AppleKillSwitchLevel.flags(for: try parseLevel(rawStep))
+          includeAll = flags.includeAllNetworks
+          protect = flags.protectOnFailure
+        }
+        let expectedIncludeAll = expect["includeAllNetworks"] as? Bool == true
+        let expectedProtect = optionalBool(expect["protectOnFailure"])
+        guard AppleProtectionPolicy.level(includeAllNetworks: includeAll, protectOnFailure: protect) == expectedLevel,
+              includeAll == expectedIncludeAll, protect == expectedProtect,
+              AppleProtectionPolicy.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect) == expectedRetains else {
+          throw Failure(message: "\(name): transition flags mismatch (\(includeAll), \(String(describing: protect)))")
+        }
+        let appSettings = try AppTunnelSettings(arguments: [
+          "includeAllNetworks": includeAll, "protectOnFailure": protect == true,
+        ])
+        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): AppTunnelSettings transition mismatch")
+        }
+      case "versionDowngrade":
+        let flags = AppleKillSwitchLevel.flags(for: try parseLevel(testCase["chosenLevel"]))
+        let saved = try AppTunnelSettings(arguments: [
+          "includeAllNetworks": flags.includeAllNetworks, "protectOnFailure": flags.protectOnFailure == true,
+        ])
+        var oldWrite = try JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as! [String: Any]
+        oldWrite.removeValue(forKey: "protectOnFailure")
+        let downgraded = try AppTunnelSettings(arguments: oldWrite)
+        guard downgraded.killSwitchLevel == expectedLevel,
+              downgraded.includeAllNetworks == (expect["includeAllNetworks"] as? Bool == true),
+              !downgraded.protectOnFailure,
+              downgraded.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): downgraded AppTunnelSettings mismatch")
+        }
+      default:
+        throw Failure(message: "unknown killSwitchCases kind: \(kind)")
+      }
+    }
+
+    var onDemandChecked = 0
+    for testCase in root["onDemandCases"] as? [[String: Any]] ?? [] {
+      onDemandChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let input = testCase["input"] as? [String: Any] ?? [:]
+      let expect = testCase["expect"] as? [String: Any] ?? [:]
+      let settings = AppleProtectionSettings(
+        includeAllNetworks: input["includeAllNetworks"] as? Bool == true,
+        protectOnFailure: optionalBool(input["protectOnFailure"]),
+        enforceRoutes: input["enforceRoutes"] as? Bool == true,
+        disconnectOnSleep: input["disconnectOnSleep"] as? Bool == true,
+        onDemandEnabled: input["onDemandEnabled"] as? Bool == true,
+        connectOnUntrustedWiFi: input["connectOnUntrustedWiFi"] as? Bool == true,
+        trustedWiFiNetworks: input["trustedWiFiNetworks"] as? [String] ?? []
+      )
+      let armed = AppleProtectionPolicy.isUntrustedWiFiArmed(
+        connectOnUntrustedWiFi: settings.connectOnUntrustedWiFi,
+        coordinatorArmed: input["coordinatorArmed"] as? Bool == true,
+        intentConnected: input["intentConnected"] as? Bool == true,
+        recoveryEnabled: input["recoveryEnabled"] as? Bool == true
+      )
+      let rules = AppleProtectionPolicy.onDemandRules(
+        allowOnDemand: input["allowOnDemand"] as? Bool == true,
+        settings: settings,
+        untrustedWiFiArmed: armed
+      )
+      let expectedRules = try (expect["rules"] as? [[String: Any]] ?? []).map(expectedRule)
+      let proto = NETunnelProviderProtocol()
+      settings.apply(to: proto)
+      let expectedProto = expect["protocol"] as? [String: Any] ?? [:]
+      let restartAllowed = AppleProtectionPolicy.allowsAutomaticProviderRestart(
+        includeAllNetworks: settings.includeAllNetworks,
+        protectOnFailure: settings.protectOnFailure,
+        installedIncludeAllNetworks: input["installedIncludeAllNetworks"] as? Bool == true
+      )
+      guard settings.killSwitchLevel == (try parseLevel(expect["level"])),
+            settings.retainsProtection == (expect["retainsProtection"] as? Bool == true),
+            restartAllowed == (expect["allowsAutomaticProviderRestart"] as? Bool == true),
+            armed == (expect["untrustedWiFiArmed"] as? Bool == true),
+            !rules.isEmpty == (expect["onDemandEnabled"] as? Bool == true),
+            TunnelCommandCoordinator.sameRules(rules, expectedRules),
+            settings.matches(proto),
+            proto.includeAllNetworks == (expectedProto["includeAllNetworks"] as? Bool == true),
+            proto.enforceRoutes == (expectedProto["enforceRoutes"] as? Bool == true),
+            proto.disconnectOnSleep == (expectedProto["disconnectOnSleep"] as? Bool == true) else {
+        throw Failure(message: "\(name): On Demand/protection contract mismatch")
+      }
+    }
+
+    var wifiTrustChecked = 0
+    for testCase in root["wifiTrustCases"] as? [[String: Any]] ?? [] {
+      wifiTrustChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let trusted = testCase["trusted"] as? [String] ?? []
+      let onWiFi = testCase["onWiFi"] as? Bool == true
+      let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
+      let expectConnect = testCase["expectConnect"] as? Bool == true
+      if onWiFi {
+        guard AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted) == expectConnect else {
+          throw Failure(message: "\(name): shouldConnectOnWiFi mismatch")
+        }
+      }
+      let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
+      let action = evaluate(rules, onWiFi: onWiFi, ssid: ssid)
+      guard (action == .connect) == expectConnect else {
+        throw Failure(message: "\(name): untrustedWiFiRules evaluated to \(action.rawValue), expected connect=\(expectConnect)")
+      }
+    }
+
+    // End-to-end manual Stop + relaunch persistence through TunnelCommandCoordinator + AppleProtectionPolicy.
+    let isolatedSuite = "com.elarni.protection-wifi-contract.\(UUID())"
+    let isolatedDefaults = UserDefaults(suiteName: isolatedSuite)!
+    defer { isolatedDefaults.removePersistentDomain(forName: isolatedSuite) }
+    let firstLaunch = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    firstLaunch.armUntrustedWiFi()
+    let relaunchedArmed = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    guard AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedArmed.untrustedWiFiArmed,
+      intentConnected: relaunchedArmed.intent == .connected, recoveryEnabled: false
+    ) else {
+      throw Failure(message: "armed untrusted Wi-Fi did not survive relaunch")
+    }
+    try relaunchedArmed.persist(.disconnected)
+    let relaunchedStopped = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    guard !AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedStopped.untrustedWiFiArmed,
+      intentConnected: relaunchedStopped.intent == .connected, recoveryEnabled: false
+    ) else {
+      throw Failure(message: "manual Stop did not pause untrusted Wi-Fi across relaunch")
+    }
+    let stoppedRules = AppleProtectionPolicy.onDemandRules(
+      allowOnDemand: false, onDemandEnabled: true, retainsProtection: true,
+      connectOnUntrustedWiFi: true, untrustedWiFiArmed: false, trustedWiFiNetworks: ["Home"]
+    )
+    guard stoppedRules.isEmpty else {
+      throw Failure(message: "manual Stop produced non-empty On Demand rules")
+    }
+    guard killSwitchChecked >= 15, onDemandChecked >= 15, wifiTrustChecked >= 10 else {
+      throw Failure(message: "incomplete fixture replay (\(killSwitchChecked), \(onDemandChecked), \(wifiTrustChecked))")
+    }
+    print("PASS protection_and_wifi.json contract (\(killSwitchChecked) kill switch, \(onDemandChecked) On Demand, \(wifiTrustChecked) Wi-Fi trust)")
   }
 
   // Off <-> Standard is a policy-only change: while the tunnel is connected, reconnecting or still connecting, with

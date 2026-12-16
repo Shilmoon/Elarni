@@ -1199,8 +1199,12 @@ final class IOSAppModel {
   }
   /// Recovery restarts the tunnel itself while connected, so the Wi-Fi rule then waits as On Demand does.
   private var untrustedWiFiArmed: Bool {
-    settings.connectOnUntrustedWiFi == true && commands.untrustedWiFiArmed &&
-      (commands.intent != .connected || !preferences.automation.enabled)
+    AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: settings.connectOnUntrustedWiFi == true,
+      coordinatorArmed: commands.untrustedWiFiArmed,
+      intentConnected: commands.intent == .connected,
+      recoveryEnabled: preferences.automation.enabled
+    )
   }
 
   /// Whether the active tunnel or armed On Demand kill-switch profile currently protects traffic
@@ -1548,9 +1552,12 @@ final class IOSAppModel {
       let waiting = onDemandWaiting
       let previousPlan = vpn.savedPlan
       let willArmUntrustedWiFi = next.connectOnUntrustedWiFi == true && previous.connectOnUntrustedWiFi != true
-      let nextUntrustedWiFiArmed = next.connectOnUntrustedWiFi == true
-        && (commands.untrustedWiFiArmed || willArmUntrustedWiFi)
-        && (commands.intent != .connected || !preferences.automation.enabled)
+      let nextUntrustedWiFiArmed = AppleProtectionPolicy.isUntrustedWiFiArmed(
+        connectOnUntrustedWiFi: next.connectOnUntrustedWiFi == true,
+        coordinatorArmed: commands.untrustedWiFiArmed || willArmUntrustedWiFi,
+        intentConnected: commands.intent == .connected,
+        recoveryEnabled: preferences.automation.enabled
+      )
       let nextOnDemandWaiting = !vpn.active
         && (commands.intent == .connected && vpn.manager?.isOnDemandEnabled == true || nextUntrustedWiFiArmed)
       if policyOnly {

@@ -26,6 +26,8 @@ COMMANDS = {
     'scripts': [python, 'scripts/check_report.py', '--', python, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', '*_test.py'],
     'lint': ['sh', 'scripts/check-tests', 'lint'],
     'race': ['sh', 'scripts/check-tests', 'race'],
+    'android': [python, 'scripts/check_report.py', '--', 'android/gradlew.bat' if os.name == 'nt' else 'android/gradlew',
+                '-p', 'android', ':app:testDebugUnitTest', '--no-daemon'],
 }
 QUIET = ('.md', '.txt', '.gitignore', '.gitattributes')
 PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
@@ -83,6 +85,9 @@ def select(paths):
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
             if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
                 hits.add('go')
+            # Replayed by Flutter, Apple, and Android JVM protection/Wi-Fi contract tests.
+            if path == 'native/elarni-domain/tests/fixtures/protection_and_wifi.json':
+                hits |= {'flutter', 'android'}
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
@@ -154,8 +159,9 @@ def ci_jobs(paths, every):
 
 
 def everything():
-    # Every check CI runs on this OS; the static and race checks run only on Linux.
-    names = set(COMMANDS) - ({'windows'} if sys.platform == 'darwin' else {'swift', 'ios'})
+    # Every check CI runs on this OS; the static and race checks run only on Linux, and Android
+    # builds run in CI's linux job (only shared-fixture edits select the JVM check locally).
+    names = set(COMMANDS) - {'android'} - ({'windows'} if sys.platform == 'darwin' else {'swift', 'ios'})
     return sorted(names if sys.platform.startswith('linux') else names - {'lint', 'race'})
 
 
