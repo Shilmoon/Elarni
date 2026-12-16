@@ -93,6 +93,9 @@ def select(paths):
                 hits.add('go')
             if path.startswith('native/elarni-domain/tests/fixtures/'):
                 hits.add('flutter')
+            # Replayed directly by Flutter and Go parity tests.
+            if path == 'native/elarni-domain/tests/fixtures/subscription_fetch_options.json':
+                hits |= {'flutter', 'go'}
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):

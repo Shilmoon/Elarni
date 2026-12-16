@@ -3,6 +3,8 @@ package share
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -179,5 +181,79 @@ func TestCatalogBackupKeepsRenamesFavoritesAndHiddenServers(t *testing.T) {
 		if _, err := ValidateCatalogBackup(invalid); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestSubscriptionFetchOptionsFixtureParity(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "subscription_fetch_options.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", path, err)
+	}
+	var fixture struct {
+		RefreshHoursCases []struct {
+			Value string `json:"value"`
+			Valid bool   `json:"valid"`
+		} `json:"refreshHoursCases"`
+		FallbackHostCases []struct {
+			Host  string `json:"host"`
+			Valid bool   `json:"valid"`
+		} `json:"fallbackHostCases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("decode fixture: %v", err)
+	}
+	if len(fixture.RefreshHoursCases) == 0 || len(fixture.FallbackHostCases) == 0 {
+		t.Fatal("fixture cases unexpectedly empty")
+	}
+	backupWith := func(options map[string]string, hosts []string) error {
+		data, err := json.Marshal(CatalogBackup{
+			Version: 1,
+			Subscriptions: []BackupSubscription{{
+				ID:            "source",
+				Name:          "Fixture",
+				URL:           "https://provider.invalid/feed",
+				FallbackHosts: hosts,
+				FetchOptions:  options,
+				Nodes:         []BackupNode{},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ValidateCatalogBackup(data)
+		return err
+	}
+	if err := backupWith(map[string]string{}, nil); err != nil {
+		t.Fatalf("missing refreshHours override rejected: %v", err)
+	}
+	for _, tc := range fixture.RefreshHoursCases {
+		if got := validRefreshHours.MatchString(tc.Value); got != tc.Valid {
+			t.Errorf("validRefreshHours(%q) = %v, want %v", tc.Value, got, tc.Valid)
+		}
+		err := backupWith(map[string]string{"refreshHours": tc.Value}, nil)
+		if (err == nil) != tc.Valid {
+			t.Errorf("ValidateCatalogBackup refreshHours=%q: err=%v, want valid=%v", tc.Value, err, tc.Valid)
+		}
+	}
+	for _, tc := range fixture.FallbackHostCases {
+		err := (SubscriptionFetchRequest{
+			URL:           "https://provider.invalid/feed",
+			FallbackHosts: []string{tc.Host},
+		}).ValidateOptions()
+		if (err == nil) != tc.Valid {
+			t.Errorf("ValidateOptions fallbackHost=%q: err=%v, want valid=%v", tc.Host, err, tc.Valid)
+		}
+	}
+	eight := make([]string, 8)
+	for i := range eight {
+		eight[i] = fmt.Sprintf("mirror%d.example", i+1)
+	}
+	if err := (SubscriptionFetchRequest{URL: "https://provider.invalid/feed", FallbackHosts: eight}).ValidateOptions(); err != nil {
+		t.Fatalf("8 valid fallback hosts rejected: %v", err)
+	}
+	nine := append(append([]string{}, eight...), "mirror9.example")
+	if err := (SubscriptionFetchRequest{URL: "https://provider.invalid/feed", FallbackHosts: nine}).ValidateOptions(); err == nil {
+		t.Fatal("9 fallback hosts accepted")
 	}
 }

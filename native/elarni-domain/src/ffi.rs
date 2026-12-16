@@ -338,6 +338,29 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "subscriptionFetchOptions" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid subscription fetch options payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<crate::subscription::FetchOptionsRequest>(
+                envelope.payload,
+            ) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid subscription fetch options payload"}),
+                );
+            };
+            match crate::subscription::subscription_fetch_options(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "profileEndpoints" | "prepareConfig" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

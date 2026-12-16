@@ -830,13 +830,24 @@ final class SubscriptionStore {
   func updateFetchOptions(id: String, options: [String: Any]) throws -> [String: Any] {
     guard let index = catalog.subscriptions.firstIndex(where: { $0.id == id }),
           catalog.subscriptions[index].isLocal != true,
-          options.keys.allSatisfy({ ["fallbackHosts", "userAgent", "connectAddress", "httpHost", "fragmentLength", "fragmentInterval", "refreshHours"].contains($0) }),
-          (options["refreshHours"] as? String).map({ $0.range(of: "^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$", options: .regularExpression) != nil }) ?? (options["refreshHours"] == nil),
-          let hosts = options["fallbackHosts"] as? [String], hosts.count <= 8,
-          hosts.allSatisfy(Self.validFallbackHost) else { throw SubscriptionError.invalidURL }
-    let transport = options.filter { $0.key != "fallbackHosts" }
-    guard let transport = transport as? [String: String] else { throw SubscriptionError.invalidURL }
-    var validation = options.filter { $0.key != "refreshHours" }
+          JSONSerialization.isValidJSONObject(options) else { throw SubscriptionError.invalidURL }
+    let reply: [String: Any]
+    do {
+      reply = try RoutingDomainDecoder.request("subscriptionFetchOptions", payload: [
+        "options": options,
+        "requireFallbackHosts": true,
+        "deduplicateFallbackHosts": false,
+      ])
+    } catch {
+      throw SubscriptionError.invalidURL
+    }
+    guard reply["schemaVersion"] as? Int == 1,
+          reply["ok"] as? Bool == true,
+          let hosts = reply["fallbackHosts"] as? [String],
+          let fetchOptions = reply["fetchOptions"] as? [String: String],
+          var validation = reply["transportValidation"] as? [String: Any] else {
+      throw SubscriptionError.invalidURL
+    }
     guard let source = try providerLinks(catalog.subscriptions[index]).urls["refresh"] ??
       String(data: readSecret(ref: catalog.subscriptions[index].sourceRef), encoding: .utf8) else { throw SubscriptionError.invalidURL }
     validation["url"] = source
@@ -845,18 +856,9 @@ final class SubscriptionStore {
     refreshTasks[id]?.forEach { $0.task.cancel() }
     refreshGenerations.removeValue(forKey: id)
     catalog.subscriptions[index].fallbackHosts = hosts
-    catalog.subscriptions[index].fetchOptions = transport
+    catalog.subscriptions[index].fetchOptions = fetchOptions
     do { try saveCatalog() } catch { catalog = old; throw error }
     return snapshot()
-  }
-
-  nonisolated static func validFallbackHost(_ host: String) -> Bool {
-    guard !host.isEmpty, host.utf8.count <= 253, host == host.trimmingCharacters(in: .whitespacesAndNewlines),
-          host.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || ".-:[]".unicodeScalars.contains($0)) }),
-          let parts = URLComponents(string: "https://" + host), parts.host?.isEmpty == false,
-          parts.user == nil, parts.password == nil, parts.port == nil, parts.path.isEmpty,
-          parts.query == nil, parts.fragment == nil else { return false }
-    return true
   }
 
   func rename(id: String, name: String?) throws -> [String: Any] {

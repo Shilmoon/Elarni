@@ -1,7 +1,10 @@
 package com.elarni
 
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 
 class SourceOptionsTest {
     @Test fun scheduleChoiceOmitsRefreshHoursEvenWhenFieldHasText() {
@@ -64,5 +67,77 @@ class SourceOptionsTest {
         assertEquals(5, sourceAdvancedCount(mapOf(
             "userAgent" to "a", "connectAddress" to "b", "httpHost" to "c", "fragmentLength" to "d", "fragmentInterval" to "e",
         )))
+    }
+
+    private fun loadFetchOptionsFixture(): JSONObject {
+        val relative = "native/elarni-domain/tests/fixtures/subscription_fetch_options.json"
+        val file = listOf(File(relative), File("..", relative), File("../..", relative))
+            .firstOrNull(File::isFile)
+            ?: error("Could not locate $relative from ${File(".").absolutePath}")
+        return JSONObject(file.readText(Charsets.UTF_8))
+    }
+
+    @Test fun validateFetchOptionsReplaysSharedFixtureWithoutJNI() {
+        val cases = loadFetchOptionsFixture().getJSONArray("cases")
+        var checked = 0
+        for (index in 0 until cases.length()) {
+            val item = cases.getJSONObject(index)
+            val name = item.getString("name")
+            val payload = item.getJSONObject("payload")
+            if (!payload.has("fallbackHosts")) continue
+            checked++
+            val response = item.getJSONObject("response")
+            val options = payload.getJSONObject("options")
+            val fallbackHosts = payload.getJSONArray("fallbackHosts").strings()
+            var seenOp = ""
+            var seenPayload: JSONObject? = null
+            val domain: (String, JSONObject) -> JSONObject = { op, request ->
+                seenOp = op
+                seenPayload = request
+                JSONObject(response.toString())
+            }
+            if (response.getBoolean("ok")) {
+                val validated = Catalog.validateFetchOptions(options, fallbackHosts, domain)
+                assertEquals(name, "subscriptionFetchOptions", seenOp)
+                assertEquals(name, Catalog.canonical(payload), Catalog.canonical(seenPayload))
+                assertEquals(name, response.getJSONArray("fallbackHosts").strings(), validated.fallbackHosts)
+                assertEquals(name, Catalog.canonical(response.getJSONObject("fetchOptions")), Catalog.canonical(validated.fetchOptions))
+                assertEquals(name, Catalog.canonical(response.getJSONObject("transportValidation")), Catalog.canonical(validated.transportValidation))
+            } else {
+                val issue = response.string("issue")
+                val expectedCode = if (issue == "tooManyFallbackHosts" || issue == "invalidFallbackHost") "invalid_target" else "invalid_settings"
+                val failure = try {
+                    Catalog.validateFetchOptions(options, fallbackHosts, domain)
+                    fail("$name: expected AppFailure($expectedCode)")
+                    return
+                } catch (error: AppFailure) {
+                    error
+                }
+                assertEquals(name, "subscriptionFetchOptions", seenOp)
+                assertEquals(name, Catalog.canonical(payload), Catalog.canonical(seenPayload))
+                assertEquals(name, expectedCode, failure.code)
+            }
+        }
+        assertTrue("expected Android fixture cases", checked >= 7)
+    }
+
+    @Test fun validateFetchOptionsHandlesDomainFailuresAndMalformedReplies() {
+        fun expectCode(expected: String, domain: (String, JSONObject) -> JSONObject) {
+            val error = try {
+                Catalog.validateFetchOptions(JSONObject(), emptyList(), domain)
+                fail("expected AppFailure($expected)")
+                return
+            } catch (failure: AppFailure) {
+                failure
+            }
+            assertEquals(expected, error.code)
+        }
+        expectCode("invalid_settings") { _, _ -> throw AppFailure("invalid_input") }
+        expectCode("invalid_settings") { _, _ -> obj("schemaVersion" to 2, "ok" to true, "fallbackHosts" to JSONArray(), "fetchOptions" to JSONObject(), "transportValidation" to JSONObject()) }
+        expectCode("invalid_settings") { _, _ -> obj("schemaVersion" to 1, "ok" to true, "fallbackHosts" to JSONArray(listOf(42)), "fetchOptions" to JSONObject(), "transportValidation" to JSONObject()) }
+        expectCode("invalid_settings") { _, _ -> obj("schemaVersion" to 1, "ok" to true, "fallbackHosts" to JSONArray(), "fetchOptions" to obj("userAgent" to 1), "transportValidation" to JSONObject()) }
+        expectCode("invalid_settings") { _, _ -> obj("schemaVersion" to 1, "ok" to false, "issue" to "missingFallbackHosts") }
+        expectCode("invalid_target") { _, _ -> obj("schemaVersion" to 1, "ok" to false, "issue" to "tooManyFallbackHosts") }
+        expectCode("invalid_target") { _, _ -> obj("schemaVersion" to 1, "ok" to false, "issue" to "invalidFallbackHost") }
     }
 }

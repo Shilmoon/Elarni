@@ -12,6 +12,13 @@ class ResourceReview(val catalog: Catalog, val routeID: String, val url: String,
 /** A backup to seal, and the subscriptions it left out: each a name and a reason, sharing_disabled or sharing_refresh_required. */
 data class Backup(val document: JSONObject, val excluded: List<JSONObject>)
 
+/** Subscription download options validated by Rust `subscriptionFetchOptions`. */
+data class ValidatedFetchOptions(
+    val fallbackHosts: List<String>,
+    val fetchOptions: JSONObject,
+    val transportValidation: JSONObject,
+)
+
 /** Value catalog: every editor works on a copy; only Repository publishes it.
  *  A [snapshot] is a published copy that nothing edits, such as the one the screens read many times in a frame:
  *  it reads its lists and settings once. */
@@ -1051,8 +1058,47 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         /** Whether a refresh stored for [at] is due at [time]. [longest] is the furthest ahead its schedule writes a time; one further
          *  away than that, and an hour for a clock corrected by minutes, was written under a clock since set back and would take years. */
         fun refreshDue(at: Double, time: Double, longest: Double) = at <= time || at > time + longest + 3600
-        // Whole hours from 1 to 168, without a leading zero.
-        val validRefreshHours = Regex("[1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8]")
+        /** Validates subscription fetch options and fallback hosts via Rust `subscriptionFetchOptions`. */
+        fun validateFetchOptions(
+            options: JSONObject,
+            fallbackHosts: List<String>,
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ): ValidatedFetchOptions {
+            val reply = try {
+                domain(
+                    "subscriptionFetchOptions",
+                    obj(
+                        "options" to options,
+                        "fallbackHosts" to JSONArray(fallbackHosts),
+                        "requireFallbackHosts" to false,
+                        "deduplicateFallbackHosts" to false,
+                    ),
+                )
+            } catch (_: AppFailure) {
+                throw AppFailure("invalid_settings")
+            }
+            if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
+            if (reply.opt("ok") != true) {
+                val issue = reply.string("issue")
+                throw AppFailure(
+                    if (issue == "tooManyFallbackHosts" || issue == "invalidFallbackHost") "invalid_target"
+                    else "invalid_settings",
+                )
+            }
+            val rawHosts = reply.optJSONArray("fallbackHosts") ?: throw AppFailure("invalid_settings")
+            val hosts = (0 until rawHosts.length()).map { index ->
+                rawHosts.opt(index) as? String ?: throw AppFailure("invalid_settings")
+            }
+            val rawFetch = reply.optJSONObject("fetchOptions") ?: throw AppFailure("invalid_settings")
+            val fetchOptions = JSONObject()
+            for (key in rawFetch.keys()) {
+                val value = rawFetch.opt(key) as? String ?: throw AppFailure("invalid_settings")
+                fetchOptions.put(key, value)
+            }
+            val transportValidation = reply.optJSONObject("transportValidation")?.copy()
+                ?: throw AppFailure("invalid_settings")
+            return ValidatedFetchOptions(hosts, fetchOptions, transportValidation)
+        }
         // Other local apps must not reach a fresh install's listeners without a login (v2rayNG #5457).
         fun generatedLogin() = obj("username" to newId().take(32), "password" to newId().take(32))
         fun empty() = Catalog(obj("version" to 1, "installationID" to newId(), "settings" to Settings.defaults().put("inboundAuthEnabled", true),
