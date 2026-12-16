@@ -1587,6 +1587,38 @@ enum RoutingDomainDecoder {
     let routeModel: [String: Any]?
   }
 
+  struct PerAppTargetEligibility: Equatable {
+    let chained: [String]
+    let missing: [String]
+    let chainedServers: [String]
+  }
+
+  static func decodePerAppTargetEligibility(_ response: [String: Any]) throws -> PerAppTargetEligibility {
+    guard let version = response["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.doubleValue == 1.0,
+          let chained = response["chained"] as? [String],
+          let missing = response["missing"] as? [String],
+          let chainedServers = response["chainedServers"] as? [String] else {
+      throw RoutingStoreError.invalidImport
+    }
+    return PerAppTargetEligibility(chained: chained, missing: missing, chainedServers: chainedServers)
+  }
+
+  static func perAppTargetEligibility(
+    servers: [String: Any],
+    rules: [(id: String, serverID: String)]
+  ) throws -> PerAppTargetEligibility {
+    if rules.isEmpty {
+      return PerAppTargetEligibility(chained: [], missing: [], chainedServers: [])
+    }
+    let response = try request("perAppTargetEligibility", payload: [
+      "servers": servers,
+      "rules": rules.map { ["id": $0.id, "serverId": $0.serverID] },
+    ])
+    return try decodePerAppTargetEligibility(response)
+  }
+
   /// `keepSystemDns` keeps the names a profile asks the network's own resolver for: only for the user's own saves, as
   /// an imported or provider profile cannot send lookups outside the tunnel.
   static func decode(_ content: String, keepSystemDns: Bool = false) throws -> Result {

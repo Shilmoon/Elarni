@@ -52,3 +52,6 @@ mod dns_legacy_tests;
 
 #[cfg(test)]
 mod dns_lookups_tests;
+
+#[cfg(test)]
+mod per_app_target_eligibility_tests;

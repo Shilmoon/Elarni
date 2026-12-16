@@ -10191,6 +10191,48 @@ for line in sys.stdin:
     );
   });
 
+  test('perAppTargetEligibility replays the shared golden fixture against live FFI', () {
+    final library = ElarniDomainFfi.openLibrary(domainPath);
+    addTearDown(library.dispose);
+    CatalogMap liveDomain(String operation, CatalogMap payload) => library.request({
+      'schemaVersion': 1,
+      'operation': operation,
+      'payload': payload,
+    });
+    final fixture = catalogMap(
+      jsonDecode(
+        File(
+          'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
+        ).readAsStringSync(),
+      ),
+    );
+    final cases = catalogList(fixture['cases']);
+    expect(cases.length, greaterThanOrEqualTo(14));
+    for (final entry in cases) {
+      final name = entry['name']! as String;
+      final payload = catalogMap(entry['payload']);
+      final expected = catalogMap(entry['response']);
+      final actual = DesktopCatalog.perAppTargetEligibility(
+        servers: catalogMap(payload['servers']),
+        rules: catalogList(payload['rules']),
+        domain: liveDomain,
+      );
+      expect(actual.chained, expected['chained'], reason: name);
+      expect(actual.missing, expected['missing'], reason: name);
+      expect(actual.chainedServers, expected['chainedServers'], reason: name);
+    }
+    expect(
+      () => liveDomain('perAppTargetEligibility', {
+        'servers': <String, Object?>{},
+        'rules': const <Object?>[],
+        'unknown': true,
+      }),
+      throwsA(
+        isA<ElarniDomainFailure>().having((e) => e.status, 'status', 1),
+      ),
+    );
+  });
+
   // A pasted list is as lenient as a download: a server the compiler refuses
   // is left out and counted, and the servers already there stay.
   test('a local import leaves out a server the compiler refuses', () async {

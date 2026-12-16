@@ -9,6 +9,11 @@ import 'tunnel_channel.dart';
 typedef CatalogMap = Map<String, Object?>;
 typedef DesktopRequest = Future<CatalogMap> Function(String, CatalogMap);
 typedef DomainRequest = CatalogMap Function(String, CatalogMap);
+typedef PerAppTargetEligibility = ({
+  List<String> chained,
+  List<String> missing,
+  List<String> chainedServers,
+});
 
 CatalogMap catalogMap(Object? value) =>
     Map<String, Object?>.from(value! as Map);
@@ -549,82 +554,112 @@ final class DesktopCatalog {
         if (value.startsWith('node:') && _perAppServer(value) == null) process,
   ];
 
+  static PerAppTargetEligibility decodePerAppTargetEligibility(
+    CatalogMap reply,
+  ) {
+    if (reply['schemaVersion'] != 1) {
+      throw desktopError('invalid_configuration');
+    }
+    List<String> stringList(String key) {
+      final raw = reply[key];
+      if (raw is! List) throw desktopError('invalid_configuration');
+      return [
+        for (final item in raw)
+          if (item is String)
+            item
+          else
+            throw desktopError('invalid_configuration'),
+      ];
+    }
+
+    return (
+      chained: stringList('chained'),
+      missing: stringList('missing'),
+      chainedServers: stringList('chainedServers'),
+    );
+  }
+
+  static PerAppTargetEligibility perAppTargetEligibility({
+    required CatalogMap servers,
+    required List<CatalogMap> rules,
+    required DomainRequest domain,
+  }) {
+    if (rules.isEmpty) {
+      return const (
+        chained: <String>[],
+        missing: <String>[],
+        chainedServers: <String>[],
+      );
+    }
+    return decodePerAppTargetEligibility(
+      domain('perAppTargetEligibility', {'servers': servers, 'rules': rules}),
+    );
+  }
+
   /// The rules among the core's per-app [targets] whose server connects
   /// through another one, in their order. The compiler refuses such a server
   /// as a target, as one whose first outbound names a dialerProxy, but does
   /// not say for which rule.
-  static List<String> chainedPerAppTargets(Iterable<CatalogMap> targets) => [
-    for (final target in targets)
-      if (target['target'] == 'server' && _dialsThrough(target['server']))
-        target['process']! as String,
-  ];
-
-  static bool _dialsThrough(Object? server) {
-    final outbound = server is Map && server.containsKey('outbounds')
-        ? (server['outbounds'] is List &&
-                  (server['outbounds'] as List).isNotEmpty
-              ? (server['outbounds'] as List).first
-              : null)
-        : server;
-    final stream = outbound is Map ? outbound['streamSettings'] : null;
-    if (stream is! Map) return false;
-    // Match native/elarni-domain/src/compiler.rs: empty "" and null are
-    // unchained; non-null non-string values are left to the compiler as
-    // unsupported_profile (InvalidOutbound).
-    Object? dialer(Object? sockopt) =>
-        sockopt is Map ? sockopt['dialerProxy'] : null;
-    bool invalid(Object? value) => value != null && value is! String;
-    bool chained(Object? value) => value is String && value.isNotEmpty;
-    final sockopt = stream['sockopt'];
-    final mainDialer = dialer(sockopt);
-    final tls = stream['tlsSettings'];
-    final echDialer = dialer(tls is Map ? tls['echSockopt'] : null);
-    final download = _downloadSettings(stream);
-    final downloadDialer = dialer(download?['sockopt']);
-    final downloadTls = download?['tlsSettings'];
-    final downloadEchDialer = dialer(
-      downloadTls is Map ? downloadTls['echSockopt'] : null,
-    );
-    if (invalid(mainDialer) ||
-        invalid(echDialer) ||
-        invalid(downloadDialer) ||
-        invalid(downloadEchDialer)) {
-      return false;
+  static List<String> chainedPerAppTargets(
+    Iterable<CatalogMap> targets, {
+    required DomainRequest domain,
+  }) {
+    final servers = <String, Object?>{};
+    final rules = <CatalogMap>[];
+    final ids = Map<Object?, String>.identity();
+    for (final target in targets) {
+      if (target['target'] != 'server') continue;
+      final server = target['server'];
+      final serverId = ids.putIfAbsent(server, () {
+        final id = 's${servers.length}';
+        servers[id] = server;
+        return id;
+      });
+      rules.add({'id': target['process']! as String, 'serverId': serverId});
     }
-    if (chained(mainDialer) || chained(echDialer)) return true;
-    final penetrate = sockopt is Map && sockopt['penetrate'] == true;
-    return (!penetrate && chained(downloadDialer)) ||
-        chained(downloadEchDialer);
-  }
-
-  static Map<Object?, Object?>? _downloadSettings(
-    Map<Object?, Object?> stream,
-  ) {
-    final rawNetwork = stream['method'] ?? stream['network'];
-    final network = rawNetwork is String ? rawNetwork.toLowerCase() : 'raw';
-    if (network != 'xhttp' && network != 'splithttp') return null;
-    final key = stream['xhttpSettings'] is Map
-        ? 'xhttpSettings'
-        : 'splithttpSettings';
-    final transport = stream[key];
-    if (transport is! Map) return null;
-    final container = transport['extra'] != null
-        ? transport['extra']
-        : transport;
-    if (container is! Map) return null;
-    final download = container['downloadSettings'];
-    return download is Map ? download : null;
+    if (rules.isEmpty) return const [];
+    return perAppTargetEligibility(
+      servers: servers,
+      rules: rules,
+      domain: domain,
+    ).chained;
   }
 
   /// The per-app rules whose server dials through another one, in the
   /// settings' order. Off sends no target, so none is chained then.
-  List<String> chainedPerAppTargetRules(TunnelSettings settings) => [
-    if (settings.perAppMode != 'off')
-      for (final MapEntry(key: process, :value)
-          in settings.perAppTargets.entries)
-        if (value.startsWith('node:') && _dialsThrough(_perAppServer(value)))
-          process,
-  ];
+  List<String> chainedPerAppTargetRules(TunnelSettings settings) {
+    if (settings.perAppMode == 'off' || settings.perAppTargets.isEmpty) {
+      return const [];
+    }
+    final servers = <String, Object?>{};
+    final rules = <CatalogMap>[];
+    Map<String, Object?>? configs;
+    for (final MapEntry(key: process, :value)
+        in settings.perAppTargets.entries) {
+      if (!value.startsWith('node:')) continue;
+      final nodeId = value.substring(5);
+      if (configs == null) {
+        configs = <String, Object?>{};
+        for (final source in sources) {
+          for (final node in catalogList(source['nodes'])) {
+            if (node['id'] case final String id) {
+              configs.putIfAbsent(id, () => node['config']);
+            }
+          }
+        }
+      }
+      final config = configs[nodeId];
+      if (config == null) continue;
+      servers.putIfAbsent(nodeId, () => config);
+      rules.add({'id': process, 'serverId': nodeId});
+    }
+    if (rules.isEmpty) return const [];
+    return perAppTargetEligibility(
+      servers: servers,
+      rules: rules,
+      domain: domain,
+    ).chained;
+  }
 
   /// The per-app rules whose server [before] had and this catalog lacks.
   List<String> perAppTargetsGoneSince(DesktopCatalog before) {
@@ -638,12 +673,14 @@ final class DesktopCatalog {
   /// The per-app rules whose effective chained server assignment is new or
   /// changed since [before].
   List<String> perAppTargetsChainedSince(DesktopCatalog before) {
+    final current = chainedPerAppTargetRules(settings);
+    if (current.isEmpty) return const [];
     final chained = {
       for (final rule in before.chainedPerAppTargetRules(before.settings))
         rule: before.settings.perAppTargets[rule],
     };
     return [
-      for (final rule in chainedPerAppTargetRules(settings))
+      for (final rule in current)
         if (chained[rule] != settings.perAppTargets[rule]) rule,
     ];
   }
