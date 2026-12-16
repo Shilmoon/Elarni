@@ -1,4 +1,5 @@
 #include "routing_applications.h"
+#include "../../native/shared/version_folder.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -156,36 +157,23 @@ std::wstring SquirrelRule(const std::wstring& path) {
   return versioned ? root + L"\\" : std::wstring{};
 }
 
-bool VersionName(const std::wstring& name) {
-  return OnlyOf(name, L"0123456789.") && name.find(L'.') != std::wstring::npos && name.front() != L'.' &&
-      name.back() != L'.' && name.find(L"..") == std::wstring::npos;
-}
-
 // Apps that keep each version in <root>\<version>\ beside the previous one, such as Claude Code
 // that the Claude app installs (<root>\<version>\<build>\claude.exe): the nearest version folder
 // among the executable's four parents, when everything in <root> is a version.
 std::wstring VersionsRule(const std::wstring& path) {
-  auto end = path.find_last_of(L"\\/");
-  for (int level = 0; level < 4 && end != std::wstring::npos && end > 0; ++level) {
-    const auto start = path.find_last_of(L"\\/", end - 1);
-    if (start == std::wstring::npos) return {};
-    if (!VersionName(path.substr(start + 1, end - start - 1))) { end = start; continue; }
-    const auto root = path.substr(0, start);
-    // At least two folders below the drive, so a version folder never widens to C:\Tools\.
-    if (std::count_if(root.begin(), root.end(), [](wchar_t c) { return c == L'\\' || c == L'/'; }) < 2) return {};
-    WIN32_FIND_DATAW found{};
-    const HANDLE search = FindFirstFileExW((root + L"\\*").c_str(), FindExInfoBasic, &found,
-        FindExSearchNameMatch, nullptr, 0);
-    if (search == INVALID_HANDLE_VALUE) return {};
-    bool versions = true;
-    do {
-      const std::wstring name = found.cFileName;
-      versions = name.front() == L'.' || VersionName(name);
-    } while (versions && FindNextFileW(search, &found));
-    FindClose(search);
-    return versions ? root + L"\\" : std::wstring{};
-  }
-  return {};
+  return elarni::version_folder::VersionFolderRule(
+      path, elarni::version_folder::WindowsOptions(),
+      [](const std::wstring& root, auto&& on_entry) {
+        WIN32_FIND_DATAW found{};
+        const HANDLE search = FindFirstFileExW((root + L"\\*").c_str(), FindExInfoBasic, &found,
+            FindExSearchNameMatch, nullptr, 0);
+        if (search == INVALID_HANDLE_VALUE) return false;
+        do {
+          if (!on_entry(std::wstring(found.cFileName))) break;
+        } while (FindNextFileW(search, &found));
+        FindClose(search);
+        return true;
+      });
 }
 }
 

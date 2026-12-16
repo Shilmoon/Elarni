@@ -123,6 +123,16 @@ class CheckChangedSelection(unittest.TestCase):
             self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'], path)
             (self.root / path).unlink()
 
+    def test_shared_version_folder_header_and_fixture_select_scripts_too(self):
+        for path in ('native/shared/version_folder.h', 'native/elarni-domain/tests/fixtures/version_folder_cases.json'):
+            self.write(path)
+            self.assertEqual(
+                self.selection()[0],
+                sorted(['rust', 'scripts', 'windows'] + LINT) if DESKTOP else ['ios', 'rust', 'scripts', 'swift'],
+                path,
+            )
+            (self.root / path).unlink()
+
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
                      'test/linux_desktop_host_test.cc',
@@ -361,6 +371,7 @@ class CIJobSelection(unittest.TestCase):
 
     def test_code_shared_by_the_platforms_runs_every_job(self):
         for path in ('lib/app.dart', 'test/app_test.dart', 'Vendor/Xray-core/proxy/tuic/client.go', 'native/elarni-domain/src/lib.rs',
+                     'native/shared/version_folder.h', 'native/elarni-domain/tests/fixtures/version_folder_cases.json',
                      'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
             self.assertEqual(self.jobs(path), self.ALL, path)
 

@@ -1,5 +1,6 @@
 #include "desktop_host.h"
 #include "elarni_camera.h"
+#include "../../native/shared/version_folder.h"
 
 #include <libayatana-appindicator/app-indicator.h>
 #include <gmodule.h>
@@ -303,10 +304,6 @@ void camera_frame(DesktopHost* host, FlMethodCall* call) {
   g_autoptr(FlValue) value = fl_value_new_uint8_list(data, size);
   success(call, value);
 }
-bool version_name(const std::string& name) {
-  return !name.empty() && name.find_first_not_of("0123456789.") == std::string::npos && name.find('.') != std::string::npos &&
-         name.front() != '.' && name.back() != '.' && name.find("..") == std::string::npos;
-}
 // The rule for a running or listed executable, and the app's name when the rule is a folder. Snap
 // apps run from /snap/<name>/<revision>/, which each refresh replaces, so they match /snap/<name>/.
 // Apps that keep each version beside the previous one, such as Claude Code
@@ -323,27 +320,24 @@ std::string application_rule(const std::string& path, std::string& name) {
     name = path.substr(6, snap - 6);
     return path.substr(0, snap + 1);
   }
-  size_t end = path.size();
-  for (int level = 0; level < 5 && end != std::string::npos && end > 0; ++level) {
-    const auto start = path.rfind('/', end - 1);
-    if (start == std::string::npos) return path;
-    if (!version_name(path.substr(start + 1, end - start - 1))) { end = start; continue; }
-    const auto root = path.substr(0, start);
-    // At least two folders deep, so a version never widens to /opt/.
-    if (std::count(root.begin(), root.end(), '/') < 2) return path;
-    GDir* folder = g_dir_open(root.c_str(), 0, nullptr);
-    if (!folder) return path;
-    bool versions = true;
-    while (const char* entry = g_dir_read_name(folder)) versions = versions && (entry[0] == '.' || version_name(entry));
-    g_dir_close(folder);
-    if (!versions) return path;
-    g_autofree char* base = g_path_get_basename(root.c_str());
-    g_autofree char* owner = g_path_get_dirname(root.c_str());
-    g_autofree char* owner_name = g_path_get_basename(owner);
-    name = strcmp(base, "versions") == 0 ? owner_name : base;
-    return root + "/";
-  }
-  return path;
+  const std::string folder = elarni::version_folder::VersionFolderRule(
+      path, elarni::version_folder::LinuxOptions(),
+      [](const std::string& root, auto&& on_entry) {
+        GDir* dir = g_dir_open(root.c_str(), 0, nullptr);
+        if (!dir) return false;
+        while (const char* entry = g_dir_read_name(dir)) {
+          if (!on_entry(std::string(entry))) break;
+        }
+        g_dir_close(dir);
+        return true;
+      });
+  if (folder.empty()) return path;
+  const std::string root = folder.substr(0, folder.size() - 1);
+  g_autofree char* base = g_path_get_basename(root.c_str());
+  g_autofree char* owner = g_path_get_dirname(root.c_str());
+  g_autofree char* owner_name = g_path_get_basename(owner);
+  name = strcmp(base, "versions") == 0 ? owner_name : base;
+  return folder;
 }
 // A small regular file, read without following a final link or waiting on a pipe: a process
 // controls what its root holds.

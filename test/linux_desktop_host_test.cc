@@ -89,6 +89,57 @@ static int autostart_after_upgrade(const std::string& installed) {
   return exec == desktop_exec(installed) ? 0 : 1;
 }
 
+#include "../native/shared/version_folder_fixture_json.h"
+
+static void replay_version_folder_fixture() {
+  using elarni::test_fixture::FixtureJson;
+  const std::string relative = "native/elarni-domain/tests/fixtures/version_folder_cases.json";
+  g_autofree char* contents = nullptr;
+  gsize length = 0;
+  if (!g_file_get_contents(relative.c_str(), &contents, &length, nullptr)) {
+    std::string here = __FILE__;
+    for (int up = 0; up < 2; ++up) {
+      const auto sep = here.rfind('/');
+      if (sep != std::string::npos) here.resize(sep);
+    }
+    assert(g_file_get_contents((here + "/" + relative).c_str(), &contents, &length, nullptr));
+  }
+  std::string raw(contents, length);
+  size_t pos = 0;
+  FixtureJson root;
+  assert(elarni::test_fixture::Parse(raw, pos, root) && root.kind == FixtureJson::Kind::kObject);
+  const auto& name_cases = root.fields.at("versionNameCases").items;
+  assert(name_cases.size() >= 20);
+  for (const auto& entry : name_cases) {
+    assert(elarni::version_folder::IsVersionName(entry.fields.at("name").text) == entry.fields.at("expected").flag);
+  }
+  size_t linux_cases = 0;
+  for (const auto& entry : root.fields.at("folderRuleCases").items) {
+    if (entry.fields.at("platform").text != "linux") continue;
+    ++linux_cases;
+    const std::string& path = entry.fields.at("path").text;
+    const auto& exp_root_field = entry.fields.at("expectedCandidateRoot");
+    const auto& exp_folder_field = entry.fields.at("expectedFolder");
+    const std::string expected_root = exp_root_field.kind == FixtureJson::Kind::kString ? exp_root_field.text : "";
+    const std::string expected_folder = exp_folder_field.kind == FixtureJson::Kind::kString ? exp_folder_field.text : "";
+    const auto& dir = entry.fields.at("directory");
+    const std::string& status = dir.fields.at("status").text;
+    assert(elarni::version_folder::CandidateRoot(path, elarni::version_folder::LinuxOptions()) == expected_root);
+    const std::string got = elarni::version_folder::VersionFolderRule(
+        path, elarni::version_folder::LinuxOptions(),
+        [&](const std::string& root_dir, auto&& on_entry) {
+          assert(root_dir == expected_root);
+          if (status != "entries") return false;
+          for (const auto& item : dir.fields.at("entries").items) {
+            if (!on_entry(item.text)) break;
+          }
+          return true;
+        });
+    assert(got == expected_folder);
+  }
+  assert(linux_cases > 0);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2) return autostart_after_upgrade(argv[1]);
   // Runs as a program in an AppImage's mount until killed.
@@ -176,6 +227,9 @@ int main(int argc, char** argv) {
     assert(g_unlink(file.c_str()) == 0);
   for (const std::string& folder : {versions, std::string(directory) + "/claude", tools + "/1.0", tools + "/plugins", tools})
     assert(g_rmdir(folder.c_str()) == 0);
+  assert(application_rule("/opt/1.0/tool", rule_name) == "/opt/1.0/tool");
+  assert(application_rule("/opt/2.1.314", rule_name) == "/opt/2.1.314");
+  replay_version_folder_fixture();
 
   // A save name near NAME_MAX leaves no room to suffix the temporary file's name.
   const std::string exported = std::string(directory) + "/" + std::string(245, 'a') + ".json";

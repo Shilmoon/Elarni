@@ -647,6 +647,76 @@ struct NativeControlChecks {
     guard channelSuggested == claude.path + "/",
           channelExact == nil, channelRelative == nil, channelMissingKey == nil
     else { throw Failure(message: "routingApplicationRule channel handler returned unexpected result: \(String(describing: channelSuggested))") }
+    // Replay the shared canonical fixture against live RoutingApplicationRule (versionFolderRule FFI).
+    let relativeFixture = "native/elarni-domain/tests/fixtures/version_folder_cases.json"
+    let fixtureURL = manager.fileExists(atPath: relativeFixture)
+      ? URL(fileURLWithPath: relativeFixture)
+      : URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+          .deletingLastPathComponent().appendingPathComponent(relativeFixture)
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let nameCases = fixture["versionNameCases"] as? [[String: Any]], nameCases.count >= 20,
+          let folderCases = fixture["folderRuleCases"] as? [[String: Any]] else {
+      throw Failure(message: "version_folder_cases.json had unexpected shape")
+    }
+    for item in nameCases {
+      guard let name = item["name"] as? String, let expected = item["expected"] as? Bool else {
+        throw Failure(message: "malformed versionNameCases entry: \(item)")
+      }
+      let actual = RoutingApplicationRule.isVersion(name)
+      guard actual == expected else {
+        throw Failure(message: "isVersion(\(name.debugDescription)) = \(actual), expected \(expected)")
+      }
+    }
+    final class FixtureLister: FileManager {
+      let expectedRoot: String?
+      let status: String
+      let entries: [String]
+      var unexpectedRoot: String?
+      init(expectedRoot: String?, status: String, entries: [String]) {
+        self.expectedRoot = expectedRoot; self.status = status; self.entries = entries
+      }
+      override func contentsOfDirectory(atPath path: String) throws -> [String] {
+        if path != expectedRoot { unexpectedRoot = path }
+        switch status {
+        case "entries": return entries
+        case "permissionDenied": throw CocoaError(.fileReadNoPermission)
+        default: throw CocoaError(.fileReadNoSuchFile)
+        }
+      }
+    }
+    var macCases = 0
+    for item in folderCases where (item["platform"] as? String) == "macos" {
+      macCases += 1
+      guard let caseName = item["name"] as? String,
+            let path = item["path"] as? String,
+            let dir = item["directory"] as? [String: Any],
+            let status = dir["status"] as? String else {
+        throw Failure(message: "malformed folderRuleCases entry: \(item)")
+      }
+      let expectedRoot = item["expectedCandidateRoot"] as? String
+      let expectedFolder = item["expectedFolder"] as? String
+      let caseHome = item["home"] as? String ?? ""
+      let lister = FixtureLister(expectedRoot: expectedRoot, status: status, entries: dir["entries"] as? [String] ?? [])
+      let actual = RoutingApplicationRule.versionsFolder(of: path, fileManager: lister, home: caseHome)
+      guard lister.unexpectedRoot == nil else {
+        throw Failure(message: "\(caseName): listed unexpected root \(lister.unexpectedRoot!), expected \(String(describing: expectedRoot))")
+      }
+      guard actual == expectedFolder else {
+        throw Failure(message: "\(caseName): versionsFolder = \(String(describing: actual)), expected \(String(describing: expectedFolder))")
+      }
+      let expectedSuggestion = (path.hasPrefix("/") && expectedFolder != path) ? expectedFolder : nil
+      let actualSuggestion = RoutingApplicationRule.suggestion(forSaved: path, fileManager: lister, home: caseHome)
+      guard actualSuggestion == expectedSuggestion else {
+        throw Failure(message: "\(caseName): suggestion = \(String(describing: actualSuggestion)), expected \(String(describing: expectedSuggestion))")
+      }
+      if let folder = expectedFolder {
+        guard RoutingApplicationRule.suggestion(forSaved: folder, fileManager: lister, home: caseHome) == nil else {
+          throw Failure(message: "\(caseName): already-widened rule \(folder) produced a suggestion")
+        }
+      }
+    }
+    guard macCases > 0 else { throw Failure(message: "version_folder_cases.json had no macos cases") }
     print("PASS apps in version folders, such as Claude Code, match every version")
   }
 
