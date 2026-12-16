@@ -1161,11 +1161,13 @@ class AndroidE2E {
             assertEquals(listOf("First", "Mine", "Third"), snapshot().nodes.map { it.string("name") })
             assertTrue(snapshot().sources.single().objects("hiddenNodes").isEmpty())
         }
-        // A local group has no refresh to add a server back, so its servers are deleted.
-        call("import", obj("text" to link("Local", 18090)))
+        // A local group has no refresh to add a server back, so its servers are deleted, while its last server stays.
+        call("import", obj("text" to "${link("Local 1", 18090)}\n${link("Local 2", 18091)}"))
         val local = snapshot().sources.single { !it.has("url") }
-        call("deleteNode", obj("id" to local.objects("nodes").single().getString("id")))
+        val localNodes = local.objects("nodes").map { it.getString("id") }
+        call("deleteNode", obj("id" to localNodes[1]))
         assertTrue(snapshot().sources.none { it.objects("hiddenNodes").isNotEmpty() })
+        assertEquals("invalid_input", expectFailure { call("deleteNode", obj("id" to localNodes[0])) })
     }
     @Test fun e_serversHideTogetherAndCheckExitReadsTheTrace() {
         HTTPFixture().use { trace ->

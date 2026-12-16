@@ -2,6 +2,7 @@ package share
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -111,50 +112,93 @@ func decodeStrictJSONToken(dec *json.Decoder, tok json.Token, depth int) (any, e
 	}
 }
 
+//go:embed provider_policy_lists.json
+var providerPolicyListsJSON []byte
+
+type providerPolicyLists struct {
+	SafeTCPFinalMasks       []string `json:"safeTcpFinalMasks"`
+	SafeUDPFinalMasks       []string `json:"safeUdpFinalMasks"`
+	AllowedClientTransports []string `json:"allowedClientTransports"`
+	ClientProxyProtocols    []string `json:"clientProxyProtocols"`
+	EnvFields               []string `json:"envFields"`
+}
+
+type parsedProviderPolicyLists struct {
+	safeTCPFinalMasks       map[string]bool
+	safeUDPFinalMasks       map[string]bool
+	allowedClientTransports map[string]bool
+	clientProxyProtocols    map[string]bool
+	envFields               map[string]bool
+}
+
 var (
-	safeTCPFinalMasks = map[string]bool{
-		"filter":        true,
-		"fragment":      true,
-		"header-custom": true,
-		"sudoku":        true,
-		"xmc":           true,
-	}
-	safeUDPFinalMasks = map[string]bool{
-		"filter":      true,
-		"mkcp-legacy": true,
-		"noise":       true,
-		"salamander":  true,
-		"sudoku":      true,
-		"udphop":      true,
-	}
-	allowedClientTransports = map[string]bool{
-		"":            true,
-		"raw":         true,
-		"tcp":         true,
-		"xhttp":       true,
-		"splithttp":   true,
-		"kcp":         true,
-		"mkcp":        true,
-		"grpc":        true,
-		"ws":          true,
-		"websocket":   true,
-		"httpupgrade": true,
-		"hysteria":    true,
-	}
-	clientProxyProtocols = map[string]bool{
-		"vless":       true,
-		"vmess":       true,
-		"trojan":      true,
-		"shadowsocks": true,
-		"socks":       true,
-		"http":        true,
-		"hysteria":    true,
-		"tuic":        true,
-		"shadowquic":  true,
-		"wireguard":   true,
-		"amneziawg":   true,
-	}
+	safeTCPFinalMasks       map[string]bool
+	safeUDPFinalMasks       map[string]bool
+	allowedClientTransports map[string]bool
+	clientProxyProtocols    map[string]bool
+	// envFields are the JSON fields (lowercase) whose Xray types (Address, PortList, PortRange) read
+	// a value written as env:NAME from the core's environment; DNS "servers" strings and "hosts"
+	// values are addresses too.
+	envFields map[string]bool
 )
+
+func init() {
+	lists, err := parseProviderPolicyLists(providerPolicyListsJSON)
+	if err != nil {
+		panic(fmt.Sprintf("invalid embedded provider_policy_lists.json: %v", err))
+	}
+	safeTCPFinalMasks = lists.safeTCPFinalMasks
+	safeUDPFinalMasks = lists.safeUDPFinalMasks
+	allowedClientTransports = lists.allowedClientTransports
+	clientProxyProtocols = lists.clientProxyProtocols
+	envFields = lists.envFields
+}
+
+func parseProviderPolicyLists(raw []byte) (parsedProviderPolicyLists, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var lists providerPolicyLists
+	if err := dec.Decode(&lists); err != nil {
+		return parsedProviderPolicyLists{}, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return parsedProviderPolicyLists{}, fmt.Errorf("unexpected trailing JSON token")
+	}
+	buildSet := func(name string, items []string) (map[string]bool, error) {
+		if len(items) == 0 {
+			return nil, fmt.Errorf("%s must not be empty", name)
+		}
+		set := make(map[string]bool, len(items))
+		for _, item := range items {
+			if set[item] {
+				return nil, fmt.Errorf("%s contains duplicate entry %q", name, item)
+			}
+			if item != strings.ToLower(item) {
+				return nil, fmt.Errorf("%s contains non-lowercase entry %q", name, item)
+			}
+			set[item] = true
+		}
+		return set, nil
+	}
+	var out parsedProviderPolicyLists
+	var err error
+	if out.safeTCPFinalMasks, err = buildSet("safeTcpFinalMasks", lists.SafeTCPFinalMasks); err != nil {
+		return parsedProviderPolicyLists{}, err
+	}
+	if out.safeUDPFinalMasks, err = buildSet("safeUdpFinalMasks", lists.SafeUDPFinalMasks); err != nil {
+		return parsedProviderPolicyLists{}, err
+	}
+	if out.allowedClientTransports, err = buildSet("allowedClientTransports", lists.AllowedClientTransports); err != nil {
+		return parsedProviderPolicyLists{}, err
+	}
+	if out.clientProxyProtocols, err = buildSet("clientProxyProtocols", lists.ClientProxyProtocols); err != nil {
+		return parsedProviderPolicyLists{}, err
+	}
+	if out.envFields, err = buildSet("envFields", lists.EnvFields); err != nil {
+		return parsedProviderPolicyLists{}, err
+	}
+	return out, nil
+}
 
 // externalGeodata reports a geodata reference outside the bundled geosite.dat/geoip.dat files.
 func externalGeodata(text string) bool {

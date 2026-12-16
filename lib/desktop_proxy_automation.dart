@@ -94,7 +94,9 @@ extension _ProxyAutomation on DesktopProxy {
       }
       final failures = (_refreshBackoff[key]?.failures ?? 0) + 1;
       _refreshBackoff[key] = (
-        until: now.add(Duration(seconds: DesktopCatalog.retryDelay(failures))),
+        until: now.add(
+          Duration(seconds: (kept ?? catalog).managedRetryDelay(failures)),
+        ),
         failures: failures,
       );
       _listener?.call('scheduled_refresh_failed');

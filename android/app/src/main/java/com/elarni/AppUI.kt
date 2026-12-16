@@ -947,37 +947,7 @@ fun updatedAgo(seconds: Double): String = when {
     val favoritesFirst = catalog.settings.optBoolean("favoritesFirst", true)
     // Clock ticks and test progress recompose Home often; its list changes only with these.
     val (sources, countries, rows, bySource, byCountry) = remember(catalog, sourceId, search, country, filter, if (sort == "latency") state.pings to clock else null) {
-    val sources = catalog.sources.filter { sourceId.isEmpty() || it.string("id") == sourceId }
-    val countries = sources.flatMap { it.objects("nodes") }.mapNotNull { locationByName[it.string("name")] }.distinct().sortedBy { it.name }
-                var rows = sources.sortedByDescending { it.optBoolean("pinned") }.flatMap { source -> source.objects("nodes").map { source to it } }
-                    .filter { (source, node) ->
-                        val location = locationByName[node.string("name")]
-                        val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
-                        val stream = outbound?.mapObject("streamSettings")
-                        val matches = listOf(source.string("name"), node.string("name"), location?.name.orEmpty(), outbound?.string("protocol").orEmpty(), if (outbound?.string("protocol") in listOf("tuic", "shadowquic")) "QUIC" else stream?.string("network").orEmpty(), stream?.string("security").orEmpty()).any { it.contains(search, true) }
-                        matches && (country.isEmpty() || country == (location?.code ?: "other")) && (filter != "favorites" || node.optBoolean("favorite"))
-                    }
-                rows = when (sort) {
-                    "alphabet" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { it.second.string("name").lowercase() })
-                    "latency" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { (_, node) -> state.pings[node.string("id")]?.takeIf { pingFresh(node, it, clock) && it.string("status") == "success" }?.optLong("latencyMs", Long.MAX_VALUE) ?: Long.MAX_VALUE })
-                    else -> rows
-                }.let { sorted ->
-                    // Stable, so the order chosen above holds among favorites and among the rest.
-                    if (favoritesFirst) sorted.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { !it.second.optBoolean("favorite") }) else sorted
-                }
-    fun countryGroups(entries: List<Pair<JSONObject, JSONObject>>, owner: String): List<CountryGroup> {
-        val grouped = entries.groupBy { locationByName[it.second.string("name")] }
-        return grouped.keys.sortedWith(compareBy<ServerLocation?> { it == null }.thenBy { it?.name.orEmpty() }).map { CountryGroup("$owner:${it?.code ?: "other"}", it, grouped.getValue(it)) }
-    }
-    // Home's "all" lists each subscription with its countries; "country" and a subscription's own
-    // list group by country alone; the favorites are one list without groups.
-    val nested = sourceId.isEmpty() && filter == "all"
-    HomeList(sources, countries, rows,
-        if (nested) sources.sortedByDescending { it.optBoolean("pinned") }.mapNotNull { source ->
-            // A provider whose feed holds only messages keeps its header, so the messages show.
-            rows.filter { it.first === source }.takeIf { it.isNotEmpty() || source.strings("notices").isNotEmpty() }?.let { SourceGroup(source, countryGroups(it, source.string("id"))) }
-        } else emptyList(),
-        if (nested || filter == "favorites") emptyList() else countryGroups(rows, sourceId))
+        buildHomeServerList(catalog.sources, locationByName, state.pings, clock, sourceId, search, country, filter, sort, favoritesFirst)
     }
     // A search shows what it found, also in a closed group.
     val open: (String) -> Boolean = { search.isNotBlank() || it !in closed }
@@ -1204,10 +1174,55 @@ fun updatedAgo(seconds: Double): String = when {
 
 // A country's servers, each with its subscription. `key` is what a closed group is remembered by:
 // `<subscription>:<code>` under a subscription, `:<code>` in Home's list by country.
-private data class CountryGroup(val key: String, val location: ServerLocation?, val entries: List<Pair<JSONObject, JSONObject>>)
-private data class SourceGroup(val source: JSONObject, val countries: List<CountryGroup>)
-private data class HomeList(val sources: List<JSONObject>, val countries: List<ServerLocation>, val rows: List<Pair<JSONObject, JSONObject>>,
+internal data class CountryGroup(val key: String, val location: ServerLocation?, val entries: List<Pair<JSONObject, JSONObject>>)
+internal data class SourceGroup(val source: JSONObject, val countries: List<CountryGroup>)
+internal data class HomeList(val sources: List<JSONObject>, val countries: List<ServerLocation>, val rows: List<Pair<JSONObject, JSONObject>>,
     val bySource: List<SourceGroup>, val byCountry: List<CountryGroup>)
+
+internal fun buildHomeServerList(
+    catalogSources: List<JSONObject>,
+    locationByName: Map<String, ServerLocation?>,
+    pings: Map<String, JSONObject>,
+    clock: Double,
+    sourceId: String = "",
+    search: String = "",
+    country: String = "",
+    filter: String = "all",
+    sort: String = "provider",
+    favoritesFirst: Boolean = true,
+): HomeList {
+    val sources = catalogSources.filter { sourceId.isEmpty() || it.string("id") == sourceId }
+    val countries = sources.flatMap { it.objects("nodes") }.mapNotNull { locationByName[it.string("name")] }.distinct().sortedBy { it.name }
+    var rows = sources.sortedByDescending { it.optBoolean("pinned") }.flatMap { source -> source.objects("nodes").map { source to it } }
+        .filter { (source, node) ->
+            val location = locationByName[node.string("name")]
+            val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
+            val stream = outbound?.mapObject("streamSettings")
+            val matches = listOf(source.string("name"), node.string("name"), location?.name.orEmpty(), outbound?.string("protocol").orEmpty(), if (outbound?.string("protocol") in listOf("tuic", "shadowquic")) "QUIC" else stream?.string("network").orEmpty(), stream?.string("security").orEmpty()).any { it.contains(search, true) }
+            matches && (country.isEmpty() || country == (location?.code ?: "other")) && (filter != "favorites" || node.optBoolean("favorite"))
+        }
+    rows = when (sort) {
+        "alphabet" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { it.second.string("name").lowercase() })
+        "latency" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { (_, node) -> pings[node.string("id")]?.takeIf { pingFresh(node, it, clock) && it.string("status") == "success" }?.optLong("latencyMs", Long.MAX_VALUE) ?: Long.MAX_VALUE })
+        else -> rows
+    }.let { sorted ->
+        // Stable, so the order chosen above holds among favorites and among the rest.
+        if (favoritesFirst) sorted.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { !it.second.optBoolean("favorite") }) else sorted
+    }
+    fun countryGroups(entries: List<Pair<JSONObject, JSONObject>>, owner: String): List<CountryGroup> {
+        val grouped = entries.groupBy { locationByName[it.second.string("name")] }
+        return grouped.keys.sortedWith(compareBy<ServerLocation?> { it == null }.thenBy { it?.name.orEmpty() }).map { CountryGroup("$owner:${it?.code ?: "other"}", it, grouped.getValue(it)) }
+    }
+    // Home's "all" lists each subscription with its countries; "country" and a subscription's own
+    // list group by country alone; the favorites are one list without groups.
+    val nested = sourceId.isEmpty() && filter == "all"
+    return HomeList(sources, countries, rows,
+        if (nested) sources.sortedByDescending { it.optBoolean("pinned") }.mapNotNull { source ->
+            // A provider whose feed holds only messages keeps its header, so the messages show.
+            rows.filter { it.first === source }.takeIf { it.isNotEmpty() || source.strings("notices").isNotEmpty() }?.let { SourceGroup(source, countryGroups(it, source.string("id"))) }
+        } else emptyList(),
+        if (nested || filter == "favorites") emptyList() else countryGroups(rows, sourceId))
+}
 
 // A provider's name is a label and the trace is evidence, so a disagreement is said.
 @Composable private fun ExitLine(node: JSONObject, exit: JSONObject, locations: ServerLocations) {
@@ -1612,10 +1627,21 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
         dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
 }
 
+/** Explanation shown in ShareServersSheet when some servers in [source] are omitted from [linkableIds]; null when none are omitted. */
+internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): Int? {
+    val omitted = source.objects("nodes").filter { it.string("id") !in linkableIds }
+    if (omitted.isEmpty()) return null
+    val sharingDisabled = source.mapObject("metadata").optBoolean("hideURL") || omitted.all { it.optBoolean("hideURL") }
+    return if (sharingDisabled) R.string.the_provider_disabled_sharing_for_this else R.string.profiles_with_several_outbounds_are_shared
+}
+
 // A local group has no subscription link, so it shares the links of the servers chosen here.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ShareServersSheet(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit) {
-    val nodes = source.objects("nodes").filter(catalog::linkable)
+    val allNodes = source.objects("nodes")
+    val linkable = remember(catalog, source) { catalog.linkableIds(allNodes) }
+    val nodes = allNodes.filter { it.string("id") in linkable }
+    val notice = shareServersNotice(source, linkable)
     var chosen by rememberSaveable(source.string("id")) { mutableStateOf(nodes.map { it.string("id") }) }
     val ids = nodes.map { it.string("id") }.filter { it in chosen }
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -1623,7 +1649,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(tr(R.string.share_servers), style = MaterialTheme.typography.headlineSmall)
                 // Only says why some servers are missing from the list.
-                if (nodes.size < source.objects("nodes").size) Text(tr(R.string.profiles_with_several_outbounds_are_shared).trim(),
+                if (notice != null) Text(tr(notice).trim(),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 nodes.forEach { node ->
                     val nodeId = node.string("id")
@@ -1648,7 +1674,9 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     if (node == null) { EmptyDetail(); return }
     val telegram = node.string("format") == "telegram"
     // A provider's server is hidden, so that its refresh keeps it out.
-    val remote = catalog.sourceFor(id).has("url")
+    val source = catalog.sourceFor(id)
+    val remote = source.has("url")
+    val canDelete = catalog.selected != id && source.objects("nodes").size > 1
     SettingsColumn {
         SettingsGroup {
             SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save),
@@ -1679,7 +1707,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
             if (refusal == null || refusal == "sharing_refresh_required") SettingsTile(tr(R.string.configuration), enabled = !state.busy) {
                 if (refusal == null) navigate("nodeConfig", id) else activity.repository.report(AppFailure(refusal))
             }
-            ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
+            if (canDelete) ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
                 if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2), false) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
                 else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete), true) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
             }

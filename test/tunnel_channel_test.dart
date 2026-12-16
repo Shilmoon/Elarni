@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -212,41 +213,57 @@ void main() {
   );
 
   test(
-    'connection links accept commands without accepting import data or URL options',
+    'connection link actions decode golden fixture replies and reject malformed replies',
     () {
-      for (final scheme in ['elarni', 'incy', 'happ']) {
-        expect(
-          ConnectionAction.fromLink('$scheme://open'),
-          ConnectionAction.connect,
-        );
-        expect(
-          ConnectionAction.fromLink('$scheme://close/'),
-          ConnectionAction.disconnect,
-        );
-        expect(
-          ConnectionAction.fromLink('$scheme://toggle'),
-          ConnectionAction.toggle,
-        );
-        expect(
-          ConnectionAction.fromLink('$scheme://status'),
-          ConnectionAction.status,
-        );
+      final fixture =
+          jsonDecode(
+                File(
+                  'native/elarni-domain/tests/fixtures/link_actions.json',
+                ).readAsStringSync(),
+              )
+              as Map<String, Object?>;
+      final cases = fixture['cases']! as List<Object?>;
+      expect(cases.length, greaterThanOrEqualTo(40));
+      final seenActions = <ConnectionAction>{};
+      var nonCommands = 0;
+      for (final raw in cases) {
+        final item = raw! as Map<String, Object?>;
+        final name = item['name']! as String;
+        expect(item['operation'], 'classifyLinkAction', reason: name);
+        final response = Map<String, Object?>.from(item['response']! as Map);
+        final decoded = ConnectionAction.decode(response);
+        if (response['kind'] == 'action') {
+          final expected = ConnectionAction.values.byName(
+            response['action']! as String,
+          );
+          expect(decoded, expected, reason: name);
+          seenActions.add(expected);
+        } else {
+          expect(response['kind'], 'nonCommand', reason: name);
+          expect(decoded, isNull, reason: name);
+          nonCommands++;
+        }
       }
-      expect(
-        ConnectionAction.fromLink('INCY://CONNECT'),
-        ConnectionAction.connect,
-      );
-      for (final link in [
-        'https://connect',
-        'incy://connect?data=secret',
-        'incy://connect#secret',
-        'incy://user@connect',
-        'incy://connect:443',
-        'incy://connect/profile',
-        'incy://import/https://example.com',
-        'incy://disconnect\n',
+      expect(seenActions, ConnectionAction.values.toSet());
+      expect(nonCommands, greaterThanOrEqualTo(15));
+
+      for (final malformed in <Map<String, Object?>>[
+        {},
+        {'schemaVersion': 2, 'kind': 'action', 'action': 'connect'},
+        {'schemaVersion': '1', 'kind': 'action', 'action': 'connect'},
+        {'schemaVersion': 1.0, 'kind': 'action', 'action': 'connect'},
+        {'schemaVersion': 1, 'kind': 'other', 'action': null},
+        {'schemaVersion': 1, 'kind': 'action', 'action': null},
+        {'schemaVersion': 1, 'kind': 'action', 'action': 'open'},
+        {'schemaVersion': 1, 'kind': 'action', 'action': 'close'},
+        {'schemaVersion': 1, 'kind': 'action', 'action': 'unknown'},
+        {'schemaVersion': 1, 'kind': 'nonCommand', 'action': 'connect'},
       ]) {
-        expect(ConnectionAction.fromLink(link), isNull, reason: link);
+        expect(
+          () => ConnectionAction.decode(malformed),
+          throwsFormatException,
+          reason: '$malformed',
+        );
       }
     },
   );

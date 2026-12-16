@@ -13,6 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -62,21 +63,57 @@ class RemoteControlTest {
     }
 
     @Test fun exportedViewLinksRequireExplicitClassification() {
-        for (link in listOf("elarni://connect", "elarni://open", "happ://connect/", "incy://open/")) {
-            assertEquals(link, ViewLinkAction.CONNECT, classifyViewLink(link, "disconnected"))
+        val fixtureFile = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
+            .map { File(it, "native/elarni-domain/tests/fixtures/link_actions.json") }.first { it.isFile }
+        val cases = JSONObject(fixtureFile.readText()).getJSONArray("cases")
+        assertTrue("expected golden link action cases", cases.length() >= 40)
+        val responses = mutableMapOf<String, JSONObject>()
+        for (i in 0 until cases.length()) {
+            val item = cases.getJSONObject(i)
+            assertEquals("classifyLinkAction", item.getString("operation"))
+            assertNull(responses.put(item.getJSONObject("payload").getString("link"), item.getJSONObject("response")))
         }
-        for (link in listOf("elarni://disconnect", "happ://close/", "incy://disconnect")) {
-            assertEquals(link, ViewLinkAction.DISCONNECT, classifyViewLink(link, "connected"))
+        val classify: (String) -> JSONObject = { responses.getValue(it) }
+        val seenActions = mutableSetOf<String>()
+        var nonCommands = 0
+        for (i in 0 until cases.length()) {
+            val item = cases.getJSONObject(i)
+            val name = item.getString("name")
+            val link = item.getJSONObject("payload").getString("link")
+            val response = item.getJSONObject("response")
+            when (response.getString("kind")) {
+                "action" -> when (val action = response.getString("action")) {
+                    "connect" -> { seenActions.add(action); assertEquals(name, ViewLinkAction.CONNECT, classifyViewLink(link, "disconnected", classify)) }
+                    "disconnect" -> { seenActions.add(action); assertEquals(name, ViewLinkAction.DISCONNECT, classifyViewLink(link, "connected", classify)) }
+                    "toggle" -> {
+                        seenActions.add(action)
+                        for (s in listOf("disconnected", "failed")) assertEquals("$name ($s)", ViewLinkAction.CONNECT, classifyViewLink(link, s, classify))
+                        for (s in listOf("connected", "connecting", "paused")) assertEquals("$name ($s)", ViewLinkAction.DISCONNECT, classifyViewLink(link, s, classify))
+                    }
+                    "status" -> { seenActions.add(action); assertEquals(name, ViewLinkAction.STATUS, classifyViewLink(link, "disconnected", classify)) }
+                    else -> fail("unexpected fixture action $action for $name")
+                }
+                "nonCommand" -> { nonCommands++; assertEquals(name, ViewLinkAction.IMPORT, classifyViewLink(link, "disconnected", classify)) }
+                else -> fail("unexpected fixture kind for $name")
+            }
         }
-        assertEquals(ViewLinkAction.CONNECT, classifyViewLink("elarni://toggle", "disconnected"))
-        assertEquals(ViewLinkAction.CONNECT, classifyViewLink("elarni://toggle", "failed"))
-        for (activeState in listOf("connected", "connecting", "paused")) {
-            assertEquals(activeState, ViewLinkAction.DISCONNECT, classifyViewLink("elarni://toggle", activeState))
+        assertEquals(setOf("connect", "disconnect", "toggle", "status"), seenActions)
+        assertTrue(nonCommands >= 15)
+        for (bad in listOf(
+            JSONObject(), obj("schemaVersion" to 2, "kind" to "action", "action" to "connect"),
+            obj("schemaVersion" to "1", "kind" to "action", "action" to "connect"),
+            obj("schemaVersion" to 1.0, "kind" to "action", "action" to "connect"),
+            obj("schemaVersion" to true, "kind" to "action", "action" to "connect"),
+            obj("schemaVersion" to 1, "kind" to "other", "action" to null),
+            obj("schemaVersion" to 1, "kind" to "action", "action" to null),
+            obj("schemaVersion" to 1, "kind" to "action", "action" to "open"),
+            obj("schemaVersion" to 1, "kind" to "action", "action" to "unknown"),
+            obj("schemaVersion" to 1, "kind" to "nonCommand", "action" to "connect"),
+        )) {
+            assertEquals("invalid_input", runCatching { decodeLinkAction(bad) }.exceptionOrNull()?.let { (it as? AppFailure)?.code })
+            assertEquals(ViewLinkAction.IMPORT, classifyViewLink("elarni://connect", "disconnected") { bad })
         }
-        assertEquals(ViewLinkAction.STATUS, classifyViewLink("elarni://status", "disconnected"))
-        for (link in listOf("elarni://connect?unexpected=1", "elarni://connect#frag", "vless://uuid@example.com:443", "elarni://routing/off")) {
-            assertEquals(link, ViewLinkAction.IMPORT, classifyViewLink(link, "disconnected"))
-        }
+        assertEquals(ViewLinkAction.IMPORT, classifyViewLink("elarni://connect", "disconnected") { throw AppFailure("invalid_input") })
     }
 
     @Test fun connectPreflightValidatesStorageAndSelectionBeforeVpnPrepare() {

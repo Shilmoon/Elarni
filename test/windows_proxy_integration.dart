@@ -5899,6 +5899,17 @@ if tunnel: note('closed')
       await checkSocks(settings.socksPort, target.port);
       await backend.handleLinks(['incy://close']);
       await expectClosed(settings.socksPort);
+      await backend.handleLinks(['Elarni://Open/']);
+      await checkSocks(settings.socksPort, target.port);
+      await backend.handleLinks(['happ://close/']);
+      await expectClosed(settings.socksPort);
+      linkAnswer = false;
+      await backend.handleLinks([
+        'elarni://connect?x=1',
+        'elarni://connect#frag',
+        'elarni://connect:443',
+      ]);
+      await expectClosed(settings.socksPort);
       expect(
         (await backend.control.subscriptions())
             .subscriptions
@@ -5917,6 +5928,11 @@ if tunnel: note('closed')
         'disconnect',
         'connect',
         'disconnect',
+        'connect',
+        'disconnect',
+        'importClient',
+        'importClient',
+        'importClient',
       ]);
     },
   );

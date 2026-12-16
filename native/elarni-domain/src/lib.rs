@@ -6,6 +6,7 @@ mod direct_sources;
 pub mod dns_names;
 pub mod ffi;
 pub mod geodata;
+pub mod link_action;
 pub mod model;
 pub mod parser;
 mod per_app;
@@ -79,3 +80,6 @@ mod per_app_tests;
 
 #[cfg(test)]
 mod settings_tests;
+
+#[cfg(test)]
+mod link_action_tests;

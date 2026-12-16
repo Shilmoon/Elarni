@@ -566,21 +566,29 @@ extension _ProxyCommands on DesktopProxy {
                 ).any((node) => node['id'] == id),
                 orElse: () => throw desktopError('not_found'),
               );
-        if (catalogMap(source['metadata'] ?? {})['hideURL'] == true)
-          throw desktopError('sharing_disabled');
-        if (source['url'] != null &&
-            catalogMap(source['metadata'] ?? {})['hideURL'] == null)
-          throw desktopError('sharing_refresh_required');
+        final sourceSummary = DesktopCatalog.sharingSourceSummary(source);
         String text;
         if (subscription) {
-          if (source['url'] == null) throw desktopError('invalid_profile');
+          final eligibility = _catalog!.sharingEligibility({
+            'action': 'shareSubscription',
+            'source': sourceSummary,
+          });
+          if (eligibility['allowed'] != true) {
+            throw desktopError(eligibility['reason']! as String);
+          }
           text = (source['shareLink'] ?? source['url'])! as String;
         } else {
           final node = _catalog!.node(id);
-          if (node['hideURL'] == true) throw desktopError('sharing_disabled');
+          final eligibility = _catalog!.sharingEligibility({
+            'action': method == 'nodeConfig' ? 'nodeConfig' : 'shareNode',
+            'source': sourceSummary,
+            'node': DesktopCatalog.sharingNodeSummary(node),
+            if (method == 'nodeConfig') 'formatFirst': false,
+          });
+          if (eligibility['allowed'] != true) {
+            throw desktopError(eligibility['reason']! as String);
+          }
           if (method == 'nodeConfig') {
-            if (node['format'] != 'xrayProfile')
-              throw desktopError('unsupported_profile');
             return {'config': node['config']};
           }
           if (node['format'] == 'telegram') {
@@ -603,17 +611,37 @@ extension _ProxyCommands on DesktopProxy {
         if (ids is! List || ids.any((id) => id is! String))
           throw desktopError('invalid_request');
         final source = _catalog!.source(args['subscriptionId']! as String);
-        if (source['url'] != null) throw desktopError('invalid_profile');
-        if (catalogMap(source['metadata'] ?? {})['hideURL'] == true)
-          throw desktopError('sharing_disabled');
         final nodes = [
           for (final node in catalogList(source['nodes']))
             if (ids.contains(node['id'])) node,
         ];
-        if (nodes.isEmpty) throw desktopError('invalid_profile');
+        final eligibility = _catalog!.sharingEligibility({
+          'action': 'shareLinks',
+          'source': DesktopCatalog.sharingSourceSummary(source),
+          'nodes': [
+            for (final node in nodes) DesktopCatalog.sharingNodeSummary(node),
+          ],
+          'checkLinkable': true,
+        });
+        final refusedNodeId = eligibility['nodeId'] as String?;
+        final refusedReason = eligibility['reason'] as String?;
+        if (eligibility['allowed'] != true && refusedNodeId == null) {
+          throw desktopError(refusedReason!);
+        }
         final links = <String>[];
         for (final node in nodes) {
-          if (node['hideURL'] == true) throw desktopError('sharing_disabled');
+          if (refusedNodeId != null && node['id'] == refusedNodeId) {
+            if (refusedReason == 'no_share_link') {
+              final name = eligibility['nodeName'] as String? ?? '';
+              // The window words this in its language, with the name it is given.
+              throw PlatformException(
+                code: 'no_share_link',
+                message: '$name has no share link. Share it from its own page.',
+                details: name,
+              );
+            }
+            throw desktopError(refusedReason!);
+          }
           if (node['format'] == 'telegram') {
             links.add(catalogMap(node['config'])['url']! as String);
             continue;
@@ -625,11 +653,9 @@ extension _ProxyCommands on DesktopProxy {
             message: '$name has no share link. Share it from its own page.',
             details: name,
           );
-          // A profile with several outbounds has no link.
           final outbounds = catalogList(
             catalogMap(node['config'])['outbounds'],
           );
-          if (outbounds.length != 1) throw none;
           final CatalogMap converted;
           try {
             converted = await _native('convertXrayJsonToShareLinks', {
@@ -786,11 +812,25 @@ extension _ProxyCommands on DesktopProxy {
         var format = args['format'] as String?;
         var explicit = explicitImport;
         if (args['challenge'] != null) {
-          final challenge = _challenges.remove(args['challenge']);
-          if (challenge == null ||
-              challenge.id != id ||
-              DateTime.now().isAfter(challenge.expires) ||
-              format != null && format != challenge.format)
+          final token = args['challenge'];
+          final challenge = _challenges[token];
+          final verdict = candidate.domain('approvalEligibility', {
+            'hasEntry': challenge != null,
+            'tokenMatches': true,
+            'subjectMatches': challenge != null && challenge.id == id,
+            'formatMatches':
+                format == null ||
+                (challenge != null && format == challenge.format),
+            'revisionMatches': true,
+            'now': _refreshClock().microsecondsSinceEpoch / 1000000,
+            'expiresAt': challenge == null
+                ? null
+                : challenge.expires.microsecondsSinceEpoch / 1000000,
+            'strictExpiry': false,
+            'clearOnMismatch': true,
+          });
+          if (verdict['consume'] == true) _challenges.remove(token);
+          if (verdict['allowed'] != true || challenge == null)
             throw desktopError('invalid_challenge');
           approval = challenge.chain;
           format = challenge.format;
@@ -799,6 +839,7 @@ extension _ProxyCommands on DesktopProxy {
           explicit = explicit || challenge.explicitImport;
         }
         final beforeRefresh = copyCatalog(candidate.data);
+        final startGeneration = _generation;
         selectedBeforeRefresh = candidate.selected;
         try {
           final fetched = await candidate.fetchFeed(
@@ -806,12 +847,22 @@ extension _ProxyCommands on DesktopProxy {
             approval: approval,
             format: format,
           );
+          if (_disposed || _generation != startGeneration) {
+            final guard = candidate.planRefreshOutcome(
+              'cancelled',
+              expectedRevision: startGeneration,
+              currentRevision: _generation,
+            );
+            if (guard['apply'] != true) throw desktopError('cancelled');
+          }
           warning = fetched['warning'] as CatalogMap?;
           if (warning == null) {
             var ended = candidate.applyFeed(
               id,
               fetched,
               explicitImport: explicit,
+              expectedRevision: startGeneration,
+              currentRevision: _generation,
             );
             // Servers the compiler refuses fail this refresh, which records
             // it, rather than the publication, which would record nothing.
@@ -871,6 +922,8 @@ extension _ProxyCommands on DesktopProxy {
                     if (refused.contains(node['id'])) node['feedIndex']! as int,
                 },
                 explicitImport: explicit,
+                expectedRevision: startGeneration,
+                currentRevision: _generation,
               );
               await _semantics(candidate);
             }
@@ -896,21 +949,31 @@ extension _ProxyCommands on DesktopProxy {
           candidate.data
             ..clear()
             ..addAll(beforeRefresh);
+          if (error.code == 'cancelled' ||
+              _disposed ||
+              _generation != startGeneration) {
+            final guard = candidate.planRefreshOutcome(
+              'cancelled',
+              expectedRevision: startGeneration,
+              currentRevision: _generation,
+            );
+            if (guard['apply'] != true) throw desktopError('cancelled');
+          }
           candidate.refreshFailed(id, error.code, manual: !automatic);
           refreshError = error;
         }
         final pending = warning;
         if (pending != null) {
+          final issuedAt = _refreshClock();
           _challenges.removeWhere(
-            (_, value) =>
-                value.id == id || DateTime.now().isAfter(value.expires),
+            (_, value) => value.id == id || issuedAt.isAfter(value.expires),
           );
           final token = desktopID();
           _challenges[token] = (
             id: id,
             format: pending['format']! as String,
             chain: List<String>.from(pending['chain']! as List),
-            expires: DateTime.now().add(const Duration(minutes: 5)),
+            expires: issuedAt.add(const Duration(minutes: 5)),
             explicitImport: explicit,
           );
           warning = {
@@ -1051,8 +1114,9 @@ extension _ProxyCommands on DesktopProxy {
           candidate.deleteNode(args['nodeId']! as String);
         case 'deleteNodes':
           // One save for a whole selection; any refusal keeps every server.
-          for (final id in args['nodeIds']! as List)
-            candidate.deleteNode(id as String);
+          candidate.deleteNodes([
+            for (final id in args['nodeIds']! as List) id as String,
+          ]);
         case 'showNode':
           candidate.showNode(args['nodeId']! as String);
         case 'updateNodeConfig':
@@ -1069,46 +1133,43 @@ extension _ProxyCommands on DesktopProxy {
         case 'updateSubscriptionFetchOptions':
           final source = candidate.source(args['id']! as String);
           final options = catalogMap(args['options']);
-          final hosts = List<String>.from(
-            options['fallbackHosts'] as List? ?? [],
-          );
-          if (source['url'] == null ||
-              options.keys.any(
-                (key) => !{
-                  'fallbackHosts',
-                  'userAgent',
-                  'connectAddress',
-                  'httpHost',
-                  'fragmentLength',
-                  'fragmentInterval',
-                  'refreshHours',
-                }.contains(key),
-              ) ||
-              // Snapshots read the stored options as text.
-              options.entries.any(
-                (entry) =>
-                    entry.key != 'fallbackHosts' && entry.value is! String,
-              ) ||
-              hosts.length > 8 ||
-              hosts.any((host) => !SubscriptionGroup.validFallbackHost(host)) ||
-              options['refreshHours'] != null &&
-                  !RegExp(
-                    r'^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$',
-                  ).hasMatch(options['refreshHours']! as String)) {
+          if (source['url'] == null) throw desktopError('invalid_settings');
+          final CatalogMap validated;
+          try {
+            validated = candidate.domain('subscriptionFetchOptions', {
+              'options': options,
+              'requireFallbackHosts': false,
+              'deduplicateFallbackHosts': true,
+            });
+          } on PlatformException catch (error) {
+            if (error.code == 'native_unavailable') rethrow;
             throw desktopError('invalid_settings');
           }
+          if (validated['schemaVersion'] != 1 ||
+              validated['ok'] != true ||
+              validated['fallbackHosts'] is! List ||
+              validated['fetchOptions'] is! Map ||
+              validated['transportValidation'] is! Map) {
+            throw desktopError('invalid_settings');
+          }
+          final hosts = [
+            for (final host in validated['fallbackHosts']! as List)
+              host is String ? host : throw desktopError('invalid_settings'),
+          ];
+          final fetchOptions = {
+            for (final entry in catalogMap(validated['fetchOptions']).entries)
+              entry.key: entry.value is String
+                  ? entry.value! as String
+                  : throw desktopError('invalid_settings'),
+          };
           await _native('validateSubscriptionFetchOptions', {
             'url': source['url'],
-            for (final entry in options.entries)
-              if (entry.key != 'refreshHours') entry.key: entry.value,
+            ...catalogMap(validated['transportValidation']),
           });
           candidate.putSource({
             ...source,
-            'fallbackHosts': hosts.toSet().toList(),
-            'fetchOptions': {
-              for (final entry in options.entries)
-                if (entry.key != 'fallbackHosts') entry.key: entry.value,
-            },
+            'fallbackHosts': hosts,
+            'fetchOptions': fetchOptions,
           });
         case 'resetSubscriptionDeviceID':
           final source = candidate.source(args['id']! as String);
@@ -1142,17 +1203,14 @@ extension _ProxyCommands on DesktopProxy {
           });
         case 'deleteSubscription':
           final source = candidate.source(args['id']! as String);
-          final id = source['id'];
-          candidate.routePerAppTargetsInstead([
-            for (final node in catalogList(source['nodes']))
-              node['id']! as String,
-            for (final node in catalogList(source['hiddenNodes']))
-              node['id']! as String,
-          ]);
+          final id = source['id']! as String;
+          candidate.reconcileSelection(
+            removedSourceId: id,
+            rewritePerAppTargets: true,
+          );
           candidate.data['subscriptions'] = candidate.sources
               .where((item) => item['id'] != id)
               .toList();
-          candidate.data['assignments'] = candidate.assignments..remove(id);
           candidate.data['profiles'] = candidate.routes
               .where((item) => item['providerSubscriptionId'] != id)
               .toList();
@@ -1161,7 +1219,6 @@ extension _ProxyCommands on DesktopProxy {
               .toSet();
           candidate.data['assignments'] = candidate.assignments
             ..removeWhere((_, value) => !validRoutes.contains(value));
-          candidate.reconcileSelection();
           // Recovery starts from the selected server, so it turns off with it.
           if (candidate.selected == null &&
               _automationConfig['enabled'] == true)

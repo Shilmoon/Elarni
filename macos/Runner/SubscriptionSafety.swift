@@ -49,16 +49,21 @@ final class SubscriptionApprovalChallengeVault {
   private let lifetime: TimeInterval
   private let now: () -> Date
   private let randomBytes: (Int) throws -> Data
+  private let eligibility: ([String: Any]) throws -> [String: Any]
   private var entries: [String: Entry] = [:]
 
   init(
     lifetime: TimeInterval = 5 * 60,
     now: @escaping () -> Date = Date.init,
-    randomBytes: @escaping (Int) throws -> Data = SubscriptionApprovalChallengeVault.secureRandom
+    randomBytes: @escaping (Int) throws -> Data = SubscriptionApprovalChallengeVault.secureRandom,
+    eligibility: @escaping ([String: Any]) throws -> [String: Any] = {
+      try RoutingDomainDecoder.request("approvalEligibility", payload: $0)
+    }
   ) {
     self.lifetime = lifetime
     self.now = now
     self.randomBytes = randomBytes
+    self.eligibility = eligibility
   }
 
   func issue(
@@ -96,15 +101,31 @@ final class SubscriptionApprovalChallengeVault {
 
   /// The approved chain and whether the interrupted fetch was the user's import, which its approval carries on.
   func consume(_ token: String, subscriptionID: String) throws -> (chain: [String], explicitImport: Bool) {
-    guard let entry = entries[token] else { throw SubscriptionSafetyError.invalidChallenge }
-    guard entry.subscriptionID == subscriptionID else {
+    let entry = entries[token]
+    var payload: [String: Any] = [
+      "hasEntry": entry != nil,
+      "tokenMatches": true,
+      "subjectMatches": entry?.subscriptionID == subscriptionID,
+      "formatMatches": true,
+      "revisionMatches": true,
+      "now": now().timeIntervalSince1970,
+      "strictExpiry": true,
+      "clearOnMismatch": false,
+    ]
+    if let entry {
+      payload["expiresAt"] = entry.expiry.timeIntervalSince1970
+    }
+    guard let verdict = try? eligibility(payload),
+          let allowed = verdict["allowed"] as? Bool,
+          let consume = verdict["consume"] as? Bool else {
       throw SubscriptionSafetyError.invalidChallenge
     }
-    guard entry.expiry > now() else {
+    if consume {
       entries.removeValue(forKey: token)
+    }
+    guard allowed, let entry else {
       throw SubscriptionSafetyError.invalidChallenge
     }
-    entries.removeValue(forKey: token)
     return (entry.candidateChain, entry.explicitImport)
   }
 

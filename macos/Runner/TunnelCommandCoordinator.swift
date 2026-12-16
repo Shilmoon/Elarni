@@ -2,21 +2,6 @@ import Foundation
 import NetworkExtension
 
 final class TunnelCommandCoordinator {
-  static func connectionAction(from value: String) -> String? {
-    guard value == value.trimmingCharacters(in: .whitespacesAndNewlines),
-          let url = URLComponents(string: value),
-          ["elarni", "incy", "happ"].contains(url.scheme?.lowercased() ?? ""),
-          url.user == nil, url.password == nil, url.port == nil,
-          url.query == nil, url.fragment == nil, ["", "/"].contains(url.path) else { return nil }
-    switch url.host?.lowercased() {
-    case "connect", "open": return "connect"
-    case "disconnect", "close": return "disconnect"
-    case "toggle": return "toggle"
-    case "status": return "status"
-    default: return nil
-    }
-  }
-
   enum Intent: String, Codable { case connected, disconnected }
   enum Failure: Error { case unreadableIntent }
   enum ReconnectFailure: Error { case restored, restoreFailed }

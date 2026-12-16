@@ -3,6 +3,8 @@ package share
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -179,5 +181,142 @@ func TestCatalogBackupKeepsRenamesFavoritesAndHiddenServers(t *testing.T) {
 		if _, err := ValidateCatalogBackup(invalid); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestSubscriptionFetchOptionsFixtureParity(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "subscription_fetch_options.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", path, err)
+	}
+	var fixture struct {
+		RefreshHoursCases []struct {
+			Value string `json:"value"`
+			Valid bool   `json:"valid"`
+		} `json:"refreshHoursCases"`
+		FallbackHostCases []struct {
+			Host  string `json:"host"`
+			Valid bool   `json:"valid"`
+		} `json:"fallbackHostCases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("decode fixture: %v", err)
+	}
+	if len(fixture.RefreshHoursCases) == 0 || len(fixture.FallbackHostCases) == 0 {
+		t.Fatal("fixture cases unexpectedly empty")
+	}
+	backupWith := func(options map[string]string, hosts []string) error {
+		data, err := json.Marshal(CatalogBackup{
+			Version: 1,
+			Subscriptions: []BackupSubscription{{
+				ID:            "source",
+				Name:          "Fixture",
+				URL:           "https://provider.invalid/feed",
+				FallbackHosts: hosts,
+				FetchOptions:  options,
+				Nodes:         []BackupNode{},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ValidateCatalogBackup(data)
+		return err
+	}
+	if err := backupWith(map[string]string{}, nil); err != nil {
+		t.Fatalf("missing refreshHours override rejected: %v", err)
+	}
+	for _, tc := range fixture.RefreshHoursCases {
+		if got := validRefreshHours.MatchString(tc.Value); got != tc.Valid {
+			t.Errorf("validRefreshHours(%q) = %v, want %v", tc.Value, got, tc.Valid)
+		}
+		err := backupWith(map[string]string{"refreshHours": tc.Value}, nil)
+		if (err == nil) != tc.Valid {
+			t.Errorf("ValidateCatalogBackup refreshHours=%q: err=%v, want valid=%v", tc.Value, err, tc.Valid)
+		}
+	}
+	for _, tc := range fixture.FallbackHostCases {
+		err := (SubscriptionFetchRequest{
+			URL:           "https://provider.invalid/feed",
+			FallbackHosts: []string{tc.Host},
+		}).ValidateOptions()
+		if (err == nil) != tc.Valid {
+			t.Errorf("ValidateOptions fallbackHost=%q: err=%v, want valid=%v", tc.Host, err, tc.Valid)
+		}
+	}
+	eight := make([]string, 8)
+	for i := range eight {
+		eight[i] = fmt.Sprintf("mirror%d.example", i+1)
+	}
+	if err := (SubscriptionFetchRequest{URL: "https://provider.invalid/feed", FallbackHosts: eight}).ValidateOptions(); err != nil {
+		t.Fatalf("8 valid fallback hosts rejected: %v", err)
+	}
+	nine := append(append([]string{}, eight...), "mirror9.example")
+	if err := (SubscriptionFetchRequest{URL: "https://provider.invalid/feed", FallbackHosts: nine}).ValidateOptions(); err == nil {
+		t.Fatal("9 fallback hosts accepted")
+	}
+}
+
+// Backups written by Desktop Dart, Android Kotlin, and Apple Swift (with hidden nodes,
+// renamed servers, favorites, providerProfile, manualRouting, groupOverrides, and host-specific
+// null/empty optional fields) must all validate, seal, open, and round-trip identically.
+func TestCatalogBackupCrossWriterRoundTripAndInvalidPassword(t *testing.T) {
+	const password = "cross-writer-backup-password"
+	const xrayConfig = `{"outbounds":[{"tag":"one","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}},{"tag":"two","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1082}]}},{"tag":"PROXY","protocol":"blackhole"}],"elarniGroups":[{"name":"PROXY","type":"select","options":["one","two"],"selected":"one"}],"routing":{"rules":[{"type":"field","network":"tcp,udp","outboundTag":"PROXY"}]}}`
+	const tgConfig = `{"url":"tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"}`
+	const routeProfile = `{"Name":"Shared Rules","GlobalProxy":true,"BlockSites":["example.invalid"],"RemoteDNSType":"DoU","DomesticDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSIP":"1.1.1.1"}`
+
+	writers := map[string]string{
+		// Desktop Dart emits hiddenNodes: [] on local groups and omits null optional fields.
+		"desktop": `{"version":1,"selectedNodeId":"desk-n1","subscriptions":[` +
+			`{"id":"desk-local","name":"My servers","manualRouting":true,"nodes":[{"id":"desk-n1","name":"Custom NL","providerName":"NL-1","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":"ipv6","favorite":true},{"id":"desk-tg","name":"TG","format":"telegram","config":` + tgConfig + `}],"hiddenNodes":[{"id":"desk-h1","name":"Hidden NL","format":"xrayProfile","config":` + xrayConfig + `}]}],` +
+			`"routes":[{"id":"desk-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"desk-local","enabled":true,"edited":true}],` +
+			`"assignments":{"desk-local":"desk-r1"}}`,
+		// Android Kotlin emits selectedNodeId: null when unset and omits empty hiddenNodes.
+		"android": `{"version":1,"selectedNodeId":null,"subscriptions":[` +
+			`{"id":"and-remote","name":"Provider","url":"https://provider.invalid/sub","shareLink":"https://provider.invalid/sub","fallbackHosts":["fallback.invalid"],"fetchOptions":{"userAgent":"Elarni/1.0","refreshHours":"12"},"manualRouting":true,"nodes":[{"id":"and-n1","name":"Renamed","providerName":"Orig","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":"ipv4","favorite":true}],"hiddenNodes":[{"id":"and-h1","name":"Hidden","format":"xrayProfile","config":` + xrayConfig + `}]}],` +
+			`"routes":[{"id":"and-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"and-remote","enabled":true,"edited":false},{"id":"and-r2","profile":` + routeProfile + `,"enabled":false,"edited":true}],` +
+			`"assignments":{"and-remote":"and-r1"}}`,
+		// Apple Swift emits ipPreference: null and empty groupOverrides: {} / fallbackHosts: [] / fetchOptions: {}.
+		"apple": `{"version":1,"selectedNodeId":"app-n1","subscriptions":[` +
+			`{"id":"app-sub","name":"Apple Sub","url":"https://provider.invalid/feed","fallbackHosts":[],"fetchOptions":{},"manualRouting":true,"nodes":[{"id":"app-n1","name":"My Apple Node","providerName":"NL-Apple","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":null,"favorite":true},{"id":"app-tg","name":"TG","format":"telegram","config":` + tgConfig + `,"groupOverrides":{},"ipPreference":null}],"hiddenNodes":[{"id":"app-h1","name":"Hidden Apple","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{},"ipPreference":null}]}],` +
+			`"routes":[{"id":"app-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"app-sub","enabled":true,"edited":true}],` +
+			`"assignments":{"app-sub":"app-r1"}}`,
+	}
+
+	for writer, doc := range writers {
+		t.Run(writer, func(t *testing.T) {
+			sealed, err := SealCatalogBackup(json.RawMessage(doc), password)
+			if err != nil {
+				t.Fatalf("%s seal failed: %v", writer, err)
+			}
+			if strings.Contains(sealed, "provider.invalid") || strings.Contains(sealed, "Shared Rules") {
+				t.Fatalf("%s backup leaked plaintext", writer)
+			}
+			if _, err := OpenCatalogBackup(sealed, "wrong-cross-writer-password"); err == nil || err.Error() != "invalid_backup" {
+				t.Fatalf("%s wrong password expected invalid_backup, got %v", writer, err)
+			}
+			if _, err := OpenCatalogBackup(sealed, "short"); err == nil || err.Error() != "invalid_backup_password" {
+				t.Fatalf("%s short password expected invalid_backup_password, got %v", writer, err)
+			}
+			opened, err := OpenCatalogBackup(sealed, password)
+			if err != nil {
+				t.Fatalf("%s open failed: %v", writer, err)
+			}
+			validated, err := ValidateCatalogBackup(opened)
+			if err != nil {
+				t.Fatalf("%s validate after open failed: %v", writer, err)
+			}
+			if len(validated.Subscriptions) != 1 || !validated.Subscriptions[0].ManualRouting ||
+				len(validated.Subscriptions[0].HiddenNodes) != 1 ||
+				validated.Subscriptions[0].Nodes[0].ProviderName == "" ||
+				!validated.Subscriptions[0].Nodes[0].Favorite ||
+				validated.Subscriptions[0].Nodes[0].GroupOverrides["PROXY"] != "two" ||
+				len(validated.Routes) < 1 || validated.Routes[0].ProviderProfile == nil ||
+				len(validated.Assignments) != 1 {
+				t.Fatalf("%s round-trip lost fields: %+v", writer, validated)
+			}
+		})
 	}
 }

@@ -1,15 +1,34 @@
 //! The shared subscription cases (stage 0 of the subscription move), run through the FFI the
 //! apps call, and the rules they do not cover.
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::ffi::{
     ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
     elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
 };
-use crate::subscription::{RefreshHours, refresh_hours};
+use crate::subscription::{
+    AppleFailureKind, AppleScheduleState, AppleStepAction, ApprovalEligibilityRequest,
+    ManagedScheduleRequest, RefreshHours, SubscriptionError, approval_eligibility,
+    managed_refresh_schedule, refresh_hours, valid_fallback_host, valid_refresh_hours,
+};
 
 const SCHEDULE: &str = include_str!("../tests/fixtures/subscription_schedule.json");
 const MERGE: &str = include_str!("../tests/fixtures/subscription_merge.json");
+const FETCH_OPTIONS_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/subscription_fetch_options.json"
+);
+const FETCH_OPTIONS_ABOUT: &str = "Golden cases for subscriptionFetchOptions, refreshHours, and \
+    fallbackHosts. Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain \
+    subscription_fetch_options_fixture.";
+const MANAGED_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/managed_refresh_schedule.json"
+);
+const MANAGED_FIXTURE_ABOUT: &str = "Golden cases for managedRefreshSchedule (v1). Regenerate \
+with ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture.";
 
 fn call(operation: &str, payload: Value) -> (ElarniStatus, Value) {
     let request =
@@ -612,4 +631,2814 @@ fn a_reserve_member_that_cannot_join_failover_refuses_the_policy() {
         assert_eq!(reply["selection"]["action"], "keep", "{reply}");
         assert_eq!(reply["nodes"].as_array().unwrap().len(), 5, "{reply}");
     }
+}
+
+fn format_fetch_options_fixture(
+    about: &str,
+    refresh_hours_cases: &[Value],
+    fallback_host_cases: &[Value],
+    cases: &[Value],
+) -> String {
+    let mut out = String::from("{\n");
+    out.push_str(&format!(
+        " \"about\": {},\n",
+        serde_json::to_string(about).unwrap()
+    ));
+    for (index, (label, items)) in [
+        ("refreshHoursCases", refresh_hours_cases),
+        ("fallbackHostCases", fallback_host_cases),
+        ("cases", cases),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        out.push_str(&format!(" \"{label}\": [\n"));
+        for (i, item) in items.iter().enumerate() {
+            out.push_str("  ");
+            out.push_str(&serde_json::to_string(item).unwrap());
+            if i + 1 < items.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str(if index < 2 { " ],\n" } else { " ]\n" });
+    }
+    out.push_str("}\n");
+    out
+}
+
+#[test]
+fn subscription_fetch_options_fixture() {
+    let max_host = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    );
+    let over_max_host = format!("{max_host}e");
+    assert_eq!(max_host.len(), 253);
+    assert_eq!(over_max_host.len(), 254);
+
+    let refresh_hours_cases: Vec<Value> = [
+        ("1", true),
+        ("2", true),
+        ("9", true),
+        ("10", true),
+        ("99", true),
+        ("100", true),
+        ("159", true),
+        ("160", true),
+        ("168", true),
+        ("", false),
+        ("0", false),
+        ("00", false),
+        ("01", false),
+        ("09", false),
+        ("012", false),
+        ("169", false),
+        ("999", false),
+        ("-1", false),
+        ("+1", false),
+        ("1.5", false),
+        ("2h", false),
+        (" 2", false),
+        ("2 ", false),
+        ("soon", false),
+    ]
+    .into_iter()
+    .map(|(value, expected)| {
+        assert_eq!(
+            valid_refresh_hours(value),
+            expected,
+            "refreshHours {value:?}"
+        );
+        json!({"value": value, "valid": expected})
+    })
+    .collect();
+
+    let fallback_host_cases: Vec<Value> = [
+        ("mirror.example", true),
+        ("Mirror.Example", true),
+        ("sub-1.mirror.example", true),
+        ("localhost", true),
+        ("127.0.0.1", true),
+        ("192.0.2.1", true),
+        ("[::1]", true),
+        ("[2001:db8::1]", true),
+        ("[2001:DB8::1]", true),
+        ("[::ffff:192.0.2.1]", true),
+        ("127.0.0.1.", true),
+        ("a..b", true),
+        ("-bad.example", true),
+        (max_host.as_str(), true),
+        ("", false),
+        (" ", false),
+        (" mirror.example", false),
+        ("mirror.example ", false),
+        ("mirror.example:443", false),
+        ("mirror.example:8443", false),
+        ("[::1]:443", false),
+        ("[::1]:8443", false),
+        ("::1", false),
+        ("2001:db8::1", false),
+        ("[]", false),
+        ("[not-ip]", false),
+        ("[::1", false),
+        ("::1]", false),
+        ("[::1][::2]", false),
+        ("https://mirror.example", false),
+        ("mirror.example/feed", false),
+        ("mirror.example?a=1", false),
+        ("mirror.example#frag", false),
+        ("user@mirror.example", false),
+        ("foo_bar.example", false),
+        ("m\u{00fc}nchen.example", false),
+        ("foo:bar", false),
+        (":443", false),
+        (over_max_host.as_str(), false),
+    ]
+    .into_iter()
+    .map(|(host, expected)| {
+        assert_eq!(valid_fallback_host(host), expected, "fallbackHost {host:?}");
+        json!({"host": host, "valid": expected})
+    })
+    .collect();
+
+    let eight_hosts: Vec<String> = (1..=8).map(|i| format!("mirror{i}.example")).collect();
+    let nine_hosts: Vec<String> = (1..=9).map(|i| format!("mirror{i}.example")).collect();
+    let nine_with_dupes = [
+        "a.example",
+        "b.example",
+        "a.example",
+        "c.example",
+        "d.example",
+        "e.example",
+        "f.example",
+        "g.example",
+        "a.example",
+    ];
+    let desktop = |options: Value| json!({"options": options, "requireFallbackHosts": false, "deduplicateFallbackHosts": true});
+    let apple = |options: Value| json!({"options": options, "requireFallbackHosts": true, "deduplicateFallbackHosts": false});
+    let android = |options: Value, hosts: Value| json!({"options": options, "fallbackHosts": hosts, "requireFallbackHosts": false, "deduplicateFallbackHosts": false});
+
+    let raw_cases: Vec<(&str, Value)> = vec![
+        (
+            "desktop: missing override and omitted fallbackHosts",
+            desktop(json!({})),
+        ),
+        (
+            "desktop: explicit null fallbackHosts defaults to empty",
+            desktop(json!({"fallbackHosts": null})),
+        ),
+        (
+            "desktop: all fields with refreshHours 1 and dedup order preserved",
+            desktop(json!({
+                "fallbackHosts": ["b.example", "127.0.0.1", "b.example", "[::1]", "127.0.0.1"],
+                "userAgent": "ElarniTest/1.0",
+                "connectAddress": "192.0.2.10",
+                "httpHost": "cdn.example",
+                "fragmentLength": "10-20",
+                "fragmentInterval": "5-10",
+                "refreshHours": "1"
+            })),
+        ),
+        (
+            "desktop: refreshHours upper bound 168",
+            desktop(json!({"fallbackHosts": [], "refreshHours": "168"})),
+        ),
+        (
+            "desktop: 8 valid hosts accepted",
+            desktop(json!({"fallbackHosts": eight_hosts})),
+        ),
+        (
+            "desktop: 9 hosts rejected before deduplication",
+            desktop(json!({"fallbackHosts": nine_with_dupes})),
+        ),
+        (
+            "desktop: leading zero refreshHours 01 rejected",
+            desktop(json!({"fallbackHosts": [], "refreshHours": "01"})),
+        ),
+        (
+            "desktop: leading zero refreshHours 012 rejected",
+            desktop(json!({"fallbackHosts": [], "refreshHours": "012"})),
+        ),
+        (
+            "desktop: refreshHours 0 rejected",
+            desktop(json!({"fallbackHosts": [], "refreshHours": "0"})),
+        ),
+        (
+            "desktop: refreshHours 169 rejected",
+            desktop(json!({"fallbackHosts": [], "refreshHours": "169"})),
+        ),
+        (
+            "desktop: whitespace refreshHours rejected",
+            desktop(json!({"fallbackHosts": [], "refreshHours": " 2"})),
+        ),
+        (
+            "desktop: non-string refreshHours rejected",
+            desktop(json!({"fallbackHosts": [], "refreshHours": 2})),
+        ),
+        (
+            "desktop: null refreshHours rejected",
+            desktop(json!({"fallbackHosts": [], "refreshHours": null})),
+        ),
+        (
+            "desktop: non-string transport option rejected",
+            desktop(json!({"fallbackHosts": [], "userAgent": 123})),
+        ),
+        (
+            "desktop: unknown option key rejected",
+            desktop(json!({"fallbackHosts": [], "unknown": "x"})),
+        ),
+        (
+            "desktop: non-array fallbackHosts rejected",
+            desktop(json!({"fallbackHosts": "mirror.example"})),
+        ),
+        (
+            "desktop: non-string fallbackHost entry rejected",
+            desktop(json!({"fallbackHosts": ["mirror.example", 42]})),
+        ),
+        (
+            "desktop: fallbackHost with default port 443 rejected",
+            desktop(json!({"fallbackHosts": ["mirror.example:443"]})),
+        ),
+        (
+            "desktop: fallbackHost unbracketed IPv6 rejected",
+            desktop(json!({"fallbackHosts": ["::1"]})),
+        ),
+        (
+            "apple: missing fallbackHosts rejected when required",
+            apple(json!({"refreshHours": "6"})),
+        ),
+        (
+            "apple: null fallbackHosts rejected when required",
+            apple(json!({"fallbackHosts": null})),
+        ),
+        (
+            "apple: missing override with empty fallbackHosts accepted",
+            apple(json!({"fallbackHosts": []})),
+        ),
+        (
+            "apple: duplicates kept in order when deduplicate is false",
+            apple(
+                json!({"fallbackHosts": ["b.example", "a.example", "b.example"], "refreshHours": "12"}),
+            ),
+        ),
+        (
+            "apple: 9 hosts rejected",
+            apple(json!({"fallbackHosts": nine_hosts})),
+        ),
+        (
+            "apple: invalid fallback host rejected",
+            apple(json!({"fallbackHosts": ["https://mirror.example"]})),
+        ),
+        (
+            "android: separate fallbackHosts accepted with missing override",
+            android(
+                json!({"userAgent": "Synthetic/1.0"}),
+                json!(["mirror.example", "[2001:db8::1]"]),
+            ),
+        ),
+        (
+            "android: separate fallbackHosts with 8 hosts and refreshHours 168",
+            android(json!({"refreshHours": "168"}), json!(eight_hosts)),
+        ),
+        (
+            "android: separate fallbackHosts with 9 hosts rejected as tooManyFallbackHosts",
+            android(json!({}), json!(nine_hosts)),
+        ),
+        (
+            "android: separate fallbackHosts with invalid host rejected as invalidFallbackHost",
+            android(json!({}), json!(["[::1]:443"])),
+        ),
+        (
+            "android: fallbackHosts inside options rejected when separate fallbackHosts sent",
+            android(json!({"fallbackHosts": ["a.example"]}), json!([])),
+        ),
+        (
+            "android: invalid refreshHours wins over invalid fallbackHosts",
+            android(json!({"refreshHours": "0"}), json!(nine_hosts)),
+        ),
+        (
+            "android: empty refreshHours rejected",
+            android(json!({"refreshHours": ""}), json!([])),
+        ),
+        (
+            "android: unknown option key rejected",
+            android(json!({"customRefresh": "true"}), json!([])),
+        ),
+    ];
+
+    let mut expected_cases = Vec::with_capacity(raw_cases.len());
+    for (name, payload) in raw_cases {
+        let (status, response) = call("subscriptionFetchOptions", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(response["schemaVersion"], 1, "{name}: {response}");
+        expected_cases.push(json!({
+            "name": name,
+            "payload": payload,
+            "response": response,
+        }));
+    }
+
+    let expected_text = format_fetch_options_fixture(
+        FETCH_OPTIONS_ABOUT,
+        &refresh_hours_cases,
+        &fallback_host_cases,
+        &expected_cases,
+    );
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(FETCH_OPTIONS_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(FETCH_OPTIONS_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain subscription_fetch_options_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(
+        committed["refreshHoursCases"].as_array().unwrap(),
+        &refresh_hours_cases
+    );
+    assert_eq!(
+        committed["fallbackHostCases"].as_array().unwrap(),
+        &fallback_host_cases
+    );
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(committed_cases.len(), expected_cases.len());
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
+        let (status, actual) = call(
+            "subscriptionFetchOptions",
+            committed_case["payload"].clone(),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain subscription_fetch_options_fixture"
+    );
+}
+
+#[test]
+fn subscription_fetch_options_malformed_requests_and_boundaries() {
+    for hours in 0u16..=1000 {
+        let text = hours.to_string();
+        assert_eq!(
+            valid_refresh_hours(&text),
+            (1..=168).contains(&hours),
+            "{text}"
+        );
+    }
+    for host in ["mirror.example:", "[::1]:", "bad]host", "bad[host"] {
+        assert!(!valid_fallback_host(host), "{host}");
+    }
+    for payload in [
+        // Positional JSON arrays must be rejected rather than deserialized into struct fields.
+        json!([{}, null, false, false]),
+        json!([]),
+        json!(null),
+        json!("options"),
+        json!(123),
+        json!({}),
+        json!({"options": []}),
+        json!({"options": null}),
+        json!({"options": "bad"}),
+        json!({"options": {}, "extra": true}),
+        json!({"options": {}, "requireFallbackHosts": "true"}),
+        json!({"options": {}, "deduplicateFallbackHosts": 1}),
+    ] {
+        let (status, reply) = call("subscriptionFetchOptions", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+    // Explicit `fallbackHosts: null` still counts as supplying the separate field and must not
+    // silently bypass duplicate-field rejection when `options.fallbackHosts` is also present.
+    for require in [true, false] {
+        let (status, reply) = call(
+            "subscriptionFetchOptions",
+            json!({
+                "options": {"fallbackHosts": ["a.example"]},
+                "fallbackHosts": null,
+                "requireFallbackHosts": require,
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["issue"], "unknownField", "{reply}");
+    }
+    // Standalone separate `fallbackHosts: null` keeps required vs optional behavior.
+    let (status, required_null) = call(
+        "subscriptionFetchOptions",
+        json!({"options": {}, "fallbackHosts": null, "requireFallbackHosts": true}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{required_null}");
+    assert_eq!(required_null["ok"], false, "{required_null}");
+    assert_eq!(
+        required_null["issue"], "missingFallbackHosts",
+        "{required_null}"
+    );
+    let (status, optional_null) = call(
+        "subscriptionFetchOptions",
+        json!({"options": {}, "fallbackHosts": null, "requireFallbackHosts": false}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{optional_null}");
+    assert_eq!(optional_null["ok"], true, "{optional_null}");
+    assert_eq!(optional_null["fallbackHosts"], json!([]), "{optional_null}");
+}
+
+fn call_raw(request: &str) -> (ElarniStatus, Value) {
+    let handle = elarni_handle_new();
+    let mut output = ElarniBuffer::default();
+    // The test owns the handle, the request bytes and the returned buffer.
+    unsafe {
+        let status = elarni_request(handle, request.as_ptr(), request.len(), &mut output);
+        let reply = std::slice::from_raw_parts(output.data, output.len).to_vec();
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        (status, serde_json::from_slice(&reply).unwrap())
+    }
+}
+
+fn format_managed_fixture(about: &str, cases: &[Value]) -> String {
+    let mut out = String::from("{\n \"about\": ");
+    out.push_str(&serde_json::to_string(about).unwrap());
+    out.push_str(",\n \"cases\": [\n");
+    for (index, case) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if index + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+fn managed_fixture_cases() -> Vec<(String, Value)> {
+    // Each row is [name, payload]; times are anchored at 2026-01-01T00:00:00Z (1767225600.0).
+    const CASES: &str = r#"[
+        ["retryDelay cap: failures 0 treated as 1 -> 60 s", {"op":"retryDelay","failures":0,"mode":"cap"}],
+        ["retryDelay cap: omitted mode defaults to cap -> 60 s", {"op":"retryDelay","failures":1}],
+        ["retryDelay cap: failure 1 -> 60 s", {"op":"retryDelay","failures":1,"mode":"cap"}],
+        ["retryDelay cap: failure 2 -> 300 s", {"op":"retryDelay","failures":2,"mode":"cap"}],
+        ["retryDelay cap: failure 3 -> 1800 s", {"op":"retryDelay","failures":3,"mode":"cap"}],
+        ["retryDelay cap: 4th consecutive failure caps at 1800 s", {"op":"retryDelay","failures":4,"mode":"cap"}],
+        ["retryDelay cap: 9th consecutive failure stays capped at 1800 s", {"op":"retryDelay","failures":9,"mode":"cap"}],
+        ["retryDelay reset: failure 1 (retryIndex 0 -> 1) -> 60 s", {"op":"retryDelay","failures":1,"mode":"reset"}],
+        ["retryDelay reset: failure 2 (retryIndex 1 -> 2) -> 300 s", {"op":"retryDelay","failures":2,"mode":"reset"}],
+        ["retryDelay reset: failure 3 (retryIndex 2 -> 3) -> 1800 s", {"op":"retryDelay","failures":3,"mode":"reset"}],
+        ["retryDelay reset: 4th consecutive failure resets retryIndex to 0 with null delay", {"op":"retryDelay","failures":4,"mode":"reset"}],
+        ["retryDelay reset: 5th consecutive failure also resets", {"op":"retryDelay","failures":5,"mode":"reset"}],
+        ["clockCheck: null time is not due", {"op":"clockCheck","at":null,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: past time is due", {"op":"clockCheck","at":1767225599.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: exact now is due", {"op":"clockCheck","at":1767225600.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: within longest interval is not due", {"op":"clockCheck","at":1767312000.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: exact longest plus 3600 s grace is not due", {"op":"clockCheck","at":1767315600.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: 1 s past longest plus 3600 s grace is due and clamped to now", {"op":"clockCheck","at":1767315601.0,"now":1767225600.0,"longest":86400.0}],
+        ["clockCheck: clock set back years is due and clamped to now", {"op":"clockCheck","at":1798761600.0,"now":1767225600.0,"longest":604800.0}],
+        ["interval: null uses defaultSeconds", {"op":"interval","seconds":null,"defaultSeconds":14400.0}],
+        ["interval: below 900 clamps to 900", {"op":"interval","seconds":60.0,"defaultSeconds":14400.0}],
+        ["interval: in-range value passes through", {"op":"interval","seconds":86400.0,"defaultSeconds":14400.0}],
+        ["interval: above 604800 clamps to 604800", {"op":"interval","seconds":900000.0,"defaultSeconds":14400.0}],
+        ["approvalWait: daily interval waits 7200 s when existingAt is null", {"op":"approvalWait","now":1767225600.0,"interval":86400.0,"existingAt":null}],
+        ["approvalWait: omitted interval defaults to 86400 s", {"op":"approvalWait","now":1767225600.0}],
+        ["approvalWait: short 3600 s interval caps wait at interval", {"op":"approvalWait","now":1767225600.0,"interval":3600.0,"existingAt":null}],
+        ["approvalWait: earlier existingAt is raised to now + 7200", {"op":"approvalWait","now":1767225600.0,"interval":86400.0,"existingAt":1767226000.0}],
+        ["approvalWait: later existingAt is preserved", {"op":"approvalWait","now":1767225600.0,"interval":86400.0,"existingAt":1767250000.0}],
+        ["managedOutcome: failure 1 schedules 60 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":0,"existingNextAt":null,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: failure 2 schedules 300 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":1,"existingNextAt":1767225660.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: failure 3 schedules 1800 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":2,"existingNextAt":1767225900.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: 4th consecutive failure caps at 1800 s", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":3,"existingNextAt":1767227400.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: success resets failures and schedules interval", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":false,"previousFailures":4,"existingNextAt":1767227400.0,"hasApprovalRequired":false,"preserveExistingApproval":false}],
+        ["managedOutcome: full refresh failure preserves later approval backoff", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":0,"existingNextAt":1767232800.0,"hasApprovalRequired":true,"preserveExistingApproval":false}],
+        ["managedOutcome: sibling failure preserves earlier approval deadline when preserveExistingApproval is true", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":1,"existingNextAt":1767225610.0,"hasApprovalRequired":true,"preserveExistingApproval":true}],
+        ["managedOutcome: clock-ahead existingNextAt past now + interval is not preserved", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":true,"previousFailures":0,"existingNextAt":1767322000.0,"hasApprovalRequired":true,"preserveExistingApproval":true}],
+        ["managedOutcome: full refresh success overrides sooner approval backoff with interval", {"op":"managedOutcome","now":1767225600.0,"interval":86400.0,"failed":false,"previousFailures":2,"existingNextAt":1767232800.0,"hasApprovalRequired":true,"preserveExistingApproval":false}],
+        ["appleStep succeeded: zero jitter clears retries, error and legacy paused", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":2,"retryAt":1767225900.0,"errorCategory":"refresh","paused":true},"now":1767225600.0,"interval":86400.0,"jitter":0.0}],
+        ["appleStep succeeded: jitter above 1 clamps to +1 (+10%)", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0,"jitter":2.5}],
+        ["appleStep succeeded: jitter below -1 clamps to -1 (-10%)", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0,"jitter":-3.0}],
+        ["appleStep succeeded: null jitter defaults to 0", {"op":"appleStep","action":"succeeded","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":3600.0,"jitter":null}],
+        ["appleStep failed: failure 1 (retryIndex 0 -> 1, retryAt +60 s)", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: failure 2 (retryIndex 1 -> 2, retryAt +300 s, keeps future nextRefreshAt)", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767312000.0,"retryIndex":1,"retryAt":1767225600.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: failure 3 (retryIndex 2 -> 3, retryAt +1800 s)", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767312000.0,"retryIndex":2,"retryAt":1767225600.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: 4th consecutive failure resets retryIndex to 0 and clears retryAt", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767312000.0,"retryIndex":3,"retryAt":1767225600.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: approval waits 7200 s on daily interval, resets retryIndex and clears legacy paused", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767226200.0,"retryIndex":2,"retryAt":null,"errorCategory":null,"paused":true},"now":1767225600.0,"interval":86400.0,"category":"authorization","failureKind":"approval"}],
+        ["appleStep failed: approval caps wait at shorter 3600 s interval", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767225600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":3600.0,"category":"authorization","failureKind":"approval"}],
+        ["appleStep failed: clock-ahead nextRefreshAt resets to now + interval", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1769817600.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":14400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep failed: nextRefreshAt within jittered horizon stays untouched", {"op":"appleStep","action":"failed","state":{"nextRefreshAt":1767241440.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":14400.0,"category":"refresh","failureKind":"other"}],
+        ["appleStep due: prefers retryAt over nextRefreshAt", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1767312000.0,"retryIndex":1,"retryAt":1767225660.0,"errorCategory":"refresh","paused":false},"now":1767225600.0,"interval":86400.0}],
+        ["appleStep due: legacy paused schedule is still due at nextRefreshAt", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1767229200.0,"retryIndex":0,"retryAt":null,"errorCategory":"authorization","paused":true},"now":1767225600.0,"interval":86400.0}],
+        ["appleStep due: clock-ahead schedule clamps dueAt to now", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1769817600.0,"retryIndex":0,"retryAt":null,"errorCategory":"authorization","paused":true},"now":1767225600.0,"interval":86400.0}],
+        ["appleStep due: max jittered schedule within horizon is not clamped", {"op":"appleStep","action":"due","state":{"nextRefreshAt":1767320640.0,"retryIndex":0,"retryAt":null,"errorCategory":null,"paused":false},"now":1767225600.0,"interval":86400.0}]
+    ]"#;
+    serde_json::from_str(CASES).unwrap()
+}
+
+#[test]
+fn managed_refresh_schedule_fixture_matches_the_library() {
+    let mut seen_names = HashSet::new();
+    let mut seen_requests = HashSet::new();
+    let mut expected_cases = Vec::new();
+    for (name, payload) in managed_fixture_cases() {
+        assert!(
+            seen_names.insert(name.clone()),
+            "duplicate fixture case: {name}"
+        );
+        let key = serde_json::to_string(&payload).unwrap();
+        assert!(
+            seen_requests.insert(key),
+            "duplicate payload in fixture: {name}"
+        );
+        let (status, response) = call("managedRefreshSchedule", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(response["schemaVersion"], 1, "{name}: {response}");
+        expected_cases.push(json!({"name": name, "payload": payload, "response": response}));
+    }
+
+    // Spot-check critical semantics directly so broken math cannot silently pin wrong goldens.
+    let by_name = |target: &str| -> &Value {
+        &expected_cases
+            .iter()
+            .find(|case| case["name"] == target)
+            .unwrap()["response"]
+    };
+    assert_eq!(
+        by_name("retryDelay cap: 4th consecutive failure caps at 1800 s")["delay"],
+        json!(1800.0)
+    );
+    assert_eq!(
+        by_name("retryDelay reset: 4th consecutive failure resets retryIndex to 0 with null delay"),
+        &json!({"schemaVersion": 1, "delay": null, "nextFailures": 0, "nextRetryIndex": 0})
+    );
+    let apple_4th = &by_name(
+        "appleStep failed: 4th consecutive failure resets retryIndex to 0 and clears retryAt",
+    )["state"];
+    assert_eq!(apple_4th["retryIndex"], json!(0));
+    assert_eq!(apple_4th["retryAt"], Value::Null);
+    let clock_back =
+        by_name("clockCheck: 1 s past longest plus 3600 s grace is due and clamped to now");
+    assert_eq!(clock_back["due"], json!(true));
+    assert_eq!(clock_back["effectiveAt"], json!(1_767_225_600.0));
+
+    let expected_text = format_managed_fixture(MANAGED_FIXTURE_ABOUT, &expected_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(MANAGED_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(MANAGED_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(
+            committed_case, expected_case,
+            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
+        );
+        let (status, actual) = call("managedRefreshSchedule", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain managed_refresh_schedule_fixture"
+    );
+}
+
+#[test]
+fn managed_refresh_schedule_is_shift_invariant() {
+    fn shift(value: &mut Value, offset: f64) {
+        for key in [
+            "now",
+            "at",
+            "effectiveAt",
+            "existingAt",
+            "retryAt",
+            "existingNextAt",
+            "nextRefreshAt",
+            "dueAt",
+        ] {
+            if let Some(time) = value.get(key).and_then(Value::as_f64) {
+                value[key] = json!(time - offset);
+            }
+        }
+        if let Some(state) = value.get_mut("state") {
+            shift(state, offset);
+        }
+    }
+
+    let committed: Value =
+        serde_json::from_str(&std::fs::read_to_string(MANAGED_FIXTURE).unwrap()).unwrap();
+    for case in committed["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let Some(offset) = case["payload"].get("now").and_then(Value::as_f64) else {
+            continue;
+        };
+        let mut payload = case["payload"].clone();
+        shift(&mut payload, offset);
+        let mut expect = case["response"].clone();
+        shift(&mut expect, offset);
+        let (status, reply) = call("managedRefreshSchedule", payload);
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {reply}");
+        assert_subset(name, "", &expect, &reply);
+    }
+}
+
+#[test]
+fn managed_refresh_schedule_rejects_invalid_positional_and_non_finite_payloads() {
+    for payload in [
+        // Positional JSON arrays and non-objects (top-level and nested `state` struct).
+        json!(["retryDelay", 1, "cap"]),
+        json!(["clockCheck", 100.0, 100.0, 86_400.0]),
+        json!(null),
+        json!(42),
+        json!("retryDelay"),
+        json!({"op": "appleStep", "action": "due", "state": [1000.0, 0, null, null, false], "now": 1000.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "due", "state": null, "now": 1000.0, "interval": 3600.0}),
+        // Unknown ops, unknown fields, object-shaped enums, missing required fields, and invalid bounds.
+        json!({"op": "unknown"}),
+        json!({"op": "retryDelay", "failures": 1, "mode": "bogus"}),
+        json!({"op": "retryDelay", "failures": 1, "mode": {"cap": null}}),
+        json!({"op": "retryDelay", "failures": 1, "extra": true}),
+        json!({"op": "retryDelay"}),
+        json!({"op": "clockCheck", "now": 100.0, "longest": -1.0}),
+        json!({"op": "clockCheck", "now": "NaN", "longest": 100.0}),
+        json!({"op": "interval", "seconds": 100.0}),
+        json!({"op": "approvalWait", "now": 100.0, "interval": -1.0}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": -1.0, "failed": true, "previousFailures": 0, "hasApprovalRequired": false, "preserveExistingApproval": false}),
+        // Missing required scheduling state fields must never silently default.
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "hasApprovalRequired": false, "preserveExistingApproval": false}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "previousFailures": 3, "existingNextAt": 110.0, "preserveExistingApproval": true}),
+        json!({"op": "managedOutcome", "now": 100.0, "interval": 86_400.0, "failed": true, "previousFailures": 3, "existingNextAt": 110.0, "hasApprovalRequired": true}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": "other"}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 3}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": "other"}),
+        json!({"op": "appleStep", "action": {"due": null}, "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh", "failureKind": {"approval": null}}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "failureKind": "other"}),
+        json!({"op": "appleStep", "action": "failed", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": 3600.0, "category": "refresh"}),
+        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false, "extra": 1}, "now": 100.0, "interval": 3600.0}),
+        json!({"op": "appleStep", "action": "due", "state": {"nextRefreshAt": 100.0, "retryIndex": 0, "paused": false}, "now": 100.0, "interval": -10.0}),
+    ] {
+        let (status, reply) = call("managedRefreshSchedule", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+    for raw in [
+        r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","now":1e309,"longest":100}}"#,
+        r#"{"schemaVersion":1,"operation":"managedRefreshSchedule","payload":{"op":"clockCheck","at":100,"now":1e308,"longest":1e308}}"#,
+    ] {
+        let (status, reply) = call_raw(raw);
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{reply}");
+    }
+    let base = AppleScheduleState {
+        next_refresh_at: 1000.0,
+        retry_index: 0,
+        retry_at: None,
+        error_category: None,
+        paused: false,
+    };
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::ClockCheck {
+            at: Some(f64::NAN),
+            now: 1000.0,
+            longest: 86_400.0
+        }),
+        Ok(json!({"schemaVersion": 1, "due": false, "effectiveAt": null}))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::ClockCheck {
+            at: Some(1000.0),
+            now: f64::NAN,
+            longest: 86_400.0
+        }),
+        Err(SubscriptionError::Invalid("now"))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::ClockCheck {
+            at: Some(1000.0),
+            now: 1000.0,
+            longest: f64::INFINITY
+        }),
+        Err(SubscriptionError::Invalid("longest"))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::Interval {
+            seconds: Some(f64::NAN),
+            default_seconds: 14_400.0
+        }),
+        Ok(json!({"schemaVersion": 1, "seconds": 14_400.0}))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::Interval {
+            seconds: Some(1000.0),
+            default_seconds: f64::INFINITY
+        }),
+        Err(SubscriptionError::Invalid("defaultSeconds"))
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::AppleStep {
+            action: AppleStepAction::Succeeded,
+            state: base.clone(),
+            now: 1000.0,
+            interval: 3600.0,
+            jitter: Some(f64::NAN),
+            category: None,
+            failure_kind: None,
+        })
+        .unwrap()["state"]["nextRefreshAt"],
+        json!(4600.0)
+    );
+    assert_eq!(
+        managed_refresh_schedule(ManagedScheduleRequest::AppleStep {
+            action: AppleStepAction::Failed,
+            state: AppleScheduleState {
+                next_refresh_at: f64::INFINITY,
+                ..base
+            },
+            now: 1000.0,
+            interval: 3600.0,
+            jitter: None,
+            category: Some("refresh".into()),
+            failure_kind: Some(AppleFailureKind::Other),
+        }),
+        Err(SubscriptionError::Invalid("nextRefreshAt"))
+    );
+}
+
+const SHARING_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/sharing_eligibility.json"
+);
+
+const SHARING_FIXTURE_ABOUT: &str = "Golden cases for sharingEligibility (shareSubscription, \
+    shareNode, nodeConfig, shareLinks, linkableNodes, backup). Regenerate with \
+    ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture.";
+
+fn source_summary(
+    id: &str,
+    name: &str,
+    is_local: bool,
+    metadata_hide_url: Option<bool>,
+    has_hidden_node: bool,
+) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "isLocal": is_local,
+        "metadataHideUrl": metadata_hide_url,
+        "hasHiddenNode": has_hidden_node,
+    })
+}
+
+fn node_summary(
+    id: &str,
+    name: &str,
+    format: &str,
+    hide_url: bool,
+    outbound_count: Option<u32>,
+    protocol: Option<&str>,
+) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "format": format,
+        "hideUrl": hide_url,
+        "outboundCount": outbound_count,
+        "protocol": protocol,
+    })
+}
+
+#[test]
+fn sharing_eligibility_fixture() {
+    let remote_allowed = source_summary("remote-ok", "Allowed provider", false, Some(false), false);
+    let remote_hidden = source_summary("remote-hidden", "No backups", false, Some(true), false);
+    let remote_unrefreshed = source_summary("remote-fresh", "Never updated", false, None, false);
+    let remote_unrefreshed_hidden_node =
+        source_summary("remote-fresh-hidden", "Fresh hidden", false, None, true);
+    let local_group = source_summary("local-ok", "My servers", true, None, false);
+    let local_explicit =
+        source_summary("local-explicit", "Local explicit", true, Some(false), false);
+    let local_hidden_meta =
+        source_summary("local-hidden-meta", "Hidden local", true, Some(true), false);
+    let local_hidden_node = source_summary("local-hidden-node", "Hidden import", true, None, true);
+
+    let vless = node_summary(
+        "n-vless",
+        "VLESS",
+        "xrayProfile",
+        false,
+        Some(1),
+        Some("vless"),
+    );
+    let telegram = node_summary("n-tg", "Telegram", "telegram", false, None, None);
+    let multi = node_summary("n-multi", "Chain", "xrayProfile", false, Some(2), None);
+    let wireguard = node_summary(
+        "n-wg",
+        "WG",
+        "xrayProfile",
+        false,
+        Some(1),
+        Some("wireguard"),
+    );
+    let hidden_vless = node_summary(
+        "n-hidden",
+        "Secret",
+        "xrayProfile",
+        true,
+        Some(1),
+        Some("vless"),
+    );
+    let bare_trojan = node_summary(
+        "n-bare",
+        "Bare Trojan",
+        "xrayOutbound",
+        false,
+        Some(1),
+        Some("trojan"),
+    );
+
+    let all_linkable: Vec<Value> = crate::subscription::LINKABLE_PROTOCOLS
+        .iter()
+        .map(|proto| {
+            node_summary(
+                &format!("p-{proto}"),
+                proto,
+                "xrayProfile",
+                false,
+                Some(1),
+                Some(proto),
+            )
+        })
+        .chain(std::iter::once(telegram.clone()))
+        .collect();
+
+    let non_linkable = vec![
+        multi.clone(),
+        node_summary("n-zero", "Zero", "xrayProfile", false, Some(0), None),
+        wireguard.clone(),
+        node_summary(
+            "n-awg",
+            "AmneziaWG",
+            "xrayProfile",
+            false,
+            Some(1),
+            Some("amneziawg"),
+        ),
+        node_summary(
+            "n-upper",
+            "Upper",
+            "xrayProfile",
+            false,
+            Some(1),
+            Some("VLESS"),
+        ),
+        node_summary(
+            "n-unknown",
+            "Unknown",
+            "xrayProfile",
+            false,
+            Some(1),
+            Some("freedom"),
+        ),
+        node_summary("n-no-proto", "Missing", "xrayProfile", false, Some(1), None),
+        node_summary("n-unreadable", "Lost", "xrayProfile", false, None, None),
+        hidden_vless.clone(),
+        node_summary("n-hidden-tg", "Secret TG", "telegram", true, None, None),
+    ];
+
+    let specs: Vec<(&str, Value, Value)> = vec![
+        // shareSubscription
+        (
+            "shareSubscription: remote with hideURL false allowed",
+            json!({"action": "shareSubscription", "source": remote_allowed}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null}),
+        ),
+        (
+            "shareSubscription: remote with hideURL true refused sharing_disabled",
+            json!({"action": "shareSubscription", "source": remote_hidden}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        (
+            "shareSubscription: remote with missing metadata refused sharing_refresh_required",
+            json!({"action": "shareSubscription", "source": remote_unrefreshed}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_refresh_required"}),
+        ),
+        (
+            "shareSubscription: local group refused invalid_profile",
+            json!({"action": "shareSubscription", "source": local_group}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "invalid_profile"}),
+        ),
+        (
+            "shareSubscription: local hidden metadata group refused sharing_disabled",
+            json!({"action": "shareSubscription", "source": local_hidden_meta}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        // shareNode
+        (
+            "shareNode: remote with hideURL false allowed",
+            json!({"action": "shareNode", "source": remote_allowed, "node": vless}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null}),
+        ),
+        (
+            "shareNode: remote with hideURL true refused sharing_disabled",
+            json!({"action": "shareNode", "source": remote_hidden, "node": vless}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        (
+            "shareNode: remote with missing metadata refused sharing_refresh_required",
+            json!({"action": "shareNode", "source": remote_unrefreshed, "node": vless}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_refresh_required"}),
+        ),
+        (
+            "shareNode: local group with normal node allowed",
+            json!({"action": "shareNode", "source": local_group, "node": vless}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null}),
+        ),
+        (
+            "shareNode: local group with hidden individual node refused sharing_disabled",
+            json!({"action": "shareNode", "source": local_hidden_node, "node": hidden_vless}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        (
+            "shareNode: remote with missing metadata and hidden node refused sharing_refresh_required",
+            json!({"action": "shareNode", "source": remote_unrefreshed_hidden_node, "node": hidden_vless}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_refresh_required"}),
+        ),
+        // nodeConfig
+        (
+            "nodeConfig: local xrayProfile allowed",
+            json!({"action": "nodeConfig", "source": local_group, "node": vless, "formatFirst": false}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null}),
+        ),
+        (
+            "nodeConfig: remote with hideURL false allowed",
+            json!({"action": "nodeConfig", "source": remote_allowed, "node": vless, "formatFirst": false}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null}),
+        ),
+        (
+            "nodeConfig: remote with hideURL true refused sharing_disabled",
+            json!({"action": "nodeConfig", "source": remote_hidden, "node": vless, "formatFirst": false}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        (
+            "nodeConfig: remote with missing metadata refused sharing_refresh_required",
+            json!({"action": "nodeConfig", "source": remote_unrefreshed, "node": vless, "formatFirst": false}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_refresh_required"}),
+        ),
+        (
+            "nodeConfig: local hidden individual node refused sharing_disabled",
+            json!({"action": "nodeConfig", "source": local_hidden_node, "node": hidden_vless, "formatFirst": false}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        (
+            "nodeConfig: telegram node in local group refused unsupported_profile",
+            json!({"action": "nodeConfig", "source": local_group, "node": telegram, "formatFirst": false}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "unsupported_profile"}),
+        ),
+        (
+            "nodeConfig: telegram node in hidden subscription formatFirst false refused sharing_disabled",
+            json!({"action": "nodeConfig", "source": remote_hidden, "node": telegram, "formatFirst": false}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        (
+            "nodeConfig: local xrayProfile formatFirst true allowed",
+            json!({"action": "nodeConfig", "source": local_group, "node": vless, "formatFirst": true}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null}),
+        ),
+        (
+            "nodeConfig: telegram node in hidden subscription formatFirst true refused unsupported_profile",
+            json!({"action": "nodeConfig", "source": remote_hidden, "node": telegram, "formatFirst": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "unsupported_profile"}),
+        ),
+        (
+            "nodeConfig: telegram node in unrefreshed remote formatFirst true refused unsupported_profile",
+            json!({"action": "nodeConfig", "source": remote_unrefreshed, "node": telegram, "formatFirst": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "unsupported_profile"}),
+        ),
+        (
+            "nodeConfig: xrayProfile in unrefreshed remote formatFirst true refused sharing_refresh_required",
+            json!({"action": "nodeConfig", "source": remote_unrefreshed, "node": vless, "formatFirst": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_refresh_required"}),
+        ),
+        (
+            "nodeConfig: xrayProfile in hidden subscription formatFirst true refused sharing_disabled",
+            json!({"action": "nodeConfig", "source": remote_hidden, "node": vless, "formatFirst": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        (
+            "nodeConfig: xrayProfile with hidden individual node formatFirst true refused sharing_disabled",
+            json!({"action": "nodeConfig", "source": local_hidden_node, "node": hidden_vless, "formatFirst": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled"}),
+        ),
+        // shareLinks
+        (
+            "shareLinks: local group with vless and telegram allowed",
+            json!({"action": "shareLinks", "source": local_group, "nodes": [vless, telegram], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null, "nodeId": null, "nodeName": null, "linkableIds": ["n-vless", "n-tg"]}),
+        ),
+        (
+            "shareLinks: remote subscription refused invalid_profile",
+            json!({"action": "shareLinks", "source": remote_allowed, "nodes": [vless], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "invalid_profile", "nodeId": null, "nodeName": null, "linkableIds": []}),
+        ),
+        (
+            "shareLinks: hidden remote subscription refused invalid_profile",
+            json!({"action": "shareLinks", "source": remote_hidden, "nodes": [vless], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "invalid_profile", "nodeId": null, "nodeName": null, "linkableIds": []}),
+        ),
+        (
+            "shareLinks: local group with metadata hideURL true refused sharing_disabled",
+            json!({"action": "shareLinks", "source": local_hidden_meta, "nodes": [vless], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled", "nodeId": null, "nodeName": null, "linkableIds": []}),
+        ),
+        (
+            "shareLinks: local group with empty selection refused invalid_profile",
+            json!({"action": "shareLinks", "source": local_group, "nodes": [], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "invalid_profile", "nodeId": null, "nodeName": null, "linkableIds": []}),
+        ),
+        (
+            "shareLinks: local group mixed selection hits hidden node first",
+            json!({"action": "shareLinks", "source": local_hidden_node, "nodes": [vless, hidden_vless, multi, wireguard], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "sharing_disabled", "nodeId": "n-hidden", "nodeName": "Secret", "linkableIds": ["n-vless"]}),
+        ),
+        (
+            "shareLinks: local group mixed selection hits multi-outbound first",
+            json!({"action": "shareLinks", "source": local_hidden_node, "nodes": [vless, multi, wireguard, hidden_vless], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "no_share_link", "nodeId": "n-multi", "nodeName": "Chain", "linkableIds": ["n-vless"]}),
+        ),
+        (
+            "shareLinks: local group mixed selection hits wireguard when checkLinkable true",
+            json!({"action": "shareLinks", "source": local_group, "nodes": [vless, wireguard], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": false, "reason": "no_share_link", "nodeId": "n-wg", "nodeName": "WG", "linkableIds": ["n-vless"]}),
+        ),
+        (
+            "shareLinks: local group wireguard allowed to pass through when checkLinkable false",
+            json!({"action": "shareLinks", "source": local_group, "nodes": [vless, wireguard], "checkLinkable": false}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null, "nodeId": null, "nodeName": null, "linkableIds": ["n-vless"]}),
+        ),
+        (
+            "shareLinks: local group bare outbound count 1 allowed",
+            json!({"action": "shareLinks", "source": local_group, "nodes": [bare_trojan], "checkLinkable": true}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null, "nodeId": null, "nodeName": null, "linkableIds": ["n-bare"]}),
+        ),
+        // linkableNodes
+        (
+            "linkableNodes: all nine supported protocols plus telegram accepted",
+            json!({"action": "linkableNodes", "nodes": all_linkable}),
+            json!({"schemaVersion": 1, "linkableIds": ["p-vless", "p-vmess", "p-trojan", "p-shadowsocks", "p-socks", "p-http", "p-hysteria", "p-tuic", "p-shadowquic", "n-tg"]}),
+        ),
+        (
+            "linkableNodes: excludes multi-outbound, zero-outbound, wireguard, amneziawg, uppercase, unknown, missing, unreadable, and hidden nodes",
+            json!({"action": "linkableNodes", "nodes": non_linkable}),
+            json!({"schemaVersion": 1, "linkableIds": []}),
+        ),
+        (
+            "linkableNodes: mixed local group returns only linkable non-hidden ids in order",
+            json!({"action": "linkableNodes", "nodes": [vless, multi, telegram, wireguard, hidden_vless, bare_trojan]}),
+            json!({"schemaVersion": 1, "linkableIds": ["n-vless", "n-tg", "n-bare"]}),
+        ),
+        // backup
+        (
+            "backup: empty catalog allowed",
+            json!({"action": "backup", "sources": [], "routeProviderIds": []}),
+            json!({"schemaVersion": 1, "allowed": true, "reason": null, "includedIds": [], "excluded": []}),
+        ),
+        (
+            "backup: mixed sources excludes hidden subscription, hidden individual node group, and unrefreshed remote",
+            json!({
+                "action": "backup",
+                "sources": [local_explicit, remote_allowed, remote_hidden, local_hidden_node, remote_unrefreshed],
+                "routeProviderIds": [null, "remote-ok", "remote-hidden", "remote-fresh"],
+            }),
+            json!({
+                "schemaVersion": 1,
+                "allowed": true,
+                "reason": null,
+                "includedIds": ["local-explicit", "remote-ok"],
+                "excluded": [
+                    {"id": "remote-hidden", "name": "No backups", "reason": "sharing_disabled"},
+                    {"id": "local-hidden-node", "name": "Hidden import", "reason": "sharing_disabled"},
+                    {"id": "remote-fresh", "name": "Never updated", "reason": "sharing_refresh_required"},
+                ],
+            }),
+        ),
+        (
+            "backup: all excluded with only excluded provider route refused with first reason sharing_disabled",
+            json!({
+                "action": "backup",
+                "sources": [remote_hidden, remote_unrefreshed],
+                "routeProviderIds": ["remote-hidden"],
+            }),
+            json!({
+                "schemaVersion": 1,
+                "allowed": false,
+                "reason": "sharing_disabled",
+                "includedIds": [],
+                "excluded": [
+                    {"id": "remote-hidden", "name": "No backups", "reason": "sharing_disabled"},
+                    {"id": "remote-fresh", "name": "Never updated", "reason": "sharing_refresh_required"},
+                ],
+            }),
+        ),
+        (
+            "backup: all excluded with unrefreshed first refused with sharing_refresh_required",
+            json!({
+                "action": "backup",
+                "sources": [remote_unrefreshed, remote_hidden],
+                "routeProviderIds": [],
+            }),
+            json!({
+                "schemaVersion": 1,
+                "allowed": false,
+                "reason": "sharing_refresh_required",
+                "includedIds": [],
+                "excluded": [
+                    {"id": "remote-fresh", "name": "Never updated", "reason": "sharing_refresh_required"},
+                    {"id": "remote-hidden", "name": "No backups", "reason": "sharing_disabled"},
+                ],
+            }),
+        ),
+        (
+            "backup: all sources excluded but local route kept allowed",
+            json!({
+                "action": "backup",
+                "sources": [remote_unrefreshed],
+                "routeProviderIds": [null],
+            }),
+            json!({
+                "schemaVersion": 1,
+                "allowed": true,
+                "reason": null,
+                "includedIds": [],
+                "excluded": [
+                    {"id": "remote-fresh", "name": "Never updated", "reason": "sharing_refresh_required"},
+                ],
+            }),
+        ),
+        (
+            "backup: local hidden metadata group refused sharing_disabled",
+            json!({
+                "action": "backup",
+                "sources": [local_hidden_meta],
+                "routeProviderIds": [],
+            }),
+            json!({
+                "schemaVersion": 1,
+                "allowed": false,
+                "reason": "sharing_disabled",
+                "includedIds": [],
+                "excluded": [
+                    {"id": "local-hidden-meta", "name": "Hidden local", "reason": "sharing_disabled"},
+                ],
+            }),
+        ),
+        (
+            "backup: unrefreshed remote with hidden node refused sharing_disabled",
+            json!({
+                "action": "backup",
+                "sources": [remote_unrefreshed_hidden_node],
+                "routeProviderIds": [],
+            }),
+            json!({
+                "schemaVersion": 1,
+                "allowed": false,
+                "reason": "sharing_disabled",
+                "includedIds": [],
+                "excluded": [
+                    {"id": "remote-fresh-hidden", "name": "Fresh hidden", "reason": "sharing_disabled"},
+                ],
+            }),
+        ),
+    ];
+
+    let mut expected_cases = Vec::with_capacity(specs.len());
+    for (name, payload, want) in &specs {
+        let (status, response) = call("sharingEligibility", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(&response, want, "{name}");
+        expected_cases.push(json!({
+            "name": name,
+            "operation": "sharingEligibility",
+            "payload": payload,
+            "response": response,
+        }));
+    }
+
+    let mut expected_text = String::from("{\n \"about\": ");
+    expected_text.push_str(&serde_json::to_string(SHARING_FIXTURE_ABOUT).unwrap());
+    expected_text.push_str(",\n \"cases\": [\n");
+    for (index, case) in expected_cases.iter().enumerate() {
+        expected_text.push_str("  ");
+        expected_text.push_str(&serde_json::to_string(case).unwrap());
+        if index + 1 < expected_cases.len() {
+            expected_text.push(',');
+        }
+        expected_text.push('\n');
+    }
+    expected_text.push_str(" ]\n}\n");
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(SHARING_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(SHARING_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(
+            committed_case, expected_case,
+            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture"
+        );
+        let operation = committed_case["operation"].as_str().unwrap();
+        let (status, actual) = call(operation, committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain sharing_eligibility_fixture"
+    );
+}
+
+#[test]
+fn sharing_eligibility_rejects_malformed_payloads() {
+    let valid_source = source_summary("s1", "S1", true, None, false);
+    let valid_node = node_summary("n1", "N1", "xrayProfile", false, Some(1), Some("vless"));
+    for payload in [
+        // Non-object root payloads (positional arrays, primitives).
+        json!(["shareSubscription", valid_source]),
+        json!(null),
+        json!("shareSubscription"),
+        json!(42),
+        // Missing, non-string, object-shaped enum, or unknown action.
+        json!({"source": valid_source}),
+        json!({"action": {"shareSubscription": null}, "source": valid_source}),
+        json!({"action": ["shareSubscription"], "source": valid_source}),
+        json!({"action": 1, "source": valid_source}),
+        json!({"action": "unknownAction", "source": valid_source}),
+        // Positional JSON arrays for nested structs and array elements.
+        json!({"action": "shareSubscription", "source": ["s1", "S1", true, null, false]}),
+        json!({"action": "shareNode", "source": ["s1", "S1", true, null, false], "node": valid_node}),
+        json!({"action": "shareNode", "source": valid_source, "node": ["n1", "N1", "xrayProfile", false, 1, "vless"]}),
+        json!({"action": "nodeConfig", "source": valid_source, "node": ["n1", "N1", "xrayProfile", false, 1, "vless"]}),
+        json!({"action": "shareLinks", "source": valid_source, "nodes": [["n1", "N1", "xrayProfile", false, 1, "vless"]]}),
+        json!({"action": "linkableNodes", "nodes": [["n1", "N1", "xrayProfile", false, 1, "vless"]]}),
+        json!({"action": "backup", "sources": [["s1", "S1", true, null, false]]}),
+        json!({"action": "linkableNodes", "nodes": "not-an-array"}),
+        json!({"action": "backup", "sources": "not-an-array"}),
+        // Unknown / secret-carrying fields and cross-action fields.
+        json!({"action": "shareSubscription", "source": valid_source, "extra": true}),
+        json!({"action": "shareSubscription", "source": {"id": "s1", "isLocal": false, "url": "https://secret.example/sub"}}),
+        json!({"action": "shareNode", "source": valid_source, "node": {"id": "n1", "format": "xrayProfile", "config": {}}}),
+        json!({"action": "shareNode", "source": valid_source, "node": valid_node, "formatFirst": true}),
+        json!({"action": "linkableNodes", "nodes": [valid_node], "source": valid_source}),
+        // Wrong field types.
+        json!({"action": "shareSubscription", "source": {"id": "s1", "isLocal": false, "metadataHideUrl": "yes"}}),
+        json!({"action": "nodeConfig", "source": valid_source, "node": valid_node, "formatFirst": "true"}),
+        json!({"action": "linkableNodes", "nodes": [{"id": "n1", "format": "xrayProfile", "outboundCount": -1}]}),
+    ] {
+        let (status, reply) = call("sharingEligibility", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+}
+
+#[test]
+fn sharing_eligibility_accepts_omitted_optional_fields() {
+    let (status, reply) = call(
+        "sharingEligibility",
+        json!({
+            "action": "shareSubscription",
+            "source": {"id": "s1", "isLocal": false},
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["allowed"], false);
+    assert_eq!(reply["reason"], "sharing_refresh_required");
+
+    let (status, reply) = call(
+        "sharingEligibility",
+        json!({
+            "action": "nodeConfig",
+            "source": {"id": "s1", "isLocal": true},
+            "node": {"id": "n1", "format": "xrayProfile"},
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["allowed"], true);
+    assert!(reply["reason"].is_null());
+
+    let (status, reply) = call(
+        "sharingEligibility",
+        json!({
+            "action": "backup",
+            "sources": [{"id": "s1", "isLocal": true}],
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["allowed"], true);
+    assert_eq!(reply["includedIds"], json!(["s1"]));
+}
+
+const APPROVAL_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/approval_eligibility.json"
+);
+
+const APPROVAL_FIXTURE_ABOUT: &str = "Golden cases for approvalEligibility (v1). Regenerate with \
+    ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain approval_eligibility_fixture.";
+
+fn approval_eligibility_fixture_cases() -> Vec<(&'static str, Value, Value)> {
+    // Columns: name | hasEntry,token,subject,format,revision,strict,clear | now | expiresAt | allowed | consume | reason
+    const TABLE: &str = "\
+valid: desktop/android before expiry | TTTTTFT | 1000 | 1300 | T | T |
+valid: desktop/android at exact expiry boundary | TTTTTFT | 1300 | 1300 | T | T |
+valid: apple before expiry | TTTTTTF | 1000 | 1300 | T | T |
+valid: apple just before expiry | TTTTTTF | 1299.999 | 1300 | T | T |
+replay: desktop missing entry with null expiresAt | FTFTTFT | 1000 | null | F | F | missing
+replay: desktop missing entry with format specified | FTFFTFT | 1000 | null | F | F | missing
+replay: missing entry beats token/subject/format/revision mismatches | FFFFFTT | 1400 | 1300 | F | F | missing
+wrong token: android clears on mismatch | TFTTTFT | 1000 | 1300 | F | T | tokenMismatch
+wrong token: keeps entry when clearOnMismatch is false | TFTTTTF | 1000 | 1300 | F | F | tokenMismatch
+wrong subscription: desktop/android clears on mismatch | TTFTTFT | 1000 | 1300 | F | T | subjectMismatch
+wrong subscription: apple preserves entry when clearOnMismatch is false | TTFTTTF | 1000 | 1300 | F | F | subjectMismatch
+wrong subscription: apple subject check runs before expiry | TTFTTTF | 1300 | 1300 | F | F | subjectMismatch
+format mismatch: desktop clears on mismatch | TTTFTFT | 1000 | 1300 | F | T | formatMismatch
+format mismatch: keeps entry when clearOnMismatch is false | TTTFTFF | 1000 | 1300 | F | F | formatMismatch
+revision changed: android edit during confirmation clears | TTTTFFT | 1000 | 1300 | F | T | revisionChanged
+revision changed: keeps entry when clearOnMismatch is false | TTTTFFF | 1000 | 1300 | F | F | revisionChanged
+expired: apple strict boundary at now == expiresAt consumes | TTTTTTF | 1300 | 1300 | F | T | expired
+expired: apple past expiry always consumes even with clearOnMismatch false | TTTTTTF | 1301 | 1300 | F | T | expired
+expired: desktop/android past expiry consumes | TTTTTFT | 1301 | 1300 | F | T | expired
+precedence: tokenMismatch beats subject, format, revision and expiry | TFFFFFT | 1400 | 1300 | F | T | tokenMismatch
+precedence: subjectMismatch beats format, revision and expiry | TTFFFFT | 1400 | 1300 | F | T | subjectMismatch
+precedence: formatMismatch beats revision and expiry | TTTFFFT | 1400 | 1300 | F | T | formatMismatch
+precedence: revisionChanged beats expiry | TTTTFFT | 1400 | 1300 | F | T | revisionChanged";
+
+    let mut cases: Vec<(&'static str, Value, Value)> = TABLE
+        .lines()
+        .map(|line| {
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            let b: Vec<bool> = cols[1].bytes().map(|c| c == b'T').collect();
+            assert_eq!((cols.len(), b.len()), (7, 7), "{line}");
+            let exp: Option<f64> = (cols[3] != "null").then(|| cols[3].parse().unwrap());
+            let reason = (!cols[6].is_empty()).then_some(cols[6]);
+            (
+                cols[0],
+                json!({
+                    "hasEntry": b[0], "tokenMatches": b[1], "subjectMatches": b[2],
+                    "formatMatches": b[3], "revisionMatches": b[4],
+                    "now": cols[2].parse::<f64>().unwrap(), "expiresAt": exp,
+                    "strictExpiry": b[5], "clearOnMismatch": b[6],
+                }),
+                json!({"allowed": cols[4] == "T", "consume": cols[5] == "T", "reason": reason}),
+            )
+        })
+        .collect();
+    cases.push((
+        "valid: defaults apply when optional flags are omitted",
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1300.0, "expiresAt": 1300.0}),
+        json!({"allowed": true, "consume": true, "reason": Value::Null}),
+    ));
+    cases.push((
+        "replay: apple missing entry without expiresAt",
+        json!({
+            "hasEntry": false, "tokenMatches": true, "subjectMatches": false,
+            "formatMatches": true, "revisionMatches": true,
+            "now": 1000.0, "strictExpiry": true, "clearOnMismatch": false,
+        }),
+        json!({"allowed": false, "consume": false, "reason": "missing"}),
+    ));
+    cases
+}
+
+#[test]
+fn approval_eligibility_fixture_matches_the_library() {
+    let (mut seen_names, mut seen_payloads, mut expected_cases) =
+        (HashSet::new(), HashSet::new(), Vec::new());
+    for (name, payload, want) in approval_eligibility_fixture_cases() {
+        assert!(seen_names.insert(name), "duplicate fixture case: {name}");
+        assert!(
+            seen_payloads.insert(serde_json::to_string(&payload).unwrap()),
+            "duplicate payload in fixture: {name}"
+        );
+        let (status, reply) = call("approvalEligibility", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {reply}");
+        assert_eq!(reply, want, "{name}");
+        expected_cases.push(json!({"name": name, "payload": payload, "response": reply}));
+    }
+
+    let body = expected_cases
+        .iter()
+        .map(|case| format!("  {}", serde_json::to_string(case).unwrap()))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let expected_text = format!(
+        "{{\n \"about\": {},\n \"operation\": \"approvalEligibility\",\n \"cases\": [\n{body}\n ]\n}}\n",
+        serde_json::to_string(APPROVAL_FIXTURE_ABOUT).unwrap()
+    );
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(APPROVAL_FIXTURE, &expected_text).unwrap();
+    }
+
+    let hint =
+        "run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain approval_eligibility_fixture";
+    let committed_text = std::fs::read_to_string(APPROVAL_FIXTURE)
+        .unwrap_or_else(|_| panic!("missing fixture: {hint}"));
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(committed["operation"], "approvalEligibility");
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale count: {hint}"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(committed_case, expected_case, "stale case '{name}': {hint}");
+        let (status, actual) = call("approvalEligibility", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale format: {hint}"
+    );
+}
+
+#[test]
+fn approval_eligibility_rejects_malformed_requests() {
+    let valid =
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0});
+    for payload in [
+        // Positional JSON array and non-objects must be rejected rather than mapped onto fields.
+        json!([true, true, true, true, true, 1000.0, 1300.0, false, true]),
+        json!(null),
+        json!(true),
+        json!(42),
+        json!("approval"),
+        // Secret fields and unknown keys must never be accepted.
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0, "token": "secret"}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0, "chain": ["a"]}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0, "url": "http://127.0.0.1"}),
+        // Missing required fields, missing/null expiresAt when hasEntry is true, and wrong types.
+        json!({"subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0}),
+        json!({"hasEntry": true, "now": 1000.0, "expiresAt": 1300.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "expiresAt": 1300.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": 1000.0, "expiresAt": null}),
+        json!({"hasEntry": true, "tokenMatches": false, "subjectMatches": true, "now": 1000.0}),
+        json!({"hasEntry": true, "subjectMatches": true, "now": "1000", "expiresAt": 1300.0}),
+        json!({"hasEntry": 1, "subjectMatches": true, "now": 1000.0, "expiresAt": 1300.0}),
+    ] {
+        let (status, reply) = call("approvalEligibility", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+    let raw = r#"{"schemaVersion":1,"operation":"approvalEligibility","payload":{"hasEntry":true,"subjectMatches":true,"now":1e309,"expiresAt":1300.0}}"#;
+    let (handle, mut output) = (elarni_handle_new(), ElarniBuffer::default());
+    let status = unsafe {
+        let s = elarni_request(handle, raw.as_ptr(), raw.len(), &mut output);
+        elarni_buffer_free(output);
+        elarni_handle_free(handle);
+        s
+    };
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+    let base: ApprovalEligibilityRequest = serde_json::from_value(valid).unwrap();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut r = base.clone();
+        r.now = bad;
+        assert_eq!(
+            approval_eligibility(r),
+            Err(SubscriptionError::Invalid("now"))
+        );
+        for has_entry in [true, false] {
+            let mut r = base.clone();
+            r.has_entry = has_entry;
+            r.expires_at = Some(bad);
+            assert_eq!(
+                approval_eligibility(r),
+                Err(SubscriptionError::Invalid("expiresAt"))
+            );
+        }
+    }
+}
+
+const CATALOG_MUTATIONS_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/catalog_mutations.json"
+);
+
+const CATALOG_MUTATIONS_ABOUT: &str = "Golden cases for catalogMutation (refreshPlan, deleteNodes, \
+    showNode, reconcileCatalog). Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
+    elarni-domain --locked catalog_mutation_fixture.";
+
+fn base_feed() -> Value {
+    json!({
+        "importedCount": 1,
+        "notices": [],
+        "previousNodes": [
+            {
+                "id": "n1",
+                "format": "xrayProfile",
+                "hidden": false,
+                "favorite": false,
+                "groupOverrides": null,
+                "ipPreference": null,
+                "manualName": null,
+                "providerName": "US 1",
+                "lastSuccessAt": null,
+                "lastSuccessRevision": null,
+                "lastSuccessSession": null
+            }
+        ],
+        "mergedNodes": [
+            {
+                "position": 0,
+                "previousId": "n1",
+                "hidden": false,
+                "unchanged": true,
+                "format": "xrayProfile",
+                "name": "US 1"
+            }
+        ],
+        "newNodeIds": [],
+        "mergeSelection": { "action": "keep", "candidates": [] },
+        "selectionAtMerge": "n1",
+        "currentSelected": "n1",
+        "explicitImport": false,
+        "recovery": { "enabled": false, "nodeIds": [], "eligibleElsewhere": [] },
+        "skipped": { "count": 0, "kinds": [] },
+        "providerHideURL": false,
+        "previousHideURL": false,
+        "previousFormatLinks": {},
+        "feedFormatLinks": {},
+        "migratedUrl": null
+    })
+}
+
+fn feed_request(feed: Value) -> Value {
+    json!({
+        "op": "refreshPlan",
+        "outcome": "feed",
+        "expectedRevision": 1,
+        "currentRevision": 1,
+        "feed": feed
+    })
+}
+
+fn format_catalog_mutations_fixture(cases: &[Value]) -> String {
+    let mut out = String::from("{\n");
+    out.push_str(" \"schemaVersion\": 1,\n");
+    out.push_str(&format!(
+        " \"about\": {},\n",
+        serde_json::to_string(CATALOG_MUTATIONS_ABOUT).unwrap()
+    ));
+    out.push_str(" \"cases\": [\n");
+    for (idx, case) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if idx + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+fn catalog_mutation_cases() -> Vec<(&'static str, Value)> {
+    let mut cases: Vec<(&'static str, Value)> = Vec::new();
+
+    // --- 1. User-field preservation & keepRevision ---
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0] = json!({
+            "id": "n1",
+            "format": "xrayProfile",
+            "hidden": false,
+            "favorite": true,
+            "groupOverrides": {"auto": "b", "region": "eu"},
+            "ipPreference": "ipv4",
+            "manualName": "My Favorite",
+            "providerName": "US 1",
+            "lastSuccessAt": 1767220000.5,
+            "lastSuccessRevision": "rev-1",
+            "lastSuccessSession": "sess-1"
+        });
+        feed["mergedNodes"][0]["name"] = json!("US 1 (10GB)");
+        cases.push((
+            "refresh: preserves all user fields and keeps revision when unchanged and same format",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["favorite"] = json!(true);
+        feed["previousNodes"][0]["ipPreference"] = json!("ipv6");
+        feed["previousNodes"][0]["lastSuccessAt"] = json!(1767220000.0);
+        feed["previousNodes"][0]["lastSuccessRevision"] = json!("rev-1");
+        feed["mergedNodes"][0]["unchanged"] = json!(false);
+        cases.push((
+            "refresh: config change resets keepRevision while preserving user fields",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["format"] = json!("xrayOutbound");
+        feed["mergedNodes"][0]["unchanged"] = json!(true);
+        feed["mergedNodes"][0]["format"] = json!("xrayProfile");
+        cases.push((
+            "refresh: legacy xrayOutbound format upgrade resets keepRevision despite unchanged",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["format"] = json!("");
+        feed["mergedNodes"][0]["unchanged"] = json!(true);
+        feed["mergedNodes"][0]["format"] = json!("xrayProfile");
+        cases.push((
+            "refresh: empty legacy format upgrade resets keepRevision",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 1"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE New"}
+        ]);
+        feed["newNodeIds"] = json!(["new-1"]);
+        cases.push((
+            "refresh: unmatched node receives host-supplied newNodeId with default user fields",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["mergedNodes"] = json!([
+            {"position": 2, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "Third"},
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "First"},
+            {"position": 1, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "Second"}
+        ]);
+        feed["newNodeIds"] = json!(["fresh-0", "fresh-2"]);
+        cases.push((
+            "refresh: out-of-order mergedNodes normalize into feed order before assigning newNodeIds",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["manualName"] = json!("Custom Name");
+        feed["previousNodes"][0]["providerName"] = json!("Old Provider");
+        feed["mergedNodes"][0]["name"] = json!("New Provider");
+        cases.push((
+            "refresh: renamed node preserves manualName and updates providerName",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["hidden"] = json!(true);
+        feed["previousNodes"][0]["favorite"] = json!(true);
+        feed["mergedNodes"][0]["hidden"] = json!(true);
+        cases.push((
+            "refresh: hidden matched node stays hidden and preserves user fields",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 2. Sticky hideURL, formatLinks, skipped ---
+    {
+        let mut feed = base_feed();
+        feed["previousHideURL"] = json!(true);
+        feed["providerHideURL"] = json!(false);
+        cases.push((
+            "refresh: sticky hideURL stays true when provider sends false (D-9b)",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousHideURL"] = json!(false);
+        feed["providerHideURL"] = json!(true);
+        cases.push((
+            "refresh: hideURL becomes true when provider sets true",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousHideURL"] = json!(false);
+        feed["providerHideURL"] = json!(false);
+        cases.push((
+            "refresh: hideURL stays false when both previous and provider are false",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousFormatLinks"] = json!({
+            "raw": "https://provider.example/raw",
+            "json": "https://provider.example/json",
+            "other": "https://provider.example/ignored"
+        });
+        feed["feedFormatLinks"] = json!({});
+        cases.push((
+            "refresh: formatLinks preserves previous raw/json/clash when feed formatLinks empty (N-1)",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousFormatLinks"] = json!({
+            "raw": "https://provider.example/old-raw",
+            "json": "https://provider.example/old-json"
+        });
+        feed["feedFormatLinks"] = json!({
+            "clash": "https://provider.example/new-clash"
+        });
+        cases.push((
+            "refresh: formatLinks replaces previous when feed provides non-empty formatLinks (N-1)",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousFormatLinks"] = json!({
+            "raw": "https://provider.example/raw",
+            "clash": "https://provider.example/clash"
+        });
+        feed["feedFormatLinks"] = json!({"json": "https://provider.example/json"});
+        feed["migratedUrl"] = json!("https://moved.example/sub");
+        cases.push((
+            "refresh: formatLinks resets to empty when migratedUrl is non-empty",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["skipped"] = json!({
+            "count": 12,
+            "kinds": ["ssh", "", "naive", "ssh", "mieru", "juicity", "anytls", "snell"]
+        });
+        cases.push((
+            "refresh: skipped deduplicates, drops empty kinds, and caps at 5",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["skipped"] = json!({
+            "count": 0,
+            "kinds": ["ssh", "naive"]
+        });
+        cases.push((
+            "refresh: skipped count 0 clears skippedServers and skippedKinds",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 3. Selection resolution & D-5 handover ---
+    {
+        let feed = base_feed();
+        cases.push((
+            "refresh: selection keep leaves current selected node unchanged",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "NL"}
+        ]);
+        feed["newNodeIds"] = json!(["new-de", "new-nl"]);
+        feed["mergeSelection"] = json!({
+            "action": "replace",
+            "candidates": [{"id": "elsewhere-1"}, {"position": 0}, {"id": "elsewhere-1"}, {"position": 1}]
+        });
+        cases.push((
+            "refresh: selection replace maps elsewhere ids and feed positions to concrete deduplicated IDs",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1"]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: selection replace with empty candidates clears selectedNodeId and sets endedSelection",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"] = json!([]);
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1", "de-1"]);
+        feed["selectionAtMerge"] = Value::Null;
+        feed["currentSelected"] = Value::Null;
+        feed["explicitImport"] = json!(true);
+        feed["mergeSelection"] = json!({"action": "select", "candidates": [{"position": 1}]});
+        cases.push((
+            "refresh: explicit import selects first tunnel server mapped from position",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n3", "format": "xrayProfile", "hidden": false, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 1"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"},
+            {"position": 2, "previousId": "n3", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 3"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-new"]);
+        feed["mergeSelection"] = json!({"action": "keep", "candidates": []});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        feed["recovery"] = json!({
+            "enabled": true,
+            "nodeIds": ["n2", "other-1", "n3", "tg-new", "other-ineligible", "n3"],
+            "eligibleElsewhere": ["other-1"]
+        });
+        cases.push((
+            "refresh: selection changed between merge and publish recomputes D-5 handover with recovery enabled",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "h1", "format": "xrayProfile", "hidden": true, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "h1", "hidden": true, "unchanged": true, "format": "xrayProfile", "name": "Hidden"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"},
+            {"position": 2, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 1"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1"]);
+        feed["mergeSelection"] = json!({"action": "keep", "candidates": []});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        feed["recovery"] = json!({
+            "enabled": false,
+            "nodeIds": ["other-1"],
+            "eligibleElsewhere": ["other-1"]
+        });
+        cases.push((
+            "refresh: selection changed with recovery disabled hands over to shown non-telegram nodes only",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE"}
+        ]);
+        feed["newNodeIds"] = json!(["de-1"]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 0}]});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("other-sub-node");
+        cases.push((
+            "refresh: selection switched to another subscription between merge and publish keeps new selection",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n2", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 2"}
+        ]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 0}]});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        cases.push((
+            "refresh: selection switched to surviving node between merge and publish keeps new selection",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1"]);
+        feed["mergeSelection"] = json!({"action": "keep", "candidates": []});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        cases.push((
+            "refresh: selection changed to removed node with no usable replacements ends selection",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 4. Explicit refresh outcomes & revision/cancellation guards ---
+    cases.push((
+        "refresh: outcome cancelled discards without applying",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "cancelled",
+            "expectedRevision": 4,
+            "currentRevision": 4
+        }),
+    ));
+    cases.push((
+        "refresh: outcome staleRevision discards without applying",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "staleRevision",
+            "expectedRevision": 4,
+            "currentRevision": 4
+        }),
+    ));
+    {
+        let feed = base_feed();
+        cases.push((
+            "refresh: feed with stale expectedRevision discards without replacing newer catalog",
+            json!({
+                "op": "refreshPlan",
+                "outcome": "feed",
+                "expectedRevision": 4,
+                "currentRevision": 5,
+                "feed": feed
+            }),
+        ));
+    }
+    cases.push((
+        "refresh: outcome approvalRequired awaits approval without touching nodes",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "approvalRequired",
+            "expectedRevision": 2,
+            "currentRevision": 2
+        }),
+    ));
+    cases.push((
+        "refresh: outcome approvalRequired with stale revision discards stale",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "approvalRequired",
+            "expectedRevision": 2,
+            "currentRevision": 3
+        }),
+    ));
+    cases.push((
+        "refresh: outcome allRefused rejects with unsupported_profile (M-13)",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "allRefused",
+            "expectedRevision": 1,
+            "currentRevision": 1
+        }),
+    ));
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["mergedNodes"] = json!([]);
+        feed["notices"] = json!([]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: feed with importedCount > 0 and empty mergedNodes/notices rejects allRefused (M-13)",
+            feed_request(feed),
+        ));
+    }
+    cases.push((
+        "refresh: outcome emptyFeed rejects with unsupported_profile",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "emptyFeed",
+            "expectedRevision": 1,
+            "currentRevision": 1
+        }),
+    ));
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(0);
+        feed["mergedNodes"] = json!([]);
+        feed["notices"] = json!([]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: feed with 0 imported and 0 notices rejects emptyFeed",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(0);
+        feed["mergedNodes"] = json!([]);
+        feed["notices"] = json!(["Subscription expired"]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: notices-only feed with 0 servers applies cleanly (M-10)",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 5. deleteNodes ---
+    cases.push((
+        "deleteNodes: remote subscription hides target, remaps perAppTargets, and prunes automation",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2", "n3"], "hiddenNodeIds": ["h0"]}
+            ],
+            "targetIds": ["n2"],
+            "perAppTargets": {"app.a": "node:n2", "app.b": "node:n1", "app.c": "direct"},
+            "automation": {"enabled": true, "nodeIds": ["n1", "n2"], "russianEntryNodeIds": ["n2", "n1"]}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: local subscription removes target permanently without hiding",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "l1",
+            "subscriptions": [
+                {"id": "local", "isLocal": true, "nodeIds": ["l1", "l2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["l2"],
+            "perAppTargets": {"app.a": "node:l2", "app.b": "proxy:127.0.0.1:1080"},
+            "automation": {"enabled": true, "nodeIds": ["l2"], "russianEntryNodeIds": ["l2"]}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: cross-subscription batch hides remote and removes local atomically",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "r1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["r1", "r2", "r3"], "hiddenNodeIds": []},
+                {"id": "local", "isLocal": true, "nodeIds": ["l1", "l2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["r2", "l2", "r3"],
+            "perAppTargets": {"app.r": "node:r3", "app.l": "node:l2", "app.keep": "node:l1"},
+            "automation": {"enabled": true, "nodeIds": ["r1", "r2", "l2"], "russianEntryNodeIds": ["r2"]}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: duplicate targetIds deduplicate cleanly",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["n2", "n2"],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: empty targetIds fails with emptyTargets",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": [],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: batch containing selectedNodeId fails atomically with cannotDeleteSelected",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2", "n3"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["n2", "n1"],
+            "perAppTargets": {"app.a": "node:n2"},
+            "automation": {"enabled": true, "nodeIds": ["n1", "n2"], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: missing or already-hidden target fails atomically with notFound",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": ["h1"]}
+            ],
+            "targetIds": ["n2", "h1"],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: batch removing last shown node in a subscription fails atomically with cannotDeleteLastNode",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "other",
+            "subscriptions": [
+                {"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []},
+                {"id": "s2", "isLocal": true, "nodeIds": ["other"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["n1", "n2"],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+
+    // --- 6. showNode ---
+    cases.push((
+        "showNode: appends hidden node to shown nodeIds and removes from hiddenNodeIds",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"], "hiddenNodeIds": ["h1", "h2"]}
+            ],
+            "nodeId": "h1"
+        }),
+    ));
+    cases.push((
+        "showNode: locates hidden node in second subscription",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"], "hiddenNodeIds": []},
+                {"id": "s2", "nodeIds": ["n2"], "hiddenNodeIds": ["h2"]}
+            ],
+            "nodeId": "h2"
+        }),
+    ));
+    cases.push((
+        "showNode: unknown or already-shown node returns notFound",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"], "hiddenNodeIds": ["h1"]}
+            ],
+            "nodeId": "n1"
+        }),
+    ));
+
+    // --- 7. reconcileCatalog ---
+    cases.push((
+        "reconcileCatalog: preserves valid selection, automation, perAppTargets, and assignments",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1", "n2"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {"s1": "r1"},
+            "perAppTargets": {"app.a": "node:n2", "app.b": "direct"},
+            "automation": {"enabled": true, "nodeIds": ["n1", "n2"], "russianEntryNodeIds": ["n2"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: clears missing selection and prunes automation and russianEntryNodeIds",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "gone",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {"s1": "r1"},
+            "perAppTargets": {"app.a": "node:n1"},
+            "automation": {"enabled": true, "nodeIds": ["gone", "n1"], "russianEntryNodeIds": ["gone", "n1"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: disables automation when no listed node survives",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {},
+            "perAppTargets": {},
+            "automation": {"enabled": true, "nodeIds": ["gone1", "gone2"], "russianEntryNodeIds": ["gone1"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: removedSourceId excludes source nodes, drops assignment, rewrites perAppTargets, clears selection",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "s2-n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["s1-n1"]},
+                {"id": "s2", "nodeIds": ["s2-n1", "s2-n2"]}
+            ],
+            "removedSourceId": "s2",
+            "assignments": {"s1": "r1", "s2": "r2"},
+            "perAppTargets": {"app.gone": "node:s2-n2", "app.keep": "node:s1-n1", "app.proxy": "proxy:127.0.0.1:8080"},
+            "automation": {"enabled": true, "nodeIds": ["s2-n1", "s1-n1"], "russianEntryNodeIds": ["s2-n1"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: removedSourceId scopes perAppTargets remapping to removed source and keeps unrelated missing targets",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "s1-n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["s1-n1"]},
+                {"id": "s2", "nodeIds": ["s2-n1"]}
+            ],
+            "removedSourceId": "s2",
+            "assignments": {"s1": "r1", "s2": "r2"},
+            "perAppTargets": {
+                "app.missing": "node:gone",
+                "app.removed": "node:s2-n1",
+                "app.kept": "node:s1-n1"
+            },
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: rewrites dangling node targets to routing while keeping non-node targets",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": null,
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {},
+            "perAppTargets": {
+                "app.dangling": "node:missing",
+                "app.live": "node:n1",
+                "app.direct": "direct",
+                "app.routing": "routing",
+                "app.proxy": "proxy:socks5://127.0.0.1:1080"
+            },
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+
+    cases
+}
+
+#[test]
+fn catalog_mutation_fixture() {
+    let cases = catalog_mutation_cases();
+    assert!(
+        cases.len() >= 40,
+        "expected >= 40 cases, got {}",
+        cases.len()
+    );
+    let mut expected_cases = Vec::with_capacity(cases.len());
+    for (name, payload) in cases {
+        let (status, response) = call("catalogMutation", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(response["schemaVersion"], 1, "{name}: {response}");
+        expected_cases.push(json!({
+            "name": name,
+            "payload": payload,
+            "response": response,
+        }));
+    }
+
+    let expected_text = format_catalog_mutations_fixture(&expected_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(CATALOG_MUTATIONS_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(CATALOG_MUTATIONS_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(committed["schemaVersion"], 1);
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(
+            committed_case, expected_case,
+            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
+        );
+        let (status, actual) = call("catalogMutation", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
+    );
+}
+
+#[test]
+fn catalog_mutation_rejects_malformed_and_positional_payloads() {
+    let valid_feed = base_feed();
+    let valid_delete = json!({
+        "op": "deleteNodes",
+        "selectedNodeId": "n1",
+        "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}],
+        "targetIds": ["n2"],
+        "perAppTargets": {},
+        "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+    });
+    let valid_reconcile = json!({
+        "op": "reconcileCatalog",
+        "selectedNodeId": "n1",
+        "subscriptions": [{"id": "s1", "nodeIds": ["n1"]}],
+        "removedSourceId": null,
+        "assignments": {},
+        "perAppTargets": {},
+        "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+    });
+
+    let mut bad_payloads = vec![
+        // Non-object top-level payload & missing/non-string/unknown op
+        json!(null),
+        json!([]),
+        json!(["refreshPlan", "cancelled", 1, 1]),
+        json!("refreshPlan"),
+        json!(42),
+        json!({}),
+        json!({"op": null}),
+        json!({"op": 0}),
+        json!({"op": ["refreshPlan"]}),
+        json!({"op": {"refreshPlan": null}}),
+        json!({"op": "unknownOp"}),
+        // refreshPlan: non-string outcome, missing required fields, unknown fields, positional feed/nested arrays
+        json!({"op": "refreshPlan", "outcome": 0, "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": {"cancelled": null}, "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "unknown", "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1, "currentRevision": 1, "extra": true}),
+        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1, "feed": null}),
+        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1, "feed": []}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1, "currentRevision": 1, "feed": "bad"}),
+        // deleteNodes: positional arrays, missing required fields, unknown fields, duplicate subs/nodes
+        json!({"op": "deleteNodes", "subscriptions": [["s1", false, ["n1"], []]], "targetIds": ["n1"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [], "targetIds": ["n1"], "perAppTargets": [], "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [], "targetIds": ["n1"], "perAppTargets": {}, "automation": [false, [], []]}),
+        json!({"op": "deleteNodes", "subscriptions": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [], "targetIds": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "extra": 1}),
+        json!({"op": "deleteNodes", "selectedNodeId": "n1", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}], "targetIds": ["n2"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "allowDeleteSelected": true}),
+        json!({"op": "deleteNodes", "selectedNodeId": "n1", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}], "targetIds": ["n2"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "allowDeleteLastNode": true}),
+        json!({"op": "deleteNodes", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}, {"id": "s1", "isLocal": false, "nodeIds": ["n2"], "hiddenNodeIds": []}], "targetIds": ["n2"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}, {"id": "s2", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}], "targetIds": ["n1"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        // showNode: positional arrays, missing required fields, unknown fields
+        json!({"op": "showNode", "subscriptions": [["s1", [], ["h1"]]], "nodeId": "h1"}),
+        json!({"op": "showNode", "subscriptions": []}),
+        json!({"op": "showNode", "nodeId": "h1"}),
+        json!({"op": "showNode", "subscriptions": [], "nodeId": "h1", "extra": 1}),
+        // reconcileCatalog: positional arrays, missing required fields, unknown fields
+        json!({"op": "reconcileCatalog", "subscriptions": [["s1", ["n1"]]], "assignments": {}, "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": {}, "perAppTargets": [], "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": {}, "perAppTargets": {}, "automation": [false, [], []]}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": {}, "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "extra": 1}),
+    ];
+
+    // Nested feed mutations: positional arrays, non-string action, unknown keys, missing required fields, bad refs
+    {
+        let mut feed = valid_feed.clone();
+        feed["previousNodes"] = json!([["n1", "xrayProfile", false, false]]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["previousNodes"][0]["groupOverrides"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergedNodes"] = json!([[0, "n1", false, true, "xrayProfile", "US 1"]]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] = json!(["keep", []]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] = json!({"action": 0, "candidates": []});
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] =
+            json!({"action": "replace", "candidates": [{"id": "a", "position": 0}]});
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 5}]});
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["recovery"] = json!([false, [], []]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["skipped"] = json!([0, []]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["previousFormatLinks"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["feedFormatLinks"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed.as_object_mut().unwrap().remove("importedCount");
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed.as_object_mut().unwrap().remove("providerHideURL");
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["extra"] = json!(1);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergedNodes"][0]["previousId"] = json!("missing-prev");
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergedNodes"][0]["previousId"] = Value::Null;
+        feed["newNodeIds"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "A"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "B"}
+        ]);
+        feed["newNodeIds"] = json!(["n1"]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut req = valid_delete.clone();
+        req["automation"].as_object_mut().unwrap().remove("enabled");
+        bad_payloads.push(req);
+    }
+    {
+        let mut req = valid_reconcile.clone();
+        req["automation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("russianEntryNodeIds");
+        bad_payloads.push(req);
+    }
+
+    for payload in bad_payloads {
+        let (status, reply) = call("catalogMutation", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+}
+
+#[test]
+fn catalog_mutation_handles_multi_subscription_catalog_above_per_subscription_cap() {
+    let sub_a: Vec<String> = (0..9000).map(|i| format!("a-{i}")).collect();
+    let sub_b: Vec<String> = (0..9000).map(|i| format!("b-{i}")).collect();
+
+    let (status, del_reply) = call(
+        "catalogMutation",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "a-0",
+            "subscriptions": [
+                {"id": "sub-a", "isLocal": false, "nodeIds": sub_a, "hiddenNodeIds": []},
+                {"id": "sub-b", "isLocal": true, "nodeIds": sub_b, "hiddenNodeIds": []}
+            ],
+            "targetIds": ["b-8999"],
+            "perAppTargets": {"app.b": "node:b-8999"},
+            "automation": {"enabled": true, "nodeIds": ["a-0", "b-8999"], "russianEntryNodeIds": []}
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{del_reply}");
+    assert_eq!(del_reply["ok"], true);
+    assert_eq!(del_reply["remappedPerAppTargets"]["app.b"], "routing");
+
+    let (status, show_reply) = call(
+        "catalogMutation",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "sub-a", "nodeIds": sub_a, "hiddenNodeIds": ["a-hidden"]},
+                {"id": "sub-b", "nodeIds": sub_b, "hiddenNodeIds": []}
+            ],
+            "nodeId": "a-hidden"
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{show_reply}");
+    assert_eq!(show_reply["ok"], true);
+    assert_eq!(show_reply["subscriptionId"], "sub-a");
+
+    let (status, rec_reply) = call(
+        "catalogMutation",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "a-0",
+            "subscriptions": [
+                {"id": "sub-a", "nodeIds": sub_a},
+                {"id": "sub-b", "nodeIds": sub_b}
+            ],
+            "removedSourceId": "sub-b",
+            "assignments": {"sub-a": "r1", "sub-b": "r2"},
+            "perAppTargets": {"app.b": "node:b-0", "app.missing": "node:gone"},
+            "automation": {"enabled": true, "nodeIds": ["a-0", "b-0"], "russianEntryNodeIds": []}
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{rec_reply}");
+    assert_eq!(rec_reply["knownNodeIds"].as_array().unwrap().len(), 9000);
+    assert_eq!(rec_reply["perAppTargets"]["app.b"], "routing");
+    assert_eq!(rec_reply["perAppTargets"]["app.missing"], "node:gone");
+}
+
+const CATALOG_BACKUP_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/catalog_backup.json"
+);
+
+fn format_catalog_backup_fixture(about: &str, cases: &[Value]) -> String {
+    let mut out = format!(
+        "{{\n \"schemaVersion\": 1,\n \"about\": {},\n \"cases\": [\n",
+        serde_json::to_string(about).unwrap()
+    );
+    for (index, case) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if index + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+#[test]
+fn catalog_backup_fixture_matches_the_library() {
+    let committed_text = std::fs::read_to_string(CATALOG_BACKUP_FIXTURE)
+        .expect("missing catalog_backup.json fixture");
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(committed["schemaVersion"], json!(1));
+    let about = committed["about"].as_str().unwrap();
+    let cases = committed["cases"].as_array().unwrap();
+    assert!(cases.len() >= 30, "expected 30+ cases, got {}", cases.len());
+
+    let mut seen_names = std::collections::HashSet::new();
+    let mut saw_hidden_fallback_regression = false;
+    let mut regenerated = Vec::with_capacity(cases.len());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        assert!(seen_names.insert(name), "duplicate fixture case: {name}");
+        assert_eq!(case["operation"], json!("catalogBackup"), "{name}");
+        let payload = case["payload"].clone();
+        let (status, actual) = call("catalogBackup", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual["schemaVersion"], json!(1), "{name}: {actual}");
+        if name == "restore_per_app_hidden_direct_id_falls_back_to_shown_identity" {
+            saw_hidden_fallback_regression = true;
+            assert_eq!(actual["ok"], json!(true), "{name}: {actual}");
+            assert_eq!(
+                actual["restoredTargetNodeIds"],
+                json!({"dev-h": "new-shown-h-1"}),
+                "{name}: {actual}"
+            );
+            assert_eq!(
+                actual["remappedPerAppTargets"],
+                json!({"com.app": "node:new-shown-h-1"}),
+                "{name}: {actual}"
+            );
+            assert_eq!(actual["movedApps"], json!([]), "{name}: {actual}");
+        }
+        regenerated.push(json!({
+            "name": name,
+            "operation": "catalogBackup",
+            "payload": payload,
+            "response": actual,
+        }));
+    }
+    assert!(
+        saw_hidden_fallback_regression,
+        "missing hidden-direct-ID shown-identity fallback regression case"
+    );
+
+    let expected_text = format_catalog_backup_fixture(about, &regenerated);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(CATALOG_BACKUP_FIXTURE, &expected_text).unwrap();
+    }
+    let final_text = std::fs::read_to_string(CATALOG_BACKUP_FIXTURE).unwrap();
+    let final_doc: Value = serde_json::from_str(&final_text).unwrap();
+    for (committed_case, expected_case) in final_doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&regenerated)
+    {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
+    }
+    assert_eq!(
+        final_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting"
+    );
+}
+
+#[test]
+fn catalog_backup_malformed_requests_are_refused() {
+    let valid_export = json!({
+        "op": "exportPlan",
+        "subscriptions": [],
+        "routes": [],
+        "assignments": {},
+        "selectedNodeId": null,
+    });
+    let valid_restore = json!({
+        "op": "restorePlan",
+        "subscriptions": [],
+        "routes": [],
+        "assignments": {},
+        "selectedNodeId": null,
+        "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []},
+        "previousNodes": [],
+    });
+
+    for payload in [
+        // Non-object top-level payload & positional arrays.
+        json!(null),
+        json!(true),
+        json!(42),
+        json!("exportPlan"),
+        json!(["exportPlan", [], [], {}, null]),
+        json!(["restorePlan", [], [], {}, null, [[], [], []], []]),
+        // Missing, non-string, or unknown op.
+        json!({}),
+        json!({"op": null}),
+        json!({"op": 1}),
+        json!({"op": "unknownOp"}),
+        // Missing required fields (no #[serde(default)]).
+        json!({"op": "exportPlan"}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": []}),
+        json!({"op": "exportPlan", "subscriptions": [{"id": "s1", "name": "S1"}], "routes": [], "assignments": {}}),
+        json!({"op": "restorePlan"}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "nodes": [], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": [], "routeIds": []}, "previousNodes": []}),
+        // Positional arrays for nested structs/maps.
+        json!({"op": "exportPlan", "subscriptions": [["s1", "S1", true, false, false, []]], "routes": [], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [["r1", null]], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [], "assignments": []}),
+        json!({"op": "restorePlan", "subscriptions": [["s1", true, false, [], []]], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": [], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [["n1", "xrayProfile", null]], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [], "hiddenNodes": [["h1", "xrayProfile", null]]}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [["r1", null]], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": ["r"]}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": [[], [], []], "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [["p1", "xrayProfile", null]]}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": [], "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "perAppTargets": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "perAppProcesses": {}}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "perAppServerIds": "n1"}),
+        // Unknown fields (deny_unknown_fields at every level).
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [], "assignments": {}, "extra": 1}),
+        json!({"op": "exportPlan", "subscriptions": [{"id": "s1", "name": "S1", "isLocal": true, "hideUrl": false, "hasHiddenLocalNode": false, "shownNodeIds": [], "extra": 1}], "routes": [], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [{"id": "r1", "extra": 1}], "assignments": {}}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "extra": 1}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": [], "extra": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": "xrayProfile", "extra": 1}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        // Invalid enum / field types (including serde unit-enum object shapes).
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": "xrayOutbound"}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": {"xrayProfile": null}}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": {"telegram": null}}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [], "hiddenNodes": [{"id": "h1", "format": {"xrayProfile": null}}]}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [], "hiddenNodes": [{"id": "h1", "format": {"telegram": null}}]}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [{"id": "p1", "format": "bogus"}]}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [{"id": "p1", "format": {"xrayProfile": null}}]}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [{"id": "p1", "format": {"telegram": null}}]}),
+        json!({"op": "exportPlan", "subscriptions": [{"id": "s1", "name": "S1", "isLocal": true, "hideUrl": "yes", "hasHiddenLocalNode": false, "shownNodeIds": []}], "routes": [], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [], "assignments": {}, "selectedNodeId": 123}),
+    ] {
+        let (status, reply) = call("catalogBackup", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+
+    // Sanity check valid baselines succeed.
+    assert_eq!(call("catalogBackup", valid_export).0, ELARNI_STATUS_OK);
+    assert_eq!(call("catalogBackup", valid_restore).0, ELARNI_STATUS_OK);
+}
+
+#[test]
+fn catalog_backup_restore_handles_16385_previous_nodes_without_targets() {
+    let previous_nodes: Vec<Value> = (0..16_385)
+        .map(|i| json!({"id": format!("prev-{i}"), "format": "telegram", "identity": null}))
+        .collect();
+    let (status, reply) = call(
+        "catalogBackup",
+        json!({
+            "op": "restorePlan",
+            "subscriptions": [],
+            "routes": [],
+            "assignments": {},
+            "selectedNodeId": null,
+            "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []},
+            "previousNodes": previous_nodes,
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+}
+
+#[test]
+fn catalog_backup_cross_writer_profile_compiles_with_select_group() {
+    let profile = json!({
+        "outbounds": [
+            {"tag": "one", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1081}]}},
+            {"tag": "two", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1082}]}},
+            {"tag": "PROXY", "protocol": "blackhole"}
+        ],
+        "elarniGroups": [
+            {"name": "PROXY", "type": "select", "options": ["one", "two"], "selected": "two"}
+        ],
+        "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+    });
+    let (status, compiled) = call(
+        "compileProfile",
+        json!({
+            "profile": profile,
+            "socksPort": 10808
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{compiled}");
+    let cfg: Value = serde_json::from_str(compiled["configUtf8"].as_str().unwrap()).unwrap();
+    let proxy = cfg["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "PROXY")
+        .unwrap();
+    assert_eq!(proxy["settings"]["servers"][0]["port"], json!(1082));
 }

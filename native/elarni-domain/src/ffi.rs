@@ -316,6 +316,40 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "managedRefreshSchedule" => {
+            // Guard top-level payload, nested struct fields, and string enum discriminants so
+            // serde never accepts positional JSON arrays or externally-tagged enum objects.
+            let valid_shape = envelope.payload.as_object().is_some_and(|fields| {
+                fields.get("op").is_some_and(Value::is_string)
+                    && fields.get("mode").is_none_or(Value::is_string)
+                    && fields.get("action").is_none_or(Value::is_string)
+                    && fields
+                        .get("failureKind")
+                        .is_none_or(|value| value.is_null() || value.is_string())
+                    && fields.get("state").is_none_or(Value::is_object)
+            });
+            if !valid_shape {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid managed refresh schedule payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<crate::subscription::ManagedScheduleRequest>(
+                envelope.payload,
+            ) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid managed refresh schedule payload"}),
+                );
+            };
+            match crate::subscription::managed_refresh_schedule(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "subscriptionMerge" => {
             let Ok(payload) =
                 serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload)
@@ -338,6 +372,95 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "subscriptionFetchOptions" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid subscription fetch options payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<crate::subscription::FetchOptionsRequest>(
+                envelope.payload,
+            ) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid subscription fetch options payload"}),
+                );
+            };
+            match crate::subscription::subscription_fetch_options(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
+        "sharingEligibility" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid sharing eligibility payload"}),
+                );
+            }
+            match crate::subscription::sharing_eligibility(envelope.payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
+        "approvalEligibility" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid approval eligibility payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<
+                crate::subscription::ApprovalEligibilityRequest,
+            >(envelope.payload) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid approval eligibility payload"}),
+                );
+            };
+            match crate::subscription::approval_eligibility(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
+        "catalogMutation" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid catalog mutation payload"}),
+                );
+            }
+            if !envelope.payload.get("op").is_some_and(Value::is_string) {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid catalog mutation op"}),
+                );
+            }
+            match crate::subscription::catalog_mutation(envelope.payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
+        "catalogBackup" => match crate::subscription::catalog_backup(envelope.payload) {
+            Ok(reply) => (ELARNI_STATUS_OK, reply),
+            Err(error) => (
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"error": error.to_string()}),
+            ),
+        },
         "profileEndpoints" | "prepareConfig" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -541,6 +664,26 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                     json!({"code":"invalidClientInput", "error": error.to_string()}),
                 ),
             }
+        }
+        "classifyLinkAction" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid link action payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<crate::link_action::ClassifyLinkActionRequest>(
+                envelope.payload,
+            ) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"code": "invalidPayload", "error": "invalid link action payload"}),
+                );
+            };
+            (
+                ELARNI_STATUS_OK,
+                json!(crate::link_action::classify_link_action(&payload.link)),
+            )
         }
         // Routing explanations (routing_explain.rs documents each request and response).
         "routingOverview" => {

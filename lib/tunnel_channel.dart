@@ -16,23 +16,23 @@ enum ConnectionAction {
   toggle,
   status;
 
-  static ConnectionAction? fromLink(String value) {
-    final uri = Uri.tryParse(value);
-    if (value != value.trim() ||
-        uri == null ||
-        !{'elarni', 'incy', 'happ'}.contains(uri.scheme.toLowerCase()) ||
-        uri.userInfo.isNotEmpty ||
-        uri.hasPort ||
-        uri.hasQuery ||
-        uri.hasFragment ||
-        (uri.path.isNotEmpty && uri.path != '/'))
-      return null;
-    return switch (uri.host.toLowerCase()) {
-      'connect' || 'open' => connect,
-      'disconnect' || 'close' => disconnect,
-      'toggle' => toggle,
-      'status' => status,
-      _ => null,
+  static ConnectionAction? decode(Map<String, Object?> reply) {
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw const FormatException('Unsupported link action schema version.');
+    }
+    return switch (reply['kind']) {
+      'nonCommand' => reply['action'] == null
+          ? null
+          : throw const FormatException('Unexpected action for nonCommand link.'),
+      'action' => switch (reply['action']) {
+        'connect' => connect,
+        'disconnect' => disconnect,
+        'toggle' => toggle,
+        'status' => status,
+        _ => throw const FormatException('Unknown link action.'),
+      },
+      _ => throw const FormatException('Invalid link action kind.'),
     };
   }
 }
@@ -2088,10 +2088,15 @@ String canonicalDesktopSubscriptionStatus(
 
 final class SubscriptionGroup {
   static bool validFallbackHost(String host) {
+    final bracketed = host.startsWith('[') && host.endsWith(']');
     final uri = Uri.tryParse('https://$host');
     return host.isNotEmpty &&
         host.length <= 253 &&
         RegExp(r'^[a-zA-Z0-9.\-:\[\]]+$').hasMatch(host) &&
+        (bracketed ||
+            (!host.contains(':') &&
+                !host.contains('[') &&
+                !host.contains(']'))) &&
         uri != null &&
         uri.host.isNotEmpty &&
         uri.userInfo.isEmpty &&

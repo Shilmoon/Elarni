@@ -1,10 +1,62 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/desktop_catalog.dart';
 
 import 'support/subscription_domain.dart';
 
+String _canonicalKey(Object? value) {
+  if (value is Map) {
+    final keys = value.keys.map((k) => k.toString()).toList()..sort();
+    return '{${keys.map((k) => '${jsonEncode(k)}:${_canonicalKey(value[k])}').join(',')}}';
+  }
+  if (value is List) return '[${value.map(_canonicalKey).join(',')}]';
+  if (value is num) return jsonEncode(value.toDouble());
+  return jsonEncode(value);
+}
+
+final class _ManagedFixture {
+  _ManagedFixture._(this.cases, this._byKey);
+  factory _ManagedFixture.load() {
+    final decoded = jsonDecode(File('native/elarni-domain/tests/fixtures/managed_refresh_schedule.json').readAsStringSync()) as Map<String, Object?>;
+    final cases = [for (final item in decoded['cases']! as List<Object?>) catalogMap(item)];
+    final byKey = <String, CatalogMap>{};
+    for (final entry in cases) {
+      final key = _canonicalKey(entry['payload']);
+      if (byKey.containsKey(key)) throw StateError('Duplicate key: $key');
+      byKey[key] = catalogMap(entry['response']);
+    }
+    return _ManagedFixture._(cases, byKey);
+  }
+  final List<CatalogMap> cases;
+  final Map<String, CatalogMap> _byKey;
+  CatalogMap lookup(CatalogMap payload) => _byKey[_canonicalKey(payload)] ?? (throw StateError('Unexpected managedRefreshSchedule payload: $payload'));
+}
+
+// Stand-in for legacy tests using arbitrary timestamps; rules are pinned in the fixture replay test below.
+CatalogMap _managedDomainStandIn(_ManagedFixture fixture, CatalogMap payload) => switch (payload['op']) {
+  'retryDelay' => fixture.lookup(payload),
+  'clockCheck' => () {
+    final at = payload['at'] as num?, now = payload['now']! as num, longest = payload['longest']! as num;
+    final clamped = at != null && at > now + longest + 3600;
+    return <String, Object?>{'schemaVersion': 1, 'due': at != null && (at <= now || clamped), 'effectiveAt': clamped ? now : at};
+  }(),
+  'managedOutcome' => () {
+    final now = payload['now']! as num, interval = (payload['interval'] as num?) ?? 86400;
+    final failed = payload['failed']! as bool, failures = failed ? (payload['previousFailures'] as int? ?? 0) + 1 : 0;
+    final delay = failed ? (fixture.lookup({'op': 'retryDelay', 'failures': failures, 'mode': 'cap'})['delay']! as num) : interval;
+    final computed = now + delay, existing = payload['existingNextAt'] as num?;
+    final keep = payload['hasApprovalRequired'] == true && existing != null && existing <= now + interval &&
+        (payload['preserveExistingApproval'] == true || existing > computed);
+    return <String, Object?>{'schemaVersion': 1, 'failures': failures, 'nextRefreshAt': keep ? existing : computed};
+  }(),
+  _ => throw StateError('Unexpected op: ${payload['op']}'),
+};
+
 void main() {
+  final managedFixture = _ManagedFixture.load();
   test(
     'managed lists refresh independently and keep the last good download',
     () async {
@@ -25,6 +77,10 @@ void main() {
           'mergeManagedRouting' => {
             'routeModel': {'lists': payload['lists']},
           },
+          'managedRefreshSchedule' => _managedDomainStandIn(
+            managedFixture,
+            payload,
+          ),
           _ => throw StateError(operation),
         },
         clock: () => now,
@@ -115,6 +171,10 @@ void main() {
           'mergeManagedRouting' => {
             'routeModel': {'lists': payload['lists']},
           },
+          'managedRefreshSchedule' => _managedDomainStandIn(
+            managedFixture,
+            payload,
+          ),
           _ => throw StateError(operation),
         },
         clock: () => now,
@@ -194,7 +254,9 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (_, _) async => {},
-      (_, _) => {},
+      (operation, payload) => operation == 'managedRefreshSchedule'
+          ? _managedDomainStandIn(managedFixture, payload)
+          : throw StateError(operation),
       clock: () => now,
     );
     final written = catalog.now + 86400;
@@ -217,7 +279,9 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (_, _) async => {},
-      (_, _) => {},
+      (operation, payload) => operation == 'managedRefreshSchedule'
+          ? _managedDomainStandIn(managedFixture, payload)
+          : throw StateError(operation),
       clock: () => now,
     );
     catalog.putRoute({
@@ -351,6 +415,10 @@ void main() {
         'mergeManagedRouting' => {
           'routeModel': {'lists': payload['lists']},
         },
+        'managedRefreshSchedule' => _managedDomainStandIn(
+          managedFixture,
+          payload,
+        ),
         _ => throw StateError(operation),
       },
       clock: () => now,
@@ -367,5 +435,87 @@ void main() {
     expect(catalog.route(id)['managedError'], isNull);
     expect(catalog.route(id)['managedFailures'], 0);
     expect(catalog.route(id)['managedApprovalRequired'], isEmpty);
+  });
+
+  test('managedRefreshSchedule golden fixture replays through DesktopCatalog', () async {
+    final now = DateTime.fromMillisecondsSinceEpoch(1767225600 * 1000);
+    final hitPayloads = <String>{};
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (_, _) async => {'body': 'ok.example'},
+      (operation, payload) => switch (operation) {
+        'parseManagedDomains' => {'domains': ['full:${payload['text']}']},
+        'mergeManagedRouting' => {'routeModel': {'lists': payload['lists']}},
+        'managedRefreshSchedule' => () {
+          hitPayloads.add(_canonicalKey(payload));
+          return managedFixture.lookup(payload);
+        }(),
+        _ => throw StateError(operation),
+      },
+      clock: () => now,
+    );
+    for (final entry in managedFixture.cases) {
+      final name = entry['name'] as String?;
+      final payload = catalogMap(entry['payload']), response = catalogMap(entry['response']);
+      switch (payload['op']) {
+        case 'retryDelay' when payload['mode'] == 'cap':
+          expect(catalog.managedRetryDelay(payload['failures']! as int), (response['delay']! as num).round(), reason: name);
+        case 'retryDelay' when payload['mode'] == 'reset':
+          final f = payload['failures']! as int;
+          expect(response['delay'], f >= 4 ? isNull : isA<num>(), reason: name);
+          expect(response['nextRetryIndex'], f >= 4 ? 0 : f, reason: name);
+        case 'clockCheck':
+          expect(catalog.refreshDue(payload['at'], payload['longest']! as num), response['due'], reason: name);
+        case 'managedOutcome':
+          final hasApproval = payload['hasApprovalRequired'] == true, preserve = payload['preserveExistingApproval'] == true;
+          final shouldFail = payload['failed'] == true;
+          if (hasApproval && !shouldFail) {
+            // Rust-only contract case: host full refresh with outstanding approval records failure.
+            continue;
+          }
+          catalog.putRoute({
+            'id': 'fixture-route',
+            'profile': {
+              'ManagedSources': [
+                {'id': 'm1', 'url': 'https://m1.example/list', 'destination': 'proxy', 'matchMode': 'exact'},
+                {'id': 'm2', 'url': 'https://m2.example/list', 'destination': 'proxy', 'matchMode': 'exact'},
+              ],
+            },
+            'lists': <String, Object?>{}, 'routeModel': <String, Object?>{},
+            'managedFailures': payload['previousFailures'], 'nextManagedRefreshAt': payload['existingNextAt'],
+            'managedApprovalRequired': hasApproval ? ['https://m2.example/list'] : <String>[],
+          });
+          await catalog.refreshManaged(
+            'fixture-route',
+            sourceId: preserve ? 'm1' : null,
+            fetch: (_, req) async {
+              if (hasApproval && !preserve && req['url'] == 'https://m2.example/list') {
+                return {'warning': {'riskCodes': ['privateTarget']}};
+              }
+              if (shouldFail) throw PlatformException(code: 'fetch_failed');
+              return {'body': 'ok.example'};
+            },
+          );
+          final stored = catalog.route('fixture-route');
+          expect(stored['managedFailures'], response['failures'], reason: name);
+          expect(stored['nextManagedRefreshAt'], response['nextRefreshAt'], reason: name);
+      }
+    }
+    catalog.putRoute({'id': 'geo-route', 'profile': <String, Object?>{}, 'routeModel': <String, Object?>{}, 'geofileStatus': 'ready'});
+    for (final expected in [60, 300, 1800, 1800]) {
+      catalog.geofilesFailed('geo-route', desktopError('fetch_failed'));
+      expect(catalog.route('geo-route')['nextGeoRefreshAt'], catalog.now + expected);
+    }
+    for (final entry in managedFixture.cases) {
+      final p = catalogMap(entry['payload']), op = p['op'];
+      final hostManagedOutcome =
+          op == 'managedOutcome' &&
+          !(p['hasApprovalRequired'] == true && p['failed'] != true);
+      if (op == 'clockCheck' ||
+          hostManagedOutcome ||
+          (op == 'retryDelay' && p['mode'] == 'cap')) {
+        expect(hitPayloads, contains(_canonicalKey(p)), reason: 'Missed fixture case: ${entry['name']}');
+      }
+    }
   });
 }

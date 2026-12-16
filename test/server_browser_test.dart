@@ -25,6 +25,7 @@ SubscriptionNode server(
   String name,
   String protocol, {
   bool selected = false,
+  ParsedServerLocation? location,
 }) => SubscriptionNode(
   id: id,
   name: name,
@@ -32,6 +33,7 @@ SubscriptionNode server(
   transport: 'tcp',
   security: 'tls',
   selected: selected,
+  location: location,
 );
 
 SubscriptionSnapshot countryFixture() => SubscriptionSnapshot(
@@ -48,9 +50,9 @@ SubscriptionSnapshot countryFixture() => SubscriptionSnapshot(
       },
       actions: const ['banner'],
       nodes: [
-        server('nl-vless', '🇳🇱 Amsterdam 01', 'VLESS'),
-        server('nl-trojan', 'Netherlands • Amsterdam 02', 'Trojan'),
-        server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true),
+        server('nl-vless', '🇳🇱 Amsterdam 01', 'VLESS', location: const ParsedServerLocation(code: 'NL', displayName: 'Amsterdam 01')),
+        server('nl-trojan', 'Netherlands • Amsterdam 02', 'Trojan', location: const ParsedServerLocation(code: 'NL', displayName: 'Netherlands • Amsterdam 02')),
+        server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true, location: const ParsedServerLocation(code: 'DE', displayName: 'Frankfurt')),
         server('unknown', 'Private server', 'Shadowsocks'),
       ],
     ),
@@ -58,7 +60,7 @@ SubscriptionSnapshot countryFixture() => SubscriptionSnapshot(
       id: 'travel',
       name: 'Travel',
       status: 'ready',
-      nodes: [server('nl-vmess', 'NL Rotterdam', 'VMess')],
+      nodes: [server('nl-vmess', 'NL Rotterdam', 'VMess', location: const ParsedServerLocation(code: 'NL', displayName: 'NL Rotterdam'))],
     ),
   ],
 );
@@ -214,53 +216,49 @@ void main() {
   }
 
   test(
-    'location uses explicit country labels and leaves ambiguous names alone',
+    'location reads Rust snapshot metadata and cache without re-parsing in Dart',
     () {
-      for (final name in [
-        '🇳🇱 Amsterdam',
-        'Netherlands 01',
-        'Нидерланды 02',
-        'NL-03',
-        '[NL] 04',
-      ]) {
-        expect(ServerLocation.fromName(name)?.code, 'NL', reason: name);
-      }
+      addTearDown(() {
+        ServerLocation.clearCache();
+        appLocale = const Locale('en');
+      });
+      ServerLocation.clearCache();
+      // Nodes without domain-parsed location metadata never invoke a Dart fallback parser.
+      final unparsedNl = server('nl', '🇳🇱 Amsterdam 01', 'VLESS');
+      final unparsedRu = server('ru', '🇷🇺 Moscow relay', 'VLESS');
+      expect(ServerLocation.of(unparsedNl), isNull);
+      expect(ServerLocation.displayNameOf(unparsedNl), '🇳🇱 Amsterdam 01');
+      expect(ServerLocation.isRussianEntry(unparsedNl), isFalse);
+      expect(ServerLocation.of(unparsedRu), isNull);
+      expect(ServerLocation.isRussianEntry(unparsedRu), isFalse);
+      expect(ServerLocation.fromName('🇳🇱 Amsterdam'), isNull);
+      expect(ServerLocation.displayName('🇳🇱 Amsterdam 01'), '🇳🇱 Amsterdam 01');
+      expect(ServerLocation.russianEntry('🇷🇺 → 🇩🇪'), isFalse);
+
+      // Direct node metadata and cached parses resolve localized country names and flags.
+      final parsedNl = server('nl2', '🇳🇱 Amsterdam 01', 'VLESS', location: const ParsedServerLocation(code: 'NL', displayName: 'Amsterdam 01'));
+      final flagOnlyEu = server('eu', '🇪🇺', 'VLESS', location: const ParsedServerLocation(code: 'EU'));
+      final ruChain = server('chain', '🇷🇺 → 🇩🇪', 'VLESS', location: const ParsedServerLocation(russianEntry: true, displayName: '🇷🇺 → 🇩🇪'));
+      expect(ServerLocation.of(parsedNl)?.code, 'NL');
+      expect(ServerLocation.of(parsedNl)?.name, 'Netherlands');
+      expect(ServerLocation.displayNameOf(parsedNl), 'Amsterdam 01');
+      expect(ServerLocation.isRussianEntry(parsedNl), isFalse);
+      expect(ServerLocation.of(flagOnlyEu)?.code, 'EU');
+      expect(ServerLocation.displayNameOf(flagOnlyEu), 'European Union');
+      expect(ServerLocation.of(ruChain), isNull);
+      expect(ServerLocation.displayNameOf(ruChain), '🇷🇺 → 🇩🇪');
+      expect(ServerLocation.isRussianEntry(ruChain), isTrue);
+
+      // Remembered parses back name-based lookups and nodes omitting inline location.
+      ServerLocation.remember('🇺🇸 New York', const ParsedServerLocation(code: 'US', displayName: 'New York'));
       expect(ServerLocation.fromName('🇺🇸 New York')?.name, 'United States');
-      expect(ServerLocation.fromName('United Kingdom 01')?.code, 'GB');
-      for (final (name, code) in [
-        ('UK London', 'GB'),
-        ('[UK] 02', 'GB'),
-        ('UAE Dubai', 'AE'),
-        ('UAE-01', 'AE'),
-        ('ОАЭ 03', 'AE'),
-        ('CF | 🇩🇪 Frankfurt', 'DE'),
-        ('🇺🇸 New Jersey', 'US'),
-        ('🇪🇺 Europe', 'EU'),
-        ('EU-01', 'EU'),
-        ('European Union 02', 'EU'),
-        ('Евросоюз 03', 'EU'),
-        // A named member country is more specific than the EU flag.
-        ('🇪🇺 🇩🇪 Frankfurt', 'DE'),
-      ]) {
-        expect(ServerLocation.fromName(name)?.code, code, reason: name);
-      }
-      for (final name in [
-        'Private server',
-        'Amsterdam',
-        'Fast online',
-        'Connect IN seconds',
-        '🇳🇱 → 🇩🇪',
-        'Netherlands / Germany',
-        // Cloudflare and US places, not the Central African Republic or Jersey.
-        'CF | Fast',
-        'New Jersey 01',
-        'Jersey City',
-        'New Mexico',
-      ]) {
-        expect(ServerLocation.fromName(name), isNull, reason: name);
-      }
-      expect(ServerLocation.displayName('🇳🇱 Amsterdam 01'), 'Amsterdam 01');
-      expect(ServerLocation.fromName('🇪🇺')?.name, 'European Union');
+      expect(ServerLocation.displayName('🇺🇸 New York'), 'New York');
+      expect(ServerLocation.of(server('us', '🇺🇸 New York', 'VLESS'))?.code, 'US');
+      expect(ServerLocation.fromCode('EU')?.name, 'European Union');
+      appLocale = const Locale('ru');
+      expect(ServerLocation.of(parsedNl)?.name, 'Нидерланды');
+      expect(ServerLocation.displayNameOf(flagOnlyEu), 'Европейский союз');
+      expect(ServerLocation.fromCode('XX'), isNull);
     },
   );
 
@@ -357,7 +355,7 @@ void main() {
         appLocale = const Locale('en');
       });
       ServerLocation.clearCache();
-      // Confirm Dart fallback alone does not recognize CLDR "Türkiye", so TR must come from snapshot metadata.
+      // Confirm uncached names return null until snapshot metadata arrives.
       expect(ServerLocation.fromName('Türkiye Istanbul'), isNull);
       ServerLocation.clearCache();
       final batchSizes = <int>[];
@@ -511,7 +509,7 @@ void main() {
 
   testWidgets('EU location renders the EU flag', (tester) async {
     await tester.pumpWidget(
-      LocationFlag(location: ServerLocation.fromName('🇪🇺 Europe')),
+      LocationFlag(location: ServerLocation.fromCode('EU')),
     );
     expect(tester.widget<CountryFlag>(find.byType(CountryFlag)).flagCode, 'eu');
   });
@@ -1300,7 +1298,7 @@ void main() {
                 name: 'Travel',
                 status: 'ready',
                 metadata: const {'hideURL': true},
-                nodes: [server('nl-vmess', 'NL Rotterdam', 'VMess')],
+                nodes: [server('nl-vmess', 'NL Rotterdam', 'VMess', location: const ParsedServerLocation(code: 'NL', displayName: 'NL Rotterdam'))],
               ),
             ],
           );
@@ -1410,7 +1408,7 @@ void main() {
               name: 'My servers',
               status: 'ready',
               isLocal: true,
-              nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true)],
+              nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true, location: const ParsedServerLocation(code: 'DE', displayName: 'Frankfurt'))],
             ),
           ],
         );
@@ -1482,7 +1480,7 @@ void main() {
               name: 'My servers',
               status: 'ready',
               isLocal: true,
-              nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true)],
+              nodes: [server('de', '🇩🇪 Frankfurt', 'VLESS', selected: true, location: const ParsedServerLocation(code: 'DE', displayName: 'Frankfurt'))],
             ),
           ],
         );

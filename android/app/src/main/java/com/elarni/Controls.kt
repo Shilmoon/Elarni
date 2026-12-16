@@ -70,14 +70,29 @@ fun openConnectOutcome(expected: String, action: String?, token: String?): OpenC
 
 enum class ViewLinkAction { CONNECT, DISCONNECT, STATUS, IMPORT }
 
+/** Strictly decodes a v1 `classifyLinkAction` domain reply. */
+internal fun decodeLinkAction(reply: JSONObject): String? {
+    if ((reply.opt("schemaVersion") as? Int) != 1) throw AppFailure("invalid_input")
+    return when (reply.opt("kind") as? String) {
+        "nonCommand" -> if (reply.isNull("action")) null else throw AppFailure("invalid_input")
+        "action" -> (reply.opt("action") as? String)
+            ?.takeIf { it in setOf("connect", "disconnect", "toggle", "status") }
+            ?: throw AppFailure("invalid_input")
+        else -> throw AppFailure("invalid_input")
+    }
+}
+
 /** Classifies an exported `ACTION_VIEW` URI for confirmation or status display in [MainActivity]. */
-fun classifyViewLink(link: String, connection: String): ViewLinkAction {
-    val uri = runCatching { java.net.URI(link) }.getOrNull()
-    val action = if (link == link.trim() && uri != null && uri.scheme?.lowercase() in listOf("elarni", "incy", "happ") &&
-        uri.rawUserInfo == null && uri.port == -1 && uri.rawQuery == null && uri.rawFragment == null && uri.rawPath in listOf("", "/")) uri.host?.lowercase() else null
+fun classifyViewLink(
+    link: String,
+    connection: String,
+    classify: (String) -> JSONObject = { Native.domain("classifyLinkAction", obj("link" to it)) },
+): ViewLinkAction {
+    if (link.length > 4 * 1024 * 1024) return ViewLinkAction.IMPORT
+    val action = runCatching { decodeLinkAction(classify(link)) }.getOrNull()
     return when (action) {
-        "connect", "open" -> ViewLinkAction.CONNECT
-        "disconnect", "close" -> ViewLinkAction.DISCONNECT
+        "connect" -> ViewLinkAction.CONNECT
+        "disconnect" -> ViewLinkAction.DISCONNECT
         "toggle" -> if (connection in active) ViewLinkAction.DISCONNECT else ViewLinkAction.CONNECT
         "status" -> ViewLinkAction.STATUS
         else -> ViewLinkAction.IMPORT

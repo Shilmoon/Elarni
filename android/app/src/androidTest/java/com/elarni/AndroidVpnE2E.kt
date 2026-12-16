@@ -1282,10 +1282,10 @@ class AndroidVpnE2E {
                 assertEquals(if (value) "debug" else "warning", Native.call("readLogs").getString("level"))
                 assertTrue("Preference saves must keep the running core", Native.call("getRuntimeMetrics").getLong("uplinkBytes") >= counted)
             }
-            // Deleting the connected server stops the service, and its notification goes with it.
+            // Deleting the connected server's source stops the service, and its notification goes with it.
             val manager = ui.activity.getSystemService(android.app.NotificationManager::class.java)
             ui.waitUntil(5000) { manager.activeNotifications.any { it.id == 1 } }
-            call("deleteNode", obj("id" to node))
+            call("deleteSource", obj("id" to snapshot().sources.single().getString("id")))
             ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" && repo.engine.service == null }
             try { ui.waitUntil(5000) { manager.activeNotifications.none { it.id == 1 } } }
             catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
@@ -1330,7 +1330,7 @@ class AndroidVpnE2E {
                 ui.waitUntil(10_000) { repo.state.value.connection == "disconnected" && text(R.id.widget_status) == "Disconnected" && text(R.id.widget_speed) == null }
                 assertFalse(snapshot().data.optBoolean("connectionIntent"))
                 // Without a server, the button opens the app to choose one.
-                call("deleteNode", obj("id" to node))
+                call("deleteSource", obj("id" to snapshot().sources.single().getString("id")))
                 ui.waitUntil(10_000) { text(R.id.widget_status) == "Choose a server in Elarni" && text(R.id.widget_server) == null && text(R.id.widget_button) == "Open" }
                 press()
                 ui.waitUntil(10_000) { ui.activity.intent.action == "com.elarni.OPEN_CONNECT" }

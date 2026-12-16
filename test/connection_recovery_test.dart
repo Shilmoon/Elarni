@@ -80,13 +80,18 @@ List<(String, String, int, String)> _targetTuples(List<AutomationTarget> l) => [
   for (final t in l) (t.id, t.url, t.expectedStatus, t.expectedBody),
 ];
 
-SubscriptionNode _vpnNode(String id, String name) => SubscriptionNode(
+SubscriptionNode _vpnNode(
+  String id,
+  String name, {
+  ParsedServerLocation? location,
+}) => SubscriptionNode(
   id: id,
   name: name,
   protocol: 'VLESS',
   transport: 'tcp',
   security: 'tls',
   selected: false,
+  location: location,
 );
 
 SubscriptionGroup _groupWith(SubscriptionNode extra) {
@@ -799,9 +804,32 @@ void main() {
             name: 'Second provider',
             status: 'ready',
             nodes: [
-              _vpnNode('relay', '🇷🇺 Moscow relay'),
-              _vpnNode('chain', 'RU → NL'),
-              _vpnNode('us', 'US New York'),
+              _vpnNode(
+                'relay',
+                '🇷🇺 Moscow relay',
+                location: const ParsedServerLocation(
+                  code: 'RU',
+                  russianEntry: true,
+                  displayName: 'Moscow relay',
+                ),
+              ),
+              _vpnNode(
+                'chain',
+                'RU → NL',
+                location: const ParsedServerLocation(
+                  code: 'RU',
+                  russianEntry: true,
+                  displayName: 'RU → NL',
+                ),
+              ),
+              _vpnNode(
+                'us',
+                'US New York',
+                location: const ParsedServerLocation(
+                  code: 'US',
+                  displayName: 'US New York',
+                ),
+              ),
             ],
           ),
         ],

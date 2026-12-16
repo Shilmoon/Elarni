@@ -51,6 +51,7 @@ struct SubscriptionChecks {
     passed += try await largeGeofileChecks(directory: directory.appendingPathComponent("routing-large-geodata"))
     passed += try await routingMigrationChecks(directory: directory.appendingPathComponent("routing-migration"))
     passed += try desktopSnapshotContractChecks(directory: directory.appendingPathComponent("desktop-snapshot-contract"))
+    passed += try await sharingEligibilityChecks(directory: directory.appendingPathComponent("sharing-eligibility"))
     func check(_ name: String, _ body: () throws -> Void) throws {
       currentCheck = name
       try body()
@@ -141,6 +142,81 @@ struct SubscriptionChecks {
       let groups = reopened.snapshot()["subscriptions"] as! [[String: Any]]
       try expect(groups.first { $0["id"] as? String == id }?["name"] as? String == "Original",
         "later save committed a rejected rename")
+    }
+
+    try check("subscriptionFetchOptions fixture parity and store validation") {
+      let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/subscription_fetch_options.json")
+      let raw = try Data(contentsOf: fixtureURL)
+      guard let fixtureJSON = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
+            let cases = fixtureJSON["cases"] as? [[String: Any]], !cases.isEmpty,
+            let fallbackHostCases = fixtureJSON["fallbackHostCases"] as? [[String: Any]], !fallbackHostCases.isEmpty else {
+        throw Failure(message: "subscription_fetch_options.json could not be decoded")
+      }
+      for item in cases {
+        let name = item["name"] as? String ?? "unnamed"
+        guard let payload = item["payload"] as? [String: Any],
+              let expected = item["response"] as? [String: Any] else {
+          throw Failure(message: "malformed fixture case \(name)")
+        }
+        let actual = try RoutingDomainDecoder.request("subscriptionFetchOptions", payload: payload)
+        try expect(NSDictionary(dictionary: actual).isEqual(to: expected),
+          "subscriptionFetchOptions mismatch for \(name)")
+      }
+
+      let root = directory.appendingPathComponent("fetch-options-parity")
+      let secrets = MemorySecrets()
+      let candidate = try SubscriptionStore(directory: root,
+        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let id = try candidate.register(urlText: "https://provider.example/feed")
+
+      let currentGroup: () -> [String: Any] = {
+        (candidate.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == id }!
+      }
+      let expectRejected: ([String: Any], String) throws -> Void = { options, label in
+        do {
+          _ = try candidate.updateFetchOptions(id: id, options: options)
+          throw Failure(message: "updateFetchOptions accepted \(label)")
+        } catch SubscriptionError.invalidURL {}
+      }
+
+      // Missing override, boundaries 1 and 168, and valid host forms (IPv4, bracketed IPv6, hostname).
+      _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": [String]()])
+      try expect((currentGroup()["fetchOptions"] as? [String: String])?["refreshHours"] == nil, "missing override persisted refreshHours")
+      for validHours in ["1", "168"] {
+        _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": [String](), "refreshHours": validHours])
+        try expect((currentGroup()["fetchOptions"] as? [String: String])?["refreshHours"] == validHours, "refreshHours \(validHours) did not persist")
+      }
+      let eightHosts = (1...8).map { "mirror\($0).example" }
+      _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": eightHosts, "refreshHours": "12"])
+      try expect(currentGroup()["fallbackHosts"] as? [String] == eightHosts, "8 valid fallback hosts did not persist")
+      let mixedHosts = ["mirror.example", "127.0.0.1", "[::1]", "[2001:db8::1]"]
+      _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": mixedHosts, "refreshHours": "24"])
+      try expect(currentGroup()["fallbackHosts"] as? [String] == mixedHosts, "mixed fallback hosts did not persist")
+
+      // Reject leading zeroes, out-of-range refreshHours, unknown fields, non-string types, missing/excess/invalid fallbackHosts, and non-JSON values.
+      for badHours in ["", "0", "00", "01", "09", "012", "169", " 2", "2 ", "-1", "+1", "1.5", "2h"] {
+        try expectRejected(["fallbackHosts": [String](), "refreshHours": badHours], "refreshHours \(badHours)")
+      }
+      try expectRejected(["fallbackHosts": [String](), "refreshHours": 2], "non-string refreshHours")
+      try expectRejected(["fallbackHosts": [String](), "refreshHours": NSNull()], "null refreshHours")
+      try expectRejected(["fallbackHosts": [String](), "refreshHours": Date()], "non-JSON Date")
+      try expectRejected(["fallbackHosts": [String](), "userAgent": 123], "non-string transport option")
+      try expectRejected(["fallbackHosts": [String](), "extra": "x"], "unknown field")
+      try expectRejected(["refreshHours": "6"], "missing fallbackHosts")
+      try expectRejected(["fallbackHosts": NSNull()], "null fallbackHosts")
+      try expectRejected(["fallbackHosts": "mirror.example"], "non-array fallbackHosts")
+      try expectRejected(["fallbackHosts": ["mirror.example", 42]], "non-string fallbackHost item")
+      try expectRejected(["fallbackHosts": eightHosts + ["mirror9.example"]], "9 fallback hosts")
+      for entry in fallbackHostCases where (entry["valid"] as? Bool) == false {
+        let badHost = entry["host"] as! String
+        try expectRejected(["fallbackHosts": [badHost]], "invalid fallbackHost \(badHost)")
+      }
+      // Go transport validation remains authoritative (bad httpHost rejected).
+      try expectRejected(["fallbackHosts": [String](), "httpHost": "bad/host"], "invalid Go httpHost")
+      // Every rejected update must leave previously saved options intact.
+      try expect(currentGroup()["fallbackHosts"] as? [String] == mixedHosts, "rejected update mutated fallbackHosts")
+      try expect((currentGroup()["fetchOptions"] as? [String: String])?["refreshHours"] == "24", "rejected update mutated fetchOptions")
     }
 
     try check("a subscription whose source is gone does not block adding another") {
@@ -805,6 +881,94 @@ struct SubscriptionChecks {
       try restore(["jittered": jittered, "approval": approval])
       try expect(routes.dueManagedSources().isEmpty && routes.nextManagedDate() == clockNow.addingTimeInterval(7200),
         "a list that needed approval was not retried in two hours")
+    }
+    try check("managedRefreshSchedule golden fixture replays through RefreshSchedule including 4th failure reset vs cap") {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/managed_refresh_schedule.json")
+      let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+      let cases = fixture["cases"] as! [[String: Any]]
+      try expect(cases.count >= 40, "managed_refresh_schedule fixture too small")
+      func approx(_ lhs: Double?, _ rhs: Double?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case let (a?, b?): return abs(a - b) < 0.001
+        default: return false
+        }
+      }
+      var sawCapFourth = false
+      var sawResetFourth = false
+      var sawAppleFourth = false
+      for entry in cases {
+        let name = entry["name"] as! String
+        let payload = entry["payload"] as! [String: Any]
+        let expected = entry["response"] as! [String: Any]
+        let live = try RoutingDomainDecoder.request("managedRefreshSchedule", payload: payload)
+        try expect(live["schemaVersion"] as? Int == 1, "\(name): schemaVersion")
+        switch payload["op"] as! String {
+        case "retryDelay":
+          let failures = payload["failures"] as! Int
+          let mode = payload["mode"] as? String ?? "cap"
+          try expect(approx(live["delay"] as? Double, expected["delay"] as? Double), "\(name): delay")
+          if mode == "cap" && failures == 4 {
+            try expect(approx(live["delay"] as? Double, 1800), "\(name): cap 4th")
+            sawCapFourth = true
+          }
+          if mode == "reset" && failures == 4 {
+            try expect(live["delay"] is NSNull && (live["nextRetryIndex"] as? Int) == 0, "\(name): reset 4th")
+            sawResetFourth = true
+          }
+        case "interval":
+          let got = RefreshSchedule.interval(payload["seconds"] as? Double, default: payload["defaultSeconds"] as! Double)
+          try expect(approx(got, expected["seconds"] as? Double), "\(name): interval")
+        case "clockCheck":
+          let now = Date(timeIntervalSince1970: payload["now"] as! Double)
+          let at = (payload["at"] as? Double).map { Date(timeIntervalSince1970: $0) }
+          let got = RefreshSchedule.deadline(at, now: now, longest: payload["longest"] as! Double)
+          try expect(approx(got?.timeIntervalSince1970, expected["effectiveAt"] as? Double), "\(name): deadline")
+        case "appleStep":
+          let now = Date(timeIntervalSince1970: payload["now"] as! Double)
+          let interval = payload["interval"] as! Double
+          let raw = payload["state"] as! [String: Any]
+          var schedule = RefreshSchedule(
+            nextRefreshAt: Date(timeIntervalSince1970: raw["nextRefreshAt"] as! Double),
+            retryIndex: raw["retryIndex"] as? Int ?? 0,
+            retryAt: (raw["retryAt"] as? Double).map { Date(timeIntervalSince1970: $0) },
+            errorCategory: raw["errorCategory"] as? String,
+            paused: raw["paused"] as? Bool ?? false)
+          switch payload["action"] as! String {
+          case "due":
+            let got = schedule.due(now: now, interval: interval)
+            try expect(approx(got?.timeIntervalSince1970, expected["dueAt"] as? Double), "\(name): dueAt")
+          case "succeeded":
+            schedule.succeeded(now: now, interval: interval, jitter: (payload["jitter"] as? Double) ?? .nan)
+            let want = expected["state"] as! [String: Any]
+            try expect(approx(schedule.nextRefreshAt.timeIntervalSince1970, want["nextRefreshAt"] as? Double)
+              && schedule.retryIndex == (want["retryIndex"] as! Int)
+              && approx(schedule.retryAt?.timeIntervalSince1970, want["retryAt"] as? Double)
+              && schedule.errorCategory == (want["errorCategory"] as? String)
+              && schedule.paused == (want["paused"] as! Bool), "\(name): succeeded")
+          case "failed":
+            let kind: RefreshSchedule.Failure = (payload["failureKind"] as! String) == "approval" ? .approval : .other
+            schedule.failed(now: now, interval: interval, category: payload["category"] as! String, failure: kind)
+            let want = expected["state"] as! [String: Any]
+            try expect(approx(schedule.nextRefreshAt.timeIntervalSince1970, want["nextRefreshAt"] as? Double)
+              && schedule.retryIndex == (want["retryIndex"] as! Int)
+              && approx(schedule.retryAt?.timeIntervalSince1970, want["retryAt"] as? Double)
+              && schedule.errorCategory == (want["errorCategory"] as? String)
+              && schedule.paused == (want["paused"] as! Bool), "\(name): failed")
+            if (raw["retryIndex"] as? Int) == 3 && kind == .other {
+              try expect(schedule.retryIndex == 0 && schedule.retryAt == nil, "\(name): apple 4th failure reset")
+              sawAppleFourth = true
+            }
+          default: break
+          }
+        default: break
+        }
+      }
+      try expect(sawCapFourth && sawResetFourth && sawAppleFourth, "missing 4th consecutive failure parity cases")
+      try expect(RefreshSchedule.interval(.nan, default: 3600) == 3600 && RefreshSchedule.interval(.infinity, default: 3600) == 3600,
+        "non-finite interval did not fall back")
     }
     try check("Connect downloads the lists the selected profile never downloaded, unless they wait for approval") {
       let routes = try RoutingStore(directory: directory.appendingPathComponent("managed-missing"))
@@ -3136,11 +3300,70 @@ struct SubscriptionChecks {
     let expired = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     now = now.addingTimeInterval(300)
     try rejects { _ = try vault.consume(expired, subscriptionID: "a") }
+    // Expired challenge must have been removed: rewinding time cannot resurrect it.
+    now = now.addingTimeInterval(-1)
+    try rejects { _ = try vault.consume(expired, subscriptionID: "a") }
+    now = now.addingTimeInterval(1)
     let old = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     let replacement = try vault.issue(subscriptionID: "a", requirement: requirement).challenge
     try rejects { _ = try vault.consume(old, subscriptionID: "a") }
     vault.invalidate(subscriptionID: "a")
     try rejects { _ = try vault.consume(replacement, subscriptionID: "a") }
+    // Replay the shared Rust approval_eligibility.json fixture through live Rust FFI and the Apple vault.
+    let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/approval_eligibility.json")
+    let fixtureObject = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+    try expect(fixtureObject["operation"] as? String == "approvalEligibility", "approval fixture operation mismatch")
+    let fixtureCases = fixtureObject["cases"] as! [[String: Any]]
+    try expect(fixtureCases.count >= 20, "approval fixture has too few cases")
+    let allowedKeys: Set<String> = ["hasEntry", "tokenMatches", "subjectMatches", "formatMatches", "revisionMatches", "now", "expiresAt", "strictExpiry", "clearOnMismatch"]
+    var appleCasesReplayed = 0
+    for item in fixtureCases {
+      let name = item["name"] as! String
+      let payload = item["payload"] as! [String: Any]
+      let expected = item["response"] as! [String: Any]
+      let live = try RoutingDomainDecoder.request("approvalEligibility", payload: payload)
+      try expect(live["allowed"] as? Bool == expected["allowed"] as? Bool && live["consume"] as? Bool == expected["consume"] as? Bool && (live["reason"] as? String) == (expected["reason"] as? String),
+        "live approvalEligibility diverged on '\(name)': \(live) vs \(expected)")
+      guard payload["strictExpiry"] as? Bool == true, payload["clearOnMismatch"] as? Bool == false,
+            payload["tokenMatches"] as? Bool ?? true, payload["formatMatches"] as? Bool ?? true, payload["revisionMatches"] as? Bool ?? true else { continue }
+      appleCasesReplayed += 1
+      let hasEntry = payload["hasEntry"] as! Bool
+      let expiresAt = payload["expiresAt"] as? Double ?? 1300.0
+      var clock = Date(timeIntervalSince1970: expiresAt - 300.0)
+      var lastPayload: [String: Any]?
+      let secretChain = ["secret-apple-chain"]
+      var issuedToken = ""
+      let parityVault = SubscriptionApprovalChallengeVault(lifetime: 300, now: { clock }, randomBytes: { Data(repeating: 7, count: $0) }, eligibility: { request in
+        try expect(Set(request.keys).isSubset(of: allowedKeys), "secret or unknown key in '\(name)'")
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        try expect(!text.contains("secret-apple-chain") && (issuedToken.isEmpty || !text.contains(issuedToken)), "secret leaked in '\(name)'")
+        lastPayload = request
+        return try RoutingDomainDecoder.request("approvalEligibility", payload: request)
+      })
+      if hasEntry {
+        issuedToken = try parityVault.issue(subscriptionID: "sub-a", requirement: SubscriptionApprovalRequirement(riskCodes: [.cleartextHTTP], candidateChain: secretChain)).challenge
+      }
+      let targetSub = (payload["subjectMatches"] as! Bool) ? "sub-a" : "sub-b"
+      clock = Date(timeIntervalSince1970: payload["now"] as! Double)
+      if expected["allowed"] as? Bool == true {
+        try expect(try parityVault.consume(issuedToken, subscriptionID: targetSub).chain == secretChain && lastPayload?["hasEntry"] as? Bool == true, "valid consume failed in '\(name)'")
+        try rejects { _ = try parityVault.consume(issuedToken, subscriptionID: targetSub) }
+        try expect(lastPayload?["hasEntry"] as? Bool == false, "replay did not observe missing entry in '\(name)'")
+      } else {
+        try rejects { _ = try parityVault.consume(hasEntry ? issuedToken : "missing-token", subscriptionID: targetSub) }
+        if hasEntry {
+          clock = Date(timeIntervalSince1970: expiresAt - 1.0)
+          if expected["consume"] as? Bool == true {
+            try rejects { _ = try parityVault.consume(issuedToken, subscriptionID: "sub-a") }
+            try expect(lastPayload?["hasEntry"] as? Bool == false, "consumed entry survived in '\(name)'")
+          } else {
+            try expect(try parityVault.consume(issuedToken, subscriptionID: "sub-a").chain == secretChain, "non-consumed entry was lost in '\(name)'")
+          }
+        }
+      }
+    }
+    try expect(appleCasesReplayed >= 7, "expected at least 7 Apple parity cases, got \(appleCasesReplayed)")
     // The chain is fingerprints: the review showed each as "Invalid destination". It shows the
     // origins the core names beside them, and never a path or credentials.
     let shown = try vault.issue(subscriptionID: "c", requirement: SubscriptionApprovalRequirement(riskCodes: [.privateTarget],
@@ -4164,6 +4387,145 @@ struct SubscriptionChecks {
     try expect(!backupGroup.description.contains("fallback=token"), "fallback URL exposed in snapshot")
     print("PASS the provider's fallback URL serves the subscription while its main URL fails")
     return 18
+  }
+
+  static func sharingEligibilityChecks(directory: URL) async throws -> Int {
+    currentCheck = "sharingEligibility golden fixture replay"
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/sharing_eligibility.json")
+    let raw = try Data(contentsOf: fixtureURL)
+    let document = try JSONSerialization.jsonObject(with: raw) as? [String: Any]
+    guard let cases = document?["cases"] as? [[String: Any]], cases.count == 44 else {
+      throw Failure(message: "sharing_eligibility.json missing expected 44 cases")
+    }
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let operation = entry["operation"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any] else {
+        throw Failure(message: "malformed sharing_eligibility.json entry")
+      }
+      let actual = try RoutingDomainDecoder.request(operation, payload: payload)
+      try expect(NSDictionary(dictionary: actual).isEqual(to: expected),
+        "sharingEligibility mismatch for '\(name)': got \(actual), want \(expected)")
+    }
+    for bad in [
+      ["action": ["shareSubscription": NSNull()], "source": ["id": "s1", "isLocal": false]] as [String: Any],
+      ["action": "shareSubscription", "source": ["s1", "S1", false, NSNull(), false]],
+      ["action": "linkableNodes", "nodes": [["n1", "N1", "xrayProfile", false, 1, "vless"]]],
+    ] {
+      let reply = try RoutingDomainDecoder.requestStatus("sharingEligibility", payload: bad)
+      try expect(reply.status == ELARNI_STATUS_INVALID_ARGUMENT,
+        "sharingEligibility accepted malformed payload \(bad): status \(reply.status)")
+    }
+    print("PASS sharingEligibility replays all 44 golden fixture cases and rejects malformed payloads")
+
+    currentCheck = "sharingEligibility SubscriptionStore parity"
+    let secrets = MemorySecrets()
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets.access())
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    let vless = "vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?encryption=none&security=tls&sni=example.com&type=tcp#VLESS"
+    let telegram = "tg://proxy?server=192.0.2.2&port=443&secret=000102030405060708090a0b0c0d0e0f"
+    let wireKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+    let wireLink = "wireguard://\(wireKey)@127.0.0.1:51820?publickey=\(wireKey.replacingOccurrences(of: "=", with: "%3D"))&address=10.0.0.2%2F32#WG"
+    let multiConfig: [String: Any] = [
+      "remarks": "Chain",
+      "outbounds": [
+        ["protocol": "socks", "tag": "proxy", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]]],
+        ["protocol": "freedom", "tag": "direct"],
+      ],
+    ]
+    let multiJSON = String(decoding: try JSONSerialization.data(withJSONObject: multiConfig), as: UTF8.self)
+    let localID = try await store.registerProfiles("\(vless)\n\(telegram)\n\(wireLink)")
+    _ = try await store.refresh(id: localID)
+    _ = try await store.registerProfiles(multiJSON)
+    _ = try await store.refresh(id: localID)
+    let hiddenID = try await store.registerProfiles("#hide-url: yes\n\(vless)\n\(telegram)")
+    _ = try await store.refresh(id: hiddenID)
+
+    let groups = store.snapshot()["subscriptions"] as! [[String: Any]]
+    let localNodes = (groups.first { $0["id"] as? String == localID }!["nodes"] as! [[String: Any]])
+    let byName = Dictionary(uniqueKeysWithValues: localNodes.map { ($0["name"] as! String, $0["id"] as! String) })
+    let vlessID = byName["VLESS"]!
+    let wgID = byName["WG"]!
+    let multiID = byName["Chain"]!
+    let tgID = localNodes.first { $0["format"] as? String == "telegram" }!["id"] as! String
+    let hiddenNodes = (groups.first { $0["id"] as? String == hiddenID }!["nodes"] as! [[String: Any]])
+    let hiddenVlessID = hiddenNodes.first { $0["format"] as? String == "xrayProfile" }!["id"] as! String
+    let hiddenTgID = hiddenNodes.first { $0["format"] as? String == "telegram" }!["id"] as! String
+
+    // Batched linkableNodeIDs excludes WireGuard and multi-outbound while keeping VLESS and Telegram.
+    try expect(store.linkableNodeIDs(subscriptionID: localID) == Set([vlessID, tgID]),
+      "linkableNodeIDs returned unexpected set")
+    // Local group shareSubscription throws invalidURL; nodeConfig on Telegram throws unsupportedProfile;
+    // hidden subscription telegram nodeConfig throws sharingDisabled (formatFirst == false precedence).
+    do { _ = try store.sharingText(id: localID, subscription: true); throw Failure(message: "local shareSubscription allowed") }
+    catch SubscriptionError.invalidURL {}
+    do { _ = try store.nodeConfig(nodeID: tgID); throw Failure(message: "local telegram nodeConfig allowed") }
+    catch NodeConfigRefusal.unsupportedProfile {}
+    do { _ = try store.nodeConfig(nodeID: hiddenTgID); throw Failure(message: "hidden telegram nodeConfig allowed") }
+    catch NodeConfigRefusal.sharingDisabled {}
+    do { _ = try store.nodeConfig(nodeID: hiddenVlessID); throw Failure(message: "hidden vless nodeConfig allowed") }
+    catch NodeConfigRefusal.sharingDisabled {}
+    // Mixed shareLinks selection refuses WireGuard and multi-outbound by name and hidden group with sharingDisabledMessage.
+    do { _ = try await store.shareLinks(subscriptionID: localID, nodeIDs: [vlessID, wgID]); throw Failure(message: "WG shareLinks allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "WG" + SubscriptionStore.noShareLinkSuffix, "unexpected WG message: \(msg)")
+    }
+    do { _ = try await store.shareLinks(subscriptionID: localID, nodeIDs: [vlessID, multiID]); throw Failure(message: "multi shareLinks allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Chain" + SubscriptionStore.noShareLinkSuffix, "unexpected multi message: \(msg)")
+    }
+    do { _ = try await store.shareLinks(subscriptionID: hiddenID, nodeIDs: [hiddenVlessID]); throw Failure(message: "hidden shareLinks allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == SubscriptionStore.sharingDisabledMessage, "unexpected hidden shareLinks message: \(msg)")
+    }
+    let validLinks = try await store.shareLinks(subscriptionID: localID, nodeIDs: [tgID, vlessID]).components(separatedBy: "\n")
+    try expect(validLinks.count == 2 && validLinks[0].hasPrefix("vless://") && validLinks[1].hasPrefix("tg://"),
+      "valid shareLinks lost group order: \(validLinks)")
+
+    // Missing provider metadata (restored remote never refreshed) refuses sharingText, nodeConfig, replaceNodeConfig, and empty backup.
+    let remoteDir = directory.appendingPathComponent("unrefreshed")
+    let remoteStore = try SubscriptionStore(directory: remoteDir,
+      routing: RoutingStore(directory: remoteDir.appendingPathComponent("routing")), secretAccess: MemorySecrets().access())
+    remoteStore.publishRefresh = { candidate in
+      _ = try remoteStore.beginPublication(candidate)
+      try remoteStore.finishPublication(candidate)
+    }
+    let socksConfig: [String: Any] = ["outbounds": [["protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1080]]], "tag": "proxy"]]]
+    _ = try await remoteStore.beginBackupRestore(["version": 1, "routes": [], "assignments": [:], "subscriptions": [[
+      "id": "fresh", "name": "Never updated", "url": "https://fresh.example/sub", "fallbackHosts": [], "fetchOptions": [:],
+      "nodes": [["id": "fresh-1", "name": "Fresh", "format": "xrayProfile", "config": socksConfig, "groupOverrides": [:], "ipPreference": NSNull()]],
+    ]]])
+    try remoteStore.finishBackupRestore()
+    let freshSub = (remoteStore.snapshot()["subscriptions"] as! [[String: Any]])[0]
+    let freshSubID = freshSub["id"] as! String
+    let freshNodeID = (freshSub["nodes"] as! [[String: Any]])[0]["id"] as! String
+    do { _ = try remoteStore.sharingText(id: freshSubID, subscription: true); throw Failure(message: "unrefreshed remote shareSubscription allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Refresh this subscription before sharing.", "unexpected unrefreshed shareSubscription message: \(msg)")
+    }
+    do { _ = try remoteStore.sharingText(id: freshNodeID, subscription: false); throw Failure(message: "unrefreshed remote shareNode allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Refresh this subscription before sharing.", "unexpected unrefreshed shareNode message: \(msg)")
+    }
+    do { _ = try remoteStore.nodeConfig(nodeID: freshNodeID); throw Failure(message: "unrefreshed nodeConfig allowed") }
+    catch NodeConfigRefusal.refreshRequired {}
+    do { _ = try await remoteStore.replaceNodeConfig(nodeID: freshNodeID, content: "{}"); throw Failure(message: "unrefreshed replaceNodeConfig allowed") }
+    catch NodeConfigRefusal.refreshRequired {}
+    do { _ = try remoteStore.backupCatalog(); throw Failure(message: "unrefreshed-only backup allowed") }
+    catch SubscriptionError.incompatibleProfile(let msg) {
+      try expect(msg == "Refresh every subscription before creating a backup.", "unexpected unrefreshed backup message: \(msg)")
+    }
+    print("PASS SubscriptionStore sharing, nodeConfig, shareLinks, linkableNodeIDs and backup parity")
+    return 2
   }
 }
 

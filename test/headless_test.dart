@@ -295,6 +295,12 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
       proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
+        domainSync: (operation, _) {
+          if (operation == 'classifyLinkAction') {
+            return {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null};
+          }
+          throw UnsupportedError('Unexpected domain operation: $operation');
+        },
         unattended: true,
         startProcess: (_) =>
             Future.error(const ProcessException('unused-core', [])),
