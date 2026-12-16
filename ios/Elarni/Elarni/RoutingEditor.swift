@@ -666,7 +666,9 @@ extension RoutingEditor {
   /// settings change. A refusal keeps the page open with the error and the working settings as they were.
   fileprivate func saveCustomDNS() {
     model.launch {
-      let fields = try draft.validated().filter { RoutingDraft.customDNSFields.contains($0.key) }
+      let allowed = RoutingDraft.customDNSFields
+      guard !allowed.isEmpty else { throw IOSAppError.invalidSettings }
+      let fields = try draft.validated().filter { allowed.contains($0.key) }
       guard let text = RoutingDomainDecoder.customDNSText(fields) else { throw IOSAppError.invalidSettings }
       var next = model.settings
       next.customDNS = text

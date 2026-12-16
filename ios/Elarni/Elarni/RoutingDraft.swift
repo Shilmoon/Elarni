@@ -11,28 +11,77 @@ struct DNSHostDraft: Identifiable, Equatable {
   var address: String
 }
 
+/// Canonical routing presets and default profile/Custom DNS values owned by Rust `elarni-domain`.
+struct RoutingPresets {
+  enum Failure: Error, Equatable {
+    case invalidResponse
+  }
+
+  let russianSites: [String]
+  let profileDefaults: [String: Any]
+  let customDNSDefaults: [String: Any]
+  let customDNSFields: Set<String>
+  let customDNSFieldOrder: [String]
+
+  private final class Cache: @unchecked Sendable {
+    let lock = NSLock()
+    var value: RoutingPresets?
+  }
+
+  private static let cache = Cache()
+
+  private static func exactInt(_ value: Any?) -> Int? {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          let intValue = value as? Int,
+          Double(intValue) == number.doubleValue else { return nil }
+    return intValue
+  }
+
+  /// Strictly decodes a v1 `routingPresets` reply from `elarni-domain`.
+  static func decode(_ response: [String: Any]) throws -> RoutingPresets {
+    guard exactInt(response["schemaVersion"]) == 1,
+          let presets = response["presets"] as? [String: Any],
+          let russianSites = presets["russianSites"] as? [String],
+          !russianSites.isEmpty,
+          russianSites.allSatisfy({ !$0.isEmpty }),
+          let defaults = response["defaults"] as? [String: Any],
+          let profileDefaults = defaults["profile"] as? [String: Any],
+          let customDNSDefaults = defaults["customDns"] as? [String: Any],
+          let fieldList = defaults["customDnsFields"] as? [String],
+          !fieldList.isEmpty,
+          fieldList.allSatisfy({ !$0.isEmpty }) else {
+      throw Failure.invalidResponse
+    }
+    return RoutingPresets(
+      russianSites: russianSites,
+      profileDefaults: profileDefaults,
+      customDNSDefaults: customDNSDefaults,
+      customDNSFields: Set(fieldList),
+      customDNSFieldOrder: fieldList
+    )
+  }
+
+  /// Loads and caches presets from Rust `routingPresets` on first successful decode; never caches failures.
+  static func load() throws -> RoutingPresets {
+    cache.lock.lock()
+    defer { cache.lock.unlock() }
+    if let cached = cache.value { return cached }
+    let decoded = try decode(RoutingDomainDecoder.request("routingPresets", payload: [:]))
+    cache.value = decoded
+    return decoded
+  }
+}
+
 struct RoutingDraft {
-  /// Russian national zones and the other domains these services use (v2fly domain-list-community); the desktop
-  /// editor has the same list.
-  static let russianSitesPreset = [
-    "domain:ru", "domain:xn--p1ai", "domain:su",
-    "domain:ozon.com", "domain:ozonusercontent.com", "domain:ozon.kz",
-    "domain:wbstatic.net", "domain:wbcontent.net", "domain:wb.kz", "domain:paywb.com",
-    "domain:yandex.net", "domain:yandex.com", "domain:yastatic.net", "domain:yastat.net", "domain:yandexcloud.net",
-    "domain:yandex.cloud", "domain:ya.cc", "domain:yadi.sk", "domain:naydex.net",
-    "domain:vk.com", "domain:vk.me", "domain:userapi.com", "domain:vkuser.net", "domain:vk-cdn.net", "domain:vkuseraudio.net",
-    "domain:vkuservideo.net", "domain:vkuserlive.net", "domain:vkcache.com", "domain:mycdn.me", "domain:mvk.com",
-    "domain:sberbank.com", "domain:tbank-online.com", "domain:tinkoff-group.com", "domain:tinkoffmobile.com",
-    "domain:vtb.com", "domain:vtb-direct.com", "domain:alfa.me", "domain:alfabank.st",
-  ]
+  /// Russian national zones and the other domains these services use (owned by Rust `elarni-domain`).
+  static var russianSitesPreset: [String] { (try? RoutingPresets.load().russianSites) ?? [] }
   /// The most downloaded lists the decoder accepts.
   static let maxSources = 125
-  /// The fields Custom DNS keeps of the DNS tab, as the domain's customDns reads them (compiler.rs CUSTOM_DNS_FIELDS).
-  static let customDNSFields: Set<String> = ["DnsLookups", "RemoteDNSType", "RemoteDNSDomain", "RemoteDNSIP", "DomesticDNSType",
-    "DomesticDNSDomain", "DomesticDNSIP", "DomesticDNSDomains", "DnsHosts", "FakeDNS"]
-  /// What Custom DNS starts with: the app's default resolver.
-  static let newCustomDNS: [String: Any] = ["RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU",
-    "DomesticDNSIP": "1.1.1.1", "FakeDNS": "false"]
+  /// The fields Custom DNS keeps of the DNS tab (owned by Rust `elarni-domain`).
+  static var customDNSFields: Set<String> { (try? RoutingPresets.load().customDNSFields) ?? [] }
+  /// What Custom DNS starts with: the app's default resolver (owned by Rust `elarni-domain`).
+  static var newCustomDNS: [String: Any] { (try? RoutingPresets.load().customDNSDefaults) ?? [:] }
   /// The flags the decoder reads as true or false, written either way.
   static let flags: [String: Bool] = ["GlobalProxy": true, "UseChunkFiles": true, "FakeDNS": false]
 
@@ -49,7 +98,7 @@ struct RoutingDraft {
   /// resolver addresses a stored profile may keep under a legacy key.
   static func draft(_ profile: RoutingProfile?) -> [String: Any] {
     var object = profile.flatMap { try? JSONSerialization.jsonObject(with: Data($0.json.utf8)) as? [String: Any] } ??
-      ["Name": "My routing", "GlobalProxy": true, "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSType": "DoU", "DomesticDNSIP": "1.1.1.1", "RouteOrder": "block-direct-proxy", "DomainStrategy": "AsIs", "UseChunkFiles": "true"]
+      ((try? RoutingPresets.load().profileDefaults) ?? [:])
     object["FakeDNS"] = object["FakeDNS"] ?? object["FakeDns"] ?? "false"
     // A stored profile carries an empty current key beside the legacy one it was imported with.
     for keys in [["RemoteDNSIP", "RemoteDNSIp", "RemoteDns"], ["DomesticDNSIP", "DomesticDNSIp", "DomesticDns"]] {

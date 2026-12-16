@@ -3,7 +3,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/elarni_app.dart';
 import 'package:elarni/elarni_widgets.dart' show ElarniSelect, SettingsCategory;
-import 'package:elarni/routing_editor.dart' show RoutingEditor, customDnsFields;
+import 'package:elarni/routing_editor.dart' show RoutingEditor;
+import 'package:elarni/routing_explain.dart' show RoutingPresetsData;
+import 'package:elarni/strings.dart';
 import 'package:elarni/tunnel_channel.dart';
 import 'elarni_app_test.dart'
     show openRoutingOverview, openSettings, selectCategory;
@@ -84,7 +86,8 @@ void main() {
     expect(control.settings.profileDNSMode, 'custom');
     final custom = control.settings.customDNS!;
     expect(custom['RemoteDNSIP'], '9.9.9.9');
-    expect(customDnsFields, containsAll(custom.keys));
+    final expectedFields = RoutingPresetsData.fromMap(routingPresetsFixture).customDnsFields;
+    expect(expectedFields, containsAll(custom.keys));
     // No profile is made or assigned for it.
     expect(control.routingActions, isEmpty);
     expect(find.text('9.9.9.9 · UDP, 1.1.1.1 · UDP'), findsOneWidget);
@@ -185,6 +188,20 @@ void main() {
       findsOneWidget,
     );
     expect(control.routingActions, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('opening Custom DNS when routingPresets fails shows an error without opening a broken editor', (
+    tester,
+  ) async {
+    final control = await mount(tester);
+    control.explainHandler = (op, payload) {
+      if (op == 'routingPresets') throw PlatformException(code: 'native_unavailable');
+      return editorDraftOverview(op, payload);
+    };
+    await openCustomDns(tester);
+    expect(find.byType(RoutingEditor), findsNothing);
+    expect(find.text(l10n.routingChangeFailed), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 }

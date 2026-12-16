@@ -51,6 +51,13 @@ final class RoutingExplainFixture {
       _byKey[canonicalExplainRequestKey(operation, payload)]?.response;
 }
 
+/// Golden `routingPresets` fixture backed by
+/// `native/elarni-domain/tests/fixtures/routing_presets.json`.
+final Map<String, Object?> routingPresetsFixture = Map<String, Object?>.unmodifiable(
+  jsonDecode(File('native/elarni-domain/tests/fixtures/routing_presets.json').readAsStringSync())
+      as Map<String, Object?>,
+);
+
 typedef RoutingExplainHandler =
     FutureOr<Map<String, Object?>?> Function(String operation, Map<String, Object?> payload);
 
@@ -68,6 +75,9 @@ mixin FakeRoutingExplain implements RoutingExplain {
     if (explainHandler case final handler?) {
       final handled = await handler(operation, payload);
       if (handled != null) return handled;
+    }
+    if (operation == 'routingPresets' && payload.isEmpty) {
+      return routingPresetsFixture;
     }
     return explainFixture.lookup(operation, payload) ??
         (throw StateError('Unexpected routing explain request: $operation ${jsonEncode(payload)}'));
@@ -117,6 +127,10 @@ mixin FakeRoutingExplain implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
       RuleMeaning.fromMap(await _explain('routingDescribe', routingDescribePayload(rule, files)));
+
+  @override
+  Future<RoutingPresetsData> routingPresets() async =>
+      RoutingPresetsData.fromMap(await _explain('routingPresets', const {}));
 }
 
 /// Standalone [RoutingExplain] fake for widgets and tests built without [FakeTunnelControl].

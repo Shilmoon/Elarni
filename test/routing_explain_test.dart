@@ -255,8 +255,9 @@ void main() {
     expect(domainFailureCode('routingEntries', parse), 'not_a_list_rule');
     expect(domainFailureCode('routingLists', parse), 'native_unavailable');
     expect(domainFailureCode('routingDescribe', parse), 'native_unavailable');
+    expect(domainFailureCode('routingPresets', parse), 'native_unavailable');
 
-    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe']) {
+    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'routingPresets']) {
       for (final err in const <Object>[invalidArg, panic, FormatException('bad')]) {
         expect(domainFailureCode(op, err), 'native_unavailable', reason: '$op $err');
       }
@@ -277,6 +278,9 @@ void main() {
         if (operation == 'routingOverview' && payload['profile'] == '{bad') {
           throw PlatformException(code: 'invalid_routing');
         }
+        if (operation == 'routingPresets' && payload.isEmpty) {
+          return routingPresetsFixture;
+        }
         return fixture.lookup(operation, payload) ??
             (throw PlatformException(code: 'native_unavailable'));
       },
@@ -285,11 +289,12 @@ void main() {
 
     expect(await proxy.control.routingDescribe('domain:ru'), const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru'));
     expect(await proxy.control.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
+    expect(await proxy.control.routingPresets(), RoutingPresetsData.fromMap(routingPresetsFixture));
     await expectLater(
       proxy.control.routingOverview(profile: '{bad'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
     );
-    expect(calls, ['routingDescribe', 'routingEntries', 'routingOverview']);
+    expect(calls, ['routingDescribe', 'routingEntries', 'routingPresets', 'routingOverview']);
   });
 
   test('DTO decoders reject unsupported schemaVersion or malformed shapes', () {

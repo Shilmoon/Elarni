@@ -199,17 +199,70 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
     }
 }
 
+internal sealed interface PresetsState {
+    data object Loading : PresetsState
+    data class Ready(val data: RoutingPresetsData) : PresetsState
+    data object Failed : PresetsState
+}
+
+@Composable internal fun rememberRoutingPresets(): State<PresetsState> {
+    val initial = remember { RoutingPresets.peek()?.let(PresetsState::Ready) ?: PresetsState.Loading }
+    return produceState(initial) {
+        if (value is PresetsState.Ready) return@produceState
+        value = withContext(Dispatchers.IO) {
+            runCatching { RoutingPresets.load() }.fold(
+                onSuccess = PresetsState::Ready,
+                onFailure = { PresetsState.Failed },
+            )
+        }
+    }
+}
+
+@Composable internal fun PresetsFallback(state: PresetsState) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        when (state) {
+            PresetsState.Loading -> CircularProgressIndicator()
+            PresetsState.Failed -> Text(
+                tr(R.string.could_not_load_try_again),
+                Modifier.padding(24.dp).testTag("routing-presets-error"),
+                color = MaterialTheme.colorScheme.error,
+            )
+            is PresetsState.Ready -> Unit
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun RoutingRulesEditor(catalog: Catalog, record: JSONObject?, busy: Boolean, activity: MainActivity, initialSection: String = "") {
+    val original = record?.mapObject("profile")
+    val presetsState by rememberRoutingPresets()
+    val presets = (presetsState as? PresetsState.Ready)?.data
+    if (original == null && presets == null) {
+        PresetsFallback(presetsState)
+        return
+    }
+    RoutingRulesEditorContent(catalog, record, original, presets?.profileDefaults, presets, busy, activity, initialSection)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun RoutingRulesEditorContent(
+    catalog: Catalog,
+    record: JSONObject?,
+    original: JSONObject?,
+    defaults: JSONObject?,
+    presets: RoutingPresetsData?,
+    busy: Boolean,
+    activity: MainActivity,
+    initialSection: String,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val id = record?.string("id") ?: ""
-    val original = record?.mapObject("profile")
-    var encoded by rememberDraft(activity, "routing-draft-$id") { RoutingDraft.open(original).encode() }
+    var encoded by rememberDraft(activity, "routing-draft-$id") { RoutingDraft.open(original, defaults).encode() }
     val draft = remember(encoded) { RoutingDraft.decode(encoded) }
     fun update(next: RoutingDraft) { encoded = next.encode() }
     // What Save compares with: the profile as it opened, moved along by each switch that saved itself.
-    var baselineText by rememberDraft(activity, "routing-base-$id") { RoutingDraft.open(original).compose().toString() }
+    var baselineText by rememberDraft(activity, "routing-base-$id") { RoutingDraft.open(original, defaults).compose().toString() }
     var section by rememberDraft(activity, "routing-section-$id") { if (initialSection == "dns") "dns" else "rules" }
     val composed = remember(encoded) { draft.compose() }
     val composedText = remember(composed) { composed.toString() }
@@ -314,6 +367,18 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
         Box(Modifier.weight(1f)) {
             when (section) {
                 "rules" -> RulesTab(draft, overview, labels, unreadable, composedText, draftFiles, busy, ::nameOf, ::update, { flip(listOf("GlobalProxy"), it) },
+                    {
+                        val loaded = presets ?: RoutingPresets.peek()
+                        if (loaded != null) {
+                            update(RoutingDraft.decode(encoded).addRussianSites(loaded.russianSites))
+                        } else {
+                            scope.launch {
+                                val fetched = withContext(Dispatchers.IO) { runCatching { RoutingPresets.load() }.getOrNull() }
+                                if (fetched != null) update(RoutingDraft.decode(encoded).addRussianSites(fetched.russianSites))
+                                else error = tr(R.string.could_not_load_try_again)
+                            }
+                        }
+                    },
                     { adding = it.name }, { action, rule -> chip = listOf(action.name, rule) }, { asText = it.name })
                 "dns" -> DnsTab(draft, overview, labels, busy, ::update) { keys, next -> flip(keys, next) }
                 else -> AdvancedTab(draft, busy, ::update) { keys, next -> flip(keys, next) }
@@ -391,15 +456,25 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
  *  no routing profile. Save stores them and chooses Custom DNS; Back drops the draft. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun CustomDnsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity) {
-    val original = remember { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: DnsChoice.CUSTOM_DEFAULTS) }
+    val presetsState by rememberRoutingPresets()
+    val presets = (presetsState as? PresetsState.Ready)?.data ?: run {
+        PresetsFallback(presetsState)
+        return
+    }
+    CustomDnsEditorContent(catalog, presets, busy, activity)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun CustomDnsEditorContent(catalog: Catalog, presets: RoutingPresetsData, busy: Boolean, activity: MainActivity) {
+    val original = remember(presets) { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: presets.customDnsDefaults, presets.customDnsFields) }
     var encoded by rememberDraft(activity, "custom-dns-draft") { RoutingDraft.open(original).encode() }
     val draft = remember(encoded) { RoutingDraft.decode(encoded) }
     fun update(next: RoutingDraft) { encoded = next.encode() }
-    val baseline = remember { canonical(DnsChoice.customFields(RoutingDraft.open(original).compose()).toString()) }
-    val dirty = remember(encoded) { canonical(DnsChoice.customFields(draft.compose()).toString()) != baseline }
+    val baseline = remember(presets) { canonical(DnsChoice.customFields(RoutingDraft.open(original).compose(), presets.customDnsFields).toString()) }
+    val dirty = remember(encoded, presets) { canonical(DnsChoice.customFields(draft.compose(), presets.customDnsFields).toString()) != baseline }
     var error by remember { mutableStateOf<String?>(null) }
     fun save() {
-        val fields = try { DnsChoice.customFields(RoutingDraft.decode(encoded).compose(strict = true)) }
+        val fields = try { DnsChoice.customFields(RoutingDraft.decode(encoded).compose(strict = true), presets.customDnsFields) }
             catch (_: AppFailure) { error = tr(R.string.enter_a_unique_hostname_and_an); return }
         error = null
         // The settings check refuses resolvers the tunnel could not read; the editor then stays open with the draft.
@@ -432,7 +507,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
 
 /** The Rules tab: a check of a site, the groups in the order they are checked, the downloaded lists and what no rule takes. */
 @Composable private fun RulesTab(draft: RoutingDraft, overview: PathOverview?, labels: Map<Pair<String, String>, PathRule>, unreadable: Boolean, profileText: String, files: JSONObject,
-    busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, add: (PathAction) -> Unit,
+    busy: Boolean, nameOf: (String) -> String, update: (RoutingDraft) -> Unit, fallback: (RoutingDraft) -> Unit, addRussianSites: () -> Unit, add: (PathAction) -> Unit,
     open: (PathAction, String) -> Unit, asText: (PathAction) -> Unit) {
     var showAll by rememberSaveable { mutableStateOf(emptyList<String>()) }
     val order = draft.order
@@ -460,7 +535,7 @@ internal fun changeText(change: RoutingChange, name: (String) -> String): String
                             if (action == PathAction.Direct) DropdownMenuItem({ Column {
                                 Text(tr(R.string.russian_sites_direct))
                                 Text(tr(R.string.russian_sites_preset_help), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            } }, { menu = false; update(draft.addRussianSites()) })
+                            } }, { menu = false; addRussianSites() })
                         }
                     }
                 }

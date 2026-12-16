@@ -920,6 +920,10 @@ final class NativeTunnelControl implements TunnelControl {
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
 
   @override
+  Future<RoutingPresetsData> routingPresets() async =>
+      RoutingPresetsData.fromMap(await _mapResult('routingPresets', const {}));
+
+  @override
   Future<List<DirectSource>?> directSources() async {
     if (!_macOS) return null;
     try {

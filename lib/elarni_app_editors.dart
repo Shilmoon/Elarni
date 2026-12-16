@@ -2332,6 +2332,17 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
+  Future<RoutingPresetsData?> _loadRoutingPresets() async {
+    final cached = _explainClient.peekPresets();
+    if (cached != null) return cached;
+    try {
+      return await _explainClient.routingPresets();
+    } on Object {
+      if (mounted) _set(() => _message = l10n.routingChangeFailed);
+      return null;
+    }
+  }
+
   /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
   /// go back to the view it was opened from. Without a profile it is New
   /// profile: a draft with the defaults Android and iOS start from, which
@@ -2341,12 +2352,20 @@ extension _HomeEditors on _ElarniHomeState {
     int initialSection = 0,
   }) async {
     if (!await _leaveRoutingView() || !mounted) return;
+    final String initialJson;
+    if (profile != null) {
+      initialJson = profile.json;
+    } else {
+      final presets = await _loadRoutingPresets();
+      if (presets == null || !mounted) return;
+      initialJson = jsonEncode(presets.profileDefaults);
+    }
     _set(() {
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
         id: profile?.id,
         name: profile?.name ?? l10n.newRoutingProfile,
-        json: profile?.json ?? jsonEncode(_newRoutingProfile),
+        json: initialJson,
         section: initialSection,
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
@@ -2366,12 +2385,20 @@ extension _HomeEditors on _ElarniHomeState {
   /// opened from.
   Future<void> _editCustomDns() async {
     if (!await _leaveRoutingView() || !mounted) return;
+    final Map<String, Object?> initial;
+    if (_settings.customDNS case final saved?) {
+      initial = saved;
+    } else {
+      final presets = await _loadRoutingPresets();
+      if (presets == null || !mounted) return;
+      initial = presets.customDnsDefaults;
+    }
     _set(() {
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
         id: null,
         name: l10n.customDns,
-        json: jsonEncode(_settings.customDNS ?? newCustomDns),
+        json: jsonEncode(initial),
         section: 1,
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
@@ -2424,20 +2451,6 @@ extension _HomeEditors on _ElarniHomeState {
     },
     onClose: (_) => _set(() => _closeRoutingEditor(editing)),
   );
-
-  /// What a new profile starts with, as on Android and iOS.
-  static const _newRoutingProfile = {
-    'Name': 'My routing',
-    'GlobalProxy': 'true',
-    'RouteOrder': 'block-direct-proxy',
-    'DomainStrategy': 'AsIs',
-    'RemoteDNSType': 'DoU',
-    'RemoteDNSIP': '1.1.1.1',
-    'DomesticDNSType': 'DoU',
-    'DomesticDNSIP': '1.1.1.1',
-    'UseChunkFiles': 'true',
-    'FakeDNS': 'false',
-  };
 
   /// New profile's Save: one more profile, which the Routing page then shows
   /// with Use for the subscription it shows; nothing is assigned.

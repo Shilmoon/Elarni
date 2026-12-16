@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -11,73 +12,6 @@ import 'routing_overview.dart';
 import 'routing_rule_text.dart';
 import 'routing_rules_editor.dart';
 import 'strings.dart';
-
-/// Russian national zones and the other domains these services use (v2fly
-/// domain-list-community); banks, Gosuslugi and marketplaces have no desktop apps to match.
-const russianSitesPreset = <String>[
-  'domain:ru',
-  'domain:xn--p1ai',
-  'domain:su',
-  'domain:ozon.com',
-  'domain:ozonusercontent.com',
-  'domain:ozon.kz',
-  'domain:wbstatic.net',
-  'domain:wbcontent.net',
-  'domain:wb.kz',
-  'domain:paywb.com',
-  'domain:yandex.net',
-  'domain:yandex.com',
-  'domain:yastatic.net',
-  'domain:yastat.net',
-  'domain:yandexcloud.net',
-  'domain:yandex.cloud',
-  'domain:ya.cc',
-  'domain:yadi.sk',
-  'domain:naydex.net',
-  'domain:vk.com',
-  'domain:vk.me',
-  'domain:userapi.com',
-  'domain:vkuser.net',
-  'domain:vk-cdn.net',
-  'domain:vkuseraudio.net',
-  'domain:vkuservideo.net',
-  'domain:vkuserlive.net',
-  'domain:vkcache.com',
-  'domain:mycdn.me',
-  'domain:mvk.com',
-  'domain:sberbank.com',
-  'domain:tbank-online.com',
-  'domain:tinkoff-group.com',
-  'domain:tinkoffmobile.com',
-  'domain:vtb.com',
-  'domain:vtb-direct.com',
-  'domain:alfa.me',
-  'domain:alfabank.st',
-];
-
-/// The fields Custom DNS keeps of a profile's DNS section, as the domain's
-/// `customDns` reads them (compiler.rs CUSTOM_DNS_FIELDS).
-const customDnsFields = <String>[
-  'DnsLookups',
-  'RemoteDNSType',
-  'RemoteDNSDomain',
-  'RemoteDNSIP',
-  'DomesticDNSType',
-  'DomesticDNSDomain',
-  'DomesticDNSIP',
-  'DomesticDNSDomains',
-  'DnsHosts',
-  'FakeDNS',
-];
-
-/// What Custom DNS starts with: the app's default resolver.
-const newCustomDns = <String, Object?>{
-  'RemoteDNSType': 'DoU',
-  'RemoteDNSIP': '1.1.1.1',
-  'DomesticDNSType': 'DoU',
-  'DomesticDNSIP': '1.1.1.1',
-  'FakeDNS': 'false',
-};
 
 /// What the app asks an open editor before it leaves it.
 final class RoutingEditorDraft {
@@ -108,7 +42,7 @@ class RoutingEditor extends StatefulWidget {
   final String json;
 
   /// Settings > DNS's Custom DNS: the DNS section alone, under its own title
-  /// and scope, with no geodata lists; Save gives only [customDnsFields].
+  /// and scope, with no geodata lists; Save gives only the domain's Custom DNS fields.
   final bool customDns;
 
   /// App-lifetime explanation client backed by `elarni-domain`.
@@ -167,6 +101,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
   bool _domesticDomainsAbsent = false;
   String? _error;
   bool _saving = false;
+  RoutingPresetsData? _presets;
+  var _presetsGeneration = 0;
   final _pendingAdds = <void Function({bool notify})>{};
   late int _section;
 
@@ -221,6 +157,53 @@ class _RoutingEditorState extends State<RoutingEditor> {
     _load(profile);
     _baseline = _compose();
     _syncOverview(jsonEncode(_baseline), notify: false);
+    _loadPresets();
+  }
+
+  void _loadPresets() {
+    final client = widget.explain;
+    final generation = ++_presetsGeneration;
+    final cached = client.peekPresets();
+    _presets = cached;
+    if (cached != null) return;
+    unawaited(
+      client.routingPresets().then(
+        (presets) {
+          if (!mounted ||
+              _presetsGeneration != generation ||
+              !identical(widget.explain, client)) {
+            return;
+          }
+          _presets = presets;
+        },
+        onError: (Object _) {},
+      ),
+    );
+  }
+
+  Future<RoutingPresetsData?> _resolvePresets() async {
+    final client = widget.explain;
+    final cached = _presets ?? client.peekPresets();
+    if (cached != null) return _presets = cached;
+    final generation = _presetsGeneration;
+    try {
+      final loaded = await client.routingPresets();
+      if (!mounted ||
+          _presetsGeneration != generation ||
+          !identical(widget.explain, client)) {
+        return null;
+      }
+      return _presets = loaded;
+    } on Object {
+      if (mounted) setState(() => _error = l10n.routingChangeFailed);
+      return null;
+    }
+  }
+
+  Future<void> _applyRussianSitesPreset() async {
+    final presets = await _resolvePresets();
+    if (presets == null || !mounted) return;
+    _addSites('DirectSites', presets.russianSites);
   }
 
   @override
@@ -239,6 +222,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       for (final cancel in _pendingAdds.toList()) {
         cancel(notify: false);
       }
+      _loadPresets();
     }
     _syncOverview(jsonEncode(_compose()), notify: false);
   }
@@ -477,17 +461,25 @@ class _RoutingEditorState extends State<RoutingEditor> {
       setState(() => _error = problem);
       return;
     }
-    final content = jsonEncode(
-      widget.customDns
-          ? {
-              for (final key in customDnsFields)
-                if (profile[key] case final value?) key: value,
-            }
-          : profile,
-    );
     final route = ModalRoute.of(context);
     setState(() => _saving = true);
     try {
+      final List<String>? customFields;
+      if (widget.customDns) {
+        final presets = await _resolvePresets();
+        if (presets == null || !mounted) return;
+        customFields = presets.customDnsFields;
+      } else {
+        customFields = null;
+      }
+      final content = jsonEncode(
+        customFields != null
+            ? {
+                for (final key in customFields)
+                  if (profile[key] case final value?) key: value,
+              }
+            : profile,
+      );
       if (widget.onSave != null && !await widget.onSave!(content)) {
         if (mounted) setState(() => _error = l10n.routingChangeFailed);
         return;
@@ -638,7 +630,7 @@ class _RoutingEditorState extends State<RoutingEditor> {
       RuleAction.direct: MenuAnchor(
         menuChildren: [
           MenuItemButton(
-            onPressed: () => _addSites('DirectSites', russianSitesPreset),
+            onPressed: () => unawaited(_applyRussianSitesPreset()),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,

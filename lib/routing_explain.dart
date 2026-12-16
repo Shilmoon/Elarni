@@ -5,8 +5,9 @@ import 'dart:convert';
 import 'platform_services.dart' show PlatformException;
 import 'tunnel_channel.dart' show RoutingProfile;
 
-/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s five
-/// routing explanation operations (`native/elarni-domain/src/routing_explain.rs`).
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
+/// explanation and presets operations (`native/elarni-domain/src/routing_explain.rs`,
+/// `routing.rs`).
 abstract interface class RoutingExplain {
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -34,6 +35,7 @@ abstract interface class RoutingExplain {
     String rule, [
     GeoFilePaths files = GeoFilePaths.none,
   ]);
+  Future<RoutingPresetsData> routingPresets();
 }
 
 Map<String, Object?> routingOverviewPayload({
@@ -612,6 +614,47 @@ final class RuleMeaning extends _Value {
   ];
 }
 
+/// `routingPresets` v1 response: canonical site presets and default profile /
+/// Custom DNS maps owned by `elarni-domain`.
+final class RoutingPresetsData extends _Value {
+  const RoutingPresetsData({
+    required this.russianSites,
+    required this.profileDefaults,
+    required this.customDnsDefaults,
+    required this.customDnsFields,
+  });
+
+  factory RoutingPresetsData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingPresetsData');
+    final presets = m.obj('presets');
+    final russianSites = presets.strs('russianSites');
+    if (russianSites.isEmpty || russianSites.any((site) => site.isEmpty)) {
+      throw const FormatException('Expected non-empty russianSites.');
+    }
+    final defaults = m.obj('defaults');
+    final profileDefaults = defaults.obj('profile');
+    final customDnsDefaults = defaults.obj('customDns');
+    final customDnsFields = defaults.strs('customDnsFields');
+    if (customDnsFields.isEmpty || customDnsFields.any((field) => field.isEmpty)) {
+      throw const FormatException('Expected non-empty customDnsFields.');
+    }
+    return RoutingPresetsData(
+      russianSites: List<String>.unmodifiable(russianSites),
+      profileDefaults: Map<String, Object?>.unmodifiable(profileDefaults),
+      customDnsDefaults: Map<String, Object?>.unmodifiable(customDnsDefaults),
+      customDnsFields: List<String>.unmodifiable(customDnsFields),
+    );
+  }
+
+  final List<String> russianSites;
+  final Map<String, Object?> profileDefaults;
+  final Map<String, Object?> customDnsDefaults;
+  final List<String> customDnsFields;
+
+  @override
+  List<Object?> get _props => [russianSites, profileDefaults, customDnsDefaults, customDnsFields];
+}
+
 sealed class _CachedExplain {
   const _CachedExplain();
 }
@@ -683,6 +726,9 @@ final class RoutingExplainClient implements RoutingExplain {
   RuleMeaning? peekDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _peek<RuleMeaning>('routingDescribe', routingDescribePayload(rule, files));
 
+  RoutingPresetsData? peekPresets() =>
+      _peek<RoutingPresetsData>('routingPresets', const {});
+
   @override
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -721,6 +767,10 @@ final class RoutingExplainClient implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _request('routingDescribe', routingDescribePayload(rule, files), () => _backend.routingDescribe(rule, files));
+
+  @override
+  Future<RoutingPresetsData> routingPresets() =>
+      _request('routingPresets', const {}, _backend.routingPresets);
 
   static String _cacheKey(String op, Map<String, Object?> payload) => jsonEncode([op, payload]);
 
@@ -859,8 +909,20 @@ bool _eq(Object? a, Object? b) {
     }
     return true;
   }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final MapEntry(:key, :value) in a.entries) {
+      if (!b.containsKey(key) || !_eq(value, b[key])) return false;
+    }
+    return true;
+  }
   return a == b;
 }
 
-int _hash(Object? value) =>
-    value is List ? Object.hashAll([for (final item in value) _hash(item)]) : value.hashCode;
+int _hash(Object? value) => switch (value) {
+  final List list => Object.hashAll([for (final item in list) _hash(item)]),
+  final Map map => Object.hashAllUnordered([
+    for (final MapEntry(:key, :value) in map.entries) Object.hash(key, _hash(value)),
+  ]),
+  _ => value.hashCode,
+};

@@ -710,6 +710,14 @@ void main() {
     expect(calls.last.method, 'routingDescribe');
     expect(calls.last.arguments, {'rule': 'ext-ip:custom.dat:ru', 'files': wireFiles});
     expect(meaning, const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks));
+
+    reply = codecize(routingPresetsFixture);
+    final presets = await control.routingPresets();
+    expect(calls.last.method, 'routingPresets');
+    expect(calls.last.arguments, const <String, Object?>{});
+    expect(presets, RoutingPresetsData.fromMap(routingPresetsFixture));
+    expect(presets.russianSites, hasLength(38));
+    expect(presets.customDnsFields, hasLength(10));
   });
 
   test('routing explain errors map not_a_list_rule to null and propagate others', () async {
@@ -732,6 +740,35 @@ void main() {
       control.routingDescribe('domain:ru'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
     );
+    await expectLater(
+      control.routingPresets(),
+      throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+    );
+  });
+
+  test('RoutingPresetsData.fromMap rejects unsupported schemaVersion and malformed replies', () async {
+    final valid = Map<String, Object?>.from(routingPresetsFixture);
+    final presets = Map<String, Object?>.from(valid['presets']! as Map);
+    final defaults = Map<String, Object?>.from(valid['defaults']! as Map);
+    for (final bad in <Map<String, Object?>>[
+      {...valid, 'schemaVersion': 2},
+      {...valid, 'schemaVersion': '1'},
+      {...valid}..remove('presets'),
+      {...valid, 'presets': {'russianSites': const <String>[]}},
+      {...valid, 'presets': {'russianSites': ['domain:ru', '']}},
+      {...valid, 'presets': {'russianSites': [123]}},
+      {...valid}..remove('defaults'),
+      {...valid, 'defaults': {...defaults}..remove('profile')},
+      {...valid, 'defaults': {...defaults}..remove('customDns')},
+      {...valid, 'defaults': {...defaults, 'customDnsFields': const <String>[]}},
+      {...valid, 'defaults': {...defaults, 'customDnsFields': ['FakeDNS', '']}},
+      {...valid, 'defaults': {...defaults, 'profile': 'not-a-map'}},
+      {...valid, 'defaults': {...defaults, 'customDns': 42}},
+    ]) {
+      expect(() => RoutingPresetsData.fromMap(bad), throwsFormatException, reason: '$bad');
+    }
+    reply = {'schemaVersion': 2, 'presets': presets, 'defaults': defaults};
+    await expectLater(control.routingPresets(), throwsFormatException);
   });
 
   test('canonicalJsonEncode and SubscriptionSnapshot.signature ignore map key order', () {

@@ -1362,7 +1362,7 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
     error is ElarniDomainFailure && error.parseError
         ? 'not_a_list_rule'
         : 'native_unavailable',
-  'routingLists' || 'routingDescribe' => 'native_unavailable',
+  'routingLists' || 'routingDescribe' || 'routingPresets' => 'native_unavailable',
   _ => 'invalid_routing',
 };
 

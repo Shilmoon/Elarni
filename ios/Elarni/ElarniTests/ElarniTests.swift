@@ -3487,30 +3487,57 @@ final class ElarniTests: XCTestCase {
       ElarniStatus(ELARNI_STATUS_INVALID_ARGUMENT)
     )
 
+    let loaded = try RoutingPresets.load()
     let defaultDraft = RoutingDraft.draft(nil)
+    XCTAssertTrue(RoutingDraft(nil).proxyFallback)
+    XCTAssertTrue(RoutingChanges.same(defaultDraft["GlobalProxy"], true))
     for (source, response) in [("fixture", fixture), ("live", live)] {
+      let decoded = try RoutingPresets.decode(response)
       XCTAssertEqual(response["schemaVersion"] as? Int, 1, source)
       let presets = try XCTUnwrap(response["presets"] as? [String: Any], source)
       let expectedSites = try XCTUnwrap(presets["russianSites"] as? [String], source)
       XCTAssertEqual(expectedSites.count, 38, source)
+      XCTAssertEqual(decoded.russianSites, expectedSites, source)
+      XCTAssertEqual(loaded.russianSites, expectedSites, source)
       XCTAssertEqual(RoutingDraft.russianSitesPreset, expectedSites, source)
 
       let defaults = try XCTUnwrap(response["defaults"] as? [String: Any], source)
       let expectedFields = try XCTUnwrap(defaults["customDnsFields"] as? [String], source)
       XCTAssertEqual(Set(expectedFields).count, expectedFields.count, source)
+      XCTAssertEqual(decoded.customDNSFieldOrder, expectedFields, source)
       XCTAssertEqual(RoutingDraft.customDNSFields, Set(expectedFields), source)
       let expectedCustomDNS = try XCTUnwrap(defaults["customDns"] as? [String: String], source)
+      XCTAssertEqual(decoded.customDNSDefaults as? [String: String], expectedCustomDNS, source)
       XCTAssertEqual(RoutingDraft.newCustomDNS as? [String: String], expectedCustomDNS, source)
 
       let expectedProfile = try XCTUnwrap(defaults["profile"] as? [String: String], source)
       for (key, value) in expectedProfile {
-        if key == "GlobalProxy" {
-          // Swift initializes GlobalProxy as Bool(true), whereas Rust/Android/Dart use "true";
-          // both are accepted by RoutingDraft.flag and Rust's deserialize_text_bool.
-          XCTAssertEqual(defaultDraft[key] as? Bool, value == "true", "\(source): \(key)")
-        } else {
-          XCTAssertEqual(defaultDraft[key] as? String, value, "\(source): \(key)")
-        }
+        XCTAssertEqual(decoded.profileDefaults[key] as? String, value, "\(source): \(key)")
+        XCTAssertEqual(defaultDraft[key] as? String, value, "\(source): \(key)")
+      }
+    }
+
+    let validPresets = try XCTUnwrap(fixture["presets"] as? [String: Any])
+    let validDefaults = try XCTUnwrap(fixture["defaults"] as? [String: Any])
+    let malformed: [[String: Any]] = [
+      ["schemaVersion": 2, "presets": validPresets, "defaults": validDefaults],
+      ["schemaVersion": "1", "presets": validPresets, "defaults": validDefaults],
+      ["schemaVersion": true, "presets": validPresets, "defaults": validDefaults],
+      ["presets": validPresets, "defaults": validDefaults],
+      ["schemaVersion": 1, "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": ["russianSites": [String]()], "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": ["russianSites": ["domain:ru", ""]], "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": ["russianSites": [123]], "defaults": validDefaults],
+      ["schemaVersion": 1, "presets": validPresets],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["customDns": validDefaults["customDns"]!, "customDnsFields": validDefaults["customDnsFields"]!]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": validDefaults["profile"]!, "customDnsFields": validDefaults["customDnsFields"]!]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": validDefaults["profile"]!, "customDns": validDefaults["customDns"]!, "customDnsFields": [String]()]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": validDefaults["profile"]!, "customDns": validDefaults["customDns"]!, "customDnsFields": ["FakeDNS", ""]]],
+      ["schemaVersion": 1, "presets": validPresets, "defaults": ["profile": "bad", "customDns": validDefaults["customDns"]!, "customDnsFields": validDefaults["customDnsFields"]!]],
+    ]
+    for bad in malformed {
+      XCTAssertThrowsError(try RoutingPresets.decode(bad), "Expected RoutingPresets.decode to reject \(bad)") { error in
+        XCTAssertEqual(error as? RoutingPresets.Failure, .invalidResponse)
       }
     }
 

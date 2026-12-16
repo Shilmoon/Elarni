@@ -154,8 +154,9 @@ extension _ProxyCommands on DesktopProxy {
       'routingLists',
       'routingEntries',
       'routingDescribe',
+      'routingPresets',
     }.contains(method)) {
-      // Routing explanations are pure functions of profile text and file paths.
+      // Routing explanations and presets are pure domain operations.
       return _domainOffCall(method, arguments ?? const <String, Object?>{});
     }
     final readOnly = {
