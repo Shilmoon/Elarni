@@ -759,8 +759,14 @@ fn mask(raw: Option<&Json>, mtu: i64) -> Result<Vec<IpAddr>, XdnsRefusal> {
         return refuse(DOMAIN, "not 1 to 4 tunnel names");
     }
 
-    if !only_keys(settings, &["domains", "resolvers", "extraPoll"]) {
+    if !only_keys(
+        settings,
+        &["domains", "resolvers", "extraPoll", "queriesPerSecond"],
+    ) {
         return refuse(MASK, "mask settings key outside the grammar");
+    }
+    if int_in(settings, "queriesPerSecond", 100, 1, 1000).is_none() {
+        return refuse(MASK, "queriesPerSecond is not 1 to 1000");
     }
     if int(settings, "extraPoll", 0) != Some(0) {
         return refuse(MASK, "extraPoll is not 0");
@@ -779,9 +785,9 @@ fn mask(raw: Option<&Json>, mtu: i64) -> Result<Vec<IpAddr>, XdnsRefusal> {
             return refuse(MASK, "types is not TXT alone");
         }
         let Some(edns0) =
-            int(domain, "edns0", 0).filter(|edns0| *edns0 == 0 || (512..=1232).contains(edns0))
+            int(domain, "edns0", 0).filter(|edns0| *edns0 == 0 || (512..=16384).contains(edns0))
         else {
-            return refuse(MASK, "edns0 is not 0 or 512 to 1232");
+            return refuse(MASK, "edns0 is not 0 or 512 to 16384");
         };
         // 0 is Xray's spelling of the default, as an absent key is.
         let (Some(length), Some(label)) = (
@@ -858,7 +864,7 @@ pub(crate) fn capacity(name: &str, len_limit: i64, label_limit: i64, edns0: i64)
     if name.contains("..")
         || !(0..=255).contains(&len_limit)
         || !(0..=63).contains(&label_limit)
-        || (edns0 != 0 && !(512..=4096).contains(&edns0))
+        || (edns0 != 0 && !(512..=16384).contains(&edns0))
     {
         return None;
     }

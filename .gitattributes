@@ -4,3 +4,5 @@ scripts/* text eol=lf
 
 # Golden fixtures are pinned with LF line endings.
 native/elarni-domain/tests/fixtures/routing_explain.json text eol=lf
+Vendor/libXray/share/testdata/xdns_cases.json text eol=lf
+Vendor/libXray/share/testdata/xdns_capacity_cases.json text eol=lf
