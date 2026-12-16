@@ -10,8 +10,9 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR, ElarniBuffer,
-    ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_PARSE_ERROR,
+    ELARNI_STATUS_UNSUPPORTED_VERSION, ElarniBuffer, ElarniStatus, elarni_buffer_free,
+    elarni_handle_free, elarni_handle_new, elarni_request,
 };
 use crate::geodata::{
     Addr, GeoEntries, GeoIndex, GeoListInfo, ListKind, Network, SiteEntry, SiteMatch,
@@ -1752,6 +1753,10 @@ impl Handle {
     pub(crate) fn call(&self, operation: &str, payload: Value) -> (ElarniStatus, Value) {
         let request =
             json!({"schemaVersion": 1, "operation": operation, "payload": payload}).to_string();
+        self.call_raw(&request)
+    }
+
+    pub(crate) fn call_raw(&self, request: &str) -> (ElarniStatus, Value) {
         let mut output = ElarniBuffer::default();
         // The handle, the request bytes and the output buffer live for the call.
         unsafe {
@@ -2651,7 +2656,243 @@ fn substitute_paths(value: &Value, sites: &str, networks: &str) -> Value {
     }
 }
 
-fn format_explain_fixture(about: &str, cases: &[Value]) -> String {
+fn explain_policy_fixture_cases() -> Vec<(&'static str, &'static str, Value)> {
+    let files = json!({"sites": "@sites", "networks": "@networks"});
+    let catalog = json!({
+        "servers": [
+            {"server": {"subscriptionId": "sub-1", "nodeId": "n-office"}, "label": "Office DE", "sourceLabel": "Corp", "carriesUdp": true},
+            {"server": {"subscriptionId": "sub-1", "nodeId": "n-media-1"}, "label": "Media US", "sourceLabel": "Streaming", "carriesUdp": true},
+            {"server": {"subscriptionId": "sub-2", "nodeId": "n-shared"}, "label": "Shared NL", "sourceLabel": "Backup", "carriesUdp": true},
+        ],
+        "groups": [
+            {
+                "id": "g-media",
+                "name": "Media",
+                "strategy": "url-test",
+                "members": [
+                    {"id": "m-media-1", "server": {"subscriptionId": "sub-1", "nodeId": "n-media-1"}},
+                    {"id": "m-media-2", "server": {"subscriptionId": "sub-2", "nodeId": "n-shared"}},
+                ],
+            },
+            {
+                "id": "g-work",
+                "name": "Work",
+                "strategy": "select",
+                "selectedMemberId": "m-work-1",
+                "members": [
+                    {"id": "m-work-1", "server": {"subscriptionId": "sub-2", "nodeId": "n-shared"}},
+                    {"id": "m-work-2", "server": {"subscriptionId": "sub-1", "nodeId": "n-office"}},
+                ],
+            },
+            {
+                "id": "g-empty",
+                "name": "Empty",
+                "strategy": "select",
+                "members": [],
+                "blockedReason": "missing",
+            },
+        ],
+    });
+    let base_profile = json!({
+        "Name": "Policy Golden",
+        "GlobalProxy": "true",
+        "RouteOrder": "block-direct-proxy",
+        "DomainStrategy": "IPIfNonMatch",
+        "BlockSites": ["geosite:category-ads"],
+        "DirectSites": ["domain:ru"],
+        "DirectIp": ["geoip:ru"],
+        "ProxySites": ["domain:example.com"],
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoH", "Url": "https://dns.example/dns-query", "IP": "192.0.2.53"},
+                {"Type": "DoU", "IP": "198.51.100.53", "Domains": ["domain:ru"]},
+            ],
+            "SystemDomains": ["office.example.invalid", "*.corp.lan"],
+        },
+        "ManagedSources": [
+            {"id": "list-media", "url": "https://lists.example/media.txt", "destination": "block", "matchMode": "subdomains"},
+            {"id": "list-missing", "url": "https://lists.example/missing.txt", "destination": "block", "matchMode": "subdomains"},
+        ],
+    })
+    .to_string();
+    let policy = json!({
+        "version": 1,
+        "rules": [
+            {"kind": "builtin", "action": "block"},
+            {"kind": "custom", "id": "r-office", "domains": ["domain:office.example.invalid"], "ips": ["203.0.113.0/24"], "target": {"kind": "server", "server": {"subscriptionId": "sub-1", "nodeId": "n-office"}}},
+            {"kind": "custom", "id": "r-conflict", "domains": ["domain:office.example.invalid"], "ips": [], "target": {"kind": "group", "groupId": "g-media"}},
+            {"kind": "custom", "id": "r-dup", "domains": ["domain:office.example.invalid"], "ips": [], "target": {"kind": "server", "server": {"subscriptionId": "sub-1", "nodeId": "n-office"}}},
+            {"kind": "builtin", "action": "direct"},
+            {"kind": "custom", "id": "r-media", "domains": ["geosite:youtube"], "ips": [], "target": {"kind": "group", "groupId": "g-media"}},
+            {"kind": "custom", "id": "r-work", "domains": ["full:shared.work.example"], "ips": [], "target": {"kind": "group", "groupId": "g-work"}},
+            {"kind": "custom", "id": "r-blocked-grp", "domains": ["full:dead-group.example"], "ips": [], "target": {"kind": "group", "groupId": "g-empty"}},
+            {"kind": "custom", "id": "r-unavail", "domains": ["full:removed.example"], "ips": [], "target": {"kind": "unavailable", "reason": "missing"}},
+            {"kind": "managed", "sourceId": "list-media", "target": {"kind": "group", "groupId": "g-media"}},
+            {"kind": "builtin", "action": "proxy"},
+            {"kind": "managed", "sourceId": "list-missing", "target": {"kind": "direct"}},
+        ],
+    });
+    let managed_lists = json!({
+        "list-media": {"state": "ready", "domains": ["domain:stream.example"], "revision": "ml-rev-3"},
+        "list-missing": {"state": "missing"},
+    });
+    let snapshot = json!({
+        "version": 1,
+        "revision": 42,
+        "policySequence": 7,
+        "routeGeneration": 11,
+        "usingPreviousConfig": false,
+        "groups": [
+            {
+                "groupId": "g-media",
+                "generation": 4,
+                "state": "ready",
+                "activeMemberId": "m-media-2",
+                "members": [
+                    {"memberId": "m-media-1", "state": "available", "latencyMs": 95},
+                    {"memberId": "m-media-2", "state": "active", "latencyMs": 32},
+                ],
+            },
+            {
+                "groupId": "g-work",
+                "generation": 2,
+                "state": "ready",
+                "activeMemberId": "m-work-1",
+                "members": [
+                    {"memberId": "m-work-1", "state": "active"},
+                    {"memberId": "m-work-2", "state": "available"},
+                ],
+            },
+        ],
+    });
+    let default_proxy = json!({"kind": "providerProfile", "label": "Provider NL"});
+    let vpn_routes = json!({"included": ["0.0.0.0/0", "::/0"], "excluded": ["192.168.0.0/16"]});
+
+    vec![
+        (
+            "policy overview: ordered sequence, overlaps, assets, suppressed system dns",
+            "routingOverview",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "defaultProxy": default_proxy,
+                "runtimeSnapshot": snapshot,
+                "draftRevision": "draft-42",
+                "assetRevision": "assets-2026-12",
+            }),
+        ),
+        (
+            "policy check: identical text different target and duplicate same target",
+            "routingCheck",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "defaultProxy": default_proxy,
+                "runtimeSnapshot": snapshot,
+                "target": "office.example.invalid",
+            }),
+        ),
+        (
+            "policy check: group hit with live active member shared across two groups",
+            "routingCheck",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "defaultProxy": default_proxy,
+                "runtimeSnapshot": snapshot,
+                "target": "www.youtube.com",
+            }),
+        ),
+        (
+            "policy check: offline preview leaves automatic group actualChoice null",
+            "routingCheck",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "defaultProxy": default_proxy,
+                "target": "www.youtube.com",
+            }),
+        ),
+        (
+            "policy check: shadowed geosite hit with alternate match",
+            "routingCheck",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "defaultProxy": default_proxy,
+                "runtimeSnapshot": snapshot,
+                "target": "youtube.ru",
+            }),
+        ),
+        (
+            "policy check: blocked empty group fails closed",
+            "routingCheck",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "defaultProxy": default_proxy,
+                "runtimeSnapshot": snapshot,
+                "target": "dead-group.example",
+            }),
+        ),
+        (
+            "policy check: missing managed list before fallback marks uncertain",
+            "routingCheck",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "defaultProxy": default_proxy,
+                "runtimeSnapshot": snapshot,
+                "target": "unmatched.example.org",
+            }),
+        ),
+        (
+            "policy check: traffic outside vpn capture skips rules",
+            "routingCheck",
+            json!({
+                "policyVersion": 1,
+                "profile": base_profile,
+                "policy": policy,
+                "catalog": catalog,
+                "managedLists": managed_lists,
+                "files": files,
+                "routes": vpn_routes,
+                "target": "192.168.1.10",
+            }),
+        ),
+    ]
+}
+
+fn format_explain_fixture(about: &str, cases: &[Value], policy_cases: &[Value]) -> String {
     let mut out = String::from("{\n");
     out.push_str(&format!(
         " \"about\": {},\n",
@@ -2662,6 +2903,16 @@ fn format_explain_fixture(about: &str, cases: &[Value]) -> String {
         out.push_str("  ");
         out.push_str(&serde_json::to_string(case).unwrap());
         if index + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ],\n");
+    out.push_str(" \"policyCases\": [\n");
+    for (index, case) in policy_cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if index + 1 < policy_cases.len() {
             out.push(',');
         }
         out.push('\n');
@@ -2677,33 +2928,43 @@ fn routing_explain_fixture_matches_the_library() {
     let networks = directory.write("geoip.original.dat", &explain_fixture_networks_file());
     let handle = Handle::new();
 
-    let mut seen_names = HashSet::new();
-    let mut seen_requests = HashSet::new();
-    let mut expected_cases = Vec::new();
-    for (name, operation, payload) in explain_fixture_cases() {
-        assert!(seen_names.insert(name), "duplicate fixture case: {name}");
-        let key = serde_json::to_string(&json!([operation, &payload])).unwrap();
-        assert!(
-            seen_requests.insert(key),
-            "duplicate (operation, payload) in fixture: {name}"
-        );
-        let resolved = substitute_paths(&payload, &sites, &networks);
-        let (status, response) = handle.call(operation, resolved);
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
-        let serialized = response.to_string();
-        assert!(
-            !serialized.contains(&sites) && !serialized.contains(&networks),
-            "{name}: temp geofile path leaked into response"
-        );
-        expected_cases.push(json!({
-            "name": name,
-            "operation": operation,
-            "payload": payload,
-            "response": response,
-        }));
-    }
+    let run_cases = |items: Vec<(&'static str, &'static str, Value)>| -> Vec<Value> {
+        let mut seen_names = HashSet::new();
+        let mut seen_requests = HashSet::new();
+        let mut out = Vec::new();
+        for (name, operation, payload) in items {
+            assert!(seen_names.insert(name), "duplicate fixture case: {name}");
+            let key = serde_json::to_string(&json!([operation, &payload])).unwrap();
+            assert!(
+                seen_requests.insert(key),
+                "duplicate (operation, payload) in fixture: {name}"
+            );
+            let resolved = substitute_paths(&payload, &sites, &networks);
+            let (status, response) = handle.call(operation, resolved);
+            assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+            let serialized = response.to_string();
+            assert!(
+                !serialized.contains(&sites) && !serialized.contains(&networks),
+                "{name}: temp geofile path leaked into response"
+            );
+            out.push(json!({
+                "name": name,
+                "operation": operation,
+                "payload": payload,
+                "response": response,
+            }));
+        }
+        out
+    };
 
-    let expected_text = format_explain_fixture(EXPLAIN_FIXTURE_ABOUT, &expected_cases);
+    let expected_cases = run_cases(explain_fixture_cases());
+    let expected_policy_cases = run_cases(explain_policy_fixture_cases());
+
+    let expected_text = format_explain_fixture(
+        EXPLAIN_FIXTURE_ABOUT,
+        &expected_cases,
+        &expected_policy_cases,
+    );
     if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
         std::fs::write(EXPLAIN_FIXTURE, &expected_text).unwrap();
     }
@@ -2712,27 +2973,766 @@ fn routing_explain_fixture_matches_the_library() {
         "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture",
     );
     let committed: Value = serde_json::from_str(&committed_text).unwrap();
-    let committed_cases = committed["cases"].as_array().unwrap();
-    assert_eq!(
-        committed_cases.len(),
-        expected_cases.len(),
-        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
-    );
-    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
-        let name = expected_case["name"].as_str().unwrap();
+    for (section, expected_section) in [
+        ("cases", &expected_cases),
+        ("policyCases", &expected_policy_cases),
+    ] {
+        let committed_section = committed[section].as_array().unwrap_or_else(|| {
+            panic!("missing fixture section '{section}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture")
+        });
         assert_eq!(
-            committed_case, expected_case,
-            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+            committed_section.len(),
+            expected_section.len(),
+            "stale fixture '{section}' case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
         );
-        let operation = committed_case["operation"].as_str().unwrap();
-        let resolved = substitute_paths(&committed_case["payload"], &sites, &networks);
-        let (status, actual) = handle.call(operation, resolved);
-        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
-        assert_eq!(actual, committed_case["response"], "{name}");
+        for (committed_case, expected_case) in committed_section.iter().zip(expected_section) {
+            let name = expected_case["name"].as_str().unwrap();
+            assert_eq!(
+                committed_case, expected_case,
+                "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
+            );
+            let operation = committed_case["operation"].as_str().unwrap();
+            let resolved = substitute_paths(&committed_case["payload"], &sites, &networks);
+            let (status, actual) = handle.call(operation, resolved);
+            assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+            assert_eq!(actual, committed_case["response"], "{name}");
+        }
     }
     assert_eq!(
         committed_text.replace("\r\n", "\n"),
         expected_text,
         "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain routing_explain_fixture"
     );
+}
+
+// --- PR 22: Policy-aware one explanation model tests ---
+
+#[test]
+fn ffi_policy_explain_version_negotiation_and_secret_rejection() {
+    let handle = Handle::new();
+    let base =
+        json!({"RouteOrder": "block-proxy-direct", "DirectSites": ["domain:ru"]}).to_string();
+    let policy = json!({
+        "version": 1,
+        "rules": [
+            {"kind": "builtin", "action": "block"},
+            {"kind": "builtin", "action": "proxy"},
+            {"kind": "builtin", "action": "direct"},
+        ],
+    });
+
+    // v1 calls keep exact v1 response without policyVersion.
+    let (status, v1_ov) = handle.call("routingOverview", json!({"profile": base}));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(v1_ov["schemaVersion"], 1);
+    assert!(v1_ov.get("policyVersion").is_none());
+
+    let (status, v1_chk) = handle.call(
+        "routingCheck",
+        json!({"profile": base, "target": "mail.ru"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(v1_chk["schemaVersion"], 1);
+    assert!(v1_chk.get("policyVersion").is_none());
+
+    // Sending policy fields without policyVersion is explicitly rejected (never silently dropped).
+    for op in ["routingOverview", "routingCheck"] {
+        let mut payload = json!({"profile": base, "policy": policy});
+        if op == "routingCheck" {
+            payload["target"] = json!("mail.ru");
+        }
+        let (status, resp) = handle.call(op, payload);
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{op}: {resp}");
+        assert_eq!(resp["code"], "policy_invalid");
+    }
+
+    // Unsupported policyVersion or nested versions return ELARNI_STATUS_UNSUPPORTED_VERSION.
+    for bad in [
+        json!({"policyVersion": 0, "profile": base, "target": "mail.ru"}),
+        json!({"policyVersion": 2, "profile": base, "target": "mail.ru"}),
+        json!({"policyVersion": 1, "profile": base, "policy": {"version": 2, "rules": []}, "target": "mail.ru"}),
+        json!({"policyVersion": 1, "routesV2": {"version": 9, "rules": []}, "target": "mail.ru"}),
+        json!({"policyVersion": 1, "profile": base, "runtimeSnapshot": {"version": 2}, "target": "mail.ru"}),
+    ] {
+        let (status, resp) = handle.call("routingCheck", bad);
+        assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION, "{resp}");
+        assert_eq!(resp["policyVersionMin"], 1);
+        assert_eq!(resp["policyVersionMax"], 1);
+    }
+
+    // Secret-bearing or unknown fields are rejected by closed DTOs.
+    for secret_payload in [
+        json!({"policyVersion": 1, "profile": base, "target": "mail.ru", "outbound": {"protocol": "vless"}}),
+        json!({"policyVersion": 1, "profile": base, "target": "mail.ru", "credentials": "s3cr3t"}),
+        json!({
+            "policyVersion": 1,
+            "profile": base,
+            "target": "mail.ru",
+            "catalog": {"servers": [{"server": {"subscriptionId": "s1", "nodeId": "n1"}, "label": "A", "password": "secret"}]},
+        }),
+    ] {
+        let (status, resp) = handle.call("routingCheck", secret_payload);
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
+        assert_eq!(resp["code"], "policy_invalid");
+    }
+
+    // Duplicate JSON keys and positional arrays are rejected on policy payloads.
+    let (status, _) = handle.call_raw(
+        r#"{"schemaVersion":1,"operation":"routingCheck","payload":{"policyVersion":1,"policyVersion":1,"target":"mail.ru"}}"#,
+    );
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+    let (status, _) = handle.call_raw(
+        r#"{"schemaVersion":1,"operation":"routingCheck","payload":[1,null,null,null,null,{},{},"mail.ru",null,null,true,false,null,null,null,null]}"#,
+    );
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+
+    // Contradictory runtime snapshot (blocked with activeMemberId, or unknown member) is rejected.
+    let cat = json!({
+        "servers": [{"server": {"subscriptionId": "s1", "nodeId": "n1"}, "label": "A"}],
+        "groups": [{
+            "id": "g1", "name": "G1", "strategy": "select", "selectedMemberId": "m1",
+            "members": [{"id": "m1", "server": {"subscriptionId": "s1", "nodeId": "n1"}}],
+        }],
+    });
+    for bad_snap in [
+        json!({"version": 1, "groups": [{"groupId": "g1", "generation": 1, "state": "blocked", "activeMemberId": "m1"}]}),
+        json!({"version": 1, "groups": [{"groupId": "g1", "generation": 1, "state": "ready", "activeMemberId": "m-missing"}]}),
+    ] {
+        let (status, resp) = handle.call(
+            "routingCheck",
+            json!({"policyVersion": 1, "profile": base, "catalog": cat, "runtimeSnapshot": bad_snap, "target": "mail.ru"}),
+        );
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{resp}");
+    }
+
+    // validationMode: userEdit rejects repair-only unavailable target; trustedRepair explains it.
+    let repair_policy = json!({
+        "version": 1,
+        "rules": [
+            {"kind": "custom", "id": "r-dead", "domains": ["full:dead.test"], "ips": [], "target": {"kind": "unavailable", "reason": "missing"}},
+            {"kind": "builtin", "action": "block"},
+            {"kind": "builtin", "action": "proxy"},
+            {"kind": "builtin", "action": "direct"},
+        ],
+    });
+    let (status, _) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "profile": base, "policy": repair_policy, "validationMode": "userEdit"}),
+    );
+    assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
+    let (status, ok_resp) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "profile": base, "policy": repair_policy}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{ok_resp}");
+    assert_eq!(ok_resp["schemaVersion"], 1);
+    assert_eq!(ok_resp["policyVersion"], 1);
+    assert_eq!(ok_resp["rules"][0]["target"]["kind"], "unavailable");
+    assert_eq!(ok_resp["rules"][0]["target"]["blocked"], true);
+}
+
+#[test]
+fn policy_explain_targets_groups_shared_member_and_runtime_snapshot() {
+    let handle = Handle::new();
+    let base = json!({"GlobalProxy": "true", "RouteOrder": "block-proxy-direct"}).to_string();
+    let catalog = json!({
+        "servers": [
+            {"server": {"subscriptionId": "s1", "nodeId": "n1"}, "label": "Node 1", "sourceLabel": "Sub A"},
+            {"server": {"subscriptionId": "s2", "nodeId": "n2"}, "label": "Shared Node", "sourceLabel": "Sub B"},
+            {"server": {"subscriptionId": "s2", "nodeId": "n3"}, "label": "Node 3", "sourceLabel": "Sub B"},
+        ],
+        "groups": [
+            {
+                "id": "g-media", "name": "Media", "strategy": "url-test",
+                "members": [
+                    {"id": "m-a", "server": {"subscriptionId": "s1", "nodeId": "n1"}},
+                    {"id": "m-b", "server": {"subscriptionId": "s2", "nodeId": "n2"}},
+                ],
+            },
+            {
+                "id": "g-work", "name": "Work", "strategy": "select", "selectedMemberId": "w-a",
+                "members": [
+                    {"id": "w-a", "server": {"subscriptionId": "s2", "nodeId": "n2"}},
+                    {"id": "w-b", "server": {"subscriptionId": "s2", "nodeId": "n3"}},
+                ],
+            },
+            {
+                "id": "g-fallback", "name": "Failover", "strategy": "fallback",
+                "members": [
+                    {"id": "f-1", "server": {"subscriptionId": "s1", "nodeId": "n1"}},
+                    {"id": "f-2", "server": {"subscriptionId": "s2", "nodeId": "n3"}},
+                ],
+            },
+        ],
+    });
+    let policy = json!({
+        "version": 1,
+        "rules": [
+            {"kind": "custom", "id": "r-media", "domains": ["domain:media.test"], "ips": [], "target": {"kind": "group", "groupId": "g-media"}},
+            {"kind": "custom", "id": "r-work", "domains": ["domain:work.test", "domain:media.test"], "ips": [], "target": {"kind": "group", "groupId": "g-work"}},
+            {"kind": "custom", "id": "r-fb", "domains": ["domain:fb.test"], "ips": [], "target": {"kind": "group", "groupId": "g-fallback"}},
+            {"kind": "custom", "id": "r-fixed", "domains": ["domain:fixed.test"], "ips": [], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n1"}}},
+            {"kind": "builtin", "action": "block"},
+            {"kind": "builtin", "action": "proxy"},
+            {"kind": "builtin", "action": "direct"},
+        ],
+    });
+
+    // Offline preview: automatic groups report actualChoice = null, all members in possibleChoices;
+    // select group reports intendedChoice = w-a, possibleChoices = [w-a] (no auto substitution).
+    let (status, media_preview) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "defaultProxy": {"kind": "providerProfile", "label": "Provider"},
+            "target": "media.test",
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{media_preview}");
+    assert_eq!(media_preview["runtime"], Value::Null);
+    assert_eq!(media_preview["decision"]["target"]["state"], "inactive");
+    assert!(media_preview["decision"].get("actualChoice").is_none());
+    assert_eq!(
+        media_preview["decision"]["possibleChoices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // Identical domain across two DIFFERENT groups is flagged as identicalTextDifferentTarget.
+    assert_eq!(media_preview["alsoMatch"][0]["ruleId"], "r-work");
+    assert_eq!(
+        media_preview["alsoMatch"][0]["kind"],
+        "identicalTextDifferentTarget"
+    );
+    assert_eq!(media_preview["alsoMatch"][0]["identicalMatcher"], true);
+
+    let (status, work_preview) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "target": "work.test",
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{work_preview}");
+    assert_eq!(
+        work_preview["decision"]["intendedChoice"]["member"]["memberId"],
+        "w-a"
+    );
+    assert_eq!(
+        work_preview["decision"]["possibleChoices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Live snapshot: g-media and g-work BOTH share active server (s2, n2); g-fallback is blocked
+    // (no available servers); fixed server s1/n1 is marked unresolved -> blocked!
+    let snapshot = json!({
+        "version": 1,
+        "revision": 9,
+        "policySequence": 3,
+        "routeGeneration": 5,
+        "usingPreviousConfig": true,
+        "groups": [
+            {
+                "groupId": "g-media", "generation": 2, "state": "ready", "activeMemberId": "m-b",
+                "members": [
+                    {"memberId": "m-a", "state": "available", "latencyMs": 120},
+                    {"memberId": "m-b", "state": "active", "latencyMs": 28},
+                ],
+            },
+            {
+                "groupId": "g-work", "generation": 1, "state": "ready", "activeMemberId": "w-a",
+                "members": [
+                    {"memberId": "w-a", "state": "active"},
+                    {"memberId": "w-b", "state": "available"},
+                ],
+            },
+            {
+                "groupId": "g-fallback", "generation": 4, "state": "blocked",
+                "members": [
+                    {"memberId": "f-1", "state": "unavailable", "reason": "timeout"},
+                    {"memberId": "f-2", "state": "unavailable", "reason": "timeout"},
+                ],
+            },
+        ],
+        "servers": [
+            {"server": {"subscriptionId": "s1", "nodeId": "n1"}, "available": false, "reason": "unresolved"},
+        ],
+    });
+
+    let (_, media_live) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "runtimeSnapshot": snapshot, "target": "media.test",
+        }),
+    );
+    assert_eq!(media_live["decision"]["blocked"], false);
+    assert_eq!(media_live["decision"]["actualChoice"]["groupId"], "g-media");
+    assert_eq!(
+        media_live["decision"]["actualChoice"]["member"]["memberId"],
+        "m-b"
+    );
+    assert_eq!(
+        media_live["decision"]["actualChoice"]["member"]["server"]["nodeId"],
+        "n2"
+    );
+
+    let (_, work_live) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "runtimeSnapshot": snapshot, "target": "work.test",
+        }),
+    );
+    assert_eq!(work_live["decision"]["actualChoice"]["groupId"], "g-work");
+    assert_eq!(
+        work_live["decision"]["actualChoice"]["member"]["memberId"],
+        "w-a"
+    );
+    assert_eq!(
+        work_live["decision"]["actualChoice"]["member"]["server"]["nodeId"],
+        "n2"
+    );
+
+    // Exhausted fallback group blocks traffic and protected DNS instead of falling back to Proxy/Direct.
+    let (_, fb_blocked) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "runtimeSnapshot": snapshot, "target": "fb.test",
+        }),
+    );
+    assert_eq!(fb_blocked["decision"]["blocked"], true);
+    assert_eq!(
+        fb_blocked["decision"]["blockedReason"],
+        "noAvailableServers"
+    );
+    assert_eq!(fb_blocked["decision"]["actualChoice"]["kind"], "blocked");
+    assert_eq!(fb_blocked["decision"]["possibleChoices"], json!([]));
+    assert_eq!(fb_blocked["dns"]["path"], "blocked");
+
+    // Unresolved fixed server blocks traffic cleanly.
+    let (_, fixed_blocked) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "runtimeSnapshot": snapshot, "target": "fixed.test",
+        }),
+    );
+    assert_eq!(fixed_blocked["decision"]["blocked"], true);
+    assert_eq!(fixed_blocked["decision"]["blockedReason"], "unresolved");
+
+    // Fallback distinguishes provider routing from a fixed node.
+    let (_, default_provider) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "defaultProxy": {"kind": "providerProfile", "label": "Provider"},
+            "target": "other.example",
+        }),
+    );
+    assert_eq!(default_provider["decision"]["origin"]["kind"], "fallback");
+    assert_eq!(default_provider["decision"]["target"]["kind"], "proxy");
+    assert_eq!(
+        default_provider["decision"]["target"]["defaultProxyKind"],
+        "providerProfile"
+    );
+}
+
+#[test]
+fn policy_explain_overlaps_managed_lists_idn_cidr_and_ondemand_uncertainty() {
+    let handle = Handle::new();
+    let dir = TempDir::new("policy-overlaps");
+    let files = geofiles(&dir);
+    let base = json!({
+        "GlobalProxy": "true",
+        "RouteOrder": "block-direct-proxy",
+        "DomainStrategy": "IPOnDemand",
+        "DirectSites": ["domain:ru"],
+        "DirectIp": ["10.0.0.0/8"],
+        "ManagedSources": [
+            {"id": "early-missing", "url": "https://lists.example/early.txt", "destination": "block", "matchMode": "subdomains"},
+            {"id": "ready-empty", "url": "https://lists.example/empty.txt", "destination": "block", "matchMode": "subdomains"},
+            {"id": "ready-pop", "url": "https://lists.example/pop.txt", "destination": "block", "matchMode": "subdomains"},
+        ],
+    })
+    .to_string();
+    let catalog = json!({
+        "servers": [
+            {"server": {"subscriptionId": "s1", "nodeId": "n1"}, "label": "A"},
+            {"server": {"subscriptionId": "s1", "nodeId": "n2"}, "label": "B"},
+        ],
+    });
+    let policy = json!({
+        "version": 1,
+        "rules": [
+            {"kind": "custom", "id": "r-idn-a", "domains": ["full:Пример.рф", "keyword:ads"], "ips": ["192.0.2.9/24"], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n1"}}},
+            {"kind": "custom", "id": "r-idn-b", "domains": ["full:xn--e1afmkfd.xn--p1ai", "keyword:ads"], "ips": ["192.0.2.0/24"], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n2"}}},
+            {"kind": "custom", "id": "r-dup-a", "domains": ["full:xn--e1afmkfd.xn--p1ai"], "ips": ["192.0.2.0/24"], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n1"}}},
+            {"kind": "managed", "sourceId": "ready-pop", "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n2"}}},
+            {"kind": "managed", "sourceId": "ready-empty", "target": {"kind": "direct"}},
+            {"kind": "builtin", "action": "direct"},
+            {"kind": "managed", "sourceId": "early-missing", "target": {"kind": "block"}},
+            {"kind": "custom", "id": "r-after-ip", "domains": ["full:ondemand.example"], "ips": ["10.1.0.0/16"], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n1"}}},
+            {"kind": "custom", "id": "r-same-ip", "domains": [], "ips": ["10.2.0.0/16"], "target": {"kind": "direct"}},
+            {"kind": "builtin", "action": "block"},
+            {"kind": "builtin", "action": "proxy"},
+        ],
+    });
+    let managed_lists = json!({
+        "ready-pop": {"state": "ready", "domains": ["domain:pop.example"], "revision": "r1"},
+        "ready-empty": {"state": "ready", "domains": [], "revision": "r2"},
+        "early-missing": {"state": "missing"},
+    });
+
+    let (status, ov) = handle.call(
+        "routingOverview",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "managedLists": managed_lists, "files": files,
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{ov}");
+    assert_eq!(ov["overlapsComplete"], false); // early-missing is missing
+    let overlaps = ov["overlaps"].as_array().unwrap();
+    let find_ov = |rule_id: &str, norm: &str| {
+        overlaps
+            .iter()
+            .find(|o| o["ruleId"] == rule_id && o["normalizedMatcher"] == norm)
+            .unwrap_or_else(|| panic!("missing overlap ({rule_id}, {norm}) in {overlaps:?}"))
+    };
+    assert_eq!(
+        find_ov("r-idn-b", "full:xn--e1afmkfd.xn--p1ai")["kind"],
+        "identicalTextDifferentTarget"
+    );
+    assert_eq!(
+        find_ov("r-idn-b", "keyword:ads")["kind"],
+        "identicalTextDifferentTarget"
+    );
+    assert_eq!(
+        find_ov("r-idn-b", "192.0.2.0/24")["kind"],
+        "identicalTextDifferentTarget"
+    );
+    assert_eq!(
+        find_ov("r-dup-a", "full:xn--e1afmkfd.xn--p1ai")["kind"],
+        "duplicateSameTarget"
+    );
+    assert_eq!(
+        find_ov("r-dup-a", "192.0.2.0/24")["kind"],
+        "duplicateSameTarget"
+    );
+    assert_eq!(find_ov("r-after-ip", "10.1.0.0/16")["kind"], "shadowed");
+    assert_eq!(
+        find_ov("r-same-ip", "10.2.0.0/16")["kind"],
+        "duplicateSameTarget"
+    );
+    assert_eq!(
+        find_ov("r-same-ip", "10.2.0.0/16")["identicalMatcher"],
+        false
+    );
+
+    // Managed populated list matches at its exact policy position before missing list -> definite.
+    let (_, pop_chk) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "managedLists": managed_lists, "files": files, "target": "sub.pop.example",
+        }),
+    );
+    assert_eq!(pop_chk["hit"]["ruleId"], "managed:ready-pop");
+    assert_eq!(pop_chk["hit"]["origin"]["kind"], "managed");
+    assert_eq!(pop_chk["unchecked"], json!([]));
+    // IPOnDemand: r-idn-a (index 0) had 192.0.2.0/24 targeting n1 != n2 -> addressFirst uncertain!
+    assert_eq!(pop_chk["note"], "addressFirst");
+    assert_eq!(pop_chk["uncertain"], true);
+    assert_eq!(pop_chk["uncertaintyReasons"], json!(["addressFirst"]));
+    assert_eq!(pop_chk["dns"]["preliminaryLookup"], true);
+    assert_eq!(pop_chk["dns"]["path"], "preliminaryPrimaryRemote");
+
+    // Rule AFTER early-missing AND after DirectIp under IPOnDemand gets BOTH uncertainty reasons.
+    let (_, after_chk) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "managedLists": managed_lists, "files": files, "target": "ondemand.example",
+        }),
+    );
+    assert_eq!(after_chk["hit"]["ruleId"], "r-after-ip");
+    assert_eq!(after_chk["unchecked"][0]["ruleId"], "managed:early-missing");
+    assert_eq!(after_chk["unchecked"][0]["reason"], "missingManagedList");
+    assert_eq!(after_chk["uncertain"], true);
+    assert_eq!(
+        after_chk["uncertaintyReasons"],
+        json!(["missingManagedList", "addressFirst"])
+    );
+
+    // Same-rule domain arm precedes same-rule IP arm: r-idn-a has both domain and IP, so hitting
+    // its domain arm has NO earlier IP rule -> note is null, definite!
+    let (_, idn_chk) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1, "profile": base, "policy": policy, "catalog": catalog,
+            "managedLists": managed_lists, "files": files, "target": "https://Пример.РФ。/x",
+        }),
+    );
+    assert_eq!(idn_chk["hit"]["ruleId"], "r-idn-a");
+    assert_eq!(
+        idn_chk["hit"]["normalizedMatcher"],
+        "full:xn--e1afmkfd.xn--p1ai"
+    );
+    assert_eq!(idn_chk["note"], Value::Null);
+    assert_eq!(idn_chk["uncertain"], false);
+    assert_eq!(idn_chk["dns"]["preliminaryLookup"], false);
+    assert_eq!(idn_chk["dns"]["path"], "pinnedToTarget");
+}
+
+#[test]
+fn policy_explain_dns_system_suppression_strict_f6_and_routes_v2_parity() {
+    let handle = Handle::new();
+    let dir = TempDir::new("policy-dns");
+    let files = geofiles(&dir);
+    let profile_json = json!({
+        "GlobalProxy": "true",
+        "RouteOrder": "block-direct-proxy",
+        "DomainStrategy": "AsIs",
+        "DirectSites": ["domain:direct.lan"],
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+            ],
+            "SystemDomains": ["secret.corp.lan", "direct.lan"],
+        },
+        "DnsHosts": {"fixed.lan": "192.0.2.10"},
+    })
+    .to_string();
+    let catalog = json!({
+        "servers": [
+            {"server": {"subscriptionId": "s1", "nodeId": "n-http"}, "label": "HTTP Proxy", "carriesUdp": false},
+        ],
+    });
+    let policy = json!({
+        "version": 1,
+        "rules": [
+            {"kind": "custom", "id": "r-secret", "domains": ["full:secret.corp.lan"], "ips": [], "target": {"kind": "server", "server": {"subscriptionId": "s1", "nodeId": "n-http"}}},
+            {"kind": "builtin", "action": "block"},
+            {"kind": "builtin", "action": "direct"},
+            {"kind": "builtin", "action": "proxy"},
+        ],
+    });
+
+    // Normal mode: secret.corp.lan is suppressed from SystemDomains & F6 warns about HTTP + UDP-only DNS;
+    // direct.lan stays on SystemDomains.
+    let (status, ov) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{ov}");
+    assert_eq!(ov["dns"]["system"]["names"], json!(["direct.lan"]));
+    assert_eq!(
+        ov["dns"]["systemSuppressed"][0]["domain"],
+        "secret.corp.lan"
+    );
+    assert_eq!(ov["dns"]["systemSuppressed"][0]["ruleId"], "r-secret");
+    assert!(
+        ov["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "policy_dns_conflict")
+    );
+
+    let (_, secret_chk) = handle.call(
+        "routingCheck",
+        json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "target": "secret.corp.lan"}),
+    );
+    assert_eq!(secret_chk["dns"]["system"], Value::Null);
+    assert_eq!(secret_chk["dns"]["systemSuppressed"], true);
+    assert_eq!(secret_chk["dns"]["systemSuppressedByRuleId"], "r-secret");
+    assert_eq!(secret_chk["dns"]["path"], "pinnedToTarget");
+    assert!(
+        secret_chk["dns"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "policy_dns_conflict")
+    );
+
+    let (_, direct_chk) = handle.call(
+        "routingCheck",
+        json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "target": "direct.lan"}),
+    );
+    assert_eq!(direct_chk["dns"]["system"], "direct.lan");
+    assert_eq!(direct_chk["dns"]["path"], "systemThenResolvers");
+
+    // Strict mode disables SystemDomains completely.
+    let (_, strict_chk) = handle.call(
+        "routingCheck",
+        json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "systemDnsUnavailable": true, "target": "direct.lan"}),
+    );
+    assert_eq!(strict_chk["dns"]["system"], Value::Null);
+    assert_eq!(strict_chk["dns"]["systemDisabledByStrict"], true);
+
+    // Fixed host answers locally without resolvers.
+    let (_, fixed_chk) = handle.call(
+        "routingCheck",
+        json!({"policyVersion": 1, "profile": profile_json, "policy": policy, "catalog": catalog, "files": files, "target": "fixed.lan"}),
+    );
+    assert_eq!(fixed_chk["dns"]["path"], "fixedHost");
+    assert_eq!(fixed_chk["dns"]["fixed"]["address"], "192.0.2.10");
+
+    // Pre-resolved RouteModelV2 passed directly matches profile+policy 1-to-1.
+    let parsed_profile = match crate::routing::decode_routing(&profile_json).unwrap() {
+        crate::routing::RoutingImport::Add { profile, .. } => profile,
+        _ => unreachable!(),
+    };
+    let parsed_policy: crate::policy::RoutingPolicy =
+        serde_json::from_value(policy.clone()).unwrap();
+    let resolved = crate::policy::resolve_effective_route_model_v2(
+        &parsed_profile,
+        Some(&parsed_policy),
+        &std::collections::BTreeMap::new(),
+        &crate::policy::RouteModelV2Options::default(),
+    )
+    .unwrap();
+    let mut cat_with_slots = catalog.clone();
+    cat_with_slots["serverSlots"] = serde_json::to_value(resolved.slots.servers()).unwrap();
+    cat_with_slots["groupSlots"] = serde_json::to_value(resolved.slots.groups()).unwrap();
+    let (status, v2_chk) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1,
+            "routesV2": resolved.route_model,
+            "catalog": cat_with_slots,
+            "files": files,
+            "target": "secret.corp.lan",
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{v2_chk}");
+    assert_eq!(v2_chk["hit"], secret_chk["hit"]);
+    assert_eq!(v2_chk["decision"], secret_chk["decision"]);
+    assert_eq!(v2_chk["dns"], secret_chk["dns"]);
+}
+
+#[test]
+fn policy_explain_asset_status_and_deterministic_cache_key() {
+    let handle = Handle::new();
+    let dir_a = TempDir::new("assets-a");
+    let dir_b = TempDir::new("assets-b");
+    let sites_bytes = sites_file();
+    let nets_bytes = networks_file();
+    let sites_a = dir_a.write("geosite.dat", &sites_bytes);
+    let nets_a = dir_a.write("geoip.dat", &nets_bytes);
+    let sites_b = dir_b.write("other/geosite.dat", &sites_bytes);
+    let nets_b = dir_b.write("other/geoip.dat", &nets_bytes);
+    let corrupt = dir_a.write(
+        "corrupt.dat",
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    );
+    let missing_path = format!("{}/does-not-exist.dat", dir_a.0.display());
+
+    let prof = json!({
+        "RouteOrder": "block-direct-proxy",
+        "BlockSites": ["geosite:youtube", "geosite:nonexistent", "ext:custom.dat:foo"],
+        "DirectIp": ["geoip:ru"],
+        "ManagedSources": [{"id": "m1", "url": "https://lists.example/m1.txt", "destination": "proxy", "matchMode": "subdomains"}],
+    })
+    .to_string();
+
+    // Same contents in two different temp directories produce identical cacheKey and leak NO paths.
+    let (s1, ov_a) = handle.call(
+        "routingOverview",
+        json!({
+            "policyVersion": 1, "profile": prof,
+            "files": {"sites": sites_a, "networks": nets_a},
+            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
+            "draftRevision": "d-1", "assetRevision": "a-1",
+        }),
+    );
+    let (s2, ov_b) = handle.call(
+        "routingOverview",
+        json!({
+            "policyVersion": 1, "profile": prof,
+            "files": {"sites": sites_b, "networks": nets_b},
+            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
+            "draftRevision": "d-1", "assetRevision": "a-1",
+        }),
+    );
+    assert_eq!((s1, s2), (ELARNI_STATUS_OK, ELARNI_STATUS_OK));
+    assert_eq!(ov_a["cacheKey"], ov_b["cacheKey"]);
+    assert!(!ov_a.to_string().contains(&sites_a));
+    assert_eq!(ov_a["assets"]["sites"]["state"], "ready");
+    assert_eq!(ov_a["assets"]["sites"]["listCount"], 2);
+    assert_eq!(ov_a["assets"]["sites"]["byteLength"], sites_bytes.len());
+    let refs = ov_a["assets"]["referencedLists"].as_array().unwrap();
+    assert!(
+        refs.iter()
+            .any(|r| r["selector"] == "geosite:youtube" && r["state"] == "read")
+    );
+    assert!(
+        refs.iter()
+            .any(|r| r["selector"] == "geosite:nonexistent" && r["state"] == "missing")
+    );
+    assert!(
+        refs.iter()
+            .any(|r| r["selector"] == "ext:custom.dat:foo" && r["state"] == "external")
+    );
+    assert!(
+        refs.iter()
+            .any(|r| r["selector"] == "geoip:ru" && r["state"] == "read")
+    );
+
+    // Changing managed revision, draft revision, asset revision, or runtime generation rotates cacheKey.
+    let base_key = ov_a["cacheKey"].as_str().unwrap();
+    for mutated in [
+        json!({
+            "policyVersion": 1, "profile": prof,
+            "files": {"sites": sites_a, "networks": nets_a},
+            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-2"}},
+            "draftRevision": "d-1", "assetRevision": "a-1",
+        }),
+        json!({
+            "policyVersion": 1, "profile": prof,
+            "files": {"sites": sites_a, "networks": nets_a},
+            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
+            "draftRevision": "d-2", "assetRevision": "a-1",
+        }),
+        json!({
+            "policyVersion": 1, "profile": prof,
+            "files": {"sites": sites_a, "networks": nets_a},
+            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
+            "draftRevision": "d-1", "assetRevision": "a-2",
+        }),
+        json!({
+            "policyVersion": 1, "profile": prof,
+            "files": {"sites": sites_a, "networks": nets_a},
+            "managedLists": {"m1": {"state": "ready", "domains": ["domain:a.test"], "revision": "rev-1"}},
+            "draftRevision": "d-1", "assetRevision": "a-1",
+            "runtimeSnapshot": {"version": 1, "routeGeneration": 2},
+        }),
+    ] {
+        let (st, resp) = handle.call("routingOverview", mutated);
+        assert_eq!(st, ELARNI_STATUS_OK, "{resp}");
+        assert_ne!(resp["cacheKey"].as_str().unwrap(), base_key);
+    }
+
+    // Missing file on disk vs unreadable/corrupt file vs notProvided report distinct path-free states.
+    let (_, ov_bad) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "profile": prof, "files": {"sites": missing_path, "networks": corrupt}}),
+    );
+    assert_eq!(ov_bad["assets"]["sites"]["state"], "missing");
+    assert_eq!(ov_bad["assets"]["networks"]["state"], "unreadable");
+    assert!(!ov_bad.to_string().contains(&missing_path));
+    assert!(!ov_bad.to_string().contains(&corrupt));
+    let (_, ov_none) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "profile": prof}),
+    );
+    assert_eq!(ov_none["assets"]["sites"]["state"], "notProvided");
+    assert_eq!(ov_none["assets"]["networks"]["state"], "notProvided");
 }

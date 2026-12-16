@@ -631,40 +631,8 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
         }
         // Routing explanations (routing_explain.rs documents each request and response).
-        "routingOverview" => {
-            let Ok(payload) =
-                serde_json::from_value::<crate::routing_explain::OverviewRequest>(envelope.payload)
-            else {
-                return (
-                    ELARNI_STATUS_INVALID_ARGUMENT,
-                    json!({"code":"invalidPayload"}),
-                );
-            };
-            match crate::routing_explain::routing_overview(&payload) {
-                Ok(overview) => explained(overview),
-                Err(error) => (
-                    ELARNI_STATUS_PARSE_ERROR,
-                    json!({"code": "invalidRouting", "error": error.to_string()}),
-                ),
-            }
-        }
-        "routingCheck" => {
-            let Ok(payload) =
-                serde_json::from_value::<crate::routing_explain::CheckRequest>(envelope.payload)
-            else {
-                return (
-                    ELARNI_STATUS_INVALID_ARGUMENT,
-                    json!({"code":"invalidPayload"}),
-                );
-            };
-            match crate::routing_explain::routing_check(&payload) {
-                Ok(check) => explained(check),
-                Err(error) => (
-                    ELARNI_STATUS_PARSE_ERROR,
-                    json!({"code": "invalidRouting", "error": error.to_string()}),
-                ),
-            }
-        }
+        "routingOverview" => handle_routing_overview(request, envelope.payload),
+        "routingCheck" => handle_routing_check(request, envelope.payload),
         "routingLists" => {
             let Ok(payload) =
                 serde_json::from_value::<crate::routing_explain::ListsRequest>(envelope.payload)
@@ -1041,6 +1009,157 @@ fn handle_endpoint_operation(
         Err(error) => (
             compile_error_status(&error),
             json!({"error": error.to_string()}),
+        ),
+    }
+}
+
+fn payload_requests_policy_explain(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    const POLICY_EXPLAIN_KEYS: [&str; 11] = [
+        "policyVersion",
+        "policy",
+        "routesV2",
+        "catalog",
+        "managedLists",
+        "defaultProxy",
+        "systemDnsUnavailable",
+        "validationMode",
+        "runtimeSnapshot",
+        "draftRevision",
+        "assetRevision",
+    ];
+    POLICY_EXPLAIN_KEYS.iter().any(|key| obj.contains_key(*key))
+}
+
+fn probe_policy_explain_request(raw_request: &[u8]) -> Result<(), (ElarniStatus, Value)> {
+    let Ok(probe) =
+        serde_json::from_slice::<TypedRequestEnvelope<crate::policy::UniqueJsonValue>>(raw_request)
+    else {
+        return Err(policy_invalid_response("invalid policy explain payload"));
+    };
+    let Some(map) = probe.payload.0.as_object() else {
+        return Err(policy_invalid_response("invalid policy explain payload"));
+    };
+    let Some(ver_val) = map.get("policyVersion") else {
+        return Err(policy_invalid_response(
+            "policyVersion is required for policy routing explanations",
+        ));
+    };
+    let Some(ver) = ver_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+        return Err(policy_invalid_response("invalid policyVersion"));
+    };
+    if ver != crate::policy::ROUTING_POLICY_VERSION {
+        return Err(policy_unsupported_version_response("policyVersion", ver));
+    }
+    if let Some(p_ver) = map
+        .get("policy")
+        .and_then(|p| p.get("version"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        && p_ver != crate::policy::ROUTING_POLICY_VERSION
+    {
+        return Err(policy_unsupported_version_response("policy.version", p_ver));
+    }
+    if let Some(r2_ver) = map
+        .get("routesV2")
+        .and_then(|r| r.get("version"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        && r2_ver != crate::model::ROUTE_MODEL_V2_VERSION
+    {
+        return Err(policy_unsupported_version_response(
+            "routesV2.version",
+            r2_ver,
+        ));
+    }
+    if let Some(rt_ver) = map
+        .get("runtimeSnapshot")
+        .and_then(|r| r.get("version"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        && rt_ver != crate::policy::ROUTING_POLICY_VERSION
+    {
+        return Err(policy_unsupported_version_response(
+            "runtimeSnapshot.version",
+            rt_ver,
+        ));
+    }
+    Ok(())
+}
+
+fn handle_routing_overview(raw_request: &[u8], payload: Value) -> (ElarniStatus, Value) {
+    if !payload_requests_policy_explain(&payload) {
+        let Ok(payload) =
+            serde_json::from_value::<crate::routing_explain::OverviewRequest>(payload)
+        else {
+            return (
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"code":"invalidPayload"}),
+            );
+        };
+        return match crate::routing_explain::routing_overview(&payload) {
+            Ok(overview) => explained(overview),
+            Err(error) => (
+                ELARNI_STATUS_PARSE_ERROR,
+                json!({"code": "invalidRouting", "error": error.to_string()}),
+            ),
+        };
+    }
+    if let Err(refused) = probe_policy_explain_request(raw_request) {
+        return refused;
+    }
+    let Ok(typed) = serde_json::from_slice::<
+        TypedRequestEnvelope<crate::routing_explain::PolicyOverviewRequest>,
+    >(raw_request) else {
+        return policy_invalid_response("invalid policy routing overview payload");
+    };
+    match crate::routing_explain::routing_overview_policy(&typed.payload) {
+        Ok(overview) => explained(overview),
+        Err(crate::routing_explain::PolicyExplainError::Policy(error)) => {
+            policy_error_response(error)
+        }
+        Err(crate::routing_explain::PolicyExplainError::Routing(error)) => (
+            ELARNI_STATUS_PARSE_ERROR,
+            json!({"code": "invalidRouting", "error": error.to_string()}),
+        ),
+    }
+}
+
+fn handle_routing_check(raw_request: &[u8], payload: Value) -> (ElarniStatus, Value) {
+    if !payload_requests_policy_explain(&payload) {
+        let Ok(payload) = serde_json::from_value::<crate::routing_explain::CheckRequest>(payload)
+        else {
+            return (
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"code":"invalidPayload"}),
+            );
+        };
+        return match crate::routing_explain::routing_check(&payload) {
+            Ok(check) => explained(check),
+            Err(error) => (
+                ELARNI_STATUS_PARSE_ERROR,
+                json!({"code": "invalidRouting", "error": error.to_string()}),
+            ),
+        };
+    }
+    if let Err(refused) = probe_policy_explain_request(raw_request) {
+        return refused;
+    }
+    let Ok(typed) = serde_json::from_slice::<
+        TypedRequestEnvelope<crate::routing_explain::PolicyCheckRequest>,
+    >(raw_request) else {
+        return policy_invalid_response("invalid policy routing check payload");
+    };
+    match crate::routing_explain::routing_check_policy(&typed.payload) {
+        Ok(check) => explained(check),
+        Err(crate::routing_explain::PolicyExplainError::Policy(error)) => {
+            policy_error_response(error)
+        }
+        Err(crate::routing_explain::PolicyExplainError::Routing(error)) => (
+            ELARNI_STATUS_PARSE_ERROR,
+            json!({"code": "invalidRouting", "error": error.to_string()}),
         ),
     }
 }

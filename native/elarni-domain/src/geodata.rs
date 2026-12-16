@@ -15,11 +15,33 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 /// What a list in a geofile holds.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListKind {
     Sites,
     Networks,
+}
+
+/// Read status of one geofile asset, without exposing local filesystem paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GeoFileState {
+    NotProvided,
+    Ready,
+    Missing,
+    Unreadable,
+}
+
+/// Path-free status summary for one geofile asset (safe for FFI responses and cache keys).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoFileStatus {
+    pub kind: ListKind,
+    pub state: GeoFileState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_length: Option<u64>,
 }
 
 /// A geofile the reader refuses: its protobuf is cut short or malformed.
@@ -120,6 +142,16 @@ impl GeoIndex {
     /// The lists by lowercase code, in file order.
     pub fn lists(&self) -> impl Iterator<Item = (&str, &GeoListInfo)> {
         self.lists.iter().map(|(code, info)| (code.as_str(), info))
+    }
+
+    /// Number of distinct lists indexed in this geofile.
+    pub fn list_count(&self) -> usize {
+        self.lists.len()
+    }
+
+    /// Byte length of the indexed file on disk, when loaded from disk.
+    pub fn byte_length(&self) -> Option<u64> {
+        self.stamp.map(|stamp| stamp.len)
     }
 
     /// The list [code] names, whatever its case.
@@ -1030,6 +1062,82 @@ impl GeodataFiles {
     /// Forgets every file read.
     pub fn clear(&self) {
         self.lock().clear();
+    }
+
+    /// Inspects the geofile at [path] and returns its path-free [`GeoFileStatus`] alongside the
+    /// loaded [`GeoIndex`] when readable.
+    pub fn inspect(
+        &self,
+        path: Option<&str>,
+        kind: ListKind,
+    ) -> (GeoFileStatus, Option<Arc<GeoIndex>>) {
+        let Some(path) = path.filter(|path| !path.is_empty()) else {
+            return (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::NotProvided,
+                    list_count: None,
+                    byte_length: None,
+                },
+                None,
+            );
+        };
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (
+                    GeoFileStatus {
+                        kind,
+                        state: GeoFileState::Missing,
+                        list_count: None,
+                        byte_length: None,
+                    },
+                    None,
+                );
+            }
+            Err(_) => {
+                return (
+                    GeoFileStatus {
+                        kind,
+                        state: GeoFileState::Unreadable,
+                        list_count: None,
+                        byte_length: None,
+                    },
+                    None,
+                );
+            }
+        };
+        if !metadata.is_file() || metadata.len() > Self::MAX_BYTES {
+            return (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::Unreadable,
+                    list_count: None,
+                    byte_length: None,
+                },
+                None,
+            );
+        }
+        match self.index(path, kind) {
+            Some(index) => (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::Ready,
+                    list_count: Some(index.list_count()),
+                    byte_length: index.byte_length().or(Some(metadata.len())),
+                },
+                Some(index),
+            ),
+            None => (
+                GeoFileStatus {
+                    kind,
+                    state: GeoFileState::Unreadable,
+                    list_count: None,
+                    byte_length: None,
+                },
+                None,
+            ),
+        }
     }
 
     /// The lists in the file at [path], or None when it cannot be read: missing, too large or
