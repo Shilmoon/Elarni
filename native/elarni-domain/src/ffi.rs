@@ -157,20 +157,20 @@ struct CompileProfileRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawStrictCompileUriRequest {
     uri: String,
-    authentication_ref: SecretRef,
+    authentication_ref: crate::model::StrictSecretRef,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
-    obfuscation_ref: Option<SecretRef>,
-    #[serde(default, deserialize_with = "crate::policy::some_object")]
-    routes: Option<RouteModel>,
+    obfuscation_ref: Option<crate::model::StrictSecretRef>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    routes: Option<crate::model::StrictRouteModel>,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     routes_v2: Option<RouteModelV2>,
     socks_port: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::policy::deserialize_string_enum")]
     packet_backend: PacketBackend,
     #[serde(default = "default_tun_mtu")]
     tun_mtu: u16,
-    #[serde(default, deserialize_with = "crate::policy::deserialize_object")]
-    runtime: RuntimeOptions,
+    #[serde(default)]
+    runtime: crate::model::StrictRuntimeOptions,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     policy_version: Option<u32>,
 }
@@ -187,17 +187,17 @@ impl<'de> Deserialize<'de> for StrictCompileUriRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawStrictCompileOutboundRequest {
     outbound: crate::policy::UniqueJsonValue,
-    #[serde(default, deserialize_with = "crate::policy::some_object")]
-    routes: Option<RouteModel>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    routes: Option<crate::model::StrictRouteModel>,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     routes_v2: Option<RouteModelV2>,
     socks_port: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::policy::deserialize_string_enum")]
     packet_backend: PacketBackend,
     #[serde(default = "default_tun_mtu")]
     tun_mtu: u16,
-    #[serde(default, deserialize_with = "crate::policy::deserialize_object")]
-    runtime: RuntimeOptions,
+    #[serde(default)]
+    runtime: crate::model::StrictRuntimeOptions,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     policy_version: Option<u32>,
 }
@@ -214,17 +214,17 @@ impl<'de> Deserialize<'de> for StrictCompileOutboundRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawStrictCompileProfileRequest {
     profile: crate::policy::UniqueJsonValue,
-    #[serde(default, deserialize_with = "crate::policy::some_object")]
-    routes: Option<RouteModel>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    routes: Option<crate::model::StrictRouteModel>,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     routes_v2: Option<RouteModelV2>,
     socks_port: u16,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::policy::deserialize_string_enum")]
     packet_backend: PacketBackend,
     #[serde(default = "default_tun_mtu")]
     tun_mtu: u16,
-    #[serde(default, deserialize_with = "crate::policy::deserialize_object")]
-    runtime: RuntimeOptions,
+    #[serde(default)]
+    runtime: crate::model::StrictRuntimeOptions,
     #[serde(default, deserialize_with = "crate::policy::some_string_enum")]
     preferred_ip: Option<PreferredIp>,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
@@ -999,6 +999,20 @@ fn policy_compile_error_response(error: &CompileError) -> (ElarniStatus, Value) 
             }
             (ELARNI_STATUS_COMPILE_ERROR, body)
         }
+        CompileError::PolicyLimitExceeded {
+            dimension,
+            actual,
+            allowed,
+        } => (
+            ELARNI_STATUS_COMPILE_ERROR,
+            json!({
+                "code": error.policy_error_code().as_str(),
+                "dimension": dimension,
+                "actual": actual,
+                "allowed": allowed,
+                "error": error.to_string(),
+            }),
+        ),
         CompileError::InvalidPolicy(_) => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({
@@ -1140,21 +1154,26 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
     if req.routes.is_none() && req.routes_v2.is_none() {
         return Err(policy_invalid_response("routes or routesV2 is required"));
     }
-    if req.runtime.policy_routing.is_some() && req.routes_v2.is_none() {
+    let runtime = req.runtime.0;
+    if runtime.policy_routing.is_some() && req.routes_v2.is_none() {
         return Err(policy_invalid_response(
             "routesV2 is required when policyRouting is present",
         ));
     }
-    let parsed =
-        parse_hy2_uri(&req.uri, req.authentication_ref, req.obfuscation_ref).map_err(|error| {
-            (
-                ELARNI_STATUS_PARSE_ERROR,
-                json!({
-                    "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
-                    "error": error.to_string(),
-                }),
-            )
-        })?;
+    let parsed = parse_hy2_uri(
+        &req.uri,
+        req.authentication_ref.0,
+        req.obfuscation_ref.map(|r| r.0),
+    )
+    .map_err(|error| {
+        (
+            ELARNI_STATUS_PARSE_ERROR,
+            json!({
+                "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+                "error": error.to_string(),
+            }),
+        )
+    })?;
     let endpoint_host = parsed.endpoint.host.clone();
     let authentication_ref = parsed.endpoint.secret_ref.clone();
     let obfuscation_password = parsed.obfuscation_password.map(|value| SecretMaterial {
@@ -1180,18 +1199,18 @@ fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResul
             req.socks_port,
             req.packet_backend,
             req.tun_mtu,
-            &req.runtime,
+            &runtime,
         )
     } else {
         compile_xray_config(&CompileRequest {
             endpoint: parsed.endpoint,
             authentication,
             obfuscation_password,
-            routes: req.routes.expect("checked above"),
+            routes: req.routes.expect("checked above").0,
             socks_port: req.socks_port,
             packet_backend: req.packet_backend,
             tun_mtu: req.tun_mtu,
-            runtime: req.runtime,
+            runtime,
         })
     };
     compiled
@@ -1221,12 +1240,13 @@ fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfi
             "routes and routesV2 are mutually exclusive",
         ));
     }
-    if req.runtime.policy_routing.is_some() && req.routes_v2.is_none() {
+    let runtime = req.runtime.0;
+    if runtime.policy_routing.is_some() && req.routes_v2.is_none() {
         return Err(policy_invalid_response(
             "routesV2 is required when policyRouting is present",
         ));
     }
-    let has_candidates = !req.runtime.failover_candidates.is_empty();
+    let has_candidates = !runtime.failover_candidates.is_empty();
     let compiled = if let Some(routes_v2) = req.routes_v2 {
         crate::profile::compile_profile_v2(
             req.profile.0,
@@ -1234,17 +1254,18 @@ fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfi
             req.socks_port,
             req.packet_backend,
             req.tun_mtu,
-            &req.runtime,
+            &runtime,
             req.preferred_ip,
         )
     } else {
+        let routes = req.routes.map(|r| r.0);
         crate::profile::compile_profile(
             req.profile.0,
-            req.routes.as_ref(),
+            routes.as_ref(),
             req.socks_port,
             req.packet_backend,
             req.tun_mtu,
-            &req.runtime,
+            &runtime,
             req.preferred_ip,
         )
     };
@@ -1278,7 +1299,8 @@ fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutb
     if req.routes.is_none() && req.routes_v2.is_none() {
         return Err(policy_invalid_response("routes or routesV2 is required"));
     }
-    if req.runtime.policy_routing.is_some() && req.routes_v2.is_none() {
+    let runtime = req.runtime.0;
+    if runtime.policy_routing.is_some() && req.routes_v2.is_none() {
         return Err(policy_invalid_response(
             "routesV2 is required when policyRouting is present",
         ));
@@ -1290,16 +1312,16 @@ fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutb
             req.socks_port,
             req.packet_backend,
             req.tun_mtu,
-            &req.runtime,
+            &runtime,
         )
     } else {
         compile_xray_outbound_config_with_options(
             req.outbound.0,
-            req.routes.as_ref().expect("checked above"),
+            &req.routes.expect("checked above").0,
             req.socks_port,
             req.packet_backend,
             req.tun_mtu,
-            &req.runtime,
+            &runtime,
         )
     };
     compiled

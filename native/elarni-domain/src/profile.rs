@@ -901,7 +901,13 @@ fn compile_profile_internal(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<CompiledProfileReconciled, CompileError> {
-    if routes_v2.is_none() && runtime.policy_routing.is_some() {
+    if let Some(v2) = routes_v2 {
+        crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
+            .map_err(crate::compiler::policy_error_to_compile)?;
+        if let Some(pr) = &runtime.policy_routing {
+            crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
+        }
+    } else if runtime.policy_routing.is_some() {
         return Err(CompileError::InvalidPolicy("routesV2"));
     }
     let prefix;
@@ -946,6 +952,20 @@ fn compile_profile_internal(
                 )),
                 (req, None) => req,
             };
+            let policy_limits = own.policy_routing.as_ref().map(|pr| {
+                crate::policy_budget::PolicyBudgetLimits::for_device_class(pr.budget_class, true)
+            });
+            let policy_active = own.policy_routing.is_some()
+                || routes_v2.is_some_and(|v2| {
+                    v2.rules.iter().any(|rule| {
+                        matches!(
+                            rule.target,
+                            crate::model::EffectiveTarget::Server { .. }
+                                | crate::model::EffectiveTarget::Group { .. }
+                                | crate::model::EffectiveTarget::Unavailable { .. }
+                        )
+                    })
+                });
             let (tunnel, restart_reasons) = compile_tunnel_internal(
                 profile,
                 routes,
@@ -965,6 +985,7 @@ fn compile_profile_internal(
                 tunnel,
                 &candidates,
                 budget,
+                policy_limits,
                 retained,
                 restart_reasons,
                 |server, candidate_routes, same_routes, candidate_preferred_ip| {
@@ -978,6 +999,11 @@ fn compile_profile_internal(
                             server, routes, routes_v2, socks_port, backend, mtu, &own, eff_ip,
                             retained,
                         )
+                    } else if policy_active {
+                        // Until PR 10 composes Recovery rule sets with policy rules, exclude
+                        // `sameRoutes: false` candidates rather than admitting a rule set that
+                        // drops mandatory fixed, HTTP-UDP-block, or unavailable rules.
+                        Err(CompileError::UnsupportedPolicyTarget)
                     } else {
                         compile_tunnel_internal(
                             server,
@@ -1076,6 +1102,9 @@ fn compile_tunnel_internal(
     if let Some(v2) = routes_v2 {
         crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
+        if let Some(pr) = &runtime.policy_routing {
+            crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
+        }
     } else if runtime.policy_routing.is_some() {
         return Err(CompileError::InvalidPolicy("routesV2"));
     }

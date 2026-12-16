@@ -2851,3 +2851,251 @@ fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
         assert!(!dbg_rt.contains(leaked), "leaked {leaked} in {dbg_rt}");
     }
 }
+
+#[test]
+fn ffi_policy_strict_nested_json_typed_errors_and_ios_input_budget() {
+    let handle = FfiHandle::new();
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    let primary_node = vless(
+        "proxy",
+        "primary.strict.test",
+        "00000000-0000-4000-8000-000000000001",
+    );
+    let fixed_node = vless(
+        "fixed",
+        "fixed.strict.test",
+        "00000000-0000-4000-8000-000000000002",
+    );
+    let routes_v2 = json!({
+        "version": 2,
+        "rules": [{
+            "id": "r0",
+            "target": {"kind": "server", "slot": 0},
+            "domains": ["full:strict.test"],
+            "ips": [],
+            "origin": {"kind": "custom", "index": 0}
+        }],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    });
+    let policy_routing = json!({
+        "version": 1,
+        "budgetClass": "desktop",
+        "servers": [{"slot": 0, "server": fixed_node}]
+    });
+
+    // Finding 5: Strict policy requests reject nested invalid shapes and explicit nulls.
+    for bad_payload in [
+        // runtime.inboundAuth positional array
+        json!({
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {"inboundAuth": ["user", "pass"], "policyRouting": policy_routing}
+        }),
+        // runtime.httpPort explicit null
+        json!({
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {"httpPort": null, "policyRouting": policy_routing}
+        }),
+        // runtime.failoverBudget explicit null
+        json!({
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {"failoverBudget": null, "policyRouting": policy_routing}
+        }),
+        // packetBackend externally-tagged enum object
+        json!({
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "packetBackend": {"xrayTun": null},
+            "runtime": {"policyRouting": policy_routing}
+        }),
+        // runtime.customDns explicit null
+        json!({
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {"customDns": null, "policyRouting": policy_routing}
+        }),
+        // routesV2.dnsPolicy.domesticDomains explicit null
+        json!({
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": {
+                "version": 2,
+                "rules": [],
+                "dnsServers": ["1.1.1.1"],
+                "dnsPolicy": {
+                    "remote": {"address": "1.1.1.1"},
+                    "domestic": {"address": "8.8.8.8"},
+                    "domesticDomains": null
+                }
+            },
+            "socksPort": 1080
+        }),
+    ] {
+        let req =
+            json!({"schemaVersion": 1, "operation": "compileProfile", "payload": bad_payload});
+        let (status, resp) = handle.request(req.to_string().as_bytes());
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected strict rejection for {bad_payload}"
+        );
+        assert_eq!(resp.unwrap()["code"], "policy_invalid");
+    }
+
+    // v1 non-policy compileProfile remains 100% backward-compatible with explicit nulls on optional fields.
+    let v1_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "profile": {"outbounds": [primary_node]},
+            "routes": null,
+            "preferredIp": null,
+            "socksPort": 1080,
+            "runtime": {"httpPort": null, "failoverBudget": null, "inboundAuth": null}
+        }
+    });
+    let (status, resp) = handle.request(v1_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_OK, "v1 compat failed: {resp:?}");
+    assert!(resp.unwrap().get("policyVersion").is_none());
+
+    // Finding 6: 129 rules reports exact dimension "rules" (never "finalOutbounds").
+    let rules_129: Vec<Value> = (0..129)
+        .map(|i| {
+            json!({
+                "id": format!("r-{i}"),
+                "target": {"kind": "block"},
+                "domains": [format!("full:d{i}.strict.test")],
+                "ips": [],
+                "origin": {"kind": "custom", "index": i}
+            })
+        })
+        .collect();
+    let req_129 = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": {"version": 2, "rules": rules_129, "dnsServers": ["1.1.1.1"]},
+            "socksPort": 1080
+        }
+    });
+    let (status, resp) = handle.request(req_129.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
+    let body = resp.unwrap();
+    assert_eq!(body["code"], "policy_budget_exceeded");
+    assert_eq!(body["dimension"], "rules");
+    assert_eq!(body["actual"], 129);
+    assert_eq!(body["allowed"], 128);
+
+    // Finding 6: distinct typed codes & messages for unsupported protocol, missing client,
+    // non-client first outbound, and malformed settings.
+    let compile_target = |server: Value| {
+        let req = json!({
+            "schemaVersion": 1,
+            "operation": "compileProfile",
+            "payload": {
+                "policyVersion": 1,
+                "profile": {"outbounds": [primary_node]},
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [{"slot": 0, "server": server}]}}
+            }
+        });
+        handle.request(req.to_string().as_bytes())
+    };
+    let (s_unsup, r_unsup) = compile_target(
+        json!({"protocol": "anytls", "settings": {"address": "a.test", "port": 443}}),
+    );
+    assert_eq!(s_unsup, ELARNI_STATUS_COMPILE_ERROR);
+    let r_unsup = r_unsup.unwrap();
+    assert_eq!(r_unsup["code"], "policy_runtime_unsupported");
+    assert!(
+        r_unsup["error"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported client protocol")
+    );
+
+    let (s_missing, r_missing) = compile_target(json!({"outbounds": []}));
+    assert_eq!(s_missing, ELARNI_STATUS_COMPILE_ERROR);
+    let r_missing = r_missing.unwrap();
+    assert_eq!(r_missing["code"], "policy_target_ambiguous");
+    assert!(
+        r_missing["error"]
+            .as_str()
+            .unwrap()
+            .contains("no client outbound")
+    );
+
+    let (s_non_client, r_non_client) = compile_target(
+        json!({"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]}),
+    );
+    assert_eq!(s_non_client, ELARNI_STATUS_COMPILE_ERROR);
+    let r_non_client = r_non_client.unwrap();
+    assert_eq!(r_non_client["code"], "policy_target_ambiguous");
+    assert!(
+        r_non_client["error"]
+            .as_str()
+            .unwrap()
+            .contains("unambiguous standalone client")
+    );
+
+    let (s_malformed, r_malformed) =
+        compile_target(json!({"protocol": "vless", "settings": {"port": 443}}));
+    assert_eq!(s_malformed, ELARNI_STATUS_COMPILE_ERROR);
+    let r_malformed = r_malformed.unwrap();
+    assert_eq!(r_malformed["code"], "policy_invalid");
+    assert!(r_malformed["error"].as_str().unwrap().contains("malformed"));
+
+    // Finding 3 (FFI): 800,000-byte target transport path on iOS returns policy_budget_exceeded / inputBytes.
+    let huge_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {
+                "policyRouting": {
+                    "version": 1,
+                    "budgetClass": "ios",
+                    "servers": [{
+                        "slot": 0,
+                        "server": {
+                            "protocol": "vless",
+                            "settings": {"address": "huge.strict.test", "port": 443, "id": "00000000-0000-4000-8000-000000000002", "encryption": "none"},
+                            "streamSettings": {"network": "ws", "security": "tls", "wsSettings": {"path": format!("/{}", "x".repeat(800_000))}}
+                        }
+                    }]
+                }
+            }
+        }
+    });
+    let (status, resp) = handle.request(huge_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
+    let body = resp.unwrap();
+    assert_eq!(body["code"], "policy_budget_exceeded");
+    assert_eq!(body["dimension"], "inputBytes");
+    assert_eq!(body["allowed"], 786_432);
+}

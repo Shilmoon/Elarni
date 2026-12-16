@@ -56,7 +56,9 @@ pub(crate) const RULE_SETS_KEY: &str = "elarniRuleSets";
 /// - `geofiles`: its rules read geodata, and its files are not known to be the tunnel's;
 /// - `dnsOutbound`: its DNS outbound is not the tunnel's with other settings;
 /// - `endpoint`: its rules lead to an address of their own that the tunnel would dial;
-/// - `budget`: the tunnel would grow past `RuntimeOptions::failover_budget`.
+/// - `budget`: the tunnel would grow past `RuntimeOptions::failover_budget` or device-class limits;
+/// - `policy`: candidate cannot preserve active policy routing rules (e.g. `sameRoutes: false`
+///   before Recovery policy rule-set composition).
 #[derive(Clone, Debug, Serialize)]
 pub struct FailoverLeftOut {
     pub candidate: usize,
@@ -98,6 +100,7 @@ pub(crate) fn stand_in<F>(
     tunnel: Tunnel,
     candidates: &[FailoverCandidate],
     budget: Option<FailoverBudget>,
+    policy_limits: Option<crate::policy_budget::PolicyBudgetLimits>,
     retained: &[RetainedOutbound],
     initial_restart_reasons: Vec<RestartReason>,
     alone: F,
@@ -144,7 +147,15 @@ where
     };
     let mut left_out = Vec::new();
     for (place, candidate) in candidates.iter().enumerate() {
-        match combined.with(&own, place, candidate, &budget, retained, &alone) {
+        match combined.with(
+            &own,
+            place,
+            candidate,
+            &budget,
+            policy_limits,
+            retained,
+            &alone,
+        ) {
             Ok(next) => combined = next,
             Err(reason) => left_out.push(left(place, reason)),
         }
@@ -163,12 +174,14 @@ where
 
 impl Combined {
     /// The tunnel with one more candidate behind its first outbound, or why it does not stand in.
+    #[allow(clippy::too_many_arguments)]
     fn with<F>(
         &self,
         own: &Own,
         place: usize,
         candidate: &FailoverCandidate,
         budget: &FailoverBudget,
+        policy_limits: Option<crate::policy_budget::PolicyBudgetLimits>,
         retained: &[RetainedOutbound],
         alone: &F,
     ) -> Result<Self, &'static str>
@@ -211,7 +224,14 @@ impl Combined {
             candidate.same_routes,
             candidate.preferred_ip,
         )
-        .map_err(|_| "invalid")?;
+        .map_err(|err| match err {
+            CompileError::UnsupportedPolicyTarget | CompileError::PolicyGroupUnsupported => {
+                "policy"
+            }
+            CompileError::PolicyBudgetExceeded { .. }
+            | CompileError::PolicyLimitExceeded { .. } => "budget",
+            _ => "invalid",
+        })?;
         let own_endpoints = profile_endpoints(&self.config).map_err(|_| "invalid")?;
         let its_endpoints = profile_endpoints(&its.config).map_err(|_| "invalid")?;
         let own_dns_index = DnsHostViewIndex::new(&self.config["dns"]["hosts"]);
@@ -489,6 +509,11 @@ impl Combined {
         }
         check_failover_config_budget(&next.config, outbounds.len(), budget)
             .map_err(|_| "budget")?;
+        if let Some(limits) = policy_limits {
+            next.registry
+                .check_final_config_budget(&next.config, &limits)
+                .map_err(|_| "budget")?;
+        }
         Ok(next)
     }
 
@@ -633,15 +658,20 @@ impl Placed<'_> {
             Some(domain) => domain,
             None => OwnershipDomain::Helper,
         };
-        let eff_ip = self
-            .its_registry
-            .entry(tag)
-            .map(|entry| entry.effective.preferred_ip())
-            .unwrap_or(PreferredIp::Automatic);
-        let its_dns_view = self.its_dns_index.view_for(self.its_endpoints, its_index);
-        let its_effective =
+        let its_effective = if source_domain == OwnershipDomain::PolicyFixed
+            && let Some(its_entry) = self.its_registry.entry(tag)
+        {
+            its_entry.effective.clone()
+        } else {
+            let eff_ip = self
+                .its_registry
+                .entry(tag)
+                .map(|entry| entry.effective.preferred_ip())
+                .unwrap_or(PreferredIp::Automatic);
+            let its_dns_view = self.its_dns_index.view_for(self.its_endpoints, its_index);
             EffectiveOutboundConfig::new(outbound.clone(), eff_ip, its_dns_view, BTreeMap::new())
-                .map_err(|_| "invalid")?;
+                .map_err(|_| "invalid")?
+        };
 
         if let Some((held_index, held)) = self
             .outbounds
@@ -672,7 +702,8 @@ impl Placed<'_> {
                 .find_reusable_by_tag(tag, source_domain, &its_effective)
                 .is_some()
                 && *held == outbound
-                && self.same_helper_endpoints(held_index, its_index)
+                && (source_domain == OwnershipDomain::PolicyFixed
+                    || self.same_helper_endpoints(held_index, its_index))
             {
                 self.renamed.insert(tag.to_owned(), tag.to_owned());
                 return Ok(tag.to_owned());

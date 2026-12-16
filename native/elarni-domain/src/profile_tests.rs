@@ -8986,12 +8986,81 @@ mod policy_fixed_server_tests {
         });
         assert_eq!(run(group_cycle).err(), Some(CompileError::PolicyGroupCycle));
 
-        // 3. Unsupported protocol & malformed outbound -> InvalidOutbound
+        // 3. Unsupported protocol & malformed outbound -> distinct typed errors
         let unsupported =
             json!({"protocol": "anytls", "settings": {"address": "a.test", "port": 443}});
-        assert_eq!(run(unsupported).err(), Some(CompileError::InvalidOutbound));
+        assert_eq!(
+            run(unsupported).err(),
+            Some(CompileError::PolicyTargetUnsupportedProtocol)
+        );
+        let hy1 = json!({"protocol": "hysteria", "settings": {"version": 1, "address": "a.test", "port": 443}});
+        assert_eq!(
+            run(hy1).err(),
+            Some(CompileError::PolicyTargetUnsupportedProtocol)
+        );
+        let missing_client = json!({"outbounds": []});
+        assert_eq!(
+            run(missing_client).err(),
+            Some(CompileError::PolicyTargetMissingClient)
+        );
         let malformed = json!({"protocol": "vless", "settings": {"port": 443}});
-        assert_eq!(run(malformed).err(), Some(CompileError::InvalidOutbound));
+        assert_eq!(
+            run(malformed).err(),
+            Some(CompileError::PolicyTargetMalformed)
+        );
+
+        // Chained WireGuard proxySettings.tag (without transportLayer) and XHTTP penetrate + download dialerProxy.
+        let wg_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        for proto in ["wireguard", "amneziawg"] {
+            let wg_proxy_chain = json!({
+                "tag": "wg",
+                "protocol": proto,
+                "proxySettings": {"tag": "hop"},
+                "settings": {
+                    "secretKey": wg_key,
+                    "address": ["10.0.0.2/32"],
+                    "peers": [{"endpoint": "wg.chain.test:51820", "publicKey": wg_key}]
+                }
+            });
+            assert_eq!(
+                run(wg_proxy_chain).err(),
+                Some(CompileError::PolicyTargetChained),
+                "{proto} proxySettings.tag must be rejected as chained"
+            );
+        }
+        for (net, settings_key, wrapped_extra) in [
+            ("xhttp", "xhttpSettings", false),
+            ("xhttp", "xhttpSettings", true),
+            ("splithttp", "splithttpSettings", false),
+        ] {
+            let dl = json!({
+                "address": "down.test",
+                "port": 443,
+                "network": net,
+                "security": "tls",
+                "sockopt": {"dialerProxy": "hop"}
+            });
+            let transport_settings = if wrapped_extra {
+                json!({"path": "/x", "extra": {"downloadSettings": dl}})
+            } else {
+                json!({"path": "/x", "downloadSettings": dl})
+            };
+            let penetrate_chain = json!({
+                "protocol": "vless",
+                "settings": {"address": "up.test", "port": 443, "id": "00000000-0000-4000-8000-000000000010", "encryption": "none"},
+                "streamSettings": {
+                    "network": net,
+                    "security": "tls",
+                    "sockopt": {"penetrate": true},
+                    settings_key: transport_settings
+                }
+            });
+            assert_eq!(
+                run(penetrate_chain).err(),
+                Some(CompileError::PolicyTargetChained),
+                "{net} penetrate=true with downloadSettings.sockopt.dialerProxy must be rejected"
+            );
+        }
 
         // 4. Group targets deferred to PR 09 -> PolicyGroupUnsupported
         let group_routes = v2_routes(
@@ -9299,5 +9368,381 @@ mod policy_fixed_server_tests {
                 provider_match_target
             );
         }
+    }
+
+    #[test]
+    fn recovery_excludes_same_routes_false_candidates_under_active_policy_and_preserves_blocks_on_same_routes_true()
+     {
+        let primary = json!({
+            "outbounds": [vless_node("proxy", "primary.rec.test", "00000000-0000-4000-8000-000000000001", None)]
+        });
+        let http_target = json!({
+            "tag": "corp-http",
+            "protocol": "http",
+            "settings": {"servers": [{"address": "http.rec.test", "port": 8080}]}
+        });
+        let routes = v2_routes(
+            vec![
+                custom_rule(
+                    0,
+                    EffectiveTarget::Server { slot: 0 },
+                    &["domain:corp-http.test"],
+                    &[],
+                ),
+                custom_rule(
+                    1,
+                    EffectiveTarget::Unavailable {
+                        reason: UnavailableReason::Missing,
+                    },
+                    &["full:deleted.rec.test"],
+                    &[],
+                ),
+            ],
+            Some(RouteAction::Proxy),
+            Some(RouteDomainStrategy::IpIfNonMatch),
+        );
+        let direct_fallback_v1: RouteModel = serde_json::from_value(json!({
+            "rules": [],
+            "dnsServers": ["1.1.1.1"],
+            "fallbackAction": "direct"
+        }))
+        .unwrap();
+        let cand_diff_routes = crate::model::FailoverCandidate {
+            server: json!({"outbounds": [vless_node("b1", "b1.rec.test", "00000000-0000-4000-8000-000000000002", None)]}),
+            routes: Some(direct_fallback_v1),
+            same_routes: false,
+            preferred_ip: None,
+            same_geofiles: true,
+        };
+        let cand_same_routes = crate::model::FailoverCandidate {
+            server: json!({"outbounds": [vless_node("b2", "b2.rec.test", "00000000-0000-4000-8000-000000000003", None)]}),
+            routes: None,
+            same_routes: true,
+            preferred_ip: None,
+            same_geofiles: true,
+        };
+        let mut runtime = policy_runtime(
+            DeviceClass::Desktop,
+            vec![server_target(
+                0,
+                http_target,
+                None,
+                BTreeMap::from([("http.rec.test".into(), vec!["198.51.100.80".into()])]),
+            )],
+        );
+        runtime.failover_candidates = vec![cand_diff_routes, cand_same_routes];
+
+        let compiled = compile_profile_v2(
+            primary,
+            &routes,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            None,
+        )
+        .unwrap();
+        // Candidate 0 (`sameRoutes: false` Direct-fallback) MUST be excluded via failoverLeftOut.
+        assert_eq!(compiled.left_out.len(), 1, "{:?}", compiled.left_out);
+        assert_eq!(compiled.left_out[0].candidate, 0);
+        assert_eq!(compiled.left_out[0].reason, "policy");
+        // Candidate 1 (`sameRoutes: true`) IS admitted and shares the tunnel's mandatory policy rules.
+        let failover = compiled
+            .failover
+            .as_ref()
+            .expect("failover with candidate 1");
+        assert_eq!(failover.members.len(), 2);
+        assert_eq!(failover.members[1].candidate, Some(1));
+        assert_eq!(failover.members[1].set, None);
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        assert!(cfg.get("elarniRuleSets").is_none());
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r["ruleTag"] == "elarni-policy-fixed-rule-0-domain-udp-drop"
+                && r["outboundTag"] == "elarni-policy-block"
+        }));
+        assert!(rules.iter().any(|r| {
+            r["ruleTag"] == "elarni-policy-unavailable-rule-1-domain"
+                && r["outboundTag"] == "elarni-policy-block"
+        }));
+    }
+
+    #[test]
+    fn scoped_dns_aliases_and_blocked_answers_never_fall_back_to_primary_hosts() {
+        let primary = json!({
+            "outbounds": [vless_node("proxy", "fixed.test", "00000000-0000-4000-8000-000000000001", None)],
+            "dns": {
+                "hosts": {
+                    "fixed.test": "192.0.2.3",
+                    "alias.test": "192.0.2.42"
+                }
+            }
+        });
+        let base_fixed = vless_node(
+            "fixed",
+            "fixed.test",
+            "00000000-0000-4000-8000-000000000002",
+            None,
+        );
+        let alias_target = json!({
+            "outbounds": [base_fixed.clone()],
+            "dns": {"hosts": {"fixed.test": "alias.test"}}
+        });
+        let rcode_blocked_target = json!({
+            "outbounds": [base_fixed.clone()],
+            "dns": {"hosts": {"fixed.test": "#3"}}
+        });
+        let empty_blocked_target = json!({
+            "outbounds": [base_fixed.clone()],
+            "dns": {"hosts": {"fixed.test": []}}
+        });
+        let routes = v2_routes(
+            vec![
+                custom_rule(
+                    0,
+                    EffectiveTarget::Server { slot: 0 },
+                    &["full:a.test"],
+                    &[],
+                ),
+                custom_rule(
+                    1,
+                    EffectiveTarget::Server { slot: 1 },
+                    &["full:b.test"],
+                    &[],
+                ),
+                custom_rule(
+                    2,
+                    EffectiveTarget::Server { slot: 2 },
+                    &["full:c.test"],
+                    &[],
+                ),
+                custom_rule(
+                    3,
+                    EffectiveTarget::Server { slot: 3 },
+                    &["full:d.test"],
+                    &[],
+                ),
+            ],
+            Some(RouteAction::Proxy),
+            None,
+        );
+        let runtime = policy_runtime(
+            DeviceClass::Desktop,
+            vec![
+                server_target(0, alias_target, None, BTreeMap::new()),
+                server_target(1, rcode_blocked_target, None, BTreeMap::new()),
+                server_target(2, empty_blocked_target, None, BTreeMap::new()),
+                server_target(3, base_fixed, None, BTreeMap::new()),
+            ],
+        );
+
+        let compiled = compile_profile_v2(
+            primary,
+            &routes,
+            1080,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            None,
+        )
+        .unwrap();
+        let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let outbounds = cfg["outbounds"].as_array().unwrap();
+        let tag_for = |domain: &str| {
+            rules
+                .iter()
+                .find(|r| r["domain"] == json!([domain]))
+                .and_then(|r| r["outboundTag"].as_str())
+                .unwrap()
+                .to_owned()
+        };
+        let t_alias = tag_for("full:a.test");
+        let t_rcode = tag_for("full:b.test");
+        let t_empty = tag_for("full:c.test");
+        let t_inherit = tag_for("full:d.test");
+        // All 4 DNS views differ and must remain distinct PolicyFixed tags.
+        let unique: BTreeSet<&str> = [
+            t_alias.as_str(),
+            t_rcode.as_str(),
+            t_empty.as_str(),
+            t_inherit.as_str(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(unique.len(), 4);
+
+        let addrs_of = |tag: &str| {
+            let idx = outbounds.iter().position(|o| o["tag"] == tag).unwrap();
+            let path = format!("/outbounds/{idx}/settings/address");
+            compiled
+                .endpoints
+                .iter()
+                .find(|e| e.address_path == path)
+                .unwrap()
+                .addresses
+                .clone()
+        };
+        // Primary keeps 192.0.2.3; alias resolves via alias.test -> 192.0.2.42; #3 and [] stay empty.
+        assert_eq!(addrs_of("proxy"), vec!["192.0.2.3"]);
+        assert_eq!(addrs_of(&t_alias), vec!["192.0.2.42"]);
+        assert!(
+            addrs_of(&t_rcode).is_empty(),
+            "blocked #3 must not inherit primary host"
+        );
+        assert!(
+            addrs_of(&t_empty).is_empty(),
+            "blocked [] must not inherit primary host"
+        );
+        assert_eq!(addrs_of(&t_inherit), vec!["192.0.2.3"]);
+        assert_eq!(cfg["dns"]["hosts"]["fixed.test"], json!("192.0.2.3"));
+        assert_eq!(
+            cfg[POLICY_HOSTS_KEY][&t_alias]["fixed.test"],
+            json!(["192.0.2.42"])
+        );
+        assert_eq!(cfg[POLICY_HOSTS_KEY][&t_rcode]["fixed.test"], json!([]));
+        assert_eq!(cfg[POLICY_HOSTS_KEY][&t_empty]["fixed.test"], json!([]));
+    }
+
+    #[test]
+    fn ios_device_class_enforces_768kib_input_budget_and_24_additional_endpoint_cap_with_recovery()
+    {
+        let primary = json!({
+            "outbounds": [vless_node("proxy", "primary.ios.test", "00000000-0000-4000-8000-000000000001", None)]
+        });
+        // (a) 800,000-byte target transport path exceeds iOS 768 KiB combined input budget before expansion.
+        let huge_path = format!("/{}", "a".repeat(800_000));
+        let oversized_target = json!({
+            "protocol": "vless",
+            "settings": {"address": "huge.ios.test", "port": 443, "id": "00000000-0000-4000-8000-000000000002", "encryption": "none"},
+            "streamSettings": {"network": "ws", "security": "tls", "wsSettings": {"path": huge_path}}
+        });
+        let single_rule = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:huge.test"],
+                &[],
+            )],
+            Some(RouteAction::Proxy),
+            None,
+        );
+        let huge_rt = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(0, oversized_target, None, BTreeMap::new())],
+        );
+        assert!(matches!(
+            compile_profile_v2(
+                primary.clone(),
+                &single_rule,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &huge_rt,
+                None,
+            )
+            .err(),
+            Some(CompileError::PolicyBudgetExceeded {
+                dimension: BudgetDimension::InputBytes,
+                allowed: 786_432,
+                ..
+            })
+        ));
+
+        // (b) 24-peer fixed WireGuard target + 1 sameRoutes Recovery candidate must NOT exceed 24
+        // additional physical endpoints on iOS (candidate excluded in failoverLeftOut with "budget").
+        let wg_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let make_wg_peers = |count: usize| -> Value {
+            let peers: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "endpoint": format!("peer{i}.wg.ios.test:51820"),
+                        "publicKey": wg_key
+                    })
+                })
+                .collect();
+            json!({
+                "tag": "wg",
+                "protocol": "wireguard",
+                "settings": {
+                    "secretKey": wg_key,
+                    "address": ["10.0.0.2/32"],
+                    "peers": peers
+                }
+            })
+        };
+        let make_cand = |idx: usize| crate::model::FailoverCandidate {
+            server: json!({"outbounds": [vless_node(
+                "cand",
+                &format!("cand{idx}.ios.test"),
+                "00000000-0000-4000-8000-000000000099",
+                None
+            )]}),
+            routes: None,
+            same_routes: true,
+            preferred_ip: None,
+            same_geofiles: true,
+        };
+        let wg_rule = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:wg.ios.test"],
+                &[],
+            )],
+            Some(RouteAction::Proxy),
+            None,
+        );
+        let mut rt_24 = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(0, make_wg_peers(24), None, BTreeMap::new())],
+        );
+        rt_24.failover_candidates = vec![make_cand(0)];
+        let compiled_24 = compile_profile_v2(
+            primary.clone(),
+            &wg_rule,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_24,
+            None,
+        )
+        .unwrap();
+        assert_eq!(compiled_24.left_out.len(), 1);
+        assert_eq!(compiled_24.left_out[0].candidate, 0);
+        assert_eq!(compiled_24.left_out[0].reason, "budget");
+        // Total physical endpoints = 1 primary + 24 additional = 25 (additional == 24 <= 24).
+        let additional_24 = compiled_24
+            .endpoints
+            .iter()
+            .filter(|e| e.physical && !e.address_path.starts_with("/outbounds/0/"))
+            .count();
+        assert_eq!(additional_24, 24);
+
+        // With 23 WireGuard peers + 2 candidates: candidate 0 fits (24), candidate 1 is excluded ("budget").
+        let mut rt_23 = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(0, make_wg_peers(23), None, BTreeMap::new())],
+        );
+        rt_23.failover_candidates = vec![make_cand(0), make_cand(1)];
+        let compiled_23 = compile_profile_v2(
+            primary,
+            &wg_rule,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_23,
+            None,
+        )
+        .unwrap();
+        assert_eq!(compiled_23.left_out.len(), 1);
+        assert_eq!(compiled_23.left_out[0].candidate, 1);
+        assert_eq!(compiled_23.left_out[0].reason, "budget");
+        let additional_23 = compiled_23
+            .endpoints
+            .iter()
+            .filter(|e| e.physical && !e.address_path.starts_with("/outbounds/0/"))
+            .count();
+        assert_eq!(additional_23, 24);
     }
 }

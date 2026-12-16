@@ -51,6 +51,12 @@ pub enum CompileError {
     PolicyTargetChained,
     #[error("a policy target server does not resolve to an unambiguous standalone client outbound")]
     PolicyTargetAmbiguous,
+    #[error("a policy target profile has no client outbound")]
+    PolicyTargetMissingClient,
+    #[error("a policy target server uses an unsupported client protocol")]
+    PolicyTargetUnsupportedProtocol,
+    #[error("a policy target server configuration is malformed")]
+    PolicyTargetMalformed,
     #[error("a policy rule references a missing server target")]
     PolicyReferenceMissing,
     #[error("policy server groups are not supported by fixed-target compilation")]
@@ -62,6 +68,12 @@ pub enum CompileError {
         dimension: crate::policy_budget::BudgetDimension,
         actual: Option<u64>,
         allowed: u64,
+    },
+    #[error("policy limit exceeded on {dimension}: {actual} > {allowed}")]
+    PolicyLimitExceeded {
+        dimension: &'static str,
+        actual: usize,
+        allowed: usize,
     },
     #[error("invalid policy field: {0}")]
     InvalidPolicy(&'static str),
@@ -75,13 +87,18 @@ impl CompileError {
             Self::PolicyTargetChained | Self::PerAppTargetChained => {
                 PolicyErrorCode::PolicyTargetChained
             }
-            Self::PolicyTargetAmbiguous => PolicyErrorCode::PolicyTargetAmbiguous,
-            Self::PolicyReferenceMissing => PolicyErrorCode::PolicyReferenceMissing,
-            Self::PolicyGroupUnsupported | Self::UnsupportedPolicyTarget => {
-                PolicyErrorCode::PolicyRuntimeUnsupported
+            Self::PolicyTargetAmbiguous | Self::PolicyTargetMissingClient => {
+                PolicyErrorCode::PolicyTargetAmbiguous
             }
+            Self::PolicyReferenceMissing => PolicyErrorCode::PolicyReferenceMissing,
+            Self::PolicyGroupUnsupported
+            | Self::UnsupportedPolicyTarget
+            | Self::PolicyTargetUnsupportedProtocol => PolicyErrorCode::PolicyRuntimeUnsupported,
             Self::PolicyGroupCycle => PolicyErrorCode::PolicyGroupCycle,
-            Self::PolicyBudgetExceeded { .. } => PolicyErrorCode::PolicyBudgetExceeded,
+            Self::PolicyBudgetExceeded { .. } | Self::PolicyLimitExceeded { .. } => {
+                PolicyErrorCode::PolicyBudgetExceeded
+            }
+            Self::PolicyTargetMalformed => PolicyErrorCode::PolicyInvalid,
             _ => PolicyErrorCode::PolicyInvalid,
         }
     }
@@ -93,20 +110,23 @@ pub(crate) fn policy_error_to_compile(err: crate::policy::PolicyError) -> Compil
         PolicyError::UnsupportedVersion { version, .. } => {
             CompileError::UnsupportedPolicyVersion(version)
         }
-        PolicyError::LimitExceeded { field, actual, max } => {
-            let dimension = match field {
-                "effectiveRouteModelBytes" | "routeModelBytes" => {
-                    crate::policy_budget::BudgetDimension::EffectiveRouteModelBytes
-                }
-                "servers" => crate::policy_budget::BudgetDimension::AdditionalUniquePolicyServers,
-                _ => crate::policy_budget::BudgetDimension::FinalOutbounds,
-            };
-            CompileError::PolicyBudgetExceeded {
-                dimension,
+        PolicyError::LimitExceeded { field, actual, max } => match field {
+            "effectiveRouteModelBytes" | "routeModelBytes" => CompileError::PolicyBudgetExceeded {
+                dimension: crate::policy_budget::BudgetDimension::EffectiveRouteModelBytes,
                 actual: Some(actual as u64),
                 allowed: max as u64,
-            }
-        }
+            },
+            "servers" => CompileError::PolicyBudgetExceeded {
+                dimension: crate::policy_budget::BudgetDimension::AdditionalUniquePolicyServers,
+                actual: Some(actual as u64),
+                allowed: max as u64,
+            },
+            _ => CompileError::PolicyLimitExceeded {
+                dimension: field,
+                actual,
+                allowed: max,
+            },
+        },
         PolicyError::ReferenceMissing(_) => CompileError::PolicyReferenceMissing,
         PolicyError::MemberUnavailable(_) => CompileError::PolicyTargetAmbiguous,
         PolicyError::InvalidField(field) => CompileError::InvalidPolicy(field),
@@ -1103,6 +1123,9 @@ fn compile_owned_config_internal(
     if let Some(v2) = routes_v2 {
         crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
             .map_err(policy_error_to_compile)?;
+        if let Some(pr) = &runtime.policy_routing {
+            check_policy_input_budget(&proxy_outbound, v2, runtime, pr.budget_class)?;
+        }
     } else if runtime.policy_routing.is_some() {
         return Err(CompileError::InvalidPolicy("routesV2"));
     }
@@ -2995,47 +3018,77 @@ fn extract_fixed_server_target(
     runtime: &RuntimeOptions,
 ) -> Result<ExtractedFixedServer, CompileError> {
     if !target.server.is_object() {
-        return Err(CompileError::InvalidOutbound);
+        return Err(CompileError::PolicyTargetMalformed);
     }
-    reject_ambiguous_keys(&target.server)?;
+    reject_ambiguous_keys(&target.server).map_err(|_| CompileError::PolicyTargetMalformed)?;
     crate::policy::validate_policy_server_dns_hosts(&target.dns_hosts)
         .map_err(policy_error_to_compile)?;
 
-    let is_profile = target.server.get("outbounds").is_some();
-    let (first_raw, profile_dns_hosts) = if is_profile {
-        let mut profile = target.server.clone();
-        crate::profile::validate_provider_policy_profile(&profile)?;
-        if profile["outbounds"].as_array().is_none_or(|items| {
-            items.is_empty() || items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS
-        }) {
-            return Err(CompileError::InvalidOutbound);
-        }
-        inspect_fixed_target_groups(&profile)?;
-        crate::profile::apply_group_selections(&mut profile)?;
-        if profile
-            .pointer("/routing/rules")
-            .is_some_and(|v| !v.is_null() && !v.is_array())
-        {
-            return Err(CompileError::InvalidOutbound);
-        }
-        let first = profile["outbounds"][0].clone();
-        let first_obj = first.as_object().ok_or(CompileError::InvalidOutbound)?;
-        let protocol = first_obj
+    let check_client_protocol = |outbound: &Value| -> Result<(), CompileError> {
+        let obj = outbound
+            .as_object()
+            .ok_or(CompileError::PolicyTargetMalformed)?;
+        let protocol = obj
             .get("protocol")
             .and_then(Value::as_str)
-            .ok_or(CompileError::InvalidOutbound)?;
+            .filter(|s| !s.is_empty())
+            .ok_or(CompileError::PolicyTargetMalformed)?;
         if is_non_client_xray_protocol(protocol) {
             return Err(CompileError::PolicyTargetAmbiguous);
         }
         if !is_client_protocol(protocol) {
-            return Err(CompileError::InvalidOutbound);
+            return Err(CompileError::PolicyTargetUnsupportedProtocol);
         }
+        if protocol == "hysteria"
+            && obj
+                .get("settings")
+                .and_then(|s| s.get("version"))
+                .and_then(Value::as_i64)
+                != Some(2)
+        {
+            return Err(CompileError::PolicyTargetUnsupportedProtocol);
+        }
+        Ok(())
+    };
+
+    let is_profile = target.server.get("outbounds").is_some();
+    let (first_raw, profile_dns_hosts) = if is_profile {
+        let mut profile = target.server.clone();
+        crate::profile::validate_provider_policy_profile(&profile)
+            .map_err(|_| CompileError::PolicyTargetMalformed)?;
+        let outbounds_arr = profile["outbounds"]
+            .as_array()
+            .ok_or(CompileError::PolicyTargetMalformed)?;
+        if outbounds_arr.is_empty() {
+            return Err(CompileError::PolicyTargetMissingClient);
+        }
+        if outbounds_arr.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS {
+            return Err(CompileError::PolicyBudgetExceeded {
+                dimension: crate::policy_budget::BudgetDimension::FinalOutbounds,
+                actual: Some(outbounds_arr.len() as u64),
+                allowed: crate::policy_budget::COMMON_MAX_OUTBOUNDS as u64,
+            });
+        }
+        inspect_fixed_target_groups(&profile).map_err(|err| match err {
+            CompileError::InvalidOutbound => CompileError::PolicyTargetMalformed,
+            other => other,
+        })?;
+        crate::profile::apply_group_selections(&mut profile)
+            .map_err(|_| CompileError::PolicyTargetMalformed)?;
+        if profile
+            .pointer("/routing/rules")
+            .is_some_and(|v| !v.is_null() && !v.is_array())
+        {
+            return Err(CompileError::PolicyTargetMalformed);
+        }
+        let first = profile["outbounds"][0].clone();
+        check_client_protocol(&first)?;
         // Check chained dependencies on the first outbound before ambiguity so chained profiles
         // report PolicyTargetChained instead of PolicyTargetAmbiguous.
         check_fixed_outbound_unchained(&first)?;
         let outbounds = profile["outbounds"]
             .as_array()
-            .ok_or(CompileError::InvalidOutbound)?;
+            .ok_or(CompileError::PolicyTargetMalformed)?;
         if crate::profile::chooses_among_servers(&profile, outbounds) {
             return Err(CompileError::PolicyTargetAmbiguous);
         }
@@ -3047,41 +3100,30 @@ fn extract_fixed_server_target(
         (first, dns_hosts)
     } else {
         let first = target.server.clone();
-        let first_obj = first.as_object().ok_or(CompileError::InvalidOutbound)?;
-        let protocol = first_obj
-            .get("protocol")
-            .and_then(Value::as_str)
-            .ok_or(CompileError::InvalidOutbound)?;
-        if is_non_client_xray_protocol(protocol) {
-            return Err(CompileError::PolicyTargetAmbiguous);
-        }
-        if !is_client_protocol(protocol) {
-            return Err(CompileError::InvalidOutbound);
-        }
-        crate::profile::validate_provider_policy(&first)?;
+        check_client_protocol(&first)?;
+        crate::profile::validate_provider_policy(&first)
+            .map_err(|_| CompileError::PolicyTargetMalformed)?;
         check_fixed_outbound_unchained(&first)?;
         (first, serde_json::Map::new())
     };
 
     let mut wrapper = json!({"outbounds": [first_raw]});
-    crate::profile::migrate_removed_keys(&mut wrapper)?;
+    crate::profile::migrate_removed_keys(&mut wrapper)
+        .map_err(|_| CompileError::PolicyTargetMalformed)?;
     let mut outbound = wrapper["outbounds"][0].take();
-    if has_malformed_sockopt(&outbound) || crate::profile::has_invalid_dialer_proxy(&outbound) {
-        return Err(CompileError::InvalidOutbound);
-    }
-    if !crate::profile::outbound_dependencies(&outbound).is_empty() {
-        return Err(CompileError::PolicyTargetChained);
-    }
+    check_fixed_outbound_unchained(&outbound)?;
     strip_vless_reverse(&mut outbound);
     if let Some(obj) = outbound.as_object_mut() {
         obj.remove("tag");
         obj.remove("sendThrough");
     }
-    normalize_client_outbound(&mut outbound)?;
+    normalize_client_outbound(&mut outbound).map_err(|_| CompileError::PolicyTargetMalformed)?;
     // Validate every endpoint (including XHTTP downloadSettings and WireGuard peers).
-    let _ = crate::profile::profile_endpoints(&json!({"outbounds": [&outbound]}))?;
+    let _ = crate::profile::profile_endpoints(&json!({"outbounds": [&outbound]}))
+        .map_err(|_| CompileError::PolicyTargetMalformed)?;
     apply_tls_fingerprint(&mut outbound, runtime);
-    let strategy_override = apply_target_preferred_ip(&mut outbound, target.preferred_ip)?;
+    let strategy_override = apply_target_preferred_ip(&mut outbound, target.preferred_ip)
+        .map_err(|_| CompileError::PolicyTargetMalformed)?;
 
     // Build target-scoped DNS hosts: explicit PolicyServerTarget.dns_hosts wins over the target
     // profile's dns.hosts; unrelated host entries never enter scoped_hosts or tunnel dns.hosts.
@@ -3091,15 +3133,16 @@ fn extract_fixed_server_target(
         target_own_hosts.retain(|existing, _| crate::profile::host_key(existing) != needle);
         target_own_hosts.insert(domain.clone(), json!(addrs));
     }
-    let own_eps = crate::profile::profile_endpoints(&json!({
-        "outbounds": [&outbound],
-        "dns": {"hosts": Value::Object(target_own_hosts.clone())},
-    }))?;
-    let scoped_hosts: BTreeMap<String, Vec<String>> =
-        crate::profile::own_hosts(&own_eps, 0).into_iter().collect();
+    let target_exact_keys: BTreeSet<String> = target_own_hosts
+        .keys()
+        .filter_map(|key| crate::profile::exact_host_key(key))
+        .collect();
 
-    // Effective DNS view for full-config deduplication: tunnel hosts overlaid by target's exact
-    // host mappings (target wins on conflict; unrelated exact hosts are ignored by view_for).
+    // Effective DNS view for full-config deduplication and target-overlaid endpoint resolution:
+    // tunnel hosts overlaid by target's exact host mappings (target wins on conflict; unrelated
+    // exact hosts are ignored). Preserves both target alias chains (e.g. fixed.test -> alias.test
+    // -> 192.0.2.42) and explicit blocked target overrides (#3 / []) without falling back to
+    // primary's dns.hosts.
     let mut effective_dns_hosts = tunnel_dns_hosts.as_object().cloned().unwrap_or_default();
     for (name, val) in &target_own_hosts {
         if crate::profile::exact_host_key(name).is_some() {
@@ -3108,11 +3151,28 @@ fn extract_fixed_server_target(
             effective_dns_hosts.insert(name.clone(), val.clone());
         }
     }
-    let effective_dns_val = Value::Object(effective_dns_hosts);
+    let effective_dns_val = Value::Object(effective_dns_hosts.clone());
     let effective_eps = crate::profile::profile_endpoints(&json!({
         "outbounds": [&outbound],
         "dns": {"hosts": &effective_dns_val},
-    }))?;
+    }))
+    .map_err(|_| CompileError::PolicyTargetMalformed)?;
+    let mut scoped_hosts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !target_exact_keys.is_empty() {
+        for ep in effective_eps
+            .iter()
+            .filter(|ep| ep.physical && ep.address_path.starts_with("/outbounds/0/"))
+        {
+            if ep.host.parse::<IpAddr>().is_ok() {
+                continue;
+            }
+            let h_key = ep.host.to_ascii_lowercase();
+            let chain = crate::profile::led_names(vec![h_key.clone()], &effective_dns_hosts);
+            if chain.iter().any(|name| target_exact_keys.contains(name)) {
+                scoped_hosts.insert(h_key, ep.addresses.clone());
+            }
+        }
+    }
     let dns_view = crate::profile::outbound_dns_view(&effective_eps, 0, &effective_dns_val);
     let placed_eps =
         crate::outbound_registry::placed_endpoints_for_outbound(&effective_eps, 0, None);
@@ -3123,7 +3183,7 @@ fn extract_fixed_server_target(
         dns_view,
         scoped_hosts.clone(),
     )
-    .map_err(|_| CompileError::InvalidOutbound)?;
+    .map_err(|_| CompileError::PolicyTargetMalformed)?;
     let is_http = outbound["protocol"].as_str() == Some("http");
     Ok(ExtractedFixedServer {
         outbound,
@@ -3137,22 +3197,50 @@ fn extract_fixed_server_target(
 
 fn check_fixed_outbound_unchained(raw: &Value) -> Result<(), CompileError> {
     if has_malformed_sockopt(raw) || crate::profile::has_invalid_dialer_proxy(raw) {
-        return Err(CompileError::InvalidOutbound);
+        return Err(CompileError::PolicyTargetMalformed);
     }
     if !crate::profile::outbound_dependencies(raw).is_empty() {
         return Err(CompileError::PolicyTargetChained);
     }
-    if let Some(proxy) = raw.get("proxySettings").filter(|v| !v.is_null()) {
-        let proxy_obj = proxy.as_object().ok_or(CompileError::InvalidOutbound)?;
-        let tag = proxy_obj.get("tag");
-        if tag.is_some_and(|v| !v.is_null() && !v.is_string()) {
-            return Err(CompileError::InvalidOutbound);
+    // Check all split-HTTP / XHTTP downloadSettings paths unconditionally (even when
+    // `streamSettings.sockopt.penetrate == true` or both top-level and `extra` exist).
+    for dl_path in [
+        "/streamSettings/xhttpSettings/downloadSettings",
+        "/streamSettings/xhttpSettings/extra/downloadSettings",
+        "/streamSettings/splithttpSettings/downloadSettings",
+        "/streamSettings/splithttpSettings/extra/downloadSettings",
+    ] {
+        if let Some(dl) = raw.pointer(dl_path).filter(|v| !v.is_null()) {
+            if !dl.is_object() {
+                return Err(CompileError::PolicyTargetMalformed);
+            }
+            for sock_path in ["/sockopt", "/tlsSettings/echSockopt"] {
+                if let Some(sock) = dl.pointer(sock_path).filter(|v| !v.is_null()) {
+                    if !sock.is_object() {
+                        return Err(CompileError::PolicyTargetMalformed);
+                    }
+                    if let Some(dp) = sock.get("dialerProxy").filter(|v| !v.is_null()) {
+                        let tag = dp.as_str().ok_or(CompileError::PolicyTargetMalformed)?;
+                        if !tag.is_empty() {
+                            return Err(CompileError::PolicyTargetChained);
+                        }
+                    }
+                }
+            }
         }
-        let has_tag = tag.and_then(Value::as_str).is_some_and(|t| !t.is_empty());
-        let plain_wg = matches!(raw["protocol"].as_str(), Some("wireguard" | "amneziawg"))
-            && proxy_obj.get("transportLayer") != Some(&Value::Bool(true));
-        if has_tag && !plain_wg {
-            return Err(CompileError::PolicyTargetChained);
+    }
+    // Reject any non-empty legacy `proxySettings.tag` on any protocol (including WireGuard).
+    if let Some(proxy) = raw.get("proxySettings").filter(|v| !v.is_null()) {
+        let proxy_obj = proxy
+            .as_object()
+            .ok_or(CompileError::PolicyTargetMalformed)?;
+        if let Some(tag_val) = proxy_obj.get("tag").filter(|v| !v.is_null()) {
+            let tag = tag_val
+                .as_str()
+                .ok_or(CompileError::PolicyTargetMalformed)?;
+            if !tag.is_empty() {
+                return Err(CompileError::PolicyTargetChained);
+            }
         }
     }
     Ok(())
@@ -3415,6 +3503,65 @@ pub(crate) fn compile_policy_fixed_layer(
         policy_hosts,
         policy_strategies,
     })
+}
+
+/// Enforces the device-class combined serialized input byte budget (e.g. 768 KiB on iOS)
+/// before profile/target extraction or expansion (Plan §2.2).
+pub(crate) fn check_policy_input_budget(
+    primary_input: &Value,
+    routes_v2: &RouteModelV2,
+    runtime: &RuntimeOptions,
+    budget_class: DeviceClass,
+) -> Result<(), CompileError> {
+    fn charge<T: serde::Serialize>(
+        total: &mut usize,
+        value: &T,
+        limit: usize,
+    ) -> Result<(), CompileError> {
+        *total = crate::policy_budget::checked_add_serialized_json_bytes(
+            *total,
+            value,
+            limit,
+            crate::policy_budget::BudgetDimension::InputBytes,
+        )
+        .map_err(budget_error_to_compile)?;
+        Ok(())
+    }
+
+    let limits = crate::policy_budget::PolicyBudgetLimits::for_device_class(budget_class, true);
+    let Some(max_input_bytes) = limits.input_bytes else {
+        return Ok(());
+    };
+    let max_input_bytes = usize::try_from(max_input_bytes).unwrap_or(usize::MAX);
+    let mut total = 0usize;
+    charge(&mut total, primary_input, max_input_bytes)?;
+    charge(&mut total, routes_v2, max_input_bytes)?;
+    if let Some(pr) = &runtime.policy_routing {
+        for target in &pr.servers {
+            charge(&mut total, &target.server, max_input_bytes)?;
+            if !target.dns_hosts.is_empty() {
+                charge(&mut total, &target.dns_hosts, max_input_bytes)?;
+            }
+        }
+    }
+    for backup in &runtime.failover_servers {
+        charge(&mut total, &backup.0, max_input_bytes)?;
+    }
+    for candidate in &runtime.failover_candidates {
+        charge(&mut total, &candidate.server, max_input_bytes)?;
+        if let Some(cand_routes) = &candidate.routes {
+            charge(&mut total, cand_routes, max_input_bytes)?;
+        }
+    }
+    for per_app in &runtime.per_app_targets {
+        if let Some(server) = &per_app.server {
+            charge(&mut total, server, max_input_bytes)?;
+        }
+    }
+    if let Some(custom_dns) = &runtime.custom_dns {
+        charge(&mut total, custom_dns, max_input_bytes)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn enforce_policy_compile_budget(

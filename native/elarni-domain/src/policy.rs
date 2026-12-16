@@ -2176,12 +2176,6 @@ pub(crate) fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>
     T::deserialize(MapOnlyDeserializer(deserializer))
 }
 
-pub(crate) fn some_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    deserialize_object(deserializer).map(Some)
-}
-
 struct MapOnlyDeserializer<D>(D);
 
 impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnlyDeserializer<D> {
@@ -2207,12 +2201,41 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for MapOnlyDeserializer<D> {
     }
 }
 
+/// Enforces string-only wire representation for enum fields (rejecting `{"v": null}` and `null`).
+pub(crate) fn deserialize_string_enum<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    T::deserialize(de::value::StringDeserializer::new(text))
+}
+
 /// Enforces string-only wire representation for optional enum fields (rejecting `{"v": null}` and `null`).
 pub(crate) fn some_string_enum<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    T::deserialize(de::value::StringDeserializer::new(text)).map(Some)
+    deserialize_string_enum(deserializer).map(Some)
+}
+
+/// Deserializes an optional JSON object without duplicate keys, rejecting explicit `null` and non-objects.
+pub(crate) fn some_non_null_json_object<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let value = UniqueJsonValue::deserialize(deserializer)?.0;
+    if !value.is_object() {
+        return Err(de::Error::custom("expected JSON object"));
+    }
+    Ok(Some(value))
+}
+
+/// Deserializes a JSON object without duplicate keys, rejecting `null` and non-objects.
+pub(crate) fn non_null_json_object<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<serde_json::Value, D::Error> {
+    let value = UniqueJsonValue::deserialize(deserializer)?.0;
+    if !value.is_object() {
+        return Err(de::Error::custom("expected JSON object"));
+    }
+    Ok(value)
 }
 
 /// Deserializes a JSON object into a `BTreeMap`, rejecting positional arrays and duplicate keys.
