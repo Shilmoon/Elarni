@@ -11435,7 +11435,20 @@ mod pr09_policy_manifest_tests {
             "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "p.example"}}
         });
 
-        for bad in ["tcp://192.0.2.1:0", "tcp://dns.example:53", "https://"] {
+        for bad in [
+            "tcp://192.0.2.1:0",
+            "tcp://dns.example:53",
+            "https://",
+            "https:///dns-query",
+            "https:dns.example",
+            "tcp://192.0.2.1:+53",
+            "tcp://[2001:db8::1]:+53",
+            "https://dns.example/%ZZ",
+            "https://dns.example/dns-query?a=%2",
+            "https://dns.example:+443/dns-query",
+            "https://dns.example:/dns-query",
+            "https://dns.example\\foo",
+        ] {
             let routes_servers = RouteModelV2 {
                 version: ROUTE_MODEL_V2_VERSION,
                 rules: vec![],
@@ -11513,6 +11526,49 @@ mod pr09_policy_manifest_tests {
             assert!(
                 matches!(inherit_err, CompileError::InvalidDns),
                 "inherited provider DNS must reject {bad} with InvalidDns, got {inherit_err:?}"
+            );
+        }
+
+        // Provider-only schemes must also reject malformed authority, non-decimal ports, and bad escapes.
+        let valid_routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["https://1.1.1.1/dns-query".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: Some(RouteAction::Proxy),
+            domain_strategy: Some(RouteDomainStrategy::AsIs),
+            fake_dns: false,
+            dns_policy: None,
+        };
+        for bad_provider in [
+            "udp://192.0.2.1:+53",
+            "udp://[2001:db8::1]:+53",
+            "h2c:///dns-query",
+            "h2c:dns.example",
+            "h2c://dns.example/%ZZ",
+            "h2c://dns.example:+80/dns-query",
+            "quic:///dns-query",
+            "quic:dns.example",
+            "quic://dns.example/%ZZ",
+            "quic://dns.example:+853",
+        ] {
+            let err = compile_profile_v2(
+                json!({"outbounds": [vless.clone()], "dns": {"servers": [bad_provider]}}),
+                &valid_routes,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &RuntimeOptions {
+                    profile_dns_mode: ProfileDnsMode::Inherit,
+                    ..Default::default()
+                },
+                None,
+            )
+            .err()
+            .unwrap_or_else(|| panic!("inherited provider DNS must reject {bad_provider}"));
+            assert!(
+                matches!(err, CompileError::InvalidDns),
+                "inherited provider DNS must reject {bad_provider} with InvalidDns, got {err:?}"
             );
         }
     }
@@ -11669,5 +11725,288 @@ mod pr09_policy_manifest_tests {
             v6_ob.pointer("/streamSettings/sockopt/domainStrategy"),
             Some(&json!("ForceIPv6"))
         );
+    }
+
+    #[test]
+    fn pr21_round2_preliminary_dns_custom_tag_skip_fallback_and_network_array() {
+        use crate::model::{
+            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteDomainStrategy,
+            RouteModelV2, RuntimeOptions,
+        };
+        use crate::profile::compile_profile_v2;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let vless = json!({
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "primary.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "primary.example"}}
+        });
+        let inherit_rt = RuntimeOptions {
+            profile_dns_mode: ProfileDnsMode::Inherit,
+            ..Default::default()
+        };
+        let inherit_routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["1.1.1.1".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: None,
+            domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+            fake_dns: false,
+            dns_policy: None,
+        };
+
+        // 1a. Secondary resolver with its own custom `tag` ahead of MATCH,DIRECT must pin under that tag.
+        let compiled_tag = compile_profile_v2(
+            json!({
+                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                "dns": {
+                    "tag": "dns-main",
+                    "servers": [
+                        "192.0.2.53",
+                        {"address": "192.0.2.54", "tag": "dns-sec"}
+                    ]
+                },
+                "routing": {
+                    "domainStrategy": "IPIfNonMatch",
+                    "rules": [
+                        {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                    ]
+                }
+            }),
+            &inherit_routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &inherit_rt,
+            None,
+        )
+        .unwrap();
+        let cfg_tag: Value = serde_json::from_slice(&compiled_tag.config).unwrap();
+        let rules_tag = cfg_tag["routing"]["rules"].as_array().unwrap();
+        let direct_idx = rules_tag
+            .iter()
+            .position(|r| r["outboundTag"] == "direct" && r.get("inboundTag").is_none())
+            .unwrap();
+        let sec_pin = rules_tag
+            .iter()
+            .position(|r| {
+                r["inboundTag"] == json!(["dns-sec"])
+                    && r["outboundTag"] == "proxy"
+                    && r["ip"] == json!(["192.0.2.54"])
+                    && r["port"] == 53
+                    && r["network"].as_str().is_some_and(|n| n.contains("udp"))
+            })
+            .unwrap_or_else(|| panic!("missing per-server tag pin for dns-sec: {rules_tag:?}"));
+        assert!(sec_pin < direct_idx);
+
+        // 1b. Domain-matched resolver with `skipFallback: true` ahead of MATCH,DIRECT must be pinned.
+        let compiled_scoped = compile_profile_v2(
+            json!({
+                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                "dns": {
+                    "tag": "dns-main",
+                    "servers": [
+                        "192.0.2.53",
+                        {"address": "192.0.2.55", "domains": ["domain:scoped.example"], "skipFallback": true}
+                    ]
+                },
+                "routing": {
+                    "domainStrategy": "IPIfNonMatch",
+                    "rules": [
+                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                    ]
+                }
+            }),
+            &inherit_routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &inherit_rt,
+            None,
+        )
+        .unwrap();
+        let cfg_scoped: Value = serde_json::from_slice(&compiled_scoped.config).unwrap();
+        let rules_scoped = cfg_scoped["routing"]["rules"].as_array().unwrap();
+        let direct_idx = rules_scoped
+            .iter()
+            .position(|r| r["outboundTag"] == "direct" && r.get("inboundTag").is_none())
+            .unwrap();
+        let scoped_pin = rules_scoped
+            .iter()
+            .position(|r| {
+                r["inboundTag"] == json!(["dns-main"])
+                    && r["outboundTag"] == "proxy"
+                    && r["ip"] == json!(["192.0.2.55"])
+                    && r["port"] == 53
+                    && r["network"].as_str().is_some_and(|n| n.contains("udp"))
+            })
+            .unwrap_or_else(|| {
+                panic!("missing pin for domain-matched skipFallback resolver: {rules_scoped:?}")
+            });
+        assert!(scoped_pin < direct_idx);
+
+        // 1c. Provider DNS rule with array-valued `network: ["tcp"]`, port 53, followed by MATCH,DIRECT
+        // must NOT be mistaken for unrestricted network; UDP/53 pin must be prepended ahead of direct.
+        let compiled_arr = compile_profile_v2(
+            json!({
+                "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                "dns": {
+                    "tag": "dns-main",
+                    "servers": ["192.0.2.53"]
+                },
+                "routing": {
+                    "domainStrategy": "IPIfNonMatch",
+                    "rules": [
+                        {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp"], "port": 53, "outboundTag": "proxy"},
+                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                    ]
+                }
+            }),
+            &inherit_routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &inherit_rt,
+            None,
+        )
+        .unwrap();
+        let cfg_arr: Value = serde_json::from_slice(&compiled_arr.config).unwrap();
+        let rules_arr = cfg_arr["routing"]["rules"].as_array().unwrap();
+        let direct_idx = rules_arr
+            .iter()
+            .position(|r| r["outboundTag"] == "direct" && r.get("inboundTag").is_none())
+            .unwrap();
+        let udp_pin = rules_arr
+            .iter()
+            .position(|r| {
+                r["inboundTag"] == json!(["dns-main"])
+                    && r["outboundTag"] == "proxy"
+                    && r["ip"] == json!(["192.0.2.53"])
+                    && r["port"] == 53
+                    && r["network"].as_str().is_some_and(|n| n.contains("udp"))
+            })
+            .unwrap_or_else(|| {
+                panic!("missing UDP/53 pin when provider rule only covers network: [\"tcp\"]: {rules_arr:?}")
+            });
+        assert!(udp_pin < direct_idx);
+
+        // 1d. Sibling: provider rule targeting a balancer that can select `direct` is NOT protected.
+        let compiled_bal = compile_profile_v2(
+            json!({
+                "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+                "dns": {
+                    "tag": "dns-main",
+                    "servers": ["192.0.2.53"]
+                },
+                "routing": {
+                    "domainStrategy": "IPIfNonMatch",
+                    "balancers": [{"tag": "bal-direct", "selector": ["direct"]}],
+                    "rules": [
+                        {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "balancerTag": "bal-direct"},
+                        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                    ]
+                }
+            }),
+            &inherit_routes,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &inherit_rt,
+            None,
+        )
+        .unwrap();
+        let cfg_bal: Value = serde_json::from_slice(&compiled_bal.config).unwrap();
+        let rules_bal = cfg_bal["routing"]["rules"].as_array().unwrap();
+        let bal_idx = rules_bal
+            .iter()
+            .position(|r| r["balancerTag"] == "bal-direct")
+            .unwrap();
+        let bal_pin = rules_bal
+            .iter()
+            .position(|r| {
+                r["inboundTag"] == json!(["dns-main"])
+                    && r["outboundTag"] == "proxy"
+                    && r["ip"] == json!(["192.0.2.53"])
+                    && r["port"] == 53
+            })
+            .unwrap_or_else(|| {
+                panic!("missing pin ahead of direct-selecting balancer: {rules_bal:?}")
+            });
+        assert!(bal_pin < bal_idx);
+    }
+
+    #[test]
+    fn pr21_round2_inherited_fakedns_preserves_dual_stack_pools() {
+        use crate::model::{
+            PacketBackend, ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteDomainStrategy,
+            RouteModelV2, RuntimeOptions,
+        };
+        use crate::profile::compile_profile_v2;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+
+        let vless = json!({
+            "tag": "proxy",
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": "primary.example", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000001", "encryption": "none"}]}]},
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "primary.example"}}
+        });
+        let routes = RouteModelV2 {
+            version: ROUTE_MODEL_V2_VERSION,
+            rules: vec![],
+            dns_servers: vec!["192.0.2.53".into()],
+            static_hosts: BTreeMap::new(),
+            fallback_action: None,
+            domain_strategy: Some(RouteDomainStrategy::AsIs),
+            fake_dns: false,
+            dns_policy: None,
+        };
+        let rt = RuntimeOptions {
+            profile_dns_mode: ProfileDnsMode::Inherit,
+            ..Default::default()
+        };
+
+        for (label, fakedns_field, fakedns_val) in [
+            (
+                "array-v4-only",
+                "fakedns",
+                json!([{"ipPool": "198.18.0.0/15", "poolSize": 65535}]),
+            ),
+            (
+                "single-object-v4-only",
+                "fakeDns",
+                json!({"ipPool": "198.18.0.0/15", "poolSize": 65535}),
+            ),
+        ] {
+            let mut provider = json!({
+                "outbounds": [vless.clone()],
+                "dns": {"servers": ["fakedns", "192.0.2.53"], "queryStrategy": "UseIP"}
+            });
+            provider[fakedns_field] = fakedns_val;
+            let compiled = compile_profile_v2(
+                provider,
+                &routes,
+                10890,
+                PacketBackend::XrayTun,
+                1500,
+                &rt,
+                None,
+            )
+            .unwrap();
+            let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+            assert_eq!(cfg["dns"]["queryStrategy"], "UseIP", "{label}");
+            assert_eq!(
+                cfg["fakeDns"],
+                json!([
+                    {"ipPool": "198.18.0.0/15", "poolSize": 65535},
+                    {"ipPool": "fc00::/18", "poolSize": 65535}
+                ]),
+                "{label}: inherited FakeDNS must preserve dual-stack v4 + v6 pools"
+            );
+        }
     }
 }

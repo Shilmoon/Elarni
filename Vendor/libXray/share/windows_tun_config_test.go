@@ -1172,6 +1172,72 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 			delete(cfg["routing"].(map[string]any), "rules")
 			cfg["routing"].(map[string]any)["Rules"] = []any{map[string]any{"type": "field", "outboundTag": "elarni-windows-dns-forward"}}
 		},
+		// Round 2 audit (Finding 4): ordinary balancers and outbounds must never target reserved Windows DNS helpers.
+		"ordinary balancer exact selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"Tag":      "other",
+				"Selector": []any{"elarni-exact:elarni-windows-dns-forward"},
+			})
+			r := cfg["routing"].(map[string]any)["rules"].([]any)
+			cfg["routing"].(map[string]any)["rules"] = append(r, map[string]any{"type": "field", "balancerTag": "other"})
+		},
+		"ordinary balancer exact selector targets elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{"elarni-exact:elarni-windows-dns"},
+			})
+		},
+		"ordinary balancer prefix selector matches elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{"elarni-windows"},
+			})
+		},
+		"ordinary balancer empty prefix selector matches elarni-windows-dns": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{""},
+			})
+		},
+		"ordinary balancer string selector targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": "elarni-exact:elarni-windows-dns-forward",
+			})
+		},
+		"ordinary balancer fallbackTag targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			bals := cfg["routing"].(map[string]any)["balancers"].([]any)
+			cfg["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":         "other",
+				"selector":    []any{"elarni-exact:elarni-proxy"},
+				"fallbackTag": "elarni-windows-dns-forward",
+			})
+		},
+		"rule set ordinary balancer targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			set := cfg["elarniRuleSets"].(map[string]any)["sets"].([]any)[0].(map[string]any)
+			bals := set["routing"].(map[string]any)["balancers"].([]any)
+			set["routing"].(map[string]any)["balancers"] = append(bals, map[string]any{
+				"tag":      "other",
+				"selector": []any{"elarni-exact:elarni-windows-dns-forward"},
+			})
+		},
+		"outbound dialerProxy targets elarni-windows-dns-forward": func(cfg map[string]any) {
+			obs := cfg["outbounds"].([]any)
+			obs[0].(map[string]any)["streamSettings"] = map[string]any{
+				"sockopt": map[string]any{"dialerProxy": "elarni-windows-dns-forward"},
+			}
+		},
+		"outbound proxySettings.tag targets elarni-windows-dns": func(cfg map[string]any) {
+			obs := cfg["outbounds"].([]any)
+			obs[0].(map[string]any)["proxySettings"] = map[string]any{
+				"tag": "elarni-windows-dns",
+			}
+		},
 	}
 	for name, mutate := range badCases {
 		cfg := validPolicyFixture()
@@ -1180,6 +1246,28 @@ func TestWindowsTunnelConfigPolicyAndElevationInvariants(t *testing.T) {
 			t.Errorf("%s: got err=%v, want invalid_vpn_config", name, err)
 		}
 	}
+
+	// Non-policy config (no elarniPolicy) must ALSO reject ordinary balancers targeting reserved Windows DNS tags.
+	t.Run("non-policy ordinary balancer targets elarni-windows-dns-forward", func(t *testing.T) {
+		nonPolicy := map[string]any{
+			"inbounds": []any{
+				map[string]any{"tag": "elarni-tun", "protocol": "tun", "port": 0},
+				map[string]any{"tag": "elarni-socks", "protocol": "socks", "listen": "127.0.0.1", "port": 10890},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "elarni-proxy", "protocol": "vless", "settings": map[string]any{"address": "198.51.100.1", "port": 443, "id": "00000000-0000-4000-8000-000000000001"}},
+				map[string]any{"tag": "elarni-direct", "protocol": "freedom"},
+			},
+			"dns": map[string]any{"tag": "elarni-dns-client", "useSystemHosts": false, "servers": []any{"192.0.2.53"}},
+			"routing": map[string]any{
+				"balancers": []any{map[string]any{"Tag": "other", "Selector": []any{"elarni-exact:elarni-windows-dns-forward"}}},
+				"rules":     []any{map[string]any{"type": "field", "balancerTag": "other"}},
+			},
+		}
+		if _, err := WindowsTunnelConfig(encode(nonPolicy), "elarni-nonpolicy-tun"); err == nil || err.Error() != "invalid_vpn_config" {
+			t.Fatalf("non-policy reserved-DNS balancer: got err=%v, want invalid_vpn_config", err)
+		}
+	})
 
 	// Round 1 audit (Finding 3): named-DoH-only config must never invent 1.1.1.1:53 in
 	// WindowsTunnelConfig (main outbound or elarniRuleSets); non-A/AAAA (TXT/HTTPS/SVCB) return empty.

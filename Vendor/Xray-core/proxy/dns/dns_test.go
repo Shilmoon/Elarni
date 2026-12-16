@@ -8,6 +8,7 @@ import (
 	"io"
 	gonet "net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1215,4 +1216,173 @@ func TestProtectedDNSAsyncUpstreamFailureReturnsSERVFAILWithoutDuplicates(t *tes
 			<-dupDone
 		})
 	}
+}
+
+type barrierMsgReader struct {
+	msg     *buf.Buffer
+	entered chan struct{}
+	release chan struct{}
+	read    bool
+}
+
+func (r *barrierMsgReader) ReadMessage() (*buf.Buffer, error) {
+	if !r.read {
+		r.read = true
+		close(r.entered)
+		<-r.release
+		return r.msg, nil
+	}
+	return nil, io.EOF
+}
+
+// Round 2 audit (Finding 8): deterministic overlapping-failure test verifying mutually exclusive
+// single-reply ownership between reader delivery (`completeQuery`) and concurrent failure handling
+// (`failClose`) for both default (`upstream`) and scoped (`scopedUpstream`) protected queries.
+func TestProtectedDNSOverlappingFailureNeverDuplicatesReplies(t *testing.T) {
+	packReply := func(id uint16) *buf.Buffer {
+		m := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: id, Response: true, RCode: dnsmessage.RCodeSuccess},
+			Questions: []dnsmessage.Question{{Name: dnsmessage.MustNewName("secret.corp.test."), Type: dnsmessage.TypeTXT, Class: dnsmessage.ClassINET}},
+		}
+		raw, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := buf.New()
+		_, _ = b.Write(raw)
+		return b
+	}
+
+	t.Run("default-upstream-failClose-beats-reader", func(t *testing.T) {
+		var mu sync.Mutex
+		counts := map[uint16]int{}
+		record := func(id uint16) {
+			mu.Lock()
+			counts[id]++
+			mu.Unlock()
+		}
+
+		reader := &barrierMsgReader{
+			msg:     packReply(101),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		conn := &outboundConn{connReady: make(chan struct{}, 1)}
+		conn.connReady <- struct{}{}
+		key := upstreamKey{
+			ctx: routing.DNSContextKey{
+				Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "elarni-policy-group-0"},
+				Member:          "exit-a",
+				OwnerGeneration: 1,
+			},
+			dest: net.TCPDestination(net.ParseAddress("192.0.2.53"), 53),
+		}
+		up := &upstream{key: key, conn: conn}
+		if !up.noteQueryMeta(101, 0, dnsmessage.TypeTXT, "secret.corp.test.", true) ||
+			!up.noteQueryMeta(102, 0, dnsmessage.TypeTXT, "secret.corp.test.", true) {
+			t.Fatal("failed to note pending queries")
+		}
+		us := &upstreams{
+			srcNetwork:  net.Network_TCP,
+			hasPolicies: true,
+			open:        map[upstreamKey]*upstream{key: up},
+			bySlot:      map[routing.DNSOwnerSlot]upstreamKey{upstreamSlotOf(key.ctx): key},
+			replies: func(b *buf.Buffer) error {
+				id := binary.BigEndian.Uint16(b.Bytes()[:2])
+				b.Release()
+				record(id)
+				return nil
+			},
+			failReply: func(q pendingQuery) { record(q.id) },
+			ended:     func(error) {},
+		}
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			us.read(key, up, reader)
+		}()
+
+		<-reader.entered
+		// Concurrent write failure closes up and claims both 101 and 102 for SERVFAIL.
+		pending := us.failDrop(up)
+		for _, pq := range pending {
+			record(pq.id)
+		}
+		// Now release reader with the already-read response for 101; completeQuery must drop it.
+		close(reader.release)
+		<-readDone
+
+		mu.Lock()
+		defer mu.Unlock()
+		if counts[101] != 1 || counts[102] != 1 {
+			t.Fatalf("default overlapping failure reply counts = %v, want map[101:1 102:1]", counts)
+		}
+	})
+
+	t.Run("scoped-upstream-failClose-beats-reader", func(t *testing.T) {
+		var mu sync.Mutex
+		counts := map[uint16]int{}
+		record := func(id uint16) {
+			mu.Lock()
+			counts[id]++
+			mu.Unlock()
+		}
+
+		conn := &outboundConn{connReady: make(chan struct{}, 1)}
+		conn.connReady <- struct{}{}
+		u := &scopedUpstream{
+			conn: conn,
+			send: make(chan scopedQuery, 4),
+		}
+		b1 := buf.New()
+		b2 := buf.New()
+		if !u.enqueue(scopedQuery{msg: b1, domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 101, protected: true}) ||
+			!u.enqueue(scopedQuery{msg: b2, domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 102, protected: true}) {
+			t.Fatal("failed to enqueue scoped queries")
+		}
+		// Drain the send channel as sendLoop does.
+		(<-u.send).msg.Release()
+		(<-u.send).msg.Release()
+
+		// Simulate sendLoop write failure calling failClose before pump calls completeQuery(101).
+		pending := u.failClose()
+		for _, pq := range pending {
+			record(pq.id)
+		}
+		if _, deliver := u.completeQuery(101); deliver {
+			t.Fatal("scoped completeQuery(101) returned deliver=true after failClose already claimed 101")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if counts[101] != 1 || counts[102] != 1 {
+			t.Fatalf("scoped overlapping failure reply counts = %v, want map[101:1 102:1]", counts)
+		}
+	})
+
+	t.Run("reader-completes-before-failClose-no-dup", func(t *testing.T) {
+		u := &upstream{conn: &outboundConn{connReady: make(chan struct{}, 1)}}
+		u.noteQueryMeta(101, 0, dnsmessage.TypeTXT, "secret.corp.test.", true)
+		u.noteQueryMeta(102, 0, dnsmessage.TypeTXT, "secret.corp.test.", true)
+		if _, deliver := u.completeQuery(101); !deliver {
+			t.Fatal("expected deliver=true before failClose")
+		}
+		pending := u.failClose()
+		if len(pending) != 1 || pending[0].id != 102 {
+			t.Fatalf("failClose pending = %+v, want only id 102", pending)
+		}
+
+		su := &scopedUpstream{conn: &outboundConn{connReady: make(chan struct{}, 1)}, send: make(chan scopedQuery, 4)}
+		su.enqueue(scopedQuery{msg: buf.New(), domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 101, protected: true})
+		su.enqueue(scopedQuery{msg: buf.New(), domain: "secret.corp.test.", qType: dnsmessage.TypeTXT, id: 102, protected: true})
+		(<-su.send).msg.Release()
+		(<-su.send).msg.Release()
+		if _, deliver := su.completeQuery(101); !deliver {
+			t.Fatal("expected scoped deliver=true before failClose")
+		}
+		sPending := su.failClose()
+		if len(sPending) != 1 || sPending[0].id != 102 {
+			t.Fatalf("scoped failClose pending = %+v, want only id 102", sPending)
+		}
+	})
 }

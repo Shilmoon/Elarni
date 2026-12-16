@@ -1785,19 +1785,21 @@ fn compile_owned_config_internal(
         let primary_is_http = config["outbounds"][0]["protocol"].as_str() == Some("http");
         let dns_snapshot = config["dns"].clone();
         let direct_tags = BTreeSet::from(["elarni-direct".to_owned()]);
+        let no_direct_balancers = BTreeSet::new();
         if let Some(rules_arr) = config["routing"]["rules"].as_array_mut() {
             ensure_protected_dns_pin_rules(
                 &dns_snapshot,
                 rules_arr,
                 &[],
                 &direct_tags,
+                &no_direct_balancers,
                 "elarni-dns-client",
                 primary_is_http,
                 |rule| {
                     rule["outboundTag"] = json!("elarni-proxy");
                 },
                 "elarni-block",
-            );
+            )?;
         }
         let mut registry =
             crate::outbound_registry::OutboundRegistry::from_compiled_config_with_options(
@@ -4278,13 +4280,81 @@ pub(crate) fn enforce_policy_compile_budget(
     Ok(())
 }
 
-/// Parses a validated `https://` DoH DNS resolver (Plan §2.5 F6).
-pub(crate) fn valid_doh_dns_server(address: &str) -> Option<url::Url> {
-    if address.is_empty() || address.trim() != address || address.chars().any(char::is_control) {
+fn parse_strict_decimal_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+fn has_valid_percent_escapes(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Strictly validates a scheme-with-authority DNS URL (`https://`, `h2c://`, `quic://`) so Rust
+/// validation agrees with Go's RFC 3986 `net/url.Parse` used by Xray (`app/dns/nameserver.go`):
+/// requires an explicit `scheme://` authority with non-empty host, decimal-only non-zero port,
+/// no userinfo/fragment/backslashes, and valid `%HH` percent-escapes across the original string.
+fn parse_strict_url_dns_server(address: &str, expected_scheme: &str) -> Option<url::Url> {
+    if address.is_empty()
+        || address.trim() != address
+        || address.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let prefix = address.get(..expected_scheme.len())?;
+    if !prefix.eq_ignore_ascii_case(expected_scheme) {
+        return None;
+    }
+    let after_scheme = address.get(expected_scheme.len()..)?.strip_prefix("://")?;
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    if authority.is_empty()
+        || authority.chars().any(|c| {
+            matches!(
+                c,
+                '\\' | '@' | '%' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`'
+            )
+        })
+    {
+        return None;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_host, tail) = after_open.split_once(']')?;
+        ipv6_host.parse::<std::net::Ipv6Addr>().ok()?;
+        if !tail.is_empty() {
+            let port_str = tail.strip_prefix(':')?;
+            parse_strict_decimal_port(port_str)?;
+        }
+    } else if let Some((raw_host, port_str)) = authority.split_once(':') {
+        if raw_host.is_empty() || port_str.contains(':') {
+            return None;
+        }
+        parse_strict_decimal_port(port_str)?;
+    }
+    if !has_valid_percent_escapes(address) {
         return None;
     }
     let url = url::Url::parse(address).ok()?;
-    if url.scheme() != "https"
+    if url.scheme() != expected_scheme
         || url.host_str().is_none_or(str::is_empty)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -4296,29 +4366,21 @@ pub(crate) fn valid_doh_dns_server(address: &str) -> Option<url::Url> {
     Some(url)
 }
 
+/// Parses a validated `https://` DoH DNS resolver (Plan §2.5 F6).
+pub(crate) fn valid_doh_dns_server(address: &str) -> Option<url::Url> {
+    parse_strict_url_dns_server(address, "https")
+}
+
 fn valid_h2c_dns_server(address: &str) -> Option<url::Url> {
-    if address.is_empty() || address.trim() != address || address.chars().any(char::is_control) {
-        return None;
-    }
-    let url = url::Url::parse(address).ok()?;
-    if url.scheme() != "h2c"
-        || url.host_str().is_none_or(str::is_empty)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.port() == Some(0)
-    {
-        return None;
-    }
-    Some(url)
+    parse_strict_url_dns_server(address, "h2c")
 }
 
 fn valid_ip_port_scheme_dns_server(address: &str, prefix: &str) -> Option<(IpAddr, u16)> {
     let rest = address.strip_prefix(prefix)?;
     if rest.is_empty()
-        || rest
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
+        || rest.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@' | '\\')
+        })
     {
         return None;
     }
@@ -4329,11 +4391,7 @@ fn valid_ip_port_scheme_dns_server(address: &str, prefix: &str) -> Option<(IpAdd
             53
         } else {
             let port_str = tail.strip_prefix(':')?;
-            let port = port_str.parse::<u16>().ok()?;
-            if port == 0 {
-                return None;
-            }
-            port
+            parse_strict_decimal_port(port_str)?
         };
         return Some((IpAddr::V6(ip), port));
     }
@@ -4342,10 +4400,7 @@ fn valid_ip_port_scheme_dns_server(address: &str, prefix: &str) -> Option<(IpAdd
     }
     let (host, port_str) = rest.rsplit_once(':')?;
     let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
-    let port = port_str.parse::<u16>().ok()?;
-    if port == 0 {
-        return None;
-    }
+    let port = parse_strict_decimal_port(port_str)?;
     Some((IpAddr::V4(ip), port))
 }
 
@@ -4354,18 +4409,7 @@ fn valid_udp_dns_server(address: &str) -> Option<(IpAddr, u16)> {
 }
 
 fn valid_quic_dns_server(address: &str) -> Option<(String, u16)> {
-    if address.is_empty() || address.trim() != address || address.chars().any(char::is_control) {
-        return None;
-    }
-    let url = url::Url::parse(address).ok()?;
-    if url.scheme() != "quic"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.port() == Some(0)
-    {
-        return None;
-    }
+    let url = parse_strict_url_dns_server(address, "quic")?;
     let host = url.host_str()?.trim_matches(['[', ']']);
     if host.is_empty() {
         return None;
@@ -4687,12 +4731,53 @@ pub(crate) fn routes_need_preliminary_dns(
         })
 }
 
+fn json_field_ci<'a>(value: &'a Value, canonical_lower: &str) -> Option<&'a Value> {
+    let obj = value.as_object()?;
+    if let Some(exact) = obj.get(canonical_lower) {
+        return Some(exact);
+    }
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(canonical_lower))
+        .map(|(_, v)| v)
+}
+
+fn xray_string_list_items(val: Option<&Value>) -> Option<Vec<&str>> {
+    match val {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.is_empty()).then(|| vec![s.as_str()]),
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                None
+            } else {
+                Some(items.iter().filter_map(Value::as_str).collect())
+            }
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
 fn xray_network_covers(network: Option<&Value>, req_net: &str) -> bool {
-    let Some(raw) = network.and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-        return true;
-    };
-    raw.split(',')
-        .any(|part| part.trim().eq_ignore_ascii_case(req_net))
+    match network {
+        None | Some(Value::Null) => true,
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() {
+                return true;
+            }
+            raw.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(req_net))
+        }
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return true;
+            }
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .flat_map(|item| item.split(','))
+                .any(|part| part.trim().eq_ignore_ascii_case(req_net))
+        }
+        _ => false,
+    }
 }
 
 fn xray_port_covers(port_val: Option<&Value>, req_port: u16) -> bool {
@@ -4724,31 +4809,33 @@ fn rule_has_extra_matchers(rule: &Value) -> bool {
     const EXTRA: &[&str] = &[
         "protocol",
         "source",
-        "sourceIP",
-        "sourcePort",
+        "sourceip",
+        "sourceport",
         "user",
         "attrs",
         "process",
-        "localIP",
-        "localPort",
-        "vlessRoute",
+        "localip",
+        "localport",
+        "vlessroute",
     ];
     rule.as_object().is_some_and(|obj| {
-        EXTRA.iter().any(|key| {
-            obj.get(*key).is_some_and(|v| match v {
-                Value::Null => false,
-                Value::String(s) => !s.is_empty(),
-                Value::Array(a) => !a.is_empty(),
-                Value::Object(m) => !m.is_empty(),
-                _ => true,
-            })
+        obj.iter().any(|(key, v)| {
+            EXTRA.iter().any(|extra| key.eq_ignore_ascii_case(extra))
+                && match v {
+                    Value::Null => false,
+                    Value::String(s) => !s.is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    Value::Object(m) => !m.is_empty(),
+                    _ => true,
+                }
         })
     })
 }
 
 fn rule_inbound_matches(rule: &Value, dns_tag: &str) -> bool {
-    match rule.get("inboundTag") {
+    match json_field_ci(rule, "inboundtag") {
         None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty() || s == dns_tag,
         Some(Value::Array(tags)) if tags.is_empty() => true,
         Some(Value::Array(tags)) => tags.iter().any(|t| t.as_str() == Some(dns_tag)),
         _ => false,
@@ -4756,15 +4843,12 @@ fn rule_inbound_matches(rule: &Value, dns_tag: &str) -> bool {
 }
 
 fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
-    let ips = rule
-        .get("ip")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())?;
+    let ips = xray_string_list_items(json_field_ci(rule, "ip"))?;
     let Some(target_ip) = req_ip else {
         return Some(false);
     };
     let parsed_target = target_ip.parse::<IpAddr>().ok();
-    let matched = ips.iter().filter_map(Value::as_str).any(|entry| {
+    let matched = ips.into_iter().any(|entry| {
         if entry == target_ip {
             return true;
         }
@@ -4783,15 +4867,12 @@ fn rule_ip_covers_exact(rule: &Value, req_ip: Option<&str>) -> Option<bool> {
 }
 
 fn rule_domain_covers_exact(rule: &Value, req_domain: Option<&str>) -> Option<bool> {
-    let domains = rule
-        .get("domain")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())?;
+    let domains = xray_string_list_items(json_field_ci(rule, "domain"))?;
     let Some(target_dom) = req_domain else {
         return Some(false);
     };
     let target_lower = target_dom.to_ascii_lowercase();
-    let matched = domains.iter().filter_map(Value::as_str).any(|entry| {
+    let matched = domains.into_iter().any(|entry| {
         if let Some(full) = entry.strip_prefix("full:") {
             full.eq_ignore_ascii_case(&target_lower)
         } else if let Some(suffix) = entry.strip_prefix("domain:") {
@@ -4808,9 +4889,11 @@ fn rule_domain_covers_exact(rule: &Value, req_domain: Option<&str>) -> Option<bo
 }
 
 fn rule_explicitly_pins_dns_inbound(rule: &Value, dns_tag: &str) -> bool {
-    rule.get("inboundTag")
-        .and_then(Value::as_array)
-        .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(dns_tag)))
+    match json_field_ci(rule, "inboundtag") {
+        Some(Value::String(s)) => s == dns_tag,
+        Some(Value::Array(tags)) => tags.iter().any(|t| t.as_str() == Some(dns_tag)),
+        _ => false,
+    }
 }
 
 struct DnsPinTarget<'a> {
@@ -4825,6 +4908,7 @@ fn dns_transport_covered_protected(
     rules: &[Value],
     downstream_rules: &[Value],
     direct_outbound_tags: &BTreeSet<String>,
+    direct_balancer_tags: &BTreeSet<String>,
     dns_tag: &str,
     target: &DnsPinTarget<'_>,
 ) -> bool {
@@ -4832,13 +4916,20 @@ fn dns_transport_covered_protected(
         if !rule_inbound_matches(rule, dns_tag) {
             continue;
         }
-        if !xray_network_covers(rule.get("network"), target.network)
-            || !xray_port_covers(rule.get("port"), target.port)
+        if !xray_network_covers(json_field_ci(rule, "network"), target.network)
+            || !xray_port_covers(json_field_ci(rule, "port"), target.port)
         {
             continue;
         }
-        let target_tag = rule.get("outboundTag").and_then(Value::as_str);
-        let is_direct = target_tag.is_some_and(|tag| direct_outbound_tags.contains(tag));
+        let target_tag = json_field_ci(rule, "outboundtag")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let balancer_tag = json_field_ci(rule, "balancertag")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let is_direct = target_tag.is_some_and(|tag| direct_outbound_tags.contains(tag))
+            || (target_tag.is_none()
+                && balancer_tag.is_some_and(|bal| direct_balancer_tags.contains(bal)));
         if is_direct {
             // If a Direct rule without restrictive matchers can match this lookup before any
             // protected pin covers it, the lookup is NOT safely covered.
@@ -4846,24 +4937,22 @@ fn dns_transport_covered_protected(
                 let ip_may_match = match rule_ip_covers_exact(rule, target.ip) {
                     None => true,
                     Some(true) => true,
-                    Some(false) => rule.get("ip").and_then(Value::as_array).is_some_and(|ips| {
-                        ips.iter().filter_map(Value::as_str).any(|e| {
-                            e.starts_with("geoip:") || e.starts_with("ext:") || e.contains('/')
+                    Some(false) => {
+                        xray_string_list_items(json_field_ci(rule, "ip")).is_some_and(|ips| {
+                            ips.into_iter().any(|e| {
+                                e.starts_with("geoip:") || e.starts_with("ext:") || e.contains('/')
+                            })
                         })
-                    }),
+                    }
                 };
                 let dom_may_match = match rule_domain_covers_exact(rule, target.domain) {
                     None => true,
                     Some(true) => true,
-                    Some(false) => {
-                        rule.get("domain")
-                            .and_then(Value::as_array)
-                            .is_some_and(|doms| {
-                                doms.iter()
-                                    .filter_map(Value::as_str)
-                                    .any(|e| !e.starts_with("full:") && !e.starts_with("domain:"))
-                            })
-                    }
+                    Some(false) => xray_string_list_items(json_field_ci(rule, "domain"))
+                        .is_some_and(|doms| {
+                            doms.into_iter()
+                                .any(|e| !e.starts_with("full:") && !e.starts_with("domain:"))
+                        }),
                 };
                 if ip_may_match && dom_may_match {
                     return false;
@@ -4882,56 +4971,57 @@ fn dns_transport_covered_protected(
         if let Some(want_block) = target.expect_block_tag {
             return target_tag == Some(want_block);
         }
-        if target_tag.is_some()
-            || rule
-                .get("balancerTag")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        {
+        if target_tag.is_some() || balancer_tag.is_some() {
             return true;
         }
     }
     false
 }
 
-/// Ensures **every** non-`skipFallback`, non-`fakedns` resolver in `dns["servers"]` has explicit
-/// `inboundTag: [dns_tag]` pin rule(s) covering its actual network/port/target transports so
-/// `fallback_action: Direct`, secondary resolver fallbacks, or partial provider DNS rules ahead
-/// of `MATCH,DIRECT` cannot divert protected or preliminary lookups (Plan §2.5 F6, PR 21).
+/// Ensures **every** reachable remote resolver in `dns["servers"]` (including per-server custom
+/// `tag`s and domain-matched `skipFallback: true` resolvers, which Xray queries before fallback
+/// filtering) has explicit `inboundTag: [effective_server_tag]` pin rule(s) covering its actual
+/// network/port/target transports so `fallback_action: Direct`, secondary resolver fallbacks, or
+/// partial provider DNS rules ahead of `MATCH,DIRECT` cannot divert protected or preliminary
+/// lookups (Plan §2.5 F6, PR 21). Rejects configurations where coverage cannot be established.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_protected_dns_pin_rules<F>(
     dns: &Value,
     rules: &mut Vec<Value>,
     downstream_rules: &[Value],
     direct_outbound_tags: &BTreeSet<String>,
+    direct_balancer_tags: &BTreeSet<String>,
     dns_tag: &str,
     primary_is_http: bool,
     apply_target: F,
     block_tag: &str,
-) where
+) -> Result<(), CompileError>
+where
     F: Fn(&mut Value),
 {
-    let Some(servers) = dns.get("servers").and_then(Value::as_array) else {
-        return;
+    let Some(servers) = json_field_ci(dns, "servers").and_then(Value::as_array) else {
+        return Ok(());
     };
     let mut pins = Vec::new();
-    let make_rule = |network: &str, port: u16, ip: Option<&str>, domain: Option<&str>| {
-        let mut rule = json!({
-            "type": "field",
-            "network": network,
-            "port": port,
-            "inboundTag": [dns_tag],
-        });
-        if let Some(ip) = ip {
-            rule["ip"] = json!([ip]);
-        }
-        if let Some(domain) = domain {
-            rule["domain"] = json!([format!("full:{domain}")]);
-        }
-        rule
-    };
+    let make_rule =
+        |server_tag: &str, network: &str, port: u16, ip: Option<&str>, domain: Option<&str>| {
+            let mut rule = json!({
+                "type": "field",
+                "network": network,
+                "port": port,
+                "inboundTag": [server_tag],
+            });
+            if let Some(ip) = ip {
+                rule["ip"] = json!([ip]);
+            }
+            if let Some(domain) = domain {
+                rule["domain"] = json!([format!("full:{domain}")]);
+            }
+            rule
+        };
 
     let need_pin = |current_pins: &[Value],
+                    server_tag: &str,
                     req_net: &str,
                     req_port: u16,
                     req_ip: Option<&str>,
@@ -4948,125 +5038,196 @@ pub(crate) fn ensure_protected_dns_pin_rules<F>(
             rules,
             downstream_rules,
             direct_outbound_tags,
-            dns_tag,
+            direct_balancer_tags,
+            server_tag,
             &target,
         ) || dns_transport_covered_protected(
             current_pins,
             &[],
             direct_outbound_tags,
-            dns_tag,
+            direct_balancer_tags,
+            server_tag,
             &target,
         ))
     };
 
-    let mut push_transport =
-        |want_tcp: bool, want_udp: bool, port: u16, ip: Option<&str>, domain: Option<&str>| {
-            let tcp_needed = want_tcp && need_pin(&pins, "tcp", port, ip, domain, false);
-            let udp_needed =
-                want_udp && !primary_is_http && need_pin(&pins, "udp", port, ip, domain, false);
-            let udp_block_needed =
-                want_udp && primary_is_http && need_pin(&pins, "udp", port, ip, domain, true);
-            if tcp_needed && udp_needed {
-                let mut rule = make_rule("tcp,udp", port, ip, domain);
+    let mut push_transport = |server_tag: &str,
+                              want_tcp: bool,
+                              want_udp: bool,
+                              port: u16,
+                              ip: Option<&str>,
+                              domain: Option<&str>| {
+        let tcp_needed = want_tcp && need_pin(&pins, server_tag, "tcp", port, ip, domain, false);
+        let udp_needed = want_udp
+            && !primary_is_http
+            && need_pin(&pins, server_tag, "udp", port, ip, domain, false);
+        let udp_block_needed = want_udp
+            && primary_is_http
+            && need_pin(&pins, server_tag, "udp", port, ip, domain, true);
+        if tcp_needed && udp_needed {
+            let mut rule = make_rule(server_tag, "tcp,udp", port, ip, domain);
+            apply_target(&mut rule);
+            pins.push(rule);
+        } else {
+            if tcp_needed {
+                let mut rule = make_rule(server_tag, "tcp", port, ip, domain);
                 apply_target(&mut rule);
                 pins.push(rule);
-            } else {
-                if tcp_needed {
-                    let mut rule = make_rule("tcp", port, ip, domain);
-                    apply_target(&mut rule);
-                    pins.push(rule);
-                }
-                if udp_needed {
-                    let mut rule = make_rule("udp", port, ip, domain);
-                    apply_target(&mut rule);
-                    pins.push(rule);
-                }
             }
-            if udp_block_needed {
-                let mut block = make_rule("udp", port, ip, domain);
-                block["outboundTag"] = json!(block_tag);
-                pins.push(block);
+            if udp_needed {
+                let mut rule = make_rule(server_tag, "udp", port, ip, domain);
+                apply_target(&mut rule);
+                pins.push(rule);
             }
+        }
+        if udp_block_needed {
+            let mut block = make_rule(server_tag, "udp", port, ip, domain);
+            block["outboundTag"] = json!(block_tag);
+            pins.push(block);
+        }
+    };
+
+    let dns_hosts_ips_for = |host: &str| -> Vec<&str> {
+        let mut out = Vec::new();
+        let Some(hosts_obj) = json_field_ci(dns, "hosts").and_then(Value::as_object) else {
+            return out;
         };
+        for (k, v) in hosts_obj {
+            let key_host = k.strip_prefix("full:").unwrap_or(k);
+            if !key_host.eq_ignore_ascii_case(host) {
+                continue;
+            }
+            match v {
+                Value::String(ip) if ip.parse::<IpAddr>().is_ok() => out.push(ip.as_str()),
+                Value::Array(items) => {
+                    for ip in items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|ip| ip.parse::<IpAddr>().is_ok())
+                    {
+                        out.push(ip);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    };
 
     for server in servers {
-        if server.get("skipFallback").and_then(Value::as_bool) == Some(true) {
+        let skip_fallback = json_field_ci(server, "skipfallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_domains = json_field_ci(server, "domains")
+            .and_then(|v| match v {
+                Value::Array(a) => Some(!a.is_empty()),
+                Value::String(s) => Some(!s.is_empty()),
+                _ => None,
+            })
+            .unwrap_or(false);
+        // Xray queries domain-matched servers BEFORE skipFallback filtering; only a server
+        // with skipFallback: true AND no domains is unreachable.
+        if skip_fallback && !has_domains {
             continue;
         }
         let Some(addr) = server
             .as_str()
-            .or_else(|| server.get("address").and_then(Value::as_str))
+            .or_else(|| json_field_ci(server, "address").and_then(Value::as_str))
         else {
-            continue;
+            return Err(CompileError::InvalidDns);
         };
-        if addr.eq_ignore_ascii_case("localhost")
-            || crate::profile::uses_fake_dns(&json!({"servers": [addr]}))
-        {
+        if crate::profile::uses_fake_dns(&json!({"servers": [addr]})) {
             continue;
         }
-        let explicit_port = server
-            .get("port")
+        if addr.eq_ignore_ascii_case("localhost") {
+            return Err(CompileError::InvalidDns);
+        }
+        let server_tag = json_field_ci(server, "tag")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .unwrap_or(dns_tag);
+        let explicit_port = json_field_ci(server, "port")
             .and_then(Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .filter(|p| *p != 0);
 
         if let Some((ip, tcp_port)) = valid_tcp_dns_server(addr) {
             let ip_s = ip.to_string();
-            push_transport(true, primary_is_http, tcp_port, Some(&ip_s), None);
+            push_transport(
+                server_tag,
+                true,
+                primary_is_http,
+                tcp_port,
+                Some(&ip_s),
+                None,
+            );
+            if let Some(ep) = explicit_port
+                && ep != tcp_port
+            {
+                push_transport(server_tag, true, primary_is_http, ep, Some(&ip_s), None);
+            }
         } else if addr.parse::<IpAddr>().is_ok() {
             let port = explicit_port.unwrap_or(53);
-            push_transport(!primary_is_http, true, port, Some(addr), None);
+            push_transport(server_tag, !primary_is_http, true, port, Some(addr), None);
         } else if let Some((ip, udp_port)) = valid_udp_dns_server(addr) {
             let ip_s = ip.to_string();
-            push_transport(!primary_is_http, true, udp_port, Some(&ip_s), None);
+            push_transport(
+                server_tag,
+                !primary_is_http,
+                true,
+                udp_port,
+                Some(&ip_s),
+                None,
+            );
+            if let Some(ep) = explicit_port
+                && ep != udp_port
+            {
+                push_transport(server_tag, !primary_is_http, true, ep, Some(&ip_s), None);
+            }
         } else if let Some(url) = valid_doh_dns_server(addr).or_else(|| valid_h2c_dns_server(addr))
         {
             let scheme = url.scheme();
-            if let Some(raw_host) = url.host_str() {
-                let host = raw_host.trim_matches(['[', ']']);
-                let port =
-                    url.port_or_known_default()
-                        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-                if host.parse::<IpAddr>().is_ok() {
-                    push_transport(true, false, port, Some(host), None);
-                    // IP-literal DoH also serves port-53 non-A/AAAA forwarding when selected.
-                    push_transport(true, true, 53, Some(host), None);
-                } else {
-                    push_transport(true, false, port, None, Some(host));
-                    if let Some(host_ips) =
-                        dns.get("hosts")
-                            .and_then(|h| h.get(host))
-                            .and_then(|v| match v {
-                                Value::String(ip) if ip.parse::<IpAddr>().is_ok() => {
-                                    Some(vec![ip.as_str()])
-                                }
-                                Value::Array(items) => {
-                                    let ips: Vec<&str> = items
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .filter(|ip| ip.parse::<IpAddr>().is_ok())
-                                        .collect();
-                                    (!ips.is_empty()).then_some(ips)
-                                }
-                                _ => None,
-                            })
-                    {
-                        for ip in host_ips {
-                            push_transport(true, false, port, Some(ip), None);
-                        }
-                    }
+            let Some(raw_host) = url.host_str() else {
+                return Err(CompileError::InvalidDns);
+            };
+            let host = raw_host.trim_matches(['[', ']']);
+            let port =
+                url.port_or_known_default()
+                    .unwrap_or(if scheme == "https" { 443 } else { 80 });
+            if host.parse::<IpAddr>().is_ok() {
+                push_transport(server_tag, true, false, port, Some(host), None);
+                // IP-literal DoH also serves port-53 non-A/AAAA forwarding when selected.
+                push_transport(server_tag, true, true, 53, Some(host), None);
+            } else {
+                push_transport(server_tag, true, false, port, None, Some(host));
+                for ip in dns_hosts_ips_for(host) {
+                    push_transport(server_tag, true, false, port, Some(ip), None);
                 }
             }
         } else if let Some((host, quic_port)) = valid_quic_dns_server(addr) {
             if host.parse::<IpAddr>().is_ok() {
-                push_transport(!primary_is_http, true, quic_port, Some(&host), None);
+                push_transport(
+                    server_tag,
+                    !primary_is_http,
+                    true,
+                    quic_port,
+                    Some(&host),
+                    None,
+                );
             } else {
-                push_transport(false, true, quic_port, None, Some(&host));
+                push_transport(server_tag, false, true, quic_port, None, Some(&host));
+                for ip in dns_hosts_ips_for(&host) {
+                    push_transport(server_tag, false, true, quic_port, Some(ip), None);
+                }
             }
+        } else {
+            return Err(CompileError::PolicyDnsConflict(
+                "DNS resolver cannot be pinned to a protected route",
+            ));
         }
     }
     if pins.is_empty() {
-        return;
+        return Ok(());
     }
     let insert_at = rules
         .iter()
@@ -5077,6 +5238,7 @@ pub(crate) fn ensure_protected_dns_pin_rules<F>(
         })
         .unwrap_or(rules.len());
     rules.splice(insert_at..insert_at, pins);
+    Ok(())
 }
 
 pub(crate) fn has_mixed_policy_preferred_ip(
@@ -5118,19 +5280,33 @@ fn outbound_has_explicit_ip_strategy(outbound: &Value) -> bool {
 
 /// Ensures dual-stack policy configs with FakeDNS carry both IPv4 (`198.18.0.0/15`) and IPv6
 /// (`fc00::/18`) mappings in their single shared `fakeDns` pool (Plan §2.5 F6, PR 21).
-fn ensure_dual_stack_fakedns(config: &mut Value) {
+pub(crate) fn ensure_dual_stack_fakedns(config: &mut Value) {
     if config["dns"]["queryStrategy"].as_str() == Some("UseIPv4") {
         return;
     }
-    let Some(pools) = config.get_mut("fakeDns").and_then(Value::as_array_mut) else {
+    let Some(raw) = config.get_mut("fakeDns") else {
         return;
     };
+    if raw.is_object() {
+        let single = raw.take();
+        *raw = Value::Array(vec![single]);
+    }
+    let Some(pools) = raw.as_array_mut() else {
+        return;
+    };
+    let has_v4 = pools.iter().any(|entry| {
+        json_field_ci(entry, "ippool")
+            .and_then(Value::as_str)
+            .is_some_and(|pool| !pool.contains(':'))
+    });
     let has_v6 = pools.iter().any(|entry| {
-        entry
-            .get("ipPool")
+        json_field_ci(entry, "ippool")
             .and_then(Value::as_str)
             .is_some_and(|pool| pool.contains(':'))
     });
+    if !has_v4 {
+        pools.push(json!({"ipPool": "198.18.0.0/15", "poolSize": 65535}));
+    }
     if !has_v6 {
         pools.push(json!({"ipPool": "fc00::/18", "poolSize": 65535}));
     }

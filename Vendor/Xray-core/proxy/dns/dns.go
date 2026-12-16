@@ -420,29 +420,25 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			}
 			var respID uint16
 			hasID := b.Len() >= 2
+			limit := 512
 			if hasID {
 				respID = binary.BigEndian.Uint16(b.Bytes()[:2])
+				var deliver bool
+				limit, deliver = u.completeQuery(respID)
+				if !deliver {
+					// Concurrent failClose already claimed this protected query ID to emit SERVFAIL.
+					b.Release()
+					continue
+				}
 			}
 			timer.Update()
-			if truncateForUDP {
-				limit := 512
-				if hasID {
-					limit = u.takeLimit(respID)
+			if truncateForUDP && int(b.Len()) > limit {
+				truncated, ok := truncateUDPResponse(b.Bytes())
+				b.Release()
+				if !ok {
+					continue
 				}
-				if int(b.Len()) > limit {
-					truncated, ok := truncateUDPResponse(b.Bytes())
-					b.Release()
-					if !ok {
-						if hasID {
-							u.doneQuery(respID)
-						}
-						continue
-					}
-					b = truncated
-				}
-			}
-			if hasID {
-				u.doneQuery(respID)
+				b = truncated
 			}
 			if err := writer.WriteMessage(b); err != nil {
 				return
@@ -561,7 +557,28 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			limit = udpAnswerLimit(ednsSize)
 		}
 		failClosed := dnsKey.PinEgress() || hasPolicies
-		up.noteQueryMeta(id, limit, qType, domain, failClosed)
+		if !up.noteQueryMeta(id, limit, qType, domain, failClosed) {
+			up, err = sent.of(now, dnsKey, set, dialContext)
+			if err != nil {
+				b.Release()
+				if failClosed || go_errors.Is(err, dns.ErrContextLimitExceeded) || go_errors.Is(err, dns.ErrStaleContext) {
+					return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+				}
+				return err
+			}
+			if srcNetwork != net.Network_TCP && up.key.dest.Network == net.Network_TCP {
+				limit = udpAnswerLimit(ednsSize)
+			} else {
+				limit = 0
+			}
+			if !up.noteQueryMeta(id, limit, qType, domain, failClosed) {
+				b.Release()
+				if failClosed {
+					return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
+				}
+				return errors.New("outbound connection closed")
+			}
+		}
 		if err := up.writer.WriteMessage(b); err != nil {
 			if failClosed {
 				pending := sent.failDrop(up)
@@ -1042,6 +1059,7 @@ type scopedUpstream struct {
 	send        chan scopedQuery
 	limits      map[uint16]int
 	pending     map[uint16]pendingQuery
+	failedIDs   map[uint16]struct{}
 }
 
 func (u *scopedUpstream) prunePendingLocked(now time.Time) {
@@ -1053,15 +1071,32 @@ func (u *scopedUpstream) prunePendingLocked(now time.Time) {
 	}
 }
 
-func (u *scopedUpstream) doneQuery(id uint16) {
+// completeQuery atomically claims response delivery for id, removing it from pending and
+// returning its UDP EDNS0 limit (default 512). It returns deliver=false if failClose already
+// claimed id to synthesize a SERVFAIL, ensuring mutually exclusive single-reply ownership.
+func (u *scopedUpstream) completeQuery(id uint16) (int, bool) {
 	u.mu.Lock()
+	limit := 512
+	if l, ok := u.limits[id]; ok {
+		limit = l
+		delete(u.limits, id)
+	}
 	delete(u.pending, id)
+	_, alreadyFailed := u.failedIDs[id]
+	if alreadyFailed {
+		delete(u.failedIDs, id)
+	}
 	u.prunePendingLocked(scopedNow())
 	shouldClose := u.retired && !u.closed && len(u.pending) == 0 && len(u.send) == 0
 	u.mu.Unlock()
 	if shouldClose {
 		u.close()
 	}
+	return limit, !alreadyFailed
+}
+
+func (u *scopedUpstream) doneQuery(id uint16) {
+	_, _ = u.completeQuery(id)
 }
 
 func (u *scopedUpstream) idle() bool {
@@ -1172,6 +1207,10 @@ func (u *scopedUpstream) closeInternal(collectProtected bool) []pendingQuery {
 		for _, q := range u.pending {
 			if q.protected && q.domain != "" {
 				pending = append(pending, q)
+				if u.failedIDs == nil {
+					u.failedIDs = make(map[uint16]struct{}, len(u.pending))
+				}
+				u.failedIDs[q.id] = struct{}{}
 			}
 		}
 	}

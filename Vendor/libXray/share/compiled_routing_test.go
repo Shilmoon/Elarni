@@ -1,6 +1,7 @@
 package share
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	dnsapp "github.com/xtls/xray-core/app/dns"
+	appRouter "github.com/xtls/xray-core/app/router"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
@@ -445,4 +447,153 @@ func TestCompiledTunClosesPrivateDNSProbeAtOnce(t *testing.T) {
 func isTimeout(err error) bool {
 	timeout, ok := err.(net.Error)
 	return ok && timeout.Timeout()
+}
+
+// PR 21 (Round 2 Finding 6): Exercises ACTUAL Rust-compiled output (inherited IPv4-only fakedns +
+// queryStrategy UseIP + 2-member select policy group) through a real Xray core instance and live
+// policy group selection switch, verifying the compiled dual-stack v4/v6 FakeDNS pool stays shared.
+func TestCompiledPolicyInheritedDualStackFakeDNSSwitch(t *testing.T) {
+	var all map[string]map[string]any
+	if err := json.Unmarshal(compiledRoutingJSON, &all); err != nil {
+		t.Fatal(err)
+	}
+	bundle := all["policy-fakedns-inherited-dual-stack"]
+	if bundle == nil {
+		t.Fatal("missing policy-fakedns-inherited-dual-stack fixture")
+	}
+	cfg := bundle["config"].(map[string]any)
+	cfg["inbounds"] = []any{}
+	manifestRaw, err := json.Marshal(bundle["manifest"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Revision uint64 `json:"revision"`
+		BlockTag string `json:"blockTag"`
+		Groups   []struct {
+			BalancerTag string `json:"balancer"`
+			Members     []struct {
+				Tag string `json:"tag"`
+			} `json:"members"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Groups) != 1 || len(manifest.Groups[0].Members) != 2 {
+		t.Fatalf("unexpected compiled policy manifest: %+v", manifest)
+	}
+	group := manifest.Groups[0]
+	memberA := group.Members[0].Tag
+	memberB := group.Members[1].Tag
+
+	instance, stop := startTrafficCore(t, cfg)
+	defer stop()
+
+	r := instance.GetFeature(routing.RouterType()).(*appRouter.Router)
+	if _, err := r.InstallPolicyGroups(appRouter.PolicyConfig{
+		Revision: manifest.Revision,
+		BlockTag: manifest.BlockTag,
+		Groups: []appRouter.PolicyGroupConfig{{
+			Balancer: group.BalancerTag,
+			Member:   memberA,
+			Members:  []string{memberA, memberB},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dnsClient := instance.GetFeature(dns.ClientType()).(dns.ContextClient)
+	fakeEngine := instance.GetFeature((*dns.FakeDNSEngine)(nil)).(dns.FakeDNSEngine)
+
+	pickAndLookup := func(wantMember string) (net.IP, net.IP, uint64) {
+		t.Helper()
+		snap := r.Snapshot()
+		route, err := r.PickRoute(&routingsession.Context{
+			Inbound:  &session.Inbound{Tag: "elarni-tun"},
+			Outbound: &session.Outbound{Target: xnet.TCPDestination(xnet.DomainAddress("app.policy.test"), 443)},
+			Content:  &session.Content{},
+			Pinned:   snap,
+		})
+		if err != nil || route.GetOutboundTag() != wantMember {
+			t.Fatalf("PickRoute(%s) = (%v, %v), want %s", wantMember, route, err, wantMember)
+		}
+		gen, ok := snap.GroupGeneration(group.BalancerTag)
+		if !ok {
+			t.Fatalf("missing generation for %s", group.BalancerTag)
+		}
+		ctx := routing.ContextWithPinned(context.Background(), snap)
+		ctx = routing.ContextWithDNSContext(ctx, routing.DNSContextKey{
+			Owner:           routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: group.BalancerTag},
+			Member:          wantMember,
+			OwnerGeneration: gen,
+		})
+		ips4, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", dns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
+		if err != nil || len(ips4) != 1 || ips4[0].To4() == nil {
+			t.Fatalf("compiled FakeDNS v4 lookup under %s = (%v, %v)", wantMember, ips4, err)
+		}
+		ips6, _, err := dnsClient.LookupIPContext(ctx, "app.policy.test", dns.IPOption{IPv4Enable: false, IPv6Enable: true, FakeEnable: true})
+		if err != nil || len(ips6) != 1 || ips6[0].To4() != nil {
+			t.Fatalf("compiled FakeDNS v6 lookup under %s = (%v, %v)", wantMember, ips6, err)
+		}
+		return ips4[0], ips6[0], gen
+	}
+
+	v4A, v6A, genA := pickAndLookup(memberA)
+	if _, err := r.SelectPolicyGroup(group.BalancerTag, memberB); err != nil {
+		t.Fatal(err)
+	}
+	v4B, v6B, genB := pickAndLookup(memberB)
+	if genB <= genA {
+		t.Fatalf("group generation did not advance: %d -> %d", genA, genB)
+	}
+	if !v4A.Equal(v4B) || !v6A.Equal(v6B) {
+		t.Fatalf("compiled dual-stack FakeDNS pool diverged across switch: v4 %v->%v, v6 %v->%v", v4A, v4B, v6A, v6B)
+	}
+	if fakeEngine.GetDomainFromFakeDNS(xnet.IPAddress(v4A)) != "app.policy.test" ||
+		fakeEngine.GetDomainFromFakeDNS(xnet.IPAddress(v6A)) != "app.policy.test" {
+		t.Fatalf("compiled reverse FakeDNS failed for v4=%v v6=%v", v4A, v6A)
+	}
+}
+
+// PR 21 (Round 2 Finding 1): Exercises ACTUAL Rust-compiled inherited-provider configs through
+// Xray's real Router.PickRoute for per-server custom DNS tag, domain-matched skipFallback:true
+// resolver, and array-valued network:["tcp"] provider rule ahead of MATCH,DIRECT.
+func TestCompiledPolicyInheritedDNSPinVariants(t *testing.T) {
+	var all map[string]map[string]any
+	if err := json.Unmarshal(compiledRoutingJSON, &all); err != nil {
+		t.Fatal(err)
+	}
+	variants := all["policy-dns-pin-variants"]
+	if variants == nil {
+		t.Fatal("missing policy-dns-pin-variants fixture")
+	}
+	cases := []struct {
+		name       string
+		inboundTag string
+		resolverIP string
+	}{
+		{"custom-tag", "dns-sec", "192.0.2.54"},
+		{"skip-fallback-domain", "dns-main", "192.0.2.55"},
+		{"network-array-tcp", "dns-main", "192.0.2.53"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := variants[tc.name].(map[string]any)
+			cfg["inbounds"] = []any{}
+			instance, stop := startTrafficCore(t, cfg)
+			defer stop()
+			r := instance.GetFeature(routing.RouterType()).(routing.Router)
+			route, err := r.PickRoute(&routingsession.Context{
+				Inbound:  &session.Inbound{Tag: tc.inboundTag},
+				Outbound: &session.Outbound{Target: xnet.UDPDestination(xnet.ParseAddress(tc.resolverIP), 53)},
+				Content:  &session.Content{},
+			})
+			if err != nil {
+				t.Fatalf("PickRoute(%s -> %s:53/udp): %v", tc.inboundTag, tc.resolverIP, err)
+			}
+			if got := route.GetOutboundTag(); got != "proxy" {
+				t.Fatalf("%s: UDP/53 resolver route = %q, want %q (must never escape to direct)", tc.name, got, "proxy")
+			}
+		})
+	}
 }

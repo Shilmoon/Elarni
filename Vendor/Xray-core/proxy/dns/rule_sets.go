@@ -419,6 +419,7 @@ type upstream struct {
 
 	mu          sync.Mutex
 	pending     map[uint16]pendingQuery
+	failedIDs   map[uint16]struct{}
 	limits      map[uint16]int
 	retired     bool
 	closed      bool
@@ -443,11 +444,11 @@ func (u *upstream) noteQueryLimit(id uint16, limit int) {
 	u.noteQueryMeta(id, limit, 0, "", false)
 }
 
-func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, domain string, protected bool) {
+func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, domain string, protected bool) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.closed {
-		return
+		return false
 	}
 	now := scopedNow()
 	u.prunePendingLocked(now)
@@ -476,6 +477,7 @@ func (u *upstream) noteQueryMeta(id uint16, limit int, qType dnsmessage.Type, do
 		}
 		u.limits[id] = limit
 	}
+	return true
 }
 
 func (u *upstream) takeLimit(id uint16) int {
@@ -489,16 +491,32 @@ func (u *upstream) takeLimit(id uint16) int {
 	return 512
 }
 
-func (u *upstream) doneQuery(id uint16) {
+// completeQuery atomically claims response delivery for id, removing it from pending and
+// returning its UDP EDNS0 limit (default 512). It returns deliver=false if failClose already
+// claimed id to synthesize a SERVFAIL, ensuring mutually exclusive single-reply ownership.
+func (u *upstream) completeQuery(id uint16) (int, bool) {
 	u.mu.Lock()
+	limit := 512
+	if l, ok := u.limits[id]; ok {
+		limit = l
+		delete(u.limits, id)
+	}
 	delete(u.pending, id)
-	delete(u.limits, id)
+	_, alreadyFailed := u.failedIDs[id]
+	if alreadyFailed {
+		delete(u.failedIDs, id)
+	}
 	u.prunePendingLocked(scopedNow())
 	shouldClose := u.retired && !u.closed && len(u.pending) == 0
 	u.mu.Unlock()
 	if shouldClose {
 		u.close()
 	}
+	return limit, !alreadyFailed
+}
+
+func (u *upstream) doneQuery(id uint16) {
+	_, _ = u.completeQuery(id)
 }
 
 func (u *upstream) retire(grace time.Duration) {
@@ -542,6 +560,10 @@ func (u *upstream) closeInternal(collectProtected bool) []pendingQuery {
 		for _, q := range u.pending {
 			if q.protected && q.domain != "" {
 				pending = append(pending, q)
+				if u.failedIDs == nil {
+					u.failedIDs = make(map[uint16]struct{}, len(u.pending))
+				}
+				u.failedIDs[q.id] = struct{}{}
 			}
 		}
 	}
@@ -807,28 +829,24 @@ func (u *upstreams) read(key upstreamKey, up *upstream, reader dns_proto.Message
 		if readErr == nil {
 			var respID uint16
 			hasID := b.Len() >= 2
+			limit := 512
 			if hasID {
 				respID = binary.BigEndian.Uint16(b.Bytes()[:2])
-			}
-			if truncateForUDP {
-				limit := 512
-				if hasID {
-					limit = up.takeLimit(respID)
-				}
-				if int(b.Len()) > limit {
-					truncated, ok := truncateUDPResponse(b.Bytes())
+				var deliver bool
+				limit, deliver = up.completeQuery(respID)
+				if !deliver {
+					// Concurrent failClose already claimed this protected query ID to emit SERVFAIL.
 					b.Release()
-					if !ok {
-						if hasID {
-							up.doneQuery(respID)
-						}
-						continue
-					}
-					b = truncated
+					continue
 				}
 			}
-			if hasID {
-				up.doneQuery(respID)
+			if truncateForUDP && int(b.Len()) > limit {
+				truncated, ok := truncateUDPResponse(b.Bytes())
+				b.Release()
+				if !ok {
+					continue
+				}
+				b = truncated
 			}
 			writeErr = u.replies(b)
 		}

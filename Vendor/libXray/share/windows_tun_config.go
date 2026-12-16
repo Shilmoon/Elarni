@@ -151,8 +151,40 @@ func WindowsTunnelConfig(raw []byte, adapter string, policies ...*WindowsRoutePo
 		}
 		protocol, _ := protocolVal.(string)
 		obTag, _ := tagVal.(string)
-		if !protocols[protocol] || obTag == "elarni-windows-dns" || obTag == "elarni-windows-dns-forward" {
+		if !protocols[protocol] || isReservedWindowsDNSTag(obTag) {
 			return nil, invalid
+		}
+		if psVal, _, hasPS, psDup := foldedField(outbound, "proxysettings"); psDup {
+			return nil, invalid
+		} else if hasPS && psVal != nil {
+			if psMap, ok := psVal.(map[string]any); ok {
+				if ptVal, _, hasPT, ptDup := foldedField(psMap, "tag"); ptDup {
+					return nil, invalid
+				} else if hasPT && ptVal != nil {
+					if pt, ok := ptVal.(string); !ok || isReservedWindowsDNSTag(pt) {
+						return nil, invalid
+					}
+				}
+			}
+		}
+		if ssVal, _, hasSS, ssDup := foldedField(outbound, "streamsettings"); ssDup {
+			return nil, invalid
+		} else if hasSS && ssVal != nil {
+			if ssMap, ok := ssVal.(map[string]any); ok {
+				if soVal, _, hasSO, soDup := foldedField(ssMap, "sockopt"); soDup {
+					return nil, invalid
+				} else if hasSO && soVal != nil {
+					if soMap, ok := soVal.(map[string]any); ok {
+						if dpVal, _, hasDP, dpDup := foldedField(soMap, "dialerproxy"); dpDup {
+							return nil, invalid
+						} else if hasDP && dpVal != nil {
+							if dp, ok := dpVal.(string); !ok || isReservedWindowsDNSTag(dp) {
+								return nil, invalid
+							}
+						}
+					}
+				}
+			}
 		}
 		if hasPolicy && obTag == policyBlockTag && protocol == "blackhole" {
 			policyBlockFound = true
@@ -529,9 +561,24 @@ func validateWindowsPolicyMarker(marker any) (string, bool) {
 	return blockTag, true
 }
 
-// validateWindowsPolicyRouting verifies using jsonKey-consistent lookup that managed policy
-// balancers stay fail-closed on `["elarni-exact:<blockTag>"]` and that caller rules never
-// target elevated DNS tags directly (including under alternate field casing).
+func isReservedWindowsDNSTag(tag string) bool {
+	return tag == "elarni-windows-dns" || tag == "elarni-windows-dns-forward"
+}
+
+// selectorTargetsReservedWindowsDNS mirrors Xray's outbound.Manager.Select matching so no caller
+// balancer (ordinary or managed) can resolve to the elevated Windows DNS helpers via exact or
+// prefix selector matching.
+func selectorTargetsReservedWindowsDNS(selector string) bool {
+	if exact, isExact := strings.CutPrefix(selector, exactSelectorPrefix); isExact {
+		return isReservedWindowsDNSTag(exact)
+	}
+	return strings.HasPrefix("elarni-windows-dns", selector) ||
+		strings.HasPrefix("elarni-windows-dns-forward", selector)
+}
+
+// validateWindowsPolicyRouting verifies using jsonKey-consistent lookup that caller rules and
+// balancers (ordinary and managed) never target elevated DNS helpers directly or via selectors/
+// fallbacks, and that managed policy balancers stay fail-closed on `["elarni-exact:<blockTag>"]`.
 func validateWindowsPolicyRouting(routing map[string]any, hasPolicy bool, policyBlockTag string) bool {
 	seenRouting := make(map[string]bool, len(routing))
 	for k := range routing {
@@ -570,15 +617,12 @@ func validateWindowsPolicyRouting(routing map[string]any, hasPolicy bool, policy
 						continue
 					}
 					tag, ok := rv.(string)
-					if !ok || tag == "elarni-windows-dns" || tag == "elarni-windows-dns-forward" {
+					if !ok || isReservedWindowsDNSTag(tag) {
 						return false
 					}
 				}
 			}
 		}
-	}
-	if !hasPolicy {
-		return true
 	}
 	rawBalancers, _, exists, dup := foldedField(routing, "balancers")
 	if dup {
@@ -629,7 +673,35 @@ func validateWindowsPolicyRouting(routing map[string]any, hasPolicy bool, policy
 				selectorVal, hasSelector = bv, true
 			}
 		}
-		if !hasTag || !isReservedPolicyTag(tag) {
+		// Reject reserved Windows DNS destinations across ALL balancers (ordinary and managed),
+		// covering both Xray StringList selector forms (string or []string) and fallbackTag.
+		if hasTag && isReservedWindowsDNSTag(tag) {
+			return false
+		}
+		if hasFallback && fallbackVal != nil {
+			fb, ok := fallbackVal.(string)
+			if !ok || isReservedWindowsDNSTag(fb) {
+				return false
+			}
+		}
+		if hasSelector && selectorVal != nil {
+			switch sel := selectorVal.(type) {
+			case string:
+				if selectorTargetsReservedWindowsDNS(sel) {
+					return false
+				}
+			case []any:
+				for _, entry := range sel {
+					s, ok := entry.(string)
+					if !ok || selectorTargetsReservedWindowsDNS(s) {
+						return false
+					}
+				}
+			default:
+				return false
+			}
+		}
+		if !hasPolicy || !hasTag || !isReservedPolicyTag(tag) {
 			continue
 		}
 		if hasFallback && fallbackVal != nil && fallbackVal != "" {

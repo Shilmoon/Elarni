@@ -239,6 +239,8 @@ fn compiled_fixtures() -> Value {
         "profile": serde_json::from_slice::<Value>(&profile.config).unwrap(),
         "automatic-ip": serde_json::from_slice::<Value>(&automatic_ip).unwrap(),
         "per-app": serde_json::from_slice::<Value>(&per_app.config).unwrap(),
+        "policy-fakedns-inherited-dual-stack": policy_fakedns_inherited_dual_stack_fixture(),
+        "policy-dns-pin-variants": policy_dns_pin_variants_fixture(),
     });
     for (index, config) in per_app_changes.into_iter().enumerate() {
         fixtures[format!("per-app-change-{index}")] = config;
@@ -377,6 +379,172 @@ fn rule_sets_fixture() -> Value {
         "names": names,
         "addresses": ["198.51.100.20", "203.0.113.10", "192.0.2.99", "192.0.2.53", "192.0.2.63",
             "10.0.0.5", "127.0.0.1"],
+    })
+}
+
+fn policy_fakedns_inherited_dual_stack_fixture() -> Value {
+    use crate::model::{
+        DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, PolicyGroupRuntime,
+        PolicyRoutingRuntime, PolicyServerTarget, ProfileDnsMode, ROUTE_MODEL_V2_VERSION,
+        RouteDomainStrategy, RouteModelV2,
+    };
+    use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
+    use crate::profile::compile_profile_v2;
+
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    let provider = json!({
+        "outbounds": [
+            vless("proxy", "primary.fixture.test", "00000000-0000-4000-8000-000000000001"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "dns": {"servers": ["fakedns", "192.0.2.53"], "queryStrategy": "UseIP"},
+        "fakedns": [{"ipPool": "198.18.0.0/15", "poolSize": 256}]
+    });
+    let routes_v2 = RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules: vec![EffectiveRuleV2 {
+            id: "group-rule".into(),
+            target: EffectiveTarget::Group { slot: 0 },
+            domains: vec!["full:app.policy.test".into()],
+            ips: vec![],
+            origin: EffectiveRouteOrigin::Custom { index: 0 },
+        }],
+        dns_servers: vec!["192.0.2.53".into()],
+        static_hosts: BTreeMap::new(),
+        fallback_action: None,
+        domain_strategy: Some(RouteDomainStrategy::AsIs),
+        fake_dns: false,
+        dns_policy: None,
+    };
+    let runtime = RuntimeOptions {
+        profile_dns_mode: ProfileDnsMode::Inherit,
+        policy_routing: Some(PolicyRoutingRuntime {
+            version: ROUTING_POLICY_VERSION,
+            revision: Some(1),
+            budget_class: DeviceClass::Desktop,
+            servers: vec![
+                PolicyServerTarget {
+                    slot: 0,
+                    server: vless(
+                        "member-a",
+                        "member-a.fixture.test",
+                        "00000000-0000-4000-8000-000000000010",
+                    ),
+                    preferred_ip: None,
+                    dns_hosts: BTreeMap::new(),
+                },
+                PolicyServerTarget {
+                    slot: 1,
+                    server: vless(
+                        "member-b",
+                        "member-b.fixture.test",
+                        "00000000-0000-4000-8000-000000000011",
+                    ),
+                    preferred_ip: None,
+                    dns_hosts: BTreeMap::new(),
+                },
+            ],
+            groups: vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![0, 1],
+                selected: Some(0),
+            }],
+        }),
+        ..RuntimeOptions::default()
+    };
+    let compiled = compile_profile_v2(
+        provider,
+        &routes_v2,
+        10890,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime,
+        None,
+    )
+    .unwrap();
+    json!({
+        "config": serde_json::from_slice::<Value>(&compiled.config).unwrap(),
+        "manifest": serde_json::to_value(compiled.policy_manifest.unwrap()).unwrap(),
+    })
+}
+
+fn policy_dns_pin_variants_fixture() -> Value {
+    use crate::model::{ProfileDnsMode, ROUTE_MODEL_V2_VERSION, RouteDomainStrategy, RouteModelV2};
+    use crate::profile::compile_profile_v2;
+
+    let vless = json!({
+        "tag": "proxy",
+        "protocol": "vless",
+        "settings": {"address": "primary.fixture.test", "port": 443,
+            "id": "00000000-0000-4000-8000-000000000001", "encryption": "none"},
+        "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": "primary.fixture.test"}}
+    });
+    let routes_v2 = RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules: vec![],
+        dns_servers: vec!["192.0.2.53".into()],
+        static_hosts: BTreeMap::new(),
+        fallback_action: None,
+        domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+        fake_dns: false,
+        dns_policy: None,
+    };
+    let runtime = RuntimeOptions {
+        profile_dns_mode: ProfileDnsMode::Inherit,
+        ..RuntimeOptions::default()
+    };
+    let compile_case = |provider: Value| -> Value {
+        let compiled = compile_profile_v2(
+            provider,
+            &routes_v2,
+            10890,
+            PacketBackend::XrayTun,
+            1500,
+            &runtime,
+            None,
+        )
+        .unwrap();
+        serde_json::from_slice(&compiled.config).unwrap()
+    };
+    json!({
+        "custom-tag": compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53", {"address": "192.0.2.54", "tag": "dns-sec"}]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-main"], "network": "tcp,udp", "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
+        "skip-fallback-domain": compile_case(json!({
+            "outbounds": [vless.clone(), {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53", {"address": "192.0.2.55", "domains": ["domain:scoped.example"], "skipFallback": true}]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]
+            }
+        })),
+        "network-array-tcp": compile_case(json!({
+            "outbounds": [vless, {"tag": "direct", "protocol": "freedom", "settings": {}}],
+            "dns": {"tag": "dns-main", "servers": ["192.0.2.53"]},
+            "routing": {
+                "domainStrategy": "IPIfNonMatch",
+                "rules": [
+                    {"type": "field", "inboundTag": ["dns-main"], "network": ["tcp"], "port": 53, "outboundTag": "proxy"},
+                    {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        })),
     })
 }
 

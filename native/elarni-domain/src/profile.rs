@@ -2173,6 +2173,7 @@ fn compile_tunnel_internal(
         if let Some(ref target) = dns_proxy {
             let effective_dns_tag = owned["dns"]["tag"]
                 .as_str()
+                .filter(|s| !s.is_empty())
                 .unwrap_or("elarni-dns-client")
                 .to_owned();
             let mut direct_tags: BTreeSet<String> = BTreeSet::from([format!("{prefix}direct")]);
@@ -2183,17 +2184,39 @@ fn compile_tunnel_internal(
                     direct_tags.insert(tag.to_owned());
                 }
             }
+            let mut direct_balancers: BTreeSet<String> = BTreeSet::new();
+            if let Some(bals) = routing_object.get("balancers").and_then(Value::as_array) {
+                for bal in bals {
+                    let Some(bal_tag) = bal["tag"].as_str().filter(|t| !t.is_empty()) else {
+                        continue;
+                    };
+                    let fb_direct = bal["fallbackTag"]
+                        .as_str()
+                        .is_some_and(|fb| direct_tags.contains(fb));
+                    let sel_direct = bal["selector"].as_array().is_some_and(|sels| {
+                        sels.iter().filter_map(Value::as_str).any(|sel| {
+                            direct_tags
+                                .iter()
+                                .any(|direct_tag| selector_matches(direct_tag, sel))
+                        })
+                    });
+                    if fb_direct || sel_direct {
+                        direct_balancers.insert(bal_tag.to_owned());
+                    }
+                }
+            }
             let block_tag_for_dns = format!("{prefix}block");
             crate::compiler::ensure_protected_dns_pin_rules(
                 &owned["dns"],
                 &mut rules,
                 &provider_rules,
                 &direct_tags,
+                &direct_balancers,
                 &effective_dns_tag,
                 dns_proxy_is_http,
                 |rule| target.apply_to_rule(rule),
                 &block_tag_for_dns,
-            );
+            )?;
         }
         for helper in &helper_outbounds {
             if let Some(tag) = helper["tag"].as_str() {
@@ -2566,6 +2589,11 @@ fn compile_tunnel_internal(
         }
     }
     validate_and_rewrite_observatory(&mut owned, &tags)?;
+    if routes_v2.is_some() {
+        // Re-enforce dual-stack FakeDNS pools AFTER inherited provider `fakedns`/`fakeDns`
+        // sections have been copied so an inherited IPv4-only pool cannot overwrite dual-stack.
+        crate::compiler::ensure_dual_stack_fakedns(&mut owned);
+    }
     if uses_fake_dns(&owned["dns"]) {
         for inbound in owned["inbounds"].as_array_mut().unwrap() {
             inbound["sniffing"] = fake_dns_sniffing();
