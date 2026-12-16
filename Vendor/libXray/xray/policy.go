@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -16,8 +17,10 @@ import (
 	"unicode"
 
 	"github.com/xtls/libxray/share"
+	"github.com/xtls/xray-core/app/dispatcher"
 	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
+	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
@@ -49,6 +52,7 @@ const (
 	maxPolicySessionIDBytes     = 128
 	maxPolicySelectPayloadBytes = 16 * 1024
 	maxPolicyReplayEntries      = 256
+	maxPolicyRevisionHistory    = 64
 )
 
 var (
@@ -205,9 +209,54 @@ type PolicyOwner struct {
 	Member int    `json:"member"`
 }
 
+type policyGroupMemberKey struct {
+	group int
+	tag   string
+}
+
+type policyRuleSlotEntry struct {
+	slot  int
+	group int
+}
+
+// policyRevisionMap is an immutable index for one installed PolicyManifest revision in a session,
+// mapping internal tags captured at dispatch time back to that revision's session-local slots.
+type policyRevisionMap struct {
+	revision         uint64
+	blockTag         string
+	groupByBalancer  map[string]int
+	memberByGroupTag map[policyGroupMemberKey]int
+	ruleByTag        map[string]policyRuleSlotEntry
+}
+
+func buildPolicyRevisionMap(manifest PolicyManifest) *policyRevisionMap {
+	groupByBalancer := make(map[string]int, len(manifest.Groups))
+	memberByGroupTag := make(map[policyGroupMemberKey]int)
+	for _, g := range manifest.Groups {
+		groupByBalancer[g.Balancer] = g.Slot
+		for _, m := range g.Members {
+			memberByGroupTag[policyGroupMemberKey{group: g.Slot, tag: m.Tag}] = m.Slot
+		}
+	}
+	ruleByTag := make(map[string]policyRuleSlotEntry, len(manifest.Rules))
+	for _, r := range manifest.Rules {
+		for _, tag := range r.Tags {
+			ruleByTag[tag] = policyRuleSlotEntry{slot: r.Slot, group: r.Group}
+		}
+	}
+	return &policyRevisionMap{
+		revision:         manifest.Revision,
+		blockTag:         manifest.BlockTag,
+		groupByBalancer:  groupByBalancer,
+		memberByGroupTag: memberByGroupTag,
+		ruleByTag:        ruleByTag,
+	}
+}
+
 // PolicySession holds the installed policy manifest state for one running core session.
-// All manifest/index fields are immutable after creation; replay and manualChoices are exclusively
-// accessed while holding coreServerMu and are released automatically when StopXray clears corePolicy.
+// All manifest/index and revision-history fields are immutable after creation (copy-on-write on
+// compatible reloads); replay and manualChoices are exclusively accessed while holding coreServerMu
+// and are released automatically when StopXray clears corePolicy.
 type PolicySession struct {
 	sessionID        string
 	manifest         PolicyManifest
@@ -215,6 +264,8 @@ type PolicySession struct {
 	memberTags       map[string]struct{}
 	ruleSlotByTag    map[string]int
 	ownersByTag      map[string][]PolicyOwner
+	revisions        map[uint64]*policyRevisionMap
+	revisionOrder    []uint64
 	replay           *policyReplayCache
 	manualChoices    map[string]string
 }
@@ -418,6 +469,97 @@ func (s *PolicySession) OwnsOutbound(tag string) bool {
 	return ok
 }
 
+// GroupHasMemberTag reports whether memberTag is a declared member of the managed policy group
+// balancer in the currently installed manifest revision.
+func (s *PolicySession) GroupHasMemberTag(balancer, memberTag string) bool {
+	if s == nil || balancer == "" || memberTag == "" {
+		return false
+	}
+	slot, ok := s.groupsByBalancer[balancer]
+	if !ok {
+		return false
+	}
+	for _, m := range s.manifest.Groups[slot].Members {
+		if m.Tag == memberTag {
+			return true
+		}
+	}
+	return false
+}
+
+// revisionMap returns the immutable slot map for an installed revision of this session, or nil.
+func (s *PolicySession) revisionMap(revision uint64) (*policyRevisionMap, bool) {
+	if s == nil || s.revisions == nil {
+		return nil, false
+	}
+	m, ok := s.revisions[revision]
+	return m, ok && m != nil
+}
+
+// inheritRevisionHistory copies prev's bounded revision history and appends s's own revision map
+// copy-on-write so historical ReadConnections rows resolve against their exact dispatch revision.
+func (s *PolicySession) inheritRevisionHistory(prev *PolicySession) {
+	if s == nil {
+		return
+	}
+	current := buildPolicyRevisionMap(s.manifest)
+	if prev == nil || len(prev.revisions) == 0 {
+		s.revisions = map[uint64]*policyRevisionMap{current.revision: current}
+		s.revisionOrder = []uint64{current.revision}
+		return
+	}
+	revs := maps.Clone(prev.revisions)
+	order := slices.Clone(prev.revisionOrder)
+	if _, existed := revs[current.revision]; !existed {
+		if len(order) >= maxPolicyRevisionHistory {
+			oldest := order[0]
+			delete(revs, oldest)
+			order = append(order[1:], current.revision)
+		} else {
+			order = append(order, current.revision)
+		}
+	}
+	revs[current.revision] = current
+	s.revisions = revs
+	s.revisionOrder = order
+}
+
+// resolveConnectionSlots populates session-local policy slots on entry strictly from the immutable
+// manifest revision map pinned at dispatch time (never from today's live active selection).
+func (s *PolicySession) resolveConnectionSlots(entry *dispatcher.RecentConnection) {
+	if s == nil || entry == nil || entry.PolicyGroup == "" {
+		return
+	}
+	revMap, ok := s.revisionMap(entry.PolicyRevision)
+	if !ok {
+		return
+	}
+	groupSlot, ok := revMap.groupByBalancer[entry.PolicyGroup]
+	if !ok {
+		return
+	}
+	g := groupSlot
+	entry.PolicyGroupSlot = &g
+	if memberSlot, found := revMap.memberByGroupTag[policyGroupMemberKey{group: groupSlot, tag: entry.Outbound}]; found {
+		m := memberSlot
+		entry.PolicyMemberSlot = &m
+	}
+	if entry.PolicyRuleTag != "" {
+		if ruleEntry, found := revMap.ruleByTag[entry.PolicyRuleTag]; found && ruleEntry.group == groupSlot {
+			r := ruleEntry.slot
+			entry.PolicyRuleSlot = &r
+			return
+		}
+	}
+	for i := len(entry.Rules) - 1; i >= 0; i-- {
+		if ruleEntry, found := revMap.ruleByTag[entry.Rules[i]]; found && ruleEntry.group == groupSlot {
+			r := ruleEntry.slot
+			entry.PolicyRuleSlot = &r
+			return
+		}
+	}
+}
+
 func (g PolicyGroup) clone() PolicyGroup {
 	out := g
 	out.Members = slices.Clone(g.Members)
@@ -485,11 +627,14 @@ func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *
 	for _, o := range cloned.Owners {
 		ownersByTag[o.Tag] = append(ownersByTag[o.Tag], o)
 	}
+	revMap := buildPolicyRevisionMap(cloned)
 	return &PolicySession{
 		sessionID: sessionID, manifest: cloned,
 		groupsByBalancer: groupsByBalancer, memberTags: memberTags,
 		ruleSlotByTag: ruleSlotByTag, ownersByTag: ownersByTag,
-		replay: replay, manualChoices: manualChoices,
+		revisions:     map[uint64]*policyRevisionMap{revMap.revision: revMap},
+		revisionOrder: []uint64{revMap.revision},
+		replay:        replay, manualChoices: manualChoices,
 	}
 }
 
@@ -1595,6 +1740,19 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 	}
 	corePolicy.replay.record(req.RequestID, key, snapshot)
 	notify = routerSnap.PolicySequence() != beforeSeq
+	if flightrecorder.Enabled() {
+		flightrecorder.Record(flightrecorder.Event{
+			Name: "policy_select",
+			Code: "ok",
+			Values: map[string]int64{
+				"group":      int64(req.Group),
+				"member":     int64(req.Member),
+				"generation": int64(snapshot.Groups[req.Group].Generation),
+				"revision":   int64(snapshot.Revision),
+				"sequence":   int64(snapshot.PolicySequence),
+			},
+		})
+	}
 	return snapshot, nil
 }
 

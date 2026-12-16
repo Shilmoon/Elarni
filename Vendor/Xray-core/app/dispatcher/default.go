@@ -640,6 +640,7 @@ func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transpor
 	inTag := routingLink.GetInboundTag()
 	isPickRoute := 0
 	ruleTag := ""
+	var pickedRoute routing.Route
 	if forcedOutboundTag := session.GetForcedOutboundTagFromContext(ctx); forcedOutboundTag != "" {
 		ctx = session.SetForcedOutboundTagToContext(ctx, "")
 		if h := d.ohm.GetHandler(forcedOutboundTag); h != nil {
@@ -657,6 +658,7 @@ func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transpor
 			outTag := route.GetOutboundTag()
 			if h := d.ohm.GetHandler(outTag); h != nil {
 				isPickRoute = 2
+				pickedRoute = route
 				ruleTag = route.GetRuleTag()
 				if route.GetRuleTag() == "" {
 					errors.LogInfo(ctx, "taking detour [", outTag, "] for [", destination, "]")
@@ -690,8 +692,13 @@ func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transpor
 	}
 
 	ob.Tag = handler.Tag()
+	// Elarni: capture the pinned decision's immutable logical ownership at dispatch time so
+	// outbound health, open-connection reaping, UDP flow routes, and connection history all
+	// attribute the flow to its logical owner rather than mutable active state.
+	ownership := buildFlowOwnership(ctx, pickedRoute, ruleTag, handler.Tag(), isPickRoute)
+	ctx = routing.ContextWithFlowOwner(ctx, ownership.OwnerKey())
 	if flow := routing_session.FlowRouteFromContext(ctx); flow != nil {
-		noteFlowRoute(flow, routingLink, handler)
+		noteFlowRoute(flow, routingLink, handler, ownership)
 	}
 	if accessMessage := log.AccessMessageFromContext(ctx); accessMessage != nil {
 		if tag := handler.Tag(); tag != "" {
@@ -709,13 +716,72 @@ func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transpor
 	}
 
 	if decision, ok := routingLink.(*routing_session.Context); ok {
-		d.recent.record(uint32(c.IDFromContext(ctx)), decision, destination, handler, ruleTag)
+		isProbe := session.IsProbe(ctx)
+		if !isProbe {
+			d.recent.recordOwned(uint32(c.IDFromContext(ctx)), decision, destination, handler, ruleTag, ownership)
+		}
 		// Elarni: a live per-app change ends the open connections whose route it moves. Only the
-		// router's decisions are kept: a platform's detour does not follow the rules.
-		if d.router != nil && isPickRoute != 1 {
-			d.dispatchTracked(ctx, decision, generation, strings.HasPrefix(ruleTag, perAppRulePrefix), handler, link)
+		// router's user decisions are kept: a platform's detour or probe does not follow the rules.
+		if d.router != nil && isPickRoute != 1 && !isProbe {
+			d.dispatchTracked(ctx, decision, generation, strings.HasPrefix(ruleTag, perAppRulePrefix), ownership, handler, link)
 			return
 		}
 	}
 	handler.Dispatch(ctx, link)
+}
+
+// buildFlowOwnership captures the immutable pinned logical owner of a single routing hop from
+// ctx's pinned snapshot, the matched route, and the resolved outbound handler tag.
+func buildFlowOwnership(ctx context.Context, route routing.Route, ruleTag, selectedTag string, isPickRoute int) routing.FlowOwnership {
+	ownership := routing.FlowOwnership{
+		SelectedTag: selectedTag,
+		RuleTag:     ruleTag,
+	}
+	var recoveryBalancer string
+	if pinned := routing.PolicyPinnedFromContext(ctx); pinned != nil {
+		ownership.RuleSet = pinned.RuleSet()
+		ownership.RecoverySequence = pinned.RecoverySequence()
+		ownership.RouteGeneration = pinned.RouteGeneration()
+		if pinned.HasPolicies() {
+			ownership.HasPolicies = true
+			ownership.ManifestRevision = pinned.ManifestRevision()
+		}
+		recoveryBalancer = pinned.RecoveryBalancer()
+	} else if pinned, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && pinned != nil {
+		ownership.RuleSet = pinned.RuleSet()
+		ownership.RecoverySequence = pinned.Move()
+	}
+
+	if pr, ok := route.(routing.PolicyRoute); ok && pr != nil {
+		ownership.Balancer = pr.BalancerTag()
+		ownership.PolicyGroup = pr.PolicyGroup()
+		ownership.GroupGeneration = pr.GroupGeneration()
+		if rg := pr.RouteGeneration(); rg != 0 {
+			ownership.RouteGeneration = rg
+		}
+	}
+
+	switch {
+	case isPickRoute == 1:
+		if existing, ok := routing.FlowOwnerFromContext(ctx); ok && existing.Role != routing.FlowOwnerUnknown {
+			ownership.Role = existing.Role
+			if ownership.PolicyGroup == "" {
+				ownership.PolicyGroup = existing.PolicyGroup
+			}
+			if ownership.Balancer == "" {
+				ownership.Balancer = existing.Balancer
+			}
+		} else {
+			ownership.Role = routing.FlowOwnerFixed
+		}
+	case ownership.PolicyGroup != "":
+		ownership.Role = routing.FlowOwnerPolicyGroup
+	case strings.HasPrefix(ruleTag, perAppRulePrefix):
+		ownership.Role = routing.FlowOwnerPerApp
+	case ownership.Balancer != "" && (recoveryBalancer == "" || ownership.Balancer == recoveryBalancer):
+		ownership.Role = routing.FlowOwnerRecovery
+	default:
+		ownership.Role = routing.FlowOwnerFixed
+	}
+	return ownership
 }

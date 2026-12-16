@@ -26,6 +26,7 @@ func ReadConnections(epoch int64, after uint64) (ConnectionsResult, error) {
 	if !ok {
 		return ConnectionsResult{}, errors.New("connections_unavailable")
 	}
+	pol := corePolicy
 	current, seq, entries := recent.RecentConnections(after)
 	if current != epoch {
 		current, seq, entries = recent.RecentConnections(0)
@@ -38,6 +39,9 @@ func ReadConnections(epoch int64, after uint64) (ConnectionsResult, error) {
 	apps := map[int]string{}
 	for i := range entries {
 		entry := &entries[i]
+		if pol != nil {
+			pol.resolveConnectionSlots(entry)
+		}
 		if entry.Owner != "found" || entry.PID <= 0 {
 			continue
 		}

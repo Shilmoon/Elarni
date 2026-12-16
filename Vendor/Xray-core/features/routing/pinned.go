@@ -75,10 +75,196 @@ type PolicyRoute interface {
 	RouteGeneration() uint64
 }
 
-type (
-	pinnedKey  struct{}
-	ruleSetKey struct{}
+// FlowOwnerRole identifies the logical owner category of a routed flow's decision.
+type FlowOwnerRole uint8
+
+const (
+	FlowOwnerUnknown FlowOwnerRole = iota
+	FlowOwnerRecovery
+	FlowOwnerPolicyGroup
+	FlowOwnerPerApp
+	FlowOwnerFixed
 )
+
+// String returns a static, tag-free role label for diagnostics and tests.
+func (r FlowOwnerRole) String() string {
+	switch r {
+	case FlowOwnerRecovery:
+		return "recovery"
+	case FlowOwnerPolicyGroup:
+		return "policy_group"
+	case FlowOwnerPerApp:
+		return "per_app"
+	case FlowOwnerFixed:
+		return "fixed"
+	default:
+		return "unknown"
+	}
+}
+
+// FlowOwnerKey is the compact comparable logical owner identity propagated on flow contexts for
+// owner-scoped health accounting and connection reaping.
+type FlowOwnerKey struct {
+	Role        FlowOwnerRole
+	PolicyGroup string
+	Balancer    string
+}
+
+// IsZero reports whether the key carries no logical ownership constraints.
+func (k FlowOwnerKey) IsZero() bool {
+	return k.Role == FlowOwnerUnknown && k.PolicyGroup == "" && k.Balancer == ""
+}
+
+// Matches reports whether actual belongs to the logical owner described by k. An empty k matches
+// any owner. A Recovery filter also matches unowned carriers (FlowOwnerUnknown, e.g. shared Mux
+// carriers on F1-reserved Recovery outbounds) while strictly excluding Per-App, PolicyGroup, Fixed,
+// and other Recovery balancers.
+func (k FlowOwnerKey) Matches(actual FlowOwnerKey) bool {
+	if k.IsZero() {
+		return true
+	}
+	if k.Role == FlowOwnerRecovery && actual.IsZero() {
+		return true
+	}
+	if k.Role != FlowOwnerUnknown && actual.Role != k.Role {
+		return false
+	}
+	if k.PolicyGroup != "" && actual.PolicyGroup != k.PolicyGroup {
+		return false
+	}
+	if k.Balancer != "" && actual.Balancer != k.Balancer {
+		return false
+	}
+	return true
+}
+
+// FlowOwnership captures the immutable pinned logical ownership of a flow decision at dispatch time.
+type FlowOwnership struct {
+	Role             FlowOwnerRole
+	RuleSet          string
+	PolicyGroup      string
+	Balancer         string
+	SelectedTag      string
+	RuleTag          string
+	GroupGeneration  uint64
+	RouteGeneration  uint64
+	ManifestRevision uint64
+	RecoverySequence uint64
+	HasPolicies      bool
+}
+
+// OwnerKey returns the compact owner key for health and reaping attribution.
+func (o FlowOwnership) OwnerKey() FlowOwnerKey {
+	switch o.Role {
+	case FlowOwnerPolicyGroup:
+		return FlowOwnerKey{Role: FlowOwnerPolicyGroup, PolicyGroup: o.PolicyGroup}
+	case FlowOwnerRecovery:
+		return FlowOwnerKey{Role: FlowOwnerRecovery, Balancer: o.Balancer}
+	case FlowOwnerPerApp:
+		return FlowOwnerKey{Role: FlowOwnerPerApp}
+	case FlowOwnerFixed:
+		return FlowOwnerKey{Role: FlowOwnerFixed}
+	default:
+		return FlowOwnerKey{}
+	}
+}
+
+// SameOwner reports whether two decisions belong to the same logical owner (role, managed policy
+// group, and balancer). Two flows that land on the same direct/default outbound across a rule-set
+// move still share the same logical owner, while two distinct policy groups or roles never do.
+func (o FlowOwnership) SameOwner(other FlowOwnership) bool {
+	return o.Role == other.Role &&
+		o.PolicyGroup == other.PolicyGroup &&
+		o.Balancer == other.Balancer
+}
+
+// FlowOwnerFilter selects open connections by their immutable dispatch-time logical ownership.
+// An empty filter matches nothing to prevent accidental global reaping.
+type FlowOwnerFilter struct {
+	Role               FlowOwnerRole
+	RuleSet            string
+	HasRuleSet         bool // when true, requires exact match on RuleSet (including "")
+	PolicyGroup        string
+	Balancer           string
+	SelectedTag        string
+	RuleTag            string
+	ManifestRevision   uint64
+	MaxGroupGeneration uint64
+	MaxRouteGeneration uint64
+}
+
+// IsZero reports whether no filter constraint was specified.
+func (f FlowOwnerFilter) IsZero() bool {
+	return f.Role == FlowOwnerUnknown &&
+		!f.HasRuleSet &&
+		f.RuleSet == "" &&
+		f.PolicyGroup == "" &&
+		f.Balancer == "" &&
+		f.SelectedTag == "" &&
+		f.RuleTag == "" &&
+		f.ManifestRevision == 0 &&
+		f.MaxGroupGeneration == 0 &&
+		f.MaxRouteGeneration == 0
+}
+
+// Matches reports whether owner satisfies all non-zero constraints of f.
+func (f FlowOwnerFilter) Matches(owner FlowOwnership) bool {
+	if f.IsZero() {
+		return false
+	}
+	if f.Role != FlowOwnerUnknown && owner.Role != f.Role {
+		return false
+	}
+	if f.HasRuleSet {
+		if owner.RuleSet != f.RuleSet {
+			return false
+		}
+	} else if f.RuleSet != "" && owner.RuleSet != f.RuleSet {
+		return false
+	}
+	if f.PolicyGroup != "" && owner.PolicyGroup != f.PolicyGroup {
+		return false
+	}
+	if f.Balancer != "" && owner.Balancer != f.Balancer {
+		return false
+	}
+	if f.SelectedTag != "" && owner.SelectedTag != f.SelectedTag {
+		return false
+	}
+	if f.RuleTag != "" && owner.RuleTag != f.RuleTag {
+		return false
+	}
+	if f.ManifestRevision != 0 && owner.ManifestRevision != f.ManifestRevision {
+		return false
+	}
+	if f.MaxGroupGeneration != 0 && (owner.GroupGeneration == 0 || owner.GroupGeneration > f.MaxGroupGeneration) {
+		return false
+	}
+	if f.MaxRouteGeneration != 0 && (owner.RouteGeneration == 0 || owner.RouteGeneration > f.MaxRouteGeneration) {
+		return false
+	}
+	return true
+}
+
+type (
+	pinnedKey    struct{}
+	ruleSetKey   struct{}
+	flowOwnerKey struct{}
+)
+
+// ContextWithFlowOwner attaches the logical flow owner key to ctx for outbound health tracking.
+func ContextWithFlowOwner(ctx context.Context, owner FlowOwnerKey) context.Context {
+	return context.WithValue(ctx, flowOwnerKey{}, owner)
+}
+
+// FlowOwnerFromContext returns the logical flow owner key stored on ctx, if any.
+func FlowOwnerFromContext(ctx context.Context) (FlowOwnerKey, bool) {
+	if ctx == nil {
+		return FlowOwnerKey{}, false
+	}
+	owner, ok := ctx.Value(flowOwnerKey{}).(FlowOwnerKey)
+	return owner, ok && !owner.IsZero()
+}
 
 // ContextWithPinned returns ctx for a flow routed by state, a value of the router's own.
 func ContextWithPinned(ctx context.Context, state any) context.Context {

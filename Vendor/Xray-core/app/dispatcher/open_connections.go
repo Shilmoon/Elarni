@@ -38,8 +38,19 @@ type openConnection struct {
 	final atomic.Pointer[string]
 	// A per-app rule gave it that outbound.
 	perApp bool
-	end    func()
-	ended  bool // under DefaultDispatcher.rerouting
+	// Immutable dispatch-time logical ownership of the first decision and, after loopback
+	// re-entry, of the terminal decision (atomic pointer so readers see one coherent struct).
+	owner      routing.FlowOwnership
+	finalOwner atomic.Pointer[routing.FlowOwnership]
+	end        func()
+	ended      bool // under DefaultDispatcher.rerouting
+}
+
+func (c *openConnection) effectiveOwnership() routing.FlowOwnership {
+	if final := c.finalOwner.Load(); final != nil {
+		return *final
+	}
+	return c.owner
 }
 
 // openConnections holds the open connections that the router routed. Dispatch takes its lock for
@@ -61,11 +72,13 @@ type routeMatcher interface {
 
 // dispatchTracked hands a connection that the router routed to its outbound, and keeps it until
 // its link ends. generation is d.generation as it was before the router was asked; perApp says a
-// per-app rule took the decision.
-func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation uint64, perApp bool, handler outbound.Handler, link *transport.Link) {
+// per-app rule took the decision; ownership is the immutable dispatch-time logical owner.
+func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation uint64, perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
 	if kept, _ := ctx.Value(openKey{}).(*openConnection); kept != nil {
 		tag := handler.Tag()
 		kept.final.Store(&tag)
+		finalOwner := ownership
+		kept.finalOwner.Store(&finalOwner)
 		handler.Dispatch(ctx, link)
 		return
 	}
@@ -77,7 +90,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	// may keep that parent far longer than the connection, and its values hold the core.
 	ctx, cancel := context.WithCancel(ctx)
 	reader, writer := link.Reader, link.Writer
-	open := &openConnection{link: firstDecision(decision), outbound: handler.Tag(), perApp: perApp, end: func() {
+	open := &openConnection{link: firstDecision(decision), outbound: handler.Tag(), perApp: perApp, owner: ownership, end: func() {
 		cancel()
 		common.Interrupt(reader)
 		common.Interrupt(writer)
@@ -202,9 +215,7 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 }
 
 // CloseConnectionsThrough ends each open connection that goes through the outbound, also when it
-// reached it through a loopback outbound, and returns how many it ended (Elarni: failover in the
-// core calls it for a server that went silent, so the apps that wait for it connect again, through
-// the server that took its place).
+// reached it through a loopback outbound, and returns how many it ended.
 func (d *DefaultDispatcher) CloseConnectionsThrough(tag string) int {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
@@ -222,6 +233,67 @@ func (d *DefaultDispatcher) CloseConnectionsThrough(tag string) int {
 		ended++
 	}
 	return ended
+}
+
+// CloseRecoveryConnections ends open connections owned strictly by global Recovery (never policy
+// group, Per-App, Direct, or fixed-outbound flows) that went through memberTag (and balancer when
+// non-empty), including after loopback re-entry (Elarni F1 owner isolation).
+func (d *DefaultDispatcher) CloseRecoveryConnections(balancer, memberTag string) int {
+	if memberTag == "" {
+		return 0
+	}
+	return d.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{
+		Role:        routing.FlowOwnerRecovery,
+		Balancer:    balancer,
+		SelectedTag: memberTag,
+	})
+}
+
+// ClosePolicyGroupConnections ends open connections owned strictly by managed policy group
+// balancer, optionally restricted to memberTag and groupGeneration <= maxGroupGen (0 = any
+// generation). Flows owned by other policy groups, Direct, Fixed, Per-App, or global Recovery are
+// never closed, even when two groups share the same physical outbound tag.
+func (d *DefaultDispatcher) ClosePolicyGroupConnections(balancer, memberTag string, maxGroupGen uint64) int {
+	if balancer == "" {
+		return 0
+	}
+	return d.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{
+		Role:               routing.FlowOwnerPolicyGroup,
+		PolicyGroup:        balancer,
+		SelectedTag:        memberTag,
+		MaxGroupGeneration: maxGroupGen,
+	})
+}
+
+// ClosePolicyOwnerConnections ends open connections whose immutable dispatch-time logical
+// ownership matches filter. An empty filter closes nothing.
+func (d *DefaultDispatcher) ClosePolicyOwnerConnections(filter routing.FlowOwnerFilter) int {
+	if filter.IsZero() {
+		return 0
+	}
+	d.rerouting.Lock()
+	defer d.rerouting.Unlock()
+	ended := 0
+	for _, connection := range d.open.list() {
+		if connection.ended || !filter.Matches(connection.effectiveOwnership()) {
+			continue
+		}
+		connection.ended = true
+		connection.end()
+		ended++
+	}
+	return ended
+}
+
+// OpenConnectionsSnapshot returns a snapshot of the effective dispatch-time logical ownership of
+// all currently tracked open connections.
+func (d *DefaultDispatcher) OpenConnectionsSnapshot() []routing.FlowOwnership {
+	connections := d.open.list()
+	out := make([]routing.FlowOwnership, 0, len(connections))
+	for _, connection := range connections {
+		out = append(out, connection.effectiveOwnership())
+	}
+	return out
 }
 
 // endOpenConnections ends every connection that is kept, when the core stops (Close). Its

@@ -171,10 +171,11 @@ var (
 	logIPv4        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	logHost        = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z][a-z0-9-]{0,61}[a-z0-9])\b`)
 	// Names in their own script (IDN), which the pattern above and its ASCII word boundaries do not see.
-	logWideHost = regexp.MustCompile(`(?:[\pL\pN](?:[\pL\pN-]{0,61}[\pL\pN])?\.)+\pL[\pL\pN-]{0,61}[\pL\pN]`)
-	logToken    = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}={0,2}`)
-	logHex      = regexp.MustCompile(`\b[0-9A-Fa-f]{16,}\b`)
-	logUserPath = regexp.MustCompile(`(?i)([\\/](?:users|home)[\\/])[^\\/\s"']+`)
+	logWideHost  = regexp.MustCompile(`(?:[\pL\pN](?:[\pL\pN-]{0,61}[\pL\pN])?\.)+\pL[\pL\pN-]{0,61}[\pL\pN]`)
+	logToken     = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}={0,2}`)
+	logHex       = regexp.MustCompile(`\b[0-9A-Fa-f]{16,}\b`)
+	logPolicyTag = regexp.MustCompile(`(?i)\belarni-(?:policy|rule)-[A-Za-z0-9._-]+`)
+	logUserPath  = regexp.MustCompile(`(?i)([\\/](?:users|home)[\\/])[^\\/\s"']+`)
 	// File names in core errors, not hosts. Real top-level domains such as .so or .app stay redacted.
 	logFileSuffixes = map[string]bool{"dat": true, "json": true, "go": true, "db": true, "txt": true, "yaml": true,
 		"yml": true, "log": true, "exe": true, "dll": true, "dylib": true, "conf": true, "mmdb": true, "srs": true}
@@ -211,6 +212,7 @@ func redactLog(text string) string {
 		return "[host]"
 	})
 	text = logUserPath.ReplaceAllString(text, "$1[user]")
+	text = logPolicyTag.ReplaceAllString(text, "[policy]")
 	text = logToken.ReplaceAllStringFunc(text, func(match string) string {
 		if strings.ContainsAny(match, "0123456789") && strings.ToLower(match) != match && strings.ToUpper(match) != match {
 			return "[key]"

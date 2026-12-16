@@ -459,6 +459,11 @@ func (f *failover) pace(check context.Context) error {
 	}
 }
 
+// owner returns the logical health/reaping owner key for this global Recovery controller.
+func (f *failover) owner() routing.FlowOwnerKey {
+	return proxyman.RecoveryHealthOwner(f.spec.Balancer)
+}
+
 // client fetches through a member, a new connection for each request, for a check that ends
 // with check. heard, when set, is told of any byte that comes back.
 func (f *failover) client(check context.Context, member *failoverMember, heard *atomic.Bool) *http.Client {
@@ -488,6 +493,7 @@ func (f *failover) client(check context.Context, member *failoverMember, heard *
 				dialCancel()
 				return nil, err
 			}
+			dialCtx = routing.ContextWithFlowOwner(dialCtx, f.owner())
 			connection, err := core.Dial(proxyman.ContextWithProbe(dialCtx), f.server, destination)
 			if err != nil {
 				dialCancel()
@@ -641,17 +647,20 @@ func (f *failover) evidence(member *failoverMember, view proxyman.HealthView, no
 // server in use: the connections that have waited long for an answer, all of them on a server
 // whose transfers hang but the ones that still get bytes, and everything on a server that went
 // silent and sent nothing since (doubted). A server that only takes no new connections keeps the
-// ones it has, the idle ones too, and so does one nothing is held against.
+// ones it has, the idle ones too, and so does one nothing is held against. Reaping is scoped
+// strictly to Recovery's own logical owner (F1), never touching policy-group, Per-App, Direct, or
+// fixed-outbound connections.
 func (f *failover) reap(now time.Time) {
+	owner := f.owner()
 	for i, member := range f.members {
 		if i == f.active || member.failedAt.IsZero() {
 			continue
 		}
-		ended := member.health.CloseStalledOlderThan(now, f.timings.stall, member.reason == "stalled")
+		ended := member.health.CloseStalledOlderThanForOwner(owner, now, f.timings.stall, member.reason == "stalled")
 		if !member.ended && !member.doubted.IsZero() && now.Sub(member.doubted) >= f.timings.stall &&
-			!member.health.View(time.Time{}).Heard.After(member.doubted) {
+			!member.health.ViewOwner(owner, time.Time{}).Heard.After(member.doubted) {
 			member.ended = true
-			ended += f.open.CloseConnectionsThrough(member.tag)
+			ended += f.open.CloseRecoveryConnections(f.spec.Balancer, member.tag)
 		}
 		if ended > 0 {
 			log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: fmt.Sprintf(
@@ -870,7 +879,7 @@ func (f *failover) run(ctx context.Context) {
 			continue
 		}
 		f.reap(now)
-		view := member.health.View(member.cleared)
+		view := member.health.ViewOwner(f.owner(), member.cleared)
 		reason, began, alive := f.evidence(member, view, now)
 		// For lookupRetry; it stays through the probe and the round that may follow.
 		f.doubt(reason != "" || f.failures > 0)

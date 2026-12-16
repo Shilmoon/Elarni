@@ -14,6 +14,7 @@ import (
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/flightrecorder"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/routing"
@@ -695,6 +696,7 @@ func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, exp
 		removeOutboundHandler(manager, tag)
 	}
 
+	nextSession.inheritRevisionHistory(corePolicy)
 	nextSession.replay = corePolicy.replay
 	nextSession.manualChoices = corePolicy.manualChoices
 	corePolicy = nextSession
@@ -709,6 +711,17 @@ func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, exp
 	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routes.Snapshot(), manager)
 	if err != nil {
 		return PolicyGroupsSnapshot{}, err
+	}
+	if flightrecorder.Enabled() {
+		flightrecorder.Record(flightrecorder.Event{
+			Name: "policy_reload",
+			Code: "ok",
+			Values: map[string]int64{
+				"revision": int64(snapshot.Revision),
+				"groups":   int64(len(snapshot.Groups)),
+				"sequence": int64(snapshot.PolicySequence),
+			},
+		})
 	}
 	notify = true
 	return snapshot, nil

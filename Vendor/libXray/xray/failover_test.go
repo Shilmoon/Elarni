@@ -1581,3 +1581,262 @@ func TestFailoverReapClosesSilentConnectionsAtSameClockTick(t *testing.T) {
 		t.Fatal("heldAfter connection was unexpectedly closed despite Heard > doubted")
 	}
 }
+
+// sharedOwnedHTTPProxy is one physical loopback HTTP CONNECT server shared by multiple
+// logically distinct F1 outbounds identified via their X-Owner header. Silencing one owner
+// makes only that owner's new and existing flows stop answering while other owners on the
+// exact same listener remain healthy.
+type sharedOwnedHTTPProxy struct {
+	port     int
+	silenced sync.Map // owner -> bool
+	mu       sync.Mutex
+	listener net.Listener
+	open     []net.Conn
+}
+
+func newSharedOwnedHTTPProxy(t *testing.T) *sharedOwnedHTTPProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &sharedOwnedHTTPProxy{port: ln.Addr().(*net.TCPAddr).Port, listener: ln}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.open = append(s.open, conn)
+			s.mu.Unlock()
+			go s.serveConn(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		_ = s.listener.Close()
+		for _, c := range s.open {
+			_ = c.Close()
+		}
+	})
+	return s
+}
+
+func (s *sharedOwnedHTTPProxy) isSilenced(owner string) bool {
+	v, ok := s.silenced.Load(owner)
+	return ok && v.(bool)
+}
+
+func (s *sharedOwnedHTTPProxy) silence(owner string) {
+	s.silenced.Store(owner, true)
+}
+
+func (s *sharedOwnedHTTPProxy) serveConn(conn net.Conn) {
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	owner := ""
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		if strings.HasPrefix(strings.ToLower(line), "x-owner:") {
+			owner = strings.TrimSpace(line[len("x-owner:"):])
+		}
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	if s.isSilenced(owner) {
+		_, _ = io.Copy(io.Discard, br)
+		return
+	}
+	if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	first, err := br.Peek(4)
+	if err != nil {
+		return
+	}
+	if string(first) == "HOLD" {
+		_, _ = br.ReadString('\n')
+		if s.isSilenced(owner) {
+			_, _ = io.Copy(io.Discard, br)
+			return
+		}
+		if _, err := io.WriteString(conn, "ready "+owner+"\n"); err != nil {
+			return
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == "nop\n" || s.isSilenced(owner) {
+				continue
+			}
+			if _, err := io.WriteString(conn, line); err != nil {
+				return
+			}
+		}
+	}
+	if _, err := http.ReadRequest(br); err != nil {
+		return
+	}
+	if s.isSilenced(owner) {
+		_, _ = io.Copy(io.Discard, br)
+		return
+	}
+	_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(owner), owner)
+}
+
+func holdThroughSOCKS(t *testing.T, socksPort int, host string) *held {
+	t.Helper()
+	dialer, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", socksPort), nil, &net.Dialer{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := dialer.Dial("tcp", host+":80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	h := &held{t: t, connection: conn, reader: bufio.NewReader(conn)}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("HOLD\n")); err != nil {
+		t.Fatal(err)
+	}
+	line, err := h.reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("held connection to %s: %v", host, err)
+	}
+	h.server = strings.TrimSpace(strings.TrimPrefix(line, "ready "))
+	return h
+}
+
+func TestFailoverSilenceReapSparesPolicyGroupsDirectAndIdlePerAppSharingServer(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	shared := newSharedOwnedHTTPProxy(t)
+	fallbackA := newSharedOwnedHTTPProxy(t)
+	directSrv := newFailoverServer(t, "direct")
+	socksPort := freePort(t)
+
+	httpOutbound := func(tag string, port int, owner string) map[string]any {
+		return map[string]any{
+			"tag": tag, "protocol": "http",
+			"settings": map[string]any{"address": "127.0.0.1", "port": port, "headers": map[string]string{"X-Owner": owner}},
+		}
+	}
+	cfg := map[string]any{
+		"log":          map[string]any{"loglevel": "none"},
+		"elarniPolicy": map[string]any{"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+		"policy":       map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
+		"inbounds": []any{
+			map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
+		},
+		"outbounds": []any{
+			httpOutbound("b", shared.port, "rec-b"),
+			httpOutbound("a", fallbackA.port, "rec-a"),
+			httpOutbound("elarni-app-b", shared.port, "app-b"),
+			httpOutbound("elarni-policy-client-b", shared.port, "pol-b"),
+			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": directSrv.address}},
+			map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers": []any{
+				map[string]any{"tag": "elarni-failover", "selector": []string{"elarni-exact:b"}},
+				map[string]any{"tag": "elarni-policy-g1", "selector": []string{"elarni-exact:elarni-policy-block"}},
+				map[string]any{"tag": "elarni-policy-g2", "selector": []string{"elarni-exact:elarni-policy-block"}},
+			},
+			"rules": []any{
+				map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:direct.test"}, "outboundTag": "direct"},
+				map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:perapp.test"}, "outboundTag": "elarni-app-b", "ruleTag": "elarni-per-app-listed-0"},
+				map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:g1.test"}, "balancerTag": "elarni-policy-g1", "ruleTag": "r-g1"},
+				map[string]any{"type": "field", "inboundTag": []string{"in"}, "domain": []string{"full:g2.test"}, "balancerTag": "elarni-policy-g2", "ruleTag": "r-g2"},
+				map[string]any{"type": "field", "network": "tcp,udp", "balancerTag": "elarni-failover"},
+			},
+		},
+	}
+	manifest := map[string]any{
+		"version": 1, "revision": 1, "blockTag": "elarni-policy-block", "requiresDefaultProxy": true,
+		"groups": []any{
+			map[string]any{"slot": 0, "balancer": "elarni-policy-g1", "strategy": "select", "selected": 0,
+				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-b", "prepared": true}}},
+			map[string]any{"slot": 1, "balancer": "elarni-policy-g2", "strategy": "select", "selected": 0,
+				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-b", "prepared": true}}},
+		},
+		"rules": []any{
+			map[string]any{"slot": 0, "tags": []string{"r-g1"}, "group": 0},
+			map[string]any{"slot": 1, "tags": []string{"r-g2"}, "group": 1},
+		},
+		"owners": []any{
+			map[string]any{"tag": "elarni-policy-client-b", "group": 0, "member": 0},
+			map[string]any{"tag": "elarni-policy-client-b", "group": 1, "member": 0},
+		},
+	}
+	startPolicyFixture(t, cfg, manifest)
+	if err := startFailover(FailoverSpec{
+		Balancer: "elarni-failover",
+		Members:  []string{"b", "a"},
+		Targets:  []FailoverTarget{{URL: "http://probe.test/"}},
+	}, testFailoverTimings()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open concurrent long-lived flows across Recovery B, idle Per-App B, G1, G2 (all sharing
+	// the exact same physical loopback server behind distinct F1 tags), and Direct.
+	recIdle := holdThroughSOCKS(t, socksPort, "rec.test")
+	perAppIdle := holdThroughSOCKS(t, socksPort, "perapp.test")
+	g1Flow := holdThroughSOCKS(t, socksPort, "g1.test")
+	g2Flow := holdThroughSOCKS(t, socksPort, "g2.test")
+	directFlow := holdThroughSOCKS(t, socksPort, "direct.test")
+	if recIdle.server != "rec-b" || perAppIdle.server != "app-b" || g1Flow.server != "pol-b" || g2Flow.server != "pol-b" || directFlow.server != "direct" {
+		t.Fatalf("initial servers = (%q, %q, %q, %q, %q)", recIdle.server, perAppIdle.server, g1Flow.server, g2Flow.server, directFlow.server)
+	}
+
+	// Silence ONLY Recovery's "rec-b" on the shared physical server; send a Recovery request to
+	// trigger silence detection, failover b -> a, and silence-triggered reap.
+	shared.silence("rec-b")
+	go func() { _, _ = policyDialThroughSOCKS(socksPort, "rec.test", 2*time.Second) }()
+
+	waitFailover(t, "after rec-b went silent", func(status FailoverStatus) bool { return status.Active == "a" })
+	recIdle.ended()
+
+	// Idle Per-App B, G1, G2, and Direct MUST all survive Recovery's silence reap untouched.
+	for name, flow := range map[string]*held{"perAppIdle": perAppIdle, "g1Flow": g1Flow, "g2Flow": g2Flow, "directFlow": directFlow} {
+		if !flow.echoes() {
+			t.Fatalf("%s was unexpectedly closed by Recovery's silence reap", name)
+		}
+	}
+	recAfter := holdThroughSOCKS(t, socksPort, "rec.test")
+	if recAfter.server != "rec-a" || !recAfter.echoes() {
+		t.Fatalf("new Recovery flow = %q, want rec-a", recAfter.server)
+	}
+
+	// Failover probes to http://probe.test/ MUST be strictly excluded from ReadConnections.
+	hist, err := ReadConnections(0, 0)
+	if err != nil {
+		t.Fatalf("ReadConnections: %v", err)
+	}
+	for _, entry := range hist.Connections {
+		if entry.Host == "probe.test" {
+			t.Fatalf("probe traffic leaked into ReadConnections: %+v", entry)
+		}
+	}
+
+	// Owner-scoped policy reap of G1 closes ONLY G1 while G2 (sharing the exact same outbound
+	// handler "elarni-policy-client-b"!), Per-App, Direct, and Recovery A survive untouched.
+	if closed := ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-b", 1); closed != 1 {
+		t.Fatalf("ClosePolicyGroupConnections(g1) = %d, want 1", closed)
+	}
+	g1Flow.ended()
+	for name, flow := range map[string]*held{"g2Flow": g2Flow, "perAppIdle": perAppIdle, "directFlow": directFlow, "recAfter": recAfter} {
+		if !flow.echoes() {
+			t.Fatalf("%s was unexpectedly closed by G1 policy reap", name)
+		}
+	}
+}

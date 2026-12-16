@@ -214,9 +214,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 	// WireGuard, ShadowQUIC and Hysteria open their own carriers: the account sees no bytes of
 	// theirs, and would take a server that carries everything for one nobody uses.
 	if health := h.health.Load(); health != nil {
-		if !session.IsProbe(ctx) {
-			health.used.Store(healthNow())
-		}
+		health.noteDispatch(ctx)
 	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
@@ -381,12 +379,12 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 	probe := session.IsProbe(ctx)
 	var dial uint64
 	if health != nil {
-		dial = health.dialBegan(probe)
+		dial = health.dialBeganCtx(ctx, probe)
 	}
 	conn, err := internet.Dial(ctx, dest, h.streamSettings)
 	if health != nil {
 		// A dial that ended because its own connection did says nothing about the server.
-		health.dialEnded(dial, err == nil || ctx.Err() == nil, err == nil)
+		health.dialEndedCtx(ctx, dial, err == nil || ctx.Err() == nil, err == nil)
 		if err == nil {
 			return health.watch(ctx, conn, h.downlinkCounter, h.uplinkCounter, probe), nil
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/xtls/xray-core/common/buf"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
@@ -508,5 +509,74 @@ func TestHealthTakesAnAnswerToWritesThatOverlapped(t *testing.T) {
 	writes.Wait()
 	if view := health.View(time.Time{}); !view.Asked.IsZero() {
 		t.Fatalf("the server answered both writes and still owes: %+v", view)
+	}
+}
+
+// Health isolates waits, given-up waits, usage, dial failures, probes, and stalled connection
+// closures per logical owner even when two owners share the same outbound handler.
+func TestHealthIsolatesOwnersAndProbes(t *testing.T) {
+	health := &Health{}
+	recOwner := RecoveryHealthOwner("elarni-failover")
+	g1Owner := PolicyGroupHealthOwner("elarni-policy-g1")
+	g2Owner := PolicyGroupHealthOwner("elarni-policy-g2")
+	perAppOwner := routing.FlowOwnerKey{Role: routing.FlowOwnerPerApp}
+
+	watchAs := func(owner routing.FlowOwnerKey, probe bool) (*stat.CounterConnection, net.Conn) {
+		near, far := net.Pipe()
+		t.Cleanup(func() { _ = near.Close(); _ = far.Close() })
+		ctx := routing.ContextWithFlowOwner(context.Background(), owner)
+		if probe {
+			ctx = ContextWithProbe(ctx)
+		}
+		return health.watch(ctx, near, nil, nil, probe).(*stat.CounterConnection), far
+	}
+
+	g1Conn, g1Far := watchAs(g1Owner, false)
+	g2Conn, g2Far := watchAs(g2Owner, false)
+	recConn, recFar := watchAs(recOwner, false)
+	perAppConn, perAppFar := watchAs(perAppOwner, false)
+
+	// G1 stalls; G2, Recovery, and Per-App must see zero Asked/Left/Used from G1.
+	g1Conn.WriteCounter.Add(16)
+	time.Sleep(15 * time.Millisecond)
+	if v := health.ViewOwner(g1Owner, time.Time{}); v.Asked.IsZero() {
+		t.Fatalf("G1 ViewOwner missed stall: %+v", v)
+	}
+	for name, owner := range map[string]routing.FlowOwnerKey{"G2": g2Owner, "Recovery": recOwner, "PerApp": perAppOwner} {
+		if v := health.ViewOwner(owner, time.Time{}); !v.Asked.IsZero() || !v.Left.IsZero() || !v.Used.IsZero() {
+			t.Fatalf("%s ViewOwner leaked G1 observation: %+v", name, v)
+		}
+	}
+
+	// Owner-scoped CloseStalled for G1 closes ONLY G1.
+	if closed := health.CloseStalledOlderThanForOwner(g1Owner, time.Now(), 5*time.Millisecond, true); closed != 1 {
+		t.Fatalf("CloseStalledOlderThanForOwner(G1) = %d, want 1", closed)
+	}
+	if !ended(g1Far) || ended(g2Far) || ended(recFar) || ended(perAppFar) {
+		t.Fatal("G1 owner-scoped close affected another owner's connection")
+	}
+
+	// Recovery stalls and closes only Recovery, sparing Per-App and G2.
+	recConn.WriteCounter.Add(16)
+	perAppConn.WriteCounter.Add(16)
+	g2Conn.WriteCounter.Add(16)
+	time.Sleep(15 * time.Millisecond)
+	if closed := health.CloseStalledOlderThanForOwner(recOwner, time.Now(), 5*time.Millisecond, false); closed != 1 {
+		t.Fatalf("CloseStalledOlderThanForOwner(Recovery) = %d, want 1", closed)
+	}
+	if !ended(recFar) || ended(perAppFar) || ended(g2Far) {
+		t.Fatal("Recovery owner-scoped close affected Per-App or G2")
+	}
+
+	// Probe tagged with Recovery updates Recovery's Heard and DialFailures only, never Used or G2.
+	probeConn, _ := watchAs(recOwner, true)
+	probeConn.ReadCounter.Add(8)
+	recProbeCtx := ContextWithProbe(routing.ContextWithFlowOwner(context.Background(), recOwner))
+	health.dialEndedCtx(recProbeCtx, health.dialBeganCtx(recProbeCtx, true), true, false)
+	if v := health.ViewOwner(recOwner, time.Time{}); v.Heard.IsZero() || !v.Used.IsZero() || v.DialFailures != 1 {
+		t.Fatalf("Recovery ViewOwner after probe = %+v", v)
+	}
+	if v := health.ViewOwner(g2Owner, time.Time{}); !v.Heard.IsZero() || v.DialFailures != 0 {
+		t.Fatalf("G2 ViewOwner leaked Recovery probe: %+v", v)
 	}
 }

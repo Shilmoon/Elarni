@@ -28,6 +28,8 @@ func TestRedactLogKeepsTheMessageAndHidesKeysHostsAndAddresses(t *testing.T) {
 		{"proxy/vless/outbound: tunneling request to tcp:пример.рф:443, then 例え.example.com", "proxy/vless/outbound: tunneling request to tcp:[host]:443, then [host]"},
 		{"dial tcp: Попытка установить соединение была безуспешной, т.к. от другого компьютера не получен отклик.",
 			"dial tcp: Попытка установить соединение была безуспешной, т.к. от другого компьютера не получен отклик."},
+		{"app/dispatcher: Hit route rule: [elarni-rule-media-0] so taking detour [elarni-policy-client-a] for [tcp:media.example.com:443]",
+			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]] for [tcp:[host]:443]"},
 	} {
 		if got := redactLog(item.input); got != item.want {
 			t.Errorf("redactLog(%q)\n got %q\nwant %q", item.input, got, item.want)

@@ -968,3 +968,186 @@ func TestPerAppRuleChangeDuringSniffingBlocksPinnedFlow(t *testing.T) {
 		<-held2.returned
 	})
 }
+
+func fromPortBalancer(tag string, port uint32, balancerTag string) *router.RoutingRule {
+	return &router.RoutingRule{
+		RuleTag:        tag,
+		TargetTag:      &router.RoutingRule_BalancingTag{BalancingTag: balancerTag},
+		InboundTag:     []string{"elarni-tun", "elarni-apps-0"},
+		SourcePortList: &net.PortList{Range: []*net.PortRange{{From: port, To: port}}},
+	}
+}
+
+// Logical flow ownership is captured immutably at dispatch time (including after loopback
+// re-entry) so Recovery reaping never closes Per-App, policy-group, or Direct flows; policy-group
+// switches keep existing healthy flows open; and owner-scoped reaping of G1 closes only G1's
+// matching generation while sparing G2 even when G1 and G2 share the same client outbound tag.
+func TestLogicalFlowOwnershipAndOwnerScopedReaping(t *testing.T) {
+	f := newOpenFixture(t)
+	for _, tag := range []string{"b", "elarni-app-b", "elarni-policy-client-a", "elarni-policy-client-b"} {
+		f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+	}
+	f.handlers.handlers["elarni-apps-0"] = &reentryHandler{tag: "elarni-apps-0", d: f.d}
+
+	cfg := &router.Config{
+		BalancingRule: []*router.BalancingRule{
+			{Tag: "elarni-failover", OutboundSelector: []string{"none"}},
+			{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}},
+			{Tag: "elarni-policy-g2", OutboundSelector: []string{"none"}},
+		},
+		Rule: []*router.RoutingRule{
+			fromPort("elarni-per-app-listed-0", 51001, "b"),            // non-F1 defense-in-depth: static Per-App hitting Recovery tag
+			fromPort("elarni-per-app-listed-1", 51002, "elarni-app-b"), // F1 Per-App tag
+			fromPort("elarni-per-app-listed-2", 51003, "elarni-apps-0"),
+			fromPort("elarni-direct-rule", 51004, "elarni-direct"),
+			fromPortBalancer("r-g1-loop", 51003, "elarni-policy-g1"),
+			fromPortBalancer("r-g1", 51005, "elarni-policy-g1"),
+			fromPortBalancer("r-g2", 51006, "elarni-policy-g2"),
+			fromPortBalancer("r-rec", 51007, "elarni-failover"),
+		},
+	}
+	common.Must(f.router.ReloadRules(cfg, false))
+	common.Must2(f.router.Select("elarni-failover", "b", ""))
+	common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
+		Revision: 42,
+		BlockTag: "elarni-block",
+		Groups: []router.PolicyGroupConfig{
+			{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-b", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
+			{Balancer: "elarni-policy-g2", Member: "elarni-policy-client-b", Members: []string{"elarni-policy-client-b"}},
+		},
+	}))
+
+	perAppSameTag := f.open(t, "elarni-tun", 51001)
+	perAppOwnTag := f.open(t, "elarni-tun", 51002)
+	loopG1 := f.open(t, "elarni-tun", 51003)
+	direct := f.open(t, "elarni-tun", 51004)
+	g1Gen1 := f.open(t, "elarni-tun", 51005)
+	g2Flow := f.open(t, "elarni-tun", 51006)
+	recFlow := f.open(t, "elarni-tun", 51007)
+
+	// Probe traffic must not be tracked in open connections even with a valid inbound source.
+	probeCtx := session.ContextWithProbe(c.ContextWithID(context.Background(), session.NewID()))
+	probeCtx = session.ContextWithInbound(probeCtx, &session.Inbound{Tag: "elarni-tun", Source: net.TCPDestination(net.LocalHostIP, 51005)})
+	probeUpR, probeUpW := pipe.New(pipe.WithoutSizeLimit())
+	probeDnR, probeDnW := pipe.New(pipe.WithoutSizeLimit())
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		_ = f.d.DispatchLink(probeCtx, openTarget, &transport.Link{Reader: probeUpR, Writer: probeDnW})
+	}()
+	select {
+	case <-f.opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe never reached outbound")
+	}
+	if n := f.tracked(); n != 7 {
+		t.Fatalf("tracked %d connections with probe active, want 7 (probe excluded)", n)
+	}
+	common.Interrupt(probeUpW)
+	common.Interrupt(probeDnR)
+	<-probeDone
+
+	// Switch G1 (client-b gen 1 -> client-a gen 2 -> client-b gen 3): existing healthy flows survive.
+	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-a"))
+	common.Must2(f.router.SelectPolicyGroup("elarni-policy-g1", "elarni-policy-client-b"))
+	if g1Gen1.ended() || loopG1.ended() {
+		t.Fatal("switching policy group closed existing healthy connections")
+	}
+	g1Gen3 := f.open(t, "elarni-tun", 51005)
+
+	// Verify immutable dispatch-time ownership snapshot before reaping.
+	snap := f.d.OpenConnectionsSnapshot()
+	if len(snap) != 8 {
+		t.Fatalf("snapshot len = %d, want 8", len(snap))
+	}
+	var sawLoopG1, sawG1Gen3, sawG2, sawRec bool
+	for _, o := range snap {
+		switch {
+		case o.Role == routing.FlowOwnerPolicyGroup && o.PolicyGroup == "elarni-policy-g1" && o.RuleTag == "r-g1-loop" && o.GroupGeneration == 1 && o.ManifestRevision == 42 && o.SelectedTag == "elarni-policy-client-b":
+			sawLoopG1 = true
+		case o.Role == routing.FlowOwnerPolicyGroup && o.PolicyGroup == "elarni-policy-g1" && o.RuleTag == "r-g1" && o.GroupGeneration == 3 && o.SelectedTag == "elarni-policy-client-b":
+			sawG1Gen3 = true
+		case o.Role == routing.FlowOwnerPolicyGroup && o.PolicyGroup == "elarni-policy-g2" && o.GroupGeneration == 1 && o.SelectedTag == "elarni-policy-client-b":
+			sawG2 = true
+		case o.Role == routing.FlowOwnerRecovery && o.Balancer == "elarni-failover" && o.SelectedTag == "b":
+			sawRec = true
+		}
+	}
+	if !sawLoopG1 || !sawG1Gen3 || !sawG2 || !sawRec {
+		t.Fatalf("missing expected ownership records (loopG1=%v g1Gen3=%v g2=%v rec=%v): %+v", sawLoopG1, sawG1Gen3, sawG2, sawRec, snap)
+	}
+
+	// Empty filter / empty balancer must close nothing.
+	if n := f.d.ClosePolicyOwnerConnections(routing.FlowOwnerFilter{}); n != 0 {
+		t.Fatalf("empty filter closed %d connections", n)
+	}
+	if n := f.d.ClosePolicyGroupConnections("", "elarni-policy-client-b", 0); n != 0 {
+		t.Fatalf("empty balancer closed %d connections", n)
+	}
+
+	// Recovery reap on "b" closes ONLY Recovery's flow, sparing Per-App (even sharing tag "b"),
+	// G1, G2, and Direct.
+	if n := f.d.CloseRecoveryConnections("elarni-failover", "b"); n != 1 {
+		t.Fatalf("CloseRecoveryConnections closed %d, want 1", n)
+	}
+	recFlow.endedAndGone(t, "recovery flow")
+	for name, h := range map[string]*heldOpen{
+		"perAppSameTag": perAppSameTag, "perAppOwnTag": perAppOwnTag,
+		"loopG1": loopG1, "direct": direct, "g1Gen1": g1Gen1, "g1Gen3": g1Gen3, "g2": g2Flow,
+	} {
+		if h.ended() {
+			t.Fatalf("Recovery reap closed unrelated flow %s", name)
+		}
+	}
+
+	// Owner-scoped reap of G1 at maxGroupGen=1 closes ONLY G1 gen 1 (direct + loopback re-entry),
+	// sparing G1 gen 3 and G2 even though all share outbound tag elarni-policy-client-b.
+	if n := f.d.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-b", 1); n != 2 {
+		t.Fatalf("ClosePolicyGroupConnections(g1, maxGen=1) closed %d, want 2", n)
+	}
+	g1Gen1.endedAndGone(t, "g1 gen 1")
+	loopG1.endedAndGone(t, "loopback g1 gen 1")
+	for name, h := range map[string]*heldOpen{
+		"perAppSameTag": perAppSameTag, "perAppOwnTag": perAppOwnTag,
+		"direct": direct, "g1Gen3": g1Gen3, "g2": g2Flow,
+	} {
+		if h.ended() {
+			t.Fatalf("G1 gen 1 reap closed unrelated flow %s", name)
+		}
+	}
+
+	// FlowRoute & SharesOutbound respect logical ownership: G1 and G2 resolving to the same tag
+	// do not share a UDP flow, and InUseRoute reports F5 routeGeneration.
+	flow := routing_session.NewFlowRoute()
+	flowCtx := routing_session.ContextWithFlowRoute(context.Background(), flow)
+	flowCtx = session.ContextWithInbound(flowCtx, &session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, 51005)})
+	uR, uW := pipe.New(pipe.WithoutSizeLimit())
+	dR, dW := pipe.New(pipe.WithoutSizeLimit())
+	flowDone := make(chan struct{})
+	go func() {
+		defer close(flowDone)
+		_ = f.d.DispatchLink(flowCtx, net.UDPDestination(net.ParseAddress("192.0.2.1"), 3478), &transport.Link{Reader: uR, Writer: dW})
+	}()
+	select {
+	case <-f.opened:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flow never reached outbound")
+	}
+	t.Cleanup(func() { common.Interrupt(uW); common.Interrupt(dR); <-flowDone })
+	settledOwner, ok := flow.Ownership()
+	if !ok || settledOwner.PolicyGroup != "elarni-policy-g1" || settledOwner.GroupGeneration != 3 {
+		t.Fatalf("settled flow ownership = (%+v, %v)", settledOwner, ok)
+	}
+	pinnedCtx, routeGen := f.d.InUseRoute(context.Background())
+	if routeGen == 0 || routeGen != f.d.RouteGeneration() {
+		t.Fatalf("InUseRoute gen = %d, RouteGeneration = %d", routeGen, f.d.RouteGeneration())
+	}
+	g2FlowLink := &routing_session.Context{Inbound: &session.Inbound{Tag: "elarni-tun", Source: net.UDPDestination(net.LocalHostIP, 51006)}}
+	g2Decision, ok := f.d.EvaluateFlowDecision(pinnedCtx, g2FlowLink, openTarget, openTarget)
+	if !ok || g2Decision.PolicyGroup != "elarni-policy-g2" || g2Decision.SelectedTag != "elarni-policy-client-b" {
+		t.Fatalf("EvaluateFlowDecision for G2 = (%+v, %v)", g2Decision, ok)
+	}
+	if settledOwner.SameOwner(g2Decision) {
+		t.Fatal("G1 and G2 sharing an outbound tag must not report SameOwner")
+	}
+}

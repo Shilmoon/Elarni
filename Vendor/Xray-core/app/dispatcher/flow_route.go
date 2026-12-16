@@ -22,9 +22,9 @@ type reentering interface {
 }
 
 // noteFlowRoute keeps a routing decision for the inbound that asked for it: what the first
-// decision read, and the outbound the connection ends at, which a decision for a loopback
-// outbound is not.
-func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, handler outbound.Handler) {
+// decision read, the outbound the connection ends at, and its pinned logical ownership, which a
+// decision for a loopback outbound is not.
+func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, handler outbound.Handler, ownership routing.FlowOwnership) {
 	if link, ok := decision.(*routing_session.Context); ok {
 		flow.Read(func() *routing_session.Context { return firstDecision(link) })
 	}
@@ -33,7 +33,7 @@ func noteFlowRoute(flow *routing_session.FlowRoute, decision routing.Context, ha
 			return
 		}
 	}
-	flow.Settle(handler.Tag())
+	flow.SettleWithOwnership(handler.Tag(), ownership)
 }
 
 // Moves is the number of the tunnel's last move (routing.Pinner), 0 with a router that makes none.
@@ -42,6 +42,15 @@ func (d *DefaultDispatcher) Moves() uint64 {
 		return pinner.Moves()
 	}
 	return 0
+}
+
+// RouteGeneration is the router's F5 routeGeneration (routing.PolicyPinner), falling back to Moves
+// when the router does not expose policy snapshots.
+func (d *DefaultDispatcher) RouteGeneration() uint64 {
+	if pinner, ok := d.router.(routing.PolicyPinner); ok {
+		return pinner.RouteGeneration()
+	}
+	return d.Moves()
 }
 
 // InUse returns ctx with what a flow that entered now would be routed by, the server in use, its
@@ -59,16 +68,29 @@ func (d *DefaultDispatcher) InUse(ctx context.Context) (context.Context, uint64)
 	return ctx, 0
 }
 
-// SharesOutbound reports whether the rules send target, the name of the address original that
-// the socket of the connection kept in flow also sends to (or that address itself), to the
-// outbound that connection ended at. The rules are those ctx is pinned to (InUse), which need not
-// be the ones the connection was routed by. It waits until that connection is routed, and is
-// false when it ended before. Like a check after a change of the rules it routes nothing: no
-// rule's webhook is told, and the process rules see the program the first decision looked up.
-func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
-	link, ended, ok := flow.Wait()
+// InUseRoute returns ctx repinned to the router's current snapshot along with its F5
+// routeGeneration (falling back to Moves when policy snapshots are absent).
+func (d *DefaultDispatcher) InUseRoute(ctx context.Context) (context.Context, uint64) {
+	pinner, ok := d.router.(routing.Pinner)
 	if !ok {
-		return false
+		return ctx, 0
+	}
+	ctx = pinner.Repin(ctx)
+	if state := routing.PolicyPinnedFromContext(ctx); state != nil {
+		return ctx, state.RouteGeneration()
+	}
+	if state, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && state != nil {
+		return ctx, state.Move()
+	}
+	return ctx, 0
+}
+
+// EvaluateFlowDecision resolves the terminal outbound and logical ownership that the rules ctx is
+// pinned to would give (original, target) for a flow whose first decision was link, following
+// loopback re-entry without routing a new connection or firing rule webhooks.
+func (d *DefaultDispatcher) EvaluateFlowDecision(ctx context.Context, link *routing_session.Context, original, target net.Destination) (routing.FlowOwnership, bool) {
+	if link == nil {
+		return routing.FlowOwnership{}, false
 	}
 	inbound := session.Inbound{}
 	if link.Inbound != nil {
@@ -82,9 +104,9 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 		if pid, name, path, err, looked := link.LookedUpProcess(); looked {
 			hop.LookupProcess(func() (int, string, string, error) { return pid, name, path, err })
 		}
-		handler := d.handlerOf(hop)
+		route, handler := d.routeHandlerOf(hop)
 		if handler == nil {
-			return false
+			return routing.FlowOwnership{}, false
 		}
 		if again, ok := handler.(reentering); ok {
 			if next, routed := again.NextInbound(); routed {
@@ -92,14 +114,42 @@ func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_se
 				continue
 			}
 		}
-		return handler.Tag() == ended
+		ruleTag := ""
+		isPickRoute := 0
+		if route != nil {
+			ruleTag = route.GetRuleTag()
+			isPickRoute = 2
+		}
+		return buildFlowOwnership(ctx, route, ruleTag, handler.Tag(), isPickRoute), true
 	}
-	return false
+	return routing.FlowOwnership{}, false
 }
 
-// handlerOf is the outbound routedDispatch gives a decision: the default one when no rule takes
-// it, none when the rule's outbound does not exist.
-func (d *DefaultDispatcher) handlerOf(link *routing_session.Context) outbound.Handler {
+// SharesOutbound reports whether the rules send target, the name of the address original that
+// the socket of the connection kept in flow also sends to (or that address itself), to the
+// outbound and logical owner that connection ended at. The rules are those ctx is pinned to
+// (InUse/InUseRoute), which need not be the ones the connection was routed by. It waits until
+// that connection is routed, and is false when it ended before. Like a check after a change of
+// the rules it routes nothing: no rule's webhook is told, and the process rules see the program
+// the first decision looked up.
+func (d *DefaultDispatcher) SharesOutbound(ctx context.Context, flow *routing_session.FlowRoute, original, target net.Destination) bool {
+	link, ended, settledOwner, hasOwner, ok := flow.WaitOwnership()
+	if !ok {
+		return false
+	}
+	candidate, ok := d.EvaluateFlowDecision(ctx, link, original, target)
+	if !ok || candidate.SelectedTag != ended {
+		return false
+	}
+	if hasOwner {
+		return candidate.SameOwner(settledOwner)
+	}
+	return true
+}
+
+// routeHandlerOf is the route and outbound routedDispatch gives a decision: the default one when
+// no rule takes it, none when the rule's outbound does not exist.
+func (d *DefaultDispatcher) routeHandlerOf(link *routing_session.Context) (routing.Route, outbound.Handler) {
 	if d.router != nil {
 		var route routing.Route
 		var err error
@@ -109,8 +159,8 @@ func (d *DefaultDispatcher) handlerOf(link *routing_session.Context) outbound.Ha
 			route, err = d.router.PickRoute(link)
 		}
 		if err == nil {
-			return d.ohm.GetHandler(route.GetOutboundTag())
+			return route, d.ohm.GetHandler(route.GetOutboundTag())
 		}
 	}
-	return d.ohm.GetDefaultHandler()
+	return nil, d.ohm.GetDefaultHandler()
 }

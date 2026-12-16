@@ -7,6 +7,7 @@ import (
 
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/features/routing"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 )
 
@@ -45,6 +46,25 @@ type RecentConnection struct {
 	// decision saw: "reset" when the core reset it, so the app reconnects through the tunnel,
 	// "kept" when this system did not let it.
 	Before string `json:"before,omitempty"`
+	// Pinned routing ownership captured at dispatch time (Elarni).
+	// RuleSet names the pinned rule set, empty for the router's own.
+	RuleSet string `json:"ruleSet,omitempty"`
+	// PolicyRevision is the PolicyManifest revision pinned when the decision was made.
+	PolicyRevision uint64 `json:"policyRevision,omitempty"`
+	// Session-local policy slots populated by libXray from the matching revision's immutable map
+	// (never reconstructed from today's live active choice).
+	PolicyGroupSlot       *int   `json:"policyGroupSlot,omitempty"`
+	PolicyMemberSlot      *int   `json:"policyMemberSlot,omitempty"`
+	PolicyRuleSlot        *int   `json:"policyRuleSlot,omitempty"`
+	PolicyGroupGeneration uint64 `json:"policyGroupGeneration,omitempty"`
+	PolicyRouteGeneration uint64 `json:"policyRouteGeneration,omitempty"`
+
+	// Internal dispatch-time identity used to map historical rows to session-local slots without
+	// exposing internal policy balancer tag names in JSON.
+	PolicyGroup      string                `json:"-"`
+	PolicyRuleTag    string                `json:"-"`
+	FlowRole         routing.FlowOwnerRole `json:"-"`
+	HasPolicySession bool                  `json:"-"`
 }
 
 const recentCapacity = 500
@@ -102,6 +122,38 @@ func (r *recentConnections) kind(handler outbound.Handler) string {
 // record notes one routing decision for a connection from an app (a valid source); traffic the
 // core makes itself, such as DNS queries to servers, has none.
 func (r *recentConnections) record(id uint32, link *routing_session.Context, destination net.Destination, handler outbound.Handler, rule string) {
+	r.recordOwned(id, link, destination, handler, rule, routing.FlowOwnership{})
+}
+
+func applyRecentOwnership(entry *RecentConnection, ownership routing.FlowOwnership) {
+	entry.RuleSet = ownership.RuleSet
+	entry.FlowRole = ownership.Role
+	entry.PolicyGroup = ownership.PolicyGroup
+	entry.PolicyGroupGeneration = ownership.GroupGeneration
+	if ownership.PolicyGroup != "" {
+		entry.PolicyRuleTag = ownership.RuleTag
+	} else {
+		entry.PolicyRuleTag = ""
+	}
+	if ownership.HasPolicies || ownership.PolicyGroup != "" || ownership.ManifestRevision != 0 {
+		entry.HasPolicySession = true
+		entry.PolicyRevision = ownership.ManifestRevision
+		entry.PolicyRouteGeneration = ownership.RouteGeneration
+	} else {
+		entry.HasPolicySession = false
+		entry.PolicyRevision = 0
+		entry.PolicyRouteGeneration = 0
+	}
+	entry.PolicyGroupSlot = nil
+	entry.PolicyMemberSlot = nil
+	entry.PolicyRuleSlot = nil
+}
+
+// recordOwned notes one routing decision with its immutable dispatch-time logical ownership.
+// Across loopback re-entry, the single entry keeps the first decision's process attribution and
+// accumulated rule tags while updating its outbound, kind, and logical policy ownership to the
+// final decision.
+func (r *recentConnections) recordOwned(id uint32, link *routing_session.Context, destination net.Destination, handler outbound.Handler, rule string, ownership routing.FlowOwnership) {
 	if link.Inbound == nil || !link.Inbound.Source.IsValid() {
 		return
 	}
@@ -125,6 +177,7 @@ func (r *recentConnections) record(id uint32, link *routing_session.Context, des
 			if entry.Owner == "" {
 				owner(entry, link)
 			}
+			applyRecentOwnership(entry, ownership)
 			if kind == "routing" {
 				r.reentered[id] = key
 			}
@@ -144,6 +197,7 @@ func (r *recentConnections) record(id uint32, link *routing_session.Context, des
 		entry.Rules = []string{rule}
 	}
 	owner(&entry, link)
+	applyRecentOwnership(&entry, ownership)
 	r.add(entry)
 	if kind == "routing" && id != 0 {
 		r.reentered[id] = entry.Key
