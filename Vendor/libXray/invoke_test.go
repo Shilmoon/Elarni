@@ -1489,3 +1489,173 @@ func TestInvokeRunXrayFromJSONActivatesPolicyLatency(t *testing.T) {
 		}
 	}
 }
+
+func TestInvokeImportClientProfilesCapabilityGatingAndConsent(t *testing.T) {
+	// Public admission stays disabled in PR 24.
+	if caps := xray.CurrentPolicyCapabilities(); caps.ClashGroupImport != 0 {
+		t.Fatalf("CurrentPolicyCapabilities().ClashGroupImport = %d, want 0", caps.ClashGroupImport)
+	}
+	capResp, capData := invokePolicyCall(t, "policyCapabilities", map[string]any{})
+	var caps xray.PolicyCapabilities
+	if !capResp.Success || json.Unmarshal(capData, &caps) != nil || caps.ClashGroupImport != 0 {
+		t.Fatalf("policyCapabilities = %+v (%s), want clashGroupImport=0", capResp, capData)
+	}
+
+	callImport := func(payload map[string]any) (invokeResponse, json.RawMessage) {
+		t.Helper()
+		rawReq, err := json.Marshal(map[string]any{
+			"apiVersion": 1,
+			"method":     "importClientProfiles",
+			"payload":    payload,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return invokePolicyCallRaw(t, string(rawReq))
+	}
+
+	const clashAuto = `proxies:
+  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: two, type: http, server: 127.0.0.1, port: 8080}
+proxy-groups:
+  - {name: AUTO, type: url-test, proxies: [one, two], interval: 300, tolerance: 50}
+  - {name: FB, type: fallback, proxies: [one, two], interval: 120}
+  - {name: PROXY, type: select, proxies: [AUTO, FB, DIRECT, REJECT]}
+rules:
+  - MATCH,PROXY
+`
+	const clashAutoWithURL = `proxies:
+  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}
+  - {name: two, type: http, server: 127.0.0.1, port: 8080}
+proxy-groups:
+  - {name: AUTO, type: url-test, proxies: [one, two], url: "https://custom.probe.invalid/generate_204", interval: 300, tolerance: 50}
+rules:
+  - MATCH,AUTO
+`
+	const clashSelect = `proxies:
+  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}
+proxy-groups:
+  - {name: PROXY, type: select, proxies: [one, DIRECT]}
+rules:
+  - MATCH,PROXY
+`
+	const rawAutoJSON = `{"outbounds":[{"tag":"one","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["one"],"intervalSeconds":300,"toleranceMs":50}]}`
+
+	// 1. Default (omitted) and explicit 0 reject automatic Clash groups and raw JSON automatic groups,
+	//    while forged capability headers never escalate import capability.
+	for name, payload := range map[string]map[string]any{
+		"default omitted": {"text": clashAuto},
+		"explicit zero":   {"text": clashAuto, "policyGroupImportVersion": 0},
+		"forged headers": {
+			"text": clashAuto,
+			"headers": map[string]string{
+				"policy-group-import-version":      "1",
+				"x-policy-group-import-version":    "1",
+				"clash-group-import":               "1",
+				"allow-builtin-probe-substitution": "true",
+			},
+		},
+		"raw json disabled": {"text": rawAutoJSON},
+	} {
+		resp, _ := callImport(payload)
+		if resp.Success {
+			t.Fatalf("disabled case %q unexpectedly succeeded: %+v", name, resp)
+		}
+	}
+	// Existing select import still works identically when disabled (forged headers ignored cleanly).
+	if resp, _ := callImport(map[string]any{
+		"text":    clashSelect,
+		"headers": map[string]string{"policy-group-import-version": "1", "profile-title": "Feed"},
+	}); !resp.Success {
+		t.Fatalf("select import with disabled gate failed: %+v", resp)
+	}
+
+	// 2. Unknown, negative, out-of-range, non-integer, null, duplicate, or miscased trusted options are rejected.
+	for name, raw := range map[string]string{
+		"negative":          `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":-1}}`,
+		"out of range":      `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":2}}`,
+		"float":             `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":1.0}}`,
+		"string":            `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":"1"}}`,
+		"null version":      `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":null}}`,
+		"duplicate version": `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":0,"policyGroupImportVersion":1}}`,
+		"miscased version":  `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","PolicyGroupImportVersion":1}}`,
+		"unknown field":     `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","clashGroupImport":1}}`,
+		"non-bool consent":  `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":1,"allowBuiltinProbeSubstitution":"true"}}`,
+		"null consent":      `{"apiVersion":1,"method":"importClientProfiles","payload":{"text":"socks://127.0.0.1:1080","policyGroupImportVersion":1,"allowBuiltinProbeSubstitution":null}}`,
+	} {
+		resp, _ := invokePolicyCallRaw(t, raw)
+		if resp.Success {
+			t.Fatalf("invalid payload %q unexpectedly succeeded: %+v", name, resp)
+		}
+	}
+
+	// 3. Enabled (1) accepts supported automatic Clash YAML and raw JSON DTOs.
+	resp, data := callImport(map[string]any{"text": clashAuto, "policyGroupImportVersion": 1})
+	if !resp.Success {
+		t.Fatalf("enabled Clash auto import failed: %+v", resp)
+	}
+	var imported struct {
+		Profiles                []share.ClientProfile `json:"profiles"`
+		BuiltinProbeSubstituted bool                  `json:"builtinProbeSubstituted"`
+		Provider                *share.ProviderReply  `json:"provider"`
+	}
+	if err := json.Unmarshal(data, &imported); err != nil || len(imported.Profiles) != 1 || imported.BuiltinProbeSubstituted {
+		t.Fatalf("unexpected enabled import data: %s (%v)", data, err)
+	}
+	if resp, _ := callImport(map[string]any{"text": rawAutoJSON, "policyGroupImportVersion": 1}); !resp.Success {
+		t.Fatalf("enabled raw JSON auto import failed: %+v", resp)
+	}
+
+	// 4. Custom probe URL requires explicit trusted consent (headers cannot grant consent).
+	for name, payload := range map[string]map[string]any{
+		"no consent": {"text": clashAutoWithURL, "policyGroupImportVersion": 1},
+		"forged consent header": {
+			"text":                     clashAutoWithURL,
+			"policyGroupImportVersion": 1,
+			"headers":                  map[string]string{"allow-builtin-probe-substitution": "1"},
+		},
+	} {
+		resp, _ := callImport(payload)
+		if resp.Success || !strings.Contains(resp.Err, "clash_probe_url_consent_required") || strings.Contains(resp.Err, "custom.probe.invalid") {
+			t.Fatalf("%s = %+v, want clash_probe_url_consent_required without leaking URL", name, resp)
+		}
+	}
+
+	// With explicit trusted consent, provider URL is stripped completely and reported via notice.
+	resp, data = callImport(map[string]any{
+		"text":                          clashAutoWithURL,
+		"policyGroupImportVersion":      1,
+		"allowBuiltinProbeSubstitution": true,
+		"headers":                       map[string]string{"profile-title": "Sub"},
+	})
+	if !resp.Success {
+		t.Fatalf("consented custom probe URL import failed: %+v", resp)
+	}
+	if strings.Contains(string(data), "custom.probe.invalid") {
+		t.Fatalf("provider custom probe URL leaked into imported config: %s", data)
+	}
+	imported = struct {
+		Profiles                []share.ClientProfile `json:"profiles"`
+		BuiltinProbeSubstituted bool                  `json:"builtinProbeSubstituted"`
+		Provider                *share.ProviderReply  `json:"provider"`
+	}{}
+	if err := json.Unmarshal(data, &imported); err != nil || !imported.BuiltinProbeSubstituted ||
+		imported.Provider == nil || !slices.Contains(imported.Provider.Notices, "builtin_probe_substituted") {
+		t.Fatalf("expected builtinProbeSubstituted notice, got %s (%v)", data, err)
+	}
+
+	// 5. Forged capabilities inside YAML or raw JSON are rejected even when version=1.
+	for name, text := range map[string]string{
+		"yaml top-level cap":  "policyGroupImportVersion: 1\n" + clashSelect,
+		"yaml consent field":  "allowBuiltinProbeSubstitution: true\n" + clashSelect,
+		"json cap field":      `{"policyGroupImportVersion":1,"outbounds":[{"tag":"p","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}`,
+		"json consent field":  `{"allowBuiltinProbeSubstitution":true,"outbounds":[{"tag":"p","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}`,
+		"json clashCap field": `{"clashGroupImport":1,"outbounds":[{"tag":"p","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}]}`,
+	} {
+		for _, ver := range []int{0, 1} {
+			if resp, _ := callImport(map[string]any{"text": text, "policyGroupImportVersion": ver}); resp.Success {
+				t.Fatalf("forged %s (v=%d) unexpectedly succeeded: %+v", name, ver, resp)
+			}
+		}
+	}
+}

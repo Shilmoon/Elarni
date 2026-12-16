@@ -360,18 +360,23 @@ pub struct MergeRequest {
     /// while preserving v1 response shape when absent (Plan §2.4, §3.5).
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     pub policy_version: Option<u32>,
+    /// Trusted F7 capability version for raw `elarniGroups` admission (`0` = select-only default;
+    /// `1` = allow validated `fallback`/`url-test` DTOs). Never read from provider configs.
+    #[serde(default)]
+    pub policy_group_import_version: u32,
 }
 
 impl fmt::Debug for MergeRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "MergeRequest(previous={}, imported={}, has_selected={}, explicit={}, policy_version={:?})",
+            "MergeRequest(previous={}, imported={}, has_selected={}, explicit={}, policy_version={:?}, policy_group_import_version={})",
             self.previous.len(),
             self.imported.len(),
             self.selected.is_some(),
             self.explicit_import,
-            self.policy_version
+            self.policy_version,
+            self.policy_group_import_version
         )
     }
 }
@@ -542,6 +547,8 @@ struct RawStrictMergeRequest {
     now: f64,
     #[serde(default, deserialize_with = "crate::policy::some_non_null")]
     policy_version: Option<u32>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_group_import_version: Option<u32>,
 }
 
 impl<'de> Deserialize<'de> for StrictMergeRequest {
@@ -556,6 +563,9 @@ impl<'de> Deserialize<'de> for StrictMergeRequest {
             explicit_import: raw.explicit_import,
             now: raw.now,
             policy_version: raw.policy_version,
+            policy_group_import_version: raw
+                .policy_group_import_version
+                .unwrap_or(crate::profile::POLICY_GROUP_IMPORT_DISABLED),
         }))
     }
 }
@@ -704,7 +714,7 @@ fn logical_key(format: &str, name: &str, config: &Value) -> LogicalKey {
     (format.to_owned(), name.to_owned(), class, network, security)
 }
 
-/// Applies a stored group choice while the group still offers it.
+/// Applies a stored manual group choice while the group is still `select` and offers it.
 fn apply_group_overrides(config: &mut Value, overrides: &BTreeMap<String, String>) {
     if overrides.is_empty() {
         return;
@@ -713,6 +723,9 @@ fn apply_group_overrides(config: &mut Value, overrides: &BTreeMap<String, String
         return;
     };
     for group in groups {
+        if group.get("type").and_then(Value::as_str) != Some("select") {
+            continue;
+        }
         let Some(name) = group.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -791,6 +804,12 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         Some(v) if v == crate::policy::ROUTING_POLICY_VERSION => Some(v),
         Some(v) => return Err(SubscriptionError::UnsupportedPolicyVersion(v)),
     };
+    if !matches!(
+        request.policy_group_import_version,
+        crate::profile::POLICY_GROUP_IMPORT_DISABLED | crate::profile::POLICY_GROUP_IMPORT_V1
+    ) {
+        return Err(SubscriptionError::Invalid("policyGroupImportVersion"));
+    }
     if !request.now.is_finite() {
         return Err(SubscriptionError::Invalid("now"));
     }
@@ -827,6 +846,15 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
                 .ok_or(SubscriptionError::Invalid("skipped count"))?;
             skipped.kinds.push(refused_kind(node));
         } else {
+            if normalized_format(&node.format) == "xrayProfile"
+                && crate::profile::validate_elarni_groups(
+                    &node.config,
+                    request.policy_group_import_version,
+                )
+                .is_err()
+            {
+                return Err(SubscriptionError::Invalid("elarniGroups"));
+            }
             accepted.push(node);
         }
     }
@@ -1008,7 +1036,14 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
             apply_group_overrides(&mut config, &old.group_overrides);
             // A restored choice the provider's feed no longer supports (a member that now dials
             // through its own group, say) gives way to the provider's choice, which the app accepted.
-            if config != node.config && !compiles(&config) && compiles(&node.config) {
+            if config != node.config
+                && (crate::profile::validate_elarni_groups(
+                    &config,
+                    request.policy_group_import_version,
+                )
+                .is_err()
+                    || (!compiles(&config) && compiles(&node.config)))
+            {
                 config = node.config.clone();
             }
             let before = identity(old.config.clone());

@@ -118,6 +118,13 @@ type ClientImportRequest struct {
 	// Headers are the feed's headers as fetchSubscription returned them; the reply then reads what
 	// the provider said (provider) and takes the move hints from them when migrationHeaders is absent.
 	Headers map[string]string `json:"headers,omitempty"`
+	// PolicyGroupImportVersion is the trusted host capability for importing supported automatic
+	// Clash policy groups (0 = select-only default, 1 = parse fallback/url-test into provider-local
+	// DTOs). Must never be populated from untrusted YAML, JSON, headers, or provider directives.
+	PolicyGroupImportVersion int `json:"policyGroupImportVersion,omitempty"`
+	// AllowBuiltinProbeSubstitution records explicit caller consent to substitute Elarni's approved
+	// built-in checks when a Clash fallback/url-test group specifies a custom probe URL.
+	AllowBuiltinProbeSubstitution bool `json:"allowBuiltinProbeSubstitution,omitempty"`
 }
 
 type ConvertXrayJsonToShareLinksRequest struct {

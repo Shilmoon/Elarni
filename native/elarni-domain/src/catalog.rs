@@ -23,7 +23,9 @@ pub fn node_identity(config: Value) -> Value {
     }
     if let Some(groups) = config.get_mut("elarniGroups").and_then(Value::as_array_mut) {
         for group in groups {
-            if let Some(group) = group.as_object_mut() {
+            if let Some(group) = group.as_object_mut()
+                && group.get("type").and_then(Value::as_str) == Some("select")
+            {
                 group.remove("selected");
             }
         }
@@ -39,6 +41,25 @@ pub fn node_identity(config: Value) -> Value {
         }
     }
     config
+}
+
+/// Gates and validates provider-local `elarniGroups` on a catalog node config under the trusted
+/// F7 capability (`0` = select-only default; `1` = allow supported `fallback`/`url-test` DTOs).
+pub fn validate_node_policy_groups(
+    config: &Value,
+    policy_group_import_version: u32,
+) -> Result<Vec<crate::profile::ImportedPolicyGroup>, crate::compiler::CompileError> {
+    crate::profile::validate_elarni_groups(config, policy_group_import_version)
+}
+
+/// Validates provider-local `elarniGroups` under `policy_group_import_version` before computing
+/// canonical [`node_identity`].
+pub fn validated_node_identity(
+    config: Value,
+    policy_group_import_version: u32,
+) -> Result<Value, crate::compiler::CompileError> {
+    validate_node_policy_groups(&config, policy_group_import_version)?;
+    Ok(node_identity(config))
 }
 
 /// The REALITY values a panel such as 3x-ui picks anew on each fetch.

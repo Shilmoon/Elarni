@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	incylink "github.com/INCY-DEV/incy-link-encoder/go"
 	"github.com/makiuchi-d/gozxing"
@@ -1736,6 +1737,85 @@ func TestBase64FeedsWithBOMOrWrappedWithoutPadding(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		} else if len(result.Profiles) != 3 {
 			t.Errorf("%s: %d profiles, want 3", name, len(result.Profiles))
+		}
+	}
+}
+
+func TestClashAliasAmplificationDepthAndRawJSONElarniGroups(t *testing.T) {
+	v1 := ClientImportOptions{PolicyGroupImportVersion: PolicyGroupImportV1}
+
+	// 1. YAML alias amplification inside proxy-groups under v1 is rejected in bounded memory.
+	var bomb strings.Builder
+	bomb.WriteString("proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: url-test, proxies: &g0 [one, one, one, one]}\n")
+	for i := 1; i <= 12; i++ {
+		fmt.Fprintf(&bomb, "  - {name: G%d, type: select, proxies: &g%d [*g%d, *g%d, *g%d, *g%d]}\n", i, i, i-1, i-1, i-1, i-1)
+	}
+	if _, err := ImportClientProfilesWithOptions(bomb.String(), v1); err == nil || !strings.Contains(err.Error(), "aliases expand too far") {
+		t.Fatalf("proxy-groups alias bomb = %v, want aliases expand too far", err)
+	}
+	// Deep YAML nesting (> maxClashYAMLDepth) is rejected cleanly.
+	deep := "proxies:\n  - {name: one, type: socks5, server: 127.0.0.1, port: 1080}\nproxy-groups:\n  - {name: A, type: url-test, proxies: " +
+		strings.Repeat("[", 140) + "one" + strings.Repeat("]", 140) + "}\n"
+	if _, err := ImportClientProfilesWithOptions(deep, v1); err == nil || !strings.Contains(err.Error(), "YAML exceeds depth limit") {
+		t.Fatalf("deep YAML = %v, want depth limit error", err)
+	}
+
+	// 2. Raw JSON elarniGroups gating in Go (import v0, startup ValidateClientFileAccess, and import v1).
+	socks := func(tag string, extra string) string {
+		return `{"tag":"` + tag + `","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}` + extra + `}`
+	}
+	validAutoRaw := `{"outbounds":[` + socks("one", "") + `,` + socks("two", "") + `,{"tag":"AUTO","protocol":"blackhole","settings":{}},{"tag":"FB","protocol":"blackhole","settings":{}},{"tag":"PROXY","protocol":"blackhole","settings":{}},{"tag":"DIRECT","protocol":"freedom","settings":{}},{"tag":"REJECT","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["one","two"],"intervalSeconds":300,"toleranceMs":50},{"name":"FB","type":"fallback","options":["two","one"],"intervalSeconds":60},{"name":"PROXY","type":"select","options":["AUTO","FB","DIRECT","REJECT"],"selected":"AUTO"}]}`
+	validSelectRaw := `{"outbounds":[` + socks("one", "") + `,{"tag":"PROXY","protocol":"blackhole","settings":{}},{"tag":"DIRECT","protocol":"freedom","settings":{}}],"elarniGroups":[{"name":"PROXY","type":"select","options":["one","DIRECT"],"selected":"one"}]}`
+
+	// Disabled (0) and runtime startup boundary reject automatic raw JSON (object AND array -> no partial import!).
+	if _, err := ImportClientProfiles(validAutoRaw); !errors.Is(err, ErrInvalidElarniGroups) {
+		t.Fatalf("raw JSON auto with v=0 = %v, want ErrInvalidElarniGroups", err)
+	}
+	if _, err := ImportClientProfiles("[" + validSelectRaw + "," + validAutoRaw + "]"); !errors.Is(err, ErrInvalidElarniGroups) {
+		t.Fatalf("raw JSON array with auto and v=0 = %v, want whole-import ErrInvalidElarniGroups", err)
+	}
+	if err := ValidateClientFileAccess([]byte(validAutoRaw)); !errors.Is(err, ErrInvalidElarniGroups) {
+		t.Fatalf("ValidateClientFileAccess accepted automatic raw JSON elarniGroups: %v", err)
+	}
+	if _, err := ImportClientProfiles(validSelectRaw); err != nil {
+		t.Fatalf("raw JSON select with v=0 failed: %v", err)
+	}
+	if _, err := ImportClientProfilesWithOptions(validAutoRaw, v1); err != nil {
+		t.Fatalf("raw JSON auto with v=1 failed: %v", err)
+	}
+
+	// Exhaustive invalid raw JSON elarniGroups cases under v1.
+	badRaw := map[string]string{
+		"interval below 60":         `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"intervalSeconds":59}]}`,
+		"interval above 3600":       `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","options":["one"],"intervalSeconds":3601}]}`,
+		"interval float":            `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"intervalSeconds":300.0}]}`,
+		"tolerance negative":        `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"toleranceMs":-1}]}`,
+		"tolerance above max":       `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"toleranceMs":60001}]}`,
+		"tolerance on fallback":     `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","options":["one"],"toleranceMs":50}]}`,
+		"selected on auto":          `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"selected":"one"}]}`,
+		"forged url field":          `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"url":"https://evil.invalid/204"}]}`,
+		"forged lazy field":         `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"],"lazy":true}]}`,
+		"unsupported type":          `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"load-balance","options":["one"]}]}`,
+		"DIRECT in auto":            `{"outbounds":[` + socks("one", "") + `,{"tag":"DIRECT","protocol":"freedom","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one","DIRECT"]}]}`,
+		"freedom in auto":           `{"outbounds":[` + socks("one", "") + `,{"tag":"free","protocol":"freedom","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","options":["one","free"]}]}`,
+		"nested group in auto":      `{"outbounds":[` + socks("one", "") + `,{"tag":"S","protocol":"blackhole","settings":{}},{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"S","type":"select","options":["one"],"selected":"one"},{"name":"A","type":"url-test","options":["S"]}]}`,
+		"dup option in auto":        `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one","one"]}]}`,
+		"non-blackhole placeholder": `{"outbounds":[` + socks("one", "") + `,` + socks("A", "") + `],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"dangling outbound":         `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one","missing"]}]}`,
+		"unselected hidden cycle":   `{"outbounds":[` + socks("one", "") + `,{"tag":"P","protocol":"blackhole","settings":{}},{"tag":"C1","protocol":"blackhole","settings":{}},{"tag":"C2","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"P","type":"select","options":["one","C1"],"selected":"one"},{"name":"C1","type":"select","options":["C2"],"selected":"C2"},{"name":"C2","type":"select","options":["C1"],"selected":"C1"}]}`,
+		"chained auto dialer":       `{"outbounds":[` + socks("hop", "") + `,` + socks("one", `,"streamSettings":{"sockopt":{"dialerProxy":"hop"}}`) + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"chained auto proxySet":     `{"outbounds":[` + socks("hop", "") + `,` + socks("one", `,"proxySettings":{"tag":"hop"}`) + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"fallback","options":["one"]}]}`,
+		"dialer targets auto":       `{"outbounds":[` + socks("one", "") + `,` + socks("two", `,"streamSettings":{"sockopt":{"dialerProxy":"A"}}`) + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}]}`,
+		"balancer wildcard auto":    `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"balancers":[{"tag":"b","selector":[""]}]}}`,
+		"balancer fallback auto":    `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"routing":{"balancers":[{"tag":"b","selector":["one"],"fallbackTag":"A"}]}}`,
+		"observatory wildcard auto": `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"A","type":"url-test","options":["one"]}],"observatory":{"subjectSelector":[""]}}`,
+		"miscased elarniGroups":     `{"outbounds":[` + socks("one", "") + `,{"tag":"A","protocol":"blackhole","settings":{}}],"ElarniGroups":[{"name":"A","type":"select","options":["one"],"selected":"one"}]}`,
+		"nested elarniGroups":       `{"outbounds":[` + socks("one", "") + `],"routing":{"elarniGroups":[]}}`,
+		"forged cap nested":         `{"outbounds":[` + socks("one", `,"policyGroupImportVersion":1`) + `]}`,
+	}
+	for name, raw := range badRaw {
+		if _, err := ImportClientProfilesWithOptions(raw, v1); err == nil {
+			t.Errorf("invalid raw JSON case %q unexpectedly accepted", name)
 		}
 	}
 }

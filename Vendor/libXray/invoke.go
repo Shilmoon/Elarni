@@ -117,11 +117,15 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 	case LibXrayMethodConvertShareLinksToXrayJson:
 		return invokeConvertShareLinksToXrayJson(request.Payload)
 	case LibXrayMethodImportClientProfiles:
-		payload, err := decodePayload[ClientImportRequest](request.Payload)
+		payload, err := decodeClientImportPayload(request.Payload)
 		if err != nil {
-			return encodeInvokeResponse(nil, errors.New("invalid client import payload"))
+			return encodeInvokeResponse(nil, err)
 		}
-		result, err := share.ImportFeedProfiles(payload.Text, payload.SourceURL)
+		opts := share.ClientImportOptions{
+			PolicyGroupImportVersion:      payload.PolicyGroupImportVersion,
+			AllowBuiltinProbeSubstitution: payload.AllowBuiltinProbeSubstitution,
+		}
+		result, err := share.ImportFeedProfilesWithOptions(payload.Text, payload.SourceURL, opts)
 		if payload.MigrationHeaders == nil && payload.Headers != nil {
 			payload.MigrationHeaders = map[string]string{}
 			for _, key := range []string{"new-url", "new-domain", "fallback-url"} {
@@ -369,6 +373,124 @@ func decodePayload[T any](payload json.RawMessage) (T, error) {
 	}
 	err := json.Unmarshal(payload, &request)
 	return request, err
+}
+
+// decodeClientImportPayload strictly decodes the closed importClientProfiles payload so duplicate,
+// case-folded, unknown, or out-of-range capability fields are rejected before import begins.
+func decodeClientImportPayload(payload json.RawMessage) (ClientImportRequest, error) {
+	var req ClientImportRequest
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return req, nil
+	}
+	val, err := share.DecodeStrictJSONNumbers(trimmed)
+	if err != nil {
+		return req, errors.New("invalid client import payload")
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return req, errors.New("invalid client import payload")
+	}
+	decodeStringMap := func(raw any) (map[string]string, error) {
+		if raw == nil {
+			return nil, nil
+		}
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return nil, errors.New("invalid client import payload")
+		}
+		out := make(map[string]string, len(m))
+		for k, v := range m {
+			s, ok := v.(string)
+			if !ok {
+				return nil, errors.New("invalid client import payload")
+			}
+			out[k] = s
+		}
+		return out, nil
+	}
+	for key, raw := range obj {
+		switch key {
+		case "text":
+			if raw == nil {
+				continue
+			}
+			s, ok := raw.(string)
+			if !ok {
+				return req, errors.New("invalid client import payload")
+			}
+			req.Text = s
+		case "sourceURL":
+			if raw == nil {
+				continue
+			}
+			s, ok := raw.(string)
+			if !ok {
+				return req, errors.New("invalid client import payload")
+			}
+			req.SourceURL = s
+		case "migrationHeaders":
+			m, err := decodeStringMap(raw)
+			if err != nil {
+				return req, err
+			}
+			req.MigrationHeaders = m
+		case "headers":
+			m, err := decodeStringMap(raw)
+			if err != nil {
+				return req, err
+			}
+			req.Headers = m
+		case "policyGroupImportVersion":
+			num, ok := raw.(json.Number)
+			if !ok {
+				return req, errors.New("invalid client import payload")
+			}
+			version, ok := parseStrictIntToken(num.String())
+			if !ok {
+				return req, errors.New("invalid client import payload")
+			}
+			if version != share.PolicyGroupImportDisabled && version != share.PolicyGroupImportV1 {
+				return req, fmt.Errorf("%w: %d", share.ErrUnsupportedPolicyGroupImport, version)
+			}
+			req.PolicyGroupImportVersion = int(version)
+		case "allowBuiltinProbeSubstitution":
+			b, ok := raw.(bool)
+			if !ok {
+				return req, errors.New("invalid client import payload")
+			}
+			req.AllowBuiltinProbeSubstitution = b
+		default:
+			return req, errors.New("invalid client import payload")
+		}
+	}
+	return req, nil
+}
+
+func parseStrictIntToken(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, false
+	}
+	start := 0
+	if raw[0] == '-' {
+		start = 1
+		if len(raw) == 1 {
+			return 0, false
+		}
+	}
+	if len(raw)-start > 1 && raw[start] == '0' {
+		return 0, false
+	}
+	if start == 1 && raw[1] == '0' {
+		return 0, false
+	}
+	for i := start; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	return v, err == nil
 }
 
 func encodeInvokeResponse(data any, err error) string {

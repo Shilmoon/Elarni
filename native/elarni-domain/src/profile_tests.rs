@@ -13153,4 +13153,373 @@ mod endpoint_ownership_readiness_tests {
             Some("198.51.100.77")
         );
     }
+
+    #[test]
+    fn clash_capability_gated_elarni_groups_parity_and_gating() {
+        use super::node;
+        use crate::catalog::{
+            node_identity, node_identity_digest, validate_node_policy_groups,
+            validated_node_identity,
+        };
+        use crate::profile::{
+            ImportedGroupType, ImportedPolicyGroup, parse_and_validate_elarni_groups_json,
+            validate_elarni_groups,
+        };
+        use crate::subscription::{MergeRequest, SubscriptionError, merge};
+
+        let valid_auto = json!({
+            "outbounds": [
+                node("one", "one.example.com"),
+                node("two", "two.example.com"),
+                {"tag": "AUTO", "protocol": "blackhole", "settings": {}},
+                {"tag": "FB", "protocol": "blackhole", "settings": {}},
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}},
+                {"tag": "REJECT", "protocol": "blackhole", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 300, "toleranceMs": 50},
+                {"name": "FB", "type": "fallback", "options": ["two", "one"], "intervalSeconds": 60},
+                {"name": "PROXY", "type": "select", "options": ["AUTO", "FB", "DIRECT", "REJECT"], "selected": "AUTO"}
+            ]
+        });
+        let valid_select = json!({
+            "outbounds": [
+                node("one", "one.example.com"),
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "PROXY", "type": "select", "options": ["one", "DIRECT"], "selected": "one"}
+            ]
+        });
+
+        // 1. Capability disabled (0) rejects automatic elarniGroups consistently across profile,
+        //    compile_profile (PR 24 does not execute imported auto groups), catalog, and subscription merge,
+        //    while existing select profiles keep working identically.
+        assert!(validate_elarni_groups(&valid_auto, 0).is_err());
+        assert!(validate_node_policy_groups(&valid_auto, 0).is_err());
+        assert!(validated_node_identity(valid_auto.clone(), 0).is_err());
+        assert!(
+            compile_profile(
+                valid_auto.clone(),
+                None,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+                None,
+            )
+            .is_err()
+        );
+        assert!(validate_elarni_groups(&valid_select, 0).is_ok());
+        assert!(validated_node_identity(valid_select.clone(), 0).is_ok());
+        assert!(
+            compile_profile(
+                valid_select.clone(),
+                None,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &RuntimeOptions::default(),
+                None,
+            )
+            .is_ok()
+        );
+
+        // Out-of-range capability versions fail closed.
+        for bad_ver in [2_u32, 99] {
+            assert!(validate_elarni_groups(&valid_select, bad_ver).is_err());
+            assert!(validate_elarni_groups(&valid_auto, bad_ver).is_err());
+        }
+
+        // 2. Enabled (1) parses exact typed provider-local DTOs and catalog identities preserve
+        //    automatic group strategy/interval/tolerance without stripping forged selected fields.
+        let parsed = validate_elarni_groups(&valid_auto, 1).expect("v1 auto groups valid");
+        assert_eq!(
+            parsed,
+            vec![
+                ImportedPolicyGroup {
+                    name: "AUTO".into(),
+                    kind: ImportedGroupType::UrlTest,
+                    options: vec!["one".into(), "two".into()],
+                    selected: None,
+                    interval_seconds: Some(300),
+                    tolerance_ms: Some(50),
+                },
+                ImportedPolicyGroup {
+                    name: "FB".into(),
+                    kind: ImportedGroupType::Fallback,
+                    options: vec!["two".into(), "one".into()],
+                    selected: None,
+                    interval_seconds: Some(60),
+                    tolerance_ms: None,
+                },
+                ImportedPolicyGroup {
+                    name: "PROXY".into(),
+                    kind: ImportedGroupType::Select,
+                    options: vec!["AUTO".into(), "FB".into(), "DIRECT".into(), "REJECT".into()],
+                    selected: Some("AUTO".into()),
+                    interval_seconds: None,
+                    tolerance_ms: None,
+                },
+            ]
+        );
+        let mut tweaked = valid_auto.clone();
+        tweaked["elarniGroups"][0]["toleranceMs"] = json!(100);
+        assert_ne!(
+            validated_node_identity(valid_auto.clone(), 1).unwrap(),
+            validated_node_identity(tweaked.clone(), 1).unwrap()
+        );
+        assert_ne!(
+            node_identity_digest(&valid_auto),
+            node_identity_digest(&tweaked)
+        );
+        let mut forged_sel = valid_auto.clone();
+        forged_sel["elarniGroups"][0]["selected"] = json!("one");
+        assert_ne!(node_identity(valid_auto.clone()), node_identity(forged_sel));
+
+        // 3. subscription::merge gates raw elarniGroups (default 0 rejects whole merge without partial
+        //    replacement; v1 accepts valid auto groups and never writes manual overrides onto them).
+        let merge_req = |ver: Option<u32>, imported: Vec<Value>, previous: Vec<Value>| {
+            let mut payload = json!({
+                "previous": previous,
+                "imported": imported,
+                "now": 100.0,
+            });
+            if let Some(v) = ver {
+                payload["policyGroupImportVersion"] = json!(v);
+            }
+            serde_json::from_value::<MergeRequest>(payload).unwrap()
+        };
+        let auto_imported = json!({"format": "xrayProfile", "config": valid_auto, "name": "Auto"});
+        let sel_imported =
+            json!({"format": "xrayProfile", "config": valid_select, "name": "Select"});
+        assert_eq!(
+            merge(merge_req(
+                None,
+                vec![sel_imported.clone(), auto_imported.clone()],
+                vec![]
+            ))
+            .err(),
+            Some(SubscriptionError::Invalid("elarniGroups"))
+        );
+        assert_eq!(
+            merge(merge_req(Some(2), vec![sel_imported.clone()], vec![])).err(),
+            Some(SubscriptionError::Invalid("policyGroupImportVersion"))
+        );
+        let prev_with_overrides = json!({
+            "id": "p1",
+            "format": "xrayProfile",
+            "config": valid_auto,
+            "name": "Auto",
+            "groupOverrides": {"AUTO": "two", "FB": "one", "PROXY": "FB"}
+        });
+        let merged = merge(merge_req(
+            Some(1),
+            vec![auto_imported],
+            vec![prev_with_overrides],
+        ))
+        .expect("v1 merge accepts valid automatic elarniGroups");
+        let updated = merged.nodes[0]
+            .config
+            .as_ref()
+            .expect("PROXY override applied");
+        assert!(updated["elarniGroups"][0].get("selected").is_none());
+        assert!(updated["elarniGroups"][1].get("selected").is_none());
+        assert_eq!(updated["elarniGroups"][2]["selected"], json!("FB"));
+
+        // 4. Exhaustive negative matrix under v1 (Go/Rust parity).
+        let mut chained_dialer = node("one", "one.example.com");
+        chained_dialer["streamSettings"] = json!({"sockopt": {"dialerProxy": "two"}});
+        let mut chained_dl = node("one", "one.example.com");
+        chained_dl["streamSettings"] = json!({
+            "network": "xhttp",
+            "sockopt": {"penetrate": true},
+            "xhttpSettings": {"extra": {"downloadSettings": {"sockopt": {"dialerProxy": "two"}}}}
+        });
+        let mut chained_proxy_set = node("one", "one.example.com");
+        chained_proxy_set["proxySettings"] = json!({"tag": "two"});
+        let mut dials_auto = node("two", "two.example.com");
+        dials_auto["streamSettings"] = json!({"sockopt": {"dialerProxy": "A"}});
+
+        let rejected_values: &[(&str, Value)] = &[
+            (
+                "interval below 60",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"], "intervalSeconds": 59}]}),
+            ),
+            (
+                "interval above 3600",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "fallback", "options": ["one"], "intervalSeconds": 3601}]}),
+            ),
+            (
+                "interval float",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"], "intervalSeconds": 300.0}]}),
+            ),
+            (
+                "tolerance negative",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"], "toleranceMs": -1}]}),
+            ),
+            (
+                "tolerance above max",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"], "toleranceMs": 60001}]}),
+            ),
+            (
+                "tolerance on fallback",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "fallback", "options": ["one"], "toleranceMs": 50}]}),
+            ),
+            (
+                "selected on auto",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"], "selected": "one"}]}),
+            ),
+            (
+                "forged url field",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"], "url": "https://evil.invalid/204"}]}),
+            ),
+            (
+                "forged lazy field",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"], "lazy": true}]}),
+            ),
+            (
+                "unsupported strategy",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "load-balance", "options": ["one"]}]}),
+            ),
+            (
+                "DIRECT in auto",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "DIRECT", "protocol": "freedom"}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one", "DIRECT"]}]}),
+            ),
+            (
+                "REJECT in fallback",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "REJECT", "protocol": "blackhole"}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "fallback", "options": ["one", "REJECT"]}]}),
+            ),
+            (
+                "nested group in auto",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "S", "protocol": "blackhole"}, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "S", "type": "select", "options": ["one"], "selected": "one"}, {"name": "A", "type": "url-test", "options": ["S"]}]}),
+            ),
+            (
+                "dup option in auto",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one", "one"]}]}),
+            ),
+            (
+                "non-blackhole placeholder",
+                json!({"outbounds": [node("one", "a.test"), node("A", "b.test")], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "dangling outbound",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one", "missing"]}]}),
+            ),
+            (
+                "unselected hidden cycle",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "P", "protocol": "blackhole"}, {"tag": "C1", "protocol": "blackhole"}, {"tag": "C2", "protocol": "blackhole"}], "elarniGroups": [{"name": "P", "type": "select", "options": ["one", "C1"], "selected": "one"}, {"name": "C1", "type": "select", "options": ["C2"], "selected": "C2"}, {"name": "C2", "type": "select", "options": ["C1"], "selected": "C1"}]}),
+            ),
+            (
+                "chained dialerProxy",
+                json!({"outbounds": [chained_dialer, node("two", "b.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "chained penetrate download",
+                json!({"outbounds": [chained_dl, node("two", "b.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "chained proxySettings",
+                json!({"outbounds": [chained_proxy_set, node("two", "b.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "fallback", "options": ["one"]}]}),
+            ),
+            (
+                "dialer targets auto",
+                json!({"outbounds": [node("one", "a.test"), dials_auto, {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "balancer wildcard auto",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}], "routing": {"balancers": [{"tag": "b", "selector": [""]}]}}),
+            ),
+            (
+                "balancer fallback auto",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}], "routing": {"balancers": [{"tag": "b", "selector": ["one"], "fallbackTag": "A"}]}}),
+            ),
+            (
+                "observatory wildcard auto",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "elarniGroups": [{"name": "A", "type": "url-test", "options": ["one"]}], "observatory": {"subjectSelector": [""]}}),
+            ),
+            (
+                "reserved exact tag",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "elarni-exact:a", "protocol": "blackhole"}], "elarniGroups": [{"name": "elarni-exact:a", "type": "url-test", "options": ["one"]}]}),
+            ),
+            (
+                "forged cap top-level",
+                json!({"policyGroupImportVersion": 1, "outbounds": [node("one", "a.test")]}),
+            ),
+            (
+                "forged consent nested",
+                json!({"outbounds": [node("one", "a.test")], "routing": {"allowBuiltinProbeSubstitution": true}}),
+            ),
+            (
+                "forged clashCap",
+                json!({"clashGroupImport": 1, "outbounds": [node("one", "a.test")]}),
+            ),
+            (
+                "miscased elarniGroups",
+                json!({"outbounds": [node("one", "a.test"), {"tag": "A", "protocol": "blackhole"}], "ElarniGroups": [{"name": "A", "type": "select", "options": ["one"], "selected": "one"}]}),
+            ),
+            (
+                "nested elarniGroups",
+                json!({"outbounds": [node("one", "a.test")], "routing": {"elarniGroups": []}}),
+            ),
+        ];
+        for (name, bad) in rejected_values {
+            assert!(
+                validate_elarni_groups(bad, 1).is_err(),
+                "invalid raw JSON case {name} unexpectedly passed validate_elarni_groups"
+            );
+        }
+        // Duplicate JSON keys inside raw JSON elarniGroups are rejected by strict raw parser.
+        let dup_raw = r#"{"outbounds":[{"tag":"one","protocol":"vless","settings":{"address":"a.test","port":443}},{"tag":"A","protocol":"blackhole"}],"elarniGroups":[{"name":"A","type":"select","type":"url-test","options":["one"]}]}"#;
+        assert!(parse_and_validate_elarni_groups_json(dup_raw, 1).is_err());
+
+        // StrictMergeRequest (`policyVersion: 1`) rejects explicit null and unknown values for
+        // policyGroupImportVersion and gates raw automatic elarniGroups identically.
+        let ffi_merge = |payload: Value| -> (u32, Value) {
+            let req =
+                json!({"schemaVersion": 1, "operation": "subscriptionMerge", "payload": payload});
+            let bytes = serde_json::to_vec(&req).unwrap();
+            let handle = crate::ffi::elarni_handle_new();
+            let mut out = crate::ffi::ElarniBuffer::default();
+            let status = unsafe {
+                crate::ffi::elarni_request(handle, bytes.as_ptr(), bytes.len(), &mut out)
+            };
+            let reply: Value = if !out.data.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(out.data, out.len) };
+                serde_json::from_slice(slice).unwrap()
+            } else {
+                Value::Null
+            };
+            unsafe {
+                crate::ffi::elarni_buffer_free(out);
+                crate::ffi::elarni_handle_free(handle);
+            }
+            (status, reply)
+        };
+        let (st_null, _) = ffi_merge(json!({
+            "policyVersion": 1,
+            "policyGroupImportVersion": null,
+            "previous": [],
+            "imported": [sel_imported.clone()],
+            "now": 100.0
+        }));
+        assert_eq!(st_null, crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT);
+        let (st_dis, _) = ffi_merge(json!({
+            "policyVersion": 1,
+            "previous": [],
+            "imported": [{"format": "xrayProfile", "config": valid_auto.clone(), "name": "Auto"}],
+            "now": 100.0
+        }));
+        assert_eq!(st_dis, crate::ffi::ELARNI_STATUS_INVALID_ARGUMENT);
+        let (st_ok, reply_ok) = ffi_merge(json!({
+            "policyVersion": 1,
+            "policyGroupImportVersion": 1,
+            "previous": [],
+            "imported": [{"format": "xrayProfile", "config": valid_auto, "name": "Auto"}],
+            "now": 100.0
+        }));
+        assert_eq!(st_ok, crate::ffi::ELARNI_STATUS_OK, "{reply_ok}");
+    }
 }

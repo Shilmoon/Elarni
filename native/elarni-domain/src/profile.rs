@@ -2746,29 +2746,466 @@ pub(crate) fn fake_dns_sniffing() -> Value {
     json!({"enabled": true, "destOverride": ["fakedns", "http", "tls", "quic"], "routeOnly": true})
 }
 
-// Clash select groups remain user choices. Resolve aliases against an immutable
-// copy so choosing a nested group cannot overwrite another group's source.
-pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileError> {
-    let Some(groups) = profile
-        .as_object_mut()
-        .ok_or(CompileError::InvalidOutbound)?
-        .remove("elarniGroups")
-    else {
-        return Ok(());
-    };
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Group {
-        name: String,
-        #[serde(rename = "type")]
-        kind: String,
-        options: Vec<String>,
-        selected: String,
+pub(crate) const POLICY_GROUP_IMPORT_DISABLED: u32 = 0;
+pub(crate) const POLICY_GROUP_IMPORT_V1: u32 = 1;
+pub(crate) const MIN_CLASH_GROUP_INTERVAL_SECONDS: u32 = 60;
+pub(crate) const MAX_CLASH_GROUP_INTERVAL_SECONDS: u32 = 3_600;
+pub(crate) const MAX_CLASH_GROUP_TOLERANCE_MS: u32 = 60_000;
+
+/// Strategy of an imported Clash/Mihomo provider-local policy group (Plan §3.7 F7).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImportedGroupType {
+    Select,
+    Fallback,
+    UrlTest,
+}
+
+/// Validated provider-local `elarniGroups` entry parsed behind the F7 import capability gate.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedPolicyGroup {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: ImportedGroupType,
+    pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_seconds: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerance_ms: Option<u32>,
+}
+
+fn is_reserved_clash_tag(tag: &str) -> bool {
+    tag.get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("elarni-policy-"))
+        || tag
+            .get(..13)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("elarni-exact:"))
+}
+
+fn is_forged_capability_key(folded: &str) -> bool {
+    matches!(
+        folded,
+        "policygroupimportversion" | "allowbuiltinprobesubstitution" | "clashgroupimport"
+    )
+}
+
+fn folded_object_value<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    want: &str,
+) -> Option<&'a Value> {
+    object
+        .iter()
+        .find(|(key, _)| fold_key(key) == want)
+        .map(|(_, value)| value)
+}
+
+fn validate_no_forged_capabilities_or_nested_groups(
+    value: &Value,
+    field: &str,
+    nested: bool,
+) -> Result<(), CompileError> {
+    match value {
+        Value::Object(object) => {
+            if field == "headers" {
+                return Ok(());
+            }
+            for (key, child) in object {
+                if !nested && (key == "remarks" || key == "name" || key == "inbounds") {
+                    continue;
+                }
+                let folded = fold_key(key);
+                if is_forged_capability_key(&folded) {
+                    return Err(CompileError::InvalidOutbound);
+                }
+                if folded == "elarnigroups" && (nested || key != "elarniGroups") {
+                    return Err(CompileError::InvalidOutbound);
+                }
+                let next_field = if folded == "headers" { "headers" } else { "" };
+                validate_no_forged_capabilities_or_nested_groups(child, next_field, true)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_no_forged_capabilities_or_nested_groups(item, field, true)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    let groups: Vec<Group> =
-        serde_json::from_value(groups).map_err(|_| CompileError::InvalidOutbound)?;
+}
+
+fn collect_outbound_dialer_targets(
+    outbound: &serde_json::Map<String, Value>,
+) -> Result<Vec<&str>, CompileError> {
+    let mut targets = Vec::new();
+    if let Some(proxy) = folded_object_value(outbound, "proxysettings").filter(|v| !v.is_null()) {
+        let proxy_obj = proxy.as_object().ok_or(CompileError::InvalidOutbound)?;
+        if let Some(tag_val) = folded_object_value(proxy_obj, "tag").filter(|v| !v.is_null()) {
+            let tag = tag_val.as_str().ok_or(CompileError::InvalidOutbound)?;
+            if !tag.is_empty() {
+                targets.push(tag);
+            }
+        }
+    }
+    fn walk<'a>(
+        value: &'a Value,
+        field: &str,
+        targets: &mut Vec<&'a str>,
+    ) -> Result<(), CompileError> {
+        match value {
+            Value::Object(object) => {
+                if field == "headers" {
+                    return Ok(());
+                }
+                for (key, child) in object {
+                    let folded = fold_key(key);
+                    if folded == "dialerproxy" {
+                        if !child.is_null() {
+                            let tag = child.as_str().ok_or(CompileError::InvalidOutbound)?;
+                            if !tag.is_empty() {
+                                targets.push(tag);
+                            }
+                        }
+                        continue;
+                    }
+                    let next_field = if folded == "headers" { "headers" } else { "" };
+                    walk(child, next_field, targets)?;
+                }
+                Ok(())
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, field, targets)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    for (key, child) in outbound {
+        let folded = fold_key(key);
+        if folded == "dialerproxy" {
+            if !child.is_null() {
+                let tag = child.as_str().ok_or(CompileError::InvalidOutbound)?;
+                if !tag.is_empty() {
+                    targets.push(tag);
+                }
+            }
+            continue;
+        }
+        let next_field = if folded == "headers" { "headers" } else { "" };
+        walk(child, next_field, &mut targets)?;
+    }
+    Ok(targets)
+}
+
+fn selector_matches_any_tag(raw_selector: &Value, targets: &BTreeSet<&str>) -> bool {
+    let matches_str = |sel: &str| targets.iter().any(|tag| selector_matches(tag, sel));
+    match raw_selector {
+        Value::String(text) => text.split(',').any(matches_str),
+        Value::Array(items) => items.iter().filter_map(Value::as_str).any(matches_str),
+        _ => false,
+    }
+}
+
+/// Parses and validates raw profile JSON bytes (rejecting duplicate object keys) and gates its
+/// provider-local `elarniGroups` DTOs under the trusted `policy_group_import_version` capability.
+pub fn parse_and_validate_elarni_groups_json(
+    raw: &str,
+    policy_group_import_version: u32,
+) -> Result<Vec<ImportedPolicyGroup>, CompileError> {
+    let parsed: crate::policy::UniqueJsonValue =
+        serde_json::from_str(raw).map_err(|_| CompileError::InvalidOutbound)?;
+    validate_elarni_groups(&parsed.0, policy_group_import_version)
+}
+
+/// Validates and gates provider-local `elarniGroups` DTOs in a decoded profile under the trusted
+/// F7 capability (`0` = select-only default; `1` = allow supported `fallback`/`url-test` DTOs).
+/// Validates all branches (including unselected ones) and rejects forged capabilities, cycles,
+/// dangling references, nested automatic groups, `DIRECT`/`REJECT` inside automatic groups,
+/// chained automatic members, and unsafe selector/dialer references targeting automatic groups.
+pub fn validate_elarni_groups(
+    profile: &Value,
+    policy_group_import_version: u32,
+) -> Result<Vec<ImportedPolicyGroup>, CompileError> {
+    if !matches!(
+        policy_group_import_version,
+        POLICY_GROUP_IMPORT_DISABLED | POLICY_GROUP_IMPORT_V1
+    ) {
+        return Err(CompileError::InvalidOutbound);
+    }
+    crate::compiler::reject_ambiguous_keys(profile)?;
+    validate_no_forged_capabilities_or_nested_groups(profile, "", false)?;
+    let root = profile.as_object().ok_or(CompileError::InvalidOutbound)?;
+    let Some(raw_groups) = root.get("elarniGroups") else {
+        return Ok(Vec::new());
+    };
+    let groups = raw_groups.as_array().ok_or(CompileError::InvalidOutbound)?;
     if groups.len() > 1024 {
         return Err(CompileError::InvalidOutbound);
+    }
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let outbounds = folded_object_value(root, "outbounds")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty() && items.len() <= 1024)
+        .ok_or(CompileError::InvalidOutbound)?;
+    let mut outbound_by_tag: BTreeMap<&str, &serde_json::Map<String, Value>> = BTreeMap::new();
+    let mut outbound_proto: BTreeMap<&str, String> = BTreeMap::new();
+    for outbound in outbounds {
+        let obj = outbound.as_object().ok_or(CompileError::InvalidOutbound)?;
+        let tag = folded_object_value(obj, "tag")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty() && t.len() <= 256 && !t.chars().any(char::is_control))
+            .ok_or(CompileError::InvalidOutbound)?;
+        let proto = folded_object_value(obj, "protocol")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .ok_or(CompileError::InvalidOutbound)?;
+        if outbound_by_tag.insert(tag, obj).is_some() {
+            return Err(CompileError::InvalidOutbound);
+        }
+        outbound_proto.insert(tag, proto.to_ascii_lowercase());
+    }
+
+    let mut parsed_groups = Vec::with_capacity(groups.len());
+    let mut group_types: BTreeMap<&str, ImportedGroupType> = BTreeMap::new();
+    let mut group_options: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut auto_groups: BTreeSet<&str> = BTreeSet::new();
+
+    for raw_group in groups {
+        let obj = raw_group.as_object().ok_or(CompileError::InvalidOutbound)?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "name" | "type" | "options" | "selected" | "intervalSeconds" | "toleranceMs"
+            ) {
+                return Err(CompileError::InvalidOutbound);
+            }
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| {
+                !n.is_empty()
+                    && n.len() <= 256
+                    && !n.chars().any(char::is_control)
+                    && !is_reserved_clash_tag(n)
+            })
+            .ok_or(CompileError::InvalidOutbound)?;
+        if group_types.contains_key(name) || !outbound_by_tag.contains_key(name) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        let kind_str = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or(CompileError::InvalidOutbound)?;
+        let kind = match kind_str {
+            "select" => ImportedGroupType::Select,
+            "fallback" if policy_group_import_version == POLICY_GROUP_IMPORT_V1 => {
+                auto_groups.insert(name);
+                ImportedGroupType::Fallback
+            }
+            "url-test" if policy_group_import_version == POLICY_GROUP_IMPORT_V1 => {
+                auto_groups.insert(name);
+                ImportedGroupType::UrlTest
+            }
+            _ => return Err(CompileError::InvalidOutbound),
+        };
+        let raw_opts = obj
+            .get("options")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty() && arr.len() <= 1024)
+            .ok_or(CompileError::InvalidOutbound)?;
+        let mut opts = Vec::with_capacity(raw_opts.len());
+        for item in raw_opts {
+            let opt = item
+                .as_str()
+                .filter(|o| {
+                    !o.is_empty()
+                        && o.len() <= 256
+                        && !o.chars().any(char::is_control)
+                        && !is_reserved_clash_tag(o)
+                })
+                .ok_or(CompileError::InvalidOutbound)?;
+            if !outbound_by_tag.contains_key(opt) {
+                return Err(CompileError::InvalidOutbound);
+            }
+            opts.push(opt);
+        }
+        let selected_val = obj.get("selected");
+        let interval_val = obj.get("intervalSeconds");
+        let tolerance_val = obj.get("toleranceMs");
+        let (selected, interval_seconds, tolerance_ms) = match kind {
+            ImportedGroupType::Select => {
+                if interval_val.is_some() || tolerance_val.is_some() {
+                    return Err(CompileError::InvalidOutbound);
+                }
+                let sel = selected_val
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && opts.contains(s))
+                    .ok_or(CompileError::InvalidOutbound)?;
+                (Some(sel.to_owned()), None, None)
+            }
+            ImportedGroupType::Fallback | ImportedGroupType::UrlTest => {
+                if selected_val.is_some() {
+                    return Err(CompileError::InvalidOutbound);
+                }
+                let interval = match interval_val {
+                    None => None,
+                    Some(v) => {
+                        let n = v.as_u64().ok_or(CompileError::InvalidOutbound)?;
+                        let n = u32::try_from(n).map_err(|_| CompileError::InvalidOutbound)?;
+                        if !(MIN_CLASH_GROUP_INTERVAL_SECONDS..=MAX_CLASH_GROUP_INTERVAL_SECONDS)
+                            .contains(&n)
+                        {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                        Some(n)
+                    }
+                };
+                let tolerance = match tolerance_val {
+                    None => None,
+                    Some(_) if kind != ImportedGroupType::UrlTest => {
+                        return Err(CompileError::InvalidOutbound);
+                    }
+                    Some(v) => {
+                        let n = v.as_u64().ok_or(CompileError::InvalidOutbound)?;
+                        let n = u32::try_from(n).map_err(|_| CompileError::InvalidOutbound)?;
+                        if n > MAX_CLASH_GROUP_TOLERANCE_MS {
+                            return Err(CompileError::InvalidOutbound);
+                        }
+                        Some(n)
+                    }
+                };
+                (None, interval, tolerance)
+            }
+        };
+        group_types.insert(name, kind);
+        group_options.insert(name, opts.clone());
+        parsed_groups.push(ImportedPolicyGroup {
+            name: name.to_owned(),
+            kind,
+            options: opts.into_iter().map(str::to_owned).collect(),
+            selected,
+            interval_seconds,
+            tolerance_ms,
+        });
+    }
+
+    fn visit<'a>(
+        name: &'a str,
+        groups: &'a BTreeMap<&'a str, Vec<&'a str>>,
+        stack: &mut BTreeSet<&'a str>,
+        done: &mut BTreeSet<&'a str>,
+    ) -> Result<(), CompileError> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        if !stack.insert(name) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        if let Some(options) = groups.get(name) {
+            for &next in options {
+                if groups.contains_key(next) {
+                    visit(next, groups, stack, done)?;
+                }
+            }
+        }
+        stack.remove(name);
+        done.insert(name);
+        Ok(())
+    }
+    let mut done = BTreeSet::new();
+    for &name in group_options.keys() {
+        visit(name, &group_options, &mut BTreeSet::new(), &mut done)?;
+    }
+
+    for &name in &auto_groups {
+        if outbound_proto.get(name).map(String::as_str) != Some("blackhole") {
+            return Err(CompileError::InvalidOutbound);
+        }
+        let mut seen = BTreeSet::new();
+        for &opt in &group_options[name] {
+            if !seen.insert(opt) {
+                return Err(CompileError::InvalidOutbound);
+            }
+            if group_types.contains_key(opt) {
+                return Err(CompileError::InvalidOutbound);
+            }
+            if matches!(opt, "DIRECT" | "REJECT" | "REJECT-DROP") {
+                return Err(CompileError::InvalidOutbound);
+            }
+            let proto = outbound_proto
+                .get(opt)
+                .map(String::as_str)
+                .ok_or(CompileError::InvalidOutbound)?;
+            if !is_client_protocol(proto) {
+                return Err(CompileError::InvalidOutbound);
+            }
+            if !collect_outbound_dialer_targets(outbound_by_tag[opt])?.is_empty() {
+                return Err(CompileError::InvalidOutbound);
+            }
+        }
+    }
+
+    if !auto_groups.is_empty() {
+        for &ob in outbound_by_tag.values() {
+            let targets = collect_outbound_dialer_targets(ob)?;
+            if targets.iter().any(|target| auto_groups.contains(target)) {
+                return Err(CompileError::InvalidOutbound);
+            }
+        }
+        if let Some(routing) = folded_object_value(root, "routing").and_then(Value::as_object)
+            && let Some(balancers) =
+                folded_object_value(routing, "balancers").and_then(Value::as_array)
+        {
+            for balancer in balancers {
+                let Some(bal_obj) = balancer.as_object() else {
+                    continue;
+                };
+                if let Some(fb) =
+                    folded_object_value(bal_obj, "fallbacktag").and_then(Value::as_str)
+                    && auto_groups.contains(fb)
+                {
+                    return Err(CompileError::InvalidOutbound);
+                }
+                if let Some(sel) = folded_object_value(bal_obj, "selector")
+                    && selector_matches_any_tag(sel, &auto_groups)
+                {
+                    return Err(CompileError::InvalidOutbound);
+                }
+            }
+        }
+        for section_key in ["observatory", "burstobservatory"] {
+            if let Some(section) = folded_object_value(root, section_key).and_then(Value::as_object)
+                && let Some(sel) = folded_object_value(section, "subjectselector")
+                && selector_matches_any_tag(sel, &auto_groups)
+            {
+                return Err(CompileError::InvalidOutbound);
+            }
+        }
+    }
+
+    Ok(parsed_groups)
+}
+
+// Clash select groups remain user choices. Resolve aliases against an immutable
+// copy so choosing a nested group cannot overwrite another group's source.
+// Execution of imported automatic groups stays disabled until PR 25 (F7).
+pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileError> {
+    let groups = validate_elarni_groups(profile, POLICY_GROUP_IMPORT_DISABLED)?;
+    let removed = profile
+        .as_object_mut()
+        .ok_or(CompileError::InvalidOutbound)?
+        .remove("elarniGroups");
+    if removed.is_none() || groups.is_empty() {
+        return Ok(());
     }
     let outbounds = profile["outbounds"]
         .as_array_mut()
@@ -2783,46 +3220,9 @@ pub(crate) fn apply_group_selections(profile: &mut Value) -> Result<(), CompileE
         }
     }
     let mut choices = BTreeMap::new();
-    let mut options = BTreeMap::new();
     for group in groups {
-        if group.kind != "select"
-            || group.options.is_empty()
-            || group.options.len() > 1024
-            || !group.options.contains(&group.selected)
-            || !originals.contains_key(&group.name)
-            || group.options.iter().any(|tag| !originals.contains_key(tag))
-            || choices.insert(group.name.clone(), group.selected).is_some()
-        {
-            return Err(CompileError::InvalidOutbound);
-        }
-        options.insert(group.name, group.options);
-    }
-    fn visit<'a>(
-        name: &'a str,
-        groups: &'a BTreeMap<String, Vec<String>>,
-        stack: &mut BTreeSet<&'a str>,
-        done: &mut BTreeSet<&'a str>,
-    ) -> Result<(), CompileError> {
-        if done.contains(name) {
-            return Ok(());
-        }
-        if !stack.insert(name) {
-            return Err(CompileError::InvalidOutbound);
-        }
-        if let Some(options) = groups.get(name) {
-            for next in options {
-                if groups.contains_key(next) {
-                    visit(next, groups, stack, done)?;
-                }
-            }
-        }
-        stack.remove(name);
-        done.insert(name);
-        Ok(())
-    }
-    let mut done = BTreeSet::new();
-    for name in choices.keys() {
-        visit(name, &options, &mut BTreeSet::new(), &mut done)?;
+        let selected = group.selected.ok_or(CompileError::InvalidOutbound)?;
+        choices.insert(group.name, selected);
     }
     for outbound in outbounds {
         let tag = outbound["tag"].as_str().unwrap().to_owned();
@@ -5660,7 +6060,14 @@ pub(crate) fn validate_provider_policy_profile(profile: &Value) -> Result<(), Co
         if external_geodata(key) {
             return Err(CompileError::InvalidOutbound);
         }
-        validate_provider_policy_in(value, &fold_key(key))?;
+        let folded = fold_key(key);
+        if is_forged_capability_key(&folded) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        if folded == "elarnigroups" && key != "elarniGroups" {
+            return Err(CompileError::InvalidOutbound);
+        }
+        validate_provider_policy_in(value, &folded)?;
     }
     Ok(())
 }
@@ -5676,6 +6083,9 @@ fn validate_provider_policy_in(value: &Value, field: &str) -> Result<(), Compile
                 if field == "headers" {
                     // HTTP headers are arbitrary key-value pairs (e.g. "Interface", "Address").
                     continue;
+                }
+                if is_forged_capability_key(&folded) || folded == "elarnigroups" {
+                    return Err(CompileError::InvalidOutbound);
                 }
                 let text = child.as_str().unwrap_or("");
                 match folded.as_str() {
