@@ -14,9 +14,13 @@ class Automation(
     var intent = false
     var online = false
     var sleeping = false
-    var attempts = saved.optInt("attempts").coerceAtLeast(0)
-    var exhausted = saved.optBoolean("exhausted") || saved.optBoolean("interrupted") || attempts > 0
-    private var interrupted = saved.optBoolean("interrupted") || attempts > 0
+    // Validate saved attempts against the mobile 0..6 range before deriving episode state.
+    private val validSaved = saved.opt("attempts").let {
+        it == null || it === JSONObject.NULL || (it is Number && it !is Double && it !is Float && it.toLong() in 0L..6L)
+    }
+    var attempts = if (validSaved) saved.optInt("attempts") else 0
+    var exhausted = validSaved && (saved.optBoolean("exhausted") || saved.optBoolean("interrupted") || attempts > 0)
+    private var interrupted = validSaved && (saved.optBoolean("interrupted") || attempts > 0)
     var failures = 0
     var status = "disabled"
     var path = ""

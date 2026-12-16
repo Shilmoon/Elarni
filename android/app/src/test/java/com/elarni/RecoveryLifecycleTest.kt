@@ -152,12 +152,25 @@ class RecoveryLifecycleTest {
         assertFalse(automation.sleeping)
     }
 
-    @Test fun negativeSavedAttemptsSanitizedAndStopStillClearsStateWhenBridgeRejects() {
-        val sanitized = Automation(obj("attempts" to -1), RecoveryTestDomain::invoke)
-        assertEquals(0, sanitized.attempts)
-        sanitized.connect(0.0)
-        sanitized.stop()
-        assertFalse(sanitized.intent)
+    @Test fun outOfRangeSavedAttemptsSanitizedAndStopStillClearsStateWhenBridgeRejects() {
+        val negative = Automation(obj("attempts" to -1, "exhausted" to true, "interrupted" to true), RecoveryTestDomain::invoke)
+        assertEquals(0, negative.attempts)
+        assertFalse(negative.exhausted)
+        assertEquals(0, negative.episode().getInt("attempts"))
+        assertFalse(negative.episode().getBoolean("interrupted"))
+        negative.connect(0.0)
+        negative.stop()
+        assertFalse(negative.intent)
+
+        val aboveSix = Automation(obj("attempts" to 7, "exhausted" to true, "interrupted" to true), RecoveryTestDomain::invoke)
+        assertEquals(0, aboveSix.attempts)
+        assertFalse(aboveSix.exhausted)
+        assertEquals(0, aboveSix.episode().getInt("attempts"))
+        assertFalse(aboveSix.episode().getBoolean("interrupted"))
+
+        val atSix = Automation(obj("attempts" to 6), RecoveryTestDomain::invoke)
+        assertEquals(6, atSix.attempts)
+        assertTrue(atSix.exhausted)
 
         // When the lifecycle bridge rejects, stop() still clears intent, bumps epoch, and clears timers before throwing.
         var failStop = false

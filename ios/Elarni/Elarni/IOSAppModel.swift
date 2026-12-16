@@ -2740,7 +2740,7 @@ final class IOSAppModel {
     defer { deadlineTask.cancel() }
     await perform(automatic: true, reportError: false) {
       let tickEpoch = self.recovery.epoch
-      var switchesInEvent = 0
+      let switchesInEvent = 0
       let stalled = self.vpn.connected && !failed && self.vpn.provider["transferStalled"] as? Bool == true
       if retry {
         guard self.recovery.beginRetry(now: now) else { return }
@@ -2832,13 +2832,23 @@ final class IOSAppModel {
                 intent: self.commands.intent == .connected,
                 switchCountInEvent: switchesInEvent
               )
-              guard verdict.accepted && verdict.allowSwitch else { break }
+              guard verdict.accepted else { return }
+              guard verdict.allowSwitch else { break }
               do {
                 try await self.spaceProbe(candidate, deadline: deadline, budget: 10)
                 try self.requireRecoveryPolicy(candidate)
                 try await self.replaceAutomatically(candidate)
-                _ = self.recovery.switched(now: self.probeNow(), intent: self.commands.intent == .connected, switchCountInEvent: switchesInEvent)
-                switchesInEvent += 1
+                let completion = self.recovery.acceptCompletion(
+                  epoch: tickEpoch,
+                  now: self.probeNow(),
+                  intent: self.commands.intent == .connected,
+                  switchCountInEvent: switchesInEvent
+                )
+                guard completion.accepted else { return }
+                guard completion.allowSwitch,
+                      self.recovery.switched(now: self.probeNow(), intent: self.commands.intent == .connected, switchCountInEvent: switchesInEvent) else {
+                  break
+                }
                 self.recovery.healthy(now: self.probeNow(), jitter: 0)
                 self.recoveryStatus = String(localized: "Recovered"); try self.saveEpisode(); return
               } catch is CancellationError { throw CancellationError() }
