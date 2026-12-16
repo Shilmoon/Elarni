@@ -125,7 +125,7 @@ summary:hover,details[open] summary{color:var(--action)}
 details[open] summary i{transform:rotate(180deg)}
 .answer{padding-bottom:24px;font-size:17px}
 .answer>*+*{margin-top:16px}
-.answer p a{color:var(--action)}
+.answer p a{color:var(--action);white-space:nowrap}
 .os small{margin-top:4px;color:var(--muted)}
 .format{font-size:15px;color:var(--muted);font-weight:400;margin-left:auto}
 .format+i{margin-left:4px}
@@ -208,6 +208,7 @@ footer .brand{font-size:21px}
 }
 @media(max-width:1040px){
   .demo button,.targets div{padding:12px}
+  .networks button{padding-inline:8px;gap:8px}
   .targets div{font-size:16px}
   .actions a{min-width:150px;padding-inline:16px}
 }
