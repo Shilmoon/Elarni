@@ -1726,10 +1726,17 @@ class AndroidUIE2E {
             call("select", obj("id" to kept))
             call("automation", obj("configuration" to Automation.defaults().put("enabled", true).put("policy", "orderedFallback").put("subscriptionID", source)
                 .put("nodeIDs", JSONArray(listOf(removed, kept))).put("targets", JSONArray(listOf(obj("id" to "ui-health", "url" to "http://127.0.0.1:9/health", "expectedStatus" to 204, "expectedBody" to ""))))))
-            // The provider drops a chosen server, which turns recovery off; the editor has no row to clear that server with.
+            // Removing one backup while another chosen server survives prunes the removed server and keeps recovery active.
             feed.body = "socks://127.0.0.1:18100#Kept"
             call("refresh", obj("id" to source))
+            assertTrue(snapshot().data.mapObject("automation").optBoolean("enabled"))
+            assertEquals(listOf(kept), snapshot().data.mapObject("automation").strings("nodeIDs"))
+            // Replacing every chosen server turns recovery off; the editor re-enables it cleanly on the surviving server.
+            feed.body = "socks://127.0.0.1:18102#Replacement"
+            call("refresh", obj("id" to source))
+            val replacement = snapshot().nodes.single { it.string("name") == "Replacement" }.string("id")
             assertFalse(snapshot().data.mapObject("automation").optBoolean("enabled"))
+            assertEquals(emptyList<String>(), snapshot().data.mapObject("automation").strings("nodeIDs"))
             ui.onNode(hasText("Settings") and hasClickAction()).performClick()
             click("General"); click("Connection recovery")
             // The last error stays in the state across tests; only a new report counts.
@@ -1738,7 +1745,7 @@ class AndroidUIE2E {
             click("Restore the connection automatically")
             ui.waitUntil(5000) { snapshot().data.mapObject("automation").optBoolean("enabled") || repo.state.value.event != reported }
             assertEquals("The save reported ${repo.state.value.error}", reported, repo.state.value.event)
-            assertEquals(listOf(kept), snapshot().data.mapObject("automation").strings("nodeIDs"))
+            assertEquals(listOf(replacement), snapshot().data.mapObject("automation").strings("nodeIDs"))
         }
     }
     // Recovery offers the servers of every subscription under its name, and saves which ones enter through Russia.
