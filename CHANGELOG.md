@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: shared the version-folder predicate and parent-walk logic across Windows, Linux, and macOS via C++14 `native/shared/version_folder.h` (included directly by `windows/runner/routing_applications.cpp` and `linux/runner/desktop_host.cc`), pure Rust `versionFolderRule` v1 FFI in `elarni-domain` (consumed by macOS `RoutingApplicationRule`), and the pinned `version_folder_cases.json` fixture replayed across Rust, C++ (`char` and `wchar_t`), and Swift while preserving App Sandbox Library, Squirrel, and Snap behavior.
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.
 - For contributors: the retired Dart routing modules are gone (`rule_check.dart`, `geodata.dart`, `profile_lists.dart`, `idna_nfc.dart`, their tests, and the legacy `RoutingRules`/`ruleLabel`/`ruleName` helpers in `routing_overview.dart`); routing explain and geodata indexing live in Rust `elarni-domain`, covered by `routing_explain_tests.rs`, `geodata_tests.rs` and `test/routing_explain_test.dart`.

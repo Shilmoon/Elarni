@@ -1159,3 +1159,173 @@ where
 {
     serializer.serialize_str(if *value { "true" } else { "false" })
 }
+
+/// Platform path conventions for [`version_folder_candidate_root`] and [`version_folder_rule`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VersionFolderPlatform {
+    Windows,
+    Linux,
+    Macos,
+}
+
+/// Caller-supplied filesystem facts for the candidate version-folder root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VersionFolderDirectory {
+    /// Directory listing succeeded with the given entry names.
+    Entries(Vec<String>),
+    /// Listing failed with permission denied (macOS App Sandbox `CocoaError.fileReadNoPermission`).
+    PermissionDenied,
+    /// Directory is missing or unreadable for another reason.
+    Unavailable,
+}
+
+/// True when `name` is a dotted ASCII numeric version (e.g. `"1.0"`, `"2.1.314"`), matching
+/// `native/shared/version_folder.h` (`elarni::version_folder::IsVersionName`).
+pub fn is_version_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && name.contains('.')
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+}
+
+fn is_version_folder_separator(byte: u8, windows_style: bool) -> bool {
+    byte == b'/' || (windows_style && byte == b'\\')
+}
+
+/// Finds the unique candidate version-folder root (without trailing separator) for `path`,
+/// matching `native/shared/version_folder.h` (`elarni::version_folder::CandidateRoot`):
+/// - Windows: drive-rooted (`[A-Za-z]:\` or `[A-Za-z]:/`), checks up to 4 parents above the file.
+/// - Linux: `/`-rooted, checks the file itself plus its 4 parents (5 levels).
+/// - macOS: `/`-rooted, checks up to 4 parents above the app or executable.
+///
+/// Requires at least two non-empty, non-dot folder components below the drive or `/`.
+pub fn version_folder_candidate_root(
+    platform: VersionFolderPlatform,
+    path: &str,
+) -> Option<String> {
+    let windows_style = platform == VersionFolderPlatform::Windows;
+    let include_leaf = platform == VersionFolderPlatform::Linux;
+    let bytes = path.as_bytes();
+    let prefix_len = if windows_style {
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || !is_version_folder_separator(bytes[2], true)
+        {
+            return None;
+        }
+        2
+    } else {
+        if bytes.first() != Some(&b'/') {
+            return None;
+        }
+        0
+    };
+
+    let mut end = bytes.len();
+    while end > prefix_len && is_version_folder_separator(bytes[end - 1], windows_style) {
+        end -= 1;
+    }
+    if end <= prefix_len {
+        return None;
+    }
+
+    if !include_leaf {
+        while end > prefix_len && !is_version_folder_separator(bytes[end - 1], windows_style) {
+            end -= 1;
+        }
+        while end > prefix_len && is_version_folder_separator(bytes[end - 1], windows_style) {
+            end -= 1;
+        }
+        if end <= prefix_len {
+            return None;
+        }
+    }
+
+    let levels = if include_leaf { 5 } else { 4 };
+    for _ in 0..levels {
+        if end <= prefix_len {
+            return None;
+        }
+        let mut comp_start = end;
+        while comp_start > prefix_len
+            && !is_version_folder_separator(bytes[comp_start - 1], windows_style)
+        {
+            comp_start -= 1;
+        }
+        let mut root_end = comp_start;
+        while root_end > prefix_len
+            && is_version_folder_separator(bytes[root_end - 1], windows_style)
+        {
+            root_end -= 1;
+        }
+        if is_version_name(&path[comp_start..end]) {
+            let mut depth = 0usize;
+            let mut index = prefix_len;
+            while index < root_end {
+                while index < root_end && is_version_folder_separator(bytes[index], windows_style) {
+                    index += 1;
+                }
+                let seg_start = index;
+                while index < root_end && !is_version_folder_separator(bytes[index], windows_style)
+                {
+                    index += 1;
+                }
+                if index > seg_start {
+                    let segment = &path[seg_start..index];
+                    if segment == "." || segment == ".." {
+                        return None;
+                    }
+                    depth += 1;
+                }
+            }
+            if depth < 2 {
+                return None;
+            }
+            return Some(path[..root_end].to_owned());
+        }
+        end = root_end;
+    }
+    None
+}
+
+/// Resolves the folder-of-versions rule (with trailing `\` on Windows or `/` on Linux/macOS)
+/// for `path` using caller-supplied filesystem facts for its candidate root.
+pub fn version_folder_rule(
+    platform: VersionFolderPlatform,
+    path: &str,
+    directory: &VersionFolderDirectory,
+    home: Option<&str>,
+) -> Option<String> {
+    let root = version_folder_candidate_root(platform, path)?;
+    let allowed = match directory {
+        VersionFolderDirectory::Entries(entries) => entries
+            .iter()
+            .all(|entry| !entry.is_empty() && (entry.starts_with('.') || is_version_name(entry))),
+        VersionFolderDirectory::PermissionDenied => {
+            platform == VersionFolderPlatform::Macos
+                && home.is_some_and(|home| {
+                    let trimmed = home.trim_end_matches('/');
+                    !trimmed.is_empty()
+                        && trimmed.starts_with('/')
+                        && root.starts_with(trimmed)
+                        && root[trimmed.len()..].starts_with("/Library/")
+                })
+        }
+        VersionFolderDirectory::Unavailable => false,
+    };
+    if !allowed {
+        return None;
+    }
+    let separator = if platform == VersionFolderPlatform::Windows {
+        '\\'
+    } else {
+        '/'
+    };
+    Some(format!("{root}{separator}"))
+}

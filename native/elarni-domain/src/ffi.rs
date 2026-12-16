@@ -674,6 +674,7 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
+        "versionFolderRule" => version_folder_rule_request(envelope.payload),
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
@@ -816,4 +817,137 @@ fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
             "sources": crate::direct_sources::direct_sources(&config, &prefix, profile, &lists),
         }),
     )
+}
+
+fn invalid_version_folder_payload() -> (ElarniStatus, Value) {
+    (
+        ELARNI_STATUS_INVALID_ARGUMENT,
+        json!({"error": "invalid version folder payload"}),
+    )
+}
+
+/// `versionFolderRule`: pure version-name predicate, candidate root walk, and folder-of-versions
+/// resolution using caller-supplied local filesystem facts.
+fn version_folder_rule_request(payload: Value) -> (ElarniStatus, Value) {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct VersionNamePayload {
+        #[serde(rename = "action")]
+        _action: String,
+        name: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct CandidateRootPayload {
+        #[serde(rename = "action")]
+        _action: String,
+        platform: crate::routing::VersionFolderPlatform,
+        path: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct DirectoryPayload {
+        status: String,
+        #[serde(default)]
+        entries: Option<Vec<String>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ResolvePayload {
+        #[serde(rename = "action")]
+        _action: String,
+        platform: crate::routing::VersionFolderPlatform,
+        path: String,
+        directory: DirectoryPayload,
+        #[serde(default)]
+        home: Option<String>,
+    }
+
+    // Reject positional JSON arrays and externally-tagged object enums before serde runs.
+    let Some(object) = payload.as_object() else {
+        return invalid_version_folder_payload();
+    };
+    let Some(action) = object.get("action").and_then(Value::as_str) else {
+        return invalid_version_folder_payload();
+    };
+    match action {
+        "isVersionName" => {
+            if !object.get("name").is_some_and(Value::is_string) {
+                return invalid_version_folder_payload();
+            }
+            let Ok(request) = serde_json::from_value::<VersionNamePayload>(payload) else {
+                return invalid_version_folder_payload();
+            };
+            (
+                ELARNI_STATUS_OK,
+                json!({
+                    "schemaVersion": 1,
+                    "isVersion": crate::routing::is_version_name(&request.name),
+                }),
+            )
+        }
+        "candidateRoot" => {
+            if !object.get("platform").is_some_and(Value::is_string)
+                || !object.get("path").is_some_and(Value::is_string)
+            {
+                return invalid_version_folder_payload();
+            }
+            let Ok(request) = serde_json::from_value::<CandidateRootPayload>(payload) else {
+                return invalid_version_folder_payload();
+            };
+            (
+                ELARNI_STATUS_OK,
+                json!({
+                    "schemaVersion": 1,
+                    "root": crate::routing::version_folder_candidate_root(
+                        request.platform,
+                        &request.path,
+                    ),
+                }),
+            )
+        }
+        "resolve" => {
+            if !object.get("platform").is_some_and(Value::is_string)
+                || !object.get("path").is_some_and(Value::is_string)
+            {
+                return invalid_version_folder_payload();
+            }
+            let Some(directory_object) = object.get("directory").and_then(Value::as_object) else {
+                return invalid_version_folder_payload();
+            };
+            let Some(status) = directory_object.get("status").and_then(Value::as_str) else {
+                return invalid_version_folder_payload();
+            };
+            match status {
+                "entries" if directory_object.get("entries").is_some_and(Value::is_array) => {}
+                "permissionDenied" | "unavailable" if !directory_object.contains_key("entries") => {
+                }
+                _ => return invalid_version_folder_payload(),
+            }
+            let Ok(request) = serde_json::from_value::<ResolvePayload>(payload) else {
+                return invalid_version_folder_payload();
+            };
+            let listing = match request.directory.status.as_str() {
+                "entries" => crate::routing::VersionFolderDirectory::Entries(
+                    request.directory.entries.unwrap_or_default(),
+                ),
+                "permissionDenied" => crate::routing::VersionFolderDirectory::PermissionDenied,
+                "unavailable" => crate::routing::VersionFolderDirectory::Unavailable,
+                _ => return invalid_version_folder_payload(),
+            };
+            (
+                ELARNI_STATUS_OK,
+                json!({
+                    "schemaVersion": 1,
+                    "folder": crate::routing::version_folder_rule(
+                        request.platform,
+                        &request.path,
+                        &listing,
+                        request.home.as_deref(),
+                    ),
+                }),
+            )
+        }
+        _ => invalid_version_folder_payload(),
+    }
 }

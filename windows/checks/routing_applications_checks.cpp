@@ -117,6 +117,188 @@ bool MakeShortcut(const std::wstring& shortcut, const std::wstring& target) {
       SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(shortcut.c_str(), TRUE));
 }
 
+struct FixtureJson {
+  enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
+  Kind kind = Kind::kNull;
+  bool flag = false;
+  std::string text;
+  std::vector<FixtureJson> items;
+  std::map<std::string, FixtureJson> fields;
+};
+
+void SkipFixtureSpace(const std::string& s, size_t& i) {
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+}
+
+bool ParseFixtureString(const std::string& s, size_t& i, std::string& out) {
+  if (i >= s.size() || s[i] != '"') return false;
+  ++i;
+  out.clear();
+  while (i < s.size()) {
+    const char c = s[i++];
+    if (c == '"') return true;
+    if (c != '\\') { out.push_back(c); continue; }
+    if (i >= s.size()) return false;
+    const char esc = s[i++];
+    if (esc == '"' || esc == '\\' || esc == '/') out.push_back(esc);
+    else if (esc == 'b') out.push_back('\b');
+    else if (esc == 'f') out.push_back('\f');
+    else if (esc == 'n') out.push_back('\n');
+    else if (esc == 'r') out.push_back('\r');
+    else if (esc == 't') out.push_back('\t');
+    else if (esc == 'u' && i + 4 <= s.size()) {
+      unsigned cp = 0;
+      for (int k = 0; k < 4; ++k) {
+        const char h = s[i++];
+        cp <<= 4;
+        if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
+        else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
+        else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
+        else return false;
+      }
+      if (cp < 0x80) out.push_back(static_cast<char>(cp));
+      else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      } else {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      }
+    } else return false;
+  }
+  return false;
+}
+
+bool ParseFixtureJson(const std::string& s, size_t& i, FixtureJson& out) {
+  SkipFixtureSpace(s, i);
+  if (i >= s.size()) return false;
+  out = FixtureJson{};
+  if (s[i] == '"') { out.kind = FixtureJson::Kind::kString; return ParseFixtureString(s, i, out.text); }
+  if (s[i] == '[') {
+    out.kind = FixtureJson::Kind::kArray;
+    ++i;
+    SkipFixtureSpace(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    for (;;) {
+      FixtureJson item;
+      if (!ParseFixtureJson(s, i, item)) return false;
+      out.items.push_back(std::move(item));
+      SkipFixtureSpace(s, i);
+      if (i < s.size() && s[i] == ']') { ++i; return true; }
+      if (i >= s.size() || s[i++] != ',') return false;
+    }
+  }
+  if (s[i] == '{') {
+    out.kind = FixtureJson::Kind::kObject;
+    ++i;
+    SkipFixtureSpace(s, i);
+    if (i < s.size() && s[i] == '}') { ++i; return true; }
+    for (;;) {
+      SkipFixtureSpace(s, i);
+      std::string key;
+      if (!ParseFixtureString(s, i, key)) return false;
+      SkipFixtureSpace(s, i);
+      if (i >= s.size() || s[i++] != ':') return false;
+      FixtureJson value;
+      if (!ParseFixtureJson(s, i, value)) return false;
+      out.fields[std::move(key)] = std::move(value);
+      SkipFixtureSpace(s, i);
+      if (i < s.size() && s[i] == '}') { ++i; return true; }
+      if (i >= s.size() || s[i++] != ',') return false;
+    }
+  }
+  if (s.compare(i, 4, "true") == 0) { out.kind = FixtureJson::Kind::kBool; out.flag = true; i += 4; return true; }
+  if (s.compare(i, 5, "false") == 0) { out.kind = FixtureJson::Kind::kBool; out.flag = false; i += 5; return true; }
+  if (s.compare(i, 4, "null") == 0) { out.kind = FixtureJson::Kind::kNull; i += 4; return true; }
+  if (s[i] == '-' || (s[i] >= '0' && s[i] <= '9')) {
+    out.kind = FixtureJson::Kind::kNumber;
+    const size_t start = i;
+    while (i < s.size() && (s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' || s[i] == 'E' ||
+           (s[i] >= '0' && s[i] <= '9'))) ++i;
+    out.text = s.substr(start, i - start);
+    return true;
+  }
+  return false;
+}
+
+std::string ReadFixtureFile(const std::wstring& path) {
+  const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return {};
+  std::string out;
+  char chunk[4096];
+  DWORD got = 0;
+  while (ReadFile(file, chunk, static_cast<DWORD>(sizeof(chunk)), &got, nullptr) && got > 0) out.append(chunk, got);
+  CloseHandle(file);
+  return out;
+}
+
+std::wstring WideFromUTF8(const std::string& text) {
+  return std::wstring(winrt::to_hstring(text));
+}
+
+void ReplayVersionFolderFixture() {
+  const std::wstring relative = L"native\\elarni-domain\\tests\\fixtures\\version_folder_cases.json";
+  std::string raw = ReadFixtureFile(relative);
+  if (raw.empty()) {
+    std::wstring here = WideFromUTF8(__FILE__);
+    for (int up = 0; up < 3; ++up) {
+      const auto sep = here.find_last_of(L"\\/");
+      if (sep != std::wstring::npos) here.resize(sep);
+    }
+    raw = ReadFixtureFile(here + L"\\" + relative);
+  }
+  Require(!raw.empty(), "version_folder_cases.json fixture missing");
+  size_t pos = 0;
+  FixtureJson root;
+  Require(ParseFixtureJson(raw, pos, root) && root.kind == FixtureJson::Kind::kObject,
+      "version_folder_cases.json failed to parse");
+  const auto& name_cases = root.fields.at("versionNameCases").items;
+  Require(name_cases.size() >= 20, "version_folder_cases.json has fewer than 20 versionNameCases");
+  for (const auto& entry : name_cases) {
+    const auto name = WideFromUTF8(entry.fields.at("name").text);
+    const bool expected = entry.fields.at("expected").flag;
+    Require(elarni::version_folder::IsVersionName(name) == expected,
+        "IsVersionName disagreed with version_folder_cases.json");
+  }
+  size_t windows_cases = 0;
+  for (const auto& entry : root.fields.at("folderRuleCases").items) {
+    if (entry.fields.at("platform").text != "windows") continue;
+    ++windows_cases;
+    const auto path = WideFromUTF8(entry.fields.at("path").text);
+    const auto& exp_root_field = entry.fields.at("expectedCandidateRoot");
+    const auto& exp_folder_field = entry.fields.at("expectedFolder");
+    const std::wstring expected_root = exp_root_field.kind == FixtureJson::Kind::kString
+        ? WideFromUTF8(exp_root_field.text) : std::wstring{};
+    const std::wstring expected_folder = exp_folder_field.kind == FixtureJson::Kind::kString
+        ? WideFromUTF8(exp_folder_field.text) : std::wstring{};
+    const auto& dir = entry.fields.at("directory");
+    const std::string status = dir.fields.at("status").text;
+    std::vector<std::wstring> entries;
+    if (status == "entries") {
+      for (const auto& item : dir.fields.at("entries").items) entries.push_back(WideFromUTF8(item.text));
+    }
+    Require(elarni::version_folder::CandidateRoot(path, elarni::version_folder::WindowsOptions()) == expected_root,
+        ("CandidateRoot disagreed for " + entry.fields.at("name").text).c_str());
+    const auto got = elarni::version_folder::VersionFolderRule(
+        path, elarni::version_folder::WindowsOptions(),
+        [&](const std::wstring& root_dir, auto&& on_entry) {
+          Require(root_dir == expected_root, "VersionFolderRule listed unexpected root");
+          if (status != "entries") return false;
+          for (const auto& name : entries) {
+            if (!on_entry(name)) break;
+          }
+          return true;
+        });
+    Require(got == expected_folder, ("VersionFolderRule disagreed for " + entry.fields.at("name").text).c_str());
+  }
+  Require(windows_cases > 0, "version_folder_cases.json contained no windows cases");
+  Require(ExecutableRule(L"C:\\Tools\\1.0\\tool.exe") == L"C:\\Tools\\1.0\\tool.exe" &&
+          VersionsRule(L"C:\\Tools\\1.0\\tool.exe").empty(),
+      "a shallow version folder widened to C:\\Tools\\");
+}
+
 int main() {
   winrt::init_apartment(winrt::apartment_type::single_threaded);
   try {
@@ -248,6 +430,7 @@ int main() {
     Require(version_rules[2] == version_expected[2], "an executable in a version folder did not match its folder of versions");
     Require(version_rules[3] == version_expected[3], "a version folder beside other folders widened the rule");
     Require(stale == claude + L"\\", "a rule saved for a removed version was not offered the folder of versions");
+    ReplayVersionFolderFixture();
     std::puts("PASS apps in version folders, such as Claude Code, match every version");
     const auto* offered = std::get_if<std::string>(&versioned.value);
     Require(versioned.complete && !versioned.failed && versioned.thread == foreground && offered &&
