@@ -79,20 +79,40 @@ class ComposeServerContractTest {
                 val actualMap = newServerFields(draft).toValueMap()
                 assertTrue("$name emitted unknown keys: ${actualMap.keys - fieldIds}", actualMap.keys.all { it in fieldIds })
                 val protocol = draft["protocol"].orEmpty()
-                val supportsTransport = protocol in setOf("vless", "vmess", "trojan")
-                val trimmedKeys = setOf("name", "host", "id", "path", "hostHeader", "serviceName", "sni", "fingerprint", "publicKey", "shortId")
-                for ((key, value) in expectedMap) {
-                    val omitted = (key == "transport" && !supportsTransport) || (key == "flow" && value == "")
-                    if (omitted) {
-                        assertTrue("$name should omit inactive key $key", key !in actualMap)
-                    } else {
-                        val want = if (key in trimmedKeys && value is String) value.trim() else value
-                        assertEquals("$name[$key]", want, actualMap[key])
+                val transport = draft["transport"].orEmpty()
+                val security = draft["security"].orEmpty()
+                val want = buildMap<String, Any?> {
+                    put("protocol", protocol)
+                    put("name", draft["name"].orEmpty().trim())
+                    put("host", draft["host"].orEmpty().trim())
+                    put("port", draft["port"].orEmpty().trim().toIntOrNull() ?: 0)
+                    if (protocol in listOf("socks", "http", "https")) {
+                        put("username", draft["username"].orEmpty())
+                        put("password", draft["password"].orEmpty())
+                    }
+                    if (protocol in listOf("trojan", "shadowsocks")) put("password", draft["password"].orEmpty())
+                    if (protocol == "shadowsocks") put("method", draft["method"].orEmpty())
+                    if (protocol in listOf("vless", "vmess")) put("id", draft["id"].orEmpty().trim())
+                    if (protocol == "vless" && draft["flow"].orEmpty().isNotEmpty()) put("flow", draft["flow"].orEmpty())
+                    if (protocol in listOf("vless", "vmess", "trojan")) {
+                        put("transport", transport)
+                        put("security", security)
+                        if (transport == "ws") {
+                            put("path", draft["path"].orEmpty().trim())
+                            put("hostHeader", draft["hostHeader"].orEmpty().trim())
+                        }
+                        if (transport == "grpc") put("serviceName", draft["serviceName"].orEmpty().trim())
+                        if (security != "none") {
+                            put("sni", draft["sni"].orEmpty().trim())
+                            put("fingerprint", draft["fingerprint"].orEmpty().trim())
+                        }
+                        if (security == "reality") {
+                            put("publicKey", draft["publicKey"].orEmpty().trim())
+                            put("shortId", draft["shortId"].orEmpty().trim())
+                        }
                     }
                 }
-                for (extra in actualMap.keys - expectedMap.keys) {
-                    assertEquals("$name extra default $extra", "", actualMap[extra])
-                }
+                assertEquals(name, want, actualMap)
             }
         }
 
