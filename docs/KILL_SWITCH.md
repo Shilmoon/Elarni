@@ -50,6 +50,19 @@ Settings beside the level, on the Routing page, and once after the update that b
 Elarni never refuses to connect and never changes the level by itself. The check errs on the side
 of warning: a source it could not decide is marked "(possibly)".
 
+- **Per-rule server targets and server groups**: routing rules that target a fixed server or a
+  server-only policy group stay inside the VPN and do not count as Direct.
+- **Forced blackhole**: an unavailable policy target, an empty or unprepared group, or a blocked
+  member fails closed to a blackhole and is never reported as Direct.
+- **Active vs. inactive alternatives**: reachable active Direct paths (explicit Direct rules, a
+  Direct default route, an active imported manual `DIRECT` choice, directly dialled DNS, or
+  per-app Direct) are reported as definite. Inactive alternatives (an unselected manual `DIRECT`
+  choice, an inactive Recovery backup rule set, unread geodata lists, opaque matchers, or unknown
+  selection state) are reported as "(possibly)".
+- **System DNS under Strict**: Strict suppresses System DNS (`systemLookup`) so those lookups go to
+  the profile's resolvers instead of leaving the tunnel; suppressed System DNS does not trigger a
+  Direct DNS warning, while explicit `localhost` / `+local` or Direct-routed resolvers still do.
+
 ## Downgrading
 
 An older version of Elarni reads Standard as Off and drops it the next time it saves settings.

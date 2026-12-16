@@ -10,15 +10,455 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Value, json};
 
 use crate::compiler::{PER_APP_RULE_PREFIX, fallback_rule};
 use crate::geodata::ListKind;
+use crate::outbound_registry::{POLICY_RULE_PREFIX, RULE_SET_HELPER_ROLE_SEGMENT};
+use crate::policy::{deserialize_object, some_non_null};
+use crate::policy_manifest::{
+    MAX_MANIFEST_GROUPS, MAX_MANIFEST_OWNERS, PolicyGroupLiveChoice, PolicyManifest, folded_entry,
+    has_policy_prefix_fold,
+};
 use crate::profile::{outbound_dependencies, selector_matches};
 use crate::routing_explain::{
     Lookup, ProfileLists, Target, check_target, network_rules_take, site_matches,
 };
+
+/// Maximum entries accepted in `failedOutbounds` or `manualGroups`.
+pub(crate) const MAX_DIRECT_SOURCE_GROUPS: usize = 1_024;
+
+macro_rules! strict_object_struct {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident ($raw:ident) {
+            $( $(#[$fmeta:meta])* $fvis:vis $field:ident : $ty:ty ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $name {
+            $( $fvis $field: $ty, )*
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct $raw {
+            $( $(#[$fmeta])* $field: $ty, )*
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let raw: $raw = deserialize_object(deserializer)?;
+                Ok(Self { $( $field: raw.$field, )* })
+            }
+        }
+    };
+}
+
+/// Live selection state of one managed policy group (PR 23 `directSources` v2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LiveGroupSelectionState {
+    Active,
+    Blocked,
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for LiveGroupSelectionState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "active" => Ok(Self::Active),
+            "blocked" => Ok(Self::Blocked),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &["active", "blocked", "unknown"],
+            )),
+        }
+    }
+}
+
+strict_object_struct! {
+    /// Live selection override for one declared `PolicyGroupManifest` slot.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct DirectSourcesGroupState(RawDirectSourcesGroupState) {
+        pub(crate) slot: u32,
+        pub(crate) state: LiveGroupSelectionState,
+        #[serde(default, deserialize_with = "some_non_null")]
+        pub(crate) active_member: Option<u32>,
+    }
+}
+
+strict_object_struct! {
+    /// Optional live session state supplied to v2 `directSources`.
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct DirectSourcesLiveState(RawDirectSourcesLiveState) {
+        #[serde(default)]
+        pub(crate) groups: Vec<DirectSourcesGroupState>,
+        #[serde(default, deserialize_with = "some_non_null")]
+        pub(crate) active_rule_set: Option<String>,
+        #[serde(default)]
+        pub(crate) recovery_state_unknown: bool,
+    }
+}
+
+impl DirectSourcesLiveState {
+    pub(crate) fn validate(
+        &self,
+        manifest: Option<&PolicyManifest>,
+        config: &Value,
+    ) -> Result<(), &'static str> {
+        if self.groups.len() > MAX_MANIFEST_GROUPS {
+            return Err("liveState.groups exceeds limit");
+        }
+        if self.recovery_state_unknown && self.active_rule_set.is_some() {
+            return Err("liveState.activeRuleSet conflicts with recoveryStateUnknown");
+        }
+        if let Some(ref set_name) = self.active_rule_set {
+            if set_name.is_empty() || set_name.chars().any(char::is_control) {
+                return Err("invalid liveState.activeRuleSet");
+            }
+            let exists = rule_sets_array(config).into_iter().flatten().any(|set| {
+                set.as_object()
+                    .and_then(|obj| folded_entry(obj, "name"))
+                    .and_then(Value::as_str)
+                    == Some(set_name.as_str())
+            });
+            if !exists {
+                return Err("unknown liveState.activeRuleSet");
+            }
+        }
+        let mut seen_slots = BTreeSet::new();
+        for entry in &self.groups {
+            if !seen_slots.insert(entry.slot) {
+                return Err("duplicate slot in liveState.groups");
+            }
+            match (entry.state, entry.active_member) {
+                (LiveGroupSelectionState::Active, Some(_))
+                | (LiveGroupSelectionState::Blocked | LiveGroupSelectionState::Unknown, None) => {}
+                _ => return Err("invalid activeMember for liveState group state"),
+            }
+            if let Some(manifest) = manifest {
+                let Some(group) = manifest.group_by_slot(entry.slot) else {
+                    return Err("unknown group slot in liveState.groups");
+                };
+                if let Some(member) = entry.active_member
+                    && (member as usize) >= group.members.len()
+                {
+                    return Err("out-of-range activeMember in liveState.groups");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn choice_for(&self, group_slot: u32) -> Option<PolicyGroupLiveChoice> {
+        self.groups
+            .iter()
+            .find(|g| g.slot == group_slot)
+            .map(|g| match g.state {
+                LiveGroupSelectionState::Active => {
+                    PolicyGroupLiveChoice::Active(g.active_member.unwrap_or(u32::MAX))
+                }
+                LiveGroupSelectionState::Blocked => PolicyGroupLiveChoice::Blocked,
+                LiveGroupSelectionState::Unknown => PolicyGroupLiveChoice::Unknown,
+            })
+    }
+}
+
+strict_object_struct! {
+    /// Identifies one policy group member `(group, member)` treated as unprepared/blocked.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    pub(crate) struct UnpreparedMemberRef(RawUnpreparedMemberRef) {
+        pub(crate) group: u32,
+        pub(crate) member: u32,
+    }
+}
+
+pub(crate) fn validate_unprepared_members(
+    items: &[UnpreparedMemberRef],
+    manifest: Option<&PolicyManifest>,
+) -> Result<BTreeSet<(u32, u32)>, &'static str> {
+    if items.len() > MAX_MANIFEST_OWNERS {
+        return Err("unpreparedMembers exceeds limit");
+    }
+    let mut set = BTreeSet::new();
+    for item in items {
+        if let Some(manifest) = manifest {
+            let Some(group) = manifest.group_by_slot(item.group) else {
+                return Err("unknown group slot in unpreparedMembers");
+            };
+            if (item.member as usize) >= group.members.len() {
+                return Err("out-of-range member slot in unpreparedMembers");
+            }
+        }
+        set.insert((item.group, item.member));
+    }
+    Ok(set)
+}
+
+strict_object_struct! {
+    /// Optional manual provider group spec passed beside a compiled/prepared config.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct ManualGroupSpec(RawManualGroupSpec) {
+        pub(crate) name: String,
+        pub(crate) options: Vec<String>,
+        pub(crate) selected: String,
+    }
+}
+
+/// Inactive manual alternatives preserved from provider `elarniGroups` (or `manualGroups`).
+#[derive(Clone, Default)]
+pub(crate) struct ManualAlternatives {
+    /// Group outbound tag -> transitive inactive leaf outbound tags still in `config["outbounds"]`.
+    pub(crate) group_alt_tags: BTreeMap<String, Vec<String>>,
+    /// Compiled outbound tags (e.g. admitted failover members) whose pre-compile manual group had
+    /// an inactive Direct option that was not copied into `config["outbounds"]`.
+    pub(crate) direct_alt_tags: BTreeSet<String>,
+}
+
+impl ManualAlternatives {
+    fn has_direct_alt(&self, tag: &str, (ends, mixed): &Ends<'_>) -> bool {
+        if self.direct_alt_tags.contains(tag) {
+            return true;
+        }
+        self.group_alt_tags.get(tag).is_some_and(|alts| {
+            alts.iter()
+                .any(|alt| ends.get(alt.as_str()) == Some(&None) || mixed.contains(alt.as_str()))
+        })
+    }
+
+    fn alt_tags_in<'a>(
+        &self,
+        tag: &str,
+        outbounds: &BTreeMap<&'a str, &'a Value>,
+        failed: &BTreeSet<String>,
+    ) -> Vec<&'a str> {
+        self.group_alt_tags
+            .get(tag)
+            .into_iter()
+            .flatten()
+            .filter(|alt| !failed.contains(alt.as_str()))
+            .filter_map(|alt| outbounds.get_key_value(alt.as_str()).map(|(&k, _)| k))
+            .collect()
+    }
+}
+
+/// Supplemental manifest, live state, Strict DNS, preparation, and manual-group context for
+/// [`direct_sources_with_context`].
+#[derive(Default)]
+pub(crate) struct DirectSourcesContext<'a> {
+    pub(crate) policy_manifest: Option<&'a PolicyManifest>,
+    pub(crate) failover: Option<&'a crate::profile::ProfileFailover>,
+    pub(crate) live_state: Option<&'a DirectSourcesLiveState>,
+    pub(crate) system_dns_unavailable: bool,
+    pub(crate) failed_outbounds: BTreeSet<String>,
+    pub(crate) unprepared_members: BTreeSet<(u32, u32)>,
+    pub(crate) manual_alternatives: ManualAlternatives,
+}
+
+fn collect_manual_group_alternatives(
+    groups: &[(&str, Vec<&str>, &str)],
+) -> BTreeMap<String, Vec<String>> {
+    let options: BTreeMap<&str, &[&str]> = groups
+        .iter()
+        .map(|(name, opts, _)| (*name, opts.as_slice()))
+        .collect();
+    let selected: BTreeMap<&str, &str> =
+        groups.iter().map(|(name, _, sel)| (*name, *sel)).collect();
+    let mut result = BTreeMap::new();
+    for &(name, _, _) in groups {
+        // Resolve the currently active leaf (guarded against any cycle).
+        let mut active = name;
+        let mut seen_active = BTreeSet::new();
+        while let Some(&next) = selected.get(active) {
+            if !seen_active.insert(active) {
+                break;
+            }
+            active = next;
+        }
+        // Collect all transitive leaf options reachable from `name`.
+        let mut leaves = BTreeSet::new();
+        let mut visited_groups = BTreeSet::new();
+        let mut stack = vec![name];
+        while let Some(curr) = stack.pop() {
+            if !visited_groups.insert(curr) {
+                continue;
+            }
+            if let Some(&opts) = options.get(curr) {
+                for &opt in opts {
+                    if options.contains_key(opt) {
+                        stack.push(opt);
+                    } else {
+                        leaves.insert(opt);
+                    }
+                }
+            }
+        }
+        let alts: Vec<String> = leaves
+            .into_iter()
+            .filter(|&leaf| leaf != active)
+            .map(str::to_owned)
+            .collect();
+        if !alts.is_empty() {
+            result.insert(name.to_owned(), alts);
+        }
+    }
+    result
+}
+
+/// Extracts inactive manual alternatives from a pre-compiled provider profile's `elarniGroups`
+/// before `apply_group_selections` strips them.
+pub(crate) fn extract_profile_manual_alternatives(profile: &Value) -> ManualAlternatives {
+    let Some(groups) = profile.get("elarniGroups").and_then(Value::as_array) else {
+        return ManualAlternatives::default();
+    };
+    if groups.len() > MAX_DIRECT_SOURCE_GROUPS {
+        return ManualAlternatives::default();
+    }
+    let mut parsed: Vec<(&str, Vec<&str>, &str)> = Vec::new();
+    for item in groups {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("select") {
+            continue;
+        }
+        let (Some(name), Some(sel), Some(opts_arr)) = (
+            obj.get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            obj.get("selected")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            obj.get("options").and_then(Value::as_array),
+        ) else {
+            continue;
+        };
+        if opts_arr.is_empty() || opts_arr.len() > MAX_DIRECT_SOURCE_GROUPS {
+            continue;
+        }
+        let Some(opts) = opts_arr
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if !opts.contains(&sel) {
+            continue;
+        }
+        parsed.push((name, opts, sel));
+    }
+    ManualAlternatives {
+        group_alt_tags: collect_manual_group_alternatives(&parsed),
+        direct_alt_tags: BTreeSet::new(),
+    }
+}
+
+/// Validates and converts caller-supplied `manualGroups` specs for prepared-config analysis.
+pub(crate) fn extract_manual_group_specs(
+    specs: &[ManualGroupSpec],
+    config: &Value,
+) -> Result<ManualAlternatives, &'static str> {
+    if specs.len() > MAX_DIRECT_SOURCE_GROUPS {
+        return Err("manualGroups exceeds limit");
+    }
+    let tags: BTreeSet<&str> = config["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["tag"].as_str().filter(|s| !s.is_empty()))
+        .collect();
+    let mut names = BTreeSet::new();
+    let mut parsed: Vec<(&str, Vec<&str>, &str)> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if spec.name.is_empty()
+            || spec.options.is_empty()
+            || spec.options.len() > MAX_DIRECT_SOURCE_GROUPS
+            || !spec.options.iter().any(|o| o == &spec.selected)
+            || !tags.contains(spec.name.as_str())
+            || spec.options.iter().any(|o| !tags.contains(o.as_str()))
+            || !names.insert(spec.name.as_str())
+        {
+            return Err("invalid manualGroups entry");
+        }
+        parsed.push((
+            spec.name.as_str(),
+            spec.options.iter().map(String::as_str).collect(),
+            spec.selected.as_str(),
+        ));
+    }
+    let edges: BTreeMap<&str, Vec<&str>> = parsed
+        .iter()
+        .map(|(name, opts, _)| {
+            let next: Vec<&str> = opts
+                .iter()
+                .copied()
+                .filter(|opt| names.contains(opt))
+                .collect();
+            (*name, next)
+        })
+        .collect();
+    if crate::policy::validate_acyclic_group_graph(&edges).is_err() {
+        return Err("cycle in manualGroups");
+    }
+    Ok(ManualAlternatives {
+        group_alt_tags: collect_manual_group_alternatives(&parsed),
+        direct_alt_tags: BTreeSet::new(),
+    })
+}
+
+/// Returns whether a failover server/candidate profile has an inactive manual Direct alternative
+/// on its first outbound or any rule-targeted manual group (whose unselected option outbound is
+/// not copied into the merged compiled config).
+pub(crate) fn profile_first_has_manual_direct_alternative(server: &Value) -> bool {
+    let manual = extract_profile_manual_alternatives(server);
+    if manual.group_alt_tags.is_empty() {
+        return false;
+    }
+    let Some(outbounds_arr) = server.get("outbounds").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut referenced = BTreeSet::new();
+    if let Some(first_tag) = outbounds_arr.first().and_then(|o| o["tag"].as_str()) {
+        referenced.insert(first_tag);
+    }
+    for rule in server["routing"]["rules"].as_array().into_iter().flatten() {
+        if let Some(tag) = rule["outboundTag"].as_str() {
+            referenced.insert(tag);
+        }
+    }
+    let outbounds: BTreeMap<&str, &Value> = outbounds_arr
+        .iter()
+        .filter_map(|o| Some((o["tag"].as_str()?, o)))
+        .collect();
+    let empty_failed = BTreeSet::new();
+    let no_manual = ManualAlternatives::default();
+    let (end_map, mixed) = ends(&outbounds, &empty_failed, &no_manual);
+    referenced.into_iter().any(|group_tag| {
+        manual.group_alt_tags.get(group_tag).is_some_and(|alts| {
+            alts.iter()
+                .any(|alt| end_map.get(alt.as_str()) == Some(&None) || mixed.contains(alt.as_str()))
+        })
+    })
+}
+
+fn rule_sets_section(config: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let root = config.as_object()?;
+    folded_entry(root, "elarnirulesets")?.as_object()
+}
+
+fn rule_sets_array(config: &Value) -> Option<&[Value]> {
+    let section = rule_sets_section(config)?;
+    folded_entry(section, "sets")?.as_array().map(Vec::as_slice)
+}
+
+fn rule_sets_start_set(config: &Value) -> Option<&str> {
+    let section = rule_sets_section(config)?;
+    let start = folded_entry(section, "start")?.as_object()?;
+    folded_entry(start, "set")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
 
 /// The prefix of Elarni's own outbound tags in a `compileOutbound` config (compile_owned_config).
 pub(crate) const OUTBOUND_PREFIX: &str = "elarni-";
@@ -323,19 +763,27 @@ impl<'a> Rule<'a> {
         .map(|partial| !partial)
     }
 
-    /// Certain when it surely takes something: each of its network and site lists names a
-    /// network, a site or a list that was read; else possible.
+    /// Certain when it surely takes something: all fields are readable matchers (no unknown or
+    /// opaque conditions such as `attrs` or `localOS`), `network`/`port` parse cleanly, and each
+    /// site/network list names a site, network, or read list; else possible.
     fn sure(&self, entries: Lookup) -> Certainty {
         let anywhere = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
         let read = |key: &str, item: &str| match key {
             "ip" => network_rules_take(&[item.to_owned()], anywhere, entries).is_some(),
             _ => exact_site(item) && site_matches(item, "", entries).is_some(),
         };
-        let sure = (self.0.iter())
-            .filter(|(key, _)| matches!(key.as_str(), "ip" | "domain" | "domains"))
-            .all(|(key, value)| {
+        let sure = self.0.iter().all(|(key, value)| match key.as_str() {
+            "type" | "outboundtag" | "balancertag" | "ruletag" | "fallback" | "inboundtag"
+            | "protocol" | "process" => true,
+            "network" => networks(value).is_some_and(|set| !set.is_empty()),
+            "port" => ports(value).is_some(),
+            "ip" | "domain" | "domains" => {
                 strings(value).is_some_and(|items| items.iter().any(|item| read(key, item)))
-            });
+            }
+            // Opaque or unknown matchers (including `attrs`, `localOS`, `source`, etc.) are
+            // conservative `possible`, never `certain`.
+            _ => false,
+        });
         [Certainty::Possible, Certainty::Certain][usize::from(sure)]
     }
 
@@ -406,6 +854,9 @@ enum Lead<'a> {
     Direct(&'a str),
     /// Back into the router from this inbound tag (a loopback outbound).
     Reenter(&'a str),
+    /// Conservative unknown target (e.g. a managed policy balancer without a manifest, or an
+    /// unreadable balancer selector): may send Direct with `Certainty::Possible`.
+    Unknown,
 }
 
 /// The inbound tag a loopback outbound re-enters the router with: none is the empty tag
@@ -420,16 +871,24 @@ fn reentry(outbound: &Value) -> Option<&str> {
 /// Where each freedom and loopback outbound leads: a loopback back into the router from its tag
 /// (Some), a freedom where its socket dialer (sockopt's dialerProxy) leads, or from the device
 /// (None) without one. And the freedoms that may also go Direct through another of their
-/// dialers, which serve TLS or a split transport whose settings this does not read.
+/// dialers, which serve TLS or a split transport whose settings this does not read (or through
+/// a manual group whose inactive alternative dials Direct).
 type Ends<'a> = (BTreeMap<&'a str, Option<&'a str>>, BTreeSet<&'a str>);
 
 /// The [Ends] of [outbounds]: each is settled once however the dialers chain; a loop of dialers
-/// leads nowhere.
-fn ends<'a>(outbounds: &BTreeMap<&'a str, &'a Value>) -> Ends<'a> {
+/// or any failed/blackholed outbound leads nowhere.
+fn ends<'a>(
+    outbounds: &BTreeMap<&'a str, &'a Value>,
+    failed_outbounds: &BTreeSet<String>,
+    manual: &ManualAlternatives,
+) -> Ends<'a> {
     // Each dialer's freedoms, and whether it is their socket dialer.
     let mut dialled: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
     let mut ready = Vec::new();
     for (tag, outbound) in outbounds {
+        if failed_outbounds.contains(*tag) {
+            continue;
+        }
         match outbound["protocol"].as_str() {
             Some("loopback") => ready.extend(reentry(outbound).map(|next| (*tag, Some(next)))),
             Some("freedom") => {
@@ -470,40 +929,149 @@ fn ends<'a>(outbounds: &BTreeMap<&'a str, &'a Value>) -> Ends<'a> {
             }
         }
     }
+    // Propagate freedoms that dial through a manual select group with an inactive Direct option.
+    let mut manual_ready: Vec<&str> = outbounds
+        .keys()
+        .copied()
+        .filter(|tag| {
+            !failed_outbounds.contains(*tag)
+                && (manual.direct_alt_tags.contains(*tag)
+                    || manual.group_alt_tags.get(*tag).is_some_and(|alts| {
+                        alts.iter().any(|alt| {
+                            !failed_outbounds.contains(alt.as_str())
+                                && (ends.get(alt.as_str()) == Some(&None)
+                                    || mixed.contains(alt.as_str()))
+                        })
+                    }))
+        })
+        .collect();
+    while let Some(tag) = manual_ready.pop() {
+        for &(through, _) in dialled.get(tag).into_iter().flatten() {
+            if mixed.insert(through) {
+                manual_ready.push(through);
+            }
+        }
+    }
     (ends, mixed)
 }
 
-/// The outbounds [rule] may pick: its outbound, or its balancer's members and fallback, which
-/// [members] keeps for the next rule of that balancer.
-fn picks<'a>(
+/// Active choices, inactive alternatives, and conservative unknown evidence for a rule target.
+#[derive(Clone, Default)]
+struct TargetResolution<'a> {
+    active: Vec<&'a str>,
+    alternatives: Vec<&'a str>,
+    unknown: bool,
+}
+
+/// Resolves [rule]'s target (single outbound, declared managed policy balancer via
+/// [`PolicyManifest`], unexplained `elarni-policy-*` balancer, or ordinary Xray balancer) into its
+/// active outbound tags, inactive manual/automatic alternatives, and unknown-evidence flag.
+#[allow(clippy::too_many_arguments)]
+fn resolve_target<'a>(
     rule: &Rule<'a>,
     balancers: &'a Value,
     outbounds: &BTreeMap<&'a str, &'a Value>,
     (first, watched): (Option<&'a str>, bool),
-    members: &mut BTreeMap<&'a str, Vec<&'a str>>,
-) -> Vec<&'a str> {
+    view_set_name: Option<&'a str>,
+    context: &'a DirectSourcesContext<'a>,
+    members: &mut BTreeMap<&'a str, TargetResolution<'a>>,
+) -> TargetResolution<'a> {
+    let with_manual_alts = |active: Vec<&'a str>, mut alternatives: Vec<&'a str>| {
+        let mut idx = 0;
+        while idx < active.len() {
+            for alt in context.manual_alternatives.alt_tags_in(
+                active[idx],
+                outbounds,
+                &context.failed_outbounds,
+            ) {
+                if !alternatives.contains(&alt) {
+                    alternatives.push(alt);
+                }
+            }
+            idx += 1;
+        }
+        TargetResolution {
+            active,
+            alternatives,
+            unknown: false,
+        }
+    };
     if let Some(tag) = rule.text("outboundtag") {
-        return outbounds
-            .get_key_value(tag)
-            .map(|(tag, _)| *tag)
-            .into_iter()
-            .collect();
+        let active: Vec<&'a str> = if context.failed_outbounds.contains(tag) {
+            Vec::new()
+        } else {
+            outbounds
+                .get_key_value(tag)
+                .map(|(&tag, _)| tag)
+                .into_iter()
+                .collect()
+        };
+        let alternatives =
+            context
+                .manual_alternatives
+                .alt_tags_in(tag, outbounds, &context.failed_outbounds);
+        return TargetResolution {
+            active,
+            alternatives,
+            unknown: false,
+        };
     }
     let Some(tag) = rule.text("balancertag") else {
-        return Vec::new();
+        return TargetResolution::default();
     };
     members
         .entry(tag)
         .or_insert_with(|| {
+            // Managed policy balancer declared in PolicyManifest: resolve prepared members and
+            // fail closed to `manifest.block_tag` (never `outbounds[0]`, even under observatory).
+            if let Some(manifest) = context.policy_manifest
+                && let Some(group) = manifest.group_by_balancer(tag)
+            {
+                let live_choice = context
+                    .live_state
+                    .and_then(|live| live.choice_for(group.slot));
+                let resolved = manifest.resolve_group_members(
+                    group,
+                    live_choice,
+                    &context.failed_outbounds,
+                    &context.unprepared_members,
+                    |member_tag| {
+                        outbounds
+                            .get(member_tag)
+                            .is_some_and(|ob| ob["protocol"].as_str() != Some("blackhole"))
+                    },
+                );
+                return with_manual_alts(resolved.active, resolved.alternatives);
+            }
+            // An `elarni-policy-*` balancer without a manifest entry hides its selectable members
+            // behind `["elarni-exact:<blockTag>"]`: treat conservatively as unknown (`possible`).
+            if has_policy_prefix_fold(tag) {
+                return TargetResolution {
+                    active: Vec::new(),
+                    alternatives: Vec::new(),
+                    unknown: true,
+                };
+            }
             let Some(balancer) = balancers
                 .as_array()
                 .into_iter()
                 .flatten()
                 .find(|balancer| balancer["tag"] == tag)
             else {
-                return Vec::new();
+                return TargetResolution::default();
             };
-            let selectors = strings(&balancer["selector"]).unwrap_or_default();
+            let selector_val = &balancer["selector"];
+            let selectors = match strings(selector_val) {
+                Some(list) => list,
+                None if selector_val.is_null() => Vec::new(),
+                None => {
+                    return TargetResolution {
+                        active: Vec::new(),
+                        alternatives: Vec::new(),
+                        unknown: true,
+                    };
+                }
+            };
             let fallback = balancer["fallbackTag"].as_str();
             let mut picks: Vec<&str> = outbounds
                 .keys()
@@ -528,26 +1096,70 @@ fn picks<'a>(
             if fallback.is_none_or(str::is_empty) && (picks.is_empty() || observed) {
                 picks.extend(first.filter(|first| !picks.contains(first)));
             }
-            picks
+            let mut extra_alts = Vec::new();
+            if let Some(failover) = context.failover
+                && failover.balancer == tag
+            {
+                for member in &failover.members {
+                    if member.set.as_deref() == view_set_name
+                        && !context.failed_outbounds.contains(&member.tag)
+                        && let Some((&canonical, ob)) = outbounds.get_key_value(member.tag.as_str())
+                        && ob["protocol"].as_str() != Some("blackhole")
+                        && !picks.contains(&canonical)
+                        && !extra_alts.contains(&canonical)
+                    {
+                        extra_alts.push(canonical);
+                    }
+                }
+            }
+            with_manual_alts(picks, extra_alts)
         })
         .clone()
 }
 
-/// Where a rule that may pick [picks] sends what it takes, each with whether it surely goes there,
-/// by where the outbounds lead ([ends]).
-fn leads<'a>(picks: &[&'a str], (ends, mixed): &Ends<'a>) -> Vec<(Lead<'a>, Certainty)> {
+/// Where a rule whose target resolved to [resolved] sends what it takes, each with whether it
+/// surely goes there, by where the outbounds lead ([ends]) and any manual alternatives ([manual]).
+fn leads<'a>(
+    resolved: &TargetResolution<'a>,
+    (ends, mixed): &Ends<'a>,
+    manual: &ManualAlternatives,
+    failed_outbounds: &BTreeSet<String>,
+) -> Vec<(Lead<'a>, Certainty)> {
     let sure = |all: bool| [Certainty::Possible, Certainty::Certain][usize::from(all)];
-    let all_direct = picks.iter().all(|tag| ends.get(tag) == Some(&None));
+    let all_active_direct = !resolved.active.is_empty()
+        && resolved
+            .active
+            .iter()
+            .all(|tag| ends.get(tag) == Some(&None));
     let mut leads = Vec::new();
-    for &tag in picks {
+    for &tag in &resolved.active {
+        if failed_outbounds.contains(tag) {
+            continue;
+        }
         match ends.get(tag) {
-            Some(None) => leads.push((Lead::Direct(tag), sure(all_direct))),
-            Some(Some(next)) => leads.push((Lead::Reenter(next), sure(picks.len() == 1))),
+            Some(None) => leads.push((Lead::Direct(tag), sure(all_active_direct))),
+            Some(Some(next)) => leads.push((Lead::Reenter(next), sure(resolved.active.len() == 1))),
             None => {}
         }
-        if mixed.contains(tag) {
+        if mixed.contains(tag) || manual.direct_alt_tags.contains(tag) {
             leads.push((Lead::Direct(tag), Certainty::Possible));
         }
+    }
+    for &tag in &resolved.alternatives {
+        if failed_outbounds.contains(tag) {
+            continue;
+        }
+        match ends.get(tag) {
+            Some(None) => leads.push((Lead::Direct(tag), Certainty::Possible)),
+            Some(Some(next)) => leads.push((Lead::Reenter(next), Certainty::Possible)),
+            None => {}
+        }
+        if mixed.contains(tag) || manual.direct_alt_tags.contains(tag) {
+            leads.push((Lead::Direct(tag), Certainty::Possible));
+        }
+    }
+    if resolved.unknown {
+        leads.push((Lead::Unknown, Certainty::Possible));
     }
     leads
 }
@@ -570,9 +1182,15 @@ struct View<'a> {
     beyond: BTreeSet<Source>,
     /// Elarni's own Direct outbound, which route model and per-app rules name.
     own_direct: String,
+    /// Prefix for rule-set helper outbound copies (`{prefix}set-`).
+    copied_prefix: String,
+    /// Listener and per-app reentry inbound tags belonging to Elarni's ingress overlay.
+    ingress_inbounds: BTreeSet<&'a str>,
     /// Where Elarni's proxy outbound re-enters a profile's own rules (compile_tunnel).
     provider_entry: Option<&'a str>,
     profile: bool,
+    is_rule_set: bool,
+    context: &'a DirectSourcesContext<'a>,
     entries: Lookup<'a>,
 }
 
@@ -581,9 +1199,11 @@ impl<'a> View<'a> {
         config: &'a Value,
         scope: &'a Value,
         default: Option<&'a Value>,
-        (prefix, profile): (&str, bool),
+        (prefix, profile, view_set_name): (&str, bool, Option<&'a str>),
+        context: &'a DirectSourcesContext<'a>,
         entries: Lookup<'a>,
     ) -> Self {
+        let is_rule_set = view_set_name.is_some();
         let (routing, dns) = (&scope["routing"], &scope["dns"]);
         let outbounds: BTreeMap<&str, &Value> = config["outbounds"]
             .as_array()
@@ -595,6 +1215,20 @@ impl<'a> View<'a> {
             .get(format!("{prefix}proxy").as_str())
             .filter(|outbound| profile && outbound["protocol"] == "loopback")
             .and_then(|outbound| outbound["settings"]["inboundTag"].as_str());
+        let mut ingress_inbounds: BTreeSet<&str> = config["inbounds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|inbound| inbound["tag"].as_str())
+            .collect();
+        for (&tag, outbound) in &outbounds {
+            if tag.starts_with(PER_APP_RULE_PREFIX)
+                && outbound["protocol"] == "loopback"
+                && let Some(reentry_tag) = outbound["settings"]["inboundTag"].as_str()
+            {
+                ingress_inbounds.insert(reentry_tag);
+            }
+        }
         // The first rule that matches wins (app/router router.go): one with an earlier rule's
         // conditions is never reached, unless that is a process rule, which may be skipped
         // (own_proxy.go guard).
@@ -617,7 +1251,11 @@ impl<'a> View<'a> {
             })
             .collect();
         // Read once: a walk meets the same rule and the same dialers many times.
-        let ends = ends(&outbounds);
+        let ends = ends(
+            &outbounds,
+            &context.failed_outbounds,
+            &context.manual_alternatives,
+        );
         let first = config["outbounds"][0]["tag"].as_str();
         let watched = !config["observatory"].is_null() || !config["burstObservatory"].is_null();
         let mut members = BTreeMap::new();
@@ -625,8 +1263,21 @@ impl<'a> View<'a> {
             .iter()
             .map(|rule| {
                 let (balancers, failing) = (&routing["balancers"], (first, watched));
-                let picks = picks(rule, balancers, &outbounds, failing, &mut members);
-                leads(&picks, &ends)
+                let resolved = resolve_target(
+                    rule,
+                    balancers,
+                    &outbounds,
+                    failing,
+                    view_set_name,
+                    context,
+                    &mut members,
+                );
+                leads(
+                    &resolved,
+                    &ends,
+                    &context.manual_alternatives,
+                    &context.failed_outbounds,
+                )
             })
             .collect();
         let sure = rules.iter().map(|rule| rule.sure(entries)).collect();
@@ -643,49 +1294,136 @@ impl<'a> View<'a> {
             dns_outbounds: &scope["dnsOutbounds"],
             beyond: BTreeSet::from([[Source::Rules, Source::ProfileOwn][usize::from(profile)]]),
             own_direct: format!("{prefix}direct"),
+            copied_prefix: format!("{prefix}{RULE_SET_HELPER_ROLE_SEGMENT}"),
+            ingress_inbounds,
             provider_entry,
             profile,
+            is_rule_set,
+            context,
             entries,
         };
         for (rule, leads) in view.rules.iter().zip(&view.leads) {
             for &(lead, _) in leads {
-                if let Lead::Direct(tag) = lead {
-                    let source = view.source(rule, tag).unwrap_or(Source::Rules);
-                    view.beyond.insert(source);
-                    if source == Source::ProfileOwn && rule.fallback() {
-                        view.beyond.insert(Source::DefaultRoute);
+                match lead {
+                    Lead::Direct(tag) => {
+                        let source = view.source(rule, tag).unwrap_or(Source::Rules);
+                        view.beyond.insert(source);
+                        if source == Source::ProfileOwn && rule.fallback() {
+                            view.beyond.insert(Source::DefaultRoute);
+                        }
                     }
+                    Lead::Unknown => {
+                        view.beyond.insert(view.unknown_source(rule));
+                    }
+                    Lead::Reenter(_) => {}
                 }
             }
         }
         view
     }
 
+    fn is_managed_policy_balancer(&self, tag: &str) -> bool {
+        has_policy_prefix_fold(tag)
+            || self
+                .context
+                .policy_manifest
+                .is_some_and(|manifest| manifest.group_by_balancer(tag).is_some())
+    }
+
+    fn is_elarni_ingress_overlay(&self, rule: &Rule) -> bool {
+        let Some(inbounds) = rule.0.get("inboundtag").and_then(|v| strings(v)) else {
+            return false;
+        };
+        !inbounds.is_empty()
+            && self
+                .provider_entry
+                .is_none_or(|entry| !inbounds.contains(&entry))
+            && inbounds
+                .iter()
+                .all(|tag| self.ingress_inbounds.contains(tag))
+    }
+
+    fn unknown_source(&self, rule: &Rule) -> Source {
+        if rule
+            .text("ruletag")
+            .is_some_and(|tag| tag.starts_with(PER_APP_RULE_PREFIX))
+        {
+            return Source::PerApp;
+        }
+        if rule
+            .text("ruletag")
+            .is_some_and(|tag| tag.starts_with(POLICY_RULE_PREFIX))
+        {
+            return Source::Rules;
+        }
+        if rule.fallback() {
+            return Source::DefaultRoute;
+        }
+        if self.profile {
+            Source::ProfileOwn
+        } else {
+            Source::Rules
+        }
+    }
+
     /// The part of the request [rule], sending to the Direct outbound [tag], comes from; None for
     /// a rule the compiler does not write in a form this knows.
     fn source(&self, rule: &Rule, tag: &str) -> Option<Source> {
-        if tag != self.own_direct {
-            return self.profile.then_some(Source::ProfileOwn);
-        }
         if rule
             .text("ruletag")
             .is_some_and(|tag| tag.starts_with(PER_APP_RULE_PREFIX))
         {
             return Some(Source::PerApp);
         }
-        if rule.fallback() {
-            return Some(Source::DefaultRoute);
+        if rule
+            .text("ruletag")
+            .is_some_and(|tag| tag.starts_with(POLICY_RULE_PREFIX))
+        {
+            return Some(Source::Rules);
         }
-        // compile_routes: one site or network list, with the listeners of a profile's overlay.
-        rule.0
-            .keys()
-            .all(|key| {
-                matches!(
-                    key.as_str(),
-                    "type" | "outboundtag" | "inboundtag" | "domain" | "ip"
-                )
-            })
-            .then_some(Source::Rules)
+        if tag == self.own_direct {
+            if rule.fallback() {
+                return Some(Source::DefaultRoute);
+            }
+            // compile_routes / compile_routes_v2: site or network list, with optional overlay inbounds.
+            return rule
+                .0
+                .keys()
+                .all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "type" | "outboundtag" | "inboundtag" | "domain" | "ip"
+                    )
+                })
+                .then_some(Source::Rules);
+        }
+        if self.is_rule_set && tag.starts_with(&self.copied_prefix) {
+            if rule.fallback() {
+                return Some(Source::DefaultRoute);
+            }
+            if !self.profile
+                || (rule.0.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "type" | "outboundtag" | "inboundtag" | "domain" | "ip"
+                    )
+                }) && self.is_elarni_ingress_overlay(rule))
+            {
+                return Some(Source::Rules);
+            }
+            return Some(Source::ProfileOwn);
+        }
+        if rule
+            .text("balancertag")
+            .is_some_and(|bal| self.is_managed_policy_balancer(bal))
+        {
+            return Some(if self.profile {
+                Source::ProfileOwn
+            } else {
+                Source::Rules
+            });
+        }
+        self.profile.then_some(Source::ProfileOwn)
     }
 
     /// Any connection entering from [inbound], reached as surely as [reach].
@@ -734,6 +1472,7 @@ impl<'a> View<'a> {
                         None => found.add(Source::Rules, Certainty::Possible),
                     },
                     Lead::Reenter(next) => self.connections(next, certainty, found, seen),
+                    Lead::Unknown => found.add(self.unknown_source(rule), Certainty::Possible),
                 }
             }
             // One that may take all of it leaves what follows possible.
@@ -784,6 +1523,7 @@ impl<'a> View<'a> {
                     Lead::Reenter(next) => {
                         self.query(Some(next), query, reach.min(certainty), found, seen)
                     }
+                    Lead::Unknown => found.add(Source::Dns, Certainty::Possible),
                 }
             }
             if takes == Some(true) {
@@ -793,22 +1533,66 @@ impl<'a> View<'a> {
         }
     }
 
-    /// What the core's resolvers send, each query once: every server's own, and what a DNS
-    /// outbound sends on by its dialer (compiler.rs dns_forward_settings, proxy/dns dns.go).
+    /// What the core's resolvers send, each query once: every server's own, active `systemLookup`
+    /// (unless suppressed under Strict / `systemDnsUnavailable`), and what a DNS outbound sends on
+    /// by its dialer (compiler.rs dns_forward_settings, proxy/dns dns.go).
     fn asked(&self) -> Vec<Asks<'a>> {
-        let tag = self.dns["tag"].as_str().filter(|tag| !tag.is_empty());
+        let dns_obj = self.dns.as_object();
+        let tag = dns_obj
+            .and_then(|obj| folded_entry(obj, "tag"))
+            .and_then(Value::as_str)
+            .filter(|tag| !tag.is_empty());
         let mut asked = Asked::default();
+        // Active `systemLookup` asks the network's own resolver directly from the device unless
+        // suppressed under Strict (`systemDnsUnavailable`).
+        if !self.context.system_dns_unavailable
+            && let Some(sys_lookup) = dns_obj
+                .and_then(|obj| folded_entry(obj, "systemlookup"))
+                .filter(|v| !v.is_null())
+        {
+            match sys_lookup
+                .as_object()
+                .and_then(|obj| folded_entry(obj, "domains"))
+                .and_then(Value::as_array)
+            {
+                Some(domains) if domains.is_empty() => {}
+                Some(domains)
+                    if domains
+                        .iter()
+                        .all(|d| d.as_str().is_some_and(|s| !s.is_empty())) =>
+                {
+                    asked.add(Asks::Local);
+                }
+                _ => {
+                    asked.add(Asks::Unknown);
+                }
+            }
+        }
         // Where a DNS outbound sends a query for a resolver's own names (app/dns dns.go ServerFor,
         // proxy/dns dns.go scopedFor). Which resolver has names is not read: one written with
         // fields may, under a key in any case.
         let mut named = BTreeSet::new();
-        for server in self.dns["servers"].as_array().into_iter().flatten() {
-            let Some(address) = server.as_str().or_else(|| server["address"].as_str()) else {
+        let servers = dns_obj
+            .and_then(|obj| folded_entry(obj, "servers"))
+            .and_then(Value::as_array);
+        for server in servers.into_iter().flatten() {
+            let server_obj = server.as_object();
+            let Some(address) = server.as_str().or_else(|| {
+                server_obj
+                    .and_then(|obj| folded_entry(obj, "address"))
+                    .and_then(Value::as_str)
+            }) else {
                 asked.add(Asks::Unknown);
                 continue;
             };
-            let port = port(&server["port"]);
-            let own = server["tag"].as_str().filter(|tag| !tag.is_empty());
+            let port_val = server_obj
+                .and_then(|obj| folded_entry(obj, "port"))
+                .unwrap_or(&Value::Null);
+            let port = port(port_val);
+            let own = server_obj
+                .and_then(|obj| folded_entry(obj, "tag"))
+                .and_then(Value::as_str)
+                .filter(|tag| !tag.is_empty());
             if let Some(asks) = resolver(address, port, own.or(tag))
                 && !asked.add(asks)
             {
@@ -819,7 +1603,7 @@ impl<'a> View<'a> {
             }
         }
         for (tag, outbound) in &self.outbounds {
-            if outbound["protocol"] != "dns" {
+            if self.context.failed_outbounds.contains(*tag) || outbound["protocol"] != "dns" {
                 continue;
             }
             // What it sends on leaves by its socket dialer, as a freedom's connections do (ends).
@@ -831,44 +1615,71 @@ impl<'a> View<'a> {
                 Some(dialer) => self.ends.0.get(dialer).copied(),
                 None => Some(None),
             };
-            // From the device, or through a freedom that may dial from it: possibly, as it may
-            // answer every query itself.
-            if end == Some(None) || dialer.is_some_and(|dialer| self.ends.1.contains(dialer)) {
+            // From the device, or through a freedom/manual group that may dial from it: possibly,
+            // as it may answer every query itself.
+            if end == Some(None)
+                || dialer.is_some_and(|dialer| {
+                    self.ends.1.contains(dialer)
+                        || self
+                            .context
+                            .manual_alternatives
+                            .has_direct_alt(dialer, &self.ends)
+                })
+            {
                 asked.add(Asks::Unknown);
             }
-            let Some(Some(entry)) = end else {
-                continue;
-            };
-            // A query for a resolver's own names: possibly, as a query of that kind is.
-            for query in &named {
-                if !asked.add(Asks::Routed(
-                    Some(entry),
-                    query.clone(),
-                    Certainty::Possible,
-                )) {
-                    return asked.list();
+            let mut entries: Vec<(&'a str, Certainty)> = Vec::new();
+            if let Some(Some(entry)) = end {
+                entries.push((entry, Certainty::Certain));
+            }
+            if let Some(dialer) = dialer {
+                for alt in self.context.manual_alternatives.alt_tags_in(
+                    dialer,
+                    &self.outbounds,
+                    &self.context.failed_outbounds,
+                ) {
+                    if let Some(Some(entry)) = self.ends.0.get(alt).copied()
+                        && !entries.iter().any(|(e, _)| *e == entry)
+                    {
+                        entries.push((entry, Certainty::Possible));
+                    }
                 }
+            }
+            if entries.is_empty() {
+                continue;
             }
             // A rule set has its own settings for it (rule_sets.rs dnsOutbounds).
             let own = self.dns_outbounds.get(*tag);
             let settings = own.unwrap_or(&outbound["settings"]);
             let address = settings["address"].as_str().unwrap_or("");
-            let Some(Asks::Routed(_, udp, _)) =
-                resolver(address, port(&settings["port"]), Some(entry))
-            else {
-                asked.add(Asks::Unknown);
-                continue;
-            };
-            // Without a network each query keeps its own.
             let network = settings["network"].as_str().unwrap_or("");
-            let tcp = Query {
-                network: "tcp",
-                ..udp.clone()
-            };
-            let sent = [(tcp, network != "udp"), (udp, network != "tcp")];
-            for (query, _) in sent.into_iter().filter(|(_, sent)| *sent) {
-                if !asked.add(Asks::Routed(Some(entry), query, Certainty::Certain)) {
-                    return asked.list();
+            for (entry, entry_certainty) in entries {
+                // A query for a resolver's own names: possibly, as a query of that kind is.
+                for query in &named {
+                    if !asked.add(Asks::Routed(
+                        Some(entry),
+                        query.clone(),
+                        Certainty::Possible,
+                    )) {
+                        return asked.list();
+                    }
+                }
+                let Some(Asks::Routed(_, udp, _)) =
+                    resolver(address, port(&settings["port"]), Some(entry))
+                else {
+                    asked.add(Asks::Unknown);
+                    continue;
+                };
+                // Without a network each query keeps its own.
+                let tcp = Query {
+                    network: "tcp",
+                    ..udp.clone()
+                };
+                let sent = [(tcp, network != "udp"), (udp, network != "tcp")];
+                for (query, _) in sent.into_iter().filter(|(_, sent)| *sent) {
+                    if !asked.add(Asks::Routed(Some(entry), query, entry_certainty)) {
+                        return asked.list();
+                    }
                 }
             }
         }
@@ -876,40 +1687,206 @@ impl<'a> View<'a> {
     }
 }
 
-/// The views of [config]: its routing, sure, and each failover rule set's (rule_sets.rs), which
-/// apply only once the core moves to that set's server.
+fn is_live_outbound_tag(
+    outbounds: &BTreeMap<&str, &Value>,
+    failed: &BTreeSet<String>,
+    tag: &str,
+) -> bool {
+    !failed.contains(tag)
+        && outbounds
+            .get(tag)
+            .is_some_and(|ob| ob["protocol"].as_str() != Some("blackhole"))
+}
+
+fn rule_set_has_live_member(
+    set: &Value,
+    outbounds: &BTreeMap<&str, &Value>,
+    failed: &BTreeSet<String>,
+) -> bool {
+    let Some(members) = set
+        .as_object()
+        .and_then(|obj| folded_entry(obj, "members"))
+        .and_then(Value::as_array)
+    else {
+        return true;
+    };
+    if members.is_empty() {
+        return true;
+    }
+    members.iter().any(|member| {
+        member
+            .as_str()
+            .is_some_and(|tag| is_live_outbound_tag(outbounds, failed, tag))
+    })
+}
+
+fn base_routing_has_live_member(
+    config: &Value,
+    sets: &[Value],
+    outbounds: &BTreeMap<&str, &Value>,
+    failed: &BTreeSet<String>,
+) -> bool {
+    let set_members: BTreeSet<&str> = sets
+        .iter()
+        .filter_map(|set| {
+            set.as_object()
+                .and_then(|obj| folded_entry(obj, "members"))
+                .and_then(Value::as_array)
+        })
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if let Some(first) = config["outbounds"][0]["tag"].as_str()
+        && !set_members.contains(first)
+        && is_live_outbound_tag(outbounds, failed, first)
+    {
+        return true;
+    }
+    let Some(balancers) = config["routing"]["balancers"].as_array() else {
+        return false;
+    };
+    let Some(fb) = balancers
+        .iter()
+        .find(|b| b["tag"] == crate::policy_manifest::PRIMARY_FAILOVER_BALANCER)
+    else {
+        return false;
+    };
+    let selectors = strings(&fb["selector"]).unwrap_or_default();
+    let fallback = fb["fallbackTag"].as_str();
+    outbounds.keys().copied().any(|tag| {
+        !set_members.contains(tag)
+            && is_live_outbound_tag(outbounds, failed, tag)
+            && (fallback == Some(tag)
+                || selectors
+                    .iter()
+                    .any(|selector| selector_matches(tag, selector)))
+    })
+}
+
+/// The views of [config]: its routing and each live failover rule set's (rule_sets.rs), honoring
+/// `elarniRuleSets.start.set` (promoted Recovery startup) and optional `live_state`.
 fn views<'a>(
     config: &'a Value,
     default: Option<&'a Value>,
-    owner: (&str, bool),
+    (prefix, profile): (&str, bool),
+    context: &'a DirectSourcesContext<'a>,
     entries: Lookup<'a>,
 ) -> Vec<(View<'a>, Certainty)> {
-    let sets = config
-        .pointer(&format!("/{}/sets", crate::rule_sets::RULE_SETS_KEY))
-        .and_then(Value::as_array);
-    std::iter::once((config, Certainty::Certain))
-        .chain(
-            sets.into_iter()
-                .flatten()
-                .map(|set| (set, Certainty::Possible)),
-        )
-        .map(|(scope, reach)| (View::new(config, scope, default, owner, entries), reach))
-        .collect()
+    let outbounds: BTreeMap<&str, &Value> = config["outbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|outbound| Some((outbound["tag"].as_str()?, outbound)))
+        .collect();
+    let sets = rule_sets_array(config).unwrap_or(&[]);
+    let live_sets: Vec<(Option<&'a str>, &'a Value)> = sets
+        .iter()
+        .filter(|set| rule_set_has_live_member(set, &outbounds, &context.failed_outbounds))
+        .map(|set| {
+            let name = set
+                .as_object()
+                .and_then(|obj| folded_entry(obj, "name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            (name, set)
+        })
+        .collect();
+    let recovery_unknown = context
+        .live_state
+        .is_some_and(|live| live.recovery_state_unknown);
+    let active_set = context
+        .live_state
+        .and_then(|live| live.active_rule_set.as_deref())
+        .or_else(|| rule_sets_start_set(config));
+    let active_set_live =
+        active_set.filter(|wanted| live_sets.iter().any(|(name, _)| *name == Some(*wanted)));
+
+    let mut result = Vec::new();
+    let include_base = match active_set_live {
+        Some(_) => {
+            base_routing_has_live_member(config, sets, &outbounds, &context.failed_outbounds)
+        }
+        None => true,
+    };
+    if include_base {
+        let base_reach = if recovery_unknown || active_set_live.is_some() {
+            Certainty::Possible
+        } else {
+            Certainty::Certain
+        };
+        result.push((
+            View::new(
+                config,
+                config,
+                default,
+                (prefix, profile, None),
+                context,
+                entries,
+            ),
+            base_reach,
+        ));
+    }
+    for (name, set) in live_sets {
+        let set_reach = if !recovery_unknown && active_set_live.is_some() && name == active_set_live
+        {
+            Certainty::Certain
+        } else {
+            Certainty::Possible
+        };
+        result.push((
+            View::new(
+                config,
+                set,
+                default,
+                (prefix, profile, Some(name.unwrap_or(""))),
+                context,
+                entries,
+            ),
+            set_reach,
+        ));
+    }
+    result
 }
 
 /// The sources of Direct traffic in [config], compiled with Elarni's tags under [prefix], from a
 /// provider profile when [profile]; network lists are read from [lists].
+#[cfg(test)]
 pub(crate) fn direct_sources(
     config: &Value,
     prefix: &str,
     profile: bool,
     lists: &ProfileLists,
 ) -> Value {
+    direct_sources_with_context(
+        config,
+        prefix,
+        profile,
+        lists,
+        &DirectSourcesContext::default(),
+    )
+}
+
+/// Policy- and manifest-aware Direct-source analysis over [config], tracing managed policy
+/// balancers through [`DirectSourcesContext::policy_manifest`], optional live selections, manual
+/// alternatives, failed/unprepared members, Strict DNS suppression, and `elarniRuleSets` Recovery.
+pub(crate) fn direct_sources_with_context(
+    config: &Value,
+    prefix: &str,
+    profile: bool,
+    lists: &ProfileLists,
+    context: &DirectSourcesContext<'_>,
+) -> Value {
     let lookup = |kind: ListKind, code: &str| lists.lookup(kind, code);
     // Xray's own default for what no rule takes: the first outbound.
     let default = config["outbounds"][0]["tag"].as_str().map(fallback_rule);
     let mut found = Sources::default();
-    for (view, reach) in views(config, default.as_ref(), (prefix, profile), &lookup) {
+    for (view, reach) in views(
+        config,
+        default.as_ref(),
+        (prefix, profile),
+        context,
+        &lookup,
+    ) {
         let mut seen = BTreeSet::new();
         for inbound in config["inbounds"].as_array().into_iter().flatten() {
             if let Some(tag) = inbound["tag"].as_str() {
@@ -938,9 +1915,19 @@ pub(crate) fn classified(
     prefix: &str,
     profile: bool,
 ) -> Vec<(Value, Option<Source>)> {
+    classified_with_context(config, prefix, profile, &DirectSourcesContext::default())
+}
+
+#[cfg(test)]
+pub(crate) fn classified_with_context(
+    config: &Value,
+    prefix: &str,
+    profile: bool,
+    context: &DirectSourcesContext<'_>,
+) -> Vec<(Value, Option<Source>)> {
     let unread = |_: ListKind, _: &str| None::<std::sync::Arc<crate::geodata::GeoEntries>>;
     let mut classified = Vec::new();
-    for (view, _) in views(config, None, (prefix, profile), &unread) {
+    for (view, _) in views(config, None, (prefix, profile), context, &unread) {
         for (rule, leads) in view.rules.iter().zip(&view.leads) {
             for &(lead, _) in leads {
                 if let Lead::Direct(tag) = lead {
@@ -958,8 +1945,15 @@ pub(crate) fn classified(
 pub(crate) fn asked(config: &Value, prefix: &str, profile: bool) -> Vec<usize> {
     let unread = |_: ListKind, _: &str| None::<std::sync::Arc<crate::geodata::GeoEntries>>;
     let default = config["outbounds"][0]["tag"].as_str().map(fallback_rule);
-    views(config, default.as_ref(), (prefix, profile), &unread)
-        .iter()
-        .map(|(view, _)| view.asked().len())
-        .collect()
+    let context = DirectSourcesContext::default();
+    views(
+        config,
+        default.as_ref(),
+        (prefix, profile),
+        &context,
+        &unread,
+    )
+    .iter()
+    .map(|(view, _)| view.asked().len())
+    .collect()
 }

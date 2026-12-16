@@ -356,6 +356,31 @@ pub struct PolicyGroupPreparationStatus {
     pub closed: bool,
 }
 
+/// Live runtime selection state for one declared [`PolicyGroupManifest`] when tracing a
+/// prepared policy graph (PR 23 `directSources`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PolicyGroupLiveChoice {
+    /// Live runtime currently selects this member slot (must still be prepared and non-blackhole).
+    Active(u32),
+    /// Live runtime holds the group fail-closed on `PolicyManifest::block_tag`.
+    Blocked,
+    /// Live runtime selection is unknown: any usable prepared member may be active.
+    Unknown,
+}
+
+/// Active and inactive prepared outbound tags resolved for one [`PolicyGroupManifest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PolicyGroupResolvedMembers<'a> {
+    /// Currently active outbound tag(s) — contains `PolicyManifest::block_tag` when closed,
+    /// empty, or awaiting automatic/unknown selection.
+    pub(crate) active: Vec<&'a str>,
+    /// Usable prepared alternatives not proven to be the active choice (e.g. unselected manual
+    /// choices or automatic candidates). Any Direct reached here is at most `Possible`.
+    pub(crate) alternatives: Vec<&'a str>,
+    /// Whether the group is currently fail-closed on `PolicyManifest::block_tag`.
+    pub(crate) closed: bool,
+}
+
 /// Extracts `blockTag` from a compiled config's top-level `elarniPolicy` marker when present.
 pub(crate) fn policy_marker_block_tag(config: &Value) -> Option<&str> {
     let root = config.as_object()?;
@@ -828,6 +853,90 @@ impl PolicyManifest {
         next.validate_against_config(config_bytes)?;
         Ok((next, group_statuses, closed_groups))
     }
+
+    /// Returns the declared [`PolicyGroupManifest`] owned by managed balancer tag `balancer`.
+    pub(crate) fn group_by_balancer(&self, balancer: &str) -> Option<&PolicyGroupManifest> {
+        self.groups.iter().find(|group| group.balancer == balancer)
+    }
+
+    /// Returns the declared [`PolicyGroupManifest`] at logical slot `slot`.
+    pub(crate) fn group_by_slot(&self, slot: u32) -> Option<&PolicyGroupManifest> {
+        self.groups.get(slot as usize)
+    }
+
+    /// Resolves a declared managed policy group's active and inactive alternative outbound tags
+    /// against its prepared membership, optional live selection override, failed/unprepared
+    /// overrides, and live outbound table.
+    ///
+    /// Managed policy groups always fail closed to [`Self::block_tag`] (never `outbounds[0]`).
+    /// Unprepared, failed, or blackholed members are never returned as active or alternative tags.
+    pub(crate) fn resolve_group_members<'a>(
+        &'a self,
+        group: &'a PolicyGroupManifest,
+        live_choice: Option<PolicyGroupLiveChoice>,
+        failed_outbounds: &BTreeSet<String>,
+        unprepared_members: &BTreeSet<(u32, u32)>,
+        is_live_outbound: impl Fn(&str) -> bool,
+    ) -> PolicyGroupResolvedMembers<'a> {
+        let usable: Vec<&PolicyMemberManifest> = group
+            .members
+            .iter()
+            .filter(|member| {
+                member.prepared
+                    && !unprepared_members.contains(&(group.slot, member.slot))
+                    && !failed_outbounds.contains(&member.tag)
+                    && member.tag != self.block_tag
+                    && is_live_outbound(&member.tag)
+            })
+            .collect();
+        if usable.is_empty() {
+            return PolicyGroupResolvedMembers {
+                active: vec![self.block_tag.as_str()],
+                alternatives: Vec::new(),
+                closed: true,
+            };
+        }
+        let all_tags = || usable.iter().map(|m| m.tag.as_str()).collect::<Vec<_>>();
+        let select_slot = |slot: u32| match usable.iter().find(|m| m.slot == slot) {
+            Some(chosen) => PolicyGroupResolvedMembers {
+                active: vec![chosen.tag.as_str()],
+                alternatives: usable
+                    .iter()
+                    .filter(|m| m.slot != slot)
+                    .map(|m| m.tag.as_str())
+                    .collect(),
+                closed: false,
+            },
+            None => PolicyGroupResolvedMembers {
+                active: vec![self.block_tag.as_str()],
+                alternatives: all_tags(),
+                closed: true,
+            },
+        };
+        let effective = match (group.strategy, live_choice) {
+            (_, Some(choice)) => choice,
+            (PolicyGroupStrategy::Select, None) => match group.selected {
+                Some(slot) => PolicyGroupLiveChoice::Active(slot),
+                None => PolicyGroupLiveChoice::Blocked,
+            },
+            (PolicyGroupStrategy::Fallback | PolicyGroupStrategy::UrlTest, None) => {
+                PolicyGroupLiveChoice::Unknown
+            }
+        };
+        match effective {
+            PolicyGroupLiveChoice::Active(slot) => select_slot(slot),
+            PolicyGroupLiveChoice::Blocked => PolicyGroupResolvedMembers {
+                active: vec![self.block_tag.as_str()],
+                alternatives: all_tags(),
+                closed: true,
+            },
+            PolicyGroupLiveChoice::Unknown => PolicyGroupResolvedMembers {
+                active: vec![self.block_tag.as_str()],
+                alternatives: all_tags(),
+                closed: false,
+            },
+        }
+    }
 }
 
 struct CompiledBalancer {
@@ -935,7 +1044,10 @@ pub(crate) fn has_duplicate_folded_keys(value: &Value) -> bool {
     false
 }
 
-fn folded_entry<'a>(obj: &'a serde_json::Map<String, Value>, want: &str) -> Option<&'a Value> {
+pub(crate) fn folded_entry<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    want: &str,
+) -> Option<&'a Value> {
     obj.iter()
         .find(|(key, _)| fold_key(key) == want)
         .map(|(_, val)| val)
