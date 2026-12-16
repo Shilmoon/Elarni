@@ -140,6 +140,15 @@ class CheckChangedSelection(unittest.TestCase):
         selected, _ = self.selection()
         self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
 
+    def test_domain_fixture_edits_select_flutter_in_addition_to_native_checks(self):
+        self.write('native/elarni-domain/tests/fixtures/managed_refresh_schedule.json')
+        selected, notes = self.selection()
+        self.assertEqual(
+            selected,
+            sorted(['flutter', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'ios', 'rust', 'swift'],
+        )
+        self.assertEqual(notes, '')
+
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group SIGTERM cleanup test')
     def test_sigterm_terminates_running_child_process_groups(self):
         # Child spawns a grandchild process in the same process group and records its PID.

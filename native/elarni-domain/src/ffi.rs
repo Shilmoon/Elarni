@@ -316,6 +316,35 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "managedRefreshSchedule" => {
+            // Guard top-level payload and nested struct fields as JSON objects so serde never
+            // accepts positional JSON arrays for structs.
+            let valid_objects = envelope
+                .payload
+                .as_object()
+                .is_some_and(|fields| fields.get("state").is_none_or(Value::is_object));
+            if !valid_objects {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid managed refresh schedule payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<crate::subscription::ManagedScheduleRequest>(
+                envelope.payload,
+            ) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid managed refresh schedule payload"}),
+                );
+            };
+            match crate::subscription::managed_refresh_schedule(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "subscriptionMerge" => {
             let Ok(payload) =
                 serde_json::from_value::<crate::subscription::MergeRequest>(envelope.payload)

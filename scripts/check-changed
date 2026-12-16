@@ -83,6 +83,9 @@ def select(paths):
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
             if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
                 hits.add('go')
+            if path.startswith('native/elarni-domain/tests/fixtures/'):
+                # Flutter tests replay shared elarni-domain golden fixtures directly.
+                hits.add('flutter')
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):

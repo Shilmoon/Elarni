@@ -23,23 +23,62 @@ struct RefreshSchedule: Codable, Equatable {
   /// Older versions stopped refreshing after an approval requirement or a device reply; read, never set.
   var paused = false
 
+  private static func scheduleReply(_ payload: [String: Any]) -> [String: Any] {
+    guard let reply = try? RoutingDomainDecoder.request("managedRefreshSchedule", payload: payload),
+          reply["schemaVersion"] as? Int == 1 else {
+      preconditionFailure("managedRefreshSchedule FFI request failed")
+    }
+    return reply
+  }
+
+  private func encodedState(relativeTo now: Date) -> [String: Any] {
+    var state: [String: Any] = [
+      "nextRefreshAt": nextRefreshAt.timeIntervalSince(now),
+      "retryIndex": retryIndex < 0 ? 3 : retryIndex,
+      "paused": paused,
+    ]
+    if let retryAt { state["retryAt"] = retryAt.timeIntervalSince(now) }
+    if let errorCategory { state["errorCategory"] = errorCategory }
+    return state
+  }
+
+  private mutating func applyState(_ state: [String: Any], relativeTo now: Date) {
+    guard let nextOffset = state["nextRefreshAt"] as? Double,
+          let nextRetryIndex = state["retryIndex"] as? Int,
+          let nextPaused = state["paused"] as? Bool else {
+      preconditionFailure("managedRefreshSchedule returned malformed appleStep state")
+    }
+    nextRefreshAt = Date(timeInterval: nextOffset, since: now)
+    retryIndex = nextRetryIndex
+    retryAt = (state["retryAt"] as? Double).map { Date(timeInterval: $0, since: now) }
+    errorCategory = state["errorCategory"] as? String
+    paused = nextPaused
+  }
+
   static func interval(_ seconds: Double?, default fallback: Double) -> Double {
-    guard let seconds, seconds.isFinite else { return fallback }
-    return min(7 * 86400, max(900, seconds))
+    guard fallback.isFinite else { return fallback }
+    var payload: [String: Any] = ["op": "interval", "defaultSeconds": fallback]
+    if let seconds, seconds.isFinite { payload["seconds"] = seconds }
+    guard let resolved = scheduleReply(payload)["seconds"] as? Double else {
+      preconditionFailure("managedRefreshSchedule interval returned malformed reply")
+    }
+    return resolved
   }
 
   static func initial(last: Date?, now: Date, interval: Double) -> Self {
     Self(nextRefreshAt: last?.addingTimeInterval(interval) ?? now)
   }
 
-  /// The share of the interval a success moves the next refresh by, either way.
-  static let jitterShare = 0.1
-
   /// A time further ahead than `longest`, the furthest its schedule writes one, and an hour for a clock
   /// corrected by minutes, was written while the clock ran ahead: it is due now, or it could take years.
   static func deadline(_ at: Date?, now: Date, longest: Double) -> Date? {
-    guard let at else { return nil }
-    return at.timeIntervalSince(now) > longest + 3600 ? now : at
+    var payload: [String: Any] = ["op": "clockCheck", "now": 0.0, "longest": longest]
+    if let at {
+      let offset = at.timeIntervalSince(now)
+      if offset.isFinite { payload["at"] = offset }
+    }
+    guard let effective = scheduleReply(payload)["effectiveAt"] as? Double else { return nil }
+    return Date(timeInterval: effective, since: now)
   }
 
   /// A schedule an older version paused is due like any other.
@@ -47,32 +86,46 @@ struct RefreshSchedule: Codable, Equatable {
 
   /// `due` under `deadline`. Retries, at most 1800 s or the interval ahead, stay within its bound.
   func due(now: Date, interval: Double) -> Date? {
-    Self.deadline(due, now: now, longest: interval * (1 + Self.jitterShare))
+    let reply = Self.scheduleReply([
+      "op": "appleStep",
+      "action": "due",
+      "state": encodedState(relativeTo: now),
+      "now": 0.0,
+      "interval": interval,
+    ])
+    guard let dueAt = reply["dueAt"] as? Double else { return nil }
+    return Date(timeInterval: dueAt, since: now)
   }
 
   mutating func succeeded(now: Date, interval: Double, jitter: Double) {
-    let bounded = jitter.isFinite ? min(1, max(-1, jitter)) : 0
-    nextRefreshAt = now.addingTimeInterval(interval * (1 + Self.jitterShare * bounded))
-    retryIndex = 0; retryAt = nil; errorCategory = nil; paused = false
+    var payload: [String: Any] = [
+      "op": "appleStep",
+      "action": "succeeded",
+      "state": encodedState(relativeTo: now),
+      "now": 0.0,
+      "interval": interval,
+    ]
+    if jitter.isFinite { payload["jitter"] = jitter }
+    guard let state = Self.scheduleReply(payload)["state"] as? [String: Any] else {
+      preconditionFailure("managedRefreshSchedule appleStep succeeded returned malformed reply")
+    }
+    applyState(state, relativeTo: now)
   }
 
   mutating func failed(now: Date, interval: Double, category: String, failure: Failure) {
-    // One written while the clock ran ahead counts as passed, or every round of retries would start at once.
-    if (Self.deadline(nextRefreshAt, now: now, longest: interval * (1 + Self.jitterShare)) ?? now) <= now {
-      nextRefreshAt = now.addingTimeInterval(interval)
+    let reply = Self.scheduleReply([
+      "op": "appleStep",
+      "action": "failed",
+      "state": encodedState(relativeTo: now),
+      "now": 0.0,
+      "interval": interval,
+      "category": category,
+      "failureKind": failure == .approval ? "approval" : "other",
+    ])
+    guard let state = reply["state"] as? [String: Any] else {
+      preconditionFailure("managedRefreshSchedule appleStep failed returned malformed reply")
     }
-    errorCategory = category; paused = false
-    let delays: [Double] = [60, 300, 1800]
-    switch failure {
-    case .approval:
-      // A captive portal or a redirect may be gone in two hours. A refresh the user did not start applies
-      // nothing over a chain they did not approve.
-      retryAt = now.addingTimeInterval(min(7200, interval)); retryIndex = 0
-    case .other where (0..<delays.count).contains(retryIndex):
-      retryAt = now.addingTimeInterval(delays[retryIndex]); retryIndex += 1
-    case .other:
-      retryAt = nil; retryIndex = 0
-    }
+    applyState(state, relativeTo: now)
   }
 }
 

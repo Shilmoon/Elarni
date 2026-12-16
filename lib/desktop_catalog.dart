@@ -1891,12 +1891,16 @@ final class DesktopCatalog {
         _ => {},
       };
 
-  // Whether a scheduled refresh is due. [longest] is the furthest ahead its
-  // schedule writes a time; one further away than that (and an hour, for a
-  // clock corrected by minutes) was written under a clock that has since been
-  // set back, and waiting for it could take years.
+  // Whether a scheduled refresh is due, delegated to Rust managedRefreshSchedule
+  // (clockCheck, including the +3600 s clock-set-back correction grace).
   bool refreshDue(Object? at, num longest) =>
-      at is num && (at <= now || at > now + longest + 3600);
+      domain('managedRefreshSchedule', {
+        'op': 'clockCheck',
+        'at': at is num && at.isFinite ? at : null,
+        'now': now,
+        'longest': longest,
+      })['due'] ==
+      true;
 
   // The shared schedule (subscriptionSchedule) owns a subscription's refresh
   // times; this maps a stored source to its state and back.
@@ -1958,9 +1962,15 @@ final class DesktopCatalog {
   num? nextSubscriptionRefresh(CatalogMap source) =>
       source['url'] == null ? null : _schedule('next', source)['at'] as num?;
 
-  // Every failed refresh, scheduled or not, retries after this many seconds.
-  static int retryDelay(int failures) =>
-      const [60, 300, 1800][(failures - 1).clamp(0, 2)];
+  // Every failed managed-list or geofile refresh retries after this many seconds.
+  int managedRetryDelay(int failures) =>
+      (domain('managedRefreshSchedule', {
+            'op': 'retryDelay',
+            'failures': failures < 0 ? 0 : failures,
+            'mode': 'cap',
+          })['delay']!
+          as num)
+          .round();
 
   /// Records a failed refresh of [id]: a short retry for a network error, the
   /// regular interval for an answer that needs the user or the provider. A
@@ -1984,7 +1994,7 @@ final class DesktopCatalog {
       'geofileError': error.message,
       'geofileErrorCode': error.code,
       'geoFailures': failures,
-      'nextGeoRefreshAt': now + retryDelay(failures),
+      'nextGeoRefreshAt': now + managedRetryDelay(failures),
     });
   }
 
@@ -2241,27 +2251,35 @@ final class DesktopCatalog {
       // so the route keeps its previous lists.
       error = failure.code;
     }
-    final failures = error == null
-        ? 0
-        : (item['managedFailures'] as int? ?? 0) + 1;
-    final computedNext = now + (error == null ? 86400 : retryDelay(failures));
-    final previousNext = item['nextManagedRefreshAt'] as num?;
-    final keepExisting =
-        approvalRequired.isNotEmpty &&
-        previousNext != null &&
-        previousNext <= now + 86400 &&
-        (sourceId != null || previousNext > computedNext);
-    final nextRefresh = keepExisting ? previousNext : computedNext;
+    final previousFailures = item['managedFailures'] as int? ?? 0;
+    final previousNext = item['nextManagedRefreshAt'];
+    final CatalogMap? outcome = sourceId == null || error != null
+        ? domain('managedRefreshSchedule', {
+            'op': 'managedOutcome',
+            'now': now,
+            'interval': 86400,
+            'failed': error != null,
+            'previousFailures': previousFailures < 0 ? 0 : previousFailures,
+            'existingNextAt': previousNext is num && previousNext.isFinite
+                ? previousNext
+                : null,
+            'hasApprovalRequired': approvalRequired.isNotEmpty,
+            'preserveExistingApproval': sourceId != null,
+          })
+        : null;
     final sortedApproval = approvalRequired.toList()..sort();
     putRoute({
       ...item,
       'managedApprovalRequired': sortedApproval,
       if (routeModel != null) ...{'lists': lists, 'routeModel': routeModel},
-      if (sourceId == null || error != null) ...{
-        'nextManagedRefreshAt': nextRefresh,
+      if (outcome != null) ...{
+        'nextManagedRefreshAt': outcome['nextRefreshAt'],
         'managedError': error,
-        'managedFailures': failures,
-      } else if (item['managedError'] == 'approval_required' && sortedApproval.isEmpty) ...{'managedError': null},
+        'managedFailures': (outcome['failures']! as num).toInt(),
+      } else if (item['managedError'] == 'approval_required' &&
+          sortedApproval.isEmpty) ...{
+        'managedError': null,
+      },
     });
     return error;
   }

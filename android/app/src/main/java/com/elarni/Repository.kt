@@ -2057,7 +2057,7 @@ class Repository(private val app: ElarniApplication) {
                         }
                     }
                     // An approval waits for the user; even once it lapses, the other routes go first for two hours.
-                    if (approval != null) approvalBackoff["$command $id"] = time + 7200
+                    if (approval != null) approvalBackoff["$command $id"] = Catalog.approvalWait(time, longest)
                     // Another refresh that applies would clear the approval before the user sees it.
                     if (approval != null) break
                 }
