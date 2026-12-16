@@ -1961,10 +1961,15 @@ const subscriptionFailures = <String, (String, String)>{
 
 final class SubscriptionGroup {
   static bool validFallbackHost(String host) {
+    final bracketed = host.startsWith('[') && host.endsWith(']');
     final uri = Uri.tryParse('https://$host');
     return host.isNotEmpty &&
         host.length <= 253 &&
         RegExp(r'^[a-zA-Z0-9.\-:\[\]]+$').hasMatch(host) &&
+        (bracketed ||
+            (!host.contains(':') &&
+                !host.contains('[') &&
+                !host.contains(']'))) &&
         uri != null &&
         uri.host.isNotEmpty &&
         uri.userInfo.isEmpty &&

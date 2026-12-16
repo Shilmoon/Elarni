@@ -1040,46 +1040,43 @@ extension _ProxyCommands on DesktopProxy {
         case 'updateSubscriptionFetchOptions':
           final source = candidate.source(args['id']! as String);
           final options = catalogMap(args['options']);
-          final hosts = List<String>.from(
-            options['fallbackHosts'] as List? ?? [],
-          );
-          if (source['url'] == null ||
-              options.keys.any(
-                (key) => !{
-                  'fallbackHosts',
-                  'userAgent',
-                  'connectAddress',
-                  'httpHost',
-                  'fragmentLength',
-                  'fragmentInterval',
-                  'refreshHours',
-                }.contains(key),
-              ) ||
-              // Snapshots read the stored options as text.
-              options.entries.any(
-                (entry) =>
-                    entry.key != 'fallbackHosts' && entry.value is! String,
-              ) ||
-              hosts.length > 8 ||
-              hosts.any((host) => !SubscriptionGroup.validFallbackHost(host)) ||
-              options['refreshHours'] != null &&
-                  !RegExp(
-                    r'^([1-9]|[1-9][0-9]|1[0-5][0-9]|16[0-8])$',
-                  ).hasMatch(options['refreshHours']! as String)) {
+          if (source['url'] == null) throw desktopError('invalid_settings');
+          final CatalogMap validated;
+          try {
+            validated = candidate.domain('subscriptionFetchOptions', {
+              'options': options,
+              'requireFallbackHosts': false,
+              'deduplicateFallbackHosts': true,
+            });
+          } on PlatformException catch (error) {
+            if (error.code == 'native_unavailable') rethrow;
             throw desktopError('invalid_settings');
           }
+          if (validated['schemaVersion'] != 1 ||
+              validated['ok'] != true ||
+              validated['fallbackHosts'] is! List ||
+              validated['fetchOptions'] is! Map ||
+              validated['transportValidation'] is! Map) {
+            throw desktopError('invalid_settings');
+          }
+          final hosts = [
+            for (final host in validated['fallbackHosts']! as List)
+              host is String ? host : throw desktopError('invalid_settings'),
+          ];
+          final fetchOptions = {
+            for (final entry in catalogMap(validated['fetchOptions']).entries)
+              entry.key: entry.value is String
+                  ? entry.value! as String
+                  : throw desktopError('invalid_settings'),
+          };
           await _native('validateSubscriptionFetchOptions', {
             'url': source['url'],
-            for (final entry in options.entries)
-              if (entry.key != 'refreshHours') entry.key: entry.value,
+            ...catalogMap(validated['transportValidation']),
           });
           candidate.putSource({
             ...source,
-            'fallbackHosts': hosts.toSet().toList(),
-            'fetchOptions': {
-              for (final entry in options.entries)
-                if (entry.key != 'fallbackHosts') entry.key: entry.value,
-            },
+            'fallbackHosts': hosts,
+            'fetchOptions': fetchOptions,
           });
         case 'resetSubscriptionDeviceID':
           final source = candidate.source(args['id']! as String);

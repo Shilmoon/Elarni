@@ -1288,12 +1288,11 @@ class Repository(private val app: ElarniApplication) {
             "sourceOptions" -> {
                 val options = args.getJSONObject("options")
                 val source = candidate.source(id)
-                if (options.has("refreshHours") && !Catalog.validRefreshHours.matches(options.string("refreshHours"))) throw AppFailure("invalid_settings")
-                Native.call("validateSubscriptionFetchOptions", obj("url" to source.getString("url")).merge(options.copy().apply { remove("refreshHours") }))
-                source.put("fetchOptions", options)
                 val fallback = args.strings("fallbackHosts")
-                if (fallback.size > 8 || fallback.any { Catalog.safeURL("https://$it/") == null || java.net.URI("https://$it/").host != it }) throw AppFailure("invalid_target")
-                source.put("fallbackHosts", JSONArray(fallback))
+                val validated = Catalog.validateFetchOptions(options, fallback)
+                Native.call("validateSubscriptionFetchOptions", obj("url" to source.getString("url")).merge(validated.transportValidation))
+                source.put("fetchOptions", validated.fetchOptions)
+                source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
             "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"))
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))

@@ -101,6 +101,81 @@ struct SubscriptionChecks {
         "later save committed a rejected rename")
     }
 
+    try check("subscriptionFetchOptions fixture parity and store validation") {
+      let fixtureURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/subscription_fetch_options.json")
+      let raw = try Data(contentsOf: fixtureURL)
+      guard let fixtureJSON = try JSONSerialization.jsonObject(with: raw) as? [String: Any],
+            let cases = fixtureJSON["cases"] as? [[String: Any]], !cases.isEmpty,
+            let fallbackHostCases = fixtureJSON["fallbackHostCases"] as? [[String: Any]], !fallbackHostCases.isEmpty else {
+        throw Failure(message: "subscription_fetch_options.json could not be decoded")
+      }
+      for item in cases {
+        let name = item["name"] as? String ?? "unnamed"
+        guard let payload = item["payload"] as? [String: Any],
+              let expected = item["response"] as? [String: Any] else {
+          throw Failure(message: "malformed fixture case \(name)")
+        }
+        let actual = try RoutingDomainDecoder.request("subscriptionFetchOptions", payload: payload)
+        try expect(NSDictionary(dictionary: actual).isEqual(to: expected),
+          "subscriptionFetchOptions mismatch for \(name)")
+      }
+
+      let root = directory.appendingPathComponent("fetch-options-parity")
+      let secrets = MemorySecrets()
+      let candidate = try SubscriptionStore(directory: root,
+        routing: RoutingStore(directory: root.appendingPathComponent("routing")), secretAccess: secrets.access())
+      let id = try candidate.register(urlText: "https://provider.example/feed")
+
+      let currentGroup: () -> [String: Any] = {
+        (candidate.snapshot()["subscriptions"] as! [[String: Any]]).first { $0["id"] as? String == id }!
+      }
+      let expectRejected: ([String: Any], String) throws -> Void = { options, label in
+        do {
+          _ = try candidate.updateFetchOptions(id: id, options: options)
+          throw Failure(message: "updateFetchOptions accepted \(label)")
+        } catch SubscriptionError.invalidURL {}
+      }
+
+      // Missing override, boundaries 1 and 168, and valid host forms (IPv4, bracketed IPv6, hostname).
+      _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": [String]()])
+      try expect((currentGroup()["fetchOptions"] as? [String: String])?["refreshHours"] == nil, "missing override persisted refreshHours")
+      for validHours in ["1", "168"] {
+        _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": [String](), "refreshHours": validHours])
+        try expect((currentGroup()["fetchOptions"] as? [String: String])?["refreshHours"] == validHours, "refreshHours \(validHours) did not persist")
+      }
+      let eightHosts = (1...8).map { "mirror\($0).example" }
+      _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": eightHosts, "refreshHours": "12"])
+      try expect(currentGroup()["fallbackHosts"] as? [String] == eightHosts, "8 valid fallback hosts did not persist")
+      let mixedHosts = ["mirror.example", "127.0.0.1", "[::1]", "[2001:db8::1]"]
+      _ = try candidate.updateFetchOptions(id: id, options: ["fallbackHosts": mixedHosts, "refreshHours": "24"])
+      try expect(currentGroup()["fallbackHosts"] as? [String] == mixedHosts, "mixed fallback hosts did not persist")
+
+      // Reject leading zeroes, out-of-range refreshHours, unknown fields, non-string types, missing/excess/invalid fallbackHosts, and non-JSON values.
+      for badHours in ["", "0", "00", "01", "09", "012", "169", " 2", "2 ", "-1", "+1", "1.5", "2h"] {
+        try expectRejected(["fallbackHosts": [String](), "refreshHours": badHours], "refreshHours \(badHours)")
+      }
+      try expectRejected(["fallbackHosts": [String](), "refreshHours": 2], "non-string refreshHours")
+      try expectRejected(["fallbackHosts": [String](), "refreshHours": NSNull()], "null refreshHours")
+      try expectRejected(["fallbackHosts": [String](), "refreshHours": Date()], "non-JSON Date")
+      try expectRejected(["fallbackHosts": [String](), "userAgent": 123], "non-string transport option")
+      try expectRejected(["fallbackHosts": [String](), "extra": "x"], "unknown field")
+      try expectRejected(["refreshHours": "6"], "missing fallbackHosts")
+      try expectRejected(["fallbackHosts": NSNull()], "null fallbackHosts")
+      try expectRejected(["fallbackHosts": "mirror.example"], "non-array fallbackHosts")
+      try expectRejected(["fallbackHosts": ["mirror.example", 42]], "non-string fallbackHost item")
+      try expectRejected(["fallbackHosts": eightHosts + ["mirror9.example"]], "9 fallback hosts")
+      for entry in fallbackHostCases where (entry["valid"] as? Bool) == false {
+        let badHost = entry["host"] as! String
+        try expectRejected(["fallbackHosts": [badHost]], "invalid fallbackHost \(badHost)")
+      }
+      // Go transport validation remains authoritative (bad httpHost rejected).
+      try expectRejected(["fallbackHosts": [String](), "httpHost": "bad/host"], "invalid Go httpHost")
+      // Every rejected update must leave previously saved options intact.
+      try expect(currentGroup()["fallbackHosts"] as? [String] == mixedHosts, "rejected update mutated fallbackHosts")
+      try expect((currentGroup()["fetchOptions"] as? [String: String])?["refreshHours"] == "24", "rejected update mutated fetchOptions")
+    }
+
     try check("a subscription whose source is gone does not block adding another") {
       // Secrets stay on their device, so a restored catalog can name sources the Keychain lacks.
       let root = directory.appendingPathComponent("missing-source")

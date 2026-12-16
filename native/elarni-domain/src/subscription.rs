@@ -827,3 +827,182 @@ fn select_after_merge(request: &MergeRequest, formats: &[&str], nodes: &[MergedN
         candidates,
     }
 }
+
+const MAX_FALLBACK_HOSTS: usize = 8;
+const MAX_FALLBACK_HOST_LEN: usize = 253;
+
+/// Allowed option keys in a subscription fetch-options object.
+/// `"fallbackHosts"` is accepted inside `options` only when no separate `fallbackHosts` field is sent.
+const FETCH_OPTION_KEYS: [&str; 7] = [
+    "fallbackHosts",
+    "userAgent",
+    "connectAddress",
+    "httpHost",
+    "fragmentLength",
+    "fragmentInterval",
+    "refreshHours",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FetchOptionsRequest {
+    pub options: Value,
+    #[serde(default)]
+    pub fallback_hosts: Option<Value>,
+    #[serde(default)]
+    pub require_fallback_hosts: bool,
+    #[serde(default)]
+    pub deduplicate_fallback_hosts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchOptionsReply {
+    pub schema_version: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<&'static str>,
+    pub fallback_hosts: Vec<String>,
+    pub fetch_options: BTreeMap<String, String>,
+    pub transport_validation: BTreeMap<String, Value>,
+}
+
+impl FetchOptionsReply {
+    fn invalid(issue: &'static str) -> Self {
+        Self {
+            schema_version: 1,
+            ok: false,
+            issue: Some(issue),
+            fallback_hosts: Vec::new(),
+            fetch_options: BTreeMap::new(),
+            transport_validation: BTreeMap::new(),
+        }
+    }
+}
+
+/// Whole ASCII hours in 1..=168 with no leading zero or whitespace.
+pub fn valid_refresh_hours(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 3 || bytes[0] == b'0' {
+        return false;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    matches!(value.parse::<u16>(), Ok(1..=168))
+}
+
+/// Host-only fallback mirror: non-empty ASCII <= 253 bytes, valid host/IPv4/bracketed IPv6,
+/// with no userinfo, port (including default :443), path, query, fragment, or whitespace.
+pub fn valid_fallback_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > MAX_FALLBACK_HOST_LEN {
+        return false;
+    }
+    if !host.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+    }) {
+        return false;
+    }
+    // Reject colons/brackets outside a single bracketed IPv6 literal so default port :443
+    // and bare trailing colons are not stripped by URL normalization.
+    let bracketed = host.starts_with('[') && host.ends_with(']');
+    if !bracketed && host.bytes().any(|byte| matches!(byte, b':' | b'[' | b']')) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(&format!("https://{host}")) else {
+        return false;
+    };
+    url.host_str().is_some_and(|parsed| !parsed.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// Validates subscription fetch options field set, value types, `refreshHours`, and `fallbackHosts`.
+/// Transport-level option checks (`connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval`,
+/// `userAgent`, and HTTPS URL requirements) remain in Go (`validateSubscriptionFetchOptions`).
+pub fn subscription_fetch_options(
+    request: FetchOptionsRequest,
+) -> Result<FetchOptionsReply, SubscriptionError> {
+    let Some(options) = request.options.as_object() else {
+        return Err(SubscriptionError::Invalid("options"));
+    };
+    let separate_hosts = request.fallback_hosts.is_some();
+    for key in options.keys() {
+        let allowed = FETCH_OPTION_KEYS.contains(&key.as_str())
+            && !(separate_hosts && key == "fallbackHosts");
+        if !allowed {
+            return Ok(FetchOptionsReply::invalid("unknownField"));
+        }
+    }
+    let mut fetch_options = BTreeMap::new();
+    for (key, value) in options {
+        if key == "fallbackHosts" {
+            continue;
+        }
+        let Some(text) = value.as_str() else {
+            return Ok(FetchOptionsReply::invalid("invalidFieldType"));
+        };
+        fetch_options.insert(key.clone(), text.to_owned());
+    }
+    if let Some(hours) = fetch_options.get("refreshHours")
+        && !valid_refresh_hours(hours)
+    {
+        return Ok(FetchOptionsReply::invalid("invalidRefreshHours"));
+    }
+    let raw_hosts = request
+        .fallback_hosts
+        .as_ref()
+        .or_else(|| options.get("fallbackHosts"));
+    let mut fallback_hosts = match raw_hosts {
+        None | Some(Value::Null) => {
+            if request.require_fallback_hosts {
+                return Ok(FetchOptionsReply::invalid("missingFallbackHosts"));
+            }
+            Vec::new()
+        }
+        Some(Value::Array(items)) => {
+            let mut hosts = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(host) = item.as_str() else {
+                    return Ok(FetchOptionsReply::invalid("invalidFieldType"));
+                };
+                hosts.push(host.to_owned());
+            }
+            // Enforce the 8-host cap before deduplication to match Desktop's pre-dedup limit.
+            if hosts.len() > MAX_FALLBACK_HOSTS {
+                return Ok(FetchOptionsReply::invalid("tooManyFallbackHosts"));
+            }
+            if hosts.iter().any(|host| !valid_fallback_host(host)) {
+                return Ok(FetchOptionsReply::invalid("invalidFallbackHost"));
+            }
+            hosts
+        }
+        Some(_) => return Ok(FetchOptionsReply::invalid("invalidFieldType")),
+    };
+    if request.deduplicate_fallback_hosts {
+        let mut seen = HashSet::with_capacity(fallback_hosts.len());
+        fallback_hosts.retain(|host| seen.insert(host.clone()));
+    }
+    let mut transport_validation = BTreeMap::new();
+    for (key, value) in &fetch_options {
+        if key != "refreshHours" {
+            transport_validation.insert(key.clone(), Value::String(value.clone()));
+        }
+    }
+    transport_validation.insert(
+        "fallbackHosts".to_owned(),
+        Value::Array(fallback_hosts.iter().cloned().map(Value::String).collect()),
+    );
+    Ok(FetchOptionsReply {
+        schema_version: 1,
+        ok: true,
+        issue: None,
+        fallback_hosts,
+        fetch_options,
+        transport_validation,
+    })
+}
