@@ -1,14 +1,21 @@
 //! Ported from the desktop app's test/geodata_test.dart.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use serde_json::{Value, json};
+
+use crate::ffi::{
+    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, elarni_buffer_free,
+    elarni_handle_free, elarni_handle_new, elarni_request,
+};
 use crate::geodata::{
     Addr, GeoEntries, GeodataFiles, ListKind, Network, SiteEntry, SiteMatch, decode_geo_list,
-    in_network, index_geodata,
+    geodata_list, in_network, index_geodata, sha256_hex,
 };
 use crate::routing_explain::{GeoFiles, ProfileLists};
 
@@ -542,4 +549,106 @@ fn looking_a_name_or_an_address_up_agrees_with_each_entry() {
             .any(|network| in_network(Addr::unmapped(raw), network.address, network.prefix));
         assert_eq!(list.matches_address(raw), inside, "{raw}");
     }
+}
+
+fn call_geodata_requirements(payload: Value) -> (u32, Value) {
+    let (h, mut out) = (elarni_handle_new(), ElarniBuffer::default());
+    let req = json!({"schemaVersion": 1, "operation": "geodataRequirements", "payload": payload})
+        .to_string();
+    unsafe {
+        let status = elarni_request(h, req.as_ptr(), req.len(), &mut out);
+        let body = if out.data.is_null() {
+            Value::Null
+        } else {
+            serde_json::from_slice(std::slice::from_raw_parts(out.data, out.len)).unwrap()
+        };
+        elarni_buffer_free(out);
+        elarni_handle_free(h);
+        (status, body)
+    }
+}
+
+#[test]
+fn geodata_requirements_helpers_and_validation() {
+    #[rustfmt::skip]
+    let list_cases = [
+        ("geoip:RU", Some("geoip:ru")), ("!geoip:RU", Some("geoip:ru")), ("!!geoip:!!cn", Some("geoip:cn")),
+        ("geoip:!cn", Some("geoip:cn")), ("geosite:Google@cn", Some("geosite:google")),
+        ("geosite:Google@!ads", Some("geosite:google")), ("GEOIP:Private", Some("geoip:private")),
+        ("geoip:cn!", Some("geoip:cn!")), ("geoip:", None), ("geoip:!", None), ("geosite:@cn", None),
+        ("ext:custom.dat:foo", None), ("!ext-ip:geoip.dat:ru", None), ("domain:example.com", None), (" geoip:ru", None),
+    ];
+    for (s, w) in list_cases {
+        assert_eq!(geodata_list(s).as_deref(), w, "{s}");
+    }
+    #[rustfmt::skip]
+    let hash_cases: [(&[u8], &str); 3] = [
+        (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+        (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        (b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"),
+    ];
+    for (s, w) in hash_cases {
+        assert_eq!(sha256_hex(s), w);
+    }
+    #[rustfmt::skip]
+    let bad_cases = [
+        json!({"routeModel": {}, "unknownField": true}),
+        json!({"routeModel": {}, "relatedProfiles": [{"routeModel": {}, "extra": 1}]}),
+        json!({"routeModel": "bad"}),
+        json!({"routeModel": {}, "relatedProfiles": [{"routeModel": 42}]}),
+        json!({"routeModel": {}, "includeRelated": "yes"}),
+        json!({"routeModel": {}, "includeRelatedExternal": "yes"}),
+        json!({"routeModel": {}, "preserveExternalCase": 1}),
+    ];
+    for bad in bad_cases {
+        assert_eq!(
+            call_geodata_requirements(bad).0,
+            ELARNI_STATUS_INVALID_ARGUMENT
+        );
+    }
+}
+
+#[test]
+fn geodata_requirements_fixture_matches_the_library() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/geodata_requirements.json"
+    );
+    let text = std::fs::read_to_string(path).expect("fixture");
+    let committed: Value = serde_json::from_str(&text).unwrap();
+    let cases = committed["cases"].as_array().unwrap();
+    assert!(cases.len() >= 15);
+    let (mut seen, mut updated, mut rows) = (HashSet::new(), Vec::new(), Vec::new());
+    let mut by = std::collections::HashMap::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        assert!(seen.insert(name), "duplicate: {name}");
+        let (status, actual) = call_geodata_requirements(case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        by.insert(name, actual.clone());
+        let row = json!({"name": name, "payload": case["payload"], "response": actual});
+        rows.push(format!("  {}", serde_json::to_string(&row).unwrap()));
+        updated.push(row);
+    }
+    let d = |k| &by[k]["digest"];
+    #[rustfmt::skip]
+    let checks = [
+        by["assigned servers as full config JSON"] == by["assigned servers as pre-extracted selector strings"],
+        by["related profiles included by default"] == by["related profiles include external selectors for Dart/Android"],
+        d("related profiles included by default") != d("related profiles excluded for iOS"),
+        d("related profiles include external selectors for Dart/Android") != d("related profiles exclude external selectors for macOS"),
+        d("mixed-case external selectors normalize to lowercase for Go reducer") != d("mixed-case external selectors preserve case for Dart/Android"),
+        d("mixed-case external selector with list preserves case for Dart/Android") != d("mixed-case external selector with list lowercases for Apple"),
+        d("refresh invalidation: baseline") != d("refresh invalidation: related profile adds list"),
+        d("refresh invalidation: baseline") == d("refresh invalidation: unrelated edit preserves digest"),
+    ];
+    assert!(checks.into_iter().all(|ok| ok));
+    let about = serde_json::to_string(committed["about"].as_str().unwrap()).unwrap();
+    let body = rows.join(",\n");
+    let expected = format!("{{\n \"about\": {about},\n \"cases\": [\n{body}\n ]\n}}\n");
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        return std::fs::write(path, &expected).unwrap();
+    }
+    assert_eq!(cases, &updated, "stale; run with ELARNI_UPDATE_FIXTURES=1");
+    assert_eq!(text.replace("\r\n", "\n"), expected);
 }

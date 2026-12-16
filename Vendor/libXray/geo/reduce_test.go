@@ -3,6 +3,9 @@ package geo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -522,5 +525,238 @@ func TestTrimChecksCancellationEvery1024Records(t *testing.T) {
 	r := &cancelAfterReader{r: bytes.NewReader(data), cancel: cancel}
 	if _, err := trim(ctx, "geosite", r, int64(len(data)), io.Discard, []string{"geosite:c0000"}, nil, true, false); !errors.Is(err, errCanceled) {
 		t.Fatalf("got %v, want canceled", err)
+	}
+}
+
+func sameReduceError(a, b error) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	var ma, mb MissingError
+	aMissing, bMissing := errors.As(a, &ma), errors.As(b, &mb)
+	if aMissing || bMissing {
+		return aMissing && bMissing && slices.Equal(ma, mb)
+	}
+	return a.Error() == b.Error()
+}
+
+func TestGeodataRequirementsSameReduceError(t *testing.T) {
+	if sameReduceError(MissingError{"geoip:missing-req"}, MissingError{"geoip:missing-opt"}) {
+		t.Fatal("MissingError with different codes must not compare equal")
+	}
+	if !sameReduceError(MissingError{"geoip:missing-req"}, MissingError{"geoip:missing-req"}) {
+		t.Fatal("identical MissingError slices must compare equal")
+	}
+	if sameReduceError(MissingError{"geoip:missing-req"}, errors.New("missing_geodata")) ||
+		sameReduceError(errors.New("missing_geodata"), MissingError{"geoip:missing-req"}) {
+		t.Fatal("MissingError must not compare equal to plain error with same text")
+	}
+	if !sameReduceError(nil, nil) || sameReduceError(nil, errInvalid) || sameReduceError(errInvalid, nil) ||
+		!sameReduceError(errInvalid, errInvalid) || sameReduceError(errInvalid, errTooLarge) {
+		t.Fatal("non-MissingError comparison failed")
+	}
+}
+
+func TestGeodataRequirementsParity(t *testing.T) {
+	type prof struct {
+		RouteModel map[string]any
+		Servers    []any
+	}
+	var fx struct {
+		Cases []struct {
+			Name    string
+			Payload struct {
+				prof
+				RelatedProfiles        []prof
+				IncludeRelated         *bool
+				IncludeRelatedExternal *bool
+				PreserveExternalCase   *bool
+			}
+			Response struct {
+				Selectors, Optional []string
+				Digest              string
+			}
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "geodata_requirements.json")); err != nil || json.Unmarshal(raw, &fx) != nil {
+		t.Fatalf("fixture: %v", err)
+	}
+	var ipList geodata.GeoIPList
+	for i, c := range []string{"US", "RU", "CN", "DE", "PRIVATE", "EXTRA"} {
+		ipList.Entry = append(ipList.Entry, &geodata.GeoIP{Code: c, Cidr: []*geodata.CIDR{{Ip: []byte{10 + byte(i), 0, 2, 0}, Prefix: 24}}})
+	}
+	var siteList geodata.GeoSiteList
+	for _, c := range []string{"YOUTUBE", "CATEGORY-RU", "CN", "PRIVATE", "GOOGLE", "TEST", "EXTRA"} {
+		siteList.Entry = append(siteList.Entry, &geodata.GeoSite{Code: c, Domain: []*geodata.Domain{{Value: strings.ToLower(c) + ".example", Type: geodata.Domain_Full}}})
+	}
+	geoipBytes, _ := proto.Marshal(&ipList)
+	geositeBytes, _ := proto.Marshal(&siteList)
+	usOnlyGeoIP, _, _, _ := Reduce("geoip", geoipBytes, []string{"geoip:us"}, nil, true)
+	var walk func(any, int, func(string, bool)) // 0:root 1:dns 2:lookup 3:req 4:skip
+	walk = func(v any, sc int, fn func(string, bool)) {
+		switch x := v.(type) {
+		case string:
+			fn(x, sc == 4)
+		case []any:
+			for _, e := range x {
+				walk(e, sc, fn)
+			}
+		case map[string]any:
+			for k, val := range x {
+				fn(k, sc == 4)
+				if rules, ok := val.([]any); sc == 0 && k == "rules" && ok {
+					for _, r := range rules {
+						rm, _ := r.(map[string]any)
+						a, _ := rm["action"].(string)
+						walk(r, map[bool]int{true: 4, false: 3}[a == "direct" || a == "block"], fn)
+					}
+				} else if ls, ok := val.([]any); sc == 1 && k == "lookups" && ok {
+					for _, l := range ls {
+						_, isM := l.(map[string]any)
+						walk(l, map[bool]int{true: 2, false: 3}[isM], fn)
+					}
+				} else if _, ok := val.(map[string]any); sc == 0 && k == "dnsPolicy" && ok {
+					walk(val, 1, fn)
+				} else {
+					walk(val, map[bool]int{true: 4, false: 3}[sc == 4 || (sc == 1 && k == "domesticDomains") || (sc == 2 && k == "domains")], fn)
+				}
+			}
+		}
+	}
+	divergentHosts := map[string]map[string]bool{}
+	for _, tc := range fx.Cases {
+		canon, _ := json.Marshal(map[string][]string{"optional": tc.Response.Optional, "selectors": tc.Response.Selectors})
+		if sum := sha256.Sum256(canon); hex.EncodeToString(sum[:]) != tc.Response.Digest {
+			t.Fatalf("%s: digest mismatch", tc.Name)
+		}
+		incRel := tc.Payload.IncludeRelated == nil || *tc.Payload.IncludeRelated
+		incRelExt := tc.Payload.IncludeRelatedExternal == nil || *tc.Payload.IncludeRelatedExternal
+		presExtCase := tc.Payload.PreserveExternalCase != nil && *tc.Payload.PreserveExternalCase
+		var dSel, dOpt, aSel, aOpt []string
+		var hasMixedExt, hasRelExt bool
+		collect := func(p prof, own bool) {
+			fn := func(s string, skip bool) {
+				bare, low := strings.TrimLeft(s, "!"), strings.ToLower(strings.TrimLeft(s, "!"))
+				if pre, _, ok := strings.Cut(low, ":"); ok && slices.Contains([]string{"ext", "ext-ip", "ext-site", "ext-domain"}, pre) {
+					if rawPre, _, _ := strings.Cut(bare, ":"); (own || incRelExt) && rawPre != pre {
+						hasMixedExt = true
+					}
+					if !own {
+						hasRelExt = true
+					}
+					d := map[bool]*[]string{true: &dOpt, false: &dSel}[!own || skip]
+					*d = append(*d, s)
+					if own {
+						aSel = append(aSel, s[:len(s)-len(bare)]+low)
+					}
+					return
+				}
+				for _, kind := range []string{"geoip:", "geosite:"} {
+					if rest, ok := strings.CutPrefix(low, kind); ok {
+						code, _, _ := strings.Cut(strings.TrimLeft(rest, "!"), "@")
+						if !own && code != "" {
+							dOpt, aOpt = append(dOpt, kind+code), append(aOpt, kind+code)
+						} else if own {
+							d := map[bool]*[]string{true: &dOpt, false: &dSel}[skip]
+							*d = append(*d, s)
+							if code != "" {
+								a := map[bool]*[]string{true: &aOpt, false: &aSel}[skip && bare == s && !strings.HasPrefix(rest, "!")]
+								*a = append(*a, map[bool]string{true: kind + code, false: s}[a == &aOpt])
+							}
+						}
+					}
+				}
+			}
+			walk(p.RouteModel, 0, fn)
+			walk(p.Servers, 3, fn)
+		}
+		collect(tc.Payload.prof, true)
+		if incRel {
+			for _, rel := range tc.Payload.RelatedProfiles {
+				collect(rel, false)
+			}
+		}
+		scenarioKey := ""
+		if hasRelExt || hasMixedExt {
+			keyBytes, err := json.Marshal(struct {
+				prof
+				RelatedProfiles []prof
+				IncludeRelated  bool
+			}{tc.Payload.prof, tc.Payload.RelatedProfiles, incRel})
+			if err != nil {
+				t.Fatalf("%s: marshal scenario key: %v", tc.Name, err)
+			}
+			scenarioKey = string(keyBytes)
+			if divergentHosts[scenarioKey] == nil {
+				divergentHosts[scenarioKey] = map[string]bool{}
+			}
+		}
+		for kind, data := range map[string][]byte{"geoip": geoipBytes, "geosite": geositeBytes} {
+			for _, reduce := range []bool{true, false} {
+				rb, rs, rsk, re := Reduce(kind, data, tc.Response.Selectors, tc.Response.Optional, reduce)
+				checked := 0
+				for _, p := range []struct {
+					label                  string
+					incRelExt, presExtCase bool
+					sel, opt               []string
+				}{
+					{"dart", true, true, dSel, dOpt},
+					{"apple", false, false, aSel, aOpt},
+				} {
+					if (hasRelExt && p.incRelExt != incRelExt) || (hasMixedExt && p.presExtCase != presExtCase) {
+						continue
+					}
+					checked++
+					if scenarioKey != "" {
+						divergentHosts[scenarioKey][p.label] = true
+					}
+					pb, ps, psk, pe := Reduce(kind, data, p.sel, p.opt, reduce)
+					if !bytes.Equal(rb, pb) || rs != ps || !slices.Equal(rsk, psk) || !sameReduceError(re, pe) {
+						t.Fatalf("%s (%s %s reduce=%v): %s/%s %v/%v %v/%v", tc.Name, kind, p.label, reduce, rs, ps, rsk, psk, re, pe)
+					}
+				}
+				if scenarioKey == "" && checked != 2 || scenarioKey != "" && checked == 0 {
+					t.Fatalf("%s (%s reduce=%v): unexpected host coverage count %d", tc.Name, kind, reduce, checked)
+				}
+				if kind == "geoip" && reduce {
+					switch tc.Name {
+					case "negated missing code in direct fails preparation while plain optional skips":
+						var m MissingError
+						if !errors.As(re, &m) || !slices.Equal(m, MissingError{"geoip:missing-req"}) {
+							t.Fatalf("%s: got %v", tc.Name, re)
+						}
+					case "mixed-case external selectors normalize to lowercase for Go reducer":
+						if rs != ReductionFullFileFallback || !bytes.Equal(rb, geoipBytes) {
+							t.Fatalf("%s: want fullFileFallback, got status=%s", tc.Name, rs)
+						}
+					case "mixed-case external selectors preserve case for Dart/Android":
+						if rs != ReductionReady || !bytes.Equal(rb, geoipBytes) {
+							t.Fatalf("%s: want ready (case-preserved non-matching EXT prefixes), got status=%s", tc.Name, rs)
+						}
+					case "mixed-case external selector with list preserves case for Dart/Android":
+						if rs != ReductionReady || !bytes.Equal(rb, usOnlyGeoIP) || len(rb) >= len(geoipBytes) {
+							t.Fatalf("%s: want ready US-only, got status=%s len=%d/%d", tc.Name, rs, len(rb), len(geoipBytes))
+						}
+					case "mixed-case external selector with list lowercases for Apple":
+						if rs != ReductionFullFileFallback || !bytes.Equal(rb, geoipBytes) {
+							t.Fatalf("%s: want fullFileFallback full file, got status=%s", tc.Name, rs)
+						}
+					case "related profiles include external selectors for Dart/Android":
+						if rs != ReductionFullFileFallback || !bytes.Equal(rb, geoipBytes) {
+							t.Fatalf("%s: want fullFileFallback full file, got status=%s", tc.Name, rs)
+						}
+					case "related profiles exclude external selectors for macOS":
+						if rs != ReductionReady || len(rb) >= len(geoipBytes) {
+							t.Fatalf("%s: want ready reduced file, got status=%s len=%d/%d", tc.Name, rs, len(rb), len(geoipBytes))
+						}
+					}
+				}
+			}
+		}
+	}
+	for key, hosts := range divergentHosts {
+		if !hosts["dart"] || !hosts["apple"] {
+			t.Fatalf("divergent scenario missing host variant coverage (%v): %s", hosts, key)
+		}
 	}
 }

@@ -625,9 +625,11 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
     /** What a core that the server [started] started holds of its servers [running] besides their configs ([Automation.coreRules]). */
     fun coreRules(started: String, running: Collection<String>) = Automation.coreRules(sources, routes, assignments, settings, started, running)
     /** What the geofiles of routing profile [id] are reduced to ([Automation.assetSelectors]). */
-    fun assetSelectors(id: String) = Automation.assetSelectors(sources, routes, assignments, id)
+    fun assetSelectors(id: String, domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }) =
+        Automation.assetSelectors(sources, routes, assignments, id, domain)
     /** Whether the reduced files of routing profile [id] were made for other lists ([Automation.assetsStale]). */
-    fun assetsStale(id: String) = Automation.assetsStale(sources, routes, assignments, id)
+    fun assetsStale(id: String, domain: (JSONObject) -> JSONObject = { Native.domain("geodataRequirements", it) }) =
+        Automation.assetsStale(sources, routes, assignments, id, domain)
     /** [compile] for the tunnel of server [id] whose core may move to [backups], each given as the tunnel its own start would
      *  compile ([Automation.coreCandidates]): its config, and the compiler's "failover", which names the outbounds of the
      *  ones it kept ([Automation.corePlan]); null without any. */

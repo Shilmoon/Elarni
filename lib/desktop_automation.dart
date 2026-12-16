@@ -3,6 +3,16 @@ import 'dart:math';
 import 'desktop_catalog.dart';
 import 'tunnel_channel.dart';
 
+/// Canonical geodata requirements computed by `elarni-domain`'s v1
+/// `geodataRequirements` operation.
+typedef GeodataRequirements = ({
+  List<String> selectors,
+  List<String> optional,
+  List<String> lists,
+  bool hasExternal,
+  String digest,
+});
+
 // Monotonic policy state; the owning backend serializes I/O and persists episodes.
 final class DesktopAutomation {
   static bool physicalInterface(String name, {bool linux = false}) =>
@@ -139,88 +149,97 @@ final class DesktopAutomation {
           '',
   ];
 
-  // Xray reads a leading ! on an IP rule like one before the code.
-  static final _geodataSelector = RegExp(
-    r'^!*(geoip:|geosite:|ext:|ext-ip:|ext-site:|ext-domain:)',
-    caseSensitive: false,
-  );
-
-  /// The lists of the geofiles that a routing profile and the servers under
-  /// it name, as their rules write them: [needed] by its Proxy rules and its
-  /// servers, [skipped] when the files lack them, which Direct and Block
-  /// rules and domestic DNS domains may name and the core then reads as empty
-  /// ones.
-  static ({Set<String> needed, Set<String> skipped}) geodataNames(
+  static List<Object?> _assignedServers(
     DesktopCatalog catalog,
-    CatalogMap route,
+    Object? routeId,
   ) {
-    final needed = <String>{}, skipped = <String>{};
-    void collect(Object? value, Set<String> into) {
-      if (value is Map) {
-        for (final entry in value.entries) {
-          collect(entry.key, into);
-          collect(entry.value, into);
-        }
-      }
-      if (value is List) {
-        for (final item in value) collect(item, into);
-      }
-      if (value is String && _geodataSelector.hasMatch(value)) into.add(value);
-    }
-
-    final model = catalogMap(route['routeModel'] ?? <String, Object?>{});
-    final dns = catalogMap(model['dnsPolicy'] ?? <String, Object?>{});
-    for (final rule in catalogList(model['rules'])) {
-      collect(
-        rule,
-        {'direct', 'block'}.contains(rule['action']) ? skipped : needed,
-      );
-    }
-    collect(dns['domesticDomains'], skipped);
-    // A resolver's own sites, as the domestic resolver's: DNS only.
-    final lookups = catalogList(dns['lookups']);
-    for (final lookup in lookups) {
-      collect(lookup['domains'], skipped);
-    }
-    collect({
-      ...model,
-      'rules': null,
-      'dnsPolicy': {
-        ...dns,
-        'domesticDomains': null,
-        'lookups': [
-          for (final lookup in lookups) {...lookup, 'domains': null},
-        ],
-      },
-    }, needed);
     final assignments = catalog.data['assignments'];
-    for (final source in catalog.sources) {
-      if (assignments is Map && assignments[source['id']] == route['id']) {
-        for (final node in catalogList(source['nodes'])) {
-          collect(node['config'], needed);
-        }
-      }
-    }
-    return (needed: needed, skipped: skipped);
+    if (assignments is! Map) return const [];
+    return [
+      for (final source in catalog.sources)
+        if (assignments[source['id']] == routeId)
+          for (final node in catalogList(source['nodes']))
+            if (node['format'] == 'xrayProfile' && node['config'] != null)
+              node['config'],
+    ];
   }
 
-  /// The list of a geofile that a rule's [selector] names, as the files'
-  /// preparation reports one it left empty ("geoip:ru" in a profile's
-  /// "skippedGeodata"); null for a selector that names a file whole.
-  static String? geodataList(String selector) {
-    final negation = RegExp('^!+');
-    final bare = selector.toLowerCase().replaceFirst(negation, '');
-    for (final file in const ['geoip:', 'geosite:']) {
-      if (!bare.startsWith(file)) continue;
-      final code = bare
-          .substring(file.length)
-          .replaceFirst(negation, '')
-          .split('@')
-          .first;
-      return code.isEmpty ? null : '$file$code';
-    }
-    return null;
+  /// Builds the v1 `geodataRequirements` domain payload for [route].
+  static CatalogMap geodataRequirementsPayload(
+    DesktopCatalog catalog,
+    CatalogMap route, {
+    bool includeRelated = false,
+  }) {
+    final enabled = route['enabled'] == true;
+    final withRelated = includeRelated && enabled;
+    final links = withRelated ? jsonEncode(geofileLinks(route)) : null;
+    return {
+      'routeModel': catalogMap(route['routeModel'] ?? const <String, Object?>{}),
+      'servers': enabled
+          ? _assignedServers(catalog, route['id'])
+          : const <Object?>[],
+      'relatedProfiles': withRelated
+          ? [
+              for (final other in catalog.routes)
+                if (other['enabled'] == true &&
+                    other['id'] != route['id'] &&
+                    jsonEncode(geofileLinks(other)) == links)
+                  {
+                    'routeModel': catalogMap(
+                      other['routeModel'] ?? const <String, Object?>{},
+                    ),
+                    'servers': _assignedServers(catalog, other['id']),
+                  },
+            ]
+          : const <CatalogMap>[],
+      'includeRelated': withRelated,
+      'includeRelatedExternal': true,
+      'preserveExternalCase': true,
+    };
   }
+
+  /// Decodes and validates a v1 `geodataRequirements` domain response.
+  static GeodataRequirements decodeGeodataRequirements(CatalogMap response) {
+    if (response['schemaVersion'] != 1) {
+      throw desktopError('invalid_configuration');
+    }
+    List<String> strings(String key) {
+      final raw = response[key];
+      if (raw is! List || raw.any((item) => item is! String)) {
+        throw desktopError('invalid_configuration');
+      }
+      return List<String>.from(raw);
+    }
+
+    final hasExternal = response['hasExternal'];
+    final digest = response['digest'];
+    if (hasExternal is! bool || digest is! String || digest.isEmpty) {
+      throw desktopError('invalid_configuration');
+    }
+    return (
+      selectors: strings('selectors'),
+      optional: strings('optional'),
+      lists: strings('lists'),
+      hasExternal: hasExternal,
+      digest: digest,
+    );
+  }
+
+  /// Computes canonical geodata requirements for [route] via `elarni-domain`.
+  static GeodataRequirements geodataRequirements(
+    DesktopCatalog catalog,
+    CatalogMap route, {
+    bool includeRelated = false,
+  }) => decodeGeodataRequirements(
+    catalog.domain(
+      'geodataRequirements',
+      geodataRequirementsPayload(
+        catalog,
+        route,
+        includeRelated: includeRelated,
+      ),
+    ),
+  );
 
   /// The most the servers a core is given besides the selected one may weigh
   /// together, as the compiler's request writes them ([coreCandidates]). A
@@ -348,11 +367,8 @@ final class DesktopAutomation {
       final there = empty(own), its = empty(route);
       final apart = {...there.difference(its), ...its.difference(there)};
       if (apart.isEmpty) return true;
-      final names = geodataNames(catalog, route);
-      return ![
-        ...names.needed,
-        ...names.skipped,
-      ].map(geodataList).any(apart.contains);
+      final req = geodataRequirements(catalog, route, includeRelated: false);
+      return !req.lists.any(apart.contains);
     }
 
     return [
