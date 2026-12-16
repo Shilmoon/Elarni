@@ -174,17 +174,46 @@ var (
 	logWideHost  = regexp.MustCompile(`(?:[\pL\pN](?:[\pL\pN-]{0,61}[\pL\pN])?\.)+\pL[\pL\pN-]{0,61}[\pL\pN]`)
 	logToken     = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}={0,2}`)
 	logHex       = regexp.MustCompile(`\b[0-9A-Fa-f]{16,}\b`)
-	logPolicyTag = regexp.MustCompile(`(?i)[^\s\[\]"'<>]*elarni-(?:policy|rule)-[^\s\[\]"'<>]+`)
+	logPolicyTag = regexp.MustCompile(`(?i)[^\s"'<>]*elarni-(?:policy|rule)-[^\s"'<>]+`)
 	logUserPath  = regexp.MustCompile(`(?i)([\\/](?:users|home)[\\/])[^\\/\s"']+`)
 	// File names in core errors, not hosts. Real top-level domains such as .so or .app stay redacted.
 	logFileSuffixes = map[string]bool{"dat": true, "json": true, "go": true, "db": true, "txt": true, "yaml": true,
 		"yml": true, "log": true, "exe": true, "dll": true, "dylib": true, "conf": true, "mmdb": true, "srs": true}
 )
 
+func redactPolicyTagToken(match string) string {
+	lead := 0
+	for lead < len(match) && match[lead] == '[' {
+		lead++
+	}
+	body := match[lead:]
+	// Track inner '[' depth inside body and preserve only a trailing run of unmatched ']'
+	// that closes outer log formatting brackets (e.g., "[elarni-policy-a[label]]" -> "[[policy]]").
+	depth := 0
+	trailStart := len(body)
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '[':
+			depth++
+			trailStart = len(body)
+		case ']':
+			if depth > 0 {
+				depth--
+				trailStart = len(body)
+			} else if trailStart == len(body) {
+				trailStart = i
+			}
+		default:
+			trailStart = len(body)
+		}
+	}
+	return match[:lead] + "[policy]" + body[trailStart:]
+}
+
 func redactLog(text string) string {
 	text = logURL.ReplaceAllString(text, "$1://[redacted]")
+	text = logPolicyTag.ReplaceAllStringFunc(text, redactPolicyTagToken)
 	text = logCredentials.ReplaceAllString(text, "[credentials]@")
-	text = logPolicyTag.ReplaceAllString(text, "[policy]")
 	text = logUUID.ReplaceAllString(text, "[id]")
 	text = logIPv6.ReplaceAllStringFunc(text, func(match string) string {
 		address := strings.TrimRight(strings.Trim(match, "[]"), ".:")

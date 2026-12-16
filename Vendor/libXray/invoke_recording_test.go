@@ -67,8 +67,8 @@ func TestPolicyRecordingAndLogsRedactSensitiveSentinels(t *testing.T) {
 		sentinelProvider = "sentinel-provider.invalid"
 		sentinelIP       = "198.51.100.77"
 		sentinelBalancer = "elarni-policy-media:sentinelGroup"
-		sentinelTagA     = "elarni-policy-client:privateLabel/alpha@1"
-		sentinelTagB     = "elarni-policy-client:privateLabel/beta@2"
+		sentinelTagA     = "elarni-policy-client:alpha@privateLabel"
+		sentinelTagB     = "elarni-policy-client[bracketPrivate]"
 		sentinelRule     = "outer_ElArNi-RuLe-sentinel-media"
 		sentinelUUID     = "9f8e7d6c-5b4a-4321-89ab-cdef01234567"
 		sentinelToken    = "SecretTokenSentinel987654321"
@@ -240,7 +240,7 @@ func TestPolicyRecordingAndLogsRedactSensitiveSentinels(t *testing.T) {
 
 	tagAndSecretSentinels := []string{
 		sentinelBalancer, sentinelTagA, sentinelTagB, sentinelRule,
-		"outer_ElArNi", "ElArNi-RuLe", "privateLabel", "sentinelGroup", "sentinel-media",
+		"outer_ElArNi", "ElArNi-RuLe", "privateLabel", "bracketPrivate", "sentinelGroup", "sentinel-media",
 		"elarni-policy-", "elarni-rule-",
 		sentinelUUID, sentinelToken, sentinelUser, sentinelPass,
 	}

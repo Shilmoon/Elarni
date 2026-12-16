@@ -216,12 +216,14 @@ type DefaultDispatcher struct {
 	// Elarni: the open connections that the router routed, the lock that one check of them
 	// against changed rules holds, and the number of such checks begun; dispatch takes the lock
 	// only for a connection that a check may have missed (open_connections.go).
-	open              openConnections
-	rerouting         sync.Mutex
-	generation        atomic.Uint64
-	reapSeq           atomic.Uint64
-	revocations       []ownerRevocation // under rerouting
-	revocationBaseSeq uint64            // under rerouting
+	open           openConnections
+	rerouting      sync.Mutex
+	generation     atomic.Uint64
+	reapSeq        atomic.Uint64
+	hasRevocations atomic.Bool
+	revocations    []ownerRevocation // under rerouting
+	inFlightMu     sync.Mutex        // leaf lock: never acquire another lock under inFlightMu
+	inFlight       map[uint64]int    // pinned reapSeq -> count of active pre-registration/loopback dispatches
 }
 
 func init() {
@@ -441,7 +443,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	// Elarni: read before pinning the router snapshot, so a per-app rule reload or owner-scoped
 	// reap that runs during sniffing or before registration is always caught by dispatchTracked.
 	generation := d.generation.Load()
-	reapSeq := d.reapSeq.Load()
+	reapSeq, finishInFlight := d.beginInFlightDispatch()
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -460,7 +462,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 	sniffingRequest := content.SniffingRequest
 	inbound, outbound := d.getLink(ctx)
 	if !sniffingRequest.Enabled {
-		go d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq)
+		go d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	} else {
 		go func() {
 			cReader := &cachedReader{
@@ -494,7 +496,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 			} else if err != nil {
 				destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 			}
-			d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq)
+			d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 		}()
 	}
 	return inbound, nil
@@ -508,7 +510,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	// Elarni: read before pinning the router snapshot, so a per-app rule reload or owner-scoped
 	// reap that runs during sniffing or before registration is always caught by dispatchTracked.
 	generation := d.generation.Load()
-	reapSeq := d.reapSeq.Load()
+	reapSeq, finishInFlight := d.beginInFlightDispatch()
 	ctx = d.pinned(ctx)
 	outbounds := session.OutboundsFromContext(ctx)
 	if len(outbounds) == 0 {
@@ -526,7 +528,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	outbound = WrapLink(ctx, d.policy, d.stats, outbound)
 	sniffingRequest := content.SniffingRequest
 	if !sniffingRequest.Enabled {
-		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq)
+		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	} else {
 		cReader := &cachedReader{
 			reader: outbound.Reader.(buf.TimeoutReader),
@@ -559,7 +561,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 		} else if err != nil {
 			destination = d.resumedQUIC(ctx, ob, sniffingRequest, destination)
 		}
-		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq)
+		d.routedDispatchAt(ctx, outbound, destination, generation, reapSeq, finishInFlight)
 	}
 
 	return nil
@@ -633,10 +635,12 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, dest
 }
 
 func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
-	d.routedDispatchAt(ctx, link, destination, d.generation.Load(), d.reapSeq.Load())
+	reapSeq, finishInFlight := d.beginInFlightDispatch()
+	d.routedDispatchAt(ctx, link, destination, d.generation.Load(), reapSeq, finishInFlight)
 }
 
-func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transport.Link, destination net.Destination, generation, reapSeq uint64) {
+func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transport.Link, destination net.Destination, generation, reapSeq uint64, finishInFlight func()) {
+	defer finishInFlight()
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 
@@ -729,10 +733,11 @@ func (d *DefaultDispatcher) routedDispatchAt(ctx context.Context, link *transpor
 		// Elarni: a live per-app change ends the open connections whose route it moves. Only the
 		// router's user decisions are kept: a platform's detour or probe does not follow the rules.
 		if d.router != nil && isPickRoute != 1 && !isProbe {
-			d.dispatchTracked(ctx, decision, generation, reapSeq, strings.HasPrefix(ruleTag, perAppRulePrefix), ownership, handler, link)
+			d.dispatchTracked(ctx, decision, generation, reapSeq, finishInFlight, strings.HasPrefix(ruleTag, perAppRulePrefix), ownership, handler, link)
 			return
 		}
 	}
+	finishInFlight()
 	handler.Dispatch(ctx, link)
 }
 

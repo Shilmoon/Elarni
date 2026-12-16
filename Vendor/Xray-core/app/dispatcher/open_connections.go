@@ -44,11 +44,10 @@ type openConnection struct {
 	finalOwner       atomic.Pointer[routing.FlowOwnership]
 	pinnedGeneration uint64
 	pinnedReapSeq    uint64
+	finishInFlight   func()
 	end              func()
 	ended            bool // under DefaultDispatcher.rerouting
 }
-
-const maxOwnerRevocations = 1024
 
 // ownerRevocation records one owner-scoped, tag-scoped, or shutdown reaping barrier so dispatches
 // that had already pinned/routed before the reap cannot slip past it during registration or
@@ -57,6 +56,7 @@ type ownerRevocation struct {
 	seq    uint64
 	filter routing.FlowOwnerFilter
 	tag    string
+	hasTag bool
 	all    bool
 }
 
@@ -91,10 +91,28 @@ type routeMatcher interface {
 	MatchRoute(routing.Context) (routing.Route, error)
 }
 
+func isLoopbackHandler(handler outbound.Handler) bool {
+	if handler == nil {
+		return false
+	}
+	if again, ok := handler.(reentering); ok {
+		if _, routed := again.NextInbound(); routed {
+			return true
+		}
+	}
+	if settings := handler.ProxySettings(); settings != nil {
+		return settings.Type == "xray.proxy.loopback.Config"
+	}
+	return false
+}
+
 // dispatchTracked hands a connection that the router routed to its outbound, and keeps it until
-// its link ends. generation and reapSeq are captured before the router snapshot is pinned; perApp
-// says a per-app rule took the decision; ownership is the immutable dispatch-time logical owner.
-func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation, reapSeq uint64, perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
+// its link ends. generation and reapSeq are captured before the router snapshot is pinned;
+// finishInFlight releases this dispatch's active in-flight watermark once registration/terminal
+// publication has completed; perApp says a per-app rule took the decision; ownership is the
+// immutable dispatch-time logical owner.
+func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routing_session.Context, generation, reapSeq uint64, finishInFlight func(), perApp bool, ownership routing.FlowOwnership, handler outbound.Handler, link *transport.Link) {
+	isLoopback := isLoopbackHandler(handler)
 	if kept, _ := ctx.Value(openKey{}).(*openConnection); kept != nil {
 		if hook := beforePublishTerminal.Load(); hook != nil {
 			(*hook)(ownership)
@@ -105,11 +123,19 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		kept.finalOwner.Store(&finalOwner)
 		if d.reapSeq.Load() != kept.pinnedReapSeq || d.generation.Load() != kept.pinnedGeneration {
 			if d.revoked(kept, ownership, kept.pinnedReapSeq) {
+				finishInFlight()
+				if kept.finishInFlight != nil {
+					kept.finishInFlight()
+				}
 				common.Interrupt(link.Reader)
 				common.Interrupt(link.Writer)
 				errors.LogInfo(ctx, "owner-scoped revocation ended a loopback connection before it opened")
 				return
 			}
+		}
+		finishInFlight()
+		if !isLoopback && kept.finishInFlight != nil {
+			kept.finishInFlight()
 		}
 		handler.Dispatch(ctx, link)
 		return
@@ -132,6 +158,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 		owner:            ownership,
 		pinnedGeneration: generation,
 		pinnedReapSeq:    reapSeq,
+		finishInFlight:   finishInFlight,
 		end: func() {
 			cancel()
 			common.Interrupt(reader)
@@ -154,6 +181,7 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	// An owner-scoped or shutdown reap that ran after pinning and before registration did not see
 	// this connection in d.open; check its recorded revocation barrier atomically before dialing.
 	if d.reapSeq.Load() != reapSeq && d.revoked(open, ownership, reapSeq) {
+		finishInFlight()
 		remove()
 		common.Interrupt(reader)
 		common.Interrupt(writer)
@@ -163,11 +191,15 @@ func (d *DefaultDispatcher) dispatchTracked(ctx context.Context, decision *routi
 	// A change of the rules that came in after the decision, and checked the list before this
 	// connection was in it, did not see it: it is checked here as that change would have.
 	if d.generation.Load() != generation && d.recheck(open) {
+		finishInFlight()
 		remove()
 		common.Interrupt(reader)
 		common.Interrupt(writer)
 		errors.LogInfo(ctx, "the routing change ended a connection that per-app rules now route elsewhere before it opened")
 		return
+	}
+	if !isLoopback {
+		finishInFlight()
 	}
 	handler.Dispatch(ctx, link)
 	// An outbound that handed the connection on returned before its end: it is kept until both
@@ -273,7 +305,7 @@ func (d *DefaultDispatcher) CloseMovedPerAppConnections() int {
 func (d *DefaultDispatcher) CloseConnectionsThrough(tag string) int {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
-	d.recordRevocationLocked(ownerRevocation{tag: tag})
+	d.recordRevocationLocked(ownerRevocation{tag: tag, hasTag: true})
 	ended := 0
 	for _, connection := range d.open.list() {
 		through := connection.outbound
@@ -372,27 +404,182 @@ func (d *DefaultDispatcher) resetRevocations() {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
 	d.revocations = nil
-	d.revocationBaseSeq = d.reapSeq.Load()
+	d.hasRevocations.Store(false)
+}
+
+// beginInFlightDispatch registers an active pre-registration dispatch under inFlightMu so
+// concurrent reaps retain barriers for its pinned reapSeq and prune them once it completes.
+func (d *DefaultDispatcher) beginInFlightDispatch() (uint64, func()) {
+	d.inFlightMu.Lock()
+	seq := d.reapSeq.Load()
+	if d.inFlight == nil {
+		d.inFlight = map[uint64]int{}
+	}
+	d.inFlight[seq]++
+	d.inFlightMu.Unlock()
+	return seq, sync.OnceFunc(func() {
+		d.endInFlightDispatch(seq)
+	})
+}
+
+func (d *DefaultDispatcher) endInFlightDispatch(seq uint64) {
+	d.inFlightMu.Lock()
+	removedBucket := false
+	if n := d.inFlight[seq]; n <= 1 {
+		delete(d.inFlight, seq)
+		removedBucket = true
+	} else {
+		d.inFlight[seq] = n - 1
+	}
+	d.inFlightMu.Unlock()
+	if removedBucket && d.hasRevocations.Load() {
+		d.rerouting.Lock()
+		d.pruneRevocationsLocked()
+		d.rerouting.Unlock()
+	}
+}
+
+func (d *DefaultDispatcher) inFlightBounds() (oldest uint64, anyActive bool) {
+	d.inFlightMu.Lock()
+	defer d.inFlightMu.Unlock()
+	for seq, count := range d.inFlight {
+		if count <= 0 {
+			continue
+		}
+		if !anyActive || seq < oldest {
+			oldest = seq
+			anyActive = true
+		}
+	}
+	return oldest, anyActive
+}
+
+func (d *DefaultDispatcher) hasInFlightAtOrAfter(minSeq uint64) bool {
+	d.inFlightMu.Lock()
+	defer d.inFlightMu.Unlock()
+	for seq, count := range d.inFlight {
+		if count > 0 && seq >= minSeq {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneRevocationsLocked drops revocations strictly no longer needed by any active in-flight
+// dispatch (clearing all revocations when no dispatch is currently in-flight). Hold d.rerouting.
+func (d *DefaultDispatcher) pruneRevocationsLocked() {
+	if len(d.revocations) == 0 {
+		d.hasRevocations.Store(false)
+		return
+	}
+	oldest, anyActive := d.inFlightBounds()
+	if !anyActive {
+		d.revocations = nil
+		d.hasRevocations.Store(false)
+		return
+	}
+	kept := d.revocations[:0]
+	for _, rev := range d.revocations {
+		if rev.seq > oldest {
+			kept = append(kept, rev)
+		}
+	}
+	if len(kept) == 0 {
+		d.revocations = nil
+		d.hasRevocations.Store(false)
+		return
+	}
+	d.revocations = kept
+	d.hasRevocations.Store(true)
+}
+
+func sameRevocationScope(a, b routing.FlowOwnerFilter) bool {
+	return a.Role == b.Role &&
+		a.HasRuleSet == b.HasRuleSet &&
+		a.RuleSet == b.RuleSet &&
+		a.PolicyGroup == b.PolicyGroup &&
+		a.Balancer == b.Balancer &&
+		a.SelectedTag == b.SelectedTag &&
+		a.RuleTag == b.RuleTag &&
+		a.ManifestRevision == b.ManifestRevision
+}
+
+// dominatesGenerationCap reports whether capA matches every generation matched by capB
+// (0 means unbounded and dominates any finite cap).
+func dominatesGenerationCap(capA, capB uint64) bool {
+	return capA == 0 || (capB != 0 && capA >= capB)
+}
+
+func combineGenerationCap(capA, capB uint64) uint64 {
+	if capA == 0 || capB == 0 {
+		return 0
+	}
+	if capA >= capB {
+		return capA
+	}
+	return capB
 }
 
 // recordRevocationLocked records a reaping barrier and advances d.reapSeq BEFORE d.open.list() is
 // scanned so any dispatch that pinned before this reap is guaranteed to see d.reapSeq != reapSeq.
+// Revocations are pruned against active in-flight dispatches and coalesced by scope; unrelated
+// owners are never collapsed into a global revocation.
 func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
 	seq := d.reapSeq.Add(1)
 	rev.seq = seq
-	if len(d.revocations) >= maxOwnerRevocations {
-		d.revocationBaseSeq = d.revocations[0].seq
-		copy(d.revocations, d.revocations[1:])
-		d.revocations[len(d.revocations)-1] = rev
+	oldest, anyActive := d.inFlightBounds()
+	if !anyActive {
+		d.revocations = nil
+		d.hasRevocations.Store(false)
 		return
 	}
+	// Prune revocations already superseded by the oldest active in-flight dispatch.
+	kept := d.revocations[:0]
+	for _, existing := range d.revocations {
+		if existing.seq > oldest {
+			kept = append(kept, existing)
+		}
+	}
+	d.revocations = kept
+
+	if rev.all {
+		d.revocations = []ownerRevocation{rev}
+		d.hasRevocations.Store(true)
+		return
+	}
+	for i := range d.revocations {
+		existing := &d.revocations[i]
+		if existing.all {
+			existing.seq = rev.seq
+			return
+		}
+		if rev.hasTag && existing.hasTag && existing.tag == rev.tag {
+			existing.seq = rev.seq
+			return
+		}
+		if !rev.filter.IsZero() && !existing.filter.IsZero() && sameRevocationScope(existing.filter, rev.filter) {
+			if dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) &&
+				dominatesGenerationCap(rev.filter.MaxRouteGeneration, existing.filter.MaxRouteGeneration) {
+				existing.seq = rev.seq
+				existing.filter.MaxGroupGeneration = rev.filter.MaxGroupGeneration
+				existing.filter.MaxRouteGeneration = rev.filter.MaxRouteGeneration
+				return
+			}
+			// If no active dispatch pinned at or after existing.seq, combining caps into a single
+			// entry preserves exact per-dispatch matching semantics for every in-flight flow.
+			if !d.hasInFlightAtOrAfter(existing.seq) {
+				existing.seq = rev.seq
+				existing.filter.MaxGroupGeneration = combineGenerationCap(existing.filter.MaxGroupGeneration, rev.filter.MaxGroupGeneration)
+				existing.filter.MaxRouteGeneration = combineGenerationCap(existing.filter.MaxRouteGeneration, rev.filter.MaxRouteGeneration)
+				return
+			}
+		}
+	}
 	d.revocations = append(d.revocations, rev)
+	d.hasRevocations.Store(true)
 }
 
 func (d *DefaultDispatcher) matchesRevocationLocked(ownership routing.FlowOwnership, sinceSeq uint64) bool {
-	if sinceSeq < d.revocationBaseSeq {
-		return true
-	}
 	for _, rev := range d.revocations {
 		if rev.seq <= sinceSeq {
 			continue
@@ -400,7 +587,7 @@ func (d *DefaultDispatcher) matchesRevocationLocked(ownership routing.FlowOwners
 		if rev.all {
 			return true
 		}
-		if rev.tag != "" && ownership.SelectedTag == rev.tag {
+		if rev.hasTag && ownership.SelectedTag == rev.tag {
 			return true
 		}
 		if !rev.filter.IsZero() && rev.filter.Matches(ownership) {

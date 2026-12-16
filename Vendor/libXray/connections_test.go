@@ -604,3 +604,157 @@ func TestReadConnectionsLegacyMultiRuleSetPreservesWireShape(t *testing.T) {
 		t.Fatalf("unexpected legacy connection entry: %+v", out.Connections)
 	}
 }
+
+// ReadConnections must strip embedded mixed-case internal rule prefixes and manifest rule-tag
+// collisions from Outbound as well as Rules, while preserving ordinary public outbound names
+// and legacy non-policy field omission.
+func TestReadConnectionsSanitizesInternalRuleTagsInOutbound(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	directLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = directLn.Close() })
+	go func() {
+		for {
+			c, err := directLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			}(c)
+		}
+	}()
+
+	t.Run("policy_session", func(t *testing.T) {
+		exitA := startTestHTTPConnectExit(t, "exit-a")
+		socksPort := freeTCPPort(t)
+		cfg := map[string]any{
+			"log":          map[string]any{"loglevel": "none"},
+			"elarniPolicy": map[string]any{"version": 1, "revision": 5, "blockTag": "elarni-policy-block"},
+			"policy":       map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
+			"inbounds": []any{
+				map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
+				map[string]any{"tag": "outer_ElArNi-RuLe-privateLabel", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
+				map[string]any{"tag": "r-g1", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
+				map[string]any{"tag": "elarni-policy-block", "protocol": "blackhole", "settings": map[string]any{}},
+				map[string]any{"tag": "elarni-policy-client-a", "protocol": "http", "settings": map[string]any{"address": "127.0.0.1", "port": exitA}},
+			},
+			"routing": map[string]any{
+				"domainStrategy": "AsIs",
+				"balancers":      []any{map[string]any{"tag": "elarni-policy-g1", "selector": []string{"elarni-exact:elarni-policy-block"}}},
+				"rules": []any{
+					map[string]any{"type": "field", "domain": []string{"full:embedded.test"}, "outboundTag": "outer_ElArNi-RuLe-privateLabel"},
+					map[string]any{"type": "field", "domain": []string{"full:collision.test"}, "outboundTag": "r-g1"},
+					map[string]any{"type": "field", "domain": []string{"full:public.test"}, "outboundTag": "direct"},
+					map[string]any{"type": "field", "domain": []string{"full:g1.test"}, "balancerTag": "elarni-policy-g1", "ruleTag": "r-g1"},
+				},
+			},
+		}
+		cfgBytes, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(cfgBytes)
+		manifest := map[string]any{
+			"version": 1, "revision": 5, "configDigest": hex.EncodeToString(sum[:]),
+			"blockTag": "elarni-policy-block", "requiresDefaultProxy": false,
+			"groups": []any{map[string]any{
+				"slot": 0, "balancer": "elarni-policy-g1", "strategy": "select", "selected": 0,
+				"members": []any{map[string]any{"slot": 0, "tag": "elarni-policy-client-a", "prepared": true}},
+			}},
+			"rules":  []any{map[string]any{"slot": 0, "tags": []string{"r-g1"}, "group": 0}},
+			"owners": []any{map[string]any{"tag": "elarni-policy-client-a", "group": 0, "member": 0}},
+		}
+		if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+			"configJSON": string(cfgBytes), "policyManifest": manifest,
+		}); !resp.Success {
+			t.Fatalf("runXrayFromJson failed: %+v", resp)
+		}
+		defer xray.StopXray()
+
+		for _, host := range []string{"embedded.test", "collision.test", "public.test"} {
+			if body, err := dialSOCKSHTTP(socksPort, host, 3*time.Second); err != nil || body != "ok" {
+				t.Fatalf("dial %s = (%q, %v), want ok", host, body, err)
+			}
+		}
+		if body, err := dialSOCKSHTTP(socksPort, "g1.test", 3*time.Second); err != nil || body != "exit-a" {
+			t.Fatalf("dial g1.test = (%q, %v), want exit-a", body, err)
+		}
+
+		resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": 0, "after": 0})
+		if !resp.Success {
+			t.Fatalf("readConnections failed: %+v", resp)
+		}
+		rawJSON := string(raw)
+		for _, forbidden := range []string{
+			"outer_ElArNi", "RuLe-privateLabel", "privateLabel", `"r-g1"`, "elarni-policy-",
+		} {
+			if strings.Contains(rawJSON, forbidden) {
+				t.Fatalf("policy readConnections leaked %q:\n%s", forbidden, rawJSON)
+			}
+		}
+		var out xray.ConnectionsResult
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Connections) != 4 {
+			t.Fatalf("expected 4 connections, got %d: %+v", len(out.Connections), out.Connections)
+		}
+		if out.Connections[0].Outbound != "" || out.Connections[1].Outbound != "" || out.Connections[2].Outbound != "direct" || out.Connections[3].Outbound != "" {
+			t.Fatalf("unexpected sanitized outbounds: %+v", out.Connections)
+		}
+	})
+
+	t.Run("legacy_session_sanitizes_embedded_rule_outbound_and_keeps_v1_shape", func(t *testing.T) {
+		socksPort := freeTCPPort(t)
+		cfg := map[string]any{
+			"log":    map[string]any{"loglevel": "none"},
+			"policy": map[string]any{"levels": map[string]any{"0": map[string]any{"downlinkOnly": 0}}},
+			"inbounds": []any{
+				map[string]any{"tag": "in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth"}},
+			},
+			"outbounds": []any{
+				map[string]any{"tag": "outer_ElArNi-RuLe-privateLabel", "protocol": "freedom", "settings": map[string]any{"redirect": directLn.Addr().String()}},
+			},
+		}
+		cfgBytes, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{"configJSON": string(cfgBytes)}); !resp.Success {
+			t.Fatalf("legacy runXrayFromJson failed: %+v", resp)
+		}
+		defer xray.StopXray()
+
+		if body, err := dialSOCKSHTTP(socksPort, "legacy-rule.test", 3*time.Second); err != nil || body != "ok" {
+			t.Fatalf("legacy dial = (%q, %v), want ok", body, err)
+		}
+		resp, raw := invokePolicyCall(t, "readConnections", map[string]any{"epoch": 0, "after": 0})
+		if !resp.Success {
+			t.Fatalf("readConnections failed: %+v", resp)
+		}
+		rawJSON := string(raw)
+		for _, forbidden := range []string{"outer_ElArNi", "privateLabel", `"ruleSet"`, `"policyRevision"`} {
+			if strings.Contains(rawJSON, forbidden) {
+				t.Fatalf("legacy readConnections leaked %q:\n%s", forbidden, rawJSON)
+			}
+		}
+		var out xray.ConnectionsResult
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Connections) != 1 || out.Connections[0].Outbound != "" {
+			t.Fatalf("unexpected legacy connection entry: %+v", out.Connections)
+		}
+	})
+}

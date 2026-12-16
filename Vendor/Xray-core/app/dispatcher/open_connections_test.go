@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1380,4 +1381,221 @@ func TestDirectAndFixedFlowOwnersAreSeparate(t *testing.T) {
 		t.Fatalf("ClosePolicyOwnerConnections(FlowOwnerDirect) = %d, want 1", n)
 	}
 	directFlow.endedAndGone(t, "direct flow")
+}
+
+// Elarni: >1,024 revocations (both repeated single-owner reaps and >1,024 distinct-owner reaps)
+// must never overflow into a global revocation that kills an unrelated owner's paused dispatch,
+// and revocations are pruned back to empty once active in-flight dispatches finish registration.
+func TestOwnerRevocationsNeverOverflowIntoGlobalRevocation(t *testing.T) {
+	setup := func(t *testing.T) *openFixture {
+		t.Helper()
+		f := newOpenFixture(t)
+		for _, tag := range []string{"elarni-policy-client-a", "elarni-policy-client-b"} {
+			f.handlers.handlers[tag] = &openHandler{tag: tag, opened: f.opened}
+		}
+		cfg := &router.Config{
+			BalancingRule: []*router.BalancingRule{
+				{Tag: "elarni-policy-g1", OutboundSelector: []string{"none"}},
+				{Tag: "elarni-policy-g2", OutboundSelector: []string{"none"}},
+			},
+			Rule: []*router.RoutingRule{
+				fromPortBalancer("r-g1", 55001, "elarni-policy-g1"),
+				fromPortBalancer("r-g2", 55002, "elarni-policy-g2"),
+			},
+		}
+		common.Must(f.router.ReloadRules(cfg, false))
+		common.Must2(f.router.InstallPolicyGroups(router.PolicyConfig{
+			Revision: 42,
+			BlockTag: "elarni-block",
+			Groups: []router.PolicyGroupConfig{
+				{Balancer: "elarni-policy-g1", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a", "elarni-policy-client-b"}},
+				{Balancer: "elarni-policy-g2", Member: "elarni-policy-client-a", Members: []string{"elarni-policy-client-a"}},
+			},
+		}))
+		return f
+	}
+
+	revocationCount := func(d *DefaultDispatcher) int {
+		d.rerouting.Lock()
+		defer d.rerouting.Unlock()
+		return len(d.revocations)
+	}
+
+	t.Run("1025_g1_reaps_coalesce_and_spare_paused_g2", func(t *testing.T) {
+		f := setup(t)
+		g2Paused := make(chan struct{})
+		releaseG2 := make(chan struct{})
+		hook := func(o routing.FlowOwnership) {
+			if o.PolicyGroup == "elarni-policy-g2" {
+				close(g2Paused)
+				<-releaseG2
+			}
+		}
+		beforeTrackOpen.Store(&hook)
+		t.Cleanup(func() { beforeTrackOpen.Store(nil) })
+
+		g2 := f.dispatch("elarni-tun", 55002)
+		select {
+		case <-g2Paused:
+		case <-time.After(5 * time.Second):
+			t.Fatal("G2 never reached beforeTrackOpen")
+		}
+
+		// Issue 1,025 G1-only reaps while G2 is paused before registration.
+		for i := range 1025 {
+			if n := f.d.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-a", uint64(i+1)); n != 0 {
+				t.Fatalf("G1 reap %d closed %d, want 0", i, n)
+			}
+		}
+		if got := revocationCount(f.d); got != 1 {
+			t.Fatalf("1,025 identical-scope G1 reaps left %d revocations, want coalesced 1", got)
+		}
+
+		close(releaseG2)
+		select {
+		case g2.outbound = <-f.opened:
+		case <-time.After(5 * time.Second):
+			t.Fatal("G2 was falsely rejected after 1,025 G1-only reaps")
+		}
+		t.Cleanup(func() {
+			common.Interrupt(g2.app)
+			common.Interrupt(g2.replies)
+			<-g2.returned
+		})
+		if got := revocationCount(f.d); got != 0 {
+			t.Fatalf("revocations not pruned after in-flight G2 registered: len=%d", got)
+		}
+	})
+
+	t.Run("1050_distinct_owner_reaps_preserve_isolation_and_reject_revoked_g1", func(t *testing.T) {
+		f := setup(t)
+		g1Paused := make(chan struct{})
+		g2Paused := make(chan struct{})
+		releaseG1 := make(chan struct{})
+		releaseG2 := make(chan struct{})
+		hook := func(o routing.FlowOwnership) {
+			switch o.PolicyGroup {
+			case "elarni-policy-g1":
+				close(g1Paused)
+				<-releaseG1
+			case "elarni-policy-g2":
+				close(g2Paused)
+				<-releaseG2
+			}
+		}
+		beforeTrackOpen.Store(&hook)
+		t.Cleanup(func() { beforeTrackOpen.Store(nil) })
+
+		g1 := f.dispatch("elarni-tun", 55001)
+		g2 := f.dispatch("elarni-tun", 55002)
+		for _, ch := range []chan struct{}{g1Paused, g2Paused} {
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("dispatch never reached beforeTrackOpen")
+			}
+		}
+
+		// Issue >1,024 distinct-owner reaps PLUS one G1 reap.
+		for i := range 1050 {
+			f.d.ClosePolicyGroupConnections("elarni-policy-other-"+strconv.Itoa(i), "elarni-policy-client-b", 1)
+		}
+		f.d.ClosePolicyGroupConnections("elarni-policy-g1", "elarni-policy-client-a", 1)
+
+		// Release G2 first: it MUST dispatch cleanly despite >1,024 distinct-owner revocations.
+		close(releaseG2)
+		select {
+		case g2.outbound = <-f.opened:
+		case <-time.After(5 * time.Second):
+			t.Fatal("G2 was falsely rejected after 1,050 distinct-owner reaps")
+		}
+		t.Cleanup(func() {
+			common.Interrupt(g2.app)
+			common.Interrupt(g2.replies)
+			<-g2.returned
+		})
+
+		// Release G1: it MUST be rejected by its matching revocation.
+		close(releaseG1)
+		select {
+		case <-g1.returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("revoked G1 dispatch did not abort")
+		}
+		select {
+		case leaked := <-f.opened:
+			t.Fatalf("revoked G1 dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))
+		default:
+		}
+		if got := revocationCount(f.d); got != 0 {
+			t.Fatalf("revocations not pruned after all in-flight dispatches completed: len=%d", got)
+		}
+	})
+}
+
+// Elarni: CloseConnectionsThrough("") must catch paused untagged default-outbound dispatches
+// with the same matching semantics as already-registered untagged connections, while sparing
+// tagged outbounds.
+func TestConcurrentCloseConnectionsThroughUntaggedDefaultOutbound(t *testing.T) {
+	f := newOpenFixture(t, fromPort("r-direct", 56002, "elarni-direct"))
+	f.handlers.handlers[""] = &openHandler{tag: "", opened: f.opened}
+	f.handlers.fallback = ""
+
+	untaggedPaused := make(chan struct{})
+	taggedPaused := make(chan struct{})
+	release := make(chan struct{})
+	hook := func(o routing.FlowOwnership) {
+		switch o.SelectedTag {
+		case "":
+			close(untaggedPaused)
+			<-release
+		case "elarni-direct":
+			close(taggedPaused)
+			<-release
+		}
+	}
+	beforeTrackOpen.Store(&hook)
+	t.Cleanup(func() { beforeTrackOpen.Store(nil) })
+
+	// Port 56001 matches no rule and falls through to the untagged default outbound ("").
+	untagged := f.dispatch("elarni-tun", 56001)
+	tagged := f.dispatch("elarni-tun", 56002)
+	for _, ch := range []chan struct{}{untaggedPaused, taggedPaused} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dispatch never reached beforeTrackOpen")
+		}
+	}
+
+	if n := f.d.CloseConnectionsThrough(""); n != 0 {
+		t.Fatalf("CloseConnectionsThrough(\"\") before registration = %d, want 0", n)
+	}
+	close(release)
+
+	// Untagged default outbound dispatch MUST abort without dialing.
+	select {
+	case <-untagged.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("revoked untagged default dispatch did not abort")
+	}
+	// Tagged outbound dispatch MUST proceed cleanly.
+	select {
+	case tagged.outbound = <-f.opened:
+		if gotTag := session.OutboundsFromContext(tagged.outbound.ctx)[0].Tag; gotTag != "elarni-direct" {
+			t.Fatalf("opened tag = %q, want elarni-direct (untagged dispatch leaked)", gotTag)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("tagged elarni-direct dispatch was unexpectedly rejected by CloseConnectionsThrough(\"\")")
+	}
+	t.Cleanup(func() {
+		common.Interrupt(tagged.app)
+		common.Interrupt(tagged.replies)
+		<-tagged.returned
+	})
+	select {
+	case leaked := <-f.opened:
+		t.Fatalf("revoked untagged default dispatch leaked to outbound: %+v", session.OutboundsFromContext(leaked.ctx))
+	default:
+	}
 }

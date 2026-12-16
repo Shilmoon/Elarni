@@ -575,7 +575,7 @@ func sanitizeConnectionEntry(pol *PolicySession, entry *dispatcher.RecentConnect
 	}
 	if pol == nil {
 		// Preserve exact legacy non-policy output shape, while still defending against any
-		// internal policy tag prefixes if they ever appear.
+		// internal policy or rule tag prefixes if they ever appear.
 		entry.RuleSet = ""
 		entry.PolicyRevision = 0
 		entry.PolicyRouteGeneration = 0
@@ -583,7 +583,7 @@ func sanitizeConnectionEntry(pol *PolicySession, entry *dispatcher.RecentConnect
 		entry.PolicyGroupSlot = nil
 		entry.PolicyMemberSlot = nil
 		entry.PolicyRuleSlot = nil
-		if isInternalPolicyTag(entry.Outbound) {
+		if isInternalHistoryTag(entry.Outbound, "", nil, nil) {
 			entry.Outbound = ""
 		}
 		if len(entry.Rules) > 0 {
@@ -592,26 +592,12 @@ func sanitizeConnectionEntry(pol *PolicySession, entry *dispatcher.RecentConnect
 		return
 	}
 	revMap := pol.resolveConnectionSlots(entry)
-	isPolicyOutbound := entry.PolicyGroup != "" ||
-		isInternalPolicyTag(entry.Outbound) ||
-		pol.OwnsOutbound(entry.Outbound)
-	if !isPolicyOutbound && revMap != nil {
-		if entry.Outbound == revMap.blockTag {
-			isPolicyOutbound = true
-		} else if _, ok := revMap.memberTags[entry.Outbound]; ok {
-			isPolicyOutbound = true
-		}
-	}
-	if isPolicyOutbound {
+	if entry.PolicyGroup != "" || isInternalHistoryTag(entry.Outbound, entry.PolicyRuleTag, revMap, pol) {
 		entry.Outbound = ""
 	}
 	if len(entry.Rules) > 0 {
 		entry.Rules = filterPublicRuleTags(entry.Rules, entry.PolicyRuleTag, revMap, pol)
 	}
-}
-
-func isInternalPolicyTag(tag string) bool {
-	return tag != "" && strings.Contains(strings.ToLower(tag), policyManagedPrefix)
 }
 
 func isInternalRuleTag(tag string) bool {
@@ -622,24 +608,43 @@ func isInternalRuleTag(tag string) bool {
 	return strings.Contains(lower, policyManagedPrefix) || strings.Contains(lower, "elarni-rule-")
 }
 
+func isInternalHistoryTag(tag, policyRuleTag string, revMap *policyRevisionMap, pol *PolicySession) bool {
+	if tag == "" {
+		return false
+	}
+	if isInternalRuleTag(tag) {
+		return true
+	}
+	if policyRuleTag != "" && tag == policyRuleTag {
+		return true
+	}
+	if revMap != nil {
+		if tag == revMap.blockTag {
+			return true
+		}
+		if _, ok := revMap.memberTags[tag]; ok {
+			return true
+		}
+		if _, ok := revMap.ruleByTag[tag]; ok {
+			return true
+		}
+	}
+	if pol != nil {
+		if pol.OwnsOutbound(tag) {
+			return true
+		}
+		if _, ok := pol.ruleSlotByTag[tag]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func filterPublicRuleTags(rules []string, policyRuleTag string, revMap *policyRevisionMap, pol *PolicySession) []string {
 	var kept []string
 	for _, r := range rules {
-		if isInternalRuleTag(r) {
+		if isInternalHistoryTag(r, policyRuleTag, revMap, pol) {
 			continue
-		}
-		if policyRuleTag != "" && r == policyRuleTag {
-			continue
-		}
-		if revMap != nil {
-			if _, ok := revMap.ruleByTag[r]; ok {
-				continue
-			}
-		}
-		if pol != nil {
-			if _, ok := pol.ruleSlotByTag[r]; ok {
-				continue
-			}
 		}
 		kept = append(kept, r)
 	}

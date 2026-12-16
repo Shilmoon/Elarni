@@ -34,6 +34,12 @@ func TestRedactLogKeepsTheMessageAndHidesKeysHostsAndAddresses(t *testing.T) {
 			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]] for [tcp:[host]:443]"},
 		{"failed detour elarni-policy-client/secret@label and prefix:elarni-rule-x+1=2#frag,tail",
 			"failed detour [policy] and [policy]"},
+		{"app/dispatcher: taking detour elarni-policy-client:alpha@privateLabel and elarni-policy-client[privateLabel]",
+			"app/dispatcher: taking detour [policy] and [policy]"},
+		{"from tcp:127.0.0.1:4000 accepted tcp:media.example.com:443 [in -> elarni-policy-client[privateLabel]]",
+			"from tcp:127.0.0.1:4000 accepted tcp:[host]:443 [in -> [policy]]"},
+		{"app/dispatcher: Hit route rule: [elarni-rule-x[innerTag]] so taking detour [elarni-policy-client:alpha@privateLabel]",
+			"app/dispatcher: Hit route rule: [[policy]] so taking detour [[policy]]"},
 	} {
 		if got := redactLog(item.input); got != item.want {
 			t.Errorf("redactLog(%q)\n got %q\nwant %q", item.input, got, item.want)
