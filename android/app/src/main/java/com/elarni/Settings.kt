@@ -108,14 +108,12 @@ object PerAppList {
         targets: Map<String, String>,
         self: String,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): DraftExport {
+    ): DraftExport = try {
         problem(packages, self, domain)?.let { return DraftExport.Refused(it, null) }
         val filtered = JSONObject(targets.filterKeys { it in packages })
-        return try {
-            DraftExport.Ready(encodeProfile(mode, packages, filtered, allowEmpty = true, domain = domain))
-        } catch (failure: AppFailure) {
-            DraftExport.Refused(null, failure.code)
-        }
+        DraftExport.Ready(encodeProfile(mode, packages, filtered, allowEmpty = true, domain = domain))
+    } catch (failure: AppFailure) {
+        DraftExport.Refused(null, failure.code)
     }
     /** Whether the app's [name] or [packageName] holds the search [query]; spaces around it do not count. */
     fun matches(name: String, packageName: String, query: String) = query.trim().let { name.contains(it, true) || packageName.contains(it, true) }

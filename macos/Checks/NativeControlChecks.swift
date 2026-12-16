@@ -651,7 +651,7 @@ struct NativeControlChecks {
     }
     do {
       _ = try AppTunnelSettings(
-        arguments: ["perAppMode": "off", "perAppProcesses": ["service:BITS"]],
+        arguments: ["perAppMode": "off", "perAppProcesses": ["service:BITS"], "perAppTargets": [:]],
         base: migratedStore.current
       )
       throw Failure(message: "new edit accepted foreign service:BITS rule")

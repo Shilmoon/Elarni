@@ -189,6 +189,46 @@ fn golden_cases() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "proxy: negative port rejected",
+            json!({
+                "op": "validateProxy",
+                "text": "http://localhost:-1",
+                "socksPort": 10890,
+                "httpPort": 10891,
+                "httpInboundEnabled": false,
+            }),
+        ),
+        (
+            "proxy: signed positive port rejected",
+            json!({
+                "op": "validateProxy",
+                "text": "http://localhost:+80",
+                "socksPort": 10890,
+                "httpPort": 10891,
+                "httpInboundEnabled": false,
+            }),
+        ),
+        (
+            "proxy: oversized port overflow rejected without throwing",
+            json!({
+                "op": "validateProxy",
+                "text": "http://example.org:999999999999999999999999",
+                "socksPort": 10890,
+                "httpPort": 10891,
+                "httpInboundEnabled": false,
+            }),
+        ),
+        (
+            "proxy: backslash normalized path rejected before url parse",
+            json!({
+                "op": "validateProxy",
+                "text": "http://localhost:8080\\abc\\..",
+                "socksPort": 10890,
+                "httpPort": 10891,
+                "httpInboundEnabled": false,
+            }),
+        ),
+        (
             "proxy: valid trimmed socks localhost uppercase",
             json!({
                 "op": "validateProxy",
@@ -1036,6 +1076,10 @@ fn compiler_and_per_app_proxy_parity() {
         ("http://localhost:8000/abc/..", false, false),
         ("socks5://@localhost:1080", false, false),
         ("http://localhost:65536", false, false),
+        ("http://localhost:-1", false, false),
+        ("http://localhost:+80", false, false),
+        ("http://example.org:999999999999999999999999", false, false),
+        ("http://localhost:8080\\abc\\..", false, false),
         ("http://127.0.0.1:8080?x=1", false, false),
         ("http://127.0.0.1:8080#frag", false, false),
         ("socks5://127.0.0.1:\n1080", false, false),

@@ -292,6 +292,15 @@ class PerAppRoutingTest {
             ::perAppTestDomain,
         )
         assertEquals(PerAppList.DraftExport.Refused(null, "invalid_per_app"), refusedTarget)
+
+        // Domain failure during problem() validation is also caught inside exportDraft.
+        val refusedDomain = PerAppList.exportDraft(
+            "bypass",
+            listOf("com.example.app1"),
+            emptyMap(),
+            "com.elarni.debug",
+        ) { _, _ -> throw AppFailure("invalid_per_app") }
+        assertEquals(PerAppList.DraftExport.Refused(null, "invalid_per_app"), refusedDomain)
     }
 
     @Test fun testStandInMatchesEveryGoldenFixtureCase() {
@@ -346,12 +355,27 @@ private fun testIsLoopback(host: String): Boolean {
 
 private fun testParseProxy(text: String): Triple<String?, Triple<String, String, Int>?, Boolean> {
     val trimmed = text.trim()
+    if (trimmed.isEmpty() || trimmed.any { it.code < 0x20 || it.code == 0x7f || it.isWhitespace() || it == '\\' }) {
+        return Triple("scheme", null, false)
+    }
     val schemeSep = trimmed.indexOf("://")
     if (schemeSep < 0) return Triple("scheme", null, false)
     val rest = trimmed.substring(schemeSep + 3)
     val tailIdx = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
     val rawAuthority = if (tailIdx < 0) rest else rest.substring(0, tailIdx)
     val rawTail = if (tailIdx < 0) "" else rest.substring(tailIdx)
+    val hostPort = rawAuthority.substringAfterLast('@')
+    val portSep = if (hostPort.startsWith("[")) {
+        hostPort.indexOf("]:").takeIf { it >= 0 }?.plus(1) ?: -1
+    } else {
+        hostPort.indexOf(':')
+    }
+    if (portSep >= 0) {
+        val rawPort = hostPort.substring(portSep + 1)
+        if (rawPort.isNotEmpty() && (!rawPort.all(Char::isDigit) || rawPort.toLongOrNull()?.let { it > 65535 } != false)) {
+            return Triple("scheme", null, false)
+        }
+    }
     val uri = runCatching { URI(trimmed) }.getOrNull()
     val scheme = uri?.scheme?.lowercase()
     if (uri == null || scheme !in setOf("socks", "socks5", "http") || uri.port > 65535 || uri.host == null && !trimmed.contains("[::1]")) {

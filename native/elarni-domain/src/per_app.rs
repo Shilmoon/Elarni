@@ -61,7 +61,7 @@ pub fn parse_per_app_proxy(text: &str) -> Result<ParsedPerAppProxy, ProxyProblem
     if trimmed.is_empty()
         || trimmed
             .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace())
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
     {
         return Err(ProxyProblem::Scheme);
     }

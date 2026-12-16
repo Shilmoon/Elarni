@@ -1601,7 +1601,8 @@ final class TunnelSettings {
   /// SOCKS5 or HTTP on this device without a login.
   static String? perAppProxyError(String text, TunnelSettings settings) {
     final trimmed = text.trim();
-    if (trimmed.isEmpty || RegExp(r'[\x00-\x20\x7f]').hasMatch(trimmed)) {
+    if (trimmed.isEmpty ||
+        RegExp(r'[\x00-\x20\x7f\\]').hasMatch(trimmed)) {
       return 'scheme';
     }
     final schemeEnd = trimmed.indexOf('://');
@@ -1610,18 +1611,35 @@ final class TunnelSettings {
     final tailIndex = rest.indexOf(RegExp(r'[/?#]'));
     final rawAuthority = tailIndex < 0 ? rest : rest.substring(0, tailIndex);
     final rawTail = tailIndex < 0 ? '' : rest.substring(tailIndex);
+    final hostPort = rawAuthority.contains('@')
+        ? rawAuthority.substring(rawAuthority.lastIndexOf('@') + 1)
+        : rawAuthority;
+    final portSep = hostPort.startsWith('[')
+        ? (hostPort.indexOf(']:') >= 0 ? hostPort.indexOf(']:') + 1 : -1)
+        : hostPort.indexOf(':');
+    if (portSep >= 0) {
+      final rawPort = hostPort.substring(portSep + 1);
+      if (rawPort.isNotEmpty && !RegExp(r'^[0-9]+$').hasMatch(rawPort)) {
+        return 'scheme';
+      }
+    }
     final uri = Uri.tryParse(trimmed);
-    if (uri == null ||
-        !{'socks', 'socks5', 'http'}.contains(uri.scheme) ||
-        uri.port > 65535) {
+    if (uri == null || !{'socks', 'socks5', 'http'}.contains(uri.scheme)) {
       return 'scheme';
     }
+    final int port;
+    try {
+      port = uri.port;
+    } on FormatException {
+      return 'scheme';
+    }
+    if (port < 0 || port > 65535) return 'scheme';
     if (uri.host != 'localhost' &&
         !(InternetAddress.tryParse(uri.host)?.isLoopback ?? false)) {
       return 'notLocal';
     }
     // HTTP defaults to port 80; SOCKS has no default.
-    if (uri.port == 0) return 'noPort';
+    if (port == 0) return 'noPort';
     if (uri.userInfo.isNotEmpty ||
         rawAuthority.contains('@') ||
         !{'', '/'}.contains(uri.path) ||
@@ -1630,8 +1648,8 @@ final class TunnelSettings {
         uri.hasFragment) {
       return 'extra';
     }
-    if (uri.port == settings.socksPort ||
-        settings.httpInboundEnabled && uri.port == settings.httpPort) {
+    if (port == settings.socksPort ||
+        settings.httpInboundEnabled && port == settings.httpPort) {
       return 'ownPort';
     }
     return null;
