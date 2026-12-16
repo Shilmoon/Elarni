@@ -899,7 +899,22 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
                     TextButton({ if (loadProfile(profile)) closeTools() }, enabled = !busy) { Text(tr(R.string.load_into_draft)) }
                     TextButton({ activity.pick("perApp") }, enabled = !busy, modifier = Modifier.testTag("per-app-load-file")) { Text(tr(R.string.load_from_file)) }
                 }
-                TextButton({ activity.save(Settings.perAppExport(mode, packages, JSONObject(targets.filterKeys { it in packages })), "elarni-android-apps.json") }, enabled = !busy) { Text(tr(R.string.export_draft_profile)) }
+                TextButton({
+                    when (val result = PerAppList.exportDraft(mode, packages, targets, activity.packageName)) {
+                        is PerAppList.DraftExport.Ready -> {
+                            error = null
+                            activity.save(result.json, "elarni-android-apps.json")
+                        }
+                        is PerAppList.DraftExport.Refused -> {
+                            error = when (val problem = result.problem) {
+                                is PerAppList.NotAPackage -> tr(R.string.not_an_android_package_name, problem.entry.let { if (it.length > 80) it.take(80) + "…" else it })
+                                PerAppList.OwnApp -> tr(R.string.elarni_itself_cannot_be_listed, activity.packageName)
+                                PerAppList.TooMany -> tr(R.string.up_to_256_apps_can_be_listed)
+                                null -> tr(if (result.code == "per_app_proxy_own_port") R.string.that_is_elarni_s_own_proxy else R.string.use_a_valid_android_per_app)
+                            }
+                        }
+                    }
+                }, enabled = !busy) { Text(tr(R.string.export_draft_profile)) }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         }
@@ -1093,16 +1108,6 @@ fun serverNames(servers: List<PerAppList.TargetServer>) =
     }
 }
 
-/** Russian national zones and the other domains these services use (v2fly domain-list-community); desktop and iPhone add the same list. */
-val RUSSIAN_SITES = listOf("domain:ru", "domain:xn--p1ai", "domain:su",
-    "domain:ozon.com", "domain:ozonusercontent.com", "domain:ozon.kz",
-    "domain:wbstatic.net", "domain:wbcontent.net", "domain:wb.kz", "domain:paywb.com",
-    "domain:yandex.net", "domain:yandex.com", "domain:yastatic.net", "domain:yastat.net", "domain:yandexcloud.net",
-    "domain:yandex.cloud", "domain:ya.cc", "domain:yadi.sk", "domain:naydex.net",
-    "domain:vk.com", "domain:vk.me", "domain:userapi.com", "domain:vkuser.net", "domain:vk-cdn.net", "domain:vkuseraudio.net",
-    "domain:vkuservideo.net", "domain:vkuserlive.net", "domain:vkcache.com", "domain:mycdn.me", "domain:mvk.com",
-    "domain:sberbank.com", "domain:tbank-online.com", "domain:tinkoff-group.com", "domain:tinkoffmobile.com",
-    "domain:vtb.com", "domain:vtb-direct.com", "domain:alfa.me", "domain:alfabank.st")
 /** The lines of [text], then each of [sites] it lacks, as the desktop adds a preset: the user's lines stay first. */
 fun withSites(text: String, sites: List<String>): String {
     val current = text.lines().map(String::trim).filter(String::isNotEmpty)
@@ -1114,8 +1119,19 @@ internal fun prettyJson(value: JSONObject): String =
 
 /** The routing profile's JSON, as on the desktop; Rules, DNS and Advanced are in [RoutingRulesEditor]. */
 @Composable fun RoutingJsonEditor(record: JSONObject?, busy: Boolean, activity: MainActivity, done: () -> Unit) {
-    val original = record?.mapObject("profile") ?: RoutingDraft.DEFAULTS
-    val id = record?.string("id") ?: ""
+    val existing = record?.mapObject("profile")
+    val original = if (existing != null) existing else {
+        val presetsState by rememberRoutingPresets()
+        val presets = (presetsState as? PresetsState.Ready)?.data ?: run {
+            PresetsFallback(presetsState)
+            return
+        }
+        presets.profileDefaults
+    }
+    RoutingJsonEditorContent(original, record?.string("id") ?: "", busy, activity, done)
+}
+
+@Composable private fun RoutingJsonEditorContent(original: JSONObject, id: String, busy: Boolean, activity: MainActivity, done: () -> Unit) {
     var raw by rememberDraft(activity, "routing-json-$id") { prettyJson(original) }
     val openedText = rememberDraft(activity, "routing-opened-text-$id") { raw }.value
     val dirty = raw != openedText

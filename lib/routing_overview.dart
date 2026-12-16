@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/cupertino.dart' show CupertinoIcons;
 import 'package:flutter/material.dart';
@@ -151,8 +152,8 @@ class RoutingOverview extends StatefulWidget {
   final VoidCallback onEditNetworkRoutes, onEditApps;
   final void Function(RoutingProfile profile, {int section}) onEditProfile;
 
-  /// New profile: an empty draft whose Save adds one more profile.
-  final VoidCallback? onNewProfile;
+  /// New profile: asks for its name and adds it; `edit` opens its rules next.
+  final void Function({bool edit})? onNewProfile;
 
   /// Opens Settings > DNS's Custom DNS, whose Save chooses it for every server.
   final VoidCallback? onCustomDns;
@@ -360,13 +361,79 @@ class _RoutingOverviewState extends State<RoutingOverview> {
     final listed = settings.xrayTunEnabled && app != null && _appTarget(app) != 'routing';
     if (text.isEmpty || word || listed) return _checkRequest.clear(notify: notify);
     final client = widget.explain, profile = _active?.json, files = _activeFiles;
-    final routes = effectiveRoutes(settings, desktopCore: desktopCore, linux: widget.linux);
-    final key = (client, client.cacheEpoch, profile, files, text, routes);
-    final cached = client.peekCheck(profile: profile, files: files, target: text, routes: routes);
-    if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
+    if (desktopCore && !settings.xrayTunEnabled) {
+      final key = (client, client.cacheEpoch, profile, files, text, null);
+      final cached = client.peekCheck(profile: profile, files: files, target: text);
+      if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
+      return _checkRequest.ask(
+        key,
+        () => client.routingCheck(profile: profile, files: files, target: text),
+        notify: notify,
+      );
+    }
+    final platform = desktopCore ? (widget.linux ? 'linux' : 'windows') : 'macos';
+    final included = settings.includedRoutes;
+    final excluded = settings.excludedRoutes;
+    final includeAll = settings.includeAllNetworks;
+    final blockWithoutVpn = settings.blockWithoutVPN;
+    final hideVpnIcon = settings.hideVPNIcon;
+    final routeKey = jsonEncode(
+      routePlanPayload(
+        platform: platform,
+        includedRoutes: included,
+        excludedRoutes: excluded,
+        includeAllNetworks: includeAll,
+        blockWithoutVpn: blockWithoutVpn,
+        hideVpnIcon: hideVpnIcon,
+      ),
+    );
+    final key = (client, client.cacheEpoch, profile, files, text, routeKey);
+    final cachedPlan = client.peekRoutePlan(
+      platform: platform,
+      includedRoutes: included,
+      excludedRoutes: excluded,
+      includeAllNetworks: includeAll,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+    );
+    if (cachedPlan != null) {
+      final routes = cachedPlan.ok ? cachedPlan.preview : null;
+      final cached = client.peekCheck(
+        profile: profile,
+        files: files,
+        target: text,
+        routes: routes,
+      );
+      if (cached != null) return _checkRequest.resolve(key, cached, notify: notify);
+      return _checkRequest.ask(
+        key,
+        () => client.routingCheck(
+          profile: profile,
+          files: files,
+          target: text,
+          routes: routes,
+        ),
+        notify: notify,
+      );
+    }
     _checkRequest.ask(
       key,
-      () => client.routingCheck(profile: profile, files: files, target: text, routes: routes),
+      () async {
+        final plan = await client.routePlan(
+          platform: platform,
+          includedRoutes: included,
+          excludedRoutes: excluded,
+          includeAllNetworks: includeAll,
+          blockWithoutVpn: blockWithoutVpn,
+          hideVpnIcon: hideVpnIcon,
+        );
+        return client.routingCheck(
+          profile: profile,
+          files: files,
+          target: text,
+          routes: plan.ok ? plan.preview : null,
+        );
+      },
       notify: notify,
     );
   }
@@ -465,12 +532,15 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               ? null
               : l10n.routingForSubscription(subscriptionName!),
           // A turned-off profile can still be edited before it is turned on;
-          // with none shown, the rules are a new profile's.
+          // with none shown, the rules are a new profile's, named first.
           onEdit: !enabled
               ? null
               : shown != null
               ? () => widget.onEditProfile(shown)
-              : widget.onNewProfile,
+              : switch (widget.onNewProfile) {
+                  final create? => () => create(edit: true),
+                  null => null,
+                },
           editKey: const Key('routing-edit-rules'),
           showEdit: shown != null || widget.onNewProfile != null,
           children: _rules(
@@ -1092,7 +1162,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       ),
       if (widget.onNewProfile case final create?) ...[
         const SizedBox(width: 12),
-        _newProfileButton(create),
+        _newProfileButton(() => create()),
       ],
     ],
   );
@@ -1125,7 +1195,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         IconButton(
           key: const Key('routing-new-profile'),
           tooltip: l10n.newRoutingProfile,
-          onPressed: enabled ? create : null,
+          onPressed: enabled ? () => create() : null,
           icon: const Icon(CupertinoIcons.add, size: 19),
         ),
     ];

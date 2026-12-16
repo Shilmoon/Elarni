@@ -26,10 +26,20 @@ COMMANDS = {
     'scripts': [python, 'scripts/check_report.py', '--', python, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', '*_test.py'],
     'lint': ['sh', 'scripts/check-tests', 'lint'],
     'race': ['sh', 'scripts/check-tests', 'race'],
+    'android': [python, 'scripts/check_report.py', '--', 'android/gradlew.bat' if os.name == 'nt' else 'android/gradlew',
+                '-p', 'android', ':app:testDebugUnitTest', '--no-daemon'],
 }
 QUIET = ('.md', '.txt', '.gitignore', '.gitattributes')
 PACKAGED_LINUX_DOCS = ('linux/README.md', 'linux/HEADLESS.md', 'docs/HEADLESS.md')
 PACKAGED_ROOT_NOTICES = ('LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES')
+# Shared JSON sources and parity corpora compiled into both Vendor/libXray (Go) and native/elarni-domain (Rust).
+SHARED_RUST_GO_FIXTURES = (
+    'Vendor/libXray/share/provider_policy_lists.json',
+    'Vendor/libXray/share/testdata/client_input_cases.json',
+    'Vendor/libXray/share/testdata/provider_policy_cases.json',
+    'Vendor/libXray/share/testdata/xdns_cases.json',
+    'Vendor/libXray/share/testdata/xdns_capacity_cases.json',
+)
 
 
 def is_quiet(path):
@@ -78,20 +88,42 @@ def select(paths):
         hits = set()
         if path.startswith(('Vendor/Xray-core/', 'Vendor/libXray/', 'Vendor/quic-go/', 'Vendor/sagernet-quic-go/', 'Vendor/wireguard-go/')) or path in ('go.work', 'go.work.sum'):
             hits |= {'go', 'windows', 'swift', 'ios'}
+            if path == 'Vendor/libXray/share/testdata/compose_server_cases.json':
+                hits.add('flutter')
+            if path in SHARED_RUST_GO_FIXTURES:
+                hits.add('rust')
         if path.startswith(('native/', 'Vendor/tun2proxy/', 'Vendor/shadowquic/')) or path in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'):
             hits |= {'rust', 'swift', 'ios'}
             # The Go outbound's tests carry traffic through the ShadowQUIC client built from these.
             if path.startswith(('native/elarni-shadowquic/', 'Vendor/shadowquic/')):
                 hits.add('go')
+            # Replayed by Go, Flutter, Apple, and Android JVM contract tests.
+            if path in (
+                'native/elarni-domain/tests/fixtures/probe_schedule.json',
+                'native/elarni-domain/tests/fixtures/update_and_url_checks.json',
+                'native/elarni-domain/tests/fixtures/route_plans.json',
+                'native/elarni-domain/tests/fixtures/subscription_fetch_options.json',
+                'native/elarni-domain/tests/fixtures/catalog_backup.json',
+            ):
+                hits |= {'go', 'flutter', 'android'}
+            if path.startswith('native/elarni-domain/tests/fixtures/') and path != 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
+                hits |= {'flutter', 'android'}
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
+            # scripts/version_folder_test.py compiles native/shared/version_folder.h against version_folder_cases.json.
+            if path.startswith('native/shared/') or path == 'native/elarni-domain/tests/fixtures/version_folder_cases.json':
+                hits.add('scripts')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
             hits |= {'flutter', 'windows'}
-        if path.startswith('test/'):
+        if path == 'test/fixtures/desktop_snapshot_contract.json':
+            hits |= {'flutter', 'windows', 'swift'}
+        elif path.startswith('test/'):
             # The desktop flow also picks the windows_*.png codes from its file dialog.
             desktop = path.startswith('test/windows_proxy') or path.startswith('test/windows_') and path.endswith('.png')
             if desktop:
                 hits |= {'flutter', 'windows'}
+            elif path == 'test/fixtures/server_list_and_traffic.json':
+                hits |= {'flutter', 'swift', 'ios'}
             elif path.endswith('.dart'):
                 hits.add('flutter')
         # The iPhone app links the macOS sources (ios/Elarni/*/Shared); the macOS suites compile nothing of ios/.
@@ -104,6 +136,18 @@ def select(paths):
             hits.add('ios')
             if path.endswith(('.xcstrings', '.strings')):
                 hits.add('flutter')
+        if path in (
+            'design/diagnostics_allowlists.json',
+            'lib/diagnostics_allowlists.g.dart',
+            'macos/Runner/DiagnosticsAllowlists.generated.swift',
+            'ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift',
+        ):
+            hits |= {'scripts', 'flutter', 'swift', 'ios'}
+        if path in (
+            'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt',
+            'android/app/src/test/java/com/elarni/UpdateCheckTest.kt',
+        ):
+            hits.add('android')
         if path == 'scripts/check-tests':
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':
@@ -154,8 +198,9 @@ def ci_jobs(paths, every):
 
 
 def everything():
-    # Every check CI runs on this OS; the static and race checks run only on Linux.
-    names = set(COMMANDS) - ({'windows'} if sys.platform == 'darwin' else {'swift', 'ios'})
+    # Every check CI runs on this OS; the static and race checks run only on Linux, and Android
+    # builds run in CI's linux job (only shared-fixture edits select the JVM check locally).
+    names = set(COMMANDS) - {'android'} - ({'windows'} if sys.platform == 'darwin' else {'swift', 'ios'})
     return sorted(names if sys.platform.startswith('linux') else names - {'lint', 'race'})
 
 

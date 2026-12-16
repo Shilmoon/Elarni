@@ -1,9 +1,12 @@
 import CryptoKit
+import Darwin
 import FlutterMacOS
 import Foundation
+import Network
 import NetworkExtension
 import Security
 import ServiceManagement
+import UserNotifications
 
 // Exercises the registered production handler, with no OS VPN preferences,
 // subscriptions, network observers or automation timers available to the fixture.
@@ -146,6 +149,156 @@ struct NativeControlChecks {
       }
     }
     print("PASS Custom DNS is kept as a draft and reaches the compiler only while chosen")
+    // Replay the shared settings_plan.json golden fixture against live Rust settingsPlan and AppTunnelSettings.
+    do {
+      let fixtureURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("native/elarni-domain/tests/fixtures/settings_plan.json")
+      let fixtureData = try Data(contentsOf: fixtureURL)
+      guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+            fixture["schemaVersion"] as? Int == 1,
+            let cases = fixture["cases"] as? [[String: Any]], cases.count >= 50 else {
+        throw Failure(message: "settings_plan.json missing or invalid")
+      }
+      for entry in cases {
+        guard let name = entry["name"] as? String,
+              let payload = entry["payload"] as? [String: Any],
+              let expected = entry["response"] as? [String: Any] else {
+          throw Failure(message: "malformed case in settings_plan.json")
+        }
+        let actual = try AppTunnelSettings.settingsPlan(payload)
+        let actualBytes = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+        let expectedBytes = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+        guard actualBytes == expectedBytes else {
+          throw Failure(message: "settingsPlan mismatch for \(name)")
+        }
+      }
+      // macOS equal-port rule depends on httpInboundEnabled; credentials stay local; default DNS derives useDNSFromJSON false.
+      let equalOff = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": false], base: .defaults)
+      guard equalOff.socksPort == 10_890, equalOff.httpPort == 10_890 else { throw Failure(message: "macOS equal ports off failed") }
+      do {
+        _ = try AppTunnelSettings(arguments: ["socksPort": 10_890, "httpPort": 10_890, "httpInboundEnabled": true], base: .defaults)
+        throw Failure(message: "macOS accepted equal ports with httpInboundEnabled true")
+      } catch RunnerTunnelError.invalidSettings {}
+      let defaultDNS = try AppTunnelSettings(arguments: ["profileDNSMode": "default"], base: .defaults)
+      guard !defaultDNS.useDNSFromJSON, defaultDNS.compilerRuntime["useDnsFromJson"] as? Bool == false else {
+        throw Failure(message: "macOS default DNS did not derive useDNSFromJSON false")
+      }
+      var withCreds = AppTunnelSettings.defaults
+      withCreds.inboundAuthEnabled = true; withCreds.allowLAN = true; withCreds.inboundCredentialRef = "inbound.1"
+      try withCreds.validate()
+      guard withCreds.connectionPlanMap["inboundCredentialRef"] as? String == "inbound.1" else {
+        throw Failure(message: "macOS lost local inboundCredentialRef in connectionPlanMap")
+      }
+      // Rust rejects credential and OS-only keys if any caller attempts to send them.
+      let credStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "validate", "platform": "macos", "settings": ["inboundCredentialRef": "inbound.1"], "hasCredentials": true,
+      ])
+      guard credStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject inboundCredentialRef in settings")
+      }
+      let osKeyStatus = try RoutingDomainDecoder.requestStatus("settingsPlan", payload: [
+        "op": "runtime", "platform": "macos", "settings": ["protectOnFailure": true],
+      ])
+      guard osKeyStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+        throw Failure(message: "settingsPlan did not reject OS-only key in settings")
+      }
+      // Outgoing portable payload stays portable-only while connectionPlanMap preserves macOS runtime fields.
+      var fullMac = AppTunnelSettings.resolvedDefaults()
+      fullMac.xrayTunEnabled = true; fullMac.protectOnFailure = true; fullMac.hideVPNIcon = true
+      let outgoing = fullMac.portableSettingsPayload()
+      for osKey in ["xrayTunEnabled", "protectOnFailure", "hideVPNIcon", "onDemandEnabled", "perAppTargets", "inboundCredentialRef"] {
+        guard outgoing[osKey] == nil else {
+          throw Failure(message: "macOS portableSettingsPayload leaked OS-only key \(osKey)")
+        }
+      }
+      let plan = fullMac.connectionPlanMap
+      guard plan["xrayTunEnabled"] as? Bool == true, plan["hideVPNIcon"] as? Bool == true,
+            plan["protectOnFailure"] == nil,
+            plan["onDemandEnabled"] == nil,
+            plan["disconnectOnSleep"] == nil else {
+        throw Failure(message: "macOS connectionPlanMap did not preserve local runtime fields cleanly")
+      }
+      // Regression: legacy saved record with useDNSFromJSON: false and no profileDNSMode must stay default/false
+      // through load, runtime projection, compilerRuntime, and subsequent unrelated updates.
+      do {
+        let legacySuite = "elarni.settings-legacy-dns.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        let legacyJSON = try JSONSerialization.data(withJSONObject: ["useDNSFromJSON": false])
+        legacyDefaults.set(legacyJSON, forKey: "ElarniTunnelSettingsV1")
+        let legacyStore = TunnelSettingsStore(defaults: legacyDefaults)
+        guard legacyStore.current.useDNSFromJSON == false,
+              legacyStore.current.profileDNSMode == "default",
+              legacyStore.current.connectionPlanMap["profileDNSMode"] as? String == "default",
+              legacyStore.current.connectionPlanMap["useDNSFromJSON"] as? Bool == false,
+              legacyStore.current.compilerRuntime["profileDnsMode"] as? String == "default" else {
+          throw Failure(message: "macOS legacy useDNSFromJSON:false regressed to profile DNS")
+        }
+        let edited = try AppTunnelSettings(arguments: ["socksPort": 10_895], base: legacyStore.current)
+        guard edited.socksPort == 10_895,
+              edited.useDNSFromJSON == false,
+              edited.profileDNSMode == "default",
+              edited.connectionPlanMap["profileDNSMode"] as? String == "default" else {
+          throw Failure(message: "macOS unrelated update reversed legacy DNS opt-out")
+        }
+      }
+      // Regression: near-60KiB saved macOS settings (128 per-app block targets with 226-227 byte paths + UUID ref)
+      // must load cleanly without exceeding maxSettingsPayloadBytes or falling back to defaults.
+      do {
+        let nearSuite = "elarni.settings-near-limit.\(UUID().uuidString)"
+        let nearDefaults = UserDefaults(suiteName: nearSuite)!
+        defer { nearDefaults.removePersistentDomain(forName: nearSuite) }
+        var near = AppTunnelSettings.resolvedDefaults()
+        near.xrayTunEnabled = true
+        near.perAppMode = "bypass"
+        near.inboundAuthEnabled = true
+        let credRef = "inbound." + UUID().uuidString.lowercased()
+        near.inboundCredentialRef = credRef
+        let processes = (0..<128).map { i -> String in
+          let prefix = String(format: "/Applications/NearLimitApp-%03d-", i)
+          let suffix = ".app"
+          let targetLen = (i < 104) ? 228 : 227
+          return prefix + String(repeating: "a", count: max(1, targetLen - prefix.count - suffix.count)) + suffix
+        }
+        near.perAppProcesses = processes
+        near.perAppTargets = Dictionary(uniqueKeysWithValues: processes.map { ($0, "block") })
+        var sizedCheck = near.connectionPlanMap
+        sizedCheck["perAppTargets"] = near.perAppTargets
+        let sizedBytes = (try JSONSerialization.data(withJSONObject: sizedCheck, options: [.sortedKeys])).count
+        guard sizedBytes > AppTunnelSettings.maxSettingsPayloadBytes - 50,
+              sizedBytes <= AppTunnelSettings.maxSettingsPayloadBytes else {
+          throw Failure(message: "near-limit fixture size \(sizedBytes) not within 50 bytes of \(AppTunnelSettings.maxSettingsPayloadBytes)")
+        }
+        try near.validate()
+        nearDefaults.set(try JSONEncoder().encode(near), forKey: "ElarniTunnelSettingsV1")
+        let nearStore = TunnelSettingsStore(defaults: nearDefaults)
+        guard nearStore.current.perAppMode == "bypass",
+              nearStore.current.perAppTargets.count == 128,
+              nearStore.current.inboundCredentialRef == credRef else {
+          throw Failure(message: "near-limit saved macOS settings fell back to defaults on load")
+        }
+      }
+      // Changing a Rust default propagates through TunnelSettingsStore initialization and omitted-field loads.
+      defer { AppTunnelSettings.domainPlan = nil }
+      AppTunnelSettings.domainPlan = { payload in
+        var reply = try RoutingDomainDecoder.request("settingsPlan", payload: payload)
+        if payload["op"] as? String == "defaults" {
+          reply["socksPort"] = 10_999
+          reply["idleTimeoutSeconds"] = 900
+        }
+        return reply
+      }
+      let suiteName = "elarni.settings-defaults.\(UUID().uuidString)"
+      let freshDefaults = UserDefaults(suiteName: suiteName)!
+      defer { freshDefaults.removePersistentDomain(forName: suiteName) }
+      let freshStore = TunnelSettingsStore(defaults: freshDefaults)
+      guard freshStore.current.socksPort == 10_999, freshStore.current.idleTimeoutSeconds == 900,
+            freshStore.current.onDemandEnabled == false else {
+        throw Failure(message: "macOS TunnelSettingsStore did not consume injected Rust defaults")
+      }
+    }
+    print("PASS macOS settings_plan.json golden fixture replay and AppTunnelSettings parity")
     // Regression: non-byte-aligned CIDR prefixes (e.g. 172.16.0.0/12, fc00::/7) previously trapped
     // in masked() because `0xff << (8 - remaining)` overflowed UInt8.
     let maskedRoutes = try AppTunnelSettings(arguments: [
@@ -213,6 +366,69 @@ struct NativeControlChecks {
       _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
       print("PASS macOS legacy covered routes load intact, refuse connect, and allow route recovery")
     }
+    // Upgrade regression: legacy IPv4-mapped IPv6 and leading-zero prefix routes never fall back to defaults.
+    do {
+      let suite = "elarni-legacy-syntax-\(UUID().uuidString)"
+      let legacyDefaults = UserDefaults(suiteName: suite)!
+      let legacyDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+      defer { legacyDefaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: legacyDir) }
+      var legacyMapped = AppTunnelSettings.defaults
+      legacyMapped.includeAllNetworks = true
+      legacyMapped.protectOnFailure = true
+      legacyMapped.inboundAuthEnabled = true
+      legacyMapped.inboundCredentialRef = "inbound.legacy"
+      legacyMapped.muxEnabled = true
+      legacyMapped.includedRoutes = ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/08"]
+      legacyDefaults.set(try JSONEncoder().encode(legacyMapped), forKey: "ElarniTunnelSettingsV1")
+      let (legacyStore, legacySelected, _) = try await twoSubscriptions(legacyDir)
+      let legacyManager = SwitchManager(plan: Data("{}".utf8)); legacyManager.fixtureSession.startable = true
+      let legacyMessenger = ControlMessenger()
+      let legacyController = TunnelMethodChannel(messenger: legacyMessenger, defaults: legacyDefaults,
+        observesSystem: false, makeSubscriptions: { legacyStore }, loadPreferences: { [legacyManager] })
+      defer { withExtendedLifetime(legacyController) {} }
+      let loaded = legacyController.settingsStore.current
+      guard loaded.includeAllNetworks, loaded.protectOnFailure, loaded.inboundAuthEnabled, loaded.muxEnabled,
+            loaded.includedRoutes == ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/8"] else {
+        throw Failure(message: "legacy mapped IPv6 / leading-zero routes discarded protection or failed to load: \(loaded)")
+      }
+      do { _ = try await legacyMessenger.call("connect"); throw Failure(message: "connect accepted legacy mapped IPv6 route") }
+      catch let failure as Failure where failure.message == "connect: invalid_settings" {}
+      do { _ = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["::ffff:c000:201/128"]]); throw Failure(message: "save accepted hex mapped IPv6 route") }
+      catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
+      do { _ = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["10.0.0.0/08"]]); throw Failure(message: "save accepted leading-zero prefix") }
+      catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
+      let fixed = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["10.0.0.0/8"]])
+      guard fixed["includeAllNetworks"] as? Bool == true, fixed["protectOnFailure"] as? Bool == true,
+            fixed["inboundAuthEnabled"] as? Bool == true, fixed["includedRoutes"] as? [String] == ["10.0.0.0/8"] else {
+        throw Failure(message: "fixing legacy mapped route lost protection settings")
+      }
+      _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
+
+      // Malformed multi-colon address is NOT treated as a legacy IPv4-mapped IPv6 route.
+      var bogusMapped = AppTunnelSettings.defaults
+      bogusMapped.includeAllNetworks = true
+      bogusMapped.includedRoutes = [":::::192.0.2.1/128"]
+      legacyDefaults.set(try JSONEncoder().encode(bogusMapped), forKey: "ElarniTunnelSettingsV1")
+      let bogusStore = TunnelSettingsStore(defaults: legacyDefaults)
+      guard bogusStore.current == AppTunnelSettings.resolvedDefaults() else {
+        throw Failure(message: "malformed :::::192.0.2.1/128 unexpectedly bypassed persisted-settings validation")
+      }
+
+      // Leading-zero prefix alone normalizes cleanly on persisted load without resetting protection.
+      var legacyZero = AppTunnelSettings.defaults
+      legacyZero.includeAllNetworks = true
+      legacyZero.protectOnFailure = true
+      legacyZero.includedRoutes = ["10.0.0.0/08"]
+      legacyDefaults.set(try JSONEncoder().encode(legacyZero), forKey: "ElarniTunnelSettingsV1")
+      let zeroStore = TunnelSettingsStore(defaults: legacyDefaults)
+      guard zeroStore.current.includeAllNetworks, zeroStore.current.protectOnFailure,
+            zeroStore.current.includedRoutes == ["10.0.0.0/8"] else {
+        throw Failure(message: "leading-zero persisted route did not normalize cleanly: \(zeroStore.current)")
+      }
+      try zeroStore.current.validate()
+      print("PASS macOS legacy mapped IPv6 and leading-zero persisted routes preserve protection settings")
+    }
+    try routePlanContractChecks()
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])
       throw Failure(message: "a routing link without a selected server was accepted")
@@ -226,6 +442,41 @@ struct NativeControlChecks {
     } catch RunnerTunnelError.notPrepared {}
     defaults.set(keptIntent, forKey: "ElarniConnectionIntentV1")
     print("PASS a Shortcuts Connect without a selected server fails instead of reporting success")
+
+    currentCheck = "classifyLinkActionFixture"
+    do {
+      let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/link_actions.json")
+      let cases = (try JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any])?["cases"] as? [[String: Any]] ?? []
+      guard cases.count >= 40 else { throw Failure(message: "missing link_actions.json golden cases") }
+      var seenActions = Set<String>(), nonCommands = 0
+      for item in cases {
+        let name = item["name"] as? String ?? "unnamed"
+        guard item["operation"] as? String == "classifyLinkAction",
+              let link = (item["payload"] as? [String: Any])?["link"] as? String,
+              let response = item["response"] as? [String: Any], let kind = response["kind"] as? String else {
+          throw Failure(message: "malformed link_actions.json case \(name)")
+        }
+        let expected: String? = kind == "action" ? response["action"] as? String : nil
+        if let expected { seenActions.insert(expected) } else { nonCommands += 1 }
+        guard RoutingDomainDecoder.classifyLinkAction(link) == expected else {
+          throw Failure(message: "classifyLinkAction mismatch for \(name)")
+        }
+      }
+      guard seenActions == ["connect", "disconnect", "toggle", "status"], nonCommands >= 15 else {
+        throw Failure(message: "incomplete link_actions.json coverage")
+      }
+      for bad: [String: Any] in [
+        [:], ["schemaVersion": 2, "kind": "action", "action": "connect"], ["schemaVersion": true, "kind": "action", "action": "connect"],
+        ["schemaVersion": 1.0, "kind": "action", "action": "connect"], ["schemaVersion": "1", "kind": "action", "action": "connect"],
+        ["schemaVersion": 1, "kind": "other", "action": NSNull()], ["schemaVersion": 1, "kind": "action", "action": NSNull()],
+        ["schemaVersion": 1, "kind": "action", "action": "open"], ["schemaVersion": 1, "kind": "action", "action": "unknown"],
+        ["schemaVersion": 1, "kind": "nonCommand", "action": "connect"],
+      ] where RoutingDomainDecoder.decodeLinkAction(bad) != nil {
+        throw Failure(message: "decodeLinkAction accepted malformed reply \(bad)")
+      }
+      print("PASS macOS classifyLinkAction matches shared link_actions.json fixture and rejects malformed replies")
+    }
 
     currentCheck = "startStopCancellation"
     let startingMessenger = ControlMessenger()
@@ -400,11 +651,14 @@ struct NativeControlChecks {
     await record("crossSubscriptionRecoveryCheck") { try await crossSubscriptionRecoveryCheck(defaults: defaults) }
     await record("coreFailoverCheck") { try await coreFailoverCheck(defaults: defaults) }
     await record("coreFailoverOrderCheck") { try await coreFailoverOrderCheck(defaults: defaults) }
+    await record("providerReserveRefreshCheck") { try await providerReserveRefreshCheck(defaults: defaults) }
+    await record("providerReserveDefaultsCheck") { try await providerReserveRefreshCheck(defaults: defaults, strict: false) }
     await record("coreFailoverUnderRulesCheck") { try await coreFailoverUnderRulesCheck(defaults: defaults) }
     await record("perAppTargetCheck") { try await perAppTargetCheck(defaults: defaults) }
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
     await record("perAppTargetRestoreFallbackCheck") { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
     await record("perAppTargetRestoreHiddenCheck") { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
+    await record("catalogBackupContractCheck") { try await catalogBackupContractCheck(defaults: defaults) }
     await record("perAppTargetRefreshCheck") { try await perAppTargetRefreshCheck(defaults: defaults) }
     await record("missingTargetSettingsCheck") { try await missingTargetSettingsCheck(defaults: defaults) }
     await record("replacedTargetSettingsCheck") { try await replacedTargetSettingsCheck(defaults: defaults) }
@@ -416,6 +670,7 @@ struct NativeControlChecks {
     await record("protectionLevelStandardGuardsCheck") { try await protectionLevelStandardGuardsCheck(defaults: defaults) }
     await record("protectionLevelAutomaticReconnectCheck") { try await protectionLevelAutomaticReconnectCheck(defaults: defaults) }
     await record("protectionLevelRecoveryMatrixCheck") { try await protectionLevelRecoveryMatrixCheck(defaults: defaults) }
+    await record("protectionAndWifiContractCheck") { try await protectionAndWifiContractCheck(defaults: defaults) }
     await record("perAppTargetStoreErrorCheck") { try await perAppTargetStoreErrorCheck(defaults: defaults) }
     await record("perAppTargetSelectionRefreshCheck") { try await perAppTargetSelectionRefreshCheck(defaults: defaults) }
     await record("probePolicyRefreshHandoverCheck") { try await probePolicyRefreshHandoverCheck(defaults: defaults) }
@@ -441,6 +696,14 @@ struct NativeControlChecks {
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
+    await record("darwinNetworkProbeCheck") { try await darwinNetworkProbeCheck() }
+    await record("probeScheduleContractCheck") { try await probeScheduleContractCheck(defaults: defaults) }
+    await record("routingDeepLinkInboxCheck") { try routingDeepLinkInboxCheck() }
+    await record("diagnosticLogSyntheticParityCheck") { try diagnosticLogSyntheticParityCheck() }
+    await record("updateAndURLChecksFixtureCheck") { try await updateAndURLChecksFixtureCheck(defaults: defaults) }
+    await record("desktopTrayAndExpiryContractCheck") { try await desktopTrayAndExpiryContractCheck() }
+    await record("perAppRoutingFixtureCheck") { try await perAppRoutingFixtureCheck() }
+    await record("catalogMutationContractCheck") { try await catalogMutationContractCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -448,20 +711,387 @@ struct NativeControlChecks {
     // VPN manager. Loopback exposes address-family selection without a tunnel.
     for (host, preference) in [("::1", "automatic"), ("::1", "ipv6"),
                                ("127.0.0.1", "automatic"), ("127.0.0.1", "ipv4")] {
-      let delay = try TunnelMethodChannel.checkICMPProbe(host: host, timeout: 1, preferredIP: preference)
+      let delay = try await TunnelMethodChannel.checkICMPProbe(host: host, timeout: 1, preferredIP: preference)
       guard delay >= 1 && delay < 2000 else { throw Failure(message: "loopback ICMP timing") }
     }
     do {
-      _ = try TunnelMethodChannel.checkICMPProbe(host: "::1", timeout: 1, preferredIP: "ipv4")
+      _ = try await TunnelMethodChannel.checkICMPProbe(host: "::1", timeout: 1, preferredIP: "ipv4")
       throw Failure(message: "IPv4 preference accepted IPv6")
     } catch RunnerTunnelError.pingFailure {}
-    guard try TunnelMethodChannel.checkICMPFallback() >= 1 else {
+    guard try await TunnelMethodChannel.checkICMPFallback() >= 1 else {
       throw Failure(message: "ICMP did not try the next address after socket failure")
     }
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("43 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("51 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+  }
+
+  private final class StallingProbeFramer: NWProtocolFramerImplementation {
+    static let definition = NWProtocolFramer.Definition(implementation: StallingProbeFramer.self)
+    static var label: String { "ElarniStallingProbeFramer" }
+    required init(framer: NWProtocolFramer.Instance) {}
+    func start(framer: NWProtocolFramer.Instance) -> NWProtocolFramer.StartResult { .willMarkReady }
+    func handleInput(framer: NWProtocolFramer.Instance) -> Int { 0 }
+    func handleOutput(framer: NWProtocolFramer.Instance, message: NWProtocolFramer.Message, messageLength: Int, isComplete: Bool) {}
+    func wakeup(framer: NWProtocolFramer.Instance) {}
+    func stop(framer: NWProtocolFramer.Instance) -> Bool { true }
+    func cleanup(framer: NWProtocolFramer.Instance) {}
+  }
+
+  static func darwinNetworkProbeCheck() async throws {
+    let port = try DarwinNetworkProbe.freePort()
+    guard (1...65_535).contains(port) else { throw Failure(message: "freePort out of range: \(port)") }
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    guard listener >= 0 else { throw Failure(message: "socket creation failed") }
+    defer { Darwin.close(listener) }
+    var one: Int32 = 1; _ = setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_addr.s_addr = inet_addr("127.0.0.1"); addr.sin_port = UInt16(port).bigEndian
+    let bound = withUnsafePointer(to: &addr) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+    }
+    guard bound, listen(listener, 8) == 0 else { throw Failure(message: "freePort \(port) was not bindable") }
+
+    guard DarwinNetworkProbe.checksum([0x00, 0x01, 0xf2, 0x03, 0xf4]) == 0x19fa,
+          DarwinNetworkProbe.checksum([]) == 0xffff else { throw Failure(message: "ICMP checksum mismatch") }
+    for payload in [[UInt8]([1, 2, 3, 4]), [UInt8]([1, 2, 3, 4, 5])] {
+      var pkt: [UInt8] = [8, 0, 0, 0, 0x12, 0x34, 0, 7] + payload
+      let sum = DarwinNetworkProbe.checksum(pkt); pkt[2] = UInt8(sum >> 8); pkt[3] = UInt8(sum & 0xff)
+      guard DarwinNetworkProbe.checksum(pkt) == 0 else { throw Failure(message: "RFC 1071 verify failed") }
+    }
+
+    func ipv4Reply(ihl: UInt8 = 5, version: UInt8 = 4, proto: UInt8 = UInt8(IPPROTO_ICMP), type: UInt8 = 0, code: UInt8 = 0,
+                   id: UInt16 = 0x1234, seq: UInt16 = 7, payload: [UInt8] = [1, 2, 3], badSum: Bool = false, trailing: [UInt8] = []) -> [UInt8] {
+      var ip = [UInt8](repeating: 0, count: Int(ihl) * 4); ip[0] = (version << 4) | (ihl & 0x0f); ip[9] = proto
+      var icmp: [UInt8] = [type, code, 0, 0, UInt8(id >> 8), UInt8(id & 0xff), UInt8(seq >> 8), UInt8(seq & 0xff)] + payload + trailing
+      let sum = DarwinNetworkProbe.checksum(icmp); icmp[2] = UInt8(sum >> 8); icmp[3] = UInt8(sum & 0xff)
+      if badSum { icmp[2] ^= 0xff }
+      return ip + icmp
+    }
+    let nonce: [UInt8] = [1, 2, 3]
+    guard DarwinNetworkProbe.matches(ipv4Reply(), family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce),
+          DarwinNetworkProbe.matches(ipv4Reply(ihl: 6), family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce),
+          DarwinNetworkProbe.matches([129, 0, 0, 0, 0x12, 0x34, 0, 7] + nonce, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: nonce) else {
+      throw Failure(message: "valid IPv4/IPv6 echo reply was rejected")
+    }
+    let badIPv4: [[UInt8]] = [
+      ipv4Reply(type: 8), ipv4Reply(code: 1), ipv4Reply(id: 0x1235), ipv4Reply(seq: 8), ipv4Reply(payload: [1, 2, 4]),
+      ipv4Reply(badSum: true), ipv4Reply(trailing: [0]), ipv4Reply(version: 6), ipv4Reply(proto: UInt8(IPPROTO_UDP)),
+      [0x45, 0], Array(ipv4Reply().dropLast()), [0x44] + [UInt8](repeating: 0, count: 31), [0x4f] + [UInt8](repeating: 0, count: 24),
+    ]
+    for (i, p) in badIPv4.enumerated() where DarwinNetworkProbe.matches(p, family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce) {
+      throw Failure(message: "invalid IPv4 reply #\(i) was accepted")
+    }
+    let badIPv6: [[UInt8]] = [
+      [128, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3], [129, 1, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3],
+      [129, 0, 0, 0, 0x12, 0x35, 0, 7, 1, 2, 3], [129, 0, 0, 0, 0x12, 0x34, 0, 8, 1, 2, 3],
+      [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 4], [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2, 3, 0], [129, 0, 0, 0, 0x12, 0x34, 0, 7, 1, 2],
+    ]
+    for (i, p) in badIPv6.enumerated() where DarwinNetworkProbe.matches(p, family: AF_INET6, identifier: 0x1234, sequence: 7, payload: nonce) {
+      throw Failure(message: "invalid IPv6 reply #\(i) was accepted")
+    }
+    guard !DarwinNetworkProbe.matches(ipv4Reply(), family: AF_UNSPEC, identifier: 0x1234, sequence: 7, payload: nonce) else {
+      throw Failure(message: "unknown family was accepted")
+    }
+
+    let tcpMs = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other])
+    let tcpFloored = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(port), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [], minimumMilliseconds: 1)
+    guard tcpMs >= 0, tcpMs < 2000, tcpFloored >= 1 else { throw Failure(message: "loopback TCP timing: \(tcpMs), \(tcpFloored)") }
+    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: 0, timeout: 1, preference: "ipv4"); throw Failure(message: "port 0 accepted") }
+    catch DarwinNetworkProbe.Failure.invalidPort {}
+    let closedPort = try DarwinNetworkProbe.freePort()
+    do { _ = try await DarwinNetworkProbe.tcp(host: "127.0.0.1", port: UInt16(closedPort), timeout: 2, preference: "ipv4", prohibitedInterfaceTypes: [.other]); throw Failure(message: "closed port succeeded") }
+    catch DarwinNetworkProbe.Failure.unavailable {}
+    func stalledConn() -> NWConnection {
+      let params = NWParameters.tcp
+      params.defaultProtocolStack.applicationProtocols.insert(NWProtocolFramer.Options(definition: StallingProbeFramer.definition), at: 0)
+      return NWConnection(host: .init("127.0.0.1"), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
+    }
+    do { _ = try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .milliseconds(120)); throw Failure(message: "stalled TCP did not time out") }
+    catch DarwinNetworkProbe.Failure.timedOut {}
+    let cancelTCP = Task { try await DarwinNetworkProbe.runTCP(connection: stalledConn(), timeout: .seconds(10)) }
+    try await Task.sleep(for: .milliseconds(50)); cancelTCP.cancel()
+    do { _ = try await cancelTCP.value; throw Failure(message: "cancelled TCP did not throw CancellationError") }
+    catch is CancellationError {}
+    var icmpPair: [Int32] = [-1, -1]
+    guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &icmpPair) == 0 else { throw Failure(message: "socketpair failed") }
+    defer { Darwin.close(icmpPair[0]); Darwin.close(icmpPair[1]) }
+    let bogus = ipv4Reply(id: 0x9999)
+    _ = bogus.withUnsafeBytes { Darwin.send(icmpPair[1], $0.baseAddress, $0.count, 0) }
+    let timeoutStart = ProcessInfo.processInfo.systemUptime
+    do {
+      _ = try await DarwinNetworkProbe.waitICMP(socket: icmpPair[0], family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce, timeout: 0.12)
+      throw Failure(message: "pending ICMP did not time out")
+    } catch DarwinNetworkProbe.Failure.timedOut {
+      guard ProcessInfo.processInfo.systemUptime - timeoutStart < 1.5 else { throw Failure(message: "ICMP timeout took too long") }
+    }
+    let (waitingStream, waitingContinuation) = AsyncStream<Void>.makeStream()
+    let cancelStart = ProcessInfo.processInfo.systemUptime
+    let cancelICMP = Task {
+      try await DarwinNetworkProbe.waitICMP(socket: icmpPair[0], family: AF_INET, identifier: 0x1234, sequence: 7, payload: nonce, timeout: 10.0) {
+        waitingContinuation.yield()
+        waitingContinuation.finish()
+      }
+    }
+    for await _ in waitingStream { break }
+    cancelICMP.cancel()
+    do { _ = try await cancelICMP.value; throw Failure(message: "cancelled ICMP did not throw CancellationError") }
+    catch is CancellationError {
+      guard ProcessInfo.processInfo.systemUptime - cancelStart < 1.5 else { throw Failure(message: "ICMP cancellation was not prompt") }
+    }
+    print("PASS DarwinNetworkProbe freePort, checksum, echo matching, TCP/ICMP timeout/refusal/cancellation")
+  }
+
+  static func probeScheduleContractCheck(defaults: UserDefaults) async throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/probe_schedule.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    guard let fixtureURL else { throw Failure(message: "probe_schedule.json fixture not found") }
+    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
+    guard root["schemaVersion"] as? Int == 1 else { throw Failure(message: "unexpected probe_schedule.json schemaVersion") }
+    var spacingChecked = 0, lanesChecked = 0, budgetChecked = 0, deadlineChecked = 0
+    var deadlineEntries: [[String: Any]] = []
+    for testCase in root["scheduleCases"] as? [[String: Any]] ?? [] {
+      let name = testCase["name"] as? String ?? "unnamed"
+      switch testCase["kind"] as? String {
+      case "spacing":
+        spacingChecked += 1; let starts = ProbeStartSpacing()
+        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
+          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0
+          let keys = Set(step["keys"] as? [String] ?? [])
+          if step["op"] as? String == "check" {
+            let expected = (step["expectDelayMs"] as? NSNumber)?.intValue ?? -1
+            let earliest = starts.earliestStart(keys)
+            let actual = earliest.isFinite ? max(0, Int(((earliest - now) * 1000.0).rounded())) : 0
+            guard actual == expected else { throw Failure(message: "\(name) step \(idx): delay=\(actual), want \(expected)") }
+          } else { starts.started(keys, at: now) }
+        }
+      case "lanes":
+        lanesChecked += 1; let starts = ProbeStartSpacing()
+        let items = (testCase["items"] as? [[String: Any]] ?? []).map { (id: $0["id"] as? String ?? "", keys: Set($0["keys"] as? [String] ?? [])) }
+        var lanes = ProbeLanes(items, starts: starts) { $0.keys }
+        for (idx, step) in (testCase["steps"] as? [[String: Any]] ?? []).enumerated() {
+          let now = Double((step["nowMs"] as? NSNumber)?.intValue ?? 0) / 1000.0
+          switch step["op"] as? String {
+          case "externalStart": starts.started(Set(step["keys"] as? [String] ?? []), at: now)
+          case "next":
+            let want = step["expectId"] as? String; let got = lanes.next(at: now)?.item.id
+            guard got == want else { throw Failure(message: "\(name) step \(idx): next=\(got ?? "nil"), want \(want ?? "nil")") }
+          case "nextDelay":
+            let want = (step["expectDelayMs"] as? NSNumber)?.intValue
+            let got = lanes.nextStart().map { $0.isFinite ? max(0, Int((($0 - now) * 1000.0).rounded())) : 0 }
+            guard got == want else { throw Failure(message: "\(name) step \(idx): nextDelay=\(String(describing: got)), want \(String(describing: want))") }
+          case "finish": lanes.finish(Set(step["keys"] as? [String] ?? []))
+          default: throw Failure(message: "unexpected lanes op in \(name)")
+          }
+        }
+      case "budget":
+        for entry in testCase["cases"] as? [[String: Any]] ?? [] {
+          budgetChecked += 1
+          let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0, s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+          let want = Double((entry["expectSeconds"] as? NSNumber)?.intValue ?? 0)
+          guard AutomationPolicy.probeSeconds(timeout: t, samples: s) == want else { throw Failure(message: "probeSeconds(\(t),\(s))") }
+        }
+      case "deadline":
+        for entry in testCase["cases"] as? [[String: Any]] ?? [] {
+          deadlineChecked += 1
+          deadlineEntries.append(entry)
+          let now = (entry["nowSec"] as? NSNumber)?.doubleValue ?? 0, dl = (entry["deadlineSec"] as? NSNumber)?.doubleValue
+          let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0, s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+          // Shared AutomationPolicy helper (used directly by iOS) applies strict admission (`<`).
+          guard AutomationPolicy.probeFits(now: now, deadline: dl, timeout: t, samples: s) == (entry["fitsStrict"] as? Bool ?? false) else {
+            throw Failure(message: "probeFits strict mismatch for \(entry)")
+          }
+        }
+      default: break
+      }
+    }
+    guard spacingChecked > 0, lanesChecked > 0, budgetChecked > 0, deadlineChecked > 0 else { throw Failure(message: "incomplete scheduleCases") }
+
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1") }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-probe-limits-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Node%20One\nsocks://127.0.0.1:1081#Node%20Two")
+    _ = try await store.refresh(id: subID)
+    let nodes = ((store.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]]) ?? []
+    guard nodes.count >= 2, let firstID = nodes[0]["id"] as? String, let secondID = nodes[1]["id"] as? String else {
+      throw Failure(message: "missing fixture nodes")
+    }
+    try store.commitSelection(nodeID: firstID)
+    defaults.set(try JSONSerialization.data(withJSONObject: ["includeAllNetworks": true]), forKey: "ElarniTunnelSettingsV1")
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    manager.fixtureSession.fixtureStatus = .connected; manager.isOnDemandEnabled = true; manager.onDemandRules = [NEOnDemandRuleConnect()]
+    (manager.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks = true
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [manager] })
+    controller.automationSleep = { _ in }
+    defer { withExtendedLifetime(controller) {} }
+    // Replay macOS inclusive deadline admission (`<=`) through production `spaceProbe` with a fake clock.
+    var macDeadlineChecked = 0
+    for (idx, entry) in deadlineEntries.enumerated() {
+      macDeadlineChecked += 1
+      let clock = (entry["nowSec"] as? NSNumber)?.doubleValue ?? 0
+      let dl = (entry["deadlineSec"] as? NSNumber)?.doubleValue
+      let t = (entry["timeout"] as? NSNumber)?.intValue ?? 0
+      let s = (entry["samples"] as? NSNumber)?.intValue ?? 0
+      let wantFits = entry["fitsInclusive"] as? Bool ?? false
+      let budget = AutomationPolicy.probeSeconds(timeout: t, samples: s)
+      controller.automationNow = { clock }
+      var admitted = false
+      do {
+        try await controller.spaceProbe(firstID, keys: ["deadline-contract-\(idx)"], deadline: dl, budget: budget)
+        admitted = true
+      } catch AutomationFailure.deadline {
+        admitted = false
+      }
+      guard admitted == wantFits else {
+        throw Failure(message: "macOS spaceProbe inclusive deadline mismatch for \(entry): admitted=\(admitted), want \(wantFits)")
+      }
+    }
+    guard macDeadlineChecked == deadlineChecked else { throw Failure(message: "incomplete macOS spaceProbe deadline replay") }
+    let requestCases = (root["requestLimitCases"] as? [[String: Any]] ?? []).filter { $0["caller"] as? String == "macos" }
+    guard !requestCases.isEmpty else { throw Failure(message: "no macos requestLimitCases") }
+    for testCase in requestCases {
+      let name = testCase["name"] as? String ?? "unnamed", accepted = testCase["accepted"] as? Bool ?? false
+      var args: [String: Any] = ["nodeId": secondID]
+      for (k, v) in testCase["request"] as? [String: Any] ?? [:] {
+        if k == "expectedBodyRepeat", let n = (v as? NSNumber)?.intValue { args["expectedBody"] = String(repeating: "a", count: n) }
+        else { args[k] = v }
+      }
+      do {
+        _ = try await messenger.call("pingNode", arguments: args)
+        throw Failure(message: "\(name): unexpectedly succeeded")
+      } catch let failure as Failure {
+        let want = accepted ? "pingNode: disconnect_to_test" : "pingNode: \(testCase["error"] as? String ?? "operation_failed")"
+        guard failure.message == want else { throw Failure(message: "\(name): got '\(failure.message)', want '\(want)'") }
+      }
+    }
+    print("PASS probe_schedule.json contract (\(spacingChecked) spacing, \(lanesChecked) lanes, \(budgetChecked) budget, \(deadlineChecked) deadline, \(requestCases.count) macOS limits)")
+  }
+
+  /// Replays every golden case of `native/elarni-domain/tests/fixtures/catalog_mutations.json` through live Rust
+  /// `catalogMutation`, checks strict `schemaVersion == 1` validation, and verifies cancelled refreshes never
+  /// replace a newer catalog or discard the last usable server.
+  static func catalogMutationContractCheck() async throws {
+    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    while dir.path != "/" {
+      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_mutations.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      dir.deleteLastPathComponent()
+    }
+    guard let fixtureURL,
+          let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any],
+          let cases = fixture["cases"] as? [[String: Any]],
+          cases.count >= 40 else {
+      throw Failure(message: "could not load catalog_mutations.json golden fixture")
+    }
+    try SubscriptionStore.validateCatalogMutationSchemaVersion(fixture)
+    var seenOps = Set<String>()
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any],
+            let op = payload["op"] as? String else {
+        throw Failure(message: "malformed fixture case in catalog_mutations.json")
+      }
+      seenOps.insert(op)
+      let actual = try SubscriptionStore.catalogMutation(payload)
+      let actualBytes = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+      let expectedBytes = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+      guard actualBytes == expectedBytes else {
+        throw Failure(message: "catalogMutation golden mismatch for \(name): got \(String(decoding: actualBytes, as: UTF8.self)) expected \(String(decoding: expectedBytes, as: UTF8.self))")
+      }
+    }
+    guard seenOps == Set(["refreshPlan", "deleteNodes", "showNode", "reconcileCatalog"]) else {
+      throw Failure(message: "golden fixture missing ops: \(seenOps)")
+    }
+
+    // Strict schemaVersion == 1 rejection (missing, null, wrong ints, strings, booleans, floats).
+    let invalidVersions: [Any?] = [nil, NSNull(), 0, 2, "1", true, false, 1.0, 1.5]
+    for bad in invalidVersions {
+      var reply: [String: Any] = ["action": "discardCancelled", "apply": false]
+      if let bad { reply["schemaVersion"] = bad }
+      var rejected = false
+      do { try SubscriptionStore.validateCatalogMutationSchemaVersion(reply) }
+      catch SubscriptionError.invalidFeed { rejected = true }
+      guard rejected else {
+        throw Failure(message: "validateCatalogMutationSchemaVersion accepted invalid version: \(String(describing: bad))")
+      }
+    }
+
+    // Cancelled refresh protection: a cancelled in-flight refresh never overwrites a newer catalog
+    // or discards the last usable server, and leaves status ready.
+    let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-catalog-mutation-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: workDir) }
+    let store = try makeFixtureStore(in: workDir)
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Last%20Usable")
+    _ = try await store.refresh(id: subID, explicitImport: true)
+    guard let usableID = store.selectedNodeID() else {
+      throw Failure(message: "explicit local import did not select last usable server")
+    }
+    // Reject deleting the selected / last node via Rust catalogMutation.
+    var refusedSelected = false
+    do { _ = try store.deleteNode(id: usableID) } catch SubscriptionError.invalidState { refusedSelected = true }
+    var refusedMissing = false
+    do { _ = try store.deleteNode(id: "missing-node") } catch SubscriptionError.notFound { refusedMissing = true }
+    guard refusedSelected && refusedMissing else {
+      throw Failure(message: "deleteNode did not preserve Apple error codes")
+    }
+    // Mutating the catalog while a refresh candidate awaits publication must discard the stale candidate
+    // via Rust `refreshPlan(outcome: "staleRevision")` even without calling `cancelRefreshes()`.
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.renameNode(id: usableID, name: "Newer Name")
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    var staleRejected = false
+    do { _ = try await store.refresh(id: subID) } catch is CancellationError { staleRejected = true }
+    guard staleRejected else {
+      throw Failure(message: "stale refresh without cancelRefreshes() did not throw CancellationError")
+    }
+    var subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    var nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    guard store.selectedNodeID() == usableID,
+          subs.first?["status"] as? String == "ready",
+          nodes.count == 1,
+          nodes.first?["id"] as? String == usableID,
+          nodes.first?["name"] as? String == "Newer Name" else {
+      throw Failure(message: "stale refresh altered newer catalog or discarded last usable server: \(subs)")
+    }
+    // Explicit cancellation while in flight also throws CancellationError and preserves the newer catalog.
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      store.cancelRefreshes()
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    var cancelled = false
+    do { _ = try await store.refresh(id: subID) } catch is CancellationError { cancelled = true }
+    guard cancelled else {
+      throw Failure(message: "cancelled refresh did not throw CancellationError")
+    }
+    subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    guard store.selectedNodeID() == usableID,
+          subs.first?["status"] as? String == "ready",
+          nodes.count == 1,
+          nodes.first?["id"] as? String == usableID,
+          nodes.first?["name"] as? String == "Newer Name" else {
+      throw Failure(message: "cancelled refresh altered newer catalog or discarded last usable server: \(subs)")
+    }
+    print("PASS catalogMutation golden fixture (\(cases.count) cases), strict schemaVersion == 1, and stale/cancelled refresh protection")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the
@@ -555,6 +1185,189 @@ struct NativeControlChecks {
     print("PASS the hidden start is stored only after macOS took the change, and cleared with the login item")
   }
 
+  static func routingDeepLinkInboxCheck() throws {
+    _ = RoutingDeepLinkInbox.takeAll()
+    defer { _ = RoutingDeepLinkInbox.takeAll() }
+    var notifications = 0
+    let observer = NotificationCenter.default.addObserver(
+      forName: RoutingDeepLinkInbox.notification, object: nil, queue: nil
+    ) { _ in notifications += 1 }
+    defer { NotificationCenter.default.removeObserver(observer) }
+
+    let maxBytes = 4 * 1024 * 1024, prefix = "vless://a#", bodyBytes = maxBytes - prefix.utf8.count
+    let atLimit = prefix + String(repeating: "中", count: bodyBytes / 3) + String(repeating: "a", count: bodyBytes % 3)
+    let overLimit = atLimit + "a"
+    guard atLimit.utf8.count == maxBytes, atLimit.utf16.count < maxBytes,
+          overLimit.utf8.count == maxBytes + 1, overLimit.utf16.count < maxBytes else {
+      throw Failure(message: "unexpected UTF-8 fixture sizes")
+    }
+    RoutingDeepLinkInbox.push(overLimit)
+    guard notifications == 0, RoutingDeepLinkInbox.takeAll().isEmpty else {
+      throw Failure(message: "RoutingDeepLinkInbox accepted link exceeding 4 MiB UTF-8")
+    }
+    RoutingDeepLinkInbox.push(atLimit)
+    guard notifications == 1, RoutingDeepLinkInbox.takeAll() == [atLimit], RoutingDeepLinkInbox.takeAll().isEmpty else {
+      throw Failure(message: "RoutingDeepLinkInbox rejected 4 MiB UTF-8 link or did not drain")
+    }
+    notifications = 0
+    let expected = (0..<16).map { "vless://127.0.0.1:443#\($0)" }
+    for index in 0..<18 { RoutingDeepLinkInbox.push("vless://127.0.0.1:443#\(index)") }
+    guard notifications == 16, RoutingDeepLinkInbox.takeAll() == expected else {
+      throw Failure(message: "RoutingDeepLinkInbox did not enforce 16-link queue cap (notifications=\(notifications))")
+    }
+    RoutingDeepLinkInbox.push("elarni://connect")
+    guard notifications == 17, RoutingDeepLinkInbox.takeAll() == ["elarni://connect"] else {
+      throw Failure(message: "RoutingDeepLinkInbox did not accept links after draining")
+    }
+    print("PASS RoutingDeepLinkInbox enforces 4 MiB UTF-8 byte and 16-link queue bounds")
+  }
+
+  // Replays the shared perAppRouting golden fixture against live libelarni_domain.a and verifies
+  // AppTunnelSettings validation, schemaVersion == 1 checks, target deletion and remapping.
+  static func perAppRoutingFixtureCheck() async throws {
+    let fixtureURL = URL(fileURLWithPath: "native/elarni-domain/tests/fixtures/per_app_routing.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let root = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let cases = root["cases"] as? [[String: Any]], !cases.isEmpty else {
+      throw Failure(message: "per_app_routing.json missing cases")
+    }
+    func canonical(_ value: [String: Any]) throws -> String {
+      let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+      return String(decoding: data, as: UTF8.self)
+    }
+    var seenOps = Set<String>()
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let operation = entry["operation"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any],
+            let op = payload["op"] as? String else {
+        throw Failure(message: "malformed per_app_routing.json case")
+      }
+      seenOps.insert(op)
+      let actual = try RoutingDomainDecoder.request(operation, payload: payload)
+      try AppTunnelSettings.validatePerAppSchemaVersion(actual)
+      guard try canonical(actual) == canonical(expected) else {
+        throw Failure(message: "perAppRouting fixture mismatch for \(name): expected \(try canonical(expected)), got \(try canonical(actual))")
+      }
+    }
+    let expectedOps: Set<String> = ["validateProxy", "validateSettings", "encodeProfile", "decodeProfile", "deleteTargets", "remapTargets"]
+    guard seenOps == expectedOps else {
+      throw Failure(message: "perAppRouting fixture ops mismatch: \(seenOps)")
+    }
+
+    // Strict schemaVersion == 1 validation rejects missing, wrong, float, string and boolean values.
+    try AppTunnelSettings.validatePerAppSchemaVersion(["schemaVersion": 1])
+    let badReplies: [[String: Any]] = [
+      [:],
+      ["schemaVersion": 0],
+      ["schemaVersion": 2],
+      ["schemaVersion": "1"],
+      ["schemaVersion": true],
+      ["schemaVersion": 1.5],
+    ]
+    for bad in badReplies {
+      do {
+        try AppTunnelSettings.validatePerAppSchemaVersion(bad)
+        throw Failure(message: "validatePerAppSchemaVersion accepted \(bad)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+
+    // AppTunnelSettings.validate delegates to Rust perAppRouting for macOS platform rules and ownPort.
+    var validSettings = AppTunnelSettings.defaults
+    validSettings.xrayTunEnabled = true
+    validSettings.perAppMode = "bypass"
+    validSettings.perAppProcesses = ["/Applications/Example.app/", "/usr/bin/curl"]
+    validSettings.perAppTargets = ["/Applications/Example.app/": "proxy:socks5://127.0.0.1:1080", "/usr/bin/curl": "direct"]
+    try validSettings.validate(requireEffectiveRoutes: false)
+
+    for foreignRule in ["flatpak:org.mozilla.firefox", "service:BITS", #"C:\Apps\Browser.exe"#] {
+      var badSettings = AppTunnelSettings.defaults
+      badSettings.xrayTunEnabled = true
+      badSettings.perAppMode = "bypass"
+      badSettings.perAppProcesses = [foreignRule]
+      do {
+        try badSettings.validate(requireEffectiveRoutes: false)
+        throw Failure(message: "macOS AppTunnelSettings.validate accepted foreign rule \(foreignRule)")
+      } catch RunnerTunnelError.invalidSettings {}
+    }
+
+    // Legacy inactive foreign rules saved under perAppMode == "off" migrate cleanly on store load
+    // without resetting unrelated settings (custom listener port, failure protection), while new
+    // edits using the same rule stay strictly rejected.
+    let suiteName = "elarni.check.per-app-migration.\(UUID().uuidString)"
+    guard let migrationDefaults = UserDefaults(suiteName: suiteName) else {
+      throw Failure(message: "could not create migration UserDefaults suite")
+    }
+    defer { migrationDefaults.removePersistentDomain(forName: suiteName) }
+    var legacyPayload = AppTunnelSettings.defaults.planMap
+    legacyPayload["socksPort"] = 10_999
+    legacyPayload["protectOnFailure"] = true
+    legacyPayload["perAppMode"] = "off"
+    legacyPayload["perAppProcesses"] = ["service:BITS", "/Applications/Example.app/"]
+    legacyPayload["perAppTargets"] = ["service:BITS": "block", "/Applications/Example.app/": "direct"]
+    migrationDefaults.set(try JSONSerialization.data(withJSONObject: legacyPayload), forKey: "ElarniTunnelSettingsV1")
+    let migratedStore = TunnelSettingsStore(defaults: migrationDefaults)
+    guard migratedStore.current.socksPort == 10_999,
+          migratedStore.current.protectOnFailure == true,
+          migratedStore.current.perAppMode == "off",
+          migratedStore.current.perAppProcesses == ["/Applications/Example.app/"],
+          migratedStore.current.perAppTargets == ["/Applications/Example.app/": "direct"] else {
+      throw Failure(message: "legacy per-app migration lost unrelated settings: \(migratedStore.current)")
+    }
+    do {
+      _ = try AppTunnelSettings(
+        arguments: ["perAppMode": "off", "perAppProcesses": ["service:BITS"], "perAppTargets": [:]],
+        base: migratedStore.current
+      )
+      throw Failure(message: "new edit accepted foreign service:BITS rule")
+    } catch RunnerTunnelError.invalidSettings {}
+
+    var ownPortSettings = AppTunnelSettings.defaults
+    ownPortSettings.xrayTunEnabled = true
+    ownPortSettings.httpInboundEnabled = true
+    ownPortSettings.perAppMode = "bypass"
+    ownPortSettings.perAppProcesses = ["/Applications/Z.app/", "/Applications/A.app/", "/Applications/Z.app/"]
+    ownPortSettings.perAppTargets = [
+      "/Applications/A.app/": "proxy:http://127.0.0.1:\(ownPortSettings.httpPort)",
+      "/Applications/Z.app/": "proxy:socks5://127.0.0.1:\(ownPortSettings.socksPort)",
+    ]
+    do {
+      try ownPortSettings.validate(requireEffectiveRoutes: false)
+      throw Failure(message: "macOS AppTunnelSettings.validate accepted own-port proxies")
+    } catch RunnerTunnelError.perAppProxyOwnPort(let rules) {
+      guard rules == ["/Applications/Z.app/", "/Applications/A.app/"] else {
+        throw Failure(message: "own-port rule order mismatch: \(rules)")
+      }
+    }
+
+    // deleteTargets and remapTargets rewrite deleted/missing node:* targets to "routing", never dropping keys.
+    var targetSettings = AppTunnelSettings.defaults
+    targetSettings.perAppProcesses = ["/Applications/A.app/", "/Applications/B.app/", "/Applications/C.app/"]
+    targetSettings.perAppTargets = [
+      "/Applications/A.app/": "node:old-1",
+      "/Applications/B.app/": "node:old-2",
+      "/Applications/C.app/": "block",
+    ]
+    let deleted = targetSettings.routingPerAppServersInstead(["old-1"])
+    guard deleted.perAppTargets == [
+      "/Applications/A.app/": "routing",
+      "/Applications/B.app/": "node:old-2",
+      "/Applications/C.app/": "block",
+    ] else {
+      throw Failure(message: "routingPerAppServersInstead mismatch: \(deleted.perAppTargets)")
+    }
+    let remapped = targetSettings.remappingPerAppServers(["old-1": "new-1"])
+    guard remapped.perAppTargets == [
+      "/Applications/A.app/": "node:new-1",
+      "/Applications/B.app/": "routing",
+      "/Applications/C.app/": "block",
+    ] else {
+      throw Failure(message: "remappingPerAppServers mismatch: \(remapped.perAppTargets)")
+    }
+    print("PASS perAppRouting golden fixture (\(cases.count) cases) and macOS AppTunnelSettings parity checks passed")
+  }
+
   // Claude Code as the Claude app installs it, claude-code/<version>/<build>/claude.app, gets a new
   // version folder with each update. Its rule is the folder of versions, when that holds nothing else.
   static func versionsFolderCheck() async throws {
@@ -608,7 +1421,342 @@ struct NativeControlChecks {
     guard channelSuggested == claude.path + "/",
           channelExact == nil, channelRelative == nil, channelMissingKey == nil
     else { throw Failure(message: "routingApplicationRule channel handler returned unexpected result: \(String(describing: channelSuggested))") }
+    // Replay the shared canonical fixture against live RoutingApplicationRule (versionFolderRule FFI).
+    let relativeFixture = "native/elarni-domain/tests/fixtures/version_folder_cases.json"
+    let fixtureURL = manager.fileExists(atPath: relativeFixture)
+      ? URL(fileURLWithPath: relativeFixture)
+      : URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+          .deletingLastPathComponent().appendingPathComponent(relativeFixture)
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let fixture = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let nameCases = fixture["versionNameCases"] as? [[String: Any]], nameCases.count >= 20,
+          let folderCases = fixture["folderRuleCases"] as? [[String: Any]] else {
+      throw Failure(message: "version_folder_cases.json had unexpected shape")
+    }
+    for item in nameCases {
+      guard let name = item["name"] as? String, let expected = item["expected"] as? Bool else {
+        throw Failure(message: "malformed versionNameCases entry: \(item)")
+      }
+      let actual = RoutingApplicationRule.isVersion(name)
+      guard actual == expected else {
+        throw Failure(message: "isVersion(\(name.debugDescription)) = \(actual), expected \(expected)")
+      }
+    }
+    final class FixtureLister: FileManager {
+      let expectedRoot: String?
+      let status: String
+      let entries: [String]
+      var unexpectedRoot: String?
+      init(expectedRoot: String?, status: String, entries: [String]) {
+        self.expectedRoot = expectedRoot; self.status = status; self.entries = entries
+      }
+      override func contentsOfDirectory(atPath path: String) throws -> [String] {
+        if path != expectedRoot { unexpectedRoot = path }
+        switch status {
+        case "entries": return entries
+        case "permissionDenied": throw CocoaError(.fileReadNoPermission)
+        default: throw CocoaError(.fileReadNoSuchFile)
+        }
+      }
+    }
+    var macCases = 0
+    for item in folderCases where (item["platform"] as? String) == "macos" {
+      macCases += 1
+      guard let caseName = item["name"] as? String,
+            let path = item["path"] as? String,
+            let dir = item["directory"] as? [String: Any],
+            let status = dir["status"] as? String else {
+        throw Failure(message: "malformed folderRuleCases entry: \(item)")
+      }
+      let expectedRoot = item["expectedCandidateRoot"] as? String
+      let expectedFolder = item["expectedFolder"] as? String
+      let caseHome = item["home"] as? String ?? ""
+      let lister = FixtureLister(expectedRoot: expectedRoot, status: status, entries: dir["entries"] as? [String] ?? [])
+      let actual = RoutingApplicationRule.versionsFolder(of: path, fileManager: lister, home: caseHome)
+      guard lister.unexpectedRoot == nil else {
+        throw Failure(message: "\(caseName): listed unexpected root \(lister.unexpectedRoot!), expected \(String(describing: expectedRoot))")
+      }
+      guard actual == expectedFolder else {
+        throw Failure(message: "\(caseName): versionsFolder = \(String(describing: actual)), expected \(String(describing: expectedFolder))")
+      }
+      let expectedSuggestion = (path.hasPrefix("/") && expectedFolder != path) ? expectedFolder : nil
+      let actualSuggestion = RoutingApplicationRule.suggestion(forSaved: path, fileManager: lister, home: caseHome)
+      guard actualSuggestion == expectedSuggestion else {
+        throw Failure(message: "\(caseName): suggestion = \(String(describing: actualSuggestion)), expected \(String(describing: expectedSuggestion))")
+      }
+      if let folder = expectedFolder {
+        guard RoutingApplicationRule.suggestion(forSaved: folder, fileManager: lister, home: caseHome) == nil else {
+          throw Failure(message: "\(caseName): already-widened rule \(folder) produced a suggestion")
+        }
+      }
+    }
+    guard macCases > 0 else { throw Failure(message: "version_folder_cases.json had no macos cases") }
     print("PASS apps in version folders, such as Claude Code, match every version")
+  }
+
+  static func updateAndURLChecksFixtureCheck(defaults: UserDefaults) async throws {
+    let fromFile = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    let fixtureURL = FileManager.default.fileExists(atPath: fromFile.path)
+      ? fromFile
+      : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+          .appendingPathComponent("native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    let data = try Data(contentsOf: fixtureURL)
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let cases = root["urlCases"] as? [[String: Any]], !cases.isEmpty else {
+      throw Failure(message: "failed to parse update_and_url_checks.json")
+    }
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-url-fixture-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try makeFixtureStore(in: dir)
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults,
+      observesSystem: false, makeSubscriptions: { store }, loadPreferences: { [] })
+    defer { withExtendedLifetime(controller) {} }
+    var fetchedURLs: [String] = []
+    var openedURLs: [String] = []
+    controller.checkUpdateFetcher = { url, _ in
+      fetchedURLs.append(url.absoluteString)
+      return ["version": "0.8.0", "url": "https://mirror.example/0.8.0", "newer": true]
+    }
+    controller.openExternalURL = { url in
+      openedURLs.append(url.absoluteString)
+      return true
+    }
+
+    for tc in cases {
+      guard let name = tc["name"] as? String,
+            let wantFeed = tc["updateFeed"] as? Bool,
+            let wantOpenMac = tc["browserOpenUpdateMac"] as? Bool else {
+        throw Failure(message: "malformed urlCase: \(tc)")
+      }
+      let rawURL: String
+      if let spec = tc["urlSpec"] as? [String: Any],
+         let prefix = spec["prefix"] as? String,
+         let unit = spec["repeat"] as? String,
+         let count = spec["count"] as? Int {
+        rawURL = prefix + String(repeating: unit, count: count)
+      } else if let direct = tc["url"] as? String {
+        rawURL = direct
+      } else {
+        throw Failure(message: "missing url in case \(name)")
+      }
+
+      guard (TunnelMethodChannel.validUpdateFeedURL(rawURL) != nil) == wantFeed else {
+        throw Failure(message: "validUpdateFeedURL mismatch for \(name)")
+      }
+      fetchedURLs.removeAll()
+      if wantFeed {
+        _ = try await messenger.call("checkUpdate", arguments: ["url": rawURL])
+        guard fetchedURLs.count == 1 else { throw Failure(message: "checkUpdate did not invoke fetcher for \(name)") }
+      } else {
+        do {
+          _ = try await messenger.call("checkUpdate", arguments: ["url": rawURL])
+          throw Failure(message: "checkUpdate unexpectedly accepted \(name)")
+        } catch let failure as Failure where failure.message == "checkUpdate: invalid_url" {}
+        guard fetchedURLs.isEmpty else { throw Failure(message: "checkUpdate invoked fetcher for rejected \(name)") }
+      }
+
+      guard (TunnelMethodChannel.validUpdateOpenURL(rawURL) != nil) == wantOpenMac else {
+        throw Failure(message: "validUpdateOpenURL mismatch for \(name)")
+      }
+      openedURLs.removeAll()
+      if wantOpenMac {
+        let reply = try await messenger.call("openUpdateLink", arguments: ["url": rawURL])
+        guard reply["opened"] as? Bool == true, openedURLs.count == 1 else {
+          throw Failure(message: "openUpdateLink did not open \(name)")
+        }
+      } else {
+        do {
+          _ = try await messenger.call("openUpdateLink", arguments: ["url": rawURL])
+          throw Failure(message: "openUpdateLink unexpectedly accepted \(name)")
+        } catch let failure as Failure where failure.message == "openUpdateLink: invalid_url" {}
+        guard openedURLs.isEmpty else { throw Failure(message: "openUpdateLink invoked opener for rejected \(name)") }
+      }
+
+      if let wantProvider = tc["browserOpenProvider"] as? Bool {
+        guard (ProviderLinks.safeURL(rawURL) != nil) == wantProvider else {
+          throw Failure(message: "ProviderLinks.safeURL mismatch for \(name)")
+        }
+      }
+      if rawURL.hasPrefix("tg://"), let wantTelegram = tc["browserOpenTelegram"] as? Bool {
+        let parsed = (try? store.parseImport(Data(rawURL.utf8)).nodes) ?? []
+        let accepted = parsed.count == 1 && parsed[0].format == "telegram" && URL(string: rawURL) != nil
+        guard accepted == wantTelegram else {
+          throw Failure(message: "SubscriptionStore telegram parseImport mismatch for \(name)")
+        }
+      }
+    }
+    for (bad, label) in [
+      ("https:/\\mirror.example:65536/feed?next=https://host/", "backslash authority"),
+      ("https://mirror.example\\@evil.example/feed", "backslash before at"),
+      ("https://mirror.example:000000/feed", "zero-padded port 0"),
+      ("https://mirror.example:00065536/feed", "zero-padded overflow port"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(bad) == nil else {
+        throw Failure(message: "validUpdateFeedURL unexpectedly accepted \(label)")
+      }
+    }
+    for (good, label) in [
+      ("https://mirror.example:000443/feed", "zero-padded port 443"),
+      ("https://mirror.example:00065535/feed", "zero-padded port 65535"),
+    ] {
+      guard TunnelMethodChannel.validUpdateFeedURL(good) != nil else {
+        throw Failure(message: "validUpdateFeedURL rejected \(label)")
+      }
+    }
+    print("PASS shared update_and_url_checks.json urlCases replay against macOS checkUpdate, openUpdateLink, ProviderLinks, and telegramURL")
+  }
+
+  static func desktopTrayAndExpiryContractCheck() async throws {
+    let messenger = ControlMessenger()
+    let window = MainFlutterWindow()
+    var posted: [UNNotificationRequest] = []
+    window.postNotification = { request, completion in
+      posted.append(request)
+      completion(nil)
+    }
+    window.installDesktopChannel(messenger: messenger)
+
+    // Pre-startup native fallback titles are present before Flutter sends any status.
+    guard window.statusLabel.title == "Elarni",
+          window.showItem.title == String(localized: "Show Elarni"),
+          window.connectItem.title == String(localized: "Connect"),
+          window.disconnectItem.title == String(localized: "Disconnect"),
+          window.quitItem.title == String(localized: "Quit Elarni") else {
+      throw Failure(message: "pre-startup menu labels changed unexpectedly")
+    }
+
+    // Backward-compatible setStatus without stateLabel/labels preserves native fallback.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "connected, no traffic",
+      "icon": "warning",
+      "canConnect": false,
+      "canDisconnect": true,
+      "language": "en",
+    ])
+    guard window.statusLabel.title == "Elarni — \(String(localized: "connected, no traffic"))",
+          !window.connectItem.isEnabled, window.disconnectItem.isEnabled,
+          window.showItem.title == String(localized: "Show Elarni") else {
+      throw Failure(message: "setStatus fallback behavior mismatch: \(window.statusLabel.title)")
+    }
+
+    // Flutter-localized stateLabel and labels override native menu titles cleanly.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "connected, transfers cut off",
+      "icon": "warning",
+      "canConnect": true,
+      "canDisconnect": false,
+      "language": "ru",
+      "stateLabel": "подключено, передача обрывается",
+      "labels": [
+        "open": "Показать Elarni",
+        "connect": "Подключить",
+        "disconnect": "Отключить",
+        "quit": "Выйти из Elarni",
+      ],
+    ])
+    guard window.statusLabel.title == "Elarni — подключено, передача обрывается",
+          window.connectItem.isEnabled, !window.disconnectItem.isEnabled,
+          window.showItem.title == "Показать Elarni",
+          window.connectItem.title == "Подключить",
+          window.disconnectItem.title == "Отключить",
+          window.quitItem.title == "Выйти из Elarni" else {
+      throw Failure(message: "setStatus localized labels were not applied")
+    }
+
+    // Embedded NUL is rejected directly by validLocalizedText (StandardMethodCodec truncates UTF8String at NUL).
+    guard MainFlutterWindow.validLocalizedText("bad\u{0000}label", maxBytes: 64) == nil else {
+      throw Failure(message: "validLocalizedText accepted embedded NUL")
+    }
+    // Malformed stateLabel/labels (empty, control chars, oversized) fall back safely without error.
+    _ = try await messenger.callAny("setStatus", arguments: [
+      "state": "disconnected",
+      "icon": "off",
+      "canConnect": true,
+      "canDisconnect": false,
+      "stateLabel": "bad\nline",
+      "labels": [
+        "open": "",
+        "connect": "bad\tlabel",
+        "disconnect": String(repeating: "x", count: 65),
+        "quit": "bad\u{007f}quit",
+      ],
+    ])
+    guard window.statusLabel.title == "Elarni — \(String(localized: "disconnected"))",
+          window.showItem.title == String(localized: "Show Elarni"),
+          window.connectItem.title == String(localized: "Connect"),
+          window.disconnectItem.title == String(localized: "Disconnect"),
+          window.quitItem.title == String(localized: "Quit Elarni") else {
+      throw Failure(message: "invalid localized tray overrides did not fall back to native labels")
+    }
+
+    // Invalid state codes and missing/unknown tray icons are rejected with invalid_request.
+    for badState in ["", "Connected", "connected;rm", String(repeating: "a", count: 33)] {
+      do {
+        _ = try await messenger.callAny("setStatus", arguments: ["state": badState, "icon": "off"])
+        throw Failure(message: "setStatus accepted invalid state \(badState)")
+      } catch let failure as Failure where failure.message == "setStatus: invalid_request" {}
+    }
+    for badIcon: [String: Any] in [["state": "disconnected"], ["state": "disconnected", "icon": "unknown"]] {
+      do {
+        _ = try await messenger.callAny("setStatus", arguments: badIcon)
+        throw Failure(message: "setStatus accepted invalid icon args \(badIcon)")
+      } catch let failure as Failure where failure.message == "setStatus: invalid_request" {}
+    }
+
+    // showExpiryReminder validates count 1...1024 and rejects invalid counts.
+    for badArgs: [String: Any] in [[:], ["count": 0], ["count": -1], ["count": 1025], ["count": true], ["count": "1"]] {
+      do {
+        _ = try await messenger.callAny("showExpiryReminder", arguments: badArgs)
+        throw Failure(message: "showExpiryReminder accepted invalid args \(badArgs)")
+      } catch let failure as Failure where failure.message == "showExpiryReminder: invalid_request" {}
+    }
+
+    // Omitted or invalid title/body falls back to native wording at boundary counts 1 and 1024.
+    for count in [1, 1024] {
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "bad\ntitle",
+        "body": String(repeating: "b", count: 513),
+      ])
+      guard let last = posted.last?.content,
+            last.title == String(localized: "Subscription expires soon"),
+            last.body == String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.") else {
+        throw Failure(message: "showExpiryReminder fallback mismatch for count \(count)")
+      }
+    }
+
+    // Flutter-localized English and Russian plural strings pass through unchanged for 1, 2, 5, 11, 21, 22, 25.
+    for count in [1, 2, 5, 11, 21, 22, 25] {
+      let enBody = count == 1
+        ? "1 subscription expires within three days. Open Elarni for details."
+        : "\(count) subscriptions expire within three days. Open Elarni for details."
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "Subscription expires soon",
+        "body": enBody,
+      ])
+      guard posted.last?.content.title == "Subscription expires soon",
+            posted.last?.content.body == enBody else {
+        throw Failure(message: "showExpiryReminder EN plural mismatch for \(count)")
+      }
+      let ruWord = (count == 1 || count == 21) ? "подписка заканчивается"
+        : (count == 2 || count == 22) ? "подписки заканчиваются" : "подписок заканчиваются"
+      let ruBody = "\(count) \(ruWord) в ближайшие три дня. Откройте Elarni, чтобы узнать подробности."
+      _ = try await messenger.callAny("showExpiryReminder", arguments: [
+        "count": count,
+        "title": "Подписка скоро закончится",
+        "body": ruBody,
+      ])
+      guard posted.last?.content.title == "Подписка скоро закончится",
+            posted.last?.content.body == ruBody else {
+        throw Failure(message: "showExpiryReminder RU plural mismatch for \(count)")
+      }
+    }
+    print("PASS MainFlutterWindow setStatus and showExpiryReminder contracts preserve native fallbacks and accept localized labels/plurals")
   }
 
   private static func makeFixtureStore(in directory: URL) throws -> SubscriptionStore {
@@ -1032,19 +2180,123 @@ struct NativeControlChecks {
       throw Failure(message: "routingDescribe reply mismatch: \(described)")
     }
 
+    let plan = try await messenger.call("routePlan", arguments: [
+      "platform": "macos",
+      "includedRoutes": ["0.0.0.0/0", "::/0"],
+      "excludedRoutes": [],
+    ])
+    guard plan["schemaVersion"] as? Int == 1,
+          plan["ok"] as? Bool == true,
+          (plan["preview"] as? [String: Any])?["includeAll"] as? Bool == true else {
+      throw Failure(message: "routePlan reply mismatch: \(plan)")
+    }
+
+    let dnsDraft = try await messenger.call("dnsDraft", arguments: ["profile": profileObject])
+    guard dnsDraft["schemaVersion"] as? Int == 1,
+          let draftRows = dnsDraft["rows"] as? [[String: Any]], draftRows.count == 2,
+          draftRows[0]["ip"] as? String == "1.1.1.1",
+          draftRows[1]["ip"] as? String == "8.8.8.8" else {
+      throw Failure(message: "dnsDraft reply mismatch: \(dnsDraft)")
+    }
+
+    let dnsCompose = try await messenger.call("dnsCompose", arguments: [
+      "original": profileObject,
+      "rows": [
+        ["id": "r0", "type": "DoU", "ip": "1.1.1.1"],
+        ["id": "r1", "type": "DoU", "ip": "8.8.8.8"],
+      ],
+      "system": ["*.internal.lan", "*.Internal.LAN."],
+      "deduplicateSystem": true,
+      "previewPatch": true,
+    ])
+    guard dnsCompose["schemaVersion"] as? Int == 1,
+          dnsCompose["ok"] as? Bool == true,
+          dnsCompose["normalizedSystem"] as? [String] == ["*.internal.lan"],
+          let composeSet = dnsCompose["set"] as? [String: Any],
+          let lookups = composeSet["DnsLookups"] as? [String: Any],
+          lookups["SystemDomains"] as? [String] == ["*.internal.lan"] else {
+      throw Failure(message: "dnsCompose reply mismatch: \(dnsCompose)")
+    }
+
+    let presetsReply = try await messenger.call("routingPresets", arguments: [:])
+    let presets = presetsReply["presets"] as? [String: Any]
+    let russianSites = presets?["russianSites"] as? [String] ?? []
+    let presetDefaults = presetsReply["defaults"] as? [String: Any]
+    let customDnsFields = presetDefaults?["customDnsFields"] as? [String] ?? []
+    guard presetsReply["schemaVersion"] as? Int == 1,
+          russianSites.count == 38,
+          Array(russianSites.prefix(3)) == ["domain:ru", "domain:xn--p1ai", "domain:su"],
+          customDnsFields.count == 10,
+          (presetDefaults?["profile"] as? [String: Any])?["Name"] as? String == "My routing",
+          (presetDefaults?["customDns"] as? [String: Any])?["FakeDNS"] as? String == "false" else {
+      throw Failure(message: "routingPresets reply mismatch: \(presetsReply)")
+    }
+
+    let draftNormalized = try await messenger.call("routingDraft", arguments: [
+      "op": "normalize",
+      "profile": ["RouteOrder": "DIRECT-BLOCK-PROXY", "GlobalProxy": "false", "DirectSites": [" domain:ru ", "domain:ru"]],
+    ])
+    guard draftNormalized["schemaVersion"] as? Int == 1,
+          draftNormalized["routeOrder"] as? [String] == ["direct", "block", "proxy"],
+          draftNormalized["proxyFallback"] as? Bool == false,
+          (draftNormalized["profile"] as? [String: Any])?["DirectSites"] as? [String] == ["domain:ru"] else {
+      throw Failure(message: "routingDraft normalize reply mismatch: \(draftNormalized)")
+    }
+
+    let draftBefore: [String: Any] = ["Name": "Before", "DirectSites": ["domain:ru"]]
+    let draftAfter: [String: Any] = ["Name": "After", "DirectSites": ["domain:ru", "domain:example.org"]]
+    let draftDescribed = try await messenger.call("routingDraft", arguments: [
+      "op": "describe", "before": draftBefore, "after": draftAfter,
+    ])
+    let draftChanges = draftDescribed["changes"] as? [[String: Any]] ?? []
+    guard draftDescribed["schemaVersion"] as? Int == 1,
+          draftChanges.count == 2,
+          draftChanges[0]["id"] as? String == "rule:add:DirectSites:domain:example.org",
+          draftChanges[1]["id"] as? String == "setting:profileName" else {
+      throw Failure(message: "routingDraft describe reply mismatch: \(draftDescribed)")
+    }
+
+    let draftUndone = try await messenger.call("routingDraft", arguments: [
+      "op": "undo", "before": draftBefore, "after": draftAfter,
+      "changeId": "rule:add:DirectSites:domain:example.org",
+    ])
+    guard draftUndone["schemaVersion"] as? Int == 1,
+          (draftUndone["profile"] as? [String: Any])?["DirectSites"] as? [String] == ["domain:ru"],
+          (draftUndone["profile"] as? [String: Any])?["Name"] as? String == "After" else {
+      throw Failure(message: "routingDraft undo reply mismatch: \(draftUndone)")
+    }
+
+    let draftMatched = try await messenger.call("routingDraft", arguments: [
+      "op": "matchPending",
+      "previous": [["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l1"]],
+                   ["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l2"]]],
+      "next": [["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l2"]],
+               ["type": "DoU", "ip": "127.0.0.2", "url": "", "domains": [], "lists": ["l1"]]],
+    ])
+    guard draftMatched["schemaVersion"] as? Int == 1,
+          draftMatched["matches"] as? [Int] == [1, 0] else {
+      throw Failure(message: "routingDraft matchPending reply mismatch: \(draftMatched)")
+    }
+
     for (method, args, expectedCode) in [
       ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
       ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
       ("routingEntries", ["rule": "domain:ru"] as [String: Any], "not_a_list_rule"),
       ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("routePlan", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("dnsDraft", ["profile": "not-an-object"] as [String: Any], "native_unavailable"),
+      ("dnsCompose", ["original": profileObject] as [String: Any], "native_unavailable"),
+      ("routingPresets", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("routingDraft", ["op": "unknown"] as [String: Any], "native_unavailable"),
+      ("routingDraft", ["op": "undo", "before": [:], "after": [:], "changeId": "missing"] as [String: Any], "native_unavailable"),
     ] {
       do {
         _ = try await messenger.call(method, arguments: args)
         throw Failure(message: "\(method) unexpectedly succeeded for error case \(expectedCode)")
       } catch let failure as Failure where failure.message == "\(method): \(expectedCode)" {}
     }
-    print("PASS macOS routing explain channel runs all five elarni-domain operations without catalog and maps errors")
+    print("PASS macOS routing explain channel runs all nine elarni-domain operations without catalog and maps errors")
   }
 
   // directSources answers for the selected server under the saved settings and the routing of its subscription,
@@ -3520,6 +4772,247 @@ struct NativeControlChecks {
     print("PASS recovery lists servers of any subscription, and a manual choice keeps them as backups")
   }
 
+  // A running tunnel on a provider's reserve group takes each refresh that changes what its core is asked: a policy that
+  // only moves a server between the tiers, a new automatic entry the selection follows, and a server whose configuration
+  // changed under the same ID. The same feed again changes nothing. `strict`: under the Strict kill switch, or else as a
+  // fresh install has it, with no saved settings: a group asks for no level and no routes of the tunnel.
+  static func providerReserveRefreshCheck(defaults: UserDefaults, strict: Bool = true) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-reserve-refresh-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var values: [String: Data] = [:]
+    func key(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as! String }
+    let secrets = SubscriptionSecretAccess(add: { query, _ in
+      let account = key(query)
+      guard values[account] == nil else { return errSecDuplicateItem }
+      values[account] = (query as NSDictionary)[kSecValueData] as? Data
+      return errSecSuccess
+    }, copy: { query, output in
+      guard let data = values[key(query)] else { return errSecItemNotFound }
+      output?.pointee = data as CFData; return errSecSuccess
+    }, update: { query, attributes in
+      values[key(query)] = (attributes as NSDictionary)[kSecValueData] as? Data; return errSecSuccess
+    }, delete: { query in values.removeValue(forKey: key(query)); return errSecSuccess },
+      accessGroup: { "TEST.com.elarni.reserve-refresh-checks" })
+    let store = try SubscriptionStore(directory: directory,
+      routing: RoutingStore(directory: directory.appendingPathComponent("routing")), secretAccess: secrets)
+    // The local HTTP fixture supplies the body. Simulate the metadata from a final HTTPS response
+    // at the fetch/import boundary. The Go fetch tests exercise the transport restriction.
+    let invoke = store.invokeCore
+    store.invokeCore = { requests in
+      try await invoke(requests.map { request in
+        let prefix = "#elarni-reserve: "
+        guard request.method == "importClientProfiles", let body = request.payload["text"] as? String,
+              let line = body.split(separator: "\n").first(where: { $0.hasPrefix(prefix) }) else { return request }
+        var payload = request.payload
+        var headers = payload["headers"] as? [String: String] ?? [:]
+        headers["elarni-reserve"] = String(line.dropFirst(prefix.count))
+        payload["headers"] = headers
+        payload["sourceURL"] = "https://127.0.0.1/feed"
+        return SubscriptionFeedFetcher.CoreRequest(method: request.method, payload: payload)
+      })
+    }
+    store.publishRefresh = { candidate in
+      _ = try store.beginPublication(candidate); try store.finishPublication(candidate)
+    }
+    func feed(primary: [String], reserve: [String], ports: [String: Int] = [:]) throws -> String {
+      let policy = try JSONSerialization.data(withJSONObject: ["v": 1, "primary": primary, "reserve": reserve], options: [.sortedKeys])
+      let encoded = policy.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+      return "#elarni-reserve: \(encoded)\n" + ["Auto": 1080, "NL": 1081, "Mobile": 1082].sorted { $0.value < $1.value }
+        .map { "socks://127.0.0.1:\(ports[$0.key] ?? $0.value)#\($0.key)" }.joined(separator: "\n")
+    }
+    // A provider's policy comes only with a fetched feed: a loopback one serves the text the check sets.
+    let server = try LoopbackFeed(body: try feed(primary: ["Auto", "NL"], reserve: ["Mobile"]))
+    defer { server.close() }
+    let id = try store.register(urlText: "http://127.0.0.1:\(server.port)/feed")
+    func refresh(interactive: Bool = true) async throws {
+      var result = try await store.refresh(id: id, interactive: interactive)
+      for _ in 0..<8 {
+        guard let challenge = result.warning?.challenge else { break }
+        result = try await store.refresh(id: id, interactive: interactive, challenge: challenge)
+      }
+      guard result.warning == nil else { throw Failure(message: "the feed's refresh was not approved: \(String(describing: result.warning))") }
+    }
+    try await refresh()
+    func node(_ name: String) throws -> String {
+      let nodes = (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+      guard let id = nodes.first(where: { $0["name"] as? String == name })?["id"] as? String else {
+        throw Failure(message: "no server \(name)")
+      }
+      return id
+    }
+    let auto = try node("Auto"), nl = try node("NL"), mobile = try node("Mobile")
+    try store.commitSelection(nodeID: auto)
+    guard store.providerGroup(nodeID: auto)?.reserve == [mobile] else {
+      throw Failure(message: "the feed's reserve policy was not kept: \(String(describing: store.providerGroup(nodeID: auto)))")
+    }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer {
+      defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1")
+      defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    }
+    defaults.removeObject(forKey: TunnelMethodChannel.automationKey)
+    if strict {
+      defaults.set(try JSONSerialization.data(withJSONObject: ["xrayTunEnabled": false, "includeAllNetworks": true]),
+        forKey: "ElarniTunnelSettingsV1")
+    } else {
+      defaults.removeObject(forKey: "ElarniTunnelSettingsV1")
+    }
+    try TunnelCommandCoordinator(defaults: defaults).persist(.connected)
+    let manager = SwitchManager(plan: Data("{}".utf8))
+    let session = manager.fixtureSession
+    session.providerState = "connected"
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { manager.system() })
+    defer { withExtendedLifetime(controller) {} }
+    controller.validateRefresh = { _ in }
+    _ = try await messenger.call("state")
+    func plan(_ data: Data?) throws -> [String: Any] {
+      try data.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+    func savedPlan() -> Data? {
+      (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration?["planPayload"] as? Data
+    }
+    func ref(_ node: String) throws -> String { try store.outboundRef(nodeID: node) }
+    func group(_ data: Data?) throws -> (own: String?, servers: [String], reserve: [String]) {
+      let object = try plan(data), failover = object["failover"] as? [String: Any]
+      return (object["secretRef"] as? String, failover?["servers"] as? [String] ?? [], failover?["reserve"] as? [String] ?? [])
+    }
+    let running = try controller.makePlan(secretRef: try ref(auto))
+    guard try group(running) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(mobile)]) else {
+      throw Failure(message: "the group's plan: \(try group(running))")
+    }
+    // The same two tiers at each kill switch level and under the user's own routes, which the plan keeps. The core's
+    // checks go through the member they check; what the app itself checks by, and Xray's own TUN, keep their limits.
+    var standard = AppTunnelSettings(), all = AppTunnelSettings(), routed = AppTunnelSettings(), ownTUN = AppTunnelSettings()
+    standard.protectOnFailure = true
+    all.includeAllNetworks = true
+    routed.includedRoutes = ["0.0.0.0/0"]
+    routed.excludedRoutes = ["192.168.0.0/16"]
+    ownTUN.xrayTunEnabled = true
+    for (name, settings) in [("defaults", AppTunnelSettings()), ("Standard", standard), ("Strict", all), ("own routes", routed)] {
+      let made = try controller.makePlan(secretRef: try ref(auto), settings: settings)
+      guard try group(made) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(mobile)]) else {
+        throw Failure(message: "the group's plan under \(name): \(try group(made))")
+      }
+      let kept = try plan(made)["settings"] as? [String: Any]
+      guard kept?["includedRoutes"] as? [String] == settings.includedRoutes,
+            kept?["excludedRoutes"] as? [String] == settings.excludedRoutes else {
+        throw Failure(message: "the group's plan changed the routes under \(name)")
+      }
+    }
+    guard try group(controller.makePlan(secretRef: try ref(auto), settings: ownTUN)).servers.isEmpty else {
+      throw Failure(message: "a group reached Xray's own TUN, whose core holds one server")
+    }
+    // The user's own recovery and a server picked by hand keep their rules: recovery moves only under Strict with
+    // the whole device in the tunnel, and names no reserve; a pick is that server alone.
+    var own = AutomationConfiguration()
+    own.enabled = true
+    own.policy = .orderedFallback
+    own.subscriptionID = id
+    own.nodeIDs = [auto, nl]
+    own.targets = AutomationConfiguration.builtInTargets
+    for settings in [AppTunnelSettings(), standard, routed] {
+      guard try group(controller.makePlan(secretRef: try ref(auto), automation: own, settings: settings)).servers.isEmpty else {
+        throw Failure(message: "the user's recovery moved servers without Strict")
+      }
+    }
+    guard try group(controller.makePlan(secretRef: try ref(auto), automation: own, settings: all)) == (try ref(auto), [try ref(nl)], []),
+          try group(controller.makePlan(secretRef: try ref(nl), settings: AppTunnelSettings())) == (try ref(nl), [], []),
+          try group(controller.makePlan(secretRef: try ref(nl), settings: all)) == (try ref(nl), [], []) else {
+      throw Failure(message: "the user's recovery or a picked server took the group's plan")
+    }
+    (manager.protocolConfiguration as! NETunnelProviderProtocol).providerConfiguration = ["planPayload": running]
+    func refresh(_ text: String) async throws {
+      server.body = text
+      try await refresh(interactive: false)
+    }
+    // The same feed: nothing reaches the provider.
+    try await refresh(try feed(primary: ["Auto", "NL"], reserve: ["Mobile"]))
+    guard session.switches == 0, savedPlan() == running else {
+      throw Failure(message: "an unchanged feed switched the running tunnel")
+    }
+    // Only the tiers move, with the same servers: the running tunnel takes the new plan.
+    try await refresh(try feed(primary: ["Auto"], reserve: ["NL", "Mobile"]))
+    guard session.switches == 1, try group(session.switched) == (try ref(auto), [try ref(nl), try ref(mobile)], [try ref(nl), try ref(mobile)]),
+          savedPlan() == session.switched, store.selectedNodeID() == auto else {
+      throw Failure(message: "a policy-only refresh did not reach the running tunnel: \(session.switches), \(try group(session.switched))")
+    }
+    // The provider names another automatic entry: the selection follows it, and so does the running tunnel.
+    try await refresh(try feed(primary: ["NL", "Auto"], reserve: ["Mobile"]))
+    guard store.selectedNodeID() == nl, session.switches == 2,
+          try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]),
+          savedPlan() == session.switched, store.providerGroup(nodeID: nl)?.primary == [nl, auto] else {
+      throw Failure(message: "the running tunnel did not follow the new entry: \(String(describing: store.selectedNodeID())), \(try group(session.switched))")
+    }
+    // A member's configuration changed under the same ID: the plan names its new secret.
+    let staleMobile = try ref(mobile)
+    try await refresh(try feed(primary: ["NL", "Auto"], reserve: ["Mobile"], ports: ["Mobile": 1083]))
+    guard try node("Mobile") == mobile, try ref(mobile) != staleMobile, session.switches == 3,
+          try group(session.switched) == (try ref(nl), [try ref(auto), try ref(mobile)], [try ref(mobile)]), savedPlan() == session.switched else {
+      throw Failure(message: "a member's new configuration did not reach the running tunnel: \(try group(session.switched))")
+    }
+    // On the reserve, what goes through the tunnel is the reserve's: no check or session counts for the entry.
+    session.runningPlan = savedPlan()
+    session.failover = ["active": try ref(mobile), "switches": 1, "exhausted": false, "members": [[String: Any]]()]
+    func succeeded() -> Double? {
+      (store.snapshot()["subscriptions"] as! [[String: Any]]).flatMap { $0["nodes"] as! [[String: Any]] }
+        .first { $0["id"] as? String == nl }?["lastSuccessAt"] as? Double
+    }
+    // A new session of the provider, on the reserve.
+    session.generation += 1
+    let earlier = succeeded()
+    _ = try await messenger.call("state")
+    guard succeeded() == earlier else { throw Failure(message: "the reserve's session counted as the entry's success") }
+    do {
+      _ = try await messenger.call("pingNode", arguments: ["nodeId": nl, "protocol": "activeProxy", "method": "GET",
+        "mode": "default", "timeout": 5, "url": "https://127.0.0.1:9/generate_204"])
+      throw Failure(message: "the entry's check went through the reserve")
+    // Without Strict the app checks no server through the tunnel, a group's included (requireProbePolicy).
+    } catch let failure as Failure where failure.message == (strict ? "pingNode: disconnect_to_test" : "pingNode: automation_unsupportedPolicy") {}
+    session.failover?["reserveGroup"] = true
+    session.failover?["exhausted"] = true
+    let spent = try await messenger.call("state")
+    guard spent["state"] as? String == "connected", spent["liveness"] as? String == "exhausted" else {
+      throw Failure(message: "exhaustion lost the live tunnel or its failed verdict")
+    }
+    session.dropState = true
+    let missed = try await messenger.call("state")
+    session.dropState = false
+    guard missed["liveness"] as? String == "exhausted" else {
+      throw Failure(message: "a missing reply cleared the exhausted verdict")
+    }
+    session.failover?["exhausted"] = false
+    session.failover?["active"] = try ref(nl)
+    _ = try await messenger.call("state")
+    guard let later = succeeded(), later > earlier ?? 0 else {
+      throw Failure(message: "the entry's own session was not counted once the core was back")
+    }
+    session.failover = nil
+    // A hidden member leaves the running group, or it is not hidden: no recovery round offers the plan again for a
+    // group. A tunnel that refuses the plan without it keeps the server shown and the plan as it was.
+    let grouped = savedPlan()
+    session.switchCode = "rejected"
+    do {
+      _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
+      throw Failure(message: "a reserve was hidden though the running tunnel kept it")
+    } catch let failure as Failure where failure.message.hasPrefix("deleteNode: ") {}
+    guard store.providerGroup(nodeID: nl)?.reserve == [mobile], savedPlan() == grouped, !controller.corePlanStale else {
+      throw Failure(message: "a refused plan left the hide or a stale plan: \(String(describing: store.providerGroup(nodeID: nl)))")
+    }
+    // A tunnel that is down starts from its saved plan, which loses the hidden server with the hide.
+    session.switchCode = "switched"
+    session.fixtureStatus = .disconnected
+    let switches = session.switches
+    _ = try await messenger.call("deleteNode", arguments: ["nodeId": mobile])
+    guard store.providerGroup(nodeID: nl) == nil, session.switches == switches,
+          try group(savedPlan()) == (try ref(nl), [], []) else {
+      throw Failure(message: "a hidden reserve stayed in the saved plan: \(try group(savedPlan()))")
+    }
+    print("PASS a running provider group takes a policy-only refresh, a new automatic entry and a member's new configuration\(strict ? "" : " (no saved settings)")")
+  }
+
   // A tunnel that recovery may move names the other allowed servers in its plan, for its core to move to by
   // itself (TunnelPlan.failover). When the core has moved, the selection follows it with nothing restarted;
   // a provider that refuses leaves the selection and the plan as they were.
@@ -4261,6 +5754,196 @@ struct NativeControlChecks {
     print("PASS a restore gives the routing target to an app whose server the backup holds only hidden")
   }
 
+  /// Shared Rust `catalogBackup` golden fixtures over live FFI, strict `schemaVersion == 1` validation
+  /// (including CFBoolean `true`), the hidden-direct-ID -> shown-identity fallback regression, and cross-writer restore.
+  static func catalogBackupContractCheck(defaults: UserDefaults) async throws {
+    let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_backup.json")
+    guard let fixture = try JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any],
+          fixture["schemaVersion"] as? Int == 1, let cases = fixture["cases"] as? [[String: Any]], cases.count >= 30 else {
+      throw Failure(message: "invalid catalog_backup.json fixture")
+    }
+    guard let validExport = cases.first(where: { ($0["payload"] as? [String: Any])?["op"] as? String == "exportPlan" && ($0["response"] as? [String: Any])?["ok"] as? Bool == true })?["response"] as? [String: Any],
+          let validRestore = cases.first(where: { ($0["payload"] as? [String: Any])?["op"] as? String == "restorePlan" && ($0["response"] as? [String: Any])?["ok"] as? Bool == true })?["response"] as? [String: Any] else {
+      throw Failure(message: "missing valid golden export/restore cases in catalog_backup.json")
+    }
+    for bad: Any? in [nil, NSNull(), 0, 2, "1", true, 1.5] {
+      var badExport = validExport
+      var badRestore = validRestore
+      if let value = bad {
+        badExport["schemaVersion"] = value
+        badRestore["schemaVersion"] = value
+      } else {
+        badExport.removeValue(forKey: "schemaVersion")
+        badRestore.removeValue(forKey: "schemaVersion")
+      }
+      do { _ = try RoutingDomainDecoder.decodeCatalogBackupExportPlan(badExport); throw Failure(message: "export accepted \(String(describing: bad))") } catch is RoutingStoreError {}
+      do { _ = try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(badRestore); throw Failure(message: "restore accepted \(String(describing: bad))") } catch is RoutingStoreError {}
+    }
+    for entry in cases {
+      guard let name = entry["name"] as? String, let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any], let op = payload["op"] as? String else {
+        throw Failure(message: "malformed catalog_backup.json case")
+      }
+      if op == "exportPlan" {
+        guard try RoutingDomainDecoder.catalogBackupExportPlan(payload) == RoutingDomainDecoder.decodeCatalogBackupExportPlan(expected) else {
+          throw Failure(message: "catalogBackup exportPlan mismatch on \(name)")
+        }
+      } else {
+        guard try RoutingDomainDecoder.catalogBackupRestorePlan(payload) == RoutingDomainDecoder.decodeCatalogBackupRestorePlan(expected) else {
+          throw Failure(message: "catalogBackup restorePlan mismatch on \(name)")
+        }
+      }
+    }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-backup-contract-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
+    let selectedConfig = try store.outbound(nodeID: selected.node)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let manager = SwitchManager(plan: Data("{}".utf8)); manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1"); defaults.removeObject(forKey: TunnelMethodChannel.automationKey) }
+    let app = "/Applications/Regression.app/"
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
+    let diffCfg: [String: Any] = ["outbounds": [["protocol": "socks", "tag": "proxy", "settings": ["servers": [["address": "127.0.0.1", "port": 1086]]]]]]
+    let groupCfg: [String: Any] = [
+      "outbounds": [
+        ["tag": "one", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1081]]]],
+        ["tag": "two", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1082]]]],
+        ["tag": "PROXY", "protocol": "blackhole"],
+      ],
+      "elarniGroups": [["name": "PROXY", "type": "select", "options": ["one", "two"], "selected": "one"]],
+      "routing": ["rules": [["type": "field", "network": "tcp,udp", "outboundTag": "PROXY"]]],
+    ]
+    let tgCfg: [String: Any] = ["url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"]
+    let routeProfile: [String: Any] = ["Name": "Shared Rules", "GlobalProxy": true, "BlockSites": ["example.invalid"],
+      "RemoteDNSType": "DoU", "DomesticDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSIP": "1.1.1.1"]
+    let hiddenDoc: [String: Any] = [
+      "version": 1, "selectedNodeId": "shown-match",
+      "subscriptions": [
+        ["id": "sub-1", "name": "Local One", "nodes": [["id": "other-shown", "name": "Other", "format": "xrayProfile", "config": diffCfg]],
+         "hiddenNodes": [["id": selected.node, "name": "Hidden Same ID", "format": "xrayProfile", "config": diffCfg]]],
+        ["id": "sub-2", "name": "Remote Two", "url": "https://provider.invalid/feed", "manualRouting": true,
+         "nodes": [
+           ["id": "shown-match", "name": "My Renamed Server", "providerName": "Provider Server",
+            "format": "xrayProfile", "config": selectedConfig, "favorite": true, "ipPreference": "ipv6"],
+           ["id": "tg-1", "name": "TG", "format": "telegram", "config": tgCfg],
+         ],
+         "hiddenNodes": [["id": "hid-2", "name": "Hidden Two", "format": "xrayProfile", "config": diffCfg]]],
+      ],
+      "routes": [["id": "r-prov", "profile": routeProfile, "providerProfile": routeProfile,
+                  "providerSubscriptionId": "sub-2", "enabled": true, "edited": true]],
+      "assignments": ["sub-2": "r-prov"],
+    ]
+    let password = "cross-writer-backup-password"
+    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": hiddenDoc, "password": password])["text"] as! String
+    let beforeSnapshot = store.snapshot() as NSDictionary
+    do {
+      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "wrong-backup-password", "headless": true, "content": sealed])
+      throw Failure(message: "wrong backup password was accepted")
+    } catch let failure as Failure where failure.message.hasPrefix("restoreCatalogBackup: ") {}
+    guard (store.snapshot() as NSDictionary).isEqual(beforeSnapshot),
+          try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [app: "node:\(selected.node)"] else {
+      throw Failure(message: "wrong password modified catalog or per-app targets")
+    }
+    _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])
+    let subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    guard subs.count == 2, let sub2ID = subs[1]["id"] as? String,
+          let sub2Nodes = subs[1]["nodes"] as? [[String: Any]], sub2Nodes.count == 2,
+          let shownMatchID = sub2Nodes[0]["id"] as? String, shownMatchID != selected.node,
+          sub2Nodes[0]["name"] as? String == "My Renamed Server", sub2Nodes[0]["favorite"] as? Bool == true,
+          sub2Nodes[0]["ipPreference"] as? String == "ipv6", (subs[1]["hiddenNodes"] as? [Any])?.count == 1,
+          store.routing.isManual(subscriptionID: sub2ID), store.selectedNodeID() == shownMatchID else {
+      throw Failure(message: "hidden fallback backup restore lost expected fields: \(subs)")
+    }
+    let targetsAfter = try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String]
+    guard targetsAfter == [app: "node:\(shownMatchID)"] else {
+      throw Failure(message: "hidden direct ID regression failed: expected node:\(shownMatchID), got \(String(describing: targetsAfter))")
+    }
+
+    // Cross-writer round-trip: seal and restore Desktop, Android, and Apple writer documents through the real Go core & Rust compiler.
+    let writerCases: [(name: String, doc: [String: Any], wantName: String, wantSelected: Bool, wantIP: String?, wantNodes: Int, wantRoutes: Int)] = [
+      ("desktop", [
+        "version": 1, "selectedNodeId": "desk-n1",
+        "subscriptions": [[
+          "id": "desk-local", "name": "My servers", "manualRouting": true,
+          "nodes": [
+            ["id": "desk-n1", "name": "Custom NL", "providerName": "NL-1", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv6", "favorite": true],
+            ["id": "desk-tg", "name": "TG", "format": "telegram", "config": tgCfg],
+          ],
+          "hiddenNodes": [["id": "desk-h1", "name": "Hidden NL", "format": "xrayProfile", "config": groupCfg]],
+        ]],
+        "routes": [["id": "desk-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "desk-local", "enabled": true, "edited": true]],
+        "assignments": ["desk-local": "desk-r1"],
+      ], "Custom NL", true, "ipv6", 2, 1),
+      ("android", [
+        "version": 1, "selectedNodeId": NSNull(),
+        "subscriptions": [[
+          "id": "and-remote", "name": "Provider", "url": "https://provider.invalid/sub", "shareLink": "https://provider.invalid/sub",
+          "fallbackHosts": ["fallback.invalid"], "fetchOptions": ["userAgent": "Elarni/1.0", "refreshHours": "12"], "manualRouting": true,
+          "nodes": [
+            ["id": "and-n1", "name": "Renamed", "providerName": "Orig", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv4", "favorite": true],
+          ],
+          "hiddenNodes": [["id": "and-h1", "name": "Hidden", "format": "xrayProfile", "config": groupCfg]],
+        ]],
+        "routes": [
+          ["id": "and-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "and-remote", "enabled": true, "edited": false],
+          ["id": "and-r2", "profile": routeProfile, "enabled": false, "edited": true],
+        ],
+        "assignments": ["and-remote": "and-r1"],
+      ], "Renamed", false, "ipv4", 1, 2),
+      ("apple", [
+        "version": 1, "selectedNodeId": "app-n1",
+        "subscriptions": [[
+          "id": "app-sub", "name": "Apple Sub", "url": "https://provider.invalid/feed", "fallbackHosts": [String](), "fetchOptions": [String: String](), "manualRouting": true,
+          "nodes": [
+            ["id": "app-n1", "name": "My Apple Node", "providerName": "NL-Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": NSNull(), "favorite": true],
+            ["id": "app-tg", "name": "TG", "format": "telegram", "config": tgCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()],
+          ],
+          "hiddenNodes": [["id": "app-h1", "name": "Hidden Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()]],
+        ]],
+        "routes": [["id": "app-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "app-sub", "enabled": true, "edited": true]],
+        "assignments": ["app-sub": "app-r1"],
+      ], "My Apple Node", true, nil, 2, 1),
+    ]
+    for w in writerCases {
+      let writerSealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": w.doc, "password": password])["text"] as! String
+      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": writerSealed])
+      let wSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+      guard wSubs.count == 1, let subID = wSubs[0]["id"] as? String,
+            let wNodes = wSubs[0]["nodes"] as? [[String: Any]], wNodes.count == w.wantNodes,
+            let nodeID = wNodes[0]["id"] as? String,
+            wNodes[0]["name"] as? String == w.wantName,
+            wNodes[0]["favorite"] as? Bool == true,
+            (wNodes[0]["ipPreference"] as? String) == w.wantIP,
+            let groups = wNodes[0]["groups"] as? [[String: Any]],
+            groups.first?["selected"] as? String == "two",
+            (wSubs[0]["hiddenNodes"] as? [Any])?.count == 1,
+            store.routing.isManual(subscriptionID: subID),
+            (store.selectedNodeID() == (w.wantSelected ? nodeID : nil)),
+            let rSnap = store.routing.snapshot()["profiles"] as? [[String: Any]], rSnap.count == w.wantRoutes,
+            let rBackup = (try store.routing.backupCatalog()["routes"] as? [[String: Any]]), rBackup.count == w.wantRoutes,
+            rBackup[0]["providerProfile"] != nil, rBackup[0]["providerSubscriptionId"] as? String == subID,
+            let assigns = store.routing.snapshot()["assignments"] as? [String: String], assigns[subID] == rBackup[0]["id"] as? String else {
+        throw Failure(message: "macOS cross-writer \(w.name) restore mismatch: \(wSubs)")
+      }
+      if w.name == "desktop" {
+        let reExport = try store.backupCatalog()
+        let reNode = (((reExport.document["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first)
+        guard reNode?["name"] as? String == "Custom NL", reNode?["providerName"] as? String == "NL-1" else {
+          throw Failure(message: "macOS cross-writer desktop rename/providerName did not survive re-export")
+        }
+      }
+      _ = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeID))
+    }
+    print("PASS catalogBackup contract fixtures, schemaVersion==1 guard, hidden-ID shown-identity fallback, and Desktop/Android/Apple cross-writer compile & restore")
+  }
+
   // While connected, an update that drops the server an app is routed through still publishes, as
   // on Windows, Linux and Android: the tunnel keeps its plan and that server's secret, the refresh says
   // why, and once nothing runs the next Connect names the rule.
@@ -4969,10 +6652,15 @@ struct NativeControlChecks {
         "xhttpSettings": ["extra": ["downloadSettings": ["sockopt": ["dialerProxy": "hop"]]]],
       ]),
     ] {
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      let candidate = try withStream(stream)
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
       _ = try controller.connectionPlanSettings(controller.settingsStore.current, store: store)
-      guard !TunnelMethodChannel.outboundDialsThrough(try withStream(stream)) else {
-        throw Failure(message: "\(label) was flagged as chained")
+      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
+        servers: ["candidate": candidate],
+        rules: [(id: apps[0], serverID: "candidate")]
+      )
+      guard eligibility.chained.isEmpty else {
+        throw Failure(message: "\(label) was flagged as chained: \(eligibility.chained)")
       }
     }
     // echSockopt and downloadSettings.tlsSettings.echSockopt (even with penetrate: true) are chained.
@@ -4981,8 +6669,72 @@ struct NativeControlChecks {
       ["network": "xhttp", "sockopt": ["penetrate": true],
        "xhttpSettings": ["extra": ["downloadSettings": ["tlsSettings": ["echSockopt": ["dialerProxy": "hop"]]]]]],
     ] {
-      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: try withStream(stream))
+      let candidate = try withStream(stream)
+      keychain.values[chainedRef] = try JSONSerialization.data(withJSONObject: candidate)
       if let wrong = await refusal("connect", code: "per_app_target_chained", rules: [apps[0]]) { throw Failure(message: wrong) }
+      let eligibility = try RoutingDomainDecoder.perAppTargetEligibility(
+        servers: ["candidate": candidate],
+        rules: [(id: apps[0], serverID: "candidate")]
+      )
+      guard eligibility.chained == [apps[0]] else {
+        throw Failure(message: "live perAppTargetEligibility did not flag chained stream: \(eligibility)")
+      }
+    }
+    // Replay the full Rust-pinned golden fixture against live RoutingDomainDecoder.perAppTargetEligibility.
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/per_app_target_eligibility.json")
+    let fixtureData = try Data(contentsOf: fixtureURL)
+    guard let fixtureRoot = try JSONSerialization.jsonObject(with: fixtureData) as? [String: Any],
+          let fixtureCases = fixtureRoot["cases"] as? [[String: Any]],
+          fixtureCases.count >= 14 else {
+      throw Failure(message: "invalid per_app_target_eligibility.json fixture at \(fixtureURL.path)")
+    }
+    for entry in fixtureCases {
+      guard let name = entry["name"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let servers = payload["servers"] as? [String: Any],
+            let rawRules = payload["rules"] as? [[String: Any]],
+            let expected = entry["response"] as? [String: Any] else {
+        throw Failure(message: "malformed fixture case in per_app_target_eligibility.json")
+      }
+      let expectedDecoded = try RoutingDomainDecoder.decodePerAppTargetEligibility(expected)
+      let rules = try rawRules.map { rule -> (id: String, serverID: String) in
+        guard let id = rule["id"] as? String, let serverID = rule["serverId"] as? String else {
+          throw Failure(message: "malformed rule in fixture case \(name)")
+        }
+        return (id: id, serverID: serverID)
+      }
+      let actual = try RoutingDomainDecoder.perAppTargetEligibility(servers: servers, rules: rules)
+      guard actual == expectedDecoded else {
+        throw Failure(message: "fixture mismatch in \(name): got \(actual), expected \(expectedDecoded)")
+      }
+      let rawReply = try RoutingDomainDecoder.request("perAppTargetEligibility", payload: payload)
+      let rawDecoded = try RoutingDomainDecoder.decodePerAppTargetEligibility(rawReply)
+      guard rawDecoded == expectedDecoded else {
+        throw Failure(message: "raw FFI mismatch in \(name): got \(rawDecoded), expected \(expectedDecoded)")
+      }
+    }
+    // Reject bad schemaVersion and invalid FFI payloads.
+    for badResponse in [
+      ["chained": [], "missing": [], "chainedServers": []] as [String: Any],
+      ["schemaVersion": 2, "chained": [], "missing": [], "chainedServers": []],
+      ["schemaVersion": true, "chained": [], "missing": [], "chainedServers": []],
+      ["schemaVersion": 1, "chained": [1], "missing": [], "chainedServers": []],
+    ] {
+      if (try? RoutingDomainDecoder.decodePerAppTargetEligibility(badResponse)) != nil {
+        throw Failure(message: "decodePerAppTargetEligibility accepted malformed response: \(badResponse)")
+      }
+    }
+    let badStatus = try RoutingDomainDecoder.requestStatus("perAppTargetEligibility", payload: [
+      "servers": [:],
+      "rules": [],
+      "unknownField": true,
+    ])
+    guard badStatus.status == ELARNI_STATUS_INVALID_ARGUMENT else {
+      throw Failure(message: "unknown field returned status \(badStatus.status), expected INVALID_ARGUMENT")
     }
     // Non-string dialerProxy is left to the compiler as unsupported_profile, not per_app_target_chained.
     let nonString = try withStream(["sockopt": ["dialerProxy": 1]])
@@ -6281,6 +8033,233 @@ struct NativeControlChecks {
       "build's save reads as Off; an update without the key keeps it")
   }
 
+  // Replays native/elarni-domain/tests/fixtures/protection_and_wifi.json against AppleProtectionPolicy,
+  // AppTunnelSettings, and TunnelCommandCoordinator across kill switch levels, On Demand, Wi-Fi trust,
+  // manual Stop, relaunch, and downgrade.
+  static func protectionAndWifiContractCheck(defaults: UserDefaults) async throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    guard let fixtureURL else { throw Failure(message: "protection_and_wifi.json fixture not found") }
+    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any] ?? [:]
+    guard root["schemaVersion"] as? Int == 1 else {
+      throw Failure(message: "unexpected protection_and_wifi.json schemaVersion")
+    }
+
+    func parseLevel(_ value: Any?) throws -> AppleKillSwitchLevel {
+      guard let raw = value as? String, let level = AppleKillSwitchLevel(rawValue: raw) else {
+        throw Failure(message: "invalid kill switch level: \(value ?? "nil")")
+      }
+      return level
+    }
+    func optionalBool(_ value: Any?) -> Bool? {
+      if value == nil || value is NSNull { return nil }
+      return value as? Bool
+    }
+    func expectedRule(_ raw: [String: Any]) throws -> NEOnDemandRule {
+      let action = raw["action"] as? String ?? ""
+      let rule: NEOnDemandRule
+      switch action {
+      case "connect": rule = NEOnDemandRuleConnect()
+      case "ignore": rule = NEOnDemandRuleIgnore()
+      default: throw Failure(message: "unexpected rule action: \(action)")
+      }
+      switch raw["interfaceType"] as? String {
+      case "any": rule.interfaceTypeMatch = .any
+      case "wifi": rule.interfaceTypeMatch = .wiFi
+      default: throw Failure(message: "unexpected rule interfaceType: \(raw["interfaceType"] ?? "nil")")
+      }
+      if let ssids = raw["ssidMatch"] as? [String] { rule.ssidMatch = ssids }
+      return rule
+    }
+    func evaluate(_ rules: [NEOnDemandRule], onWiFi: Bool, ssid: String?) -> NEOnDemandRuleAction {
+      for rule in rules {
+        let interfaceOK: Bool
+        switch rule.interfaceTypeMatch {
+        case .any: interfaceOK = true
+        case .wiFi: interfaceOK = onWiFi
+        default: interfaceOK = false
+        }
+        guard interfaceOK else { continue }
+        if let allowed = rule.ssidMatch {
+          guard onWiFi, let ssid, allowed.contains(ssid) else { continue }
+        }
+        return rule.action
+      }
+      return .ignore
+    }
+
+    var killSwitchChecked = 0
+    for testCase in root["killSwitchCases"] as? [[String: Any]] ?? [] {
+      killSwitchChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let kind = testCase["kind"] as? String ?? ""
+      let expect = testCase["expect"] as? [String: Any] ?? [:]
+      let expectedLevel = try parseLevel(expect["level"])
+      let expectedRetains = expect["retainsProtection"] as? Bool == true
+      switch kind {
+      case "derive":
+        let includeAll = testCase["includeAllNetworks"] as? Bool == true
+        let protect = optionalBool(testCase["protectOnFailure"])
+        let derived = AppleKillSwitchLevel.level(includeAllNetworks: includeAll, protectOnFailure: protect)
+        let retains = AppleKillSwitchLevel.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect)
+        guard derived == expectedLevel, retains == expectedRetains else {
+          throw Failure(message: "\(name): got (\(derived.rawValue), \(retains))")
+        }
+        var args: [String: Any] = ["includeAllNetworks": includeAll]
+        if let protect { args["protectOnFailure"] = protect }
+        let appSettings = try AppTunnelSettings(arguments: args)
+        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): AppTunnelSettings mismatch (\(appSettings.killSwitchLevel.rawValue), \(appSettings.retainsProtection))")
+        }
+      case "transition":
+        let initial = testCase["initial"] as? [String: Any] ?? [:]
+        var includeAll = initial["includeAllNetworks"] as? Bool == true
+        var protect = optionalBool(initial["protectOnFailure"])
+        for rawStep in testCase["steps"] as? [String] ?? [] {
+          let flags = AppleKillSwitchLevel.flags(for: try parseLevel(rawStep))
+          includeAll = flags.includeAllNetworks
+          protect = flags.protectOnFailure
+        }
+        let expectedIncludeAll = expect["includeAllNetworks"] as? Bool == true
+        let expectedProtect = optionalBool(expect["protectOnFailure"])
+        guard AppleProtectionPolicy.level(includeAllNetworks: includeAll, protectOnFailure: protect) == expectedLevel,
+              includeAll == expectedIncludeAll, protect == expectedProtect,
+              AppleProtectionPolicy.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect) == expectedRetains else {
+          throw Failure(message: "\(name): transition flags mismatch (\(includeAll), \(String(describing: protect)))")
+        }
+        let appSettings = try AppTunnelSettings(arguments: [
+          "includeAllNetworks": includeAll, "protectOnFailure": protect == true,
+        ])
+        guard appSettings.killSwitchLevel == expectedLevel, appSettings.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): AppTunnelSettings transition mismatch")
+        }
+      case "versionDowngrade":
+        let flags = AppleKillSwitchLevel.flags(for: try parseLevel(testCase["chosenLevel"]))
+        let saved = try AppTunnelSettings(arguments: [
+          "includeAllNetworks": flags.includeAllNetworks, "protectOnFailure": flags.protectOnFailure == true,
+        ])
+        var oldWrite = try JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as! [String: Any]
+        oldWrite.removeValue(forKey: "protectOnFailure")
+        let downgraded = try AppTunnelSettings(arguments: oldWrite)
+        guard downgraded.killSwitchLevel == expectedLevel,
+              downgraded.includeAllNetworks == (expect["includeAllNetworks"] as? Bool == true),
+              !downgraded.protectOnFailure,
+              downgraded.retainsProtection == expectedRetains else {
+          throw Failure(message: "\(name): downgraded AppTunnelSettings mismatch")
+        }
+      default:
+        throw Failure(message: "unknown killSwitchCases kind: \(kind)")
+      }
+    }
+
+    var onDemandChecked = 0
+    for testCase in root["onDemandCases"] as? [[String: Any]] ?? [] {
+      onDemandChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let input = testCase["input"] as? [String: Any] ?? [:]
+      let expect = testCase["expect"] as? [String: Any] ?? [:]
+      let settings = AppleProtectionSettings(
+        includeAllNetworks: input["includeAllNetworks"] as? Bool == true,
+        protectOnFailure: optionalBool(input["protectOnFailure"]),
+        enforceRoutes: input["enforceRoutes"] as? Bool == true,
+        disconnectOnSleep: input["disconnectOnSleep"] as? Bool == true,
+        onDemandEnabled: input["onDemandEnabled"] as? Bool == true,
+        connectOnUntrustedWiFi: input["connectOnUntrustedWiFi"] as? Bool == true,
+        trustedWiFiNetworks: input["trustedWiFiNetworks"] as? [String] ?? []
+      )
+      let armed = AppleProtectionPolicy.isUntrustedWiFiArmed(
+        connectOnUntrustedWiFi: settings.connectOnUntrustedWiFi,
+        coordinatorArmed: input["coordinatorArmed"] as? Bool == true,
+        intentConnected: input["intentConnected"] as? Bool == true,
+        recoveryEnabled: input["recoveryEnabled"] as? Bool == true
+      )
+      let rules = AppleProtectionPolicy.onDemandRules(
+        allowOnDemand: input["allowOnDemand"] as? Bool == true,
+        settings: settings,
+        untrustedWiFiArmed: armed
+      )
+      let expectedRules = try (expect["rules"] as? [[String: Any]] ?? []).map(expectedRule)
+      let proto = NETunnelProviderProtocol()
+      settings.apply(to: proto)
+      let expectedProto = expect["protocol"] as? [String: Any] ?? [:]
+      let restartAllowed = AppleProtectionPolicy.allowsAutomaticProviderRestart(
+        includeAllNetworks: settings.includeAllNetworks,
+        protectOnFailure: settings.protectOnFailure,
+        installedIncludeAllNetworks: input["installedIncludeAllNetworks"] as? Bool == true
+      )
+      guard settings.killSwitchLevel == (try parseLevel(expect["level"])),
+            settings.retainsProtection == (expect["retainsProtection"] as? Bool == true),
+            restartAllowed == (expect["allowsAutomaticProviderRestart"] as? Bool == true),
+            armed == (expect["untrustedWiFiArmed"] as? Bool == true),
+            !rules.isEmpty == (expect["onDemandEnabled"] as? Bool == true),
+            TunnelCommandCoordinator.sameRules(rules, expectedRules),
+            settings.matches(proto),
+            proto.includeAllNetworks == (expectedProto["includeAllNetworks"] as? Bool == true),
+            proto.enforceRoutes == (expectedProto["enforceRoutes"] as? Bool == true),
+            proto.disconnectOnSleep == (expectedProto["disconnectOnSleep"] as? Bool == true) else {
+        throw Failure(message: "\(name): On Demand/protection contract mismatch")
+      }
+    }
+
+    var wifiTrustChecked = 0
+    for testCase in root["wifiTrustCases"] as? [[String: Any]] ?? [] {
+      wifiTrustChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let trusted = testCase["trusted"] as? [String] ?? []
+      let onWiFi = testCase["onWiFi"] as? Bool == true
+      let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
+      let expectConnect = testCase["expectConnect"] as? Bool == true
+      if onWiFi {
+        guard AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted) == expectConnect else {
+          throw Failure(message: "\(name): shouldConnectOnWiFi mismatch")
+        }
+      }
+      let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
+      let action = evaluate(rules, onWiFi: onWiFi, ssid: ssid)
+      guard (action == .connect) == expectConnect else {
+        throw Failure(message: "\(name): untrustedWiFiRules evaluated to \(action.rawValue), expected connect=\(expectConnect)")
+      }
+    }
+
+    // End-to-end manual Stop + relaunch persistence through TunnelCommandCoordinator + AppleProtectionPolicy.
+    let isolatedSuite = "com.elarni.protection-wifi-contract.\(UUID())"
+    let isolatedDefaults = UserDefaults(suiteName: isolatedSuite)!
+    defer { isolatedDefaults.removePersistentDomain(forName: isolatedSuite) }
+    let firstLaunch = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    firstLaunch.armUntrustedWiFi()
+    let relaunchedArmed = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    guard AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedArmed.untrustedWiFiArmed,
+      intentConnected: relaunchedArmed.intent == .connected, recoveryEnabled: false
+    ) else {
+      throw Failure(message: "armed untrusted Wi-Fi did not survive relaunch")
+    }
+    try relaunchedArmed.persist(.disconnected)
+    let relaunchedStopped = TunnelCommandCoordinator(defaults: isolatedDefaults)
+    guard !AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedStopped.untrustedWiFiArmed,
+      intentConnected: relaunchedStopped.intent == .connected, recoveryEnabled: false
+    ) else {
+      throw Failure(message: "manual Stop did not pause untrusted Wi-Fi across relaunch")
+    }
+    let stoppedRules = AppleProtectionPolicy.onDemandRules(
+      allowOnDemand: false, onDemandEnabled: true, retainsProtection: true,
+      connectOnUntrustedWiFi: true, untrustedWiFiArmed: false, trustedWiFiNetworks: ["Home"]
+    )
+    guard stoppedRules.isEmpty else {
+      throw Failure(message: "manual Stop produced non-empty On Demand rules")
+    }
+    guard killSwitchChecked >= 15, onDemandChecked >= 15, wifiTrustChecked >= 10 else {
+      throw Failure(message: "incomplete fixture replay (\(killSwitchChecked), \(onDemandChecked), \(wifiTrustChecked))")
+    }
+    print("PASS protection_and_wifi.json contract (\(killSwitchChecked) kill switch, \(onDemandChecked) On Demand, \(wifiTrustChecked) Wi-Fi trust)")
+  }
+
   // Off <-> Standard is a policy-only change: while the tunnel is connected, reconnecting or still connecting, with
   // the user's On Demand off, it neither stops nor starts the provider and leaves its plan and digest as they were;
   // only the unconditional Connect rule comes and goes. A preference save that fails puts the previous rule back.
@@ -6610,6 +8589,231 @@ struct NativeControlChecks {
     print("PASS under Standard a stopped core restarts live only on the native backend with recovery off; " +
       "otherwise it stays failed with its routes and Connect rule until the user reconnects")
   }
+
+  // Synthetic parity check: macOS GUI HostRecorder matches Go flightrecorder's schema, token rules,
+  // rotation, retention pruning, symlink/O_NOFOLLOW safety, and non-diagnostics idle/build restrictions.
+  static func diagnosticLogSyntheticParityCheck() throws {
+    guard !DiagnosticLog.always, !DiagnosticLog.isCollecting else {
+      throw Failure(message: "non-diagnostics build must keep DiagnosticLog.always == false and start idle")
+    }
+    DiagnosticLog.record("app_state", ["build": 1])
+    let expectedKinds: Set<String> = [
+      "app_state", "network_path", "path_restart", "path_restart_done", "provider_boundary", "provider_start",
+      "provider_stop", "sleep", "wake", "runtime_metrics", "settings", "subscription_refresh",
+    ]
+    guard DiagnosticLog.fileBytes == 8 << 20, DiagnosticLog.retainedBytes == 256 << 20,
+          DiagnosticLog.retentionSeconds == 72 * 3600, DiagnosticLog.allowedKinds == expectedKinds else {
+      throw Failure(message: "DiagnosticLog constants or allowedKinds drifted from flightrecorder")
+    }
+    guard DiagnosticLog.validToken("a"), DiagnosticLog.validToken("valid_key_09"),
+          DiagnosticLog.validToken(String(repeating: "k", count: 64)), !DiagnosticLog.validToken(""),
+          !DiagnosticLog.validToken(String(repeating: "k", count: 65)), !DiagnosticLog.validToken("Upper"),
+          !DiagnosticLog.validToken("has-dash"), !DiagnosticLog.validToken("has space") else {
+      throw Failure(message: "DiagnosticLog.validToken rules drifted")
+    }
+    let maxValues = Dictionary(uniqueKeysWithValues: (0..<32).map { ("k_\($0)", Int64($0)) })
+    var tooMany = maxValues; tooMany["k_32"] = 32
+    guard expectedKinds.allSatisfy({ DiagnosticLog.acceptsEvent($0, values: maxValues) }),
+          !DiagnosticLog.acceptsEvent("unknown_kind", values: [:]),
+          !DiagnosticLog.acceptsEvent("collector_started", values: [:]),
+          !DiagnosticLog.acceptsEvent("app_state", values: tooMany),
+          !DiagnosticLog.acceptsEvent("app_state", values: ["Bad-Key": 1]) else {
+      throw Failure(message: "DiagnosticLog.acceptsEvent rules drifted")
+    }
+
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("elarni-diag-parity-\(UUID())")
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    // 1. Common JSONL schema & collector_started fields with production retention defaults.
+    let schemaDir = root.appendingPathComponent("schema", isDirectory: true)
+    try fm.createDirectory(at: schemaDir, withIntermediateDirectories: true)
+    let recorder = DiagnosticLog.HostRecorder(directory: schemaDir, role: "host")
+    let t0 = Date(timeIntervalSince1970: 1_700_000_000.123)
+    recorder.writeStartEvent(at: t0)
+    recorder.write(name: "app_state", values: ["build": 45, "generation": 2], at: t0.addingTimeInterval(0.5))
+    recorder.write(name: "sleep", values: [:], at: t0.addingTimeInterval(1.0))
+    recorder.close()
+    let segmentName = recorder.currentFile
+    guard !recorder.writeFailed, segmentName.hasPrefix("rvdiag-host-\(getpid())-"),
+          segmentName.hasSuffix("-000001.jsonl") else {
+      throw Failure(message: "unexpected segment state or filename: \(segmentName)")
+    }
+    let lines = try String(contentsOf: schemaDir.appendingPathComponent(segmentName), encoding: .utf8)
+      .split(separator: "\n", omittingEmptySubsequences: true)
+    guard lines.count == 3 else { throw Failure(message: "expected 3 JSONL lines, got \(lines.count)") }
+    let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let parsed = try lines.map { try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any] }
+    let startEntry = parsed[0]
+    guard Set(startEntry.keys) == ["event", "time", "monotonicMs", "pid", "role", "values"],
+          startEntry["event"] as? String == "collector_started", startEntry["role"] as? String == "host",
+          startEntry["pid"] as? Int == Int(getpid()), (startEntry["monotonicMs"] as? Int64 ?? -1) >= 0,
+          let ts = startEntry["time"] as? String, ts.hasSuffix("Z"), iso.date(from: ts) != nil,
+          (startEntry["values"] as? [String: Int64]) == ["schema": 2, "retention_hours": 72, "retained_bytes": 256 << 20],
+          parsed[1]["event"] as? String == "app_state",
+          (parsed[1]["values"] as? [String: Int64]) == ["build": 45, "generation": 2],
+          parsed[2]["event"] as? String == "sleep", parsed[2]["values"] == nil else {
+      throw Failure(message: "synthetic JSONL entries drifted from flightrecorder schema: \(parsed)")
+    }
+
+    // 2. Rotation, byte-cap + age pruning, and symlink/unrelated-file preservation.
+    let rotDir = root.appendingPathComponent("rotation", isDirectory: true)
+    let secretDir = root.appendingPathComponent("secret", isDirectory: true)
+    try fm.createDirectory(at: rotDir, withIntermediateDirectories: true)
+    try fm.createDirectory(at: secretDir, withIntermediateDirectories: true)
+    let secretFile = secretDir.appendingPathComponent("private.json")
+    try Data("private-secret".utf8).write(to: secretFile)
+    let unrelated = rotDir.appendingPathComponent("profile.json")
+    try Data("unrelated".utf8).write(to: unrelated)
+    let symlinkSeg = rotDir.appendingPathComponent("rvdiag-symlink-000001.jsonl")
+    try fm.createSymbolicLink(at: symlinkSeg, withDestinationURL: secretFile)
+    let expiredSeg = rotDir.appendingPathComponent("rvdiag-expired-000001.jsonl")
+    try Data("{\"event\":\"old\"}\n".utf8).write(to: expiredSeg)
+    let now = Date()
+    try fm.setAttributes([.modificationDate: now.addingTimeInterval(-120)], ofItemAtPath: expiredSeg.path)
+
+    let rot = DiagnosticLog.HostRecorder(
+      directory: rotDir, role: "host", fileBytes: 256, retainedBytes: 1024, retentionSeconds: 60, prefix: "rvdiag-rot"
+    )
+    // First rotation removes the expired segment by age alone (total 16 B <= retainedBytes - fileBytes = 768 B).
+    rot.write(name: "runtime_metrics", values: ["seq": 0, "heap": 0], at: now)
+    guard !rot.writeFailed, !fm.fileExists(atPath: expiredSeg.path),
+          fm.fileExists(atPath: unrelated.path), (try? fm.destinationOfSymbolicLink(atPath: symlinkSeg.path)) != nil else {
+      throw Failure(message: "age pruning did not remove expired segment on first rotation")
+    }
+    for i in 1..<24 { rot.write(name: "runtime_metrics", values: ["seq": Int64(i), "heap": Int64(i * 1024)], at: now) }
+    rot.close()
+    let rotSegs = try fm.contentsOfDirectory(atPath: rotDir.path)
+      .filter { $0.hasPrefix("rvdiag-rot-") && $0.hasSuffix(".jsonl") }.sorted()
+    let totalBytes = try rotSegs.reduce(Int64(0)) { sum, name in
+      sum + ((try fm.attributesOfItem(atPath: rotDir.appendingPathComponent(name).path)[.size] as? NSNumber)?.int64Value ?? 0)
+    }
+    guard !rot.writeFailed, rotSegs.count >= 2, !rotSegs.contains("rvdiag-rot-000001.jsonl"),
+          totalBytes <= 1024 + 256, !fm.fileExists(atPath: expiredSeg.path),
+          fm.fileExists(atPath: unrelated.path), (try? fm.destinationOfSymbolicLink(atPath: symlinkSeg.path)) != nil,
+          try String(contentsOf: secretFile, encoding: .utf8) == "private-secret" else {
+      throw Failure(message: "rotation/pruning parity failed: segs=\(rotSegs) bytes=\(totalBytes)")
+    }
+
+    // 3. O_CREAT | O_EXCL | O_NOFOLLOW refuses planted regular files and symlinks without modifying them.
+    let planted = rotDir.appendingPathComponent("rvdiag-planted-000001.jsonl")
+    try Data("planted\n".utf8).write(to: planted)
+    let plantedRec = DiagnosticLog.HostRecorder(directory: rotDir, role: "host", prefix: "rvdiag-planted")
+    plantedRec.write(name: "app_state", values: ["build": 1], at: now); plantedRec.close()
+    let symlinkRec = DiagnosticLog.HostRecorder(directory: rotDir, role: "host", prefix: "rvdiag-symlink")
+    symlinkRec.write(name: "app_state", values: ["build": 1], at: now); symlinkRec.close()
+    guard plantedRec.writeFailed, try String(contentsOf: planted, encoding: .utf8) == "planted\n",
+          symlinkRec.writeFailed, try String(contentsOf: secretFile, encoding: .utf8) == "private-secret" else {
+      throw Failure(message: "HostRecorder appended to planted file or followed symlink")
+    }
+    print("PASS macOS DiagnosticLog matches flightrecorder schema, token rules, rotation, retention pruning, and symlink safety")
+  }
+
+  /// Replays `native/elarni-domain/tests/fixtures/route_plans.json` against live Rust FFI
+  /// (`RoutingDomainDecoder.request("routePlan", ...)`) and macOS `AppTunnelSettings`.
+  static func routePlanContractChecks() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent() // Checks
+      .deletingLastPathComponent() // macos
+      .deletingLastPathComponent() // repo root
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/route_plans.json")
+    let data = try Data(contentsOf: url)
+    guard let fixture = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let cidrChecks = fixture["cidrChecks"] as? [[String: Any]],
+          let cases = fixture["cases"] as? [[String: Any]] else {
+      throw Failure(message: "failed to parse route_plans.json fixture")
+    }
+    guard cidrChecks.count >= 20 else {
+      throw Failure(message: "expected >= 20 cidrChecks, saw \(cidrChecks.count)")
+    }
+
+    // After cutover onto Rust routePlan, macOS AppTunnelSettings matches every strict Rust cidrCheck
+    // with zero permissive divergences (rejecting IPv4-mapped IPv6, zone IDs, signed/+leading-zero masks).
+    for item in cidrChecks {
+      guard let input = item["input"] as? String else { throw Failure(message: "missing cidrCheck input") }
+      let expected = item["canonical"] as? String
+      let parsed = try? AppTunnelSettings(arguments: ["excludedRoutes": [input]], base: .defaults).excludedRoutes.first
+      guard parsed == expected else {
+        throw Failure(message: "macOS AppTunnelSettings cidrCheck '\(input)': got \(String(describing: parsed)), want \(String(describing: expected))")
+      }
+    }
+
+    // enforceRoutes rejects non-canonical /0 masks (canonicalized to /0 by Rust routePlan).
+    do {
+      let nonCanonicalZero = try AppTunnelSettings(
+        arguments: ["includedRoutes": ["255.255.255.255/0"], "enforceRoutes": true],
+        base: .defaults
+      )
+      guard nonCanonicalZero.includedRoutes == ["0.0.0.0/0"] else {
+        throw Failure(message: "255.255.255.255/0 did not canonicalize to 0.0.0.0/0")
+      }
+      try nonCanonicalZero.validateRoutePolicy()
+      throw Failure(message: "enforceRoutes accepted non-canonical 255.255.255.255/0")
+    } catch RunnerTunnelError.invalidRouteEnforcement {}
+
+    // Live FFI replay across all 5 platforms + macOS AppTunnelSettings parity.
+    // With includeAllNetworks=true and IPv4-only includedRoutes, Rust routePlan expands baseIncluded
+    // to dual-stack (routesIpv6: true), while AppTunnelSettings.routesIPv6 matches TunnelSettingsFactory
+    // (which keeps includedRoutes as configured and passes keepDiscovery: includeAllNetworks).
+    let appleIncludeAllV4OnlyCase = "macos: includeAllNetworks with ipv4-only include captures ipv6"
+    var macCases = 0
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let want = entry["response"] as? [String: Any],
+            let platform = payload["platform"] as? String else {
+        throw Failure(message: "malformed route_plans.json case")
+      }
+      let got = try RoutingDomainDecoder.request("routePlan", payload: payload)
+      let gotData = try JSONSerialization.data(withJSONObject: got, options: [.sortedKeys])
+      let wantData = try JSONSerialization.data(withJSONObject: want, options: [.sortedKeys])
+      guard gotData == wantData else {
+        throw Failure(message: "live FFI routePlan mismatch for \(name)")
+      }
+      guard platform == "macos" else { continue }
+      macCases += 1
+
+      let ok = (want["ok"] as? Bool) ?? false
+      let args: [String: Any] = [
+        "includedRoutes": payload["includedRoutes"] ?? [],
+        "excludedRoutes": payload["excludedRoutes"] ?? [],
+        "includeAllNetworks": (payload["includeAllNetworks"] as? Bool) ?? false,
+        "hideVPNIcon": (payload["hideVpnIcon"] as? Bool) ?? false,
+        "enforceRoutes": (payload["enforceRoutes"] as? Bool) ?? false,
+      ]
+      if !ok {
+        let error = want["error"] as? String
+        do {
+          let settings = try AppTunnelSettings(arguments: args, base: .defaults)
+          try settings.validateRoutePolicy()
+          throw Failure(message: "macOS AppTunnelSettings accepted invalid case \(name)")
+        } catch RunnerTunnelError.invalidRouteEnforcement where error == "invalidRouteEnforcement" {
+        } catch RunnerTunnelError.invalidSettings where error != "invalidRouteEnforcement" {
+        }
+        continue
+      }
+
+      let settings = try AppTunnelSettings(arguments: args, base: .defaults)
+      try settings.validateRoutePolicy()
+      guard settings.includedRoutes == (want["canonicalIncluded"] as? [String]),
+            settings.excludedRoutes == (want["canonicalExcluded"] as? [String]) else {
+        throw Failure(message: "macOS canonical routes mismatch for \(name)")
+      }
+      let wantIPv6 = (want["routesIpv6"] as? Bool) ?? false
+      if name == appleIncludeAllV4OnlyCase {
+        guard wantIPv6 && !settings.routesIPv6 else {
+          throw Failure(message: "expected TunnelPlan routesIPv6 semantics for \(name)")
+        }
+      } else {
+        guard settings.routesIPv6 == wantIPv6 else {
+          throw Failure(message: "macOS routesIPv6 mismatch for \(name): got \(settings.routesIPv6), want \(wantIPv6)")
+        }
+      }
+    }
+    guard macCases >= 8 else { throw Failure(message: "expected >= 8 macos cases, saw \(macCases)") }
+    print("PASS routePlan v1 FFI (\(cases.count) cases) and macOS AppTunnelSettings parity (\(cidrChecks.count) strict CIDR checks, \(macCases) macOS cases)")
+  }
 }
 
 final class SwitchManager: NETunnelProviderManager {
@@ -6866,5 +9070,59 @@ final class ControlMessenger: NSObject, FlutterBinaryMessenger {
     if let error = value as? FlutterError { throw NativeControlChecks.Failure(message: "\(method): \(error.code)") }
     guard let result = value as? [String: Any] else { throw NativeControlChecks.Failure(message: "invalid \(method) reply") }
     return result
+  }
+}
+
+/// A feed on loopback that answers every request with `body`, for checks of a provider's own lines.
+final class LoopbackFeed: @unchecked Sendable {
+  private let lock = NSLock()
+  private var text: String
+  private let socket: Int32
+  let port: UInt16
+  var body: String {
+    get { lock.withLock { text } }
+    set { lock.withLock { text = newValue } }
+  }
+
+  init(body: String) throws {
+    text = body
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw NativeControlChecks.Failure(message: "feed socket") }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafeMutablePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.bind(fd, $0, length) == 0 && listen(fd, 8) == 0 && getsockname(fd, $0, &length) == 0
+      }
+    }
+    guard bound else { Darwin.close(fd); throw NativeControlChecks.Failure(message: "feed bind") }
+    socket = fd
+    port = UInt16(bigEndian: address.sin_port)
+    let listening = fd
+    Thread.detachNewThread { [weak self] in
+      while true {
+        let client = accept(listening, nil, nil)
+        guard client >= 0 else { return }
+        var request = Data(), buffer = [UInt8](repeating: 0, count: 4096)
+        while !request.contains(Data("\r\n\r\n".utf8)) {
+          let count = read(client, &buffer, buffer.count)
+          guard count > 0 else { break }
+          request.append(contentsOf: buffer[0..<count])
+        }
+        let body = Data((self?.body ?? "").utf8)
+        var reply = Data("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+        reply.append(body)
+        _ = reply.withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+        Darwin.close(client)
+      }
+    }
+  }
+
+  func close() {
+    Darwin.shutdown(socket, SHUT_RDWR)
+    Darwin.close(socket)
   }
 }

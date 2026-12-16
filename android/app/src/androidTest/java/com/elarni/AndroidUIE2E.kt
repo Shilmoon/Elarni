@@ -86,6 +86,14 @@ class AndroidUIE2E {
         ui.waitUntil(5000) { ui.onAllNodes(match).fetchSemanticsNodes().isNotEmpty() }
         ui.onNode(match).assertIsDisplayed().performClick()
     }
+    /** New profile's dialog, which asks only for a name: types [name] when given, then Create. No editor opens. */
+    private fun createProfile(name: String? = null) {
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-new-profile-name").fetchSemanticsNodes().isNotEmpty() }
+        if (name != null) ui.onNodeWithTag("routing-new-profile-name").performTextReplacement(name)
+        ui.onNodeWithTag("routing-new-profile-create").performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-new-profile-name").fetchSemanticsNodes().isEmpty() }
+        ui.onNodeWithTag("routing-editor").assertDoesNotExist()
+    }
     /** Shows the routing profile [name] on the Routing tab, picked from its sheet; [line] is what the sheet says under the name. */
     private fun viewRouting(name: String, line: String? = null) {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
@@ -216,20 +224,24 @@ class AndroidUIE2E {
         assertEquals(id, snapshot().assignments.getString(snapshot().sources.single().getString("id")))
     }
 
-    // With no routing profile yet, a subscription's routing choice and Settings > DNS offer New profile. Each saves one
-    // more profile and assigns none; Settings opens it on its DNS.
+    // With no routing profile yet, a subscription's routing choice and Settings > DNS offer New profile. Each adds one
+    // more profile and assigns none; the subscription asks only for its name, Settings opens it on its DNS.
     @Test fun emptyRoutingChoicesOfferNewProfile() {
         call("import", obj("text" to "socks://127.0.0.1:1080#Fixture"))
         val source = snapshot().sources.single()
         ui.onNode(hasText("Subscriptions") and hasClickAction()).performClick()
         click(source.string("name"))
         click("New profile")
-        ui.onNodeWithTag("routing-editor").assertExists()
-        saveRoutingEditor()
+        createProfile()
         ui.waitUntil(5000) { snapshot().routes.size == 1 }
+        assertEquals("My routing", snapshot().routes.single().string("name"))
         assertEquals("", snapshot().assignments.string(source.string("id")))
         // Once there is one, the choice offers it instead.
         ui.onNode(hasText("New profile") and hasClickAction()).assertDoesNotExist()
+        // The Routing tab shows it, though no subscription runs it.
+        ui.onNode(hasText("Routing") and hasClickAction()).performClick()
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-actions").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNode(hasTestTag("routing-profile-picker") and (hasText("My routing") or hasAnyDescendant(hasText("My routing")))).assertExists()
 
         call("deleteRouting", obj("id" to snapshot().routes.single().string("id")))
         call("settings", obj("settings" to obj("profileDNSMode" to "routing")))
@@ -270,11 +282,10 @@ class AndroidUIE2E {
         ui.onNodeWithTag("routing-host-address:0").performTextInput("not-an-address")
         dismissKeyboard()
         ui.onNodeWithTag("routing-editor-save").performClick()
-        ui.waitUntil(5000) { repo.state.value.error != null }
+        ui.waitUntil(5000) { ui.onAllNodesWithTag("routing-editor-error").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithTag("custom-dns-editor").assertExists()
         assertNull(customDns())
         assertEquals("inherit", snapshot().settings.string("profileDNSMode"))
-        ui.onNodeWithContentDescription("Dismiss").performClick()
 
         ui.onNodeWithTag("routing-host-remove:0").performScrollTo().performClick()
         ui.onNodeWithTag("routing-dns-ip:0").performScrollTo().performTextReplacement("203.0.113.53")
@@ -310,10 +321,13 @@ class AndroidUIE2E {
     @Test fun rawRoutingSaveUsesVisibleTextAndRefreshesForm() {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
         clickNewProfile()
-        click("Advanced")
-        ui.onNodeWithText("Profile name").performTextReplacement("JSON fixture")
-        saveRoutingEditor()
+        // Without a name there is nothing to create.
+        ui.onNodeWithTag("routing-new-profile-name").performTextReplacement(" ")
+        ui.onNodeWithTag("routing-new-profile-create").assertIsNotEnabled()
+        createProfile("JSON fixture")
         ui.waitUntil(5000) { snapshot().routes.isNotEmpty() }
+        // The Routing tab stays, showing the profile just made.
+        ui.waitUntil(5000) { ui.onAllNodes(hasText("JSON fixture")).fetchSemanticsNodes().isNotEmpty() }
         viewRouting("JSON fixture"); routingMenu("Edit JSON")
         val jsonField = ui.onNode(hasText("Routing JSON") and hasSetTextAction())
         val defaults = JSONObject(jsonField.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.EditableText].text)
@@ -2523,8 +2537,10 @@ class AndroidUIE2E {
             .put("DirectSites", JSONArray(listOf("domain:example.ru", "full:bank.example"))).put("DirectIp", JSONArray(listOf("192.0.2.0/24")))
             .put("ProxySites", JSONArray(listOf("domain:video.example"))).toString()))
         val id = snapshot().routes.single().string("id")
-        call("saveRouting", obj("text" to profile("Other fixture").toString()))
-        val other = snapshot().routes.single { it.string("id") != id }.string("id")
+        // A save that makes a profile names it, whatever else the catalog holds; a save over one names none.
+        val other = call("saveRouting", obj("text" to profile("Other fixture").toString())).getString("routeId")
+        assertEquals(snapshot().routes.single { it.string("id") != id }.string("id"), other)
+        assertFalse(call("saveRouting", obj("id" to other, "text" to profile("Other fixture").toString())).has("routeId"))
         call("assignRouting", obj("id" to source, "routeId" to id))
         // Settings is in the Apps list with its own route: direct, as the list's Bypass mode sends it.
         call("settings", obj("settings" to Settings.defaults().put("perAppMode", "bypass").put("perAppProcesses", JSONArray(listOf("com.android.settings")))))
@@ -3083,6 +3099,9 @@ class AndroidUIE2E {
         ui.onNode(hasText("Routing") and hasClickAction()).performClick()
         audit("Routing")
         clickNewProfile()
+        audit("new profile")
+        createProfile()
+        routingMenu("Edit routing and DNS")
         audit("routing editor")
         click("DNS")
         audit("routing editor DNS")

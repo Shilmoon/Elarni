@@ -11,6 +11,7 @@
 #include <thread>
 #include <flutter/method_result_functions.h>
 #include "../runner/utils.h"
+#include "../../native/shared/version_folder_fixture_json.h"
 
 static std::atomic<int> icon_calls{0};
 static std::atomic<DWORD> icon_thread{0};
@@ -117,6 +118,85 @@ bool MakeShortcut(const std::wstring& shortcut, const std::wstring& target) {
       SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link.As(&file)) && SUCCEEDED(file->Save(shortcut.c_str(), TRUE));
 }
 
+using elarni::test_fixture::FixtureJson;
+
+std::string ReadFixtureFile(const std::wstring& path) {
+  const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return {};
+  std::string out;
+  char chunk[4096];
+  DWORD got = 0;
+  while (ReadFile(file, chunk, static_cast<DWORD>(sizeof(chunk)), &got, nullptr) && got > 0) out.append(chunk, got);
+  CloseHandle(file);
+  return out;
+}
+
+std::wstring WideFromUTF8(const std::string& text) {
+  return std::wstring(winrt::to_hstring(text));
+}
+
+void ReplayVersionFolderFixture() {
+  const std::wstring relative = L"native\\elarni-domain\\tests\\fixtures\\version_folder_cases.json";
+  std::string raw = ReadFixtureFile(relative);
+  if (raw.empty()) {
+    std::wstring here = WideFromUTF8(__FILE__);
+    for (int up = 0; up < 3; ++up) {
+      const auto sep = here.find_last_of(L"\\/");
+      if (sep != std::wstring::npos) here.resize(sep);
+    }
+    raw = ReadFixtureFile(here + L"\\" + relative);
+  }
+  Require(!raw.empty(), "version_folder_cases.json fixture missing");
+  size_t pos = 0;
+  FixtureJson root;
+  Require(elarni::test_fixture::Parse(raw, pos, root) && root.kind == FixtureJson::Kind::kObject,
+      "version_folder_cases.json failed to parse");
+  const auto& name_cases = root.fields.at("versionNameCases").items;
+  Require(name_cases.size() >= 20, "version_folder_cases.json has fewer than 20 versionNameCases");
+  for (const auto& entry : name_cases) {
+    const auto name = WideFromUTF8(entry.fields.at("name").text);
+    const bool expected = entry.fields.at("expected").flag;
+    Require(elarni::version_folder::IsVersionName(name) == expected,
+        "IsVersionName disagreed with version_folder_cases.json");
+  }
+  size_t windows_cases = 0;
+  for (const auto& entry : root.fields.at("folderRuleCases").items) {
+    if (entry.fields.at("platform").text != "windows") continue;
+    ++windows_cases;
+    const auto path = WideFromUTF8(entry.fields.at("path").text);
+    const auto& exp_root_field = entry.fields.at("expectedCandidateRoot");
+    const auto& exp_folder_field = entry.fields.at("expectedFolder");
+    const std::wstring expected_root = exp_root_field.kind == FixtureJson::Kind::kString
+        ? WideFromUTF8(exp_root_field.text) : std::wstring{};
+    const std::wstring expected_folder = exp_folder_field.kind == FixtureJson::Kind::kString
+        ? WideFromUTF8(exp_folder_field.text) : std::wstring{};
+    const auto& dir = entry.fields.at("directory");
+    const std::string status = dir.fields.at("status").text;
+    std::vector<std::wstring> entries;
+    if (status == "entries") {
+      for (const auto& item : dir.fields.at("entries").items) entries.push_back(WideFromUTF8(item.text));
+    }
+    Require(elarni::version_folder::CandidateRoot(path, elarni::version_folder::WindowsOptions()) == expected_root,
+        ("CandidateRoot disagreed for " + entry.fields.at("name").text).c_str());
+    const auto got = elarni::version_folder::VersionFolderRule(
+        path, elarni::version_folder::WindowsOptions(),
+        [&](const std::wstring& root_dir, auto&& on_entry) {
+          Require(root_dir == expected_root, "VersionFolderRule listed unexpected root");
+          if (status != "entries") return false;
+          for (const auto& name : entries) {
+            if (!on_entry(name)) break;
+          }
+          return true;
+        });
+    Require(got == expected_folder, ("VersionFolderRule disagreed for " + entry.fields.at("name").text).c_str());
+  }
+  Require(windows_cases > 0, "version_folder_cases.json contained no windows cases");
+  Require(ExecutableRule(L"C:\\Tools\\1.0\\tool.exe") == L"C:\\Tools\\1.0\\tool.exe" &&
+          VersionsRule(L"C:\\Tools\\1.0\\tool.exe").empty(),
+      "a shallow version folder widened to C:\\Tools\\");
+}
+
 int main() {
   winrt::init_apartment(winrt::apartment_type::single_threaded);
   try {
@@ -210,10 +290,12 @@ int main() {
     // version folder with each update, beside the previous one. A version folder matches the folder of
     // versions only when that folder holds nothing else.
     const auto versions = std::wstring(squirrel_temp) + L"elarni-versions-check-" + std::to_wstring(GetCurrentProcessId());
-    const auto claude = versions + L"\\claude-code", node = versions + L"\\node", mixed = versions + L"\\Mixed";
+    const auto claude = versions + L"\\claude-code", node = versions + L"\\node", mixed = versions + L"\\Mixed",
+        nested = versions + L"\\nested";
     const std::wstring version_folders[] = {versions, claude, claude + L"\\2.1.309", claude + L"\\2.1.309\\9078b9c1d466",
         claude + L"\\2.1.317", claude + L"\\2.1.317\\a33aa5518497", node, node + L"\\22.1.0", mixed, mixed + L"\\1.0",
-        mixed + L"\\plugins"};
+        mixed + L"\\plugins", nested, nested + L"\\1.0", nested + L"\\1.1", nested + L"\\1.0\\2.0",
+        nested + L"\\1.0\\plugins"};
     const std::wstring version_files[] = {claude + L"\\2.1.309\\9078b9c1d466\\claude.exe",
         claude + L"\\2.1.317\\a33aa5518497\\claude.exe", node + L"\\22.1.0\\node.exe", mixed + L"\\1.0\\tool.exe"};
     created = true;
@@ -227,6 +309,9 @@ int main() {
     for (size_t index = 0; index < std::size(version_files); ++index) version_rules[index] = ExecutableRule(version_files[index]);
     // A rule saved for a version that an update already removed.
     const auto stale = UpdateProofRule(claude + L"\\2.1.300\\0f1e2d3c4b5a\\claude.exe");
+    // A saved folder rule ending in a separator must check its own folder first and never bypass a mixed parent.
+    const auto nested_mixed_folder = UpdateProofRule(nested + L"\\1.0\\2.0\\");
+    const auto nested_clean_folder = UpdateProofRule(nested + L"\\1.0\\");
     // "Add to list" of a connection asks for one program's rule, off the window thread.
     auto rules_lookup = std::make_shared<RoutingApplicationLookup>();
     Reply versioned, exact;
@@ -248,6 +333,9 @@ int main() {
     Require(version_rules[2] == version_expected[2], "an executable in a version folder did not match its folder of versions");
     Require(version_rules[3] == version_expected[3], "a version folder beside other folders widened the rule");
     Require(stale == claude + L"\\", "a rule saved for a removed version was not offered the folder of versions");
+    Require(nested_mixed_folder.empty(), "a saved folder rule bypassed a mixed parent directory");
+    Require(nested_clean_folder == nested + L"\\", "a saved folder rule in a clean version directory did not widen");
+    ReplayVersionFolderFixture();
     std::puts("PASS apps in version folders, such as Claude Code, match every version");
     const auto* offered = std::get_if<std::string>(&versioned.value);
     Require(versioned.complete && !versioned.failed && versioned.thread == foreground && offered &&

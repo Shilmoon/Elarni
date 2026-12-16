@@ -3901,6 +3901,39 @@ void main() {
     );
   });
 
+  testWidgets('Home follows the active server without changing selection', (
+    tester,
+  ) async {
+    final control = FakeTunnelControl()..phase = 'connected';
+    control.automation['core'] = {'activeNodeID': 'b', 'switches': 1};
+    await pumpApp(tester, control);
+    final name = find.byKey(const Key('selected-server-name'));
+    expect(tester.widget<Text>(name).data, 'Node B');
+    expect(control.snapshot.selectedNodeId, 'a');
+    control.automation = {
+      ...control.automation,
+      'core': {'activeNodeID': 'a', 'switches': 2},
+    };
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(name).data, 'Node A');
+  });
+
+  testWidgets('a spent provider group reports failure and still allows Disconnect', (tester) async {
+    final statuses = <Map<Object?, Object?>>[];
+    final control = await pumpHidden(tester, statuses: statuses);
+    control.liveness = 'exhausted';
+    control.stateListener!();
+    await tester.pump();
+    expect(statuses.last, containsPair('state', 'failed'));
+    expect(statuses.last, containsPair('canConnect', false));
+    expect(statuses.last, containsPair('canDisconnect', true));
+    control.liveness = 'ok';
+    control.stateListener!();
+    await tester.pump();
+    expect(statuses.last, containsPair('state', 'connected'));
+  });
+
   testWidgets('hidden macOS window polls every 1 s when not calm', (
     tester,
   ) async {

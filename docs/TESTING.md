@@ -95,6 +95,30 @@ The macOS acceptance fixture has a loopback self-test: `scripts/check-macos-harn
 `python scripts/check-server-cores` downloads the newest Xray-core, 3x-ui and
 Remnawave cores, verifies their checksums and checks that imported clients carry
 TCP and UDP through each. Development checks runs it on Linux, Windows and macOS.
+It also runs the fork's XDNS client against each server core
+(`TestXDNSClientReachesUpstreamServerCores`).
+
+## XDNS fixtures
+
+`Vendor/libXray/share/xdns_traffic_test.go` carries VLESS with verified TLS over
+mKCP and the XDNS mask through a loopback authority in the same process: an
+8 KiB TCP and a 768-byte UDP echo, the same echo over plain mKCP, and a wrong TLS
+name, a wrong UUID and a silent resolver that must return no bytes. Client policy
+still refuses XDNS profiles; the tests build Xray configs directly.
+
+`TestXDNSThroughRecursiveResolvers` runs only when a lab names recursive
+resolvers that delegate the tunnel zone to the test's authority:
+
+```sh
+ELARNI_XDNS_AUTHORITY=127.0.0.1:25353 ELARNI_XDNS_DOMAIN=t.example.com \
+ELARNI_XDNS_RESOLVERS=127.0.0.1:25354,127.0.0.1:25355 \
+go test -count=1 -run '^TestXDNSThroughRecursiveResolvers$' ./Vendor/libXray/share
+```
+
+For a loopback lab, run Unbound (`module-config: "iterator"`, `do-not-query-localhost: no`)
+with a `stub-zone` for `t.example.com.` at `127.0.0.1@25353` on port 25354, and a
+second implementation, such as `dnsmasq --server=/t.example.com/127.0.0.1#25353`,
+on port 25355. Use only resolvers you run or are allowed to load.
 
 ## TUIC fixture
 

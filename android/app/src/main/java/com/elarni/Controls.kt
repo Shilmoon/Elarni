@@ -70,14 +70,29 @@ fun openConnectOutcome(expected: String, action: String?, token: String?): OpenC
 
 enum class ViewLinkAction { CONNECT, DISCONNECT, STATUS, IMPORT }
 
+/** Strictly decodes a v1 `classifyLinkAction` domain reply. */
+internal fun decodeLinkAction(reply: JSONObject): String? {
+    if ((reply.opt("schemaVersion") as? Int) != 1) throw AppFailure("invalid_input")
+    return when (reply.opt("kind") as? String) {
+        "nonCommand" -> if (reply.isNull("action")) null else throw AppFailure("invalid_input")
+        "action" -> (reply.opt("action") as? String)
+            ?.takeIf { it in setOf("connect", "disconnect", "toggle", "status") }
+            ?: throw AppFailure("invalid_input")
+        else -> throw AppFailure("invalid_input")
+    }
+}
+
 /** Classifies an exported `ACTION_VIEW` URI for confirmation or status display in [MainActivity]. */
-fun classifyViewLink(link: String, connection: String): ViewLinkAction {
-    val uri = runCatching { java.net.URI(link) }.getOrNull()
-    val action = if (link == link.trim() && uri != null && uri.scheme?.lowercase() in listOf("elarni", "incy", "happ") &&
-        uri.rawUserInfo == null && uri.port == -1 && uri.rawQuery == null && uri.rawFragment == null && uri.rawPath in listOf("", "/")) uri.host?.lowercase() else null
+fun classifyViewLink(
+    link: String,
+    connection: String,
+    classify: (String) -> JSONObject = { Native.domain("classifyLinkAction", obj("link" to it)) },
+): ViewLinkAction {
+    if (link.length > 4 * 1024 * 1024) return ViewLinkAction.IMPORT
+    val action = runCatching { decodeLinkAction(classify(link)) }.getOrNull()
     return when (action) {
-        "connect", "open" -> ViewLinkAction.CONNECT
-        "disconnect", "close" -> ViewLinkAction.DISCONNECT
+        "connect" -> ViewLinkAction.CONNECT
+        "disconnect" -> ViewLinkAction.DISCONNECT
         "toggle" -> if (connection in active) ViewLinkAction.DISCONNECT else ViewLinkAction.CONNECT
         "status" -> ViewLinkAction.STATUS
         else -> ViewLinkAction.IMPORT
@@ -269,7 +284,7 @@ suspend fun ElarniApplication.control(action: String): Boolean {
     repository.awaitReady()
     val state = repository.state.value
     val catalog = Catalog(state.catalog)
-    val running = state.connection in active
+    val running = state.controlConnection in active
     if (action == ACTION_DISCONNECT || action == ACTION_TOGGLE && running) {
         if (state.connection != "disconnected" || catalog.data.optBoolean("connectionIntent")) repository.requestStop()
         return true
@@ -346,7 +361,7 @@ class RemoteControl : BroadcastReceiver() {
                     refused()
                     false
                 } else {
-                    resolvedAction.set(resolveControlAction(action, state.connection))
+                    resolvedAction.set(resolveControlAction(action, state.controlConnection))
                     xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
                     hasSelection.set(catalog.selected.isNotEmpty())
                     true
@@ -415,7 +430,7 @@ class WidgetToggle : BroadcastReceiver() {
                 app.repository.awaitReady()
                 val state = app.repository.state.value
                 val catalog = Catalog(state.catalog)
-                resolvedAction.set(resolveControlAction(ACTION_TOGGLE, state.connection))
+                resolvedAction.set(resolveControlAction(ACTION_TOGGLE, state.controlConnection))
                 xrayTunEnabled.set(catalog.settings.optBoolean("xrayTunEnabled", true))
                 hasSelection.set(catalog.selected.isNotEmpty())
                 true
@@ -496,8 +511,8 @@ object Widgets {
     }
     private fun views(app: ElarniApplication, state: AppState) = RemoteViews(app.packageName, R.layout.widget_connection).apply {
         val catalog = Catalog(state.catalog)
-        val server = catalog.selectedName
-        val running = state.connection in active
+        val server = state.currentServerName
+        val running = state.controlConnection in active
         setTextViewText(R.id.widget_status, if (server == null && !running) tr(R.string.choose_a_server_in_elarni) else statusLabel(state.connection, state.trafficState))
         setTextViewText(R.id.widget_server, server.orEmpty())
         setViewVisibility(R.id.widget_server, if (server == null) View.GONE else View.VISIBLE)

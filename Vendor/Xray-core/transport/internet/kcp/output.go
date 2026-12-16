@@ -1,11 +1,13 @@
 package kcp
 
 import (
+	"errors"
 	"io"
 	"sync"
 
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/retry"
+	"github.com/xtls/xray-core/transport/internet/finalmask"
 )
 
 type SegmentWriter interface {
@@ -47,7 +49,19 @@ func NewRetryableWriter(writer SegmentWriter) SegmentWriter {
 }
 
 func (w *RetryableWriter) Write(seg Segment) error {
-	return retry.Timed(5, 100).On(func() error {
-		return w.writer.Write(seg)
+	// a write refused for want of credit is returned at once: trying again would sleep under the lock of the
+	// caller for credit that comes no sooner (Elarni)
+	var refused error
+	err := retry.Timed(5, 100).On(func() error {
+		err := w.writer.Write(seg)
+		if errors.Is(err, finalmask.ErrBackpressure) {
+			refused = err
+			return nil
+		}
+		return err
 	})
+	if refused != nil {
+		return refused
+	}
+	return err
 }

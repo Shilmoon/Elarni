@@ -11,11 +11,29 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
   private var desktopChannel: FlutterMethodChannel?
   private var statusItem: NSStatusItem?
   private var statusItemVisibility: NSKeyValueObservation?
+  /// The look Dart chose for the menu bar mark, and the timer that pulses it while busy.
+  private var statusLook = ""
+  private var busyTimer: Timer?
   /// Set in Settings: a closed window takes Elarni out of the Dock until the window opens again.
   static let hideDockWhenClosedKey = "hideDockWhenClosed"
-  private let statusLabel = NSMenuItem(title: "Elarni", action: nil, keyEquivalent: "")
-  private let connectItem = NSMenuItem(title: String(localized: "Connect"), action: #selector(desktopConnect), keyEquivalent: "")
-  private let disconnectItem = NSMenuItem(title: String(localized: "Disconnect"), action: #selector(desktopDisconnect), keyEquivalent: "")
+  let statusLabel = NSMenuItem(title: "Elarni", action: nil, keyEquivalent: "")
+  let showItem = NSMenuItem(title: String(localized: "Show Elarni"), action: #selector(desktopShow), keyEquivalent: "")
+  let connectItem = NSMenuItem(title: String(localized: "Connect"), action: #selector(desktopConnect), keyEquivalent: "")
+  let disconnectItem = NSMenuItem(title: String(localized: "Disconnect"), action: #selector(desktopDisconnect), keyEquivalent: "")
+  let quitItem = NSMenuItem(title: String(localized: "Quit Elarni"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+  /// Test hook overriding `UNUserNotificationCenter.current().add(...)` in standalone checks.
+  var postNotification: (UNNotificationRequest, @escaping (Error?) -> Void) -> Void = { request, completion in
+    UNUserNotificationCenter.current().add(request, withCompletionHandler: completion)
+  }
+
+  /// Accepts a non-empty Flutter-localized string within `maxBytes` UTF-8 bytes and free of control characters.
+  static func validLocalizedText(_ value: Any?, maxBytes: Int) -> String? {
+    guard let text = value as? String, !text.isEmpty, text.utf8.count <= maxBytes,
+          !text.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }) else {
+      return nil
+    }
+    return text
+  }
   // The window waits for the launch event, which AppDelegate passes to finishStart.
   private var startWaits = false
 
@@ -121,26 +139,20 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
 
   private func installDesktop(messenger: FlutterBinaryMessenger) {
     UNUserNotificationCenter.current().delegate = self
-    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     statusItem = item
-    let menuMark = NSImage(named: "ElarniMenuMark")
-    menuMark?.isTemplate = true
-    menuMark?.size = NSSize(width: 18, height: 18)
-    item.button?.image = menuMark
-    if item.button?.image == nil { item.button?.title = "E" }
+    item.button?.image = MenuBarMark.image(archAlpha: 1, problem: false)
     item.button?.toolTip = "Elarni"
     item.button?.setAccessibilityLabel("Elarni")
     let menu = NSMenu()
     menu.autoenablesItems = false
     statusLabel.isEnabled = false
     menu.addItem(statusLabel); menu.addItem(.separator())
-    let show = NSMenuItem(title: String(localized: "Show Elarni"), action: #selector(desktopShow), keyEquivalent: "")
-    show.target = self; menu.addItem(show)
+    showItem.target = self; menu.addItem(showItem)
     connectItem.target = self; disconnectItem.target = self
     connectItem.isEnabled = false; disconnectItem.isEnabled = false
     menu.addItem(connectItem); menu.addItem(disconnectItem); menu.addItem(.separator())
-    let quit = NSMenuItem(title: String(localized: "Quit Elarni"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
-    quit.target = NSApp; menu.addItem(quit)
+    quitItem.target = NSApp; menu.addItem(quitItem)
     item.menu = menu
     // A Cmd-drag out of the menu bar removes the icon and Settings brings it back; the system keeps
     // the choice across launches.
@@ -198,14 +210,27 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         UserDefaults.standard.set(json, forKey: "desktopPreferencesV1")
         result(nil)
       case "setStatus":
-        guard let state = arguments["state"] as? String, state.utf8.count <= 32,
-              state.allSatisfy({ $0.isASCII && ($0.isLowercase || $0 == " " || $0 == ",") }) else {
+        guard let state = arguments["state"] as? String, !state.isEmpty, state.utf8.count <= 32,
+              state.allSatisfy({ $0.isASCII && ($0.isLowercase || $0 == " " || $0 == ",") }),
+              let look = arguments["icon"] as? String, ["off", "busy", "on", "warning", "failed"].contains(look) else {
           return result(FlutterError(code: "invalid_request", message: "Invalid desktop status.", details: nil))
         }
-        self.statusLabel.title = "Elarni — \(String(localized: String.LocalizationValue(state)))"
+        self.showStatusLook(look)
+        let stateText = Self.validLocalizedText(arguments["stateLabel"], maxBytes: 128)
+          ?? String(localized: String.LocalizationValue(state))
+        self.statusLabel.title = "Elarni — \(stateText)"
         self.statusItem?.button?.toolTip = self.statusLabel.title
         self.connectItem.isEnabled = arguments["canConnect"] as? Bool == true
         self.disconnectItem.isEnabled = arguments["canDisconnect"] as? Bool == true
+        let labels = arguments["labels"] as? [String: Any]
+        self.showItem.title = Self.validLocalizedText(labels?["open"], maxBytes: 64)
+          ?? String(localized: "Show Elarni")
+        self.connectItem.title = Self.validLocalizedText(labels?["connect"], maxBytes: 64)
+          ?? String(localized: "Connect")
+        self.disconnectItem.title = Self.validLocalizedText(labels?["disconnect"], maxBytes: 64)
+          ?? String(localized: "Disconnect")
+        self.quitItem.title = Self.validLocalizedText(labels?["quit"], maxBytes: 64)
+          ?? String(localized: "Quit Elarni")
         result(nil)
       case "getAppPresence":
         result(self.appPresence())
@@ -224,13 +249,19 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
         self.desktopShow()
         result(nil)
       case "showExpiryReminder":
-        guard let count = arguments["count"] as? Int, (1...1024).contains(count) else {
+        guard let raw = arguments["count"] as? NSNumber,
+              CFGetTypeID(raw) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(raw),
+              let count = arguments["count"] as? Int,
+              (1...1024).contains(count) else {
           return result(FlutterError(code: "invalid_request", message: "Invalid reminder.", details: nil))
         }
         let content = UNMutableNotificationContent()
-        content.title = String(localized: "Subscription expires soon")
-        content.body = String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.")
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "subscription-expiry", content: content, trigger: nil)) { error in
+        content.title = Self.validLocalizedText(arguments["title"], maxBytes: 128)
+          ?? String(localized: "Subscription expires soon")
+        content.body = Self.validLocalizedText(arguments["body"], maxBytes: 512)
+          ?? String(localized: "\(count) subscription(s) expire within three days. Open Elarni for details.")
+        self.postNotification(UNNotificationRequest(identifier: "subscription-expiry", content: content, trigger: nil)) { error in
           DispatchQueue.main.async {
             result(error == nil ? nil : FlutterError(code: "notifications_failed", message: "Notification unavailable.", details: nil))
           }
@@ -239,6 +270,28 @@ class MainFlutterWindow: NSWindow, UNUserNotificationCenterDelegate {
       }
     }
   }
+
+  /// Dims the arch when off, pulses it while busy, and puts "!" in place of the dot for a warning or a failure.
+  private func showStatusLook(_ look: String) {
+    guard look != statusLook, let button = statusItem?.button else { return }
+    statusLook = look
+    busyTimer?.invalidate(); busyTimer = nil
+    guard look == "busy", !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+      button.image = MenuBarMark.image(archAlpha: look == "off" ? 0.3 : look == "busy" ? 0.6 : 1,
+                                       problem: look == "warning" || look == "failed")
+      return
+    }
+    // Uptime, not the wall clock: a clock set back must not move the pulse before its start.
+    let start = ProcessInfo.processInfo.systemUptime, frames = MenuBarMark.busyFrames
+    button.image = frames[0]
+    let timer = Timer(timeInterval: MenuBarMark.frameInterval, repeats: true) { [weak self] _ in
+      self?.statusItem?.button?.image = frames[MenuBarMark.busyFrame(elapsed: ProcessInfo.processInfo.systemUptime - start)]
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    busyTimer = timer
+  }
+
+  deinit { busyTimer?.invalidate() }
 
   private func appPresence() -> [String: Bool] {
     ["menuBarIcon": statusItem?.isVisible == true,

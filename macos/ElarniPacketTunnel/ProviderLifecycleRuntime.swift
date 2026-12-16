@@ -59,7 +59,7 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
     }
   }
 
-  func pauseMonitor(_ generation: ProviderLifecycleGeneration) async {
+  func pauseMonitor<Snapshot>(_ generation: ProviderLifecycleGeneration, then read: () -> Snapshot) async -> Snapshot {
     let task: Task<Void, Never>? = withLock {
       guard self.generation == generation else { return nil }
       let task = monitorTask
@@ -68,6 +68,8 @@ final class ProviderLifecycleRuntime: @unchecked Sendable {
       return task
     }
     await task?.value
+    // A cancelled monitor can finish an in-flight restore. Snapshot the core only after it exits.
+    return read()
   }
 
   func launchMonitor(

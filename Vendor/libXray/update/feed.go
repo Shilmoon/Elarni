@@ -99,13 +99,13 @@ func newer(a, b [3]int) bool {
 	return false
 }
 
-// isHTTPSURL admits an https address of at most 2048 bytes with a host and no userinfo.
+// isHTTPSURL admits an https address of at most 2048 bytes with a host, no userinfo, and no quotes.
 func isHTTPSURL(raw string) bool {
 	if len(raw) == 0 || len(raw) > 2048 {
 		return false
 	}
 	for i := 0; i < len(raw); i++ {
-		if raw[i] <= 0x20 || raw[i] == 0x7f {
+		if raw[i] <= 0x20 || raw[i] == 0x7f || raw[i] == '"' || raw[i] == '\'' {
 			return false
 		}
 	}

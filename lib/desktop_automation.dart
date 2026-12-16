@@ -1,7 +1,83 @@
 import 'dart:convert';
+import 'dart:io' show File, Platform;
 import 'dart:math';
 import 'desktop_catalog.dart';
+import 'domain_ffi.dart';
 import 'tunnel_channel.dart';
+
+/// Test-only override for [defaultRecoveryDomain] when running pure-Dart tests
+/// without a compiled native library. Production always invokes Rust FFI.
+DomainRequest? recoveryDomainOverride;
+
+ElarniDomainFfi? _defaultRecoveryFfi;
+
+ElarniDomainFfi _openDefaultRecoveryFfi() {
+  if (Platform.isMacOS) return ElarniDomainFfi.openProcess();
+  if (Platform.isLinux) {
+    return ElarniDomainFfi.openLibrary(
+      File(Platform.resolvedExecutable).parent.uri
+          .resolve('lib/libelarni_domain.so')
+          .toFilePath(),
+    );
+  }
+  if (Platform.isWindows) {
+    return ElarniDomainFfi.openLibrary(
+      File(Platform.resolvedExecutable).parent.uri
+          .resolve('elarni_domain.dll')
+          .toFilePath(),
+    );
+  }
+  return ElarniDomainFfi.openProcess();
+}
+
+/// Default synchronous domain dispatcher for recovery decisions (Rust FFI).
+CatalogMap defaultRecoveryDomain(String operation, CatalogMap payload) {
+  if (recoveryDomainOverride case final override?) {
+    return override(operation, payload);
+  }
+  final ffi = _defaultRecoveryFfi ??= _openDefaultRecoveryFfi();
+  return ffi.request({
+    'schemaVersion': 1,
+    'operation': operation,
+    'payload': payload,
+  });
+}
+
+/// Calls Rust `"recoveryDecision"` through [domain] (defaulting to Rust FFI)
+/// and verifies `schemaVersion == 1` on the reply.
+CatalogMap recoveryDecision(CatalogMap payload, {DomainRequest? domain}) {
+  final reply = (domain ?? defaultRecoveryDomain)('recoveryDecision', payload);
+  final version = reply['schemaVersion'];
+  if (version is! int || version != 1) {
+    throw FormatException(
+      'Unsupported recoveryDecision schemaVersion: $version.',
+    );
+  }
+  return reply;
+}
+
+/// Calls Rust `"recoveryLifecycle"` through [domain] (defaulting to Rust FFI)
+/// and verifies `schemaVersion == 1` on the reply.
+CatalogMap recoveryLifecycle(CatalogMap payload, {DomainRequest? domain}) {
+  final reply = (domain ?? defaultRecoveryDomain)('recoveryLifecycle', payload);
+  final version = reply['schemaVersion'];
+  if (version is! int || version != 1) {
+    throw FormatException(
+      'Unsupported recoveryLifecycle schemaVersion: $version.',
+    );
+  }
+  return reply;
+}
+
+/// Canonical geodata requirements computed by `elarni-domain`'s v1
+/// `geodataRequirements` operation.
+typedef GeodataRequirements = ({
+  List<String> selectors,
+  List<String> optional,
+  List<String> lists,
+  bool hasExternal,
+  String digest,
+});
 
 // Monotonic policy state; the owning backend serializes I/O and persists episodes.
 final class DesktopAutomation {
@@ -9,18 +85,22 @@ final class DesktopAutomation {
       !name.toLowerCase().startsWith('elarni-') &&
       !(linux && RegExp(r'^rv[0-9a-f]{12}$').hasMatch(name));
 
-  DesktopAutomation(CatalogMap saved) {
-    // A saved episode that cannot be read is no episode.
+  DesktopAutomation(CatalogMap saved, {DomainRequest? domain})
+    : _domain = domain {
+    // A saved episode that cannot be read or carries an out-of-range count is no episode.
     attempts = switch (saved['attempts']) {
-      final int count => count,
+      final int count when count >= 0 => min(count, 0x7fffffff),
       _ => 0,
     };
     exhausted =
         saved['exhausted'] == true ||
         saved['interrupted'] == true ||
         attempts > 0;
+    _interrupted = saved['interrupted'] == true || attempts > 0;
   }
+  final DomainRequest? _domain;
   bool intent = false, online = false, sleeping = false, exhausted = false;
+  bool _interrupted = false;
   int epoch = 0, attempts = 0, failures = 0, rotation = 0;
   // Exhausted episodes since the last passing check or user action.
   int exhaustions = 0;
@@ -139,88 +219,97 @@ final class DesktopAutomation {
           '',
   ];
 
-  // Xray reads a leading ! on an IP rule like one before the code.
-  static final _geodataSelector = RegExp(
-    r'^!*(geoip:|geosite:|ext:|ext-ip:|ext-site:|ext-domain:)',
-    caseSensitive: false,
-  );
-
-  /// The lists of the geofiles that a routing profile and the servers under
-  /// it name, as their rules write them: [needed] by its Proxy rules and its
-  /// servers, [skipped] when the files lack them, which Direct and Block
-  /// rules and domestic DNS domains may name and the core then reads as empty
-  /// ones.
-  static ({Set<String> needed, Set<String> skipped}) geodataNames(
+  static List<Object?> _assignedServers(
     DesktopCatalog catalog,
-    CatalogMap route,
+    Object? routeId,
   ) {
-    final needed = <String>{}, skipped = <String>{};
-    void collect(Object? value, Set<String> into) {
-      if (value is Map) {
-        for (final entry in value.entries) {
-          collect(entry.key, into);
-          collect(entry.value, into);
-        }
-      }
-      if (value is List) {
-        for (final item in value) collect(item, into);
-      }
-      if (value is String && _geodataSelector.hasMatch(value)) into.add(value);
-    }
-
-    final model = catalogMap(route['routeModel'] ?? <String, Object?>{});
-    final dns = catalogMap(model['dnsPolicy'] ?? <String, Object?>{});
-    for (final rule in catalogList(model['rules'])) {
-      collect(
-        rule,
-        {'direct', 'block'}.contains(rule['action']) ? skipped : needed,
-      );
-    }
-    collect(dns['domesticDomains'], skipped);
-    // A resolver's own sites, as the domestic resolver's: DNS only.
-    final lookups = catalogList(dns['lookups']);
-    for (final lookup in lookups) {
-      collect(lookup['domains'], skipped);
-    }
-    collect({
-      ...model,
-      'rules': null,
-      'dnsPolicy': {
-        ...dns,
-        'domesticDomains': null,
-        'lookups': [
-          for (final lookup in lookups) {...lookup, 'domains': null},
-        ],
-      },
-    }, needed);
     final assignments = catalog.data['assignments'];
-    for (final source in catalog.sources) {
-      if (assignments is Map && assignments[source['id']] == route['id']) {
-        for (final node in catalogList(source['nodes'])) {
-          collect(node['config'], needed);
-        }
-      }
-    }
-    return (needed: needed, skipped: skipped);
+    if (assignments is! Map) return const [];
+    return [
+      for (final source in catalog.sources)
+        if (assignments[source['id']] == routeId)
+          for (final node in catalogList(source['nodes']))
+            if (node['format'] == 'xrayProfile' && node['config'] != null)
+              node['config'],
+    ];
   }
 
-  /// The list of a geofile that a rule's [selector] names, as the files'
-  /// preparation reports one it left empty ("geoip:ru" in a profile's
-  /// "skippedGeodata"); null for a selector that names a file whole.
-  static String? geodataList(String selector) {
-    final negation = RegExp('^!+');
-    final bare = selector.toLowerCase().replaceFirst(negation, '');
-    for (final file in const ['geoip:', 'geosite:']) {
-      if (!bare.startsWith(file)) continue;
-      final code = bare
-          .substring(file.length)
-          .replaceFirst(negation, '')
-          .split('@')
-          .first;
-      return code.isEmpty ? null : '$file$code';
-    }
-    return null;
+  /// Builds the v1 `geodataRequirements` domain payload for [route].
+  static CatalogMap geodataRequirementsPayload(
+    DesktopCatalog catalog,
+    CatalogMap route, {
+    bool includeRelated = false,
+  }) {
+    final enabled = route['enabled'] == true;
+    final withRelated = includeRelated && enabled;
+    final links = withRelated ? jsonEncode(geofileLinks(route)) : null;
+    return {
+      'routeModel': catalogMap(route['routeModel'] ?? const <String, Object?>{}),
+      'servers': enabled
+          ? _assignedServers(catalog, route['id'])
+          : const <Object?>[],
+      'relatedProfiles': withRelated
+          ? [
+              for (final other in catalog.routes)
+                if (other['enabled'] == true &&
+                    other['id'] != route['id'] &&
+                    jsonEncode(geofileLinks(other)) == links)
+                  {
+                    'routeModel': catalogMap(
+                      other['routeModel'] ?? const <String, Object?>{},
+                    ),
+                    'servers': _assignedServers(catalog, other['id']),
+                  },
+            ]
+          : const <CatalogMap>[],
+      'includeRelated': withRelated,
+      'includeRelatedExternal': true,
+      'preserveExternalCase': true,
+    };
   }
+
+  /// Decodes and validates a v1 `geodataRequirements` domain response.
+  static GeodataRequirements decodeGeodataRequirements(CatalogMap response) {
+    if (response['schemaVersion'] != 1) {
+      throw desktopError('invalid_configuration');
+    }
+    List<String> strings(String key) {
+      final raw = response[key];
+      if (raw is! List || raw.any((item) => item is! String)) {
+        throw desktopError('invalid_configuration');
+      }
+      return List<String>.from(raw);
+    }
+
+    final hasExternal = response['hasExternal'];
+    final digest = response['digest'];
+    if (hasExternal is! bool || digest is! String || digest.isEmpty) {
+      throw desktopError('invalid_configuration');
+    }
+    return (
+      selectors: strings('selectors'),
+      optional: strings('optional'),
+      lists: strings('lists'),
+      hasExternal: hasExternal,
+      digest: digest,
+    );
+  }
+
+  /// Computes canonical geodata requirements for [route] via `elarni-domain`.
+  static GeodataRequirements geodataRequirements(
+    DesktopCatalog catalog,
+    CatalogMap route, {
+    bool includeRelated = false,
+  }) => decodeGeodataRequirements(
+    catalog.domain(
+      'geodataRequirements',
+      geodataRequirementsPayload(
+        catalog,
+        route,
+        includeRelated: includeRelated,
+      ),
+    ),
+  );
 
   /// The most the servers a core is given besides the selected one may weigh
   /// together, as the compiler's request writes them ([coreCandidates]). A
@@ -265,6 +354,62 @@ final class DesktopAutomation {
       if (backups.length == 16) break;
     }
     return backups;
+  }
+
+  /// A provider's reserve group (docs/PROVIDERS.md) for the selected server:
+  /// its subscription's policy when the selected server is the group's
+  /// automatic entry, every member is still one of that subscription's shown
+  /// Xray servers, and the user's own recovery is off. Null otherwise: any
+  /// other server, the anchor's group after a member was hidden or deleted,
+  /// and every server while the user's recovery is on connect as before.
+  static ({String subscription, List<String> primary, List<String> reserve})?
+  providerGroup(DesktopCatalog catalog) {
+    final selected = catalog.selected;
+    if (selected == null ||
+        catalogMap(catalog.data['automation'] ?? const {})['enabled'] == true)
+      return null;
+    for (final source in catalog.sources) {
+      final policy = catalogMap(source['reserve'] ?? const {});
+      List<String> ids(Object? list) => [
+        for (final id in list is List ? list : const [])
+          if (id is String) id,
+      ];
+      final primary = ids(policy['primary']), reserve = ids(policy['reserve']);
+      if (primary.firstOrNull != selected || reserve.isEmpty) continue;
+      final shown = {
+        for (final node in catalogList(source['nodes']))
+          if (node['format'] == 'xrayProfile') node['id'],
+      };
+      if (![...primary, ...reserve].every(shown.contains)) return null;
+      return (
+        subscription: source['id']! as String,
+        primary: primary,
+        reserve: reserve,
+      );
+    }
+    return null;
+  }
+
+  /// What the core's failover is built from: the user's recovery when it is
+  /// on; else a provider's reserve group, checked by the app's own [targets];
+  /// else the saved recovery, which asks for none. The saved one is never
+  /// changed: the group is derived each time.
+  static CatalogMap coreConfig(
+    DesktopCatalog catalog,
+    List<CatalogMap> targets,
+  ) {
+    final group = providerGroup(catalog);
+    if (group == null)
+      return catalogMap(catalog.data['automation'] ?? const {});
+    return {
+      'schemaVersion': 1,
+      'enabled': true,
+      'policy': 'orderedFallback',
+      'subscriptionID': group.subscription,
+      'nodeIDs': [...group.primary, ...group.reserve],
+      'targets': targets,
+      'reserveNodeIDs': group.reserve,
+    };
   }
 
   /// The SHA-256 digests of the original downloaded geofiles for each link
@@ -348,11 +493,8 @@ final class DesktopAutomation {
       final there = empty(own), its = empty(route);
       final apart = {...there.difference(its), ...its.difference(there)};
       if (apart.isEmpty) return true;
-      final names = geodataNames(catalog, route);
-      return ![
-        ...names.needed,
-        ...names.skipped,
-      ].map(geodataList).any(apart.contains);
+      final req = geodataRequirements(catalog, route, includeRelated: false);
+      return !req.lists.any(apart.contains);
     }
 
     return [
@@ -424,7 +566,15 @@ final class DesktopAutomation {
   /// candidates, and
   /// [prepared] that config once its addresses are resolved, where a server
   /// that has none is a closed outbound. Null when there is nothing to move
-  /// to, or nothing to tell a server that answers by.
+  /// to, or nothing to tell a server that answers by. [reserve] are a
+  /// provider group's reserve servers and [group] its other members: the core
+  /// is told the reserve's outbounds, and checks the pages strictly, only
+  /// while the group is [whole] (no member's name is blocked or unusable on
+  /// every network) and the compiler took every member; else the reserve is
+  /// left out, never an ordinary backup. A
+  /// whole group keeps the members whose names had no address, the selected
+  /// one too, as "missing": the core starts on another and asks for them
+  /// again (docs/PROVIDERS.md).
   static ({CatalogMap spec, Map<String, String> nodes})? corePlan({
     required CatalogMap prepared,
     required Object? compiled,
@@ -432,6 +582,9 @@ final class DesktopAutomation {
     required List<String> backups,
     required List<CatalogMap> targets,
     required List<CatalogMap> transfers,
+    Set<String> reserve = const {},
+    List<String> group = const [],
+    bool whole = true,
   }) {
     if (compiled is! Map) return null;
     final balancer = compiled['balancer'], members = compiled['members'];
@@ -448,28 +601,55 @@ final class DesktopAutomation {
         if (outbound is Map && outbound['protocol'] != 'blackhole')
           outbound['tag'],
     };
-    final nodes = <String, String>{};
+    // Every server the compiler took, resolved or not, by its outbound; the
+    // first is the selected server's own.
+    final taken = <String, String>{};
     for (final (index, member) in members.indexed) {
       if (member is! Map) return null;
       final tag = member['tag'], server = member['candidate'];
       if (tag is! String) return null;
-      // The first is the selected server's own outbound; the tunnel does not
-      // start without it.
       if (index == 0) {
-        if (!open.contains(tag)) return null;
-        nodes[tag] = selected;
-      } else if (server is int &&
-          server >= 0 &&
-          server < backups.length &&
-          open.contains(tag)) {
-        nodes[tag] = backups[server];
+        taken[tag] = selected;
+      } else if (server is int && server >= 0 && server < backups.length) {
+        taken.putIfAbsent(tag, () => backups[server]);
       }
     }
-    List<CatalogMap> pages(List<CatalogMap> from) => [
-      for (final page in from.take(8))
-        if (page['url'] case final String url) {'url': url},
+    final servers = taken.values.toSet();
+    final strict =
+        whole &&
+        reserve.isNotEmpty &&
+        [selected, ...group, ...reserve].every(servers.contains) &&
+        taken.keys.any(open.contains);
+    final Map<String, String> nodes;
+    if (strict) {
+      nodes = taken;
+    } else {
+      // Without a whole group the tunnel does not start without the selected
+      // server's own outbound, and no metered server takes the traffic.
+      if (!open.contains(taken.keys.first)) return null;
+      nodes = {
+        for (final MapEntry(:key, :value) in taken.entries)
+          if (open.contains(key) && !reserve.contains(value)) key: value,
+      };
+    }
+    final reserveTags = [
+      for (final MapEntry(:key, :value) in nodes.entries)
+        if (strict && reserve.contains(value)) key,
     ];
-    final asked = pages(targets), fetched = pages(transfers);
+    final missing = [
+      for (final tag in nodes.keys)
+        if (!open.contains(tag)) tag,
+    ];
+    List<CatalogMap> pages(List<CatalogMap> from, {bool expected = false}) => [
+      for (final page in from.take(8))
+        if (page['url'] case final String url)
+          {
+            'url': url,
+            if (expected && page['expectedStatus'] is int)
+              'expectedStatus': page['expectedStatus'],
+          },
+    ];
+    final asked = pages(targets, expected: strict), fetched = pages(transfers);
     if (nodes.length < 2 || asked.isEmpty) return null;
     return (
       spec: {
@@ -477,9 +657,28 @@ final class DesktopAutomation {
         'members': nodes.keys.toList(),
         'targets': asked,
         if (fetched.isNotEmpty) 'transfers': fetched,
+        if (strict) 'reserve': reserveTags,
+        if (missing.isNotEmpty) 'missing': missing,
       },
       nodes: nodes,
     );
+  }
+
+  /// What prepareConfig is told of a provider group's tunnel: the balancer
+  /// the core's selector moves among, and its members by their outbounds, so
+  /// the balancer stays while the selected server's name has no address.
+  /// Null without a group ([reserve] empty) or without a balancer.
+  static CatalogMap? preparedFailover(Object? compiled, Set<String> reserve) {
+    if (reserve.isEmpty || compiled is! Map) return null;
+    final balancer = compiled['balancer'], members = compiled['members'];
+    if (balancer is! String || members is! List) return null;
+    return {
+      'balancer': balancer,
+      'members': [
+        for (final member in members)
+          if (member is Map && member['tag'] is String) member['tag'],
+      ],
+    };
   }
 
   /// The core's failover status as the app reports it: by server, since an
@@ -513,29 +712,136 @@ final class DesktopAutomation {
 
   bool get recovering => retryAt != null || attempts > 0 || exhausted;
 
-  void invalidate() {
-    epoch++;
+  CatalogMap _lifecycleState() => {
+    'epoch': epoch,
+    'intent': intent,
+    'online': online,
+    'sleeping': sleeping,
+    'attempts': attempts,
+    'failures': failures,
+    'exhausted': exhausted,
+    'exhaustions': exhaustions,
+    'interrupted': _interrupted,
+    'episodeStarted': episodeStarted,
+    'retryAt': retryAt,
+    'healthAt': healthAt,
+    'status': status,
+  };
+
+  void _applyLifecycleState(CatalogMap state) {
+    epoch = (state['epoch']! as num).toInt();
+    intent = state['intent']! as bool;
+    online = state['online']! as bool;
+    sleeping = state['sleeping']! as bool;
+    attempts = (state['attempts']! as num).toInt();
+    failures = (state['failures']! as num).toInt();
+    exhausted = state['exhausted']! as bool;
+    exhaustions = (state['exhaustions']! as num).toInt();
+    _interrupted = state['interrupted']! as bool;
+    episodeStarted = (state['episodeStarted'] as num?)?.toDouble();
+    retryAt = (state['retryAt'] as num?)?.toDouble();
+    healthAt = (state['healthAt'] as num?)?.toDouble();
+    status = state['status']! as String;
+  }
+
+  void _clearTransient() {
     measurements.clear();
     lastOptimization = null;
-    healthAt = null;
-    failures = 0;
     _coreWaitFrom = null;
   }
 
+  CatalogMap _transition(
+    String event, {
+    required double now,
+    int? completionEpoch,
+    int switchCountInEvent = 0,
+    bool initial = false,
+    bool clearRetry = false,
+    bool preservePendingRetry = false,
+  }) {
+    final reply = recoveryLifecycle({
+      'op': 'transition',
+      'state': _lifecycleState(),
+      'event': event,
+      'completionEpoch': completionEpoch,
+      'now': now,
+      'switchCountInEvent': switchCountInEvent,
+      if (initial) 'initial': true,
+      if (clearRetry) 'clearRetry': true,
+      if (preservePendingRetry) 'preservePendingRetry': true,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
+    return reply;
+  }
+
+  void invalidate() {
+    epoch++;
+    _clearTransient();
+    healthAt = null;
+    failures = 0;
+  }
+
   void rearm(double now) {
+    final hadIntent = intent;
     _unattendedRearmAt = null;
-    invalidate();
-    attempts = exhaustions = 0;
-    exhausted = false;
-    episodeStarted = retryAt = null;
-    healthAt = now;
+    _clearTransient();
+    _transition('manualConnect', now: now);
+    intent = hadIntent;
+  }
+
+  void manualConnect(double now) {
+    _unattendedRearmAt = null;
+    _clearTransient();
+    _transition('manualConnect', now: now);
   }
 
   void manualStop() {
-    intent = false;
-    rearm(0);
-    healthAt = null;
-    status = 'stopped';
+    _unattendedRearmAt = null;
+    _clearTransient();
+    try {
+      _transition('manualStop', now: 0);
+    } catch (_) {
+      // Stop is mandatory even if the lifecycle bridge rejects or returns a malformed reply.
+      intent = false;
+      epoch++;
+      attempts = failures = exhaustions = 0;
+      exhausted = _interrupted = false;
+      episodeStarted = retryAt = healthAt = null;
+      status = 'stopped';
+      rethrow;
+    }
+  }
+
+  void expireEpisode(double now) {
+    _transition('expireEpisode', now: now);
+  }
+
+  bool coreSwitch(double now, {int switchCountInEvent = 0}) {
+    _unattendedRearmAt = null;
+    _clearTransient();
+    final reply = _transition(
+      'coreSwitch',
+      now: now,
+      switchCountInEvent: switchCountInEvent,
+    );
+    return reply['allowSwitch']! as bool;
+  }
+
+  ({bool accepted, bool allowSwitch}) acceptCompletion(
+    int completionEpoch,
+    double now, {
+    int switchCountInEvent = 0,
+  }) {
+    final reply = _transition(
+      'staleCompletion',
+      now: now,
+      completionEpoch: completionEpoch,
+      switchCountInEvent: switchCountInEvent,
+    );
+    return (
+      accepted: reply['accepted']! as bool,
+      allowSwitch: reply['allowSwitch']! as bool,
+    );
   }
 
   bool rearmUnattended(double now) {
@@ -558,15 +864,16 @@ final class DesktopAutomation {
     final initial = !_pathKnown, returned = available && !online;
     _pathKnown = true;
     path = signature;
-    online = available;
-    invalidate();
-    if (!available) return;
-    // A network that comes back starts a new episode; an address change keeps
-    // a running one's budget, so a flapping link cannot repeat failover.
-    if (!initial && (attempts == 0 || returned)) {
-      rearm(now);
-    } else if (!exhausted) {
-      healthAt = now;
+    _clearTransient();
+    if (!available) {
+      _transition('offline', now: now);
+    } else if (initial || returned) {
+      if (!initial) _unattendedRearmAt = null;
+      _transition('online', now: now, initial: initial);
+    } else {
+      final resetUnspent = attempts == 0 && !exhausted;
+      if (resetUnspent) _unattendedRearmAt = null;
+      _transition('networkChange', now: now, clearRetry: resetUnspent);
     }
   }
 
@@ -574,21 +881,26 @@ final class DesktopAutomation {
   // may not show (a new gateway). Checks in flight measured the old path, so
   // they are dropped, and the path is checked again, as after an address change.
   void corePathChanged(double now) {
-    invalidate();
-    if (!_pathKnown || !online) return;
-    if (attempts == 0) {
-      rearm(now);
-    } else if (!exhausted) {
-      healthAt = now;
+    _clearTransient();
+    if (!_pathKnown || !online) {
+      _transition('networkChange', now: now);
+      return;
     }
+    final resetUnspent = attempts == 0 && !exhausted;
+    if (resetUnspent) _unattendedRearmAt = null;
+    _transition('networkChange', now: now, clearRetry: resetUnspent);
   }
 
   void sleepChanged(bool value, double now) {
     if (sleeping == value) return;
-    sleeping = value;
     _sleepTicks = 0;
-    invalidate();
-    if (!value && !exhausted && attempts == 0) rearm(now);
+    _clearTransient();
+    if (value) {
+      _transition('sleep', now: now, preservePendingRetry: true);
+    } else {
+      if (!exhausted && attempts == 0) _unattendedRearmAt = null;
+      _transition('wake', now: now, preservePendingRetry: true);
+    }
   }
 
   // Ticks run only while the machine is awake, so a minute of them ends a
@@ -601,12 +913,28 @@ final class DesktopAutomation {
   }
 
   void healthy(double now) {
-    attempts = failures = exhaustions = 0;
-    exhausted = false;
-    episodeStarted = retryAt = null;
     _coreWaitFrom = null;
-    healthAt = now + 30;
-    status = 'healthy';
+    classifyHealth('none', now, healthInterval: 30);
+  }
+
+  bool classifyHealth(
+    String failureKind,
+    double now, {
+    double healthInterval = 30.0,
+    double jitter = 0.0,
+    int failureThreshold = 3,
+  }) {
+    final reply = recoveryLifecycle({
+      'op': 'classifyHealth',
+      'state': _lifecycleState(),
+      'failureKind': failureKind,
+      'now': now,
+      'healthInterval': healthInterval,
+      'jitter': jitter,
+      'failureThreshold': failureThreshold,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
+    return reply['triggerRecovery']! as bool;
   }
 
   static const recheckSeconds = 10;
@@ -660,12 +988,17 @@ final class DesktopAutomation {
   // True when this failed check fails over: the third in a row, or a retry's.
   // The next check comes sooner than after a pass, so a dead server is left
   // within about 50 s of its first failed check, not 90 s.
-  bool checkFailed(double now, {required bool retrying, int? recheck}) {
-    if (++failures >= 3 || retrying) return true;
-    healthAt = now + (recheck ?? recheckSeconds);
-    status = 'healthFailure';
-    return false;
-  }
+  bool checkFailed(
+    double now, {
+    required bool retrying,
+    int? recheck,
+    bool stall = false,
+  }) => classifyHealth(
+    stall ? 'stall' : 'endpointFailure',
+    now,
+    healthInterval: (recheck ?? recheckSeconds).toDouble(),
+    failureThreshold: retrying ? 1 : 3,
+  );
 
   double? score(String id, String reference, double now) {
     final item = measurements[id];
@@ -678,54 +1011,47 @@ final class DesktopAutomation {
         : null;
   }
 
-  static const _delays = [1, 2, 4, 8, 16, 30];
-
   // The selected server is retried while intent holds, then every minute.
   // Exhausted ends only the failover budget: backups are tried in the first
   // 120 s and six attempts of an episode.
   void scheduleRetry(double now) {
-    if (retryAt != null || !online || sleeping || !intent) return;
-    episodeStarted ??= now;
-    final delay = attempts < _delays.length ? _delays[attempts] : 60;
-    if (attempts >= _delays.length || now + delay >= episodeStarted! + 120)
-      _exhaust();
-    retryAt = now + delay;
-    healthAt = null;
+    final reply = recoveryLifecycle({
+      'op': 'scheduleRetry',
+      'state': _lifecycleState(),
+      'now': now,
+      'jitter': 0.0,
+      'exhaustionMode': 'continueSelected',
+      'applyJitter': false,
+      'allowOffline': false,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
   }
 
   bool beginRetry(double now) {
-    if (!intent || !online || sleeping || retryAt == null || now < retryAt!)
-      return false;
-    retryAt = null;
-    if (attempts >= _delays.length || now >= episodeStarted! + 120) _exhaust();
-    attempts++;
-    return true;
-  }
-
-  void _exhaust() {
-    exhausted = true;
-    status = 'exhausted';
+    final reply = recoveryLifecycle({
+      'op': 'beginRetry',
+      'state': _lifecycleState(),
+      'now': now,
+      'exhaustionMode': 'continueSelected',
+      'allowOffline': false,
+    }, domain: _domain);
+    _applyLifecycleState(catalogMap(reply['state']));
+    return reply['proceed']! as bool;
   }
 
   List<String> round(List<String> nodes, String? current, double now) {
-    final eligible = nodes.where((id) => (cooldown[id] ?? 0) <= now).toList();
-    final rest = eligible.where((id) => id != current).toList();
-    final resume = _resumeAt == null ? -1 : rest.indexOf(_resumeAt!);
-    _resumeAt = null;
-    final offset = rest.isEmpty
-        ? 0
-        : resume >= 0
-        ? resume
-        : rotation % rest.length;
-    final result = [
-      if (eligible.contains(current)) current!,
-      ...rest.skip(offset),
-      ...rest.take(offset),
-    ].take(10).toList();
-    if (rest.isNotEmpty)
-      rotation =
-          (offset + result.where((id) => id != current).length) % rest.length;
-    return result;
+    final reply = recoveryDecision({
+      'op': 'round',
+      'nodes': nodes,
+      'current': current,
+      'now': now,
+      'cooldown': cooldown,
+      'rotation': rotation,
+      if (_resumeAt != null) 'resumeAt': _resumeAt,
+    }, domain: _domain);
+    rotation = (reply['nextRotation']! as num).toInt();
+    _resumeAt = reply['nextResumeAt'] as String?;
+    return (reply['selected']! as List).cast<String>().toList();
   }
 
   String? _resumeAt;
@@ -735,42 +1061,27 @@ final class DesktopAutomation {
   void roundStopped(String id) => _resumeAt = id;
 
   // DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
-  static bool tcp443(CatalogMap config) {
-    try {
-      final outbound = catalogList(config['outbounds']).first;
-      final settings = catalogMap(outbound['settings'] ?? {});
-      final stream = catalogMap(outbound['streamSettings'] ?? {});
-      final servers = settings['vnext'] ?? settings['servers'];
-      final port = servers is List
-          ? catalogMap(servers.first)['port']
-          : settings['port'];
-      final alpn = catalogMap(stream['tlsSettings'] ?? {})['alpn'];
-      return !{
-            'hysteria',
-            'tuic',
-            'shadowquic',
-            'wireguard',
-            'amneziawg',
-          }.contains(outbound['protocol']) &&
-          !{'kcp', 'mkcp', 'quic', 'hysteria'}.contains(stream['network']) &&
-          !(alpn is List && alpn.length == 1 && alpn.first == 'h3') &&
-          '$port' == '443';
-    } on Object {
-      return false;
-    }
+  static bool tcp443(CatalogMap config, {DomainRequest? domain}) {
+    final reply = recoveryDecision({
+      'op': 'tcp443',
+      'config': config,
+    }, domain: domain);
+    return reply['tcp443']! as bool;
   }
 
   void observe(String id, bool passed, bool russianEntry) {
-    if (!russianEntry) {
-      if (passed) {
-        whitelist = false;
-        _foreignFailures.clear();
-      } else {
-        _foreignFailures.add(id);
-      }
-    } else if (passed && _foreignFailures.length >= 2) {
-      whitelist = true;
-    }
+    final reply = recoveryDecision({
+      'op': 'observe',
+      'nodeId': id,
+      'passed': passed,
+      'russianEntry': russianEntry,
+      'whitelist': whitelist,
+      'foreignFailures': _foreignFailures.toList(),
+    }, domain: _domain);
+    whitelist = reply['whitelist']! as bool;
+    _foreignFailures
+      ..clear()
+      ..addAll((reply['foreignFailures']! as List).cast<String>());
   }
 
   // Russian entries first in whitelist mode, then TCP 443 servers when the
@@ -781,13 +1092,15 @@ final class DesktopAutomation {
     Set<String> tcp443,
     Set<String> russianEntry,
   ) {
-    int rank(String id) =>
-        (whitelist && !russianEntry.contains(id) ? 2 : 0) +
-        (!tcp443.contains(current) && !tcp443.contains(id) ? 1 : 0);
-    return [
-      for (var value = 0; value < 4; value++)
-        ...order.where((id) => rank(id) == value),
-    ];
+    final reply = recoveryDecision({
+      'op': 'recoveryOrder',
+      'order': order,
+      'current': current,
+      'whitelist': whitelist,
+      'tcp443': tcp443.toList(),
+      'russianEntry': russianEntry.toList(),
+    }, domain: _domain);
+    return (reply['ordered']! as List).cast<String>().toList();
   }
 
   List<String> recoveryCandidates(
@@ -795,12 +1108,17 @@ final class DesktopAutomation {
     List<String> order,
     String current,
     double now,
-  ) => policy == 'fixed'
-      ? []
-      : order
-            .where((id) => id != current && (cooldown[id] ?? 0) <= now)
-            .take(10)
-            .toList();
+  ) {
+    final reply = recoveryDecision({
+      'op': 'recoveryCandidates',
+      'policy': policy,
+      'order': order,
+      'current': current,
+      'now': now,
+      'cooldown': cooldown,
+    }, domain: _domain);
+    return (reply['candidates']! as List).cast<String>().toList();
+  }
 
   String? choose(
     String policy,
@@ -810,32 +1128,19 @@ final class DesktopAutomation {
     bool healthy,
     double now,
   ) {
-    final eligible = order
-        .where((id) => scores.containsKey(id) && (healthy || id != current))
-        .toList();
-    if (policy == 'fixed') return eligible.contains(current) ? current : null;
-    // A failed latency sample must not move a connection that passed its health check.
-    if (policy == 'orderedFallback')
-      return healthy && current != null ? current : eligible.firstOrNull;
-    eligible.sort(
-      (a, b) => scores[a] == scores[b]
-          ? (a == current
-                ? -1
-                : b == current
-                ? 1
-                : 0)
-          : scores[a]!.compareTo(scores[b]!),
-    );
-    final best = eligible.firstOrNull;
-    if (healthy && current != null && best != null && best != current) {
-      final old = scores[current];
-      if (old == null ||
-          now - (lastSwitch ?? -1000) < 60 ||
-          old - scores[best]! < 20 ||
-          old - scores[best]! < old * .2)
-        return current;
-    }
-    return best;
+    final reply = recoveryDecision({
+      'op': 'choose',
+      'policy': policy,
+      'order': order,
+      'current': current,
+      'scores': scores,
+      'healthy': healthy,
+      'now': now,
+      if (lastSwitch != null) 'lastSwitch': lastSwitch,
+      'requireHealthyCurrentScore': false,
+      'excludeUnhealthyCurrent': true,
+    }, domain: _domain);
+    return reply['chosen'] as String?;
   }
 }
 

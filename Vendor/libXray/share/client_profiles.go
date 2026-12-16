@@ -30,6 +30,8 @@ type ClientProfile struct {
 	// notice: every server the profile names is one no provider runs (see noticeOutbounds), so its
 	// name is a provider's message rather than a server's. ImportFeedProfiles moves it to Notices.
 	notice bool
+	// generated: the app named it (cleanServerName); a provider's reserve policy cannot name it.
+	generated bool
 }
 
 type ClientImport struct {
@@ -322,6 +324,7 @@ func ImportClientProfiles(text string) (*ClientImport, error) {
 			// ImportFeedProfiles knows whether it is one.
 			profile.Name = withoutServerDescription(profile.Name)
 			if !profile.notice {
+				result.Profiles[index].generated = !explicitServerName(profile)
 				profile.Name = cleanServerName(profile)
 			}
 			result.Profiles[index].Name = profile.Name
@@ -361,6 +364,7 @@ func ImportFeedProfiles(text, sourceURL string) (*ClientImport, error) {
 	if !noticesApply(sourceURL) {
 		for index, profile := range result.Profiles {
 			if profile.notice {
+				result.Profiles[index].generated = !explicitServerName(profile)
 				result.Profiles[index].Name = cleanServerName(profile)
 			}
 		}
@@ -535,20 +539,31 @@ func importClientProfiles(text string) (*ClientImport, error) {
 				skipped.addLink(line, fmt.Errorf("invalid client link on line %d", index+1))
 				continue
 			}
-			outbound, err := (xrayShareLink{link: u, rawText: line}).outbound()
+			// The bounded XDNS form keeps the link's mask as sent, which a typed outbound cannot.
+			xdns := u.Scheme == "vless" && linkAsksXDNS(u)
+			var outbound *conf.OutboundDetourConfig
+			var raw []byte
+			var name string
+			if xdns {
+				raw, name, err = xdnsLinkProfile(u)
+			} else {
+				outbound, err = (xrayShareLink{link: u, rawText: line}).outbound()
+			}
 			if err != nil {
 				skipped.addLink(line, fmt.Errorf("invalid or unsupported client link on line %d", index+1))
 				continue
 			}
-			// The link's own name (TUIC and ShadowQUIC keep it in the tag); an unnamed link is
-			// named in the shared naming step, not after its protocol alone.
-			name := outbound.Tag
-			if outbound.SendThrough != nil && *outbound.SendThrough != "" {
-				name = *outbound.SendThrough
+			if !xdns {
+				// The link's own name (TUIC and ShadowQUIC keep it in the tag); an unnamed link is
+				// named in the shared naming step, not after its protocol alone.
+				name = outbound.Tag
+				if outbound.SendThrough != nil && *outbound.SendThrough != "" {
+					name = *outbound.SendThrough
+				}
+				outbound.SendThrough = nil // URI remarks are metadata, never a bind address.
+				outbound.Tag = "proxy"
+				raw, err = json.Marshal(map[string]any{"outbounds": []conf.OutboundDetourConfig{*outbound}})
 			}
-			outbound.SendThrough = nil // URI remarks are metadata, never a bind address.
-			outbound.Tag = "proxy"
-			raw, err := json.Marshal(map[string]any{"outbounds": []conf.OutboundDetourConfig{*outbound}})
 			notice := false
 			if err == nil {
 				notice, err = checkClientProfile(raw)
@@ -638,13 +653,6 @@ func validateImportClientPolicy(raw []byte) error {
 		ignoreTopLevelInbounds: true,
 	})
 }
-
-// envFields are the JSON fields (lowercase) whose Xray types (Address, PortList, PortRange) read
-// a value written as env:NAME from the core's environment; DNS "servers" strings and "hosts"
-// values are addresses too.
-var envFields = map[string]bool{"address": true, "port": true, "listen": true, "rewriteaddress": true,
-	"clientip": true, "ip": true, "sourceport": true, "localport": true, "vlessroute": true,
-	"remoteports": true, "qtype": true, "servers": true, "hosts": true}
 
 // envField returns the envFields name key decodes into, or "". Xray's JSON decoder
 // matches names by Unicode case folding, so "addreſs" fills Address too.

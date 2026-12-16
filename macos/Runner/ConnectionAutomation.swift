@@ -32,6 +32,27 @@ struct AutomationConfiguration: Codable, Equatable {
   /// Allowed servers labelled as entering through Russia; absent from older saves.
   var russianEntryNodeIDs: [String]?
 
+  /// The app's own pages a provider's reserve group is checked by (docs/PROVIDERS.md): HTTPS, answering 204, as the
+  /// failover defaults are on every platform. A group never uses edited or provider-supplied pages.
+  static let builtInTargets = [
+    Target(id: "gstatic", url: "https://www.gstatic.com/generate_204", expectedStatus: 204, expectedBody: ""),
+    Target(id: "cloudflare", url: "https://cp.cloudflare.com/generate_204", expectedStatus: 204, expectedBody: "")]
+
+  /// What the core's failover is built from: `saved` while the user's recovery is on; else the provider's reserve
+  /// `group` whose automatic entry the tunnel runs on (SubscriptionStore.providerGroup), checked by the app's own pages;
+  /// else `saved`, which asks for none. The saved configuration is never changed. `reserve` names the metered servers.
+  static func core(_ saved: AutomationConfiguration, group: (subscriptionID: String, primary: [String], reserve: [String])?)
+    -> (configuration: AutomationConfiguration, reserve: [String]) {
+    guard !saved.enabled, let group else { return (saved, []) }
+    var configuration = AutomationConfiguration()
+    configuration.enabled = true
+    configuration.policy = .orderedFallback
+    configuration.subscriptionID = group.subscriptionID
+    configuration.nodeIDs = group.primary + group.reserve
+    configuration.targets = builtInTargets
+    return (configuration, group.reserve)
+  }
+
   /// Public bodies of at least 128 KB that the transfer check fetches from the server a failover or
   /// "lowest latency" round is about to switch to, as the provider's `ProviderTransferCheck` does for
   /// the running one; tests point them at a fixture.
@@ -66,6 +87,17 @@ struct AutomationConfiguration: Codable, Equatable {
     }
   }
 
+  /// Recovery's configuration once the user picked `nodeID` by hand: it becomes the primary, and the
+  /// allowed backups stay. Shared across macOS and iOS.
+  func afterManualChoice(nodeID: String, subscriptionID: String) -> AutomationConfiguration {
+    guard enabled else { return self }
+    var next = self
+    next.nodeIDs = [nodeID] + (next.policy == .fixed ? [] : next.nodeIDs.filter { $0 != nodeID }.prefix(999))
+    next.russianEntryNodeIDs = next.russianEntryNodeIDs?.filter(next.nodeIDs.contains)
+    next.subscriptionID = subscriptionID
+    return next
+  }
+
   /// Probe timeouts that make a health check an endpoint failure. Switching servers
   /// needs both targets to time out when there are two, as on desktop and Android.
   var endpointFailureTimeouts: Int { policy == .fixed || targets.count == 1 ? 1 : 2 }
@@ -98,40 +130,46 @@ struct AutomationContext: Equatable {
 
 enum ConnectionSupportSnapshot {
   static func make(state: String, provider: [String: Any], automation: [String: Any], issueCodes: [String] = []) -> [String: Any] {
-    let states: Set<String> = ["disconnected", "prepared", "preparing", "connecting", "connected",
-      "disconnecting", "reasserting", "reconnecting", "invalid", "failed", "unavailable"]
     var counters: [String: Any] = [:]
-    for key in ["generation", "uptimeSeconds", "uplinkBytes", "downlinkBytes", "txBytes", "rxBytes",
-                "tcpConnections", "udpConnections", "memoryBytes", "metricsAvailable", "bridgeLost", "resourceRecoveryRequired"] {
-      if let value = provider[key] as? NSNumber, value.doubleValue.isFinite { counters[key] = value }
+    for key in DiagnosticsAllowlists.providerNumericFields {
+      if let value = provider[key] as? NSNumber,
+         CFGetTypeID(value) != CFBooleanGetTypeID(),
+         value.doubleValue.isFinite {
+        counters[key] = value
+      }
+    }
+    for key in DiagnosticsAllowlists.appleProviderBoolFields {
+      if let value = provider[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() {
+        counters[key] = value
+      }
     }
     if let source = provider["counters"] as? [String: Any] {
       var safe: [String: Any] = [:]
-      for key in ["uplinkBytes", "downlinkBytes", "packetsIn", "packetsOut", "activeTcpSessions",
-                  "activeUdpSessions", "droppedTcpSessions", "droppedUdpSessions", "heapAllocBytes", "memoryLimitBytes"] {
-        if let value = source[key] as? NSNumber, value.doubleValue.isFinite { safe[key] = value }
+      for key in DiagnosticsAllowlists.appleProviderCounterFields {
+        if let value = source[key] as? NSNumber,
+           CFGetTypeID(value) != CFBooleanGetTypeID(),
+           value.doubleValue.isFinite {
+          safe[key] = value
+        }
       }
       counters["counters"] = safe
     }
     let policy = automation["policy"] as? String ?? ""
     let status = automation["status"] as? String ?? ""
-    let statuses: Set<String> = ["healthy", "recovered", "selected", "disabled", "stopped", "waitingForPath",
-      "offline", "sleeping", "replacing", "exhausted", "healthFailure", "intentRequired", "connectedUnchecked"]
-    let issueAllowlist: Set<String> = ["permission_denied", "vpn_configuration_failed", "listener_unavailable", "check_target_failed",
-      "connection_failed", "unsupported_policy", "recovery_exhausted", "missing_credentials", "invalid_recovery",
-      "invalid_configuration", "recovery_required", "previous_restored", "status_unavailable", "check_failed",
-      "provider_unavailable", "disconnect_unconfirmed", "cancelled", "operation_failed", "export_failed",
-      "per_app_target_missing", "per_app_target_chained", "settings_busy_connecting"]
-    return ["schemaVersion": 2, "platform": "macos", "state": states.contains(state) ? state : "unavailable",
-      "recentIssues": issueCodes.prefix(8).map { issueAllowlist.contains($0) ? $0 : "operation_failed" },
+    return ["schemaVersion": DiagnosticsAllowlists.schemaVersion,
+      "platform": "macos",
+      "state": DiagnosticsAllowlists.states.contains(state) ? state : "unavailable",
+      "recentIssues": issueCodes.prefix(DiagnosticsAllowlists.maxRecentIssues).map {
+        DiagnosticsAllowlists.commonIssueCodes.contains($0) ? $0 : "operation_failed"
+      },
       "endpoint": "[REDACTED]", "provider": counters,
       "recovery": ["enabled": automation["enabled"] as? Bool ?? false,
-        "policy": ["fixed", "orderedFallback", "lowestLatency"].contains(policy) ? policy : "unknown",
+        "policy": DiagnosticsAllowlists.recoveryPolicies.contains(policy) ? policy : "unknown",
         "pendingRetry": automation["pendingRetry"] as? Bool ?? false,
         "exhausted": automation["exhausted"] as? Bool ?? false,
         "pathAvailable": automation["pathAvailable"] as? Bool ?? false,
         "attempts": automation["attempts"] as? Int ?? 0,
-        "lastResult": statuses.contains(status) || AutomationFailure(rawValue: status) != nil ? status : "unknown"]]
+        "lastResult": DiagnosticsAllowlists.appleRecoveryStatuses.contains(status) || AutomationFailure(rawValue: status) != nil ? status : "unknown"]]
   }
 }
 
@@ -177,13 +215,73 @@ struct ProbeDiagnostic {
   }
 }
 
+enum RecoveryDecisionBridge {
+  enum Failure: Error, Equatable, Sendable {
+    case requestFailed(UInt32)
+    case invalidSchemaVersion
+    case malformedResponse
+  }
+
+  nonisolated static func isStrictSchemaV1(_ value: Any?) -> Bool {
+    guard let number = value as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+    return number.doubleValue == 1.0 && number.intValue == 1
+  }
+
+  nonisolated static func call(
+    _ payload: [String: Any],
+    hooks: DomainBridge.Hooks = .live
+  ) throws -> [String: Any] {
+    let reply = try DomainBridge.request("recoveryDecision", payload: payload, hooks: hooks)
+    guard reply.status == DomainBridge.okStatus else { throw Failure.requestFailed(reply.status) }
+    guard let object = reply.jsonObject() else { throw Failure.malformedResponse }
+    guard isStrictSchemaV1(object["schemaVersion"]) else { throw Failure.invalidSchemaVersion }
+    return object
+  }
+}
+
+enum RecoveryLifecycleBridge {
+  enum Failure: Error, Equatable, Sendable {
+    case requestFailed(UInt32)
+    case invalidSchemaVersion
+    case malformedResponse
+  }
+
+  nonisolated static func call(
+    _ payload: [String: Any],
+    hooks: DomainBridge.Hooks = .live
+  ) throws -> [String: Any] {
+    let reply = try DomainBridge.request("recoveryLifecycle", payload: payload, hooks: hooks)
+    guard reply.status == DomainBridge.okStatus else { throw Failure.requestFailed(reply.status) }
+    guard let object = reply.jsonObject() else { throw Failure.malformedResponse }
+    guard RecoveryDecisionBridge.isStrictSchemaV1(object["schemaVersion"]) else {
+      throw Failure.invalidSchemaVersion
+    }
+    return object
+  }
+}
+
 // Pure policy. All scheduling uses monotonic seconds supplied by the owning app.
 struct AutomationPolicy {
+  var domainHooks: DomainBridge.Hooks = .live
   /// A lowest-latency round times this many samples over one probe's connection, after a warm-up request.
   static let roundSamples = 3
   /// How long a probe of `samples` requests may take: its warm-up and each sample keep `timeout` seconds
   /// each, as separate probes did.
   static func probeSeconds(timeout: Int, samples: Int) -> Double { Double(timeout * (max(samples, 0) + 1)) }
+  /// How long the provider takes at most to start or switch to the plan whose bytes are `plan` (TunnelPlan.startSeconds):
+  /// a provider's reserve group waits for its core's verdict.
+  static func startSeconds(plan: Data?) -> Double {
+    guard let plan, let object = (try? JSONSerialization.jsonObject(with: plan)) as? [String: Any],
+          let reserve = (object["failover"] as? [String: Any])?["reserve"] as? [Any], !reserve.isEmpty else { return 15 }
+    return 90
+  }
+  /// How long the provider takes at most to switch to `plan` from `retained`, the plan that runs, which a failed
+  /// switch starts again (TunnelPlan.switchSeconds): both starts when either is a reserve group's.
+  static func switchSeconds(plan: Data?, retained: Data?) -> Double {
+    let next = startSeconds(plan: plan), back = startSeconds(plan: retained)
+    return next == 15 && back == 15 ? 15 : next + (retained == nil ? 0 : back)
+  }
   /// Whether a probe of `timeout` and `samples` still fits before `deadline` at `now`.
   static func probeFits(now: Double, deadline: Double?, timeout: Int, samples: Int) -> Bool {
     deadline.map { now + probeSeconds(timeout: timeout, samples: samples) < $0 } ?? true
@@ -241,6 +339,7 @@ struct AutomationPolicy {
 
   init(savedEpisode: Episode? = nil) {
     if var savedEpisode {
+      if savedEpisode.attempts < 0 { savedEpisode.attempts = 0 }
       // An interrupted process cannot obtain a fresh budget by relaunching.
       if savedEpisode.interrupted || savedEpisode.attempts > 0 { savedEpisode.exhausted = true }
       episode = savedEpisode
@@ -263,13 +362,105 @@ struct AutomationPolicy {
     }
   }
 
+  private func lifecycleState(intent: Bool = true) -> [String: Any] {
+    [
+      "epoch": NSNumber(value: epoch),
+      "intent": intent,
+      "online": online,
+      "sleeping": sleeping,
+      "attempts": episode.attempts,
+      "failures": failures,
+      "exhausted": episode.exhausted,
+      "exhaustions": exhaustions,
+      "interrupted": episode.interrupted,
+      "episodeStarted": episodeStarted as Any? ?? NSNull(),
+      "retryAt": retryAt as Any? ?? NSNull(),
+      "healthAt": healthAt as Any? ?? NSNull(),
+      "status": episode.exhausted ? "exhausted" : (retryAt != nil ? "retrying" : "healthy"),
+    ]
+  }
+
+  private static func strictBool(_ raw: Any?) -> Bool? {
+    guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+  }
+
+  private static func strictInt(_ raw: Any?) -> Int? {
+    guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    return n.intValue
+  }
+
+  private static func strictUInt64(_ raw: Any?) -> UInt64? {
+    guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+    return n.uint64Value
+  }
+
+  private static func strictOptionalDouble(_ raw: Any?) -> Double?? {
+    if raw == nil || raw is NSNull { return .some(nil) }
+    guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
+    return .some(n.doubleValue)
+  }
+
+  @discardableResult
+  private mutating func applyLifecycleState(_ state: [String: Any]) -> Bool {
+    guard let nextEpoch = Self.strictUInt64(state["epoch"]),
+          let nextOnline = Self.strictBool(state["online"]),
+          let nextSleeping = Self.strictBool(state["sleeping"]),
+          let nextAttempts = Self.strictInt(state["attempts"]),
+          let nextFailures = Self.strictInt(state["failures"]),
+          let nextExhausted = Self.strictBool(state["exhausted"]),
+          let nextExhaustions = Self.strictInt(state["exhaustions"]),
+          let nextInterrupted = Self.strictBool(state["interrupted"]),
+          let nextStarted = Self.strictOptionalDouble(state["episodeStarted"]),
+          let nextRetry = Self.strictOptionalDouble(state["retryAt"]),
+          let nextHealth = Self.strictOptionalDouble(state["healthAt"]),
+          state["status"] is String else { return false }
+    epoch = nextEpoch
+    online = nextOnline
+    sleeping = nextSleeping
+    episode.attempts = nextAttempts
+    failures = nextFailures
+    episode.exhausted = nextExhausted
+    exhaustions = nextExhaustions
+    episode.interrupted = nextInterrupted
+    episodeStarted = nextStarted
+    retryAt = nextRetry
+    healthAt = nextHealth
+    return true
+  }
+
+  @discardableResult
+  private mutating func callTransition(
+    _ event: String,
+    now: Double,
+    intent: Bool = true,
+    completionEpoch: UInt64? = nil,
+    switchCountInEvent: Int = 0,
+    initial: Bool = false,
+    clearRetry: Bool = false,
+    preservePendingRetry: Bool = false
+  ) -> [String: Any]? {
+    var payload: [String: Any] = [
+      "op": "transition",
+      "state": lifecycleState(intent: intent),
+      "event": event,
+      "completionEpoch": completionEpoch.map { NSNumber(value: $0) } as Any? ?? NSNull(),
+      "now": now,
+      "switchCountInEvent": switchCountInEvent,
+    ]
+    if initial { payload["initial"] = true }
+    if clearRetry { payload["clearRetry"] = true }
+    if preservePendingRetry { payload["preservePendingRetry"] = true }
+    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+          let state = reply["state"] as? [String: Any],
+          applyLifecycleState(state) else { return nil }
+    return reply
+  }
+
   mutating func rearm(now: Double) {
-    episode = Episode()
-    episodeStarted = nil
-    retryAt = nil
-    healthAt = now
-    exhaustions = 0
+    measurements.removeAll()
     unattendedRearmAt = nil
+    _ = callTransition("manualConnect", now: now)
   }
 
   /// Starts a spent episode over once the wait for this step passed. The waits outlast the
@@ -283,7 +474,6 @@ struct AutomationPolicy {
     if unattendedRearmAt == nil { unattendedRearmAt = now + [150, 300, 600][min(exhaustions, 2)] }
     guard now >= unattendedRearmAt! else { return false }
     let count = exhaustions + 1
-    invalidate()
     rearm(now: now)
     exhaustions = count
     return true
@@ -295,31 +485,47 @@ struct AutomationPolicy {
     let initial = path == nil, returned = available && !online
     if path != signature { stallRestart = nil }
     path = signature
-    online = available
-    invalidate()
+    measurements.removeAll()
     // The first monitor callback after relaunch is reconciliation, not a re-arm. A network
     // that comes back starts a new episode; another address on a working one keeps the budget.
-    if available && !initial && (returned || !episode.interrupted && !episode.exhausted) { rearm(now: now) }
-    else if available && !episode.exhausted { healthAt = now }
+    if !available {
+      _ = callTransition("offline", now: now)
+    } else if initial || returned {
+      if !initial { unattendedRearmAt = nil }
+      _ = callTransition("online", now: now, initial: initial)
+    } else {
+      if !episode.interrupted && !episode.exhausted { unattendedRearmAt = nil }
+      _ = callTransition("networkChange", now: now)
+    }
     return true
   }
 
   @discardableResult
   mutating func sleepChanged(_ value: Bool, now: Double) -> Bool {
     guard sleeping != value else { return false }
-    sleeping = value
-    invalidate()
-    if !value && !episode.interrupted && !episode.exhausted { rearm(now: now) }
+    measurements.removeAll()
+    if value {
+      _ = callTransition("sleep", now: now, preservePendingRetry: true)
+    } else {
+      if !episode.interrupted && !episode.exhausted { unattendedRearmAt = nil }
+      _ = callTransition("wake", now: now, preservePendingRetry: true)
+    }
     return true
   }
 
   mutating func stop() {
-    invalidate()
-    retryAt = nil
-    episode = Episode()
-    episodeStarted = nil
-    exhaustions = 0
+    measurements.removeAll()
     unattendedRearmAt = nil
+    if callTransition("manualStop", now: 0) == nil {
+      // Stop is mandatory even if the lifecycle bridge rejects or returns a malformed reply.
+      epoch &+= 1
+      episode = Episode()
+      episodeStarted = nil
+      retryAt = nil
+      healthAt = nil
+      failures = 0
+      exhaustions = 0
+    }
   }
 
   mutating func scheduleHealth(now: Double, jitter: Double) {
@@ -328,55 +534,73 @@ struct AutomationPolicy {
   }
 
   mutating func healthy(now: Double, jitter: Double) {
-    failures = 0
-    episode = Episode()
-    episodeStarted = nil
-    retryAt = nil
-    exhaustions = 0
     unattendedRearmAt = nil
-    scheduleHealth(now: now, jitter: jitter)
+    _ = classifyHealth("none", now: now, healthInterval: 30, jitter: jitter, failureThreshold: 3)
   }
 
-  mutating func failedHealth(_ failure: AutomationFailure) -> Bool {
-    guard online, !sleeping else { return false }
-    if failure == .endpointFailure { failures += 1 }
-    else { failures = 0 }
-    return failures >= 3
+  mutating func failedHealth(_ failure: AutomationFailure, stalled: Bool = false) -> Bool {
+    classifyHealth(
+      stalled ? "stall" : (failure == .endpointFailure ? "endpointFailure" : "otherFailure"),
+      now: 0,
+      healthInterval: 0,
+      jitter: 0,
+      failureThreshold: 3
+    )
+  }
+
+  mutating func classifyHealth(
+    _ failureKind: String,
+    now: Double,
+    healthInterval: Double = 30,
+    jitter: Double = 0,
+    failureThreshold: Int = 3
+  ) -> Bool {
+    let payload: [String: Any] = [
+      "op": "classifyHealth",
+      "state": lifecycleState(),
+      "failureKind": failureKind,
+      "now": now,
+      "healthInterval": healthInterval,
+      "jitter": jitter,
+      "failureThreshold": failureThreshold,
+    ]
+    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+          let state = reply["state"] as? [String: Any],
+          applyLifecycleState(state),
+          let trigger = Self.strictBool(reply["triggerRecovery"]) else { return false }
+    return trigger
   }
 
   mutating func scheduleRetry(now: Double, jitter: Double, allowOffline: Bool = false) -> Double? {
-    guard online || allowOffline, !sleeping, !episode.exhausted else { return nil }
-    if let retryAt { return retryAt }
-    if episodeStarted == nil { episodeStarted = now }
-    guard episode.attempts < 6, now - episodeStarted! < 120 else {
-      episode.exhausted = true
-      healthAt = nil
-      return nil
-    }
-    let delays: [Double] = [1, 2, 4, 8, 16, 30]
-    let delay = min(30, delays[episode.attempts] * (1 + max(-1, min(1, jitter)) * 0.2))
-    guard now + delay < episodeStarted! + 120 else {
-      episode.exhausted = true
-      healthAt = nil
-      return nil
-    }
-    retryAt = now + delay
-    episode.interrupted = true
-    healthAt = nil
-    return retryAt
+    let payload: [String: Any] = [
+      "op": "scheduleRetry",
+      "state": lifecycleState(),
+      "now": now,
+      "jitter": jitter,
+      "exhaustionMode": "stopAtExhaustion",
+      "applyJitter": true,
+      "allowOffline": allowOffline,
+    ]
+    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+          let state = reply["state"] as? [String: Any],
+          applyLifecycleState(state),
+          let due = Self.strictOptionalDouble(reply["retryAt"]) else { return nil }
+    return due
   }
 
   mutating func beginRetry(now: Double, allowOffline: Bool = false) -> Bool {
-    guard online || allowOffline, !sleeping, !episode.exhausted,
-          let due = retryAt, now >= due, let started = episodeStarted else { return false }
-    retryAt = nil
-    guard episode.attempts < 6, now < started + 120 else {
-      episode.exhausted = true
-      return false
-    }
-    episode.attempts += 1
-    episode.interrupted = true
-    return true
+    let payload: [String: Any] = [
+      "op": "beginRetry",
+      "state": lifecycleState(),
+      "now": now,
+      "exhaustionMode": "stopAtExhaustion",
+      "allowOffline": allowOffline,
+    ]
+    guard let reply = try? RecoveryLifecycleBridge.call(payload, hooks: domainHooks),
+          let state = reply["state"] as? [String: Any],
+          applyLifecycleState(state),
+          let proceed = Self.strictBool(reply["proceed"]) else { return false }
+    return proceed
   }
 
   var remainingEpisodeTime: Double? {
@@ -384,9 +608,42 @@ struct AutomationPolicy {
   }
 
   mutating func expireEpisode() {
-    episode.exhausted = true
-    retryAt = nil
-    healthAt = nil
+    _ = callTransition("expireEpisode", now: 0)
+  }
+
+  mutating func acceptCompletion(
+    epoch completionEpoch: UInt64,
+    now: Double,
+    intent: Bool = true,
+    switchCountInEvent: Int = 0
+  ) -> (accepted: Bool, allowSwitch: Bool) {
+    guard let reply = callTransition(
+      "staleCompletion",
+      now: now,
+      intent: intent,
+      completionEpoch: completionEpoch,
+      switchCountInEvent: switchCountInEvent
+    ),
+    let accepted = Self.strictBool(reply["accepted"]),
+    let allowSwitch = Self.strictBool(reply["allowSwitch"]) else {
+      return (false, false)
+    }
+    return (accepted, allowSwitch)
+  }
+
+  mutating func coreSwitch(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
+    lastSwitch = now
+    stallRestart = nil
+    measurements.removeAll()
+    unattendedRearmAt = nil
+    guard let reply = callTransition(
+      "coreSwitch",
+      now: now,
+      intent: intent,
+      switchCountInEvent: switchCountInEvent
+    ),
+    let allowSwitch = Self.strictBool(reply["allowSwitch"]) else { return false }
+    return allowSwitch
   }
 
   mutating func record(node: String, reference: String, samples: [Double], now: Double) {
@@ -409,16 +666,25 @@ struct AutomationPolicy {
   }
 
   mutating func round(nodes: [String], current: String?, now: Double) -> [String] {
-    let eligible = nodes.filter { !invalid.contains($0) && (cooldown[$0] ?? 0) <= now }
-    let rest = eligible.filter { $0 != current }
-    let resume = resumeAt.flatMap { rest.firstIndex(of: $0) }
-    resumeAt = nil
-    let offset = rest.isEmpty ? 0 : resume ?? rotation % rest.count
-    let ordered = Array(rest.dropFirst(offset)) + Array(rest.prefix(offset))
-    let first = current.flatMap { eligible.contains($0) ? [$0] : nil } ?? []
-    let result = Array((first + ordered).prefix(10))
-    if !rest.isEmpty { rotation = (offset + max(0, result.count - first.count)) % rest.count }
-    return result
+    var payload: [String: Any] = [
+      "op": "round",
+      "nodes": nodes,
+      "current": current as Any? ?? NSNull(),
+      "now": now,
+      "cooldown": cooldown.filter { $0.value.isFinite },
+      "invalid": Array(invalid).sorted(),
+      "rotation": rotation,
+    ]
+    if let resumeAt { payload["resumeAt"] = resumeAt }
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let selected = reply["selected"] as? [String],
+          let nextRotation = reply["nextRotation"] as? Int else {
+      resumeAt = nil
+      return []
+    }
+    rotation = nextRotation
+    resumeAt = reply["nextResumeAt"] as? String
+    return selected
   }
 
   /// The last round ended before measuring `id`: the next starts with it, so servers after a
@@ -427,66 +693,81 @@ struct AutomationPolicy {
 
   /// DPI cuts UDP transports and unusual ports first; TCP 443 looks like HTTPS.
   static func tcp443(_ outbound: [String: Any]) -> Bool {
-    let outbound = (outbound["outbounds"] as? [[String: Any]])?.first ?? outbound
-    let settings = outbound["settings"] as? [String: Any] ?? [:]
-    let stream = outbound["streamSettings"] as? [String: Any] ?? [:]
-    let server = ((settings["vnext"] ?? settings["servers"]) as? [[String: Any]])?.first
-    guard let protocolName = outbound["protocol"] as? String,
-          !["hysteria", "tuic", "shadowquic", "wireguard", "amneziawg"].contains(protocolName),
-          !["kcp", "mkcp", "quic", "hysteria"].contains(stream["network"] as? String ?? ""),
-          (stream["tlsSettings"] as? [String: Any])?["alpn"] as? [String] != ["h3"] else { return false }
-    return (server?["port"] ?? settings["port"]).map { "\($0)" } == "443"
+    tcp443(outbound, hooks: .live)
+  }
+
+  static func tcp443(_ outbound: [String: Any], hooks: DomainBridge.Hooks) -> Bool {
+    guard let reply = try? RecoveryDecisionBridge.call(["op": "tcp443", "config": outbound], hooks: hooks),
+          let value = reply["tcp443"] as? Bool else { return false }
+    return value
   }
 
   mutating func observe(node: String, passed: Bool, russianEntry: Bool) {
-    if !russianEntry {
-      if passed { whitelist = false; foreignFailures.removeAll() }
-      else { foreignFailures.insert(node) }
-    } else if passed && foreignFailures.count >= 2 {
-      whitelist = true
-    }
+    let payload: [String: Any] = [
+      "op": "observe",
+      "nodeId": node,
+      "passed": passed,
+      "russianEntry": russianEntry,
+      "whitelist": whitelist,
+      "foreignFailures": Array(foreignFailures).sorted(),
+    ]
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let nextWhitelist = reply["whitelist"] as? Bool,
+          let nextFailures = reply["foreignFailures"] as? [String] else { return }
+    whitelist = nextWhitelist
+    foreignFailures = Set(nextFailures)
   }
 
   /// Russian entries first in whitelist mode, then TCP 443 servers when the
   /// failing one is not; otherwise the user's order.
   func recoveryOrder(_ order: [String], current: String, tcp443: Set<String>, russianEntry: Set<String>) -> [String] {
-    func rank(_ id: String) -> Int {
-      (whitelist && !russianEntry.contains(id) ? 2 : 0) + (!tcp443.contains(current) && !tcp443.contains(id) ? 1 : 0)
-    }
-    return (0..<4).flatMap { value in order.filter { rank($0) == value } }
+    let payload: [String: Any] = [
+      "op": "recoveryOrder",
+      "order": order,
+      "current": current,
+      "whitelist": whitelist,
+      "tcp443": Array(tcp443).sorted(),
+      "russianEntry": Array(russianEntry).sorted(),
+    ]
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let ordered = reply["ordered"] as? [String] else { return order }
+    return ordered
   }
 
   // Outage recovery tries only explicitly allowed alternatives. Measurements
   // optimize a healthy connection; they are not permission to use a backup.
   func recoveryCandidates(policy: AutomationConfiguration.Policy, order: [String],
                           current: String, now: Double) -> [String] {
-    guard policy != .fixed else { return [] }
-    return Array(order.filter {
-      $0 != current && !invalid.contains($0) && (cooldown[$0] ?? 0) <= now
-    }.prefix(10))
+    let payload: [String: Any] = [
+      "op": "recoveryCandidates",
+      "policy": policy.rawValue,
+      "order": order,
+      "current": current,
+      "now": now,
+      "cooldown": cooldown.filter { $0.value.isFinite },
+      "invalid": Array(invalid).sorted(),
+    ]
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks),
+          let candidates = reply["candidates"] as? [String] else { return [] }
+    return candidates
   }
 
   func choose(policy: AutomationConfiguration.Policy, order: [String], current: String?,
               scores: [String: Double], healthy: Bool, now: Double) -> String? {
-    let eligible = order.filter { scores[$0]?.isFinite == true && scores[$0]! >= 0 }
-    if policy == .fixed { return current.flatMap { eligible.contains($0) ? $0 : nil } }
-    if policy == .orderedFallback {
-      if healthy, let current, eligible.contains(current) { return current }
-      return eligible.first
-    }
-    let best = eligible.min { a, b in
-      if scores[a] == scores[b] { return a == current && b != current }
-      return scores[a]! < scores[b]!
-    }
-    if healthy, let current, order.contains(current), best != nil,
-        !(scores[current].map { $0.isFinite && $0 >= 0 } ?? false) {
-      return current // No comparable baseline means no proven healthy improvement.
-    }
-    guard healthy, let current, let old = scores[current], old.isFinite, old >= 0,
-          let best, best != current else { return best }
-    guard now - (lastSwitch ?? -.infinity) >= 60,
-          old - scores[best]! >= max(20, old * 0.2) else { return current }
-    return best
+    var payload: [String: Any] = [
+      "op": "choose",
+      "policy": policy.rawValue,
+      "order": order,
+      "current": current as Any? ?? NSNull(),
+      "scores": scores.filter { $0.value.isFinite },
+      "healthy": healthy,
+      "now": now,
+      "requireHealthyCurrentScore": true,
+      "excludeUnhealthyCurrent": false,
+    ]
+    if let lastSwitch, lastSwitch.isFinite { payload["lastSwitch"] = lastSwitch }
+    guard let reply = try? RecoveryDecisionBridge.call(payload, hooks: domainHooks) else { return nil }
+    return reply["chosen"] as? String
   }
 
   /// Whether the running core changes servers by itself and has one left to try, by the provider's
@@ -563,19 +844,17 @@ struct AutomationPolicy {
     return true
   }
 
-  mutating func switched(now: Double) {
-    lastSwitch = now
-    stallRestart = nil
-    // Nested candidate measurements depend on the active node too.
-    invalidate()
+  @discardableResult
+  mutating func switched(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
+    coreSwitch(now: now, intent: intent, switchCountInEvent: switchCountInEvent)
   }
 
   /// The core moved to another server by itself and the selection followed it. The retries that waited were
   /// the server's it left: none of them reconnects the one it runs on now, which is checked as a new
   /// connection is.
-  mutating func followed(now: Double) {
-    switched(now: now)
-    rearm(now: now)
+  @discardableResult
+  mutating func followed(now: Double, intent: Bool = true, switchCountInEvent: Int = 0) -> Bool {
+    coreSwitch(now: now, intent: intent, switchCountInEvent: switchCountInEvent)
   }
 }
 

@@ -19,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
@@ -31,9 +33,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
@@ -255,16 +259,56 @@ private data class ChipSpec(val key: String, val label: String, val detail: Stri
 internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objects("outbounds")
     .firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }?.string("protocol") != "http"
 
+/** New profile: asks only for its name. Create adds a profile of the editor's defaults under it and gives [created] its
+ *  id; nothing is assigned, and the screen it was asked on stays. */
+@Composable internal fun NewRoutingProfileDialog(activity: MainActivity, busy: Boolean, dismiss: () -> Unit, created: (String) -> Unit) {
+    val presetsState by rememberRoutingPresets()
+    val presets = (presetsState as? PresetsState.Ready)?.data ?: run {
+        if (presetsState is PresetsState.Failed) {
+            AlertDialog(onDismissRequest = { if (!busy) dismiss() }, title = { Text(tr(R.string.new_profile)) }, text = {
+                Text(tr(R.string.could_not_load_try_again), Modifier.testTag("routing-presets-error"), color = MaterialTheme.colorScheme.error)
+            }, confirmButton = { TextButton(dismiss) { Text(tr(R.string.close)) } })
+        }
+        return
+    }
+    NewRoutingProfileDialogContent(presets, activity, busy, dismiss, created)
+}
+
+@Composable private fun NewRoutingProfileDialogContent(presets: RoutingPresetsData, activity: MainActivity, busy: Boolean, dismiss: () -> Unit, created: (String) -> Unit) {
+    val initial = presets.profileDefaults.string("Name")
+    // The name is ready to be typed over.
+    var name by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(initial, TextRange(0, initial.length))) }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focus.requestFocus() }
+    AlertDialog(onDismissRequest = { if (!busy) dismiss() }, title = { Text(tr(R.string.new_profile)) }, text = {
+        OutlinedTextField(name, { typed ->
+            val text = Repository.singleLineName(typed.text)
+            // The domain takes a name of at most 128 bytes.
+            if (text.trim().toByteArray().size <= 128) name = typed.copy(text = text)
+        }, Modifier.fillMaxWidth().focusRequester(focus).testTag("routing-new-profile-name"), label = { Text(tr(R.string.profile_name)) }, singleLine = true)
+    }, confirmButton = {
+        TextButton({
+            dismiss()
+            // What the editor's Save writes of a new profile under that name.
+            activity.run("saveRouting", obj("id" to "", "text" to RoutingDraft.open(null, defaults = presets.profileDefaults).set("Name", name.text.trim()).compose(strict = true).toString())) { result ->
+                result.optString("routeId").takeIf(String::isNotEmpty)?.let(created)
+            }
+        }, Modifier.testTag("routing-new-profile-create"), enabled = !busy && name.text.isNotBlank()) { Text(tr(R.string.create)) }
+    }, dismissButton = { TextButton(dismiss, enabled = !busy) { Text(tr(R.string.cancel)) } })
+}
+
 /** The toolbar of the Routing tab: Import, a refresh of the shown profile's routing data and the menu of what else can be
  *  done to it. Without a shown profile, New profile in the menu's place. */
 @Composable fun RoutingActions(catalog: Catalog, viewed: String, view: (String) -> Unit, busy: Boolean, expanded: Boolean, activity: MainActivity,
     navigate: (String, String) -> Unit, confirm: (String, String, String, () -> Unit) -> Unit) {
     val state = remember(catalog, viewed) { RoutingShown(catalog, viewed) }
     val shown = state.shown
+    var creating by rememberSaveable { mutableStateOf(false) }
+    if (creating) NewRoutingProfileDialog(activity, busy, { creating = false }, view)
     if (shown == null) {
-        if (expanded) TextButton({ navigate("route", "") }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp), colors = actionTextColors()) {
+        if (expanded) TextButton({ creating = true }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp), colors = actionTextColors()) {
             RouteIcon("add"); Spacer(Modifier.width(8.dp)); Text(tr(R.string.new_profile))
-        } else IconButton({ navigate("route", "") }, enabled = !busy, colors = actionIconColors()) {
+        } else IconButton({ creating = true }, enabled = !busy, colors = actionIconColors()) {
             RouteIcon("add", tr(R.string.new_profile))
         }
         return
@@ -297,7 +341,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                     Catalog(activity.repository.state.value.catalog).routes.firstOrNull { it.string("id") !in before }?.let { copy -> view(copy.string("id")) }
                 }
             }
-            Item(tr(R.string.new_profile)) { navigate("route", "") }
+            Item(tr(R.string.new_profile)) { creating = true }
             val provider = shown.string("providerSubscriptionId").isNotEmpty()
             if (provider || shown.optBoolean("edited")) {
                 HorizontalDivider()
@@ -387,7 +431,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         tunnelKeepDiscovery = tunnelKeepDiscovery,
         lockdown = lockdown,
     )
-    val routes = RoutingExplain.routes(settings, lockdown = keepDiscovery)
+    val routes = remember(settings, keepDiscovery) {
+        RoutingExplain.routes(settings, lockdown = keepDiscovery)
+    }
     val checkKey = if (first?.pending == true) listOf(query.trim(), overviewKey, unreadable, routes?.toString()) else null
     var checked by remember { mutableStateOf<Pair<Any?, PathCheck>?>(null) }
     LaunchedEffect(checkKey) {
@@ -418,6 +464,7 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
         else -> PathTag(targetLabel(target), outcomeColors(PathAction.Proxy), "lock")
     }
     var picking by rememberSaveable { mutableStateOf(false) }
+    var creating by rememberSaveable { mutableStateOf(false) }
 
     val noProfiles = catalog.routes.isEmpty()
     val profileInactive = active == null
@@ -540,8 +587,9 @@ internal fun serverCarriesUdp(node: JSONObject) = node.mapObject("config").objec
                 activity.run("assignRouting", obj("id" to sourceId, "routeId" to "")) { view("") }
             }
         }
-        ProfileSheet(catalog, state, counts, busy, { id -> picking = false; view(if (id == state.assignedId) "" else id) }, unassign) { picking = false; navigate("route", "") }
+        ProfileSheet(catalog, state, counts, busy, { id -> picking = false; view(if (id == state.assignedId) "" else id) }, unassign) { picking = false; creating = true }
     }
+    if (creating) NewRoutingProfileDialog(activity, busy, { creating = false }, view)
 }
 
 /** The field above the path that checks a site, an address or an app, and the one answer: where the path stops. */

@@ -53,6 +53,10 @@ END
 // Icon with lowest ID value placed first to ensure application icon
 // remains consistent on all systems.
 IDI_APP_ICON            ICON                    "resources\\app_icon.ico"
+// The tray's other looks; the app icon is the connected one.
+IDI_TRAY_OFF            ICON                    "resources\\tray_off.ico"
+IDI_TRAY_WARNING        ICON                    "resources\\tray_warning.ico"
+IDI_TRAY_FAILED         ICON                    "resources\\tray_failed.ico"
 
 
 /////////////////////////////////////////////////////////////////////////////

@@ -13,6 +13,100 @@ pub const MAX_ROUTING_TARGETS: usize = 100_000;
 pub const MAX_DNS_HOSTS: usize = 4_096;
 const MAX_URL_BYTES: usize = 8 * 1024;
 
+/// Russian national zones and the other domains these services use (v2fly
+/// domain-list-community); shared across desktop, Android, and iOS editors.
+pub const RUSSIAN_SITES_PRESET: [&str; 38] = [
+    "domain:ru",
+    "domain:xn--p1ai",
+    "domain:su",
+    "domain:ozon.com",
+    "domain:ozonusercontent.com",
+    "domain:ozon.kz",
+    "domain:wbstatic.net",
+    "domain:wbcontent.net",
+    "domain:wb.kz",
+    "domain:paywb.com",
+    "domain:yandex.net",
+    "domain:yandex.com",
+    "domain:yastatic.net",
+    "domain:yastat.net",
+    "domain:yandexcloud.net",
+    "domain:yandex.cloud",
+    "domain:ya.cc",
+    "domain:yadi.sk",
+    "domain:naydex.net",
+    "domain:vk.com",
+    "domain:vk.me",
+    "domain:userapi.com",
+    "domain:vkuser.net",
+    "domain:vk-cdn.net",
+    "domain:vkuseraudio.net",
+    "domain:vkuservideo.net",
+    "domain:vkuserlive.net",
+    "domain:vkcache.com",
+    "domain:mycdn.me",
+    "domain:mvk.com",
+    "domain:sberbank.com",
+    "domain:tbank-online.com",
+    "domain:tinkoff-group.com",
+    "domain:tinkoffmobile.com",
+    "domain:vtb.com",
+    "domain:vtb-direct.com",
+    "domain:alfa.me",
+    "domain:alfabank.st",
+];
+
+/// Default fields of a new routing profile created in the editor.
+pub fn default_routing_profile() -> serde_json::Value {
+    serde_json::json!({
+        "Name": "My routing",
+        "GlobalProxy": "true",
+        "RouteOrder": "block-direct-proxy",
+        "DomainStrategy": "AsIs",
+        "RemoteDNSType": "DoU",
+        "RemoteDNSIP": "1.1.1.1",
+        "DomesticDNSType": "DoU",
+        "DomesticDNSIP": "1.1.1.1",
+        "UseChunkFiles": "true",
+    })
+}
+
+/// Default fields of Settings > DNS's Custom DNS: the default profile's DNS
+/// fields (`CUSTOM_DNS_FIELDS`) with `FakeDNS` explicitly off.
+pub fn default_custom_dns() -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    if let serde_json::Value::Object(mut profile) = default_routing_profile() {
+        for key in crate::compiler::CUSTOM_DNS_FIELDS {
+            if let Some(value) = profile.remove(key) {
+                fields.insert(key.to_owned(), value);
+            }
+        }
+    }
+    fields.insert(
+        "FakeDNS".to_owned(),
+        serde_json::Value::String("false".to_owned()),
+    );
+    serde_json::Value::Object(fields)
+}
+
+/// Trims and drops empty entries, preserves `existing` entries first in order,
+/// deduplicates, and appends any missing entries from `preset` (idempotent).
+pub fn apply_site_preset(existing: &[String], preset: &[&str]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::with_capacity(existing.len() + preset.len());
+    for entry in existing
+        .iter()
+        .map(String::as_str)
+        .chain(preset.iter().copied())
+    {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            result.push(trimmed.to_owned());
+        }
+    }
+    result
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ManagedMatchMode {
@@ -650,14 +744,6 @@ impl HappRoutingProfile {
                 vec![]
             },
         };
-        let sites = |domains: &Vec<String>| {
-            deduplicate(
-                &domains
-                    .iter()
-                    .map(|site| punycode_site(site))
-                    .collect::<Vec<_>>(),
-            )
-        };
         let (dns_servers, dns_policy) = if let Some(lookups) = &self.dns_lookups {
             let rows: Vec<crate::model::DnsLookup> = lookups
                 .resolvers
@@ -668,7 +754,7 @@ impl HappRoutingProfile {
                     crate::model::DnsLookup {
                         address,
                         bootstrap_ips: resolved.bootstrap_ips,
-                        domains: row.domains.as_ref().map(sites),
+                        domains: row.domains.as_ref().map(|d| canonical_sites(d)),
                         lists: row.lists.clone(),
                     }
                 })
@@ -707,7 +793,10 @@ impl HappRoutingProfile {
             let policy = crate::model::DnsPolicy {
                 remote: resolver(&dns_servers[0], remote_ip, self.remote_dns_type),
                 domestic: resolver(&dns_servers[1], domestic_ip, self.domestic_dns_type),
-                domestic_domains: self.domestic_dns_domains.as_ref().map(sites),
+                domestic_domains: self
+                    .domestic_dns_domains
+                    .as_ref()
+                    .map(|d| canonical_sites(d)),
                 lookups: Vec::new(),
                 system_domains: Vec::new(),
             };
@@ -911,7 +1000,7 @@ impl HappRoutingProfile {
 }
 
 /// A site rule of a resolver, as the compiler accepts one.
-fn dns_site(domain: &str) -> bool {
+pub(crate) fn dns_site(domain: &str) -> bool {
     !(domain.is_empty()
         || domain.len() > 512
         || domain.chars().any(char::is_whitespace)
@@ -1014,7 +1103,7 @@ fn validate_url(value: &str, field: &'static str) -> Result<(), RoutingError> {
     Ok(())
 }
 
-fn validate_dns(
+pub(crate) fn validate_dns(
     kind: DnsType,
     domain: &str,
     ip: &str,
@@ -1114,6 +1203,15 @@ fn preferred_ip<'a>(current: &'a str, legacy: &'a str) -> &'a str {
     if current.is_empty() { legacy } else { current }
 }
 
+pub(crate) fn canonical_sites(domains: &[String]) -> Vec<String> {
+    deduplicate(
+        &domains
+            .iter()
+            .map(|site| punycode_site(site))
+            .collect::<Vec<_>>(),
+    )
+}
+
 fn deduplicate(values: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     values
@@ -1158,4 +1256,177 @@ where
     S: Serializer,
 {
     serializer.serialize_str(if *value { "true" } else { "false" })
+}
+
+/// Platform path conventions for [`version_folder_candidate_root`] and [`version_folder_rule`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VersionFolderPlatform {
+    Windows,
+    Linux,
+    Macos,
+}
+
+/// Caller-supplied filesystem facts for the candidate version-folder root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VersionFolderDirectory {
+    /// Directory listing succeeded with the given entry names.
+    Entries(Vec<String>),
+    /// Listing failed with permission denied (macOS App Sandbox `CocoaError.fileReadNoPermission`).
+    PermissionDenied,
+    /// Directory is missing or unreadable for another reason.
+    Unavailable,
+}
+
+/// True when `name` is a dotted ASCII numeric version (e.g. `"1.0"`, `"2.1.314"`), matching
+/// `native/shared/version_folder.h` (`elarni::version_folder::IsVersionName`).
+pub fn is_version_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        && name.contains('.')
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+}
+
+fn is_version_folder_separator(byte: u8, windows_style: bool) -> bool {
+    byte == b'/' || (windows_style && byte == b'\\')
+}
+
+/// Finds the unique candidate version-folder root (without trailing separator) for `path`,
+/// matching `native/shared/version_folder.h` (`elarni::version_folder::CandidateRoot`):
+/// - Windows: drive-rooted (`[A-Za-z]:\` or `[A-Za-z]:/`), checks up to 4 parents above the file.
+/// - Linux: `/`-rooted, checks the file itself plus its 4 parents (5 levels).
+/// - macOS: `/`-rooted, checks up to 4 parents above the app or executable.
+///
+/// Requires at least two non-empty, non-dot folder components below the drive or `/`.
+pub fn version_folder_candidate_root(
+    platform: VersionFolderPlatform,
+    path: &str,
+) -> Option<String> {
+    let windows_style = platform == VersionFolderPlatform::Windows;
+    let include_leaf = platform == VersionFolderPlatform::Linux;
+    let bytes = path.as_bytes();
+    let prefix_len = if windows_style {
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || !is_version_folder_separator(bytes[2], true)
+        {
+            return None;
+        }
+        2
+    } else {
+        if bytes.first() != Some(&b'/') {
+            return None;
+        }
+        0
+    };
+
+    let mut end = bytes.len();
+    while end > prefix_len && is_version_folder_separator(bytes[end - 1], windows_style) {
+        end -= 1;
+    }
+    if end <= prefix_len {
+        return None;
+    }
+
+    // A Windows saved folder rule ending in a separator (for example C:\a\b\1.0\2.0\) already
+    // names a directory rather than an executable file, so its last folder must be checked first.
+    let ended_with_sep = end < bytes.len();
+    if !include_leaf && !(windows_style && ended_with_sep) {
+        while end > prefix_len && !is_version_folder_separator(bytes[end - 1], windows_style) {
+            end -= 1;
+        }
+        while end > prefix_len && is_version_folder_separator(bytes[end - 1], windows_style) {
+            end -= 1;
+        }
+        if end <= prefix_len {
+            return None;
+        }
+    }
+
+    let levels = if include_leaf { 5 } else { 4 };
+    for _ in 0..levels {
+        if end <= prefix_len {
+            return None;
+        }
+        let mut comp_start = end;
+        while comp_start > prefix_len
+            && !is_version_folder_separator(bytes[comp_start - 1], windows_style)
+        {
+            comp_start -= 1;
+        }
+        let mut root_end = comp_start;
+        while root_end > prefix_len
+            && is_version_folder_separator(bytes[root_end - 1], windows_style)
+        {
+            root_end -= 1;
+        }
+        if is_version_name(&path[comp_start..end]) {
+            let mut depth = 0usize;
+            let mut index = prefix_len;
+            while index < root_end {
+                while index < root_end && is_version_folder_separator(bytes[index], windows_style) {
+                    index += 1;
+                }
+                let seg_start = index;
+                while index < root_end && !is_version_folder_separator(bytes[index], windows_style)
+                {
+                    index += 1;
+                }
+                if index > seg_start {
+                    let segment = &path[seg_start..index];
+                    if segment == "." || segment == ".." {
+                        return None;
+                    }
+                    depth += 1;
+                }
+            }
+            if depth < 2 {
+                return None;
+            }
+            return Some(path[..root_end].to_owned());
+        }
+        end = root_end;
+    }
+    None
+}
+
+/// Resolves the folder-of-versions rule (with trailing `\` on Windows or `/` on Linux/macOS)
+/// for `path` using caller-supplied filesystem facts for its candidate root.
+pub fn version_folder_rule(
+    platform: VersionFolderPlatform,
+    path: &str,
+    directory: &VersionFolderDirectory,
+    home: Option<&str>,
+) -> Option<String> {
+    let root = version_folder_candidate_root(platform, path)?;
+    let allowed = match directory {
+        VersionFolderDirectory::Entries(entries) => entries
+            .iter()
+            .all(|entry| !entry.is_empty() && (entry.starts_with('.') || is_version_name(entry))),
+        VersionFolderDirectory::PermissionDenied => {
+            platform == VersionFolderPlatform::Macos
+                && home.is_some_and(|home| {
+                    let trimmed = home.trim_end_matches('/');
+                    !trimmed.is_empty()
+                        && trimmed.starts_with('/')
+                        && root.starts_with(trimmed)
+                        && root[trimmed.len()..].starts_with("/Library/")
+                })
+        }
+        VersionFolderDirectory::Unavailable => false,
+    };
+    if !allowed {
+        return None;
+    }
+    let separator = if platform == VersionFolderPlatform::Windows {
+        '\\'
+    } else {
+        '/'
+    };
+    Some(format!("{root}{separator}"))
 }

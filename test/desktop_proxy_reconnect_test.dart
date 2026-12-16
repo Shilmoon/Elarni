@@ -8,6 +8,10 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 
+import 'support/recovery_domain.dart';
+import 'support/routing_explain_fixture.dart';
+import 'support/subscription_domain.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -302,6 +306,9 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        domainSync: (op, payload) => op == 'routePlan'
+            ? RoutePlanFixture.shared.domain(op, payload)
+            : settingsPlanDomain(op, payload),
       );
       addTearDown(proxy.dispose);
       await proxy.request('state');
@@ -716,6 +723,9 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
+        domainSync: (op, payload) => op == 'routePlan'
+            ? RoutePlanFixture.shared.domain(op, payload)
+            : settingsPlanDomain(op, payload),
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {'configUtf8': jsonEncode(compiledConfig)};
@@ -866,6 +876,11 @@ void main() {
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
+      domainSync: (op, payload) => switch (op) {
+        'recoveryDecision' => recoveryTestDomain(op, payload),
+        'routePlan' => RoutePlanFixture.shared.domain(op, payload),
+        _ => settingsPlanDomain(op, payload),
+      },
       domainIO: (op, payload) async => switch (op) {
         'compileTunnel' || 'compileProfile' => {
           'configUtf8': jsonEncode({

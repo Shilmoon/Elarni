@@ -21,6 +21,7 @@ struct LiveTunnelChecks {
   static func run() async throws {
     try await resolverCancellation()
     try await preparedReuse()
+    try await standbyAddressRefresh()
     try await coreFailover()
     try await coreFailoverUnderOwnRules()
     try await backupOwnHosts()
@@ -491,6 +492,46 @@ struct LiveTunnelChecks {
     print("PASS a restart with unchanged inputs reuses the running configuration and other inputs compile")
   }
 
+  static func standbyAddressRefresh() async throws {
+    let attempt = ProviderBoundaryEvidence.reset()
+    defer { ProviderBoundaryEvidence.finish(attempt) }
+    let socks = try boundSocket(SOCK_STREAM)
+    Darwin.close(socks.fd)
+    let plan = TunnelPlan(schemaVersion: 1, secretRef: "entry", socksPort: socks.port, mtu: 1500,
+      dnsServers: ["192.0.2.53"], controlledRoutes: [], staticHosts: [:], outboundFormat: .xrayProfile,
+      fallbackAction: nil, routingRevision: nil, routingDigest: nil, assetRevision: nil,
+      backend: .nativeTun2Proxy, settings: nil,
+      failover: TunnelFailover(servers: ["reserve"], targets: ["https://127.0.0.1/"], reserve: ["reserve"]))
+    func profile(_ host: String) throws -> SecretValue {
+      let outbound: [String: Any] = ["protocol": "socks", "settings": ["servers": [["address": host, "port": 1080]]]]
+      return SecretValue(bytes: try JSONSerialization.data(withJSONObject: ["outbounds": [outbound]], options: [.sortedKeys]))
+    }
+    let core = NativeXrayCore()
+    func prepare(_ reserve: [String]) async throws -> PreparedXray {
+      core.lookup = { name, _ in name == "entry.invalid" ? ["127.0.0.1"] : reserve }
+      var endpoint = try profile("entry.invalid")
+      defer { endpoint.clear() }
+      return try await core.prepare(plan: plan, endpoint: &endpoint, servers: ["reserve": try profile("reserve.invalid")],
+                                    inboundCredentials: nil, attempt: attempt)
+    }
+    var start = try await prepare(["127.0.0.2"])
+    try require(start.failover?.reserve.count == 1 && start.routeExclusions(includeAllNetworks: false) == ["127.0.0.1"],
+                "the group did not start with one exclusion")
+    // Exercise the running configuration cache without starting public connectivity probes.
+    start.failover = nil
+    try await core.start(start, attempt: attempt)
+    do {
+      let changed = try await prepare(["127.0.0.2", "127.0.0.3"])
+      let routes = changed.routeExclusions(includeAllNetworks: false)
+      try require(routes == ["127.0.0.1"], "a second address of a standby escaped the tunnel: \(routes)")
+      try await core.stop()
+    } catch {
+      try? await core.stop()
+      throw error
+    }
+    print("PASS a standby's extra DNS answer stays inside the tunnel")
+  }
+
   /// Runs a fixture process; the semaphore is signalled when it exits. Async checks must not call
   /// `waitUntilExit()`: Foundation decides whether to wait for the launching thread's run loop by looking for the
   /// task's address in the waiting thread's list of tasks it launched. That list keeps the addresses of freed tasks,
@@ -624,6 +665,9 @@ struct LiveTunnelChecks {
         "the own server's name without an address: prepared \(started != nil), failure \(ProviderBoundaryEvidence.failed(own))")
     }
     guard let failover = prepared.failover else { throw Failure(message: "a plan with a backup server compiled without one") }
+    var adopted = prepared
+    adopted.addressesByTag = ["after-adoption": Set(prepared.addresses)]
+    try require(prepared.sameEndpointAddresses(as: adopted), "ordinary recovery restarted on a tag-only change")
     try require(failover.members.count == 2 && failover.servers[failover.members[0]] == "failover-a" &&
       failover.servers[failover.members[1]] == "failover-b" && failover.targets == [page] && failover.transfers.isEmpty,
       "the core's failover request: \(failover)")
@@ -1136,24 +1180,17 @@ struct LiveTunnelChecks {
   }
 
   static func compiledConfig(outbound: [String: Any], socksPort: UInt16) throws -> [String: Any] {
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1, "operation": "compileOutbound", "payload": [
-        "outbound": outbound, "socksPort": Int(socksPort),
-        "routes": ["rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"],
-        // The packet bridge is this core's SOCKS client, as in the provider.
-        "runtime": ["udpSocketFlows": true],
-      ],
-    ])
-    guard let handle = elarni_handle_new() else { throw Failure(message: "domain handle") }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes {
-      elarni_request(handle, $0.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+    let reply = try DomainBridge.request("compileOutbound", payload: [
+      "outbound": outbound, "socksPort": Int(socksPort),
+      "routes": ["rules": [], "dnsServers": ["192.0.2.53"], "fallbackAction": "proxy"],
+      // The packet bridge is this core's SOCKS client, as in the provider.
+      "runtime": ["udpSocketFlows": true],
+    ], checkABI: false)
+    try require(reply.status == ELARNI_STATUS_OK, "VLESS config compilation")
+    guard let response = reply.jsonObject(),
+          let configText = response["configUtf8"] as? String else {
+      throw Failure(message: "VLESS config compilation response")
     }
-    defer { elarni_buffer_free(output) }
-    try require(status == ELARNI_STATUS_OK && output.data != nil, "VLESS config compilation")
-    let response = try JSONSerialization.jsonObject(with: Data(bytes: output.data!, count: output.len)) as! [String: Any]
-    let configText = response["configUtf8"] as! String
     return try JSONSerialization.jsonObject(with: Data(configText.utf8)) as! [String: Any]
   }
 

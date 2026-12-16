@@ -47,6 +47,7 @@ const (
 	LibXrayMethodMoveOpenedConnections       LibXrayMethod = "moveOpenedConnections"
 	LibXrayMethodSocketPathChanged           LibXrayMethod = "socketPathChanged"
 	LibXrayMethodReadFailover                LibXrayMethod = "readFailover"
+	LibXrayMethodRestoreFailover             LibXrayMethod = "restoreFailover"
 )
 
 type LibXrayInvokeRequest struct {
@@ -169,6 +170,13 @@ type RunXrayFromJSONRequest struct {
 	ConfigJSON string `json:"configJSON,omitempty"`
 	// The servers the core changes between by itself (xray/failover.go); none without it.
 	Failover *xray.FailoverSpec `json:"failover,omitempty"`
+}
+
+// RestoreFailoverRequest is the outbounds of missing servers (xray.RestoreFailover), under the
+// restoreToken of the failover status the host's lookups were made for.
+type RestoreFailoverRequest struct {
+	RestoreToken string            `json:"restoreToken"`
+	Outbounds    []json.RawMessage `json:"outbounds"`
 }
 
 // ReadFailoverResponse is the selector of the running core; Running is false without one.

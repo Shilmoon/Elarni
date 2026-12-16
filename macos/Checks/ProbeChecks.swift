@@ -151,5 +151,116 @@ struct ProbeChecks {
       throw Failure(message: "trace probe reply: \(String(describing: traced))")
     }
     print("PASS a trace probe through the helper names the exit address and country")
+    try await checkRPCContract(executable: executable)
+  }
+
+  static func checkRPCContract(executable: URL) async throws {
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("Vendor/libXray/cmd/elarni-core/testdata/rpc_contract.json")
+    guard let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any],
+          fixture["apiVersion"] as? Int == 1,
+          let maxBytes = fixture["maxMessageBytes"] as? Int, maxBytes == 16 * 1024 * 1024,
+          let cases = fixture["cases"] as? [[String: Any]], !cases.isEmpty,
+          let boundaries = fixture["boundaries"] as? [String: Any],
+          let invalidStdout = boundaries["invalidStdout"] as? [String],
+          let exitCode = boundaries["nonZeroExitCode"] as? Int else {
+      throw Failure(message: "invalid rpc_contract.json fixture")
+    }
+    for item in cases {
+      guard let name = item["name"] as? String,
+            let req = item["request"] as? [String: Any],
+            let want = item["response"] as? [String: Any] else { throw Failure(message: "bad case") }
+      guard req["apiVersion"] as? Int == 1,
+            let method = req["method"] as? String,
+            let payload = req["payload"] as? [String: Any] else { continue }
+      let got = try await ProbeProcess.invokeEnvelope(method: method, payload: payload, timeout: 10, executable: executable)
+      guard Set(got.keys) == Set(want.keys),
+            got["success"] as? Bool == want["success"] as? Bool else {
+        throw Failure(message: "\(name): envelope keys/success mismatch: \(got)")
+      }
+      if want["error"] != nil {
+        guard let wantError = want["error"] as? String, got["error"] as? String == wantError else {
+          throw Failure(message: "\(name): error mismatch: \(got)")
+        }
+      }
+      if want["success"] as? Bool == false { continue }
+      let dynamic = Set(item["dynamicDataKeys"] as? [String] ?? [])
+      guard let gotData = got["data"] as? [String: Any], let wantData = want["data"] as? [String: Any],
+            Set(gotData.keys) == Set(wantData.keys) else {
+        throw Failure(message: "\(name): data keys mismatch")
+      }
+      for key in dynamic {
+        guard let text = gotData[key] as? String, !text.isEmpty else { throw Failure(message: "\(name): empty \(key)") }
+      }
+      for (key, value) in wantData where !dynamic.contains(key) {
+        guard let gotValue = gotData[key], NSDictionary(dictionary: [key: gotValue]).isEqual(to: [key: value]) else {
+          throw Failure(message: "\(name): data[\(key)] mismatch")
+        }
+      }
+    }
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-rpc-contract-\(UUID())")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    func script(_ name: String, _ body: String) throws -> URL {
+      let url = tmp.appendingPathComponent(name)
+      try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+      guard chmod(url.path, 0o755) == 0 else { throw Failure(message: "chmod \(name)") }
+      return url
+    }
+    let capture = tmp.appendingPathComponent("req.bin")
+    let captureHelper = try script("capture.sh", "head -n 1 > \"$CAPTURE\"\nprintf '{\"success\":true,\"data\":{\"ok\":true}}\\n'")
+    let baseCount = try JSONSerialization.data(withJSONObject: ["apiVersion": 1, "method": "xrayVersion", "payload": ["pad": ""]]).count
+    let exactReply = try await ProbeProcess.invokeEnvelope(
+      method: "xrayVersion", payload: ["pad": String(repeating: "a", count: maxBytes - baseCount)],
+      timeout: 10, environment: ["CAPTURE": capture.path], executable: captureHelper)
+    let rawSent = try Data(contentsOf: capture)
+    guard (exactReply["data"] as? [String: Any])?["ok"] as? Bool == true, rawSent.count == maxBytes + 1, rawSent.last == 10,
+          let decoded = try JSONSerialization.jsonObject(with: rawSent.dropLast()) as? [String: Any],
+          decoded["apiVersion"] as? Int == 1, decoded["method"] as? String == "xrayVersion" else {
+      throw Failure(message: "exact 16 MiB request framing mismatch (bytes=\(rawSent.count))")
+    }
+    let launchesBefore = ProbeProcess.launchCount
+    do {
+      _ = try await ProbeProcess.invokeEnvelope(method: "xrayVersion", payload: ["pad": String(repeating: "a", count: maxBytes - baseCount + 1)], timeout: 10, environment: ["CAPTURE": capture.path], executable: captureHelper)
+      throw Failure(message: "oversized request succeeded")
+    } catch ProbeProcess.Failure.invalidRequest {}
+    guard ProbeProcess.launchCount == launchesBefore else { throw Failure(message: "oversized request launched helper") }
+    let oversizedReply = try script("oversized.sh", "head -n 1 >/dev/null\ndd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\\0' 'a'; printf 'a'")
+    do { _ = try await ProbeProcess.run(method: "xrayVersion", payload: [:], timeout: 10, executable: oversizedReply); throw Failure(message: "oversized response succeeded") }
+    catch ProbeProcess.Failure.failed {}
+    let emitFile = try script("emit.sh", "head -n 1 >/dev/null\ncat \"$OUT_FILE\"")
+    let outFile = tmp.appendingPathComponent("out.bin")
+    for rawOut in invalidStdout {
+      try Data(rawOut.utf8).write(to: outFile)
+      var rejected = false
+      do { _ = try await ProbeProcess.invokeEnvelope(method: "xrayVersion", payload: [:], timeout: 5, environment: ["OUT_FILE": outFile.path], executable: emitFile) }
+      catch ProbeProcess.Failure.failed where rawOut == "[]\n" { rejected = true }
+      catch where rawOut != "[]\n" { rejected = true }
+      guard rejected else { throw Failure(message: "invalid stdout accepted: \(rawOut.debugDescription)") }
+    }
+    let exitHelper = try script("exit.sh", "head -n 1 >/dev/null\n[ -n \"${REPLY:-}\" ] && printf '%s\\n' \"$REPLY\"\nexit \"$EXIT_CODE\"")
+    for reply in ["", "{\"success\":true,\"data\":{}}"] {
+      do { _ = try await ProbeProcess.invokeEnvelope(method: "xrayVersion", payload: [:], timeout: 5, environment: ["REPLY": reply, "EXIT_CODE": "\(exitCode)"], executable: exitHelper); throw Failure(message: "non-zero exit succeeded") }
+      catch ProbeProcess.Failure.failed {}
+    }
+    let pidFile = tmp.appendingPathComponent("helper.pid")
+    let stallHelper = try script("stall.sh", "head -n 1 >/dev/null\nprintf '%s\\n' \"$$\" > \"$PID_FILE.tmp\" && mv \"$PID_FILE.tmp\" \"$PID_FILE\"\nexec sleep 30")
+    let task = Task { try await ProbeProcess.invokeEnvelope(method: "xrayVersion", payload: [:], timeout: 30, environment: ["PID_FILE": pidFile.path], executable: stallHelper) }
+    var childPid: pid_t = 0
+    for _ in 0..<200 {
+      if let text = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+         let parsed = pid_t(text), parsed > 0 { childPid = parsed; break }
+      try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    guard childPid > 0 else { throw Failure(message: "stalled helper did not record pid") }
+    let cancelStart = ProcessInfo.processInfo.systemUptime
+    task.cancel()
+    do { _ = try await task.value; throw Failure(message: "cancelled helper succeeded") }
+    catch is CancellationError {}
+    guard ProcessInfo.processInfo.systemUptime - cancelStart < 2, kill(childPid, 0) != 0 && errno == ESRCH else {
+      throw Failure(message: "cancelled helper lingered or leaked pid \(childPid)")
+    }
+    print("PASS helper RPC contract fixtures, 16 MiB guards, bad stdout, exit and cancellation")
   }
 }

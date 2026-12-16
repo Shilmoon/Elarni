@@ -1,12 +1,148 @@
 part of 'elarni_app.dart';
 
+typedef ServerEntry = ({SubscriptionNode node, SubscriptionGroup group});
+
+typedef OrderedCountryGroup = ({
+  String key,
+  ServerLocation? location,
+  List<ServerEntry> nodes,
+});
+
 typedef _CountryGroup = ({
   String key,
   ServerLocation? location,
-  List<({SubscriptionNode node, SubscriptionGroup group})> nodes,
+  List<ServerEntry> nodes,
   bool selected,
   bool open,
 });
+
+/// Fresh non-negative latency in ms, or a sentinel after all finite latencies.
+int serverLatencyScore(
+  SubscriptionNode node,
+  Map<String, PingResult> pingResults,
+  DateTime now,
+) {
+  final result = pingResults[node.id];
+  final value = result != null && probeFresh(result, node.revision, now)
+      ? result.latencyMs
+      : null;
+  return value != null && value >= 0 ? value : 1 << 62;
+}
+
+/// Orders subscriptions with [pinned] ones first, preserving relative order.
+List<SubscriptionGroup> orderSubscriptionGroups(
+  Iterable<SubscriptionGroup> groups,
+  Set<String> pinned,
+) => [
+  for (final group in groups)
+    if (pinned.contains(group.id)) group,
+  for (final group in groups)
+    if (!pinned.contains(group.id)) group,
+];
+
+/// Orders [nodes] of a single [group] by [sort] and [favoritesFirst].
+List<SubscriptionNode> orderSubscriptionNodes(
+  SubscriptionGroup group,
+  List<SubscriptionNode> nodes, {
+  required String sort,
+  required bool favoritesFirst,
+  required int Function(SubscriptionNode node) latencyOf,
+}) {
+  final ordered = List<SubscriptionNode>.of(nodes);
+  if (sort != 'provider') {
+    final positions = {
+      for (var i = 0; i < group.nodes.length; i++) group.nodes[i].id: i,
+    };
+    ordered.sort((a, b) {
+      final compared = sort == 'latency'
+          ? latencyOf(a).compareTo(latencyOf(b))
+          : a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      return compared != 0
+          ? compared
+          : positions[a.id]!.compareTo(positions[b.id]!);
+    });
+  }
+  return favoritesFirst
+      ? [
+          ...ordered.where((node) => node.favorite),
+          ...ordered.where((node) => !node.favorite),
+        ]
+      : ordered;
+}
+
+/// Orders [entries] across subscriptions by pinned status, [favoritesFirst],
+/// [sort], and stable input position.
+void sortServerEntries(
+  List<ServerEntry> entries, {
+  required String sort,
+  required bool favoritesFirst,
+  required Set<String> pinned,
+  required int Function(SubscriptionNode node) latencyOf,
+}) {
+  final positions = {
+    for (var i = 0; i < entries.length; i++) entries[i].node.id: i,
+  };
+  if (sort != 'provider') {
+    entries.sort((a, b) {
+      final pinnedOrder = (pinned.contains(a.group.id) ? 0 : 1).compareTo(
+        pinned.contains(b.group.id) ? 0 : 1,
+      );
+      if (pinnedOrder != 0) return pinnedOrder;
+      final favoriteOrder = favoritesFirst
+          ? (a.node.favorite ? 0 : 1).compareTo(b.node.favorite ? 0 : 1)
+          : 0;
+      if (favoriteOrder != 0) return favoriteOrder;
+      final compared = sort == 'latency'
+          ? latencyOf(a.node).compareTo(latencyOf(b.node))
+          : a.node.name.toLowerCase().compareTo(b.node.name.toLowerCase());
+      return compared != 0
+          ? compared
+          : positions[a.node.id]!.compareTo(positions[b.node.id]!);
+    });
+  }
+}
+
+/// Groups servers by country (`<owner>:<code>`, `"other"` last) and sorts each.
+List<OrderedCountryGroup> groupServersByCountry(
+  Iterable<SubscriptionGroup> groups, {
+  required String owner,
+  required List<SubscriptionNode> Function(SubscriptionGroup group) nodesOf,
+  required String sort,
+  required bool favoritesFirst,
+  required Set<String> pinned,
+  required int Function(SubscriptionNode node) latencyOf,
+}) {
+  final countries = <String, ServerLocation?>{};
+  final byCountry = <String, List<ServerEntry>>{};
+  for (final group in groups) {
+    for (final node in nodesOf(group)) {
+      final location = ServerLocation.of(node);
+      final code = location?.code ?? 'other';
+      countries[code] = location;
+      (byCountry[code] ??= []).add((node: node, group: group));
+    }
+  }
+  final codes = countries.keys.toList()
+    ..sort((a, b) {
+      if (a == 'other') return 1;
+      if (b == 'other') return -1;
+      return countries[a]!.name.compareTo(countries[b]!.name);
+    });
+  return [
+    for (final code in codes)
+      () {
+        final entries = byCountry[code]!;
+        sortServerEntries(
+          entries,
+          sort: sort,
+          favoritesFirst: favoritesFirst,
+          pinned: pinned,
+          latencyOf: latencyOf,
+        );
+        return (key: '$owner:$code', location: countries[code], nodes: entries);
+      }(),
+  ];
+}
 
 /// [subscriptionFailures] in the interface language, and other refresh
 /// failures: the short label, and the text with [provider] in place of "The
@@ -59,6 +195,10 @@ typedef _CountryGroup = ({
     };
 
 extension _HomePages on _ElarniHomeState {
+  // An exhausted group can recover in the same tunnel. Leave Disconnect available.
+  bool get _groupExhausted =>
+      _stateAvailable && _state == TunnelState.connected && _liveness == 'exhausted';
+
   bool get _noTraffic =>
       _stateAvailable &&
       _state == TunnelState.connected &&
@@ -85,10 +225,10 @@ extension _HomePages on _ElarniHomeState {
       return _lastKnownState == null
           ? l10n.refreshStatusToCheck
           : l10n.lastKnownState(_lastKnownState!.name);
-    if (_state != TunnelState.connected) return '';
+    if (_state != TunnelState.connected || _groupExhausted) return '';
     final currentCheck =
-        _healthNodeId == _selectedNode?.id &&
-        _healthRevision == _selectedNode?.revision;
+        _healthNodeId == _runningNode?.id &&
+        _healthRevision == _runningNode?.revision;
     if (currentCheck && _health == 'checking') return l10n.checkingConnection;
     if (currentCheck && _health == 'unavailable')
       return l10n.connectionCheckUnavailable;
@@ -119,7 +259,7 @@ extension _HomePages on _ElarniHomeState {
           _automation['checksSupported'] == false)
         return l10n.automaticTrafficChecksUnavailable;
       if (const {'healthy', 'recovered', 'selected'}.contains(status) &&
-          _automation['healthNodeID'] == _selectedNode?.id &&
+          _automation['healthNodeID'] == _runningNode?.id &&
           _automation['healthAgeSeconds'] is num &&
           (_automation['healthAgeSeconds']! as num) < 90) {
         return l10n.latestAutomaticCheckPassed;
@@ -143,22 +283,15 @@ extension _HomePages on _ElarniHomeState {
         : l10n.connectionNotChecked;
   }
 
-  List<SubscriptionGroup> _displayGroups() {
-    final groups = _subscriptions.subscriptions
-        .where(
-          (group) =>
-              _search.isEmpty ||
-              group.name.toLowerCase().contains(_search) ||
-              _displayNodes(group).isNotEmpty,
-        )
-        .toList();
-    return [
-      for (final group in groups)
-        if (widget.desktop.pinned.contains(group.id)) group,
-      for (final group in groups)
-        if (!widget.desktop.pinned.contains(group.id)) group,
-    ];
-  }
+  List<SubscriptionGroup> _displayGroups() => orderSubscriptionGroups(
+    _subscriptions.subscriptions.where(
+      (group) =>
+          _search.isEmpty ||
+          group.name.toLowerCase().contains(_search) ||
+          _displayNodes(group).isNotEmpty,
+    ),
+    widget.desktop.pinned,
+  );
 
   // State cannot change while a frame is built; a handler computes afresh.
   List<SubscriptionNode> _displayNodes(SubscriptionGroup group) =>
@@ -190,35 +323,16 @@ extension _HomePages on _ElarniHomeState {
   List<SubscriptionNode> _orderedNodes(
     SubscriptionGroup group,
     List<SubscriptionNode> nodes,
-  ) {
-    if (widget.desktop.sort != 'provider') {
-      final positions = {
-        for (var i = 0; i < group.nodes.length; i++) group.nodes[i].id: i,
-      };
-      nodes.sort((a, b) {
-        final compared = widget.desktop.sort == 'latency'
-            ? _nodeLatency(a.id).compareTo(_nodeLatency(b.id))
-            : a.name.toLowerCase().compareTo(b.name.toLowerCase());
-        return compared != 0
-            ? compared
-            : positions[a.id]!.compareTo(positions[b.id]!);
-      });
-    }
-    return widget.desktop.favoritesFirst
-        ? [
-            ...nodes.where((node) => node.favorite),
-            ...nodes.where((node) => !node.favorite),
-          ]
-        : nodes;
-  }
+  ) => orderSubscriptionNodes(
+    group,
+    nodes,
+    sort: widget.desktop.sort,
+    favoritesFirst: widget.desktop.favoritesFirst,
+    latencyOf: _nodeLatency,
+  );
 
-  int _nodeLatency(String id) {
-    final result = _pingResults[id];
-    final value = result != null && _probeFresh(result)
-        ? result.latencyMs
-        : null;
-    return value != null && value >= 0 ? value : 1 << 62;
-  }
+  int _nodeLatency(SubscriptionNode node) =>
+      serverLatencyScore(node, _pingResults, DateTime.now());
 
   String _probeDescription(PingResult result) {
     final age =
@@ -1198,6 +1312,15 @@ extension _HomePages on _ElarniHomeState {
     return null;
   }
 
+  SubscriptionNode? get _runningNode {
+    if (_state == TunnelState.connected) {
+      if (_automation['core'] case {'activeNodeID': final String id}) {
+        return _findNode(id) ?? _selectedNode;
+      }
+    }
+    return _selectedNode;
+  }
+
   SubscriptionNode? get _selectedNode {
     for (final node in _selectedSubscription?.nodes ?? <SubscriptionNode>[]) {
       if (node.id == _subscriptions.selectedNodeId) return node;
@@ -1526,6 +1649,7 @@ extension _HomePages on _ElarniHomeState {
     final scheme = Theme.of(context).colorScheme;
     final iconSize = compact ? 80.0 : 108.0;
     final failed =
+        _groupExhausted ||
         _connectFailed ||
         _stateAvailable &&
             const {TunnelState.failed, TunnelState.invalid}.contains(_state);
@@ -1548,6 +1672,7 @@ extension _HomePages on _ElarniHomeState {
             TunnelState.prepared => l10n.stateReadyToConnect,
             TunnelState.preparing => l10n.statePreparing,
             TunnelState.connecting => l10n.stateConnecting,
+            TunnelState.connected when _groupExhausted => l10n.stateConnectionFailed,
             TunnelState.connected =>
               _noTraffic
                   ? l10n.stateConnectedNoTraffic
@@ -1619,7 +1744,7 @@ extension _HomePages on _ElarniHomeState {
           Semantics(
             liveRegion: true,
             label: l10n.connectionStateSemantics(
-              _stateAvailable ? _state.name : 'unavailable',
+              _groupExhausted ? 'failed' : _stateAvailable ? _state.name : 'unavailable',
             ),
             child: Text(
               status,
@@ -1646,9 +1771,9 @@ extension _HomePages on _ElarniHomeState {
           ],
           const SizedBox(height: 14),
           Text(
-            _selectedNode == null
+            _runningNode == null
                 ? l10n.chooseServer
-                : ServerLocation.displayNameOf(_selectedNode!),
+                : ServerLocation.displayNameOf(_runningNode!),
             key: const Key('selected-server-name'),
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.headlineLarge?.copyWith(
@@ -1720,6 +1845,7 @@ extension _HomePages on _ElarniHomeState {
               refreshFailed: _failedRefreshes.containsKey(group.id),
               onOpen: () => _set(() {
                 _shownSubscription = group.id;
+                _routingOpenEpoch++;
                 _page = DesktopPage.subscriptions;
               }),
             ),
@@ -2306,50 +2432,24 @@ extension _HomePages on _ElarniHomeState {
   );
 
   /// Each country's servers in display order, and whether its group is open.
-  List<_CountryGroup> _countryGroups(SubscriptionGroup? subscription) {
-    final countries = <String, ServerLocation?>{};
-    final byCountry =
-        <String, List<({SubscriptionNode node, SubscriptionGroup group})>>{};
-    for (final group
-        in subscription == null ? _displayGroups() : [subscription]) {
-      for (final node in _displayNodes(group)) {
-        final location = ServerLocation.of(node);
-        final code = location?.code ?? 'other';
-        countries[code] = location;
-        (byCountry[code] ??= []).add((node: node, group: group));
-      }
-    }
-    final codes = countries.keys.toList()
-      ..sort((a, b) {
-        if (a == 'other') return 1;
-        if (b == 'other') return -1;
-        return countries[a]!.name.compareTo(countries[b]!.name);
-      });
-    return [
-      for (final code in codes)
-        _countryGroup(
-          '${subscription?.id ?? ''}:$code',
-          countries[code],
-          byCountry[code]!,
-        ),
-    ];
-  }
-
-  _CountryGroup _countryGroup(
-    String key,
-    ServerLocation? location,
-    List<({SubscriptionNode node, SubscriptionGroup group})> nodes,
-  ) {
-    _sortServers(nodes);
-    final selected = nodes.any((entry) => entry.node.selected);
-    return (
-      key: key,
-      location: location,
-      nodes: nodes,
-      selected: selected,
-      open: _search.isNotEmpty || !_closedGroups.contains(key),
-    );
-  }
+  List<_CountryGroup> _countryGroups(SubscriptionGroup? subscription) => [
+    for (final group in groupServersByCountry(
+      subscription == null ? _displayGroups() : [subscription],
+      owner: subscription?.id ?? '',
+      nodesOf: _displayNodes,
+      sort: widget.desktop.sort,
+      favoritesFirst: widget.desktop.favoritesFirst,
+      pinned: widget.desktop.pinned,
+      latencyOf: _nodeLatency,
+    ))
+      (
+        key: group.key,
+        location: group.location,
+        nodes: group.nodes,
+        selected: group.nodes.any((entry) => entry.node.selected),
+        open: _search.isNotEmpty || !_closedGroups.contains(group.key),
+      ),
+  ];
 
   /// The Home groups the user closed: a subscription's id, `<id>:<country>`
   /// for a country in it and `:<country>` for one in the By country list.
@@ -2373,30 +2473,13 @@ extension _HomePages on _ElarniHomeState {
   }
 
   /// Orders servers of several subscriptions as the sort menu says.
-  void _sortServers(
-    List<({SubscriptionNode node, SubscriptionGroup group})> nodes,
-  ) {
-    final positions = {
-      for (var i = 0; i < nodes.length; i++) nodes[i].node.id: i,
-    };
-    if (widget.desktop.sort != 'provider') {
-      nodes.sort((a, b) {
-        final pinned = (widget.desktop.pinned.contains(a.group.id) ? 0 : 1)
-            .compareTo(widget.desktop.pinned.contains(b.group.id) ? 0 : 1);
-        if (pinned != 0) return pinned;
-        final favorite = widget.desktop.favoritesFirst
-            ? (a.node.favorite ? 0 : 1).compareTo(b.node.favorite ? 0 : 1)
-            : 0;
-        if (favorite != 0) return favorite;
-        final compared = widget.desktop.sort == 'latency'
-            ? _nodeLatency(a.node.id).compareTo(_nodeLatency(b.node.id))
-            : a.node.name.toLowerCase().compareTo(b.node.name.toLowerCase());
-        return compared != 0
-            ? compared
-            : positions[a.node.id]!.compareTo(positions[b.node.id]!);
-      });
-    }
-  }
+  void _sortServers(List<ServerEntry> nodes) => sortServerEntries(
+    nodes,
+    sort: widget.desktop.sort,
+    favoritesFirst: widget.desktop.favoritesFirst,
+    pinned: widget.desktop.pinned,
+    latencyOf: _nodeLatency,
+  );
 
   /// The favorites of every subscription in one list: they are few and picked
   /// by name, so no subscription or country group stands between them.
@@ -3172,7 +3255,7 @@ extension _HomePages on _ElarniHomeState {
                           key: ValueKey('subscription-new-routing:${group.id}'),
                           onPressed: _busy
                               ? null
-                              : () => unawaited(_editStructuredRouting(null)),
+                              : () => unawaited(_nameNewRoutingProfile()),
                           icon: const Icon(CupertinoIcons.add, size: 16),
                           label: Text(l10n.newRoutingProfile),
                         ),

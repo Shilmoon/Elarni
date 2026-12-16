@@ -20,17 +20,20 @@ swiftc -swift-version 5 -D DEBUG -D ELARNI_CONTROL_CHECKS -parse-as-library \
   -F "$framework" -framework FlutterMacOS \
   -Xlinker -rpath -Xlinker "$framework" \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Checks/NativeControlInfo.plist \
-  macos/Runner/AppDelegate.swift macos/Runner/MainFlutterWindow.swift macos/Runner/TunnelMethodChannel.swift \
+  macos/Runner/AppDelegate.swift macos/Runner/MainFlutterWindow.swift macos/Runner/MenuBarMark.swift \
+  macos/Runner/TunnelMethodChannel.swift \
   macos/Runner/TunnelMethodChannel+Manager.swift macos/Runner/TunnelMethodChannel+Probes.swift \
   macos/Runner/TunnelMethodChannel+Settings.swift macos/Runner/TunnelMethodChannel+Automation.swift \
-  macos/Runner/TunnelCommandCoordinator.swift macos/Runner/ConnectionAutomation.swift \
+  macos/Runner/TunnelCommandCoordinator.swift macos/Runner/AppleProtectionPolicy.swift macos/Runner/DiagnosticsAllowlists.generated.swift macos/Runner/ConnectionAutomation.swift \
   macos/Runner/SubscriptionStore.swift macos/Runner/SubscriptionSafety.swift \
   macos/Runner/RoutingStore.swift macos/Runner/SubscriptionFeedFetcher.swift \
   macos/Runner/CatalogImportPanels.swift \
-  macos/Runner/CatalogStorage.swift \
+  macos/Runner/CatalogStorage.swift macos/Runner/DarwinNetworkProbe.swift \
   macos/Runner/ProfileTitle.swift macos/Runner/ProbeProcess.swift \
   macos/Runner/DiagnosticLog.swift \
   macos/ElarniPacketTunnel/ProviderDebugFaults.swift \
+  macos/ElarniPacketTunnel/DomainBridge.swift \
+  macos/ElarniPacketTunnel/AssetRevision.swift \
   macos/Checks/NativeControlChecks.swift \
   .build/rust-macos/current/libelarni_domain.a \
   -o .build/checks/native-control

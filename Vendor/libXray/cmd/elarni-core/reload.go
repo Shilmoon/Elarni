@@ -29,9 +29,14 @@ func sameSession[T any](running, next T, strip func(*T)) bool {
 const reloadWait = 30 * time.Second
 
 // reloadCode is the reply's code for a reload that did not happen. The tunnel runs as it did.
+// vpn_reload_stale says the reload restored missing servers (restoreToken) looked up for another
+// network path or selector: the host looks them up again when the status next asks.
 func reloadCode(err error) string {
 	if errors.Is(err, xray.ErrRestartNeeded) {
 		return "vpn_reload_restart"
+	}
+	if errors.Is(err, xray.ErrRestoreStale) {
+		return "vpn_reload_stale"
 	}
 	return "vpn_reload_failed"
 }

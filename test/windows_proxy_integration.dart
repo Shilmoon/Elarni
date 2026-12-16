@@ -5899,6 +5899,17 @@ if tunnel: note('closed')
       await checkSocks(settings.socksPort, target.port);
       await backend.handleLinks(['incy://close']);
       await expectClosed(settings.socksPort);
+      await backend.handleLinks(['Elarni://Open/']);
+      await checkSocks(settings.socksPort, target.port);
+      await backend.handleLinks(['happ://close/']);
+      await expectClosed(settings.socksPort);
+      linkAnswer = false;
+      await backend.handleLinks([
+        'elarni://connect?x=1',
+        'elarni://connect#frag',
+        'elarni://connect:443',
+      ]);
+      await expectClosed(settings.socksPort);
       expect(
         (await backend.control.subscriptions())
             .subscriptions
@@ -5917,6 +5928,11 @@ if tunnel: note('closed')
         'disconnect',
         'connect',
         'disconnect',
+        'connect',
+        'disconnect',
+        'importClient',
+        'importClient',
+        'importClient',
       ]);
     },
   );
@@ -8248,8 +8264,8 @@ else:
     );
     asked(
       'geosite:two',
-      ['geosite:two'],
-      ['geoip:!ru', 'geosite:mine', 'geosite:one', 'geosite:theirs'],
+      ['geoip:ru', 'geosite:two'],
+      ['geosite:mine', 'geosite:one', 'geosite:theirs'],
     );
     asked('geosite:three', ['geosite:three'], []);
     // A profile that is off runs no server.
@@ -10191,6 +10207,48 @@ for line in sys.stdin:
     );
   });
 
+  test('perAppTargetEligibility replays the shared golden fixture against live FFI', () {
+    final library = ElarniDomainFfi.openLibrary(domainPath);
+    addTearDown(library.dispose);
+    CatalogMap liveDomain(String operation, CatalogMap payload) => library.request({
+      'schemaVersion': 1,
+      'operation': operation,
+      'payload': payload,
+    });
+    final fixture = catalogMap(
+      jsonDecode(
+        File(
+          'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
+        ).readAsStringSync(),
+      ),
+    );
+    final cases = catalogList(fixture['cases']);
+    expect(cases.length, greaterThanOrEqualTo(14));
+    for (final entry in cases) {
+      final name = entry['name']! as String;
+      final payload = catalogMap(entry['payload']);
+      final expected = catalogMap(entry['response']);
+      final actual = DesktopCatalog.perAppTargetEligibility(
+        servers: catalogMap(payload['servers']),
+        rules: catalogList(payload['rules']),
+        domain: liveDomain,
+      );
+      expect(actual.chained, expected['chained'], reason: name);
+      expect(actual.missing, expected['missing'], reason: name);
+      expect(actual.chainedServers, expected['chainedServers'], reason: name);
+    }
+    expect(
+      () => liveDomain('perAppTargetEligibility', {
+        'servers': <String, Object?>{},
+        'rules': const <Object?>[],
+        'unknown': true,
+      }),
+      throwsA(
+        isA<ElarniDomainFailure>().having((e) => e.status, 'status', 1),
+      ),
+    );
+  });
+
   // A pasted list is as lenient as a download: a server the compiler refuses
   // is left out and counted, and the servers already there stay.
   test('a local import leaves out a server the compiler refuses', () async {
@@ -12082,10 +12140,10 @@ else:
       final imported = await backend.control.importRouting(jsonEncode(route));
       CatalogMap lastRequest() =>
           catalogMap(jsonDecode(requests.readAsLinesSync().last));
-      expect(lastRequest()['selectors'], ['geosite:proxied']);
-      // The core decides that a negated selector still needs its code.
+      // Negated Direct/Block selectors still need their code, so Rust marks
+      // geoip:cn required alongside Proxy rules.
+      expect(lastRequest()['selectors'], ['geoip:cn', 'geosite:proxied']);
       expect(lastRequest()['optional'], [
-        'geoip:!cn',
         'geoip:ru',
         'geosite:ads',
         'geosite:domestic',
@@ -12103,7 +12161,11 @@ else:
           'ProxyIp': ['geoip:ru'],
         }),
       );
-      expect(lastRequest()['selectors'], ['geoip:ru', 'geosite:proxied']);
+      expect(lastRequest()['selectors'], [
+        'geoip:cn',
+        'geoip:ru',
+        'geosite:proxied',
+      ]);
       final failed = moved.profiles.single;
       expect(failed.geofileStatus, 'failed');
       expect(
@@ -12141,8 +12203,11 @@ else:
     );
     // Xray reads these from the file too, so the reduction must keep it whole.
     final request = catalogMap(jsonDecode(requests.readAsLinesSync().last));
-    expect(request['selectors'], contains('ext-site:geosite.dat:cn'));
-    expect(request['optional'], contains('ext-domain:geosite.dat:private'));
+    expect(
+      request['selectors'],
+      containsAll(['ext-site:geosite.dat:cn', 'ext-domain:geosite.dat:private']),
+    );
+    expect(request['optional'], isEmpty);
   });
 
   // Xray reads a leading ! on an IP rule like one before the code; server JSON
@@ -12212,7 +12277,7 @@ else:
       final request = catalogMap(jsonDecode(requests.readAsLinesSync().last));
       expect(
         request['selectors'],
-        containsAll(['!geoip:ru', '!ext:geoip.dat:by', 'geoip:us']),
+        containsAll(['geoip:ru', 'ext:geoip.dat:by', 'geoip:us']),
       );
     },
   );
@@ -12510,7 +12575,7 @@ else:
         await backend.control.connect();
         var routes = await backend.control.routingProfiles();
         final routeID = routes.profiles.single.id;
-        expect(routes.profiles.single.source, 'provider');
+        expect(routes.profiles.single.source, 'subscription');
         expect(routes.assignments[id], routeID);
         routes = await backend.control.updateRoutingProfile(
           routeID,
@@ -12552,7 +12617,7 @@ else:
         final copy = duplicated.profiles.singleWhere(
           (item) => item.id != routeID,
         );
-        expect(copy.source, 'local');
+        expect(copy.source, 'manual');
         expect(copy.name, 'Provider update copy');
         await backend.control.assignRoutingProfile(id, copy.id);
         final deleted = await backend.control.deleteRoutingProfile(copy.id);
@@ -13402,15 +13467,16 @@ child.stdin.close(); child.wait(timeout=10)
         onTimeout: () => fail('No scheduled refresh started'),
       );
       // The user never started this refresh, so it must not reject their Save.
+      final appDir = Platform.isLinux
+          ? '/opt/discord/'
+          : r'C:\Users\Friend\AppData\Local\Discord\';
       final saving = backend.control.updateTunnelSettings(
         (await backend.control.tunnelSettings()).copyWith(
-          perAppProcesses: [r'C:\Users\Friend\AppData\Local\Discord\'],
+          perAppProcesses: [appDir],
         ),
       );
       release.complete();
-      expect((await saving).perAppProcesses, [
-        r'C:\Users\Friend\AppData\Local\Discord\',
-      ]);
+      expect((await saving).perAppProcesses, [appDir]);
     } finally {
       if (!release.isCompleted) release.complete();
       await feed.close(force: true);
@@ -13481,11 +13547,22 @@ child.stdin.close(); child.wait(timeout=10)
       const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks),
     );
 
+    final routePlan = await fresh.control.routePlan(
+      platform: 'windows',
+      includedRoutes: const ['10.1.2.3/8'],
+      excludedRoutes: const ['10.1.2.3/16'],
+    );
+    expect(routePlan.ok, isTrue);
+    expect(routePlan.canonicalIncluded, const ['10.0.0.0/8']);
+    expect(routePlan.canonicalExcluded, const ['10.1.0.0/16']);
+    expect(routePlan.preview!.included, const ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30']);
+
     Matcher codeIs(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
     await expectLater(fresh.control.routingOverview(profile: '{bad'), codeIs('invalid_routing'));
     await expectLater(fresh.control.routingCheck(profile: '{bad', target: 'example.com'), codeIs('invalid_routing'));
     await expectLater(fresh.request('routingEntries', {'rule': 'domain:ru'}), codeIs('not_a_list_rule'));
     await expectLater(fresh.request('routingOverview', {'unknownField': 1}), codeIs('native_unavailable'));
+    await expectLater(fresh.request('routePlan', {'unknownField': 1}), codeIs('native_unavailable'));
 
     final missingLib = DesktopProxy(
       corePath: corePath, domainPath: '${temporary.path}/missing-elarni-domain',

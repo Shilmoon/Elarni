@@ -44,12 +44,12 @@ class RoutingAssets(context: Context) {
         val previous = route.string("assetRevision").ifEmpty { route.string("originalAssetRevision") }.takeIf { runCatching { directory(it) }.isSuccess }.orEmpty()
         // Direct and Block rules and domestic DNS domains may name codes the geofiles lack, which the core then skips; Proxy
         // rules and servers need their codes. The lists of the other profiles over the same links stay in the files too.
-        val lists = catalog.assetSelectors(id); val (selectors, optional) = lists
+        val requirements = catalog.assetSelectors(id)
         val approved = route.mapObject("approvedResources")
         val approvedChains = JSONObject().apply { sources.forEach { (name, url) -> approved.optJSONArray(url)?.let { put(name, it) } } }
         val reply = Native.cancellable("prepareRoutingAssets", obj(
             "root" to root.absolutePath, "resourceKind" to "routingAssets", "previous" to previous,
-            "files" to JSONObject(sources), "selectors" to JSONArray(selectors.toList()), "optional" to JSONArray(optional.toList()),
+            "files" to JSONObject(sources), "selectors" to JSONArray(requirements.selectors), "optional" to JSONArray(requirements.optional),
             "reduce" to (profile.string("UseChunkFiles") == "true"), "refresh" to refresh, "file" to only,
             "proxy" to (Engine.fetchProxy ?: JSONObject.NULL), "approvedChains" to approvedChains))
         Native.resourceReview(reply, catalog, id, sources)?.let { throw it }
@@ -60,7 +60,7 @@ class RoutingAssets(context: Context) {
             .put("geofileError", JSONObject.NULL)
             .put("reductionStatus", reply.string("reductionStatus"))
             .put("skippedGeodata", reply.optJSONArray("skippedGeodata") ?: JSONArray())
-            .put("nextGeoRefreshAt", now() + 7 * 86400).put("geoFailures", 0).put("assetLists", Automation.assetLists(lists))
+            .put("nextGeoRefreshAt", now() + 7 * 86400).put("geoFailures", 0).put("assetLists", requirements.digest)
         route.remove("originalAssetRevision")
     }
     fun retire(keep: Set<String>) {

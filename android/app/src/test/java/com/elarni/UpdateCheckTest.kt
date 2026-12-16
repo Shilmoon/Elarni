@@ -6,6 +6,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -208,6 +209,149 @@ class UpdateCheckTest {
             UpdateCheck.resetForTest()
             tempDir.deleteRecursively()
             legacyDir.deleteRecursively()
+        }
+    }
+
+    private fun loadSharedUpdateFixture(): JSONObject {
+        var dir = File(System.getProperty("user.dir") ?: ".").canonicalFile
+        repeat(5) {
+            val candidate = File(dir, "native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+            if (candidate.isFile) return JSONObject(candidate.readText(Charsets.UTF_8))
+            dir = dir.parentFile ?: return@repeat
+        }
+        error("Could not locate native/elarni-domain/tests/fixtures/update_and_url_checks.json")
+    }
+
+    private fun resolveFixtureUrl(item: JSONObject): String {
+        val spec = item.optJSONObject("urlSpec")
+        return if (spec != null) {
+            spec.getString("prefix") + spec.getString("repeat").repeat(spec.getInt("count"))
+        } else {
+            item.getString("url")
+        }
+    }
+
+    @Test fun sharedFixturePolicyAndUrlCasesReplayAgainstAndroidValidators() {
+        val fixture = loadSharedUpdateFixture()
+        val policy = fixture.getJSONObject("policy")
+        assertEquals(policy.getLong("checkIntervalSeconds") * 1000L, UpdateCheck.CHECK_INTERVAL_MS)
+        assertEquals(policy.getLong("retryIntervalSeconds") * 1000L, UpdateCheck.RETRY_INTERVAL_MS)
+
+        val cases = fixture.getJSONArray("urlCases")
+        assertTrue(cases.length() > 0)
+        for (i in 0 until cases.length()) {
+            val tc = cases.getJSONObject(i)
+            val name = tc.getString("name")
+            val url = resolveFixtureUrl(tc)
+            assertEquals("updateFeedAndroid [$name]", tc.getBoolean("updateFeedAndroid"), UpdateCheck.isHttps(url))
+            if (tc.has("browserOpenProvider")) {
+                assertEquals(
+                    "browserOpenProvider [$name]",
+                    tc.getBoolean("browserOpenProvider"),
+                    Catalog.safeURL(url, fragment = true) != null
+                )
+            }
+            if (tc.has("browserOpenTelegram")) {
+                val openOnlyWithTelegram = UpdateCheck.canOpenBrowserUrl(url, telegram = true) &&
+                    !UpdateCheck.canOpenBrowserUrl(url, telegram = false)
+                assertEquals("browserOpenTelegram [$name]", tc.getBoolean("browserOpenTelegram"), openOnlyWithTelegram)
+            }
+        }
+    }
+
+    @Test fun legacyPersistedUpdateFeedsMigrateCleanlyWithoutLockingCatalog() {
+        val multibyteFeed = "https://mirror.example/" + "\u044f".repeat(1020)
+        assertTrue(multibyteFeed.length <= 2048)
+        assertTrue(multibyteFeed.toByteArray(Charsets.UTF_8).size > 2048)
+        fun catalogWithSettings(settings: JSONObject) = Catalog(
+            obj(
+                "version" to 1,
+                "installationID" to "inst-1",
+                "settings" to settings,
+                "subscriptions" to JSONArray(),
+                "profiles" to JSONArray(),
+                "assignments" to JSONObject(),
+            ),
+        )
+        for (legacyFeed in listOf("https://mirror.example:65536/feed.json", multibyteFeed)) {
+            assertFalse("strict validator must reject $legacyFeed", UpdateCheck.isHttps(legacyFeed))
+            assertTrue("legacy detector must match $legacyFeed", UpdateCheck.isLegacyPersistedFeed(legacyFeed))
+            val catalog = catalogWithSettings(
+                obj(
+                    "socksPort" to 10905,
+                    "theme" to "dark",
+                    "updateFeedURL" to legacyFeed,
+                ),
+            )
+            assertTrue("migrateUpdateFeed must clear legacy feed", catalog.migrateUpdateFeed())
+            val migratedSettings = catalog.data.getJSONObject("settings")
+            assertEquals("", migratedSettings.string("updateFeedURL"))
+            assertEquals(10905, migratedSettings.getInt("socksPort"))
+            assertEquals("dark", migratedSettings.string("theme"))
+            // Second run is a no-op once cleared.
+            assertFalse(catalog.migrateUpdateFeed())
+        }
+        // Truly non-legacy feeds (e.g. http://) are not silently cleared so validate() still rejects them.
+        val bad = catalogWithSettings(
+            obj("updateFeedURL" to "http://mirror.example/feed.json"),
+        )
+        assertFalse(bad.migrateUpdateFeed())
+        assertEquals("http://mirror.example/feed.json", bad.data.getJSONObject("settings").string("updateFeedURL"))
+    }
+
+    @Test fun sharedFixtureUpdateScheduleCasesReplayAgainstUpdateCheck() = runBlocking {
+        val fixture = loadSharedUpdateFixture()
+        val cases = fixture.getJSONArray("updateScheduleCases")
+        assertTrue(cases.length() > 0)
+
+        val origCheck = UpdateCheck.check
+        val origDir = UpdateCheck.directoryOverride
+        val origFailed = UpdateCheck.readFailedVersion
+        try {
+            for (i in 0 until cases.length()) {
+                val tc = cases.getJSONObject(i)
+                val name = tc.getString("name")
+                val tempDir = File(System.getProperty("java.io.tmpdir"), "elarni-sched-$i-${System.nanoTime()}").apply { mkdirs() }
+                try {
+                    val now = AtomicLong(1_700_000_000_000L)
+                    val fetches = AtomicInteger(0)
+                    var nextReply: JSONObject? = null
+                    var nextFail = false
+
+                    UpdateCheck.resetForTest()
+                    UpdateCheck.clock = { now.get() }
+                    UpdateCheck.directoryOverride = tempDir
+                    val failedVersion = tc.optString("failedVersion", "")
+                    UpdateCheck.readFailedVersion = { failedVersion }
+                    UpdateCheck.check = {
+                        fetches.incrementAndGet()
+                        if (nextFail) throw RuntimeException("offline")
+                        nextReply ?: JSONObject()
+                    }
+
+                    val steps = tc.getJSONArray("steps")
+                    for (s in 0 until steps.length()) {
+                        val step = steps.getJSONObject(s)
+                        now.set(1_700_000_000_000L + step.getLong("atSeconds") * 1000L)
+                        nextFail = step.optBoolean("fail", false)
+                        nextReply = step.optJSONObject("reply")
+                        UpdateCheck.refresh(step.getString("feed"))
+
+                        assertEquals("$name step $s fetches", step.getInt("expectFetches"), fetches.get())
+                        val expectedAvailable = if (step.isNull("expectAvailable")) null else step.getString("expectAvailable")
+                        assertEquals("$name step $s available", expectedAvailable, UpdateCheck.available.value?.first)
+                        assertEquals("$name step $s installable", step.getBoolean("expectInstallable"), UpdateCheck.installable.value)
+                    }
+                } finally {
+                    UpdateCheck.resetForTest()
+                    tempDir.deleteRecursively()
+                }
+            }
+        } finally {
+            UpdateCheck.check = origCheck
+            UpdateCheck.directoryOverride = origDir
+            UpdateCheck.readFailedVersion = origFailed
+            UpdateCheck.resetForTest()
         }
     }
 }

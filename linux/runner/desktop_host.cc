@@ -1,5 +1,7 @@
 #include "desktop_host.h"
 #include "elarni_camera.h"
+#include "../../native/shared/version_folder.h"
+#include "open_url_guard.h"
 
 #include <libayatana-appindicator/app-indicator.h>
 #include <gmodule.h>
@@ -54,6 +56,10 @@ struct DesktopHost {
   gpointer apps_job = nullptr;
   guint apps_idle = 0;
   std::string icon;
+  // The tray icon's look Dart chose; busy alternates the off and connected icons every 600 ms.
+  std::string tray_look;
+  guint tray_blink = 0;
+  bool tray_blink_on = false;
   std::vector<std::string> links;
   // A quit request has been sent to Dart (from the tray's Quit, Ctrl+Q, or a close without a tray)
   // and has not been cancelled yet; extra closes while Dart is confirming are ignored.
@@ -107,6 +113,25 @@ const char* tray_state(const char* state) {
   const auto found = russian.find(state);
   return russian_interface() && found != russian.end() ? found->second : state;
 }
+// The tray icon file, beside elarni.png, for a look Dart sends; nullptr for an unknown one. Busy starts on off.
+const char* tray_icon_file(const char* look) {
+  static const std::map<std::string, const char*> files = {{"on", "elarni.png"}, {"off", "elarni-tray-off.png"},
+      {"busy", "elarni-tray-off.png"}, {"warning", "elarni-tray-warning.png"}, {"failed", "elarni-tray-failed.png"}};
+  const auto found = files.find(look);
+  return found == files.end() ? nullptr : found->second;
+}
+void show_tray_icon(DesktopHost* host, const char* look, const char* description) {
+  g_autofree char* directory = g_path_get_dirname(host->icon.c_str());
+  g_autofree char* path = g_build_filename(directory, tray_icon_file(look), nullptr);
+  app_indicator_set_icon_full(host->indicator, path, description);
+}
+gboolean blink_tray(gpointer data) {
+  auto* host = static_cast<DesktopHost*>(data);
+  host->tray_blink_on = !host->tray_blink_on;
+  g_autofree char* description = g_strdup(app_indicator_get_icon_desc(host->indicator));
+  show_tray_icon(host, host->tray_blink_on ? "on" : "off", description);
+  return G_SOURCE_CONTINUE;
+}
 void fail(FlMethodCall* call, const char* code) {
   fl_method_call_respond_error(call, code, nullptr, nullptr, nullptr);
 }
@@ -123,6 +148,14 @@ const char* text_field(FlValue* args, const char* name, size_t limit) {
   if (!value) return nullptr;
   const char* text = fl_value_get_string(value);
   return strlen(text) <= limit ? text : nullptr;
+}
+const char* localized_text_field(FlValue* args, const char* name, size_t limit) {
+  const char* text = text_field(args, name, limit);
+  if (!text || !*text || !g_utf8_validate(text, -1, nullptr)) return nullptr;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+    if (*p < 0x20 || *p == 0x7f) return nullptr;
+  }
+  return text;
 }
 void notify(FlMethodChannel* channel, const char* method, FlValue* value) {
   fl_method_channel_invoke_method(channel, method, value, nullptr, nullptr, nullptr);
@@ -303,10 +336,6 @@ void camera_frame(DesktopHost* host, FlMethodCall* call) {
   g_autoptr(FlValue) value = fl_value_new_uint8_list(data, size);
   success(call, value);
 }
-bool version_name(const std::string& name) {
-  return !name.empty() && name.find_first_not_of("0123456789.") == std::string::npos && name.find('.') != std::string::npos &&
-         name.front() != '.' && name.back() != '.' && name.find("..") == std::string::npos;
-}
 // The rule for a running or listed executable, and the app's name when the rule is a folder. Snap
 // apps run from /snap/<name>/<revision>/, which each refresh replaces, so they match /snap/<name>/.
 // Apps that keep each version beside the previous one, such as Claude Code
@@ -323,27 +352,24 @@ std::string application_rule(const std::string& path, std::string& name) {
     name = path.substr(6, snap - 6);
     return path.substr(0, snap + 1);
   }
-  size_t end = path.size();
-  for (int level = 0; level < 5 && end != std::string::npos && end > 0; ++level) {
-    const auto start = path.rfind('/', end - 1);
-    if (start == std::string::npos) return path;
-    if (!version_name(path.substr(start + 1, end - start - 1))) { end = start; continue; }
-    const auto root = path.substr(0, start);
-    // At least two folders deep, so a version never widens to /opt/.
-    if (std::count(root.begin(), root.end(), '/') < 2) return path;
-    GDir* folder = g_dir_open(root.c_str(), 0, nullptr);
-    if (!folder) return path;
-    bool versions = true;
-    while (const char* entry = g_dir_read_name(folder)) versions = versions && (entry[0] == '.' || version_name(entry));
-    g_dir_close(folder);
-    if (!versions) return path;
-    g_autofree char* base = g_path_get_basename(root.c_str());
-    g_autofree char* owner = g_path_get_dirname(root.c_str());
-    g_autofree char* owner_name = g_path_get_basename(owner);
-    name = strcmp(base, "versions") == 0 ? owner_name : base;
-    return root + "/";
-  }
-  return path;
+  const std::string folder = elarni::version_folder::VersionFolderRule(
+      path, elarni::version_folder::LinuxOptions(),
+      [](const std::string& root, auto&& on_entry) {
+        GDir* dir = g_dir_open(root.c_str(), 0, nullptr);
+        if (!dir) return false;
+        while (const char* entry = g_dir_read_name(dir)) {
+          if (!on_entry(std::string(entry))) break;
+        }
+        g_dir_close(dir);
+        return true;
+      });
+  if (folder.empty()) return path;
+  const std::string root = folder.substr(0, folder.size() - 1);
+  g_autofree char* base = g_path_get_basename(root.c_str());
+  g_autofree char* owner = g_path_get_dirname(root.c_str());
+  g_autofree char* owner_name = g_path_get_basename(owner);
+  name = strcmp(base, "versions") == 0 ? owner_name : base;
+  return folder;
 }
 // A small regular file, read without following a final link or waiting on a pipe: a process
 // controls what its root holds.
@@ -890,30 +916,48 @@ void desktop_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   } else if (method == "showExpiryReminder") {
     auto* count = field(args, "count", FL_VALUE_TYPE_INT);
     if (!count || fl_value_get_int(count) < 1 || fl_value_get_int(count) > 1024) { fail(call, "invalid_request"); return; }
-    g_autoptr(GNotification) notification = g_notification_new(localized("Elarni subscription expiry", "Срок подписок Elarni"));
+    const char* custom_title = localized_text_field(args, "title", 128);
+    const char* custom_body = localized_text_field(args, "body", 512);
+    g_autoptr(GNotification) notification = g_notification_new(
+        custom_title ? custom_title : localized("Elarni subscription expiry", "Срок подписок Elarni"));
     const char* russian[] = {" подписка скоро закончится. Откройте Elarni, чтобы проверить.",
         " подписки скоро закончатся. Откройте Elarni, чтобы проверить.", " подписок скоро закончатся. Откройте Elarni, чтобы проверить."};
-    std::string body = std::to_string(fl_value_get_int(count)) +
+    std::string fallback_body = std::to_string(fl_value_get_int(count)) +
         localized(" subscriptions expire soon. Open Elarni to review them.", russian[russian_plural_form(fl_value_get_int(count))]);
-    g_notification_set_body(notification, body.c_str());
+    g_notification_set_body(notification, custom_body ? custom_body : fallback_body.c_str());
     g_application_send_notification(G_APPLICATION(host->app), "subscription-expiry", notification);
     success(call);
   } else if (method == "setStatus") {
     const char* state = text_field(args, "state", 32);
-    if (!state || !*state || strspn(state, "abcdefghijklmnopqrstuvwxyz, ") != strlen(state)) { fail(call, "invalid_request"); return; }
+    const char* look = text_field(args, "icon", 8);
+    if (!state || !*state || strspn(state, "abcdefghijklmnopqrstuvwxyz, ") != strlen(state) || !look || !tray_icon_file(look)) {
+      fail(call, "invalid_request"); return;
+    }
+    if (host->tray_look != look) {
+      host->tray_look = look;
+      host->tray_blink_on = false;
+      if (host->tray_blink) g_source_remove(host->tray_blink);
+      host->tray_blink = strcmp(look, "busy") == 0 ? g_timeout_add(600, blink_tray, host) : 0;
+    }
     auto* connect = field(args, "canConnect", FL_VALUE_TYPE_BOOL);
     auto* disconnect = field(args, "canDisconnect", FL_VALUE_TYPE_BOOL);
     gtk_widget_set_sensitive(host->connect, connect && fl_value_get_bool(connect));
     gtk_widget_set_sensitive(host->disconnect, disconnect && fl_value_get_bool(disconnect));
-    if (const char* language = text_field(args, "language", 8)) {
-      chosen_russian = strcmp(language, "ru") == 0;
-      g_autoptr(GList) items = gtk_container_get_children(GTK_CONTAINER(host->menu));
-      for (int index = 0; index < 4; ++index)
-        gtk_menu_item_set_label(GTK_MENU_ITEM(g_list_nth_data(items, index + 2)), tray_label(index));
+    const char* language = text_field(args, "language", 8);
+    if (language) chosen_russian = strcmp(language, "ru") == 0;
+    auto* labels = field(args, "labels", FL_VALUE_TYPE_MAP);
+    static const char* const keys[] = {"open", "connect", "disconnect", "quit"};
+    g_autoptr(GList) items = gtk_container_get_children(GTK_CONTAINER(host->menu));
+    for (int index = 0; index < 4; ++index) {
+      if (gpointer entry = g_list_nth_data(items, index + 2)) {
+        const char* custom = labels ? localized_text_field(labels, keys[index], 64) : nullptr;
+        gtk_menu_item_set_label(GTK_MENU_ITEM(entry), custom ? custom : tray_label(index));
+      }
     }
-    std::string title = std::string("Elarni - ") + tray_state(state);
+    const char* custom_state = localized_text_field(args, "stateLabel", 128);
+    std::string title = std::string("Elarni - ") + (custom_state ? custom_state : tray_state(state));
     app_indicator_set_title(host->indicator, title.c_str());
-    app_indicator_set_icon_full(host->indicator, host->icon.c_str(), title.c_str());
+    show_tray_icon(host, host->tray_blink_on ? "on" : look, title.c_str());
     // Most status-icon hosts show neither title; the menu's first line does, as on Windows.
     gtk_menu_item_set_label(GTK_MENU_ITEM(host->state), title.c_str());
     success(call);
@@ -954,29 +998,9 @@ void platform_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     g_autoptr(FlValue) info = system_info(); success(call, info);
   } else if (method == "openURL") {
     const char* url = text_field(args, "url", 16384);
-    if (!url || strpbrk(url, "\r\n\t") || !(g_str_has_prefix(url, "http://") || g_str_has_prefix(url, "https://") || g_str_has_prefix(url, "tg://proxy?"))) { fail(call, "invalid_url"); return; }
+    if (!url || !desktop_host_valid_open_url(url)) { fail(call, "invalid_url"); return; }
     if (!gtk_show_uri_on_window(host->window, url, GDK_CURRENT_TIME, nullptr)) fail(call, "open_failed");
     else { g_autoptr(FlValue) result = fl_value_new_map(); success(call, result); }
-  } else if (method == "routeTable") {
-    // Fixed argv only; the helper never receives a profile or credentials.
-    std::string table;
-    // Debian keeps ip in /usr/sbin, Arch in /usr/bin, NixOS elsewhere.
-    const char* ip = "/usr/sbin/ip";
-    for (const char* candidate : {"/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/run/current-system/sw/bin/ip"}) {
-      if (g_file_test(candidate, G_FILE_TEST_IS_EXECUTABLE)) { ip = candidate; break; }
-    }
-    for (const char* family : {"-4", "-6"}) {
-      g_autoptr(GSubprocess) process = g_subprocess_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-          nullptr, ip, family, "route", "show", "table", "all", nullptr);
-      g_autofree char* output = nullptr;
-      if (!process || !g_subprocess_communicate_utf8(process, nullptr, nullptr, &output, nullptr, nullptr)
-          || !g_subprocess_get_successful(process) || !output || strlen(output) + table.size() > 512 * 1024) { fail(call, "diagnostics_failed"); return; }
-      table += output;
-    }
-    g_autoptr(FlValue) result = fl_value_new_map();
-    fl_value_set_string_take(result, "table", fl_value_new_string(table.c_str()));
-    fl_value_set_string_take(result, "timestamp", fl_value_new_float(g_get_real_time() / 1000000.0));
-    success(call, result);
   } else fl_method_call_respond_not_implemented(call, nullptr);
 }
 void sleep_changed(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant* parameters, gpointer data) {
@@ -1161,6 +1185,7 @@ void desktop_host_free(DesktopHost* host) {
   g_action_map_remove_action(G_ACTION_MAP(host->app), "preferences");
   if (host->sleep_subscription) g_dbus_connection_signal_unsubscribe(host->system_bus, host->sleep_subscription);
   g_clear_object(&host->system_bus);
+  if (host->tray_blink) g_source_remove(host->tray_blink);
   app_indicator_set_status(host->indicator, APP_INDICATOR_STATUS_PASSIVE);
   g_clear_object(&host->indicator);
   gtk_widget_destroy(host->menu);

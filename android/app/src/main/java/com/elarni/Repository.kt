@@ -78,6 +78,9 @@ data class AppState(
     val liveness: String? = null,
     /** Wall-clock milliseconds when the server started failing that check. */
     val noTrafficSince: Long? = null,
+    /** The server a provider group's running core uses while it is not the selected one ([Engine.activeNode]). */
+    val activeNode: String? = null,
+    val retryingGroup: Boolean = false,
     /** Two transfer checks in a row stalled: small probes pass, but the server's network cuts transfers off. */
     val stalled: Boolean = false,
     /** The speed while connected, from the last two readings of the counters; null before the second. */
@@ -91,6 +94,11 @@ data class AppState(
 ) {
     /** What Home, the tile, the widget and the notification show: "noTraffic" first, then "stalled", else [liveness]. */
     val trafficState get() = if (liveness != "noTraffic" && stalled) "stalled" else liveness
+    /** An exhausted selector still holds the session. Toggles must stop it while the displayed verdict stays failed. */
+    val controlConnection get() = if (retryingGroup) "connecting" else connection
+    val currentServerName get() = Catalog(catalog).let { source ->
+        activeNode?.let { source.nodeOrNull(it)?.string("name") } ?: source.selectedName
+    }
     /** A subscription update is running, between its commands too. */
     val refreshing get() = updates > 0
     val busy get() = working || refreshing
@@ -139,6 +147,23 @@ class Repository(private val app: ElarniApplication) {
     /** Paused state when a combined routing refresh hits a [ResourceReview]; [resumeArgs] carries progress across approval. */
     internal data class RoutingRefreshPause(val review: ResourceReview, val resumeArgs: JSONObject)
     companion object {
+        /** Whether a start that failed waits for the network and tries again ([StartRetry]): boot and always-on, and a
+         *  provider group's Connect, whose members' names may all have had no answer yet; not with recovery, which retries. */
+        fun startWaits(untilOnline: Boolean, providerGroup: Boolean, recovery: Boolean, retryable: Boolean) =
+            (untilOnline || providerGroup) && !recovery && retryable
+        /** What a provider group's [connection] becomes once its core [selects] a server that answers, or has none: null to keep it. */
+        fun coreConnection(connection: String, selects: Boolean) = when {
+            connection == "connected" && !selects -> "failed"
+            connection == "failed" && selects -> "connected"
+            else -> null
+        }
+        /** The pages liveness asks: a provider group's the app's built-in ones, else those recovery saved, else the built-in ones. */
+        fun livenessTargets(catalog: Catalog): List<JSONObject> =
+            catalog.data.optJSONObject("automation")?.objects("targets").orEmpty().takeIf { catalog.providerGroup() == null }.orEmpty()
+                .ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
+        /** [results] without the running core's own checks and those of [servers], checked through it before it moved. */
+        fun forgetServers(results: Map<String, JSONObject>, servers: Set<String>) =
+            results.filter { (id, result) -> result.string("protocol") != "activeProxy" && id !in servers }
         /** The codes a saved catalog that cannot be read fails with. */
         val unreadable = setOf("storage_corrupt", "storage_locked")
         /** Per-app target errors that keep the running tunnel untouched during a refresh or failed restart ([keptAfter]). */
@@ -196,13 +221,22 @@ class Repository(private val app: ElarniApplication) {
             })
             return published to warning
         }
-        internal fun annotateRefresh(result: JSONObject, before: Catalog, after: Catalog, uid: (String) -> Int? = { null }): JSONObject = result.apply {
+        internal fun annotateRefresh(
+            result: JSONObject,
+            before: Catalog,
+            after: Catalog,
+            uid: (String) -> Int? = { null },
+            domain: (JSONObject) -> JSONObject = { Native.domain("perAppTargetEligibility", it) },
+        ): JSONObject = result.apply {
             if (after.replacedSelection(before.selected)) put("selectedServerReplaced", true)
             val beforeSettings = before.data.mapObject("settings"); val afterSettings = after.data.mapObject("settings")
             val dangling = Catalog.danglingTargets(beforeSettings, before.targetServers, uid)
-            val chained = Catalog.chainedTargets(beforeSettings, before.nodes, uid)
+            val afterChained = Catalog.chainedTargets(afterSettings, after.nodes, uid, domain)
             Catalog.danglingTargets(afterSettings, after.targetServers, uid).filter { it !in dangling }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsLeft", JSONArray(it)) }
-            Catalog.chainedTargets(afterSettings, after.nodes, uid).filter { it !in chained }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsChained", JSONArray(it)) }
+            if (afterChained.isNotEmpty()) {
+                val beforeChained = Catalog.chainedTargets(beforeSettings, before.nodes, uid, domain)
+                afterChained.filter { it !in beforeChained }.takeIf { it.isNotEmpty() }?.let { put("perAppTargetsChained", JSONArray(it)) }
+            }
         }
         internal fun runScheduledRefreshes(sources: List<JSONObject>, isDue: (JSONObject) -> Boolean, refresh: (String) -> JSONObject?, onNotice: (AppFailure) -> Unit) {
             val chained = LinkedHashSet<String>()
@@ -294,14 +328,25 @@ class Repository(private val app: ElarniApplication) {
             time: Double,
             clear: () -> Unit,
             onExpired: () -> Unit = {},
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
         ): Approval {
             val value = current ?: throw AppFailure("approval_expired")
-            val valid = (if (isResource) value.command.isNotEmpty() else value.command.isEmpty()) &&
-                value.token == token &&
-                (!isResource || value.base == revision) &&
-                value.expires >= time
-            clear()
-            if (!valid) {
+            val verdict = domain(
+                "approvalEligibility",
+                obj(
+                    "hasEntry" to true,
+                    "tokenMatches" to (value.token == token),
+                    "subjectMatches" to (isResource == value.command.isNotEmpty()),
+                    "formatMatches" to true,
+                    "revisionMatches" to (!isResource || value.base == revision),
+                    "now" to time,
+                    "expiresAt" to value.expires,
+                    "strictExpiry" to false,
+                    "clearOnMismatch" to true,
+                ),
+            )
+            if (verdict.optBoolean("consume")) clear()
+            if (!verdict.optBoolean("allowed")) {
                 onExpired()
                 throw AppFailure("approval_expired")
             }
@@ -318,7 +363,9 @@ class Repository(private val app: ElarniApplication) {
             connection: String,
             trafficState: String?,
             privateDnsHost: String?,
-        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost).joinToString("\u0000")
+            activeNode: String? = null,
+            retryingGroup: Boolean = false,
+        ): String = listOf(loading, edits, approvalWarning, automationStatus, whitelist, connection, trafficState, privateDnsHost, activeNode, retryingGroup).joinToString("\u0000")
 
         /** Runs a routing profile's managed domain list refresh (when [hasManaged] and not yet completed) followed by geofile
          *  refresh. Returns a [RoutingRefreshPause] if either step requires approval so resuming continues cleanly. */
@@ -340,6 +387,25 @@ class Repository(private val app: ElarniApplication) {
 
         /** Strips line breaks from single-line name inputs (such as pasted multiline text). */
         internal fun singleLineName(text: String): String = text.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
+
+        /** Delegates cancelled/stale-revision refresh guards to Rust `catalogMutation` (`refreshPlan`) so a cancelled
+         *  or stale refresh never replaces a newer catalog or discards the last usable server. */
+        internal fun checkRefreshGuard(
+            expectedGeneration: Long,
+            currentGeneration: Long,
+            expectedRevision: Long,
+            currentRevision: Long,
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ) {
+            if (expectedGeneration != currentGeneration) {
+                val plan = CatalogMutation.refreshOutcome("cancelled", expectedRevision, currentRevision, domain = domain)
+                if (!plan.apply) throw AppFailure("cancelled")
+            }
+            if (expectedRevision != currentRevision) {
+                val plan = CatalogMutation.refreshOutcome("staleRevision", expectedRevision, currentRevision, domain = domain)
+                if (!plan.apply) throw AppFailure("cancelled")
+            }
+        }
 
         /** Validation problem code for a server or subscription name, or null when valid (matching [name]). */
         internal fun nameProblem(text: String): String? {
@@ -397,9 +463,10 @@ class Repository(private val app: ElarniApplication) {
                 catalog = Catalog(saved.getJSONObject("committed"))
                 // Before validation, which derives the DNS flag from the mode and so hides the old pair.
                 val dnsMigrated = catalog.migrateDNS()
+                val feedMigrated = catalog.migrateUpdateFeed()
                 catalog.validate()
                 // A catalog that allowed external control before keys existed gets one, which Settings shows.
-                if (dnsMigrated or catalog.migrateSessionLimits() or catalog.ensureControlKey() or saved.has("pending")) persist(catalog)
+                if (dnsMigrated or feedMigrated or catalog.migrateSessionLimits() or catalog.ensureControlKey() or saved.has("pending")) persist(catalog)
             }
             automation = Automation(catalog.data.mapObject("automationEpisode"))
             automation.intent = catalog.data.optBoolean("connectionIntent")
@@ -513,7 +580,7 @@ class Repository(private val app: ElarniApplication) {
         // The 2 s tick publishes too; an unchanged state must not re-parse the
         // catalog, recompose the UI or repost the tile and notification.
         val signature = publishSignature(loading, edits, approval?.warning, automation.status, automation.whitelist,
-            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost)
+            mutable.value.connection, mutable.value.trafficState, engine.privateDnsHost, mutable.value.activeNode, mutable.value.retryingGroup)
         if (signature == published) return
         published = signature
         // The core reads its log level as it records, so the saved one applies without a reconnect.
@@ -549,7 +616,8 @@ class Repository(private val app: ElarniApplication) {
             mutable.update {
                 val base = if (keepsUnresolvedNotice(value)) it else clearedPerAppTargetUnresolved(it)
                 base.copy(connection = value, liveness = base.liveness.takeIf { kept }, noTrafficSince = base.noTrafficSince.takeIf { kept }, rate = base.rate.takeIf { kept },
-                    stalled = base.stalled && kept)
+                    stalled = base.stalled && kept, activeNode = engine.activeNode.takeIf { engine.running && (value == "connected" || value == "failed") },
+                    retryingGroup = value == "failed" && engine.running && engine.providerSelector)
             }
         }
         publish()
@@ -639,18 +707,21 @@ class Repository(private val app: ElarniApplication) {
             if (Automation.clock() - last < Automation.livenessInterval) return false
             if (mutable.value.liveness == "ok" && !uplinkGrew()) { livenessCheck.at = Automation.clock(); return false }
         }
-        val configured = catalog.data.optJSONObject("automation")?.objects("targets").orEmpty()
-        val targets = configured.ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
+        val targets = livenessTargets(catalog)
         val begun = watch.generation
-        val keys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
+        // The server the core uses: a provider group's core may use another than the selected one.
+        val server = engine.activeNode ?: catalog.selected
+        val keys = catalog.nodeOrNull(server)?.let { Catalog.probeKeys(it) }.orEmpty()
         val ok = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
-            engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
+            engine.probe(catalog, server, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
         }.value != null
         check(generation)
         followPath()
         if (!livenessCheck.counts(begun)) return true
+        // A group's core that moved meanwhile: the check was of the server it left, which the next tick forgets.
+        if (engine.providerSelector && coreRead()?.active.let { it != null && it != coreActive?.second }) return true
         // The restart goes with the path it was decided on, and a newer one drops it before the core stops.
-        if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
+        if (checked(ok) && !engine.providerSelector && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
         return true
     }
     /** Shows a check of the connected server and says whether its core should restart; the traffic baseline starts after the check's own requests. */
@@ -663,6 +734,11 @@ class Repository(private val app: ElarniApplication) {
         publish()
         return dead
     }
+    /** The server a provider group's core used at the last tick ([forgetChecks] when it moves). */
+    private var coreActive: Triple<Map<String, String>, String, Long>? = null
+    /** The core's last ask to look up its missing servers' names again, and whether a restore runs ([Engine.restore]). */
+    private var coreResolve: Pair<String, Long>? = null
+    private val restoring = java.util.concurrent.atomic.AtomicBoolean(false)
     /** The running core moved to another of the servers it was started with ([Engine.coreNodes]): the selection follows it
      *  without a start, as recovery's own move does with one, so the next start begins from the server that works. A review
      *  that waits was built on the server that was left, and lapses as it does when recovery moves. */
@@ -672,15 +748,21 @@ class Repository(private val app: ElarniApplication) {
         // The tunnel runs on that server either way; a failed save leaves the next start to the server that was left.
         runCatching { persist(candidate) }.onFailure { if (it is Exception) report(it) }
         catalog = candidate; revision++; approval = null
-        automation.lastSwitch = time; automation.healthy(time)
-        // The checks of the server that was left say nothing of this one.
+        forgetChecks(time)
+    }
+    /** The server that was left: its checks say nothing of the one the core uses now. A provider group's [servers], those the
+     *  core left and took, lose every check, which may have gone through it while it moved (a command's, before this tick). */
+    private fun forgetChecks(time: Double, servers: Set<String> = emptySet()) {
+        automation.coreSwitch(time); automation.healthy(time)
         livenessCheck.reset(); transfer.started(Automation.clock(), runningServer())
         mutable.update { value -> value.copy(liveness = null, noTrafficSince = null, stalled = false,
-            pings = value.pings.filter { (_, result) -> result.string("protocol") != "activeProxy" }, exits = value.exits.filter { (_, result) -> result.string("protocol") != "activeProxy" }) }
+            pings = forgetServers(value.pings, servers), exits = forgetServers(value.exits, servers)) }
         publish()
     }
-    /** The selected server and its revision: a restart for a stall counts per server. */
-    private fun runningServer() = catalog.selected + ":" + catalog.nodeOrNull(catalog.selected)?.string("configurationRevision", catalog.selected)
+    /** The server the running core uses and its revision: a restart for a stall counts per server. */
+    private fun runningServer() = (engine.activeNode ?: catalog.selected).let { id -> id + ":" + catalog.nodeOrNull(id)?.string("configurationRevision", id) }
+    /** The running provider group's core as it reports itself now; null without one. */
+    private fun coreRead() = engine.coreNodes?.takeIf { engine.providerSelector }?.let { runCatching { Automation.coreState(Native.call("readFailover"), it) }.getOrNull() }
     /** Records the verdict of the running core's transfer check that ended since the last tick and shows a confirmed stall,
      *  which makes the next health check due now; with [start], begins the next check when it is due. A check takes up to
      *  about 20 s, so it runs on its own coroutine, one at a time, and the tick never waits for it. A check carries the path
@@ -725,7 +807,8 @@ class Repository(private val app: ElarniApplication) {
                 // Only a newer Connect clears the request; the busy bar's Cancel must not drop it.
                 if (!stopRequested.get()) return@withLock
                 try {
-                    automation.stop(); catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
+                    runCatching { automation.stop() }
+                    catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
                     withoutListedApp = false; wakeResuming = false
                     // Stop remains effective even when persistence becomes unavailable.
                     runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }
@@ -770,7 +853,7 @@ class Repository(private val app: ElarniApplication) {
             // Stop is the newest request; pass this start's ID so a newer Connect cannot be stopped by a stale start.
             if (stopRequested.get()) { owner.finish(startId); return }
             if (requestedGeneration != null && requestedGeneration != generation) { owner.finish(startId); return }
-            if (engine.service === owner && engine.running) { state("connected"); return }
+            if (engine.service === owner && engine.running) { state(if (coreRead()?.selects == false) "failed" else "connected"); return }
             engine.attach(owner)
             syncTunnelState(tunnelOpen = owner.tunnelOpen, keepDiscovery = owner.keepDiscovery, lockdown = Build.VERSION.SDK_INT >= 29 && owner.readLockdown())
             try {
@@ -780,7 +863,8 @@ class Repository(private val app: ElarniApplication) {
                 // Re-evaluated after ready.await() so Local-Proxy mode survives beside another VPN on cold START_STICKY restarts.
                 if (vpnTaken(taken, catalog.settings)) {
                     wakeResuming = false
-                    automation.stop(); catalog.data.put("connectionIntent", false)
+                    runCatching { automation.stop() }
+                    catalog.data.put("connectionIntent", false)
                     runCatching { persist(catalog) }; revision++; report(AppFailure("vpn_revoked")); state("disconnected"); owner.finish(startId); return
                 }
                 if (catalog.selected.isEmpty()) throw AppFailure("no_selection")
@@ -788,7 +872,7 @@ class Repository(private val app: ElarniApplication) {
                 if (!automation.intent) { owner.finish(startId); return }
                 // A process the system killed while paused for sleep stays paused until the screen turns on.
                 if (restart && catalog.settings.optBoolean("disconnectOnSleep") && !app.getSystemService(android.os.PowerManager::class.java).isInteractive) {
-                    automation.sleeping = true; wakeResuming = false; state("paused"); return
+                    automation.sleepChanged(true, Automation.clock()); wakeResuming = false; state("paused"); return
                 }
                 // This start replaces one that waited for the network.
                 waiting = null; startRetry.reset(); wakeResuming = false
@@ -819,7 +903,8 @@ class Repository(private val app: ElarniApplication) {
     private fun startFailed(owner: ElarniVpnService, error: Exception, generation: Long, startId: Int, untilOnline: Boolean) {
         runCatching { engine.stop(releaseTunnel = !wantsRecovery()) }
         if (generation != epoch.get()) { waiting = null; startRetry.reset(); state("disconnected"); return }
-        if (untilOnline && !wantsRecovery() && StartRetry.retryable(error, offline = engine.physical() == null) && startRetry.failed(Automation.clock())) {
+        if (startWaits(untilOnline, catalog.providerGroup() != null, wantsRecovery(), StartRetry.retryable(error, offline = engine.physical() == null)) &&
+            startRetry.failed(Automation.clock())) {
             waiting = WaitingStart(owner, startId); state("connecting"); return
         }
         waiting = null; startRetry.reset()
@@ -928,13 +1013,13 @@ class Repository(private val app: ElarniApplication) {
         fun runtimeSettings(catalog: Catalog) = Catalog.canonical(Settings.runtime(catalog.settings).apply { if (targetsMoved) remove("perAppTargets") })
         // The servers the tunnel's core moves to by itself are part of the tunnel: one that was deleted, or that recovery may
         // no longer use, leaves it only with a new start, and one that was added enters it so.
-        fun coreInputs(catalog: Catalog) = Automation.coreInputs(catalog.data.mapObject("automation"), catalog.coreBackups())
+        fun coreInputs(catalog: Catalog) = Automation.coreInputs(catalog.coreConfig() ?: JSONObject(), catalog.coreBackups())
         // The running core keeps the servers it was started with, whatever the selection has followed it to: what a start from
-        // either catalog would take says nothing of those. A config a refresh brought waits for the next start, as on
-        // desktop: a restart for it would cut every connection, and a server that no longer answers is passed over.
+        // either catalog would take says nothing of those. A provider group takes new configurations at refresh,
+        // including changes to members that did not have an address at startup.
         fun revision(catalog: Catalog, id: String) = catalog.nodeOrNull(id)?.string("configurationRevision", id)
         fun coreLeft() = engine.coreNodes?.values?.let { running ->
-            candidate.coreServersChanged(running) { !refresh && revision(before, it) != revision(candidate, it) } } == true
+            candidate.coreServersChanged(running) { (!refresh || engine.providerSelector) && revision(before, it) != revision(candidate, it) } } == true
         // The core holds each of its servers as the tunnel its own start compiled: its routing profile and IP preference too.
         fun coreRules(catalog: Catalog) = engine.coreNodes?.values?.let { catalog.coreRules(it.first(), it) }
         // And reads the geofiles of the server it was started with, wherever the selection has followed it since.
@@ -964,6 +1049,12 @@ class Repository(private val app: ElarniApplication) {
             // A subscription's review refreshes the catalog as it is when approved, so a change does not expire it (D-2).
             catalog = candidate; revision++; if (approval?.command?.isEmpty() != true) approval = null
             val routingChanged = canonicalRouting(before) != canonicalRouting(candidate)
+            if (before.providerGroup() != null && candidate.providerGroup() == null) {
+                val obsolete = setOfNotNull(before.selected, coreActive?.second)
+                mutable.update { value -> value.copy(
+                    pings = forgetServers(value.pings, obsolete), exits = forgetServers(value.exits, obsolete)) }
+                coreActive = null
+            }
             val oldNodes = before.nodes.associateBy { it.string("id") }
             val newNodes = candidate.nodes.associateBy { it.string("id") }
             fun current(id: String, result: JSONObject): Boolean {
@@ -1015,7 +1106,7 @@ class Repository(private val app: ElarniApplication) {
      *  already gone or chained before is not named again. */
     private fun replacing(refresh: () -> JSONObject): JSONObject {
         val before = catalog
-        return annotateRefresh(refresh(), before, catalog) { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+        return annotateRefresh(refresh(), before, catalog, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
     }
     private fun canonicalRouting(value: Catalog) = Catalog.canonical(obj("settings" to Settings.runtime(value.settings), "routes" to JSONArray(value.routes.map { obj("id" to it.string("id"), "enabled" to it.optBoolean("enabled", true), "model" to it.mapObject("routeModel"), "assets" to it.string("assetRevision")) }), "assignments" to value.assignments))
     /** [unless] is asked once the command has the lock: a command that waited for it does not start after its Cancel.
@@ -1114,7 +1205,7 @@ class Repository(private val app: ElarniApplication) {
                 catch (error: AppFailure) { throw if (error.code == "invalid_backup") AppFailure("backup_unsupported") else error }
             "diagnostics" -> return obj("text" to diagnostics().toString(2))
             "repair" -> {
-                stopRequested.set(true); cancel(); automation.stop(); wakeResuming = false
+                stopRequested.set(true); cancel(); runCatching { automation.stop() }; wakeResuming = false
                 catalog.data.put("connectionIntent", false).put("automationEpisode", automation.episode())
                 engine.stop(); engine.service?.finish(); approval = null; state("disconnected"); persist(catalog)
                 return obj("repaired" to true)
@@ -1189,6 +1280,8 @@ class Repository(private val app: ElarniApplication) {
         }
         val candidate = catalog.copy()
         var warning: JSONObject? = null
+        // The routing profile a "saveRouting" without an id made, for the caller to show.
+        var createdRoute: String? = null
         // A delete or hide gave the apps routed through its servers the routing rules ([apply]).
         var targetsMoved = false
         when (command) {
@@ -1256,31 +1349,25 @@ class Repository(private val app: ElarniApplication) {
             // after a device reply the provider may take it.
             "resetDeviceID" -> candidate.source(id).also { if (!it.has("url")) throw AppFailure("invalid_input") }.put("deviceSalt", newId())
                 .put("nextRefreshAt", now())
-            "deleteNode", "deleteNodes" -> {
-                val ids = if (command == "deleteNode") listOf(id) else {
-                    val requested = args.optJSONArray("ids") ?: throw AppFailure("invalid_input")
-                    if ((0 until requested.length()).any { requested.get(it) !is String }) throw AppFailure("invalid_input")
-                    // As on the desktop: all or none, and the selected server stays.
-                    args.strings("ids").also { if (it.isEmpty() || it.size != it.distinct().size || candidate.selected in it) throw AppFailure("invalid_input") }
-                }
-                ids.forEach { nodeID ->
-                    val source = candidate.sourceFor(nodeID)
-                    // A provider's server is hidden instead, so that its refresh keeps it out.
-                    if (source.has("url")) source.put("hiddenNodes", JSONArray(source.objects("hiddenNodes") + candidate.node(nodeID)))
-                    source.put("nodes", JSONArray(source.objects("nodes").filter { it.string("id") != nodeID }))
-                }
-                // Hidden or deleted, the server carries no app: an app routed through it follows the routing rules, in this same change.
-                candidate.routeInstead(ids); targetsMoved = true
+            "deleteNode" -> {
+                candidate.deleteNodes(listOf(id))
+                targetsMoved = true
             }
-            "showNode" -> {
-                val source = candidate.sources.firstOrNull { it.objects("hiddenNodes").any { node -> node.string("id") == id } } ?: throw AppFailure("not_found")
-                val (shown, hidden) = source.objects("hiddenNodes").partition { it.string("id") == id }
-                source.put("hiddenNodes", JSONArray(hidden)).put("nodes", JSONArray(source.objects("nodes") + shown))
+            "deleteNodes" -> {
+                val requested = args.optJSONArray("ids") ?: throw AppFailure("invalid_input")
+                if ((0 until requested.length()).any { requested.get(it) !is String }) throw AppFailure("invalid_input")
+                // As on the desktop: all or none, and the selected server stays.
+                val ids = args.strings("ids")
+                if (ids.size != ids.distinct().size) throw AppFailure("invalid_input")
+                candidate.deleteNodes(ids)
+                targetsMoved = true
             }
+            "showNode" -> candidate.showNode(id)
             "deleteSource" -> {
-                candidate.routeInstead(candidate.source(id).objects("nodes").map { it.string("id") }); targetsMoved = true
+                candidate.source(id)
+                candidate.reconcileSelection(removedSourceId = id, applyPerAppTargets = true)
+                targetsMoved = true
                 candidate.data.put("subscriptions", JSONArray(candidate.sources.filter { it.string("id") != id }))
-                candidate.assignments.remove(id)
                 val removed = candidate.routes.filter { it.string("providerSubscriptionId") == id }.map { it.string("id") }.toSet()
                 candidate.data.put("profiles", JSONArray(candidate.routes.filter { it.string("id") !in removed }))
                 candidate.assignments.keys().asSequence().toList().filter { candidate.assignments.string(it) in removed }.forEach(candidate.assignments::remove)
@@ -1288,12 +1375,11 @@ class Repository(private val app: ElarniApplication) {
             "sourceOptions" -> {
                 val options = args.getJSONObject("options")
                 val source = candidate.source(id)
-                if (options.has("refreshHours") && !Catalog.validRefreshHours.matches(options.string("refreshHours"))) throw AppFailure("invalid_settings")
-                Native.call("validateSubscriptionFetchOptions", obj("url" to source.getString("url")).merge(options.copy().apply { remove("refreshHours") }))
-                source.put("fetchOptions", options)
                 val fallback = args.strings("fallbackHosts")
-                if (fallback.size > 8 || fallback.any { Catalog.safeURL("https://$it/") == null || java.net.URI("https://$it/").host != it }) throw AppFailure("invalid_target")
-                source.put("fallbackHosts", JSONArray(fallback))
+                val validated = Catalog.validateFetchOptions(options, fallback)
+                Native.call("validateSubscriptionFetchOptions", obj("url" to source.getString("url")).merge(validated.transportValidation))
+                source.put("fetchOptions", validated.fetchOptions)
+                source.put("fallbackHosts", JSONArray(validated.fallbackHosts))
             }
             "updateNodeConfig" -> candidate.replaceNodeConfig(id, args.getString("text"))
             "group" -> candidate.selectGroup(id, args.getString("group"), args.getString("choice"))
@@ -1309,7 +1395,7 @@ class Repository(private val app: ElarniApplication) {
                 candidate.data.put("settings", Settings.normalize(saved.copy().merge(args.getJSONObject("settings")), candidate.data.optJSONObject("inboundCredentials")))
                 // A server target chosen now names a shown, unchained server. One a refresh took or chained meanwhile blocks no other save.
                 Catalog.newDanglingTargets(saved, candidate.settings, candidate.targetServers).takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_missing", apps = it) }
-                Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes) { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() }
+                Catalog.newChainedTargets(saved, candidate.settings, candidate.nodes, uid = { name -> runCatching { app.packageManager.getApplicationInfo(name, 0).uid }.getOrNull() })
                     .takeIf { it.isNotEmpty() }?.let { throw AppFailure("per_app_target_chained", apps = it) }
                 candidate.ensureControlKey()
             }
@@ -1330,7 +1416,7 @@ class Repository(private val app: ElarniApplication) {
                 candidate.data.put("settings", Settings.normalize(candidate.settings.put("perAppMode", value.getString("mode")).put("perAppProcesses", value.getJSONArray("processes")).put("perAppTargets", value.optJSONObject("targets") ?: JSONObject()), candidate.data.optJSONObject("inboundCredentials")))
             }
             // The editor's "New profile" starts every draft under one name, so a new profile never replaces another.
-            "saveRouting" -> { candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true) }
+            "saveRouting" -> { createdRoute = candidate.importRouting(args.getString("text"), update = id.takeIf(String::isNotEmpty), forceNew = id.isEmpty(), own = true).takeIf { id.isEmpty() } }
             "duplicateRouting" -> {
                 val profile = candidate.route(id).getJSONObject("profile").copy()
                 candidate.importRouting(profile.put("Name", profile.string("Name", "Routing profile") + " copy").toString(), forceNew = true, own = true)
@@ -1372,14 +1458,18 @@ class Repository(private val app: ElarniApplication) {
         }
         check(generation)
         if (warning != null) return challenge(candidate, warning)
-        return apply(candidate, generation, targetsMoved = targetsMoved)
+        return apply(candidate, generation, targetsMoved = targetsMoved).also { result -> createdRoute?.let { result.put("routeId", it) } }
     }
     /** Publishes the refresh of [id] that [refresh] makes in [candidate]: it applies, or the warning it returns waits for the
      *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,
      *  is recorded ([recordingFailure]); [added] is the subscription an import is adding, as it added it. */
     private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, added: JSONObject? = null, refresh: () -> JSONObject?): JSONObject {
+        val baseRevision = revision
         val warning = recordingFailure(id, generation, manual, added) {
-            refresh() ?: run { check(generation); return replacing { apply(candidate, generation, refresh = true) } }
+            refresh() ?: run {
+                checkRefreshGuard(generation, epoch.get(), baseRevision, revision, domain = candidate.domain)
+                return replacing { apply(candidate, generation, refresh = true) }
+            }
         }
         awaitApproval(id, warning, generation)
         check(generation)
@@ -1722,7 +1812,7 @@ class Repository(private val app: ElarniApplication) {
                 }
                 return@withLock
             }
-            automation.sleeping = sleeping
+            automation.sleepChanged(sleeping, Automation.clock())
             if (sleeping) {
                 val hadWake = wakeResuming
                 wakeResuming = false
@@ -1832,10 +1922,38 @@ class Repository(private val app: ElarniApplication) {
                         if (shouldFinishAfterFailure(recovery, engine.running, automation.sleeping)) engine.service?.finish()
                     }
                 }
-                if (engine.running && mutable.value.connection == "connected") engine.coreNodes?.let { nodes ->
+                // A provider group's core owns its retries: while it has no server that answers the connection shows failed,
+                // and the core is still read until it selects one again.
+                val group = engine.providerSelector
+                if (engine.running && (mutable.value.connection == "connected" || group && mutable.value.connection == "failed")) engine.coreNodes?.let { nodes ->
                     val core = runCatching { Automation.coreState(Native.call("readFailover"), nodes) }.getOrNull() ?: return@let
-                    coreSelects = core.selects
-                    if (core.active != catalog.selected) followCore(core.active, time)
+                    coreSelects = core.selects || group
+                    // A provider's reserve group keeps its automatic entry selected: the core owns the choice among the group,
+                    // and this app shows the server it uses and forgets what it checked through it of the one it left.
+                    if (group && coreActive?.let { (running, active, switches) -> running === nodes && active == core.active && switches == core.switches } != true) {
+                        val left = coreActive?.second ?: catalog.selected
+                        coreActive = Triple(nodes, core.active, core.switches)
+                        engine.activeNode = core.active.takeIf { it != catalog.selected }
+                        mutable.update { it.copy(activeNode = engine.activeNode) }
+                        forgetChecks(time, setOf(left, core.active, catalog.selected))
+                    }
+                    // The core asks again for the names of the group's servers that had no address: those that have one now take
+                    // their outbounds back, off this tick, one restore at a time.
+                    val request = core.restoreToken to core.resolve
+                    if (group && core.resolve > 0 && core.restoreToken.isNotEmpty() && core.missing.isNotEmpty() &&
+                        request != coreResolve && restoring.compareAndSet(false, true)) {
+                        coreResolve = request
+                        val snapshot = catalog
+                        scope.launch {
+                            try { runCatching { engine.restore(snapshot, core.missing, core.restoreToken) } }
+                            finally { restoring.set(false) }
+                        }
+                    }
+                    if (group) {
+                        coreConnection(mutable.value.connection, core.selects)?.let(::state)
+                        if (!core.selects) probed = true
+                    }
+                    if (!group && core.active != catalog.selected) followCore(core.active, time)
                     // What this app's transfer checks said while the core had no server to move to lapses once it selects
                     // again, with a check in flight: none of this app's runs meanwhile to take a stall back.
                     else if (coreSelects) {
@@ -1844,7 +1962,7 @@ class Repository(private val app: ElarniApplication) {
                     }
                 }
                 // With failover on, its health check stands in for liveness after the first check: one probe a tick, none offline.
-                if (engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
+                if (!probed && engine.running && mutable.value.connection == "connected" && automation.online && (livenessCheck.at == null || !config.optBoolean("enabled")))
                     probed = liveness(catalog, generation)
                 // About 100 KB, so none starts in a tick that probed.
                 if (engine.running && mutable.value.connection == "connected" && TransferCheck.targets.length() > 0)
@@ -1855,8 +1973,11 @@ class Repository(private val app: ElarniApplication) {
                 if (recovery) automation.unattended(time)
                 val targets = config.objects("targets")
                 var healthy = engine.running
+                var triggerRecovery = false
                 if (config.optBoolean("enabled") && engine.running && automation.online && !probed &&
                     automation.healthDue(time, mutable.value.liveness == "ok") { uplinkGrew() }) run health@{
+                    val tickEpoch = automation.epoch
+                    var switchesInEvent = 0
                     val begun = watch.generation
                     // A path the callback published since this tick began is processed first: the stall evidence read next
                     // must be the path's that the check begins on, not the old one's.
@@ -1882,10 +2003,11 @@ class Repository(private val app: ElarniApplication) {
                     if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
                     automation.observe(catalog.selected, healthy, catalog.selected in russian)
-                    if (healthy) automation.healthy(time) else { automation.failures++; automation.healthAt = time + Automation.healthInterval }
+                    if (healthy) automation.healthy(time)
+                    else triggerRecovery = automation.failedHealth(time, failureKind = if (stalled) "stall" else "endpointFailure")
                     if (stalled) automation.cooldown[catalog.selected] = time + 60
                     val optimize = healthy && config.string("policy") == "lowestLatency" && time - automation.lastOptimization >= 300
-                    if (optimize || !healthy && automation.failures >= 3) {
+                    if (optimize || (!healthy && triggerRecovery)) {
                         val scores = mutableMapOf<String, Double>()
                         val order = config.strings("nodeIDs").let { ids -> if (healthy) ids else automation.recoveryOrder(ids, catalog.selected,
                             ids.filter { id -> runCatching { Automation.tcp443(catalog.node(id).mapObject("config")) }.getOrDefault(false) }.toSet(), russian) }
@@ -1927,18 +2049,20 @@ class Repository(private val app: ElarniApplication) {
                             chosen = automation.choose(config.string("policy"), order, catalog.selected, scores, healthy, time)
                         }
                         if (chosen != null && chosen != catalog.selected) {
-                            // The path moved during the round: the core may work on the new one, which the next tick checks.
-                            if (!decision.current) { healthy = engine.running; automation.healthAt = time; return@health }
+                            // The path moved during the round or epoch/switch budget lapsed: let the next tick re-check.
+                            val (accepted, allowSwitch) = automation.acceptCompletion(tickEpoch, Automation.clock(), switchCountInEvent = switchesInEvent)
+                            if (!decision.current || !accepted || !allowSwitch) { healthy = engine.running; automation.healthAt = time; return@health }
                             val candidate = catalog.copy(); candidate.data.put("selectedNodeId", chosen)
                             try { apply(candidate, generation, requireListedApp = !withoutListedApp, decision = decision) }
                             catch (error: Exception) { if (!dropped(error)) throw error; healthy = engine.running; automation.healthAt = time; return@health }
-                            automation.lastSwitch = time; automation.healthy(time); healthy = true
+                            automation.coreSwitch(time, switchCountInEvent = switchesInEvent); switchesInEvent++; automation.healthy(time); healthy = true
                         }
                         automation.lastOptimization = time
                     }
                 }
-                if (!healthy && (!engine.running || automation.failures >= 3)) automation.schedule(time)
-                if (automation.begin(time)) {
+                if (!healthy && (!engine.running || triggerRecovery)) automation.schedule(time)
+                // Nor with a provider group's running core, which owns the retries.
+                if (!(engine.running && engine.providerSelector) && automation.begin(time)) {
                     // A failed save must not hold the retry back.
                     catalog.data.put("automationEpisode", automation.episode()); runCatching { persist(catalog) }.onFailure { if (it is Exception) report(it) }
                     // One restart per stall episode: a server restarted once for its confirmed stall keeps running, still
@@ -2057,7 +2181,7 @@ class Repository(private val app: ElarniApplication) {
                         }
                     }
                     // An approval waits for the user; even once it lapses, the other routes go first for two hours.
-                    if (approval != null) approvalBackoff["$command $id"] = time + 7200
+                    if (approval != null) approvalBackoff["$command $id"] = Catalog.approvalWait(time, longest)
                     // Another refresh that applies would clear the approval before the user sees it.
                     if (approval != null) break
                 }

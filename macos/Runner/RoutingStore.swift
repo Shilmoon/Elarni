@@ -11,6 +11,7 @@ enum RoutingStoreError: Error {
   // Selectors whose codes the geofiles lack although a Proxy rule or another reference needs them.
   case missingGeodata([String])
   case routeModelTooLarge
+  case responseTooLarge
   // A geofile the core would load whole is over 64 MiB.
   case geofileTooLarge
 }
@@ -187,14 +188,20 @@ final class RoutingStore {
     return ["routes": routes, "assignments": catalog.assignments]
   }
 
-  func stageBackup(_ routes: [[String: Any]], assignments: [String: String], sourceIDs: [String: String], manual: [String] = []) throws -> Data {
+  func stageBackup(
+    _ routes: [[String: Any]],
+    routeIDs: [String: String],
+    routeProviderMap: [String: String],
+    assignments: [String: String],
+    manualRoutingSourceIDs: [String] = []
+  ) throws -> Data {
     let previous = catalog
     defer { catalog = previous }
     catalog = RoutingCatalog(schemaVersion: 1, profiles: [], assignments: [:])
-    var ids: [String: String] = [:]
     for entry in routes {
-      guard let oldID = entry["id"] as? String, let enabled = entry["enabled"] as? Bool,
-            let edited = entry["edited"] as? Bool, let raw = entry["profile"] as? [String: Any] else { throw RoutingStoreError.invalidImport }
+      guard let oldID = entry["id"] as? String, let id = routeIDs[oldID],
+            let enabled = entry["enabled"] as? Bool, let edited = entry["edited"] as? Bool,
+            let raw = entry["profile"] as? [String: Any] else { throw RoutingStoreError.invalidImport }
       // The user's own backup keeps the names its System DNS asks the network for; a provider's original has none.
       let decoded = try RoutingDomainDecoder.decode(String(decoding: JSONSerialization.data(withJSONObject: raw), as: UTF8.self), keepSystemDns: true)
       guard let profile = decoded.profile, let model = decoded.routeModel else { throw RoutingStoreError.invalidImport }
@@ -205,11 +212,9 @@ final class RoutingStore {
         originalProfile = try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys])
         originalModel = try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys])
       }
-      let id = UUID().uuidString.lowercased()
-      ids[oldID] = id
       let hasGeo = ["Geoipurl", "Geositeurl"].contains { (profile[$0] as? String)?.isEmpty == false }
       catalog.profiles.append(RoutingRecord(id: id, name: profile["Name"] as? String ?? "Routing Profile",
-        providerSubscriptionID: (entry["providerSubscriptionId"] as? String).flatMap { sourceIDs[$0] },
+        providerSubscriptionID: routeProviderMap[id],
         providerProfile: originalProfile, providerRouteModel: originalModel,
         workingProfile: try JSONSerialization.data(withJSONObject: profile, options: [.sortedKeys]),
         routeModel: try JSONSerialization.data(withJSONObject: model, options: [.sortedKeys]),
@@ -218,11 +223,8 @@ final class RoutingStore {
         reductionStatus: "disabled"))
       try rebuildManaged(index: catalog.profiles.count - 1)
     }
-    for (source, route) in assignments {
-      guard let newSource = sourceIDs[source], let newRoute = ids[route] else { throw RoutingStoreError.invalidImport }
-      catalog.assignments[newSource] = newRoute
-    }
-    catalog.manualAssignments = manual.compactMap { sourceIDs[$0] }
+    catalog.assignments = assignments
+    catalog.manualAssignments = manualRoutingSourceIDs
     return try checkpoint()
   }
 
@@ -562,32 +564,11 @@ final class RoutingStore {
     return profile
   }
 
-  /// The lists of the geofiles a profile's rules and its servers' own name, as its files' preparation reports one it
-  /// left empty ("geosite:cn" in `skippedGeodata`), and whether any rule or host key names an external selector
-  /// ("ext:", "ext-ip:", "ext-site:", "ext-domain:"), which reads lists that reduced geofiles drop. The servers' are
-  /// the ones the last preparation read.
-  private nonisolated static func geodataLists(routeModel: Data, servers: [String]) -> (lists: Set<String>, external: Bool) {
-    var lists: Set<String> = []
-    var external = false
-    func collect(_ value: Any) {
-      if let values = value as? [String: Any] {
-        for (key, item) in values { collect(key); collect(item) }
-      } else if let values = value as? [Any] { values.forEach(collect) }
-      else if let value = value as? String {
-        let bare = value.lowercased().drop(while: { $0 == "!" })
-        if ["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: bare.hasPrefix) {
-          external = true
-          return
-        }
-        for file in ["geoip:", "geosite:"] where bare.hasPrefix(file) {
-          let code = bare.dropFirst(file.count).drop(while: { $0 == "!" }).split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
-          if !code.isEmpty { lists.insert(file + code) }
-        }
-      }
+  private nonisolated static func decodeRouteModel(_ data: Data) throws -> [String: Any] {
+    guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw RoutingStoreError.invalidImport
     }
-    if let model = try? JSONSerialization.jsonObject(with: routeModel) { collect(model) }
-    collect(servers)
-    return (lists, external)
+    return object
   }
 
   /// Whether the rules of a server of `subscriptionID` find in the geofiles of `own`'s tunnel what they find in their
@@ -608,9 +589,13 @@ final class RoutingStore {
     // only after one changed, as a preparation reads them (prepareAssets).
     guard serverRefs(assignedSubscriptions(its.id)) == (its.serverGeodataRefs ?? []) ||
           (try? serverSelectors(its.id)) == (its.serverGeodata ?? []) else { return false }
-    let named = Self.geodataLists(routeModel: its.routeModel, servers: its.serverGeodata ?? [])
+    guard let named = try? RoutingDomainDecoder.geodataRequirements(
+      routeModel: Self.decodeRouteModel(its.routeModel),
+      servers: its.serverGeodata ?? [],
+      includeRelated: false
+    ) else { return false }
     // Without lists to read its rules find the same in any files, and in none.
-    if !named.external && named.lists.isEmpty { return true }
+    if !named.hasExternal && named.lists.isEmpty { return true }
     // The files `own`'s tunnel has: made for the rules it has now, and when reduced, holding the lists they were made
     // for and no other, which are the profile's own and the other profiles' of that time.
     guard let held, held.geofileStatus == "ready" else { return false }
@@ -629,10 +614,14 @@ final class RoutingStore {
               }) else { return false }
       }
     }
-    if held.reductionStatus == "ready",
-       named.external ||
-       !named.lists.isSubset(of: Self.geodataLists(routeModel: held.routeModel, servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? [])).lists) {
-      return false
+    if held.reductionStatus == "ready" {
+      if named.hasExternal { return false }
+      guard let heldRequirements = try? RoutingDomainDecoder.geodataRequirements(
+        routeModel: Self.decodeRouteModel(held.routeModel),
+        servers: (held.serverGeodata ?? []) + (held.otherGeodata ?? []),
+        includeRelated: false
+      ) else { return false }
+      if !named.lists.isSubset(of: heldRequirements.lists) { return false }
     }
     // The lists only one of the two profiles' files have.
     return named.lists.isDisjoint(with: Set(held.skippedGeodata ?? []).symmetricDifference(its.skippedGeodata ?? []))
@@ -641,14 +630,22 @@ final class RoutingStore {
   /// The lists the other profiles that are on name over the geofile links of profile `id`: its files keep them, for
   /// the servers of those profiles that a core under this one holds behind its own (`sameLists`). None of them is
   /// needed here, and each is asked for by its name alone: a preparation refuses files that lack a list a rule
-  /// negates, and this profile's must not fail for another's rule.
+  /// negates, and this profile's must not fail for another's rule. Each related profile is queried individually so
+  /// large multi-profile catalogs stay well below `elarni-domain`'s 64 MiB request limit.
   private func otherSelectors(_ id: String) -> [String] {
 #if os(macOS)
     guard let record = catalog.profiles.first(where: { $0.id == id }), record.enabled else { return [] }
+    let links = [record.geoipURL ?? "", record.geositeURL ?? ""]
     var lists: Set<String> = []
-    for other in catalog.profiles where other.enabled && other.id != id &&
-      [other.geoipURL ?? "", other.geositeURL ?? ""] == [record.geoipURL ?? "", record.geositeURL ?? ""] {
-      lists.formUnion(Self.geodataLists(routeModel: other.routeModel, servers: other.serverGeodata ?? []).lists)
+    for other in catalog.profiles where other.enabled && other.id != record.id &&
+      [other.geoipURL ?? "", other.geositeURL ?? ""] == links {
+      guard let model = try? Self.decodeRouteModel(other.routeModel),
+            let req = try? RoutingDomainDecoder.geodataRequirements(
+              routeModel: model,
+              servers: other.serverGeodata ?? [],
+              includeRelated: false
+            ) else { continue }
+      lists.formUnion(req.lists)
     }
     return lists.sorted()
 #else
@@ -700,25 +697,15 @@ final class RoutingStore {
   private var modelDigests: [String: (model: Data, digest: String)] = [:]
 
   nonisolated static func isHexAssetRevision(_ value: String) -> Bool {
-    let bytes = Array(value.utf8)
-    return bytes.count == 64 && bytes.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    AssetRevision.isHex(value)
   }
 
   nonisolated static func isLegacyUUIDAssetRevision(_ value: String) -> Bool {
-    let bytes = Array(value.utf8)
-    guard bytes.count == 36 else { return false }
-    for (index, byte) in bytes.enumerated() {
-      if index == 8 || index == 13 || index == 18 || index == 23 {
-        guard byte == 0x2d else { return false }
-      } else {
-        guard (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66) else { return false }
-      }
-    }
-    return true
+    AssetRevision.isLegacyUUID(value)
   }
 
   nonisolated static func isValidAssetRevision(_ value: String) -> Bool {
-    isHexAssetRevision(value) || isLegacyUUIDAssetRevision(value)
+    AssetRevision.isValid(value)
   }
 
   nonisolated static func normalizeReductionStatus(_ raw: String?) -> String? {
@@ -879,16 +866,13 @@ final class RoutingStore {
   }
 
   private func serverSelectors(_ id: String) throws -> [String] {
-    func selectors(_ value: Any) -> Set<String> {
-      if let values = value as? [String: Any] {
-        return values.reduce(into: []) { $0.formUnion(selectors($1.key)); $0.formUnion(selectors($1.value)) }
-      }
-      if let values = value as? [Any] { return values.reduce(into: []) { $0.formUnion(selectors($1)) } }
-      // Xray reads a leading ! on an IP rule like one before the code, and matches prefixes case-insensitively.
-      guard let value = value as? String, ["geoip:", "geosite:", "ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: String(value.lowercased().drop(while: { $0 == "!" })).hasPrefix) else { return [] }
-      return [value]
-    }
-    return try serverConfigs(assignedSubscriptions(id)).reduce(into: Set<String>()) { $0.formUnion(selectors($1)) }.sorted()
+    let configs = try serverConfigs(assignedSubscriptions(id))
+    guard !configs.isEmpty else { return [] }
+    return try RoutingDomainDecoder.geodataRequirements(
+      routeModel: [:],
+      servers: configs,
+      includeRelated: false
+    ).selectors
   }
 
   private func assignedSubscriptions(_ id: String) -> [String] {
@@ -1021,7 +1005,13 @@ final class RoutingStore {
         let refs = serverRefs(assignedSubscriptions(id))
         let servers = try serverSelectors(id)
         let others = otherSelectors(id)
-        let collected = try Self.collectAssetSelectors(routes: previous.routeModel, servers: servers, others: others)
+        let related: [[String: Any]] = others.isEmpty ? [] : [["routeModel": [:] as [String: Any], "servers": others]]
+        let collected = try RoutingDomainDecoder.geodataRequirements(
+          routeModel: Self.decodeRouteModel(previous.routeModel),
+          servers: servers,
+          relatedProfiles: related,
+          includeRelated: !others.isEmpty
+        )
 
         var previousHex = "", seededLegacy = false
         if let legacyBase = previous.originalAssetRevision ?? previous.assetRevision {
@@ -1443,65 +1433,6 @@ final class RoutingStore {
     }) else { throw CancellationError() }
   }
 
-  // Collects required (`selectors`) and skippable (`optional`) geodata references for libXray/geo.
-  // Direct and Block rules, domestic DNS domains, and `others` (`otherSelectors`) are optional so missing codes
-  // become empty records; Proxy rules, server configs, and negated selectors are required.
-  private nonisolated static func collectAssetSelectors(routes: Data, servers: [String],
-    others: [String] = []) throws -> (selectors: [String], optional: [String]) {
-    var selectors: Set<String> = []
-    var optional: Set<String> = []
-    func collect(_ value: Any, skippable: Bool = false) {
-      if let values = value as? [String: Any] {
-        for (key, value) in values { collect(key, skippable: skippable); collect(value, skippable: skippable) }
-      } else if let values = value as? [Any] { for value in values { collect(value, skippable: skippable) } }
-      else if let value = value as? String {
-        // Xray reads a leading ! on an IP rule like one before the code.
-        let bare = String(value.drop(while: { $0 == "!" }))
-        let lowered = bare.lowercased()
-        // Xray reads ext-site: and ext-domain: from the named file as it does ext:.
-        if ["ext:", "ext-ip:", "ext-site:", "ext-domain:"].contains(where: lowered.hasPrefix) {
-          let leading = String(value.prefix(while: { $0 == "!" }))
-          selectors.insert(leading + lowered)
-          return
-        }
-        for kind in ["geoip", "geosite"] where lowered.hasPrefix(kind + ":") {
-          let selector = bare.dropFirst(kind.count + 1)
-          let code = selector.split(separator: "@", maxSplits: 1).first
-            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "!")) } ?? ""
-          guard !code.isEmpty else { continue }
-          // An empty record would make a negated selector match everything.
-          if skippable && bare == value && !selector.hasPrefix("!") {
-            optional.insert("\(kind):\(code.lowercased())")
-          } else {
-            selectors.insert(value)
-          }
-        }
-      }
-    }
-    var model = try JSONSerialization.jsonObject(with: routes) as? [String: Any] ?? [:]
-    for rule in model.removeValue(forKey: "rules") as? [Any] ?? [] {
-      collect(rule, skippable: ["direct", "block"].contains((rule as? [String: Any])?["action"] as? String ?? ""))
-    }
-    if var dns = model["dnsPolicy"] as? [String: Any] {
-      collect(dns.removeValue(forKey: "domesticDomains") ?? [], skippable: true)
-      // A resolver's own sites, as the direct one's: a list missing from the files only leaves it fewer names.
-      if let lookups = dns["lookups"] as? [[String: Any]] {
-        dns["lookups"] = lookups.map { lookup in
-          var lookup = lookup
-          collect(lookup.removeValue(forKey: "domains") ?? [], skippable: true)
-          return lookup
-        }
-      }
-      model["dnsPolicy"] = dns
-    }
-    collect(model)
-    collect(servers)
-    for list in others {
-      optional.insert(list)
-    }
-    return (selectors.sorted(), optional.sorted())
-  }
-
   /// Resolves the complete original geofile as `<rev>/<name>.original.dat` when present,
   /// falling back to the legacy `<orig>/<name>.dat` layout.
   private func originalAssetURL(for profile: RoutingRecord, name: String) -> URL? {
@@ -1518,8 +1449,21 @@ final class RoutingStore {
       .appendingPathComponent(name + ".dat")
   }
 
+  private nonisolated static func canonicalManagedError(
+    from sources: [ManagedSourceState]?
+  ) -> (code: String?, message: String?) {
+    guard let category = (sources ?? []).compactMap(\.schedule.errorCategory).first(where: { !$0.isEmpty }) else {
+      return (nil, nil)
+    }
+    if category == "authorization" {
+      return ("approval_required", "This source needs approval before it can be contacted.")
+    }
+    return ("fetch_failed", "The download failed. Check this device’s network, then retry.")
+  }
+
   private func profileMap(_ profile: RoutingRecord) -> [String: Any] {
     let json = String(data: profile.workingProfile, encoding: .utf8) ?? "{}"
+    let managed = Self.canonicalManagedError(from: profile.managedSources)
     return [
       "id": profile.id,
       "name": profile.name,
@@ -1537,6 +1481,8 @@ final class RoutingStore {
         ["id": state.source.id, "lastSuccessfulFetch": state.lastSuccessfulFetch?.timeIntervalSince1970 ?? NSNull(),
          "error": state.schedule.errorCategory ?? NSNull()] as [String: Any]
       },
+      "managedErrorCode": managed.code ?? NSNull(),
+      "managedError": managed.message ?? NSNull(),
       "geofiles": [("geoip", profile.geoipURL, profile.geoipUpdatedAt),
                    ("geosite", profile.geositeURL, profile.geositeUpdatedAt)].map { name, source, updated in
         func fileBytes(_ file: URL?) -> Int {
@@ -1580,11 +1526,105 @@ enum RoutingDomainDecoder {
   static func isRoutingLink(_ value: String) -> Bool {
     ["happ://routing/", "incy://routing/", "elarni://routing/"].contains(where: value.hasPrefix)
   }
+
+  /// Strictly decodes a v1 `classifyLinkAction` domain reply.
+  static func decodeLinkAction(_ response: [String: Any]) -> String? {
+    guard let version = response["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(version),
+          version.intValue == 1,
+          let kind = response["kind"] as? String else { return nil }
+    guard kind == "action",
+          let action = response["action"] as? String,
+          ["connect", "disconnect", "toggle", "status"].contains(action) else { return nil }
+    return action
+  }
+
+  /// Classifies a deep link via Rust `classifyLinkAction`, returning `"connect"`, `"disconnect"`,
+  /// `"toggle"`, `"status"`, or `nil` for non-command/invalid links.
+  static func classifyLinkAction(_ value: String) -> String? {
+    guard value.utf8.count <= 4 * 1024 * 1024,
+          let response = try? request("classifyLinkAction", payload: ["link": value]) else { return nil }
+    return decodeLinkAction(response)
+  }
   struct Result {
     let action: String
     let activate: Bool
     let profile: [String: Any]?
     let routeModel: [String: Any]?
+  }
+
+  struct PerAppTargetEligibility: Equatable {
+    let chained: [String]
+    let missing: [String]
+    let chainedServers: [String]
+  }
+
+  static func decodePerAppTargetEligibility(_ response: [String: Any]) throws -> PerAppTargetEligibility {
+    guard let version = response["schemaVersion"] as? NSNumber,
+          CFGetTypeID(version) != CFBooleanGetTypeID(),
+          version.doubleValue == 1.0,
+          let chained = response["chained"] as? [String],
+          let missing = response["missing"] as? [String],
+          let chainedServers = response["chainedServers"] as? [String] else {
+      throw RoutingStoreError.invalidImport
+    }
+    return PerAppTargetEligibility(chained: chained, missing: missing, chainedServers: chainedServers)
+  }
+
+  static func perAppTargetEligibility(
+    servers: [String: Any],
+    rules: [(id: String, serverID: String)]
+  ) throws -> PerAppTargetEligibility {
+    if rules.isEmpty {
+      return PerAppTargetEligibility(chained: [], missing: [], chainedServers: [])
+    }
+    let response = try request("perAppTargetEligibility", payload: [
+      "servers": servers,
+      "rules": rules.map { ["id": $0.id, "serverId": $0.serverID] },
+    ])
+    return try decodePerAppTargetEligibility(response)
+  }
+
+  struct GeodataRequirements: Equatable {
+    let selectors: [String]
+    let optional: [String]
+    let lists: Set<String>
+    let hasExternal: Bool
+    let digest: String
+  }
+
+  /// Computes canonical geodata requirements via Rust `elarni-domain` (schema v1).
+  static func geodataRequirements(
+    routeModel: [String: Any],
+    servers: [Any],
+    relatedProfiles: [[String: Any]] = [],
+    includeRelated: Bool = false
+  ) throws -> GeodataRequirements {
+    let payload: [String: Any] = [
+      "routeModel": routeModel,
+      "servers": servers,
+      "relatedProfiles": includeRelated ? relatedProfiles : [],
+      "includeRelated": includeRelated,
+      "includeRelatedExternal": false,
+      "preserveExternalCase": false,
+    ]
+    let response = try request("geodataRequirements", payload: payload)
+    guard response["schemaVersion"] as? Int == 1,
+          let selectors = response["selectors"] as? [String],
+          let optional = response["optional"] as? [String],
+          let lists = response["lists"] as? [String],
+          let hasExternal = response["hasExternal"] as? Bool,
+          let digest = response["digest"] as? String, !digest.isEmpty else {
+      throw RoutingStoreError.invalidImport
+    }
+    return GeodataRequirements(
+      selectors: selectors,
+      optional: optional,
+      lists: Set(lists),
+      hasExternal: hasExternal,
+      digest: digest
+    )
   }
 
   /// `keepSystemDns` keeps the names a profile asks the network's own resolver for: only for the user's own saves, as
@@ -1612,6 +1652,7 @@ enum RoutingDomainDecoder {
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
+    if reply.status == ELARNI_STATUS_RESPONSE_TOO_LARGE { throw RoutingStoreError.responseTooLarge }
     guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { throw RoutingStoreError.invalidImport }
     return response
   }
@@ -1621,11 +1662,12 @@ enum RoutingDomainDecoder {
   private static let explainQueue = DispatchQueue(label: "elarni.mac.routing-explain", qos: .userInitiated)
 
   enum ExplainError: Error, Equatable, Sendable {
-    case invalidRouting, notAListRule, nativeUnavailable
+    case invalidRouting, notAListRule, responseTooLarge, nativeUnavailable
     var code: String {
       switch self {
       case .invalidRouting: "invalid_routing"
       case .notAListRule: "not_a_list_rule"
+      case .responseTooLarge: "response_too_large"
       case .nativeUnavailable: "native_unavailable"
       }
     }
@@ -1665,6 +1707,9 @@ enum RoutingDomainDecoder {
   }
 
   static func explainFailure(operation: String, status: ElarniStatus, response: [String: Any]?) -> ExplainError {
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE && operation == "routingDraft" {
+      return .responseTooLarge
+    }
     guard status == ELARNI_STATUS_PARSE_ERROR else { return .nativeUnavailable }
     let code = response?["code"] as? String
     switch operation {
@@ -1676,30 +1721,80 @@ enum RoutingDomainDecoder {
 
   /// One request's status with its reply, for a caller that tells its failures apart.
   static func requestStatus(_ operation: String, payload: [String: Any]) throws -> (status: ElarniStatus, response: [String: Any]?) {
-    guard elarni_abi_version() == ELARNI_ABI_VERSION,
-          JSONSerialization.isValidJSONObject(payload) else {
+    let reply: DomainBridge.RawReply
+    do {
+      reply = try DomainBridge.request(operation, payload: payload, checkABI: true)
+    } catch {
       throw RoutingStoreError.invalidImport
     }
-    let request = try JSONSerialization.data(withJSONObject: [
-      "schemaVersion": 1,
-      "operation": operation,
-      "payload": payload,
-    ])
-    guard let handle = elarni_handle_new() else { throw RoutingStoreError.invalidImport }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes { bytes in
-      elarni_request(
-        handle,
-        bytes.bindMemory(to: UInt8.self).baseAddress,
-        request.count,
-        &output
-      )
+    return (reply.status, reply.jsonObject())
+  }
+
+  struct CatalogBackupExcluded: Equatable { let id, name, reason: String }
+  struct CatalogBackupExportPlan: Equatable {
+    let ok: Bool; let error, selectedNodeID: String?
+    let includedSourceIDs, keptRouteIDs: [String]
+    let excluded: [CatalogBackupExcluded]; let keptAssignments: [String: String]
+  }
+  struct CatalogBackupRestorePlan: Equatable {
+    let ok: Bool; let error, selectedNodeID: String?
+    let sourceIDMap, shownNodeIDMap, allNodeIDMap, routeIDMap, routeProviderMap: [String: String]
+    let assignments, restoredTargetNodeIDs, remappedPerAppTargets: [String: String]
+    let manualRoutingSourceIDs, movedApps: [String]
+  }
+
+  private static func exactInt(_ value: Any?) -> Int? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), !CFNumberIsFloatType(n) else { return nil }
+    return n.intValue
+  }
+  private static func exactBool(_ value: Any?) -> Bool? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+  }
+  private static func optionalString(_ dict: [String: Any], _ key: String) throws -> String? {
+    guard let value = dict[key], !(value is NSNull) else { return nil }
+    guard let text = value as? String else { throw RoutingStoreError.invalidImport }
+    return text
+  }
+  private static func stringArray(_ dict: [String: Any], _ key: String) throws -> [String] {
+    guard let raw = dict[key] as? [Any] else { throw RoutingStoreError.invalidImport }
+    return try raw.map { guard let s = $0 as? String else { throw RoutingStoreError.invalidImport }; return s }
+  }
+  private static func stringMap(_ dict: [String: Any], _ key: String) throws -> [String: String] {
+    guard let raw = dict[key] as? [String: Any] else { throw RoutingStoreError.invalidImport }
+    return try raw.mapValues { guard let s = $0 as? String else { throw RoutingStoreError.invalidImport }; return s }
+  }
+
+  static func decodeCatalogBackupExportPlan(_ r: [String: Any]) throws -> CatalogBackupExportPlan {
+    guard exactInt(r["schemaVersion"]) == 1, let ok = exactBool(r["ok"]),
+          let rawExc = r["excluded"] as? [Any] else { throw RoutingStoreError.invalidImport }
+    let excluded: [CatalogBackupExcluded] = try rawExc.map {
+      guard let o = $0 as? [String: Any], let id = o["id"] as? String,
+            let name = o["name"] as? String, let reason = o["reason"] as? String else { throw RoutingStoreError.invalidImport }
+      return CatalogBackupExcluded(id: id, name: name, reason: reason)
     }
-    defer { elarni_buffer_free(output) }
-    guard let bytes = output.data else { return (status, nil) }
-    let data = Data(bytes: bytes, count: output.len)
-    return (status, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+    return CatalogBackupExportPlan(
+      ok: ok, error: try optionalString(r, "error"), selectedNodeID: try optionalString(r, "selectedNodeId"),
+      includedSourceIDs: try stringArray(r, "includedSourceIds"), keptRouteIDs: try stringArray(r, "keptRouteIds"),
+      excluded: excluded, keptAssignments: try stringMap(r, "keptAssignments"))
+  }
+
+  static func decodeCatalogBackupRestorePlan(_ r: [String: Any]) throws -> CatalogBackupRestorePlan {
+    guard exactInt(r["schemaVersion"]) == 1, let ok = exactBool(r["ok"]) else { throw RoutingStoreError.invalidImport }
+    return CatalogBackupRestorePlan(
+      ok: ok, error: try optionalString(r, "error"), selectedNodeID: try optionalString(r, "selectedNodeId"),
+      sourceIDMap: try stringMap(r, "sourceIdMap"), shownNodeIDMap: try stringMap(r, "shownNodeIdMap"),
+      allNodeIDMap: try stringMap(r, "allNodeIdMap"), routeIDMap: try stringMap(r, "routeIdMap"),
+      routeProviderMap: try stringMap(r, "routeProviderMap"), assignments: try stringMap(r, "assignments"),
+      restoredTargetNodeIDs: try stringMap(r, "restoredTargetNodeIds"), remappedPerAppTargets: try stringMap(r, "remappedPerAppTargets"),
+      manualRoutingSourceIDs: try stringArray(r, "manualRoutingSourceIds"), movedApps: try stringArray(r, "movedApps"))
+  }
+
+  static func catalogBackupExportPlan(_ payload: [String: Any]) throws -> CatalogBackupExportPlan {
+    try decodeCatalogBackupExportPlan(try request("catalogBackup", payload: payload))
+  }
+  static func catalogBackupRestorePlan(_ payload: [String: Any]) throws -> CatalogBackupRestorePlan {
+    try decodeCatalogBackupRestorePlan(try request("catalogBackup", payload: payload))
   }
 
   static func canonicalImport(_ content: String) -> Data? {
@@ -1801,27 +1896,25 @@ private struct RoutingRecord: Codable {
 enum RoutingApplicationRule {
   static func versionsFolder(of path: String, fileManager: FileManager = .default,
                              home: String = userHome) -> String? {
-    var folder = URL(fileURLWithPath: path)
-    for _ in 0..<4 {
-      folder = folder.deletingLastPathComponent()
-      guard folder.path != "/" else { return nil }
-      guard isVersion(folder.lastPathComponent) else { continue }
-      let root = folder.deletingLastPathComponent()
-      // At least two folders deep, so a version never widens to /opt/.
-      guard root.pathComponents.count >= 3 else { return nil }
-      do {
-        let entries = try fileManager.contentsOfDirectory(atPath: root.path)
-        guard entries.allSatisfy({ $0.hasPrefix(".") || isVersion($0) }) else { return nil }
-      } catch let error as CocoaError where error.code == .fileReadNoPermission {
-        // The App Sandbox lists no folder in the user's Library, where the Claude app keeps
-        // Claude Code. A folder of versions there belongs to the app that updates it.
-        guard root.path.hasPrefix(home + "/Library/") else { return nil }
-      } catch {
-        return nil
-      }
-      return root.path + "/"
+    guard let candidate = candidateRoot(of: path) else { return nil }
+    let directory: [String: Any]
+    do {
+      directory = ["status": "entries", "entries": try fileManager.contentsOfDirectory(atPath: candidate)]
+    } catch let error as CocoaError where error.code == .fileReadNoPermission {
+      // The App Sandbox lists no folder in the user's Library, where the Claude app keeps
+      // Claude Code. A folder of versions there belongs to the app that updates it.
+      directory = ["status": "permissionDenied"]
+    } catch {
+      directory = ["status": "unavailable"]
     }
-    return nil
+    guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [
+      "action": "resolve",
+      "platform": "macos",
+      "path": path,
+      "directory": directory,
+      "home": home,
+    ]) else { return nil }
+    return reply["folder"] as? String
   }
 
   // For a saved rule that names one version, even one an update removed, the rule that
@@ -1841,7 +1934,19 @@ enum RoutingApplicationRule {
   }()
 
   static func isVersion(_ name: String) -> Bool {
-    name.contains(".") && !name.hasPrefix(".") && !name.hasSuffix(".") && !name.contains("..") &&
-      name.allSatisfy { $0 == "." || ("0"..."9").contains($0) }
+    guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [
+      "action": "isVersionName",
+      "name": name,
+    ]) else { return false }
+    return reply["isVersion"] as? Bool ?? false
+  }
+
+  private static func candidateRoot(of path: String) -> String? {
+    guard let reply = try? RoutingDomainDecoder.request("versionFolderRule", payload: [
+      "action": "candidateRoot",
+      "platform": "macos",
+      "path": path,
+    ]) else { return nil }
+    return reply["root"] as? String
   }
 }

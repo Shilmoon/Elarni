@@ -51,6 +51,66 @@ final class TunnelMethodChannel {
   var checkUpdateFetcher: (URL, String?) async throws -> [String: Any] = {
     try await SubscriptionFeedFetcher.checkUpdate($0, held: $1)
   }
+  /// Test hook overriding `NSWorkspace.shared.open` for `openUpdateLink` in standalone control checks.
+  var openExternalURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+
+  /// Validates an update feed URL (`checkUpdate`): HTTPS, at most 2048 UTF-8 bytes, no control
+  /// characters/spaces/quotes, non-empty host, no credentials, and valid explicit port (1...65535).
+  static func validUpdateFeedURL(_ text: String) -> URL? {
+    guard !text.isEmpty, text.utf8.count <= 2048,
+          !text.unicodeScalars.contains(where: {
+            $0.value <= 0x20 || $0.value == 0x7f || $0 == "\"" || $0 == "'"
+          }),
+          text.count > 8,
+          text.prefix(8).lowercased() == "https://" else {
+      return nil
+    }
+    let afterScheme = text.dropFirst(8)
+    let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
+    let authority = afterScheme[..<authorityEnd]
+    guard !authority.isEmpty, !authority.contains("@"), !authority.contains("\\") else { return nil }
+    let portText: Substring?
+    if authority.hasPrefix("[") {
+      guard let close = authority.firstIndex(of: "]") else { return nil }
+      let tail = authority[authority.index(after: close)...]
+      if tail.isEmpty {
+        portText = nil
+      } else if tail.hasPrefix(":") {
+        portText = tail.dropFirst()
+      } else {
+        return nil
+      }
+    } else if let colon = authority.lastIndex(of: ":") {
+      guard authority.firstIndex(of: ":") == colon else { return nil }
+      portText = authority[authority.index(after: colon)...]
+    } else {
+      portText = nil
+    }
+    if let portText {
+      guard !portText.isEmpty else { return nil }
+      var port = 0
+      for byte in portText.utf8 {
+        guard byte >= 0x30 && byte <= 0x39 else { return nil }
+        port = port * 10 + Int(byte - 0x30)
+        if port > 65535 { return nil }
+      }
+      guard port >= 1 else { return nil }
+    }
+    guard let url = URL(string: text), url.scheme?.lowercased() == "https",
+          url.host?.isEmpty == false, url.user == nil, url.password == nil,
+          url.port.map({ (1...65535).contains($0) }) ?? true else {
+      return nil
+    }
+    return url
+  }
+
+  /// Validates an update release page URL for browser opening (`openUpdateLink`): lowercase `https`,
+  /// at most 2048 UTF-8 bytes, no control characters/spaces/quotes, non-empty host, no credentials,
+  /// and valid explicit port (1...65535).
+  static func validUpdateOpenURL(_ text: String) -> URL? {
+    guard let url = validUpdateFeedURL(text), url.scheme == "https" else { return nil }
+    return url
+  }
   var automationUnreadable = false
   var automationStatus = "disabled"
   var automationCandidateFailures: [String: String] = [:]
@@ -186,7 +246,8 @@ final class TunnelMethodChannel {
       // Routing explanations are pure functions of profile text and file paths; they run off the
       // main actor on a serial queue and never wait on the catalog or command coordinator.
       switch call.method {
-      case "routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe":
+      case "routingOverview", "routingCheck", "routingLists", "routingEntries", "routingDescribe", "routePlan",
+           "dnsDraft", "dnsCompose", "routingPresets", "routingDraft":
         Task { @MainActor in
           do {
             let arguments: [String: Any]
@@ -242,12 +303,8 @@ final class TunnelMethodChannel {
           // Reading the update feed needs neither the catalog nor the connection command owner.
           if call.method == "checkUpdate" {
             let arguments = try Self.arguments(call)
-            guard let text = arguments["url"] as? String, text.utf8.count <= 2048,
-                  !text.unicodeScalars.contains(where: {
-                    $0.value <= 0x20 || $0.value == 0x7f || $0 == "\"" || $0 == "'"
-                  }),
-                  let url = URL(string: text), url.scheme?.lowercased() == "https",
-                  url.host?.isEmpty == false, url.user == nil, url.password == nil else {
+            guard let text = arguments["url"] as? String,
+                  let url = Self.validUpdateFeedURL(text) else {
               throw SubscriptionError.invalidURL
             }
             guard arguments["held"] == nil || arguments["held"] is NSNull || arguments["held"] is String else {
@@ -683,11 +740,11 @@ final class TunnelMethodChannel {
               result(["opened": true])
             case "openUpdateLink":
               // Only the https page an update feed named; the core reads the feed through checkUpdate.
-              guard let text = try Self.arguments(call)["url"] as? String, text.utf8.count <= 2048,
-                    let url = URL(string: text), url.scheme == "https", url.host?.isEmpty == false else {
+              guard let text = try Self.arguments(call)["url"] as? String,
+                    let url = Self.validUpdateOpenURL(text) else {
                 throw SubscriptionError.invalidURL
               }
-              guard NSWorkspace.shared.open(url) else { throw SubscriptionError.invalidURL }
+              guard self.openExternalURL(url) else { throw SubscriptionError.invalidURL }
               result(["opened": true])
             case "deleteSubscription":
               let arguments = try Self.arguments(call)
@@ -773,7 +830,7 @@ final class TunnelMethodChannel {
               let selection = try await self.selectNode(id: id)
               // The picked server becomes the primary; the allowed backups stay.
               if self.automationConfiguration.enabled {
-                let next = Self.afterManualChoice(self.automationConfiguration, node: id,
+                let next = self.automationConfiguration.afterManualChoice(nodeID: id,
                   subscriptionID: try self.subscriptionStore().subscriptionID(nodeID: id))
                 self.automationConfiguration = next
                 self.automationDefaults.set(try JSONEncoder().encode(next), forKey: Self.automationKey)
@@ -845,7 +902,9 @@ final class TunnelMethodChannel {
               // A successful preferences read with no Elarni profile is a
               // known disconnected state. Actual query errors still propagate.
               catch RunnerTunnelError.notPrepared { state = "disconnected"; self.perAppUnresolvedNotified = nil }
-              let liveness = state == "connected" ? metrics?["liveness"] as? String : nil
+              var liveness = state == "connected" ? metrics?["liveness"] as? String : nil
+              if state == "connected", self.coreFailover?["reserveGroup"] as? Bool == true,
+                 self.coreFailover?["exhausted"] as? Bool == true { liveness = "exhausted" }
               result(["state": state,
                       "connectionIntent": self.commands.intent?.rawValue ?? "unknown",
                       "liveness": liveness.map { $0 as Any } ?? NSNull()])
@@ -1026,7 +1085,7 @@ final class TunnelMethodChannel {
     for value in values {
       do {
         try Task.checkCancellation()
-        if let action = TunnelCommandCoordinator.connectionAction(from: value) {
+        if let action = RoutingDomainDecoder.classifyLinkAction(value) {
           try await performConnectionAction(action, confirm: true)
           continue
         }
@@ -1054,7 +1113,7 @@ final class TunnelMethodChannel {
   }
 
   /// Runs a connection link's action ("connect", "disconnect", "toggle" or "status", as
-  /// `TunnelCommandCoordinator.connectionAction` names them) and the Shortcuts actions. A link
+  /// `RoutingDomainDecoder.classifyLinkAction` names them) and the Shortcuts actions. A link
   /// confirms connect/disconnect state changes first; an authenticated Shortcuts action does not.
   @MainActor
   func performConnectionAction(_ action: String, confirm: Bool) async throws {
@@ -1225,7 +1284,10 @@ final class TunnelMethodChannel {
     }
     guard let response = try await sendProviderMessage(Data("state".utf8), session: session),
           let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else {
-      coreFailover = nil
+      // No reply says nothing about a live group's recovery.
+      if coreFailover?["reserveGroup"] as? Bool != true || coreFailover?["exhausted"] as? Bool != true {
+        coreFailover = nil
+      }
       return [:]
     }
     coreFailover = object["state"] as? String == "connected" ? object["failover"] as? [String: Any] : nil
@@ -1259,7 +1321,9 @@ final class TunnelMethodChannel {
       // main thread at every poll; once per node, revision, session and running plan is enough.
       let revision = (try? store.configurationRevision(nodeID: node)) ?? ""
       let digest = object["configurationDigest"] as? String ?? ""
-      let session = "\(node) \(revision) \(instance):\(generation) \(digest)"
+      // A core on another of its servers (a provider's reserve) carries no session of the selected one.
+      let active = (object["failover"] as? [String: Any])?["active"] as? String ?? ""
+      let session = "\(node) \(revision) \(instance):\(generation) \(digest) \(active)"
       if session != recordedSession {
         recordedSessionMatched = false
         do {
@@ -1267,7 +1331,7 @@ final class TunnelMethodChannel {
           let plan = try makePlan(secretRef: store.outboundRef(nodeID: node), routingRevision: routing)
           let matched = !digest.isEmpty && digest == Self.planDigest(plan)
           recordedSessionMatched = matched
-          if matched {
+          if matched, try active.isEmpty || active == store.outboundRef(nodeID: node) {
             try store.recordSuccess(nodeID: node, revision: revision, session: "\(instance):\(generation)")
           }
           recordedSession = session
@@ -1717,6 +1781,25 @@ final class TunnelMethodChannel {
     }
   }
 
+  /// Whether the tunnel's saved plan, or the one its provider runs unsaved, has a provider's reserve group that
+  /// names one of `deletedNodeIDs`.
+  @MainActor
+  private func tunnelGroupHolds(_ deletedNodeIDs: Set<String>, store: SubscriptionStore) async throws -> Bool {
+    let refs = Set(deletedNodeIDs.compactMap { try? store.outboundRef(nodeID: $0) })
+    guard !refs.isEmpty else { return false }
+    let saved: Data?
+    do {
+      let selected = try await loadManager()
+      saved = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    } catch RunnerTunnelError.notPrepared { saved = nil }
+    return [saved, corePlanUnsaved].compactMap { $0 }.contains {
+      let plan = try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+      guard let group = plan?["failover"] as? [String: Any],
+            (group["reserve"] as? [String])?.isEmpty == false else { return false }
+      return refs.contains(plan?["secretRef"] as? String ?? "") || !refs.isDisjoint(with: group["servers"] as? [String] ?? [])
+    }
+  }
+
   @MainActor
   private func reconcileDeleteCorePlan(store: SubscriptionStore, requirePerAppTargetSync: Bool) async throws {
     do { try await reconcileCorePlan(requirePerAppTargetSync: requirePerAppTargetSync) }
@@ -1734,18 +1817,21 @@ final class TunnelMethodChannel {
     let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
     let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedIDs)
     let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
+    // No recovery round offers a provider's reserve group its plan again (its recovery is off): the tunnel takes
+    // the plan without a hidden member with the hide, or the hide is undone.
+    let grouped = try await tunnelGroupHolds(deletedIDs, store: store)
     let snapshot: [String: Any]
-    if affected.isEmpty {
+    if affected.isEmpty && !grouped {
       snapshot = try store.deleteNodes(ids: ids)
       await reconcileCorePlanLater()
       return snapshot
     }
-    let requiresSync = try await runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
+    let requiresSync = try await grouped ? true : runningPlanUsesPerAppTargets(affected, deletedNodeIDs: deletedIDs, store: store)
     let previousStale = corePlanStale
     var savedSettings = false
     do {
       snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected) {
-        try self.settingsStore.save(rewrittenSettings); savedSettings = true
+        if !affected.isEmpty { try self.settingsStore.save(rewrittenSettings); savedSettings = true }
         try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresSync)
       }
     } catch {
@@ -1930,7 +2016,7 @@ final class TunnelMethodChannel {
               try await connect(automatic: automatic)
               try await waitForConnected()
             } else {
-              do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true) }
+              do { try await switchProvider(plan: previousPlan, selected: current, automatic: automatic, rollback: true, running: appliedPlan) }
               catch RunnerTunnelError.bridgeLost {
                 if !automatic || allowsAutomaticProviderRestart(current) {
                   try await fullRestartProvider(current, plan: previousPlan)
@@ -2081,7 +2167,7 @@ final class TunnelMethodChannel {
             try await connect(automatic: automatic)
             try await waitForConnected()
           } else {
-            do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true) }
+            do { try await switchProvider(plan: previous, selected: current, automatic: automatic, rollback: true, running: plan) }
             catch RunnerTunnelError.bridgeLost {
               if !automatic || allowsAutomaticProviderRestart(current) {
                 // Rollback restores previously committed safe state even if the automatic budget is full.

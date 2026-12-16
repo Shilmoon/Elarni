@@ -16,23 +16,23 @@ enum ConnectionAction {
   toggle,
   status;
 
-  static ConnectionAction? fromLink(String value) {
-    final uri = Uri.tryParse(value);
-    if (value != value.trim() ||
-        uri == null ||
-        !{'elarni', 'incy', 'happ'}.contains(uri.scheme.toLowerCase()) ||
-        uri.userInfo.isNotEmpty ||
-        uri.hasPort ||
-        uri.hasQuery ||
-        uri.hasFragment ||
-        (uri.path.isNotEmpty && uri.path != '/'))
-      return null;
-    return switch (uri.host.toLowerCase()) {
-      'connect' || 'open' => connect,
-      'disconnect' || 'close' => disconnect,
-      'toggle' => toggle,
-      'status' => status,
-      _ => null,
+  static ConnectionAction? decode(Map<String, Object?> reply) {
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw const FormatException('Unsupported link action schema version.');
+    }
+    return switch (reply['kind']) {
+      'nonCommand' => reply['action'] == null
+          ? null
+          : throw const FormatException('Unexpected action for nonCommand link.'),
+      'action' => switch (reply['action']) {
+        'connect' => connect,
+        'disconnect' => disconnect,
+        'toggle' => toggle,
+        'status' => status,
+        _ => throw const FormatException('Unknown link action.'),
+      },
+      _ => throw const FormatException('Invalid link action kind.'),
     };
   }
 }
@@ -304,7 +304,7 @@ abstract interface class TunnelControl implements RoutingExplain {
   Future<String> state();
 
   /// Whether the connected server passes traffic, as of the last [state]:
-  /// ok, noTraffic, stalled (the server's network cuts transfers off), or null
+  /// ok, noTraffic, stalled (transfers cut off), exhausted (group retrying), or null
   /// when not checked yet.
   String? get liveness;
   Future<PingResult> pingNode(
@@ -918,6 +918,136 @@ final class NativeTunnelControl implements TunnelControl {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) async =>
       RuleMeaning.fromMap(await _mapResult('routingDescribe', routingDescribePayload(rule, files)));
+
+  @override
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) async => decodeRoutePlan(
+    await _mapResult(
+      'routePlan',
+      routePlanPayload(
+        platform: platform,
+        includedRoutes: includedRoutes,
+        excludedRoutes: excludedRoutes,
+        includeAllNetworks: includeAllNetworks,
+        blockWithoutVpn: blockWithoutVpn,
+        hideVpnIcon: hideVpnIcon,
+        keepDiscovery: keepDiscovery,
+        enforceRoutes: enforceRoutes,
+      ),
+    ),
+  );
+
+  @override
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) async => DnsDraftData.fromMap(
+    await _mapResult(
+      'dnsDraft',
+      dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+    ),
+  );
+
+  @override
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input) async =>
+      DnsComposeData.fromMap(await _mapResult('dnsCompose', input.toMap()));
+
+  @override
+  Future<RoutingPresetsData> routingPresets() async =>
+      RoutingPresetsData.fromMap(await _mapResult('routingPresets', const {}));
+
+  @override
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) async =>
+      RoutingDraftNormalizeData.fromMap(
+        await _mapResult('routingDraft', routingDraftNormalizePayload(profile)),
+      );
+
+  @override
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) async {
+    try {
+      return RoutingDraftDescribeData.fromMap(
+        await _mapResult(
+          'routingDraft',
+          routingDraftDescribePayload(before: before, after: after),
+        ),
+      );
+    } on PlatformException catch (error) {
+      if (error.code != 'response_too_large') rethrow;
+      return _routingDraftDescribePaged(before: before, after: after);
+    }
+  }
+
+  Future<RoutingDraftDescribeData> _routingDraftDescribePaged({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) async {
+    final changes = <RoutingDraftChange>[];
+    var offset = 0;
+    var limit = 10000;
+    while (true) {
+      final RoutingDraftDescribePage page;
+      try {
+        page = RoutingDraftDescribePage.fromMap(
+          await _mapResult(
+            'routingDraft',
+            routingDraftDescribePayload(
+              before: before,
+              after: after,
+              offset: offset,
+              limit: limit,
+            ),
+          ),
+        );
+      } on PlatformException catch (error) {
+        if (error.code == 'response_too_large' && limit > 1) {
+          limit = limit ~/ 2;
+          continue;
+        }
+        rethrow;
+      }
+      if (page.changes.isEmpty && page.hasMore) {
+        throw const FormatException('RoutingDraftDescribePage: stalled pagination');
+      }
+      changes.addAll(page.changes);
+      offset += page.changes.length;
+      if (!page.hasMore) break;
+    }
+    return RoutingDraftDescribeData(changes: changes);
+  }
+
+  @override
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) async => RoutingDraftUndoData.fromMap(
+    await _mapResult(
+      'routingDraft',
+      routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+    ),
+  );
+
+  @override
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) async => RoutingDraftMatchPendingData.fromMap(
+    await _mapResult(
+      'routingDraft',
+      routingDraftMatchPendingPayload(previous: previous, next: next),
+    ),
+  );
 
   @override
   Future<List<DirectSource>?> directSources() async {
@@ -1550,14 +1680,16 @@ final class TunnelSettings {
     if (!perAppProcesses.every(_validPerAppRule)) {
       return (cause: 'rule', rule: null);
     }
-    String? ownPort;
+    final ownPorts = <String>{};
     for (final MapEntry(key: rule, value: target) in perAppTargets.entries) {
       final problem = !perAppProcesses.contains(rule)
           ? 'unlisted'
           : switch (target) {
               'direct' || 'routing' || 'block' => null,
               _ when target.startsWith('node:') =>
-                target.length > 5 && target.length <= 133 ? null : 'node',
+                target.length > 5 && utf8.encode(target.substring(5)).length <= 128
+                    ? null
+                    : 'node',
               _ when target.startsWith('proxy:') => perAppProxyError(
                 target.substring(6),
                 this,
@@ -1565,12 +1697,19 @@ final class TunnelSettings {
               _ => 'unknown',
             };
       if (problem == 'ownPort') {
-        ownPort ??= rule;
+        ownPorts.add(rule);
       } else if (problem != null) {
         return (cause: 'target', rule: null);
       }
     }
-    return ownPort == null ? null : (cause: 'ownPort', rule: ownPort);
+    if (ownPorts.isNotEmpty) {
+      final first = perAppProcesses.firstWhere(
+        ownPorts.contains,
+        orElse: () => ownPorts.first,
+      );
+      return (cause: 'ownPort', rule: first);
+    }
+    return null;
   }
 
   static bool _validPerAppRule(String name) =>
@@ -1591,24 +1730,56 @@ final class TunnelSettings {
   /// (scheme, notLocal, noPort, extra, ownPort), or null. The core takes
   /// SOCKS5 or HTTP on this device without a login.
   static String? perAppProxyError(String text, TunnelSettings settings) {
-    final uri = Uri.tryParse(text.trim());
+    final trimmed = text.trim();
+    if (trimmed.isEmpty ||
+        RegExp(r'[\x00-\x20\x7f\\]').hasMatch(trimmed)) {
+      return 'scheme';
+    }
+    final schemeEnd = trimmed.indexOf('://');
+    if (schemeEnd < 0) return 'scheme';
+    final rest = trimmed.substring(schemeEnd + 3);
+    final tailIndex = rest.indexOf(RegExp(r'[/?#]'));
+    final rawAuthority = tailIndex < 0 ? rest : rest.substring(0, tailIndex);
+    final rawTail = tailIndex < 0 ? '' : rest.substring(tailIndex);
+    final hostPort = rawAuthority.contains('@')
+        ? rawAuthority.substring(rawAuthority.lastIndexOf('@') + 1)
+        : rawAuthority;
+    final portSep = hostPort.startsWith('[')
+        ? (hostPort.indexOf(']:') >= 0 ? hostPort.indexOf(']:') + 1 : -1)
+        : hostPort.indexOf(':');
+    if (portSep >= 0) {
+      final rawPort = hostPort.substring(portSep + 1);
+      if (rawPort.isNotEmpty && !RegExp(r'^[0-9]+$').hasMatch(rawPort)) {
+        return 'scheme';
+      }
+    }
+    final uri = Uri.tryParse(trimmed);
     if (uri == null || !{'socks', 'socks5', 'http'}.contains(uri.scheme)) {
       return 'scheme';
     }
+    final int port;
+    try {
+      port = uri.port;
+    } on FormatException {
+      return 'scheme';
+    }
+    if (port < 0 || port > 65535) return 'scheme';
     if (uri.host != 'localhost' &&
         !(InternetAddress.tryParse(uri.host)?.isLoopback ?? false)) {
       return 'notLocal';
     }
     // HTTP defaults to port 80; SOCKS has no default.
-    if (uri.port == 0) return 'noPort';
+    if (port == 0) return 'noPort';
     if (uri.userInfo.isNotEmpty ||
+        rawAuthority.contains('@') ||
         !{'', '/'}.contains(uri.path) ||
+        !{'', '/'}.contains(rawTail) ||
         uri.hasQuery ||
         uri.hasFragment) {
       return 'extra';
     }
-    if (uri.port == settings.socksPort ||
-        settings.httpInboundEnabled && uri.port == settings.httpPort) {
+    if (port == settings.socksPort ||
+        settings.httpInboundEnabled && port == settings.httpPort) {
       return 'ownPort';
     }
     return null;
@@ -1694,6 +1865,41 @@ final class TunnelSettings {
     'answerInbound': answerInbound,
     'includedRoutes': includedRoutes,
     'excludedRoutes': excludedRoutes,
+  };
+
+  /// Portable settings subset sent to Rust `settingsPlan`; platform-only fields
+  /// (`xrayTunEnabled`, `systemProxyEnabled`, `blockWithoutVPN`, `perApp*`, etc.)
+  /// stay in the desktop host.
+  Map<String, Object?> portableMap() => <String, Object?>{
+    'schemaVersion': schemaVersion,
+    'socksPort': socksPort,
+    'httpPort': httpPort,
+    'httpInboundEnabled': httpInboundEnabled,
+    'allowLAN': allowLAN,
+    'inboundAuthEnabled': inboundAuthEnabled,
+    'subscriptionAutoUpdateHours': subscriptionAutoUpdateHours,
+    'preferredIP': preferredIP,
+    'profilePreferredIP': profilePreferredIP == 'inherit'
+        ? null
+        : profilePreferredIP,
+    'profileDNSMode': profileDNSMode,
+    'useDNSFromJSON': useDNSFromJSON,
+    if (customDNS != null) 'customDNS': customDNS,
+    'sniffingEnabled': sniffingEnabled,
+    'fragmentationEnabled': fragmentationEnabled,
+    'fragmentPackets': fragmentPackets,
+    'fragmentLength': fragmentLength,
+    'fragmentInterval': fragmentInterval,
+    'muxEnabled': muxEnabled,
+    'tlsFingerprint': tlsFingerprint,
+    'memoryLimitMB': memoryLimitMB,
+    'idleTimeoutSeconds': idleTimeoutSeconds,
+    'tcpMaxConnections': tcpMaxConnections,
+    'udpMaxConnections': udpMaxConnections,
+    'logLevel': logLevel,
+    'includedRoutes': includedRoutes,
+    'excludedRoutes': excludedRoutes,
+    'trustedWiFiNetworks': trustedWiFiNetworks,
   };
 
   TunnelSettings copyWith({
@@ -1959,12 +2165,42 @@ const subscriptionFailures = <String, (String, String)>{
   ),
 };
 
+/// Canonical desktop wire statuses emitted by both macOS and Windows/Linux.
+const canonicalDesktopSubscriptionStatuses = <String>{
+  'ready',
+  'refreshing',
+  'pending',
+  'approval_required',
+  'refresh_failed',
+  'device_required',
+  'device_limit',
+};
+
+/// Normalizes a desktop subscription status to the canonical wire vocabulary.
+/// Legacy Windows/Linux status words (`needsApproval`, `failed` + `refreshError`)
+/// are accepted for backwards compatibility with older snapshots and fixtures.
+String canonicalDesktopSubscriptionStatus(
+  String status, [
+  Object? refreshError,
+]) => switch ((status, refreshError)) {
+  ('needsApproval', _) => 'approval_required',
+  ('failed', 'hwid_required') => 'device_required',
+  ('failed', 'hwid_limit') => 'device_limit',
+  ('failed', _) => 'refresh_failed',
+  (final canonical, _) => canonical,
+};
+
 final class SubscriptionGroup {
   static bool validFallbackHost(String host) {
+    final bracketed = host.startsWith('[') && host.endsWith(']');
     final uri = Uri.tryParse('https://$host');
     return host.isNotEmpty &&
         host.length <= 253 &&
         RegExp(r'^[a-zA-Z0-9.\-:\[\]]+$').hasMatch(host) &&
+        (bracketed ||
+            (!host.contains(':') &&
+                !host.contains('[') &&
+                !host.contains(']'))) &&
         uri != null &&
         uri.host.isNotEmpty &&
         uri.userInfo.isEmpty &&
@@ -1993,21 +2229,13 @@ final class SubscriptionGroup {
 
   factory SubscriptionGroup.fromMap(Map<String, Object?> value) {
     final nodes = value['nodes'] as List<Object?>? ?? const <Object?>[];
-    // Windows and Linux use their own state words; the interface shows macOS's.
-    final status = switch ((
-      value['status']! as String,
-      value['refreshError'],
-    )) {
-      ('needsApproval', _) => 'approval_required',
-      ('failed', 'hwid_required') => 'device_required',
-      ('failed', 'hwid_limit') => 'device_limit',
-      ('failed', _) => 'refresh_failed',
-      (final status, _) => status,
-    };
     return SubscriptionGroup(
       id: value['id']! as String,
       name: value['name']! as String,
-      status: status,
+      status: canonicalDesktopSubscriptionStatus(
+        value['status']! as String,
+        value['refreshError'],
+      ),
       risks: (value['riskCodes'] as List<Object?>? ?? const <Object?>[])
           .map(_subscriptionRisk)
           .toList(growable: false),
@@ -2233,6 +2461,79 @@ final class RoutingSnapshot {
   final String? createdId;
 }
 
+/// Per-list status of a routing profile's managed domain source.
+typedef ManagedSourceStatus = ({
+  String id,
+  double? lastSuccessfulFetch,
+  String? error,
+});
+
+const desktopManagedApprovalMessage =
+    'This source needs approval before it can be contacted.';
+const desktopManagedFetchFailedMessage =
+    'The download failed. Check this device’s network, then retry.';
+
+/// Normalizes a desktop routing profile origin to `'subscription'` or `'manual'`.
+String canonicalDesktopRoutingSource(
+  Object? source, {
+  Object? providerSubscriptionId,
+}) =>
+    (providerSubscriptionId is String && providerSubscriptionId.isNotEmpty) ||
+            source == 'subscription' ||
+            source == 'provider'
+        ? 'subscription'
+        : 'manual';
+
+List<ManagedSourceStatus> parseDesktopManagedStatus(Object? raw) => [
+  for (final item in raw as List? ?? const [])
+    if (item case {'id': final String id})
+      (
+        id: id,
+        lastSuccessfulFetch: (item['lastSuccessfulFetch'] as num?)?.toDouble(),
+        error: item['error'] is String && (item['error']! as String).isNotEmpty
+            ? item['error']! as String
+            : null,
+      ),
+];
+
+/// Resolves canonical managed-list error code and summary text, falling back to
+/// per-list `managedStatus` categories for older macOS snapshots.
+({String? code, String? message}) canonicalDesktopManagedError({
+  Object? code,
+  Object? message,
+  List<ManagedSourceStatus> managedStatus = const [],
+}) {
+  final text = message is String && message.isNotEmpty ? message : null;
+  final errorCode = code is String && code.isNotEmpty ? code : null;
+  if (text != null) {
+    return (code: errorCode, message: text);
+  }
+  if (errorCode != null) {
+    return (
+      code: errorCode,
+      message: switch (errorCode) {
+        'approval_required' => desktopManagedApprovalMessage,
+        'fetch_failed' => desktopManagedFetchFailedMessage,
+        _ =>
+          subscriptionFailures[errorCode]?.$2 ??
+              desktopManagedFetchFailedMessage,
+      },
+    );
+  }
+  final category = managedStatus
+      .map((item) => item.error)
+      .whereType<String>()
+      .firstOrNull;
+  return switch (category) {
+    null => (code: null, message: null),
+    'authorization' => (
+      code: 'approval_required',
+      message: desktopManagedApprovalMessage,
+    ),
+    _ => (code: 'fetch_failed', message: desktopManagedFetchFailedMessage),
+  };
+}
+
 final class RoutingProfile {
   const RoutingProfile({
     required this.id,
@@ -2248,66 +2549,47 @@ final class RoutingProfile {
     this.reductionStatus = 'disabled',
     this.skippedGeodata = const [],
     this.providerSubscriptionId,
+    this.managedStatus = const [],
     this.managedError,
     this.managedErrorCode,
   });
 
-  // macOS reports a provider's profile as 'subscription', Windows and Linux as 'provider'.
-  bool get fromSubscription => source == 'subscription' || source == 'provider';
+  bool get fromSubscription =>
+      canonicalDesktopRoutingSource(source) == 'subscription';
 
   factory RoutingProfile.fromMap(Map<String, Object?> value) {
-    // macOS says per list how its last download went: "refresh" when it
-    // failed, "authorization" when its source needs approval.
-    final category = [
-      for (final item in value['managedStatus'] as List? ?? const [])
-        if (item case {'error': final String error} when error.isNotEmpty)
-          error,
-    ].firstOrNull;
-    final (managedCode, managedText) = switch (value['managedError']) {
-      final String text when text.isNotEmpty => (
-        value['managedErrorCode'] as String?,
-        text,
+    final managedStatus = parseDesktopManagedStatus(value['managedStatus']);
+    final managed = canonicalDesktopManagedError(
+      code: value['managedErrorCode'],
+      message: value['managedError'],
+      managedStatus: managedStatus,
+    );
+    return RoutingProfile(
+      id: value['id']! as String,
+      name: value['name']! as String,
+      source: canonicalDesktopRoutingSource(
+        value['source'],
+        providerSubscriptionId: value['providerSubscriptionId'],
       ),
-      _ => switch (category) {
-        null => (null, null),
-        'authorization' => (
-          'approval_required',
-          'This source needs approval before it can be contacted.',
-        ),
-        _ => (
-          'fetch_failed',
-          'The download failed. Check this device’s network, then retry.',
-        ),
-      },
-    };
-    return RoutingProfile._fromMap(value, managedCode, managedText);
+      edited: value['edited']! as bool,
+      enabled: value['enabled']! as bool,
+      geofileStatus: value['geofileStatus']! as String,
+      json: value['json']! as String,
+      geofiles: (value['geofiles'] as List? ?? const [])
+          .map((item) => Map<String, Object?>.from(item as Map))
+          .toList(),
+      geofileError: value['geofileError'] as String?,
+      geofileErrorCode: value['geofileErrorCode'] as String?,
+      reductionStatus: value['reductionStatus'] as String? ?? 'disabled',
+      skippedGeodata: List<String>.from(
+        value['skippedGeodata'] as List? ?? const [],
+      ),
+      providerSubscriptionId: value['providerSubscriptionId'] as String?,
+      managedStatus: managedStatus,
+      managedError: managed.message,
+      managedErrorCode: managed.code,
+    );
   }
-
-  factory RoutingProfile._fromMap(
-    Map<String, Object?> value,
-    String? managedErrorCode,
-    String? managedError,
-  ) => RoutingProfile(
-    id: value['id']! as String,
-    name: value['name']! as String,
-    source: value['source']! as String,
-    edited: value['edited']! as bool,
-    enabled: value['enabled']! as bool,
-    geofileStatus: value['geofileStatus']! as String,
-    json: value['json']! as String,
-    geofiles: (value['geofiles'] as List? ?? const [])
-        .map((item) => Map<String, Object?>.from(item as Map))
-        .toList(),
-    geofileError: value['geofileError'] as String?,
-    geofileErrorCode: value['geofileErrorCode'] as String?,
-    reductionStatus: value['reductionStatus'] as String? ?? 'disabled',
-    skippedGeodata: List<String>.from(
-      value['skippedGeodata'] as List? ?? const [],
-    ),
-    providerSubscriptionId: value['providerSubscriptionId'] as String?,
-    managedError: managedError,
-    managedErrorCode: managedErrorCode,
-  );
 
   final String id;
   final String name;
@@ -2325,6 +2607,7 @@ final class RoutingProfile {
   // Codes the geofiles lack, which Direct, Block and domestic DNS rules skip.
   final List<String> skippedGeodata;
   final String? providerSubscriptionId;
+  final List<ManagedSourceStatus> managedStatus;
   // Why the last managed list refresh failed; the lists in use are kept.
   final String? managedError;
   final String? managedErrorCode;

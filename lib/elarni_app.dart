@@ -18,7 +18,8 @@ import 'routing_explain.dart'
         DirectSource,
         DirectSourceId,
         GeoFilePaths,
-        RoutingExplainClient;
+        RoutingExplainClient,
+        RoutingPresetsData;
 import 'routing_overview.dart'
     show ProfileAction, RoutingOverview, customDnsSummary;
 import 'routing_rule_text.dart' show systemDnsUnavailableText;
@@ -573,7 +574,7 @@ class _ElarniHomeState extends State<ElarniHome> {
   String? _healthNodeId;
   DateTime? _healthAt;
   // Whether the connected server passes traffic: ok, noTraffic, stalled (small
-  // probes pass, longer transfers are cut off) or null.
+  // probes pass, longer transfers are cut off), exhausted or null.
   String? _liveness;
   DateTime? _noTrafficAt;
   // The saved local proxy login, shown in Settings on request.
@@ -646,6 +647,8 @@ class _ElarniHomeState extends State<ElarniHome> {
   bool _perAppSubView = false;
   // The profile the editor view shows, and the view it goes back to.
   _RoutingEditing? _routingEditing;
+  // Invalidates pending async editor openings when another open or navigation supersedes them.
+  int _routingOpenEpoch = 0;
   // The profile the Routing page shows, picked to look at; null shows the
   // one the chosen server's subscription runs.
   String? _viewedRoutingProfile;
@@ -810,7 +813,9 @@ class _ElarniHomeState extends State<ElarniHome> {
   void _sendTrayStatus() {
     if (!mounted) return;
     widget.desktop.status(
-      _noTraffic
+      _groupExhausted
+          ? 'failed'
+          : _noTraffic
           ? 'connected, no traffic'
           : _stalled
           ? 'connected, transfers cut off'
@@ -1121,7 +1126,8 @@ class _ElarniHomeState extends State<ElarniHome> {
           unawaited(_profileAction(profile, action)),
       onEditProfile: (profile, {section = 0}) =>
           unawaited(_editStructuredRouting(profile, initialSection: section)),
-      onNewProfile: () => unawaited(_editStructuredRouting(null)),
+      onNewProfile: ({edit = false}) =>
+          unawaited(_nameNewRoutingProfile(edit: edit)),
       onCustomDns: () => unawaited(_editCustomDns()),
       onAssign: (id) {
         if (routedGroup case final group?) {
@@ -2355,7 +2361,10 @@ class _ElarniHomeState extends State<ElarniHome> {
           title: Text(l10n.serverList),
           subtitle: Text(l10n.runTestsThere),
           label: l10n.open,
-          onPressed: () => setState(() => _page = DesktopPage.home),
+          onPressed: () => setState(() {
+            _routingOpenEpoch++;
+            _page = DesktopPage.home;
+          }),
         ),
         if (widget.desktop.error != null) errorNotice(widget.desktop.error!),
       ],

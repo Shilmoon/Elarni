@@ -21,6 +21,9 @@ const MIN_DELAY: f64 = 900.0;
 const MAX_DELAY: f64 = 604_800.0;
 const RETRY_DELAYS: [f64; 3] = [60.0, 300.0, 1800.0];
 const APPROVAL_WAIT: f64 = 7200.0;
+const CLOCK_DRIFT_GRACE: f64 = 3600.0;
+const DEFAULT_MANAGED_INTERVAL: f64 = 86_400.0;
+const APPLE_JITTER_SHARE: f64 = 0.1;
 const DEFAULT_HOURS: i64 = 4;
 /// Answers that a retry within minutes cannot change: the provider or the user must act.
 const WAIT_INTERVAL_CODES: [&str; 6] = [
@@ -187,7 +190,7 @@ pub fn schedule(request: ScheduleRequest) -> Result<Value, SubscriptionError> {
         }
         "next" => Ok(json!({"at": next_refresh(&state, interval, now)})),
         "due" => {
-            let horizon = clamp_delay(interval * 1.1) + 3600.0;
+            let horizon = clamp_delay(interval * 1.1) + CLOCK_DRIFT_GRACE;
             let due = request
                 .at
                 .is_some_and(|at| at.is_finite() && (at <= now || at > now + horizon));
@@ -272,6 +275,16 @@ pub struct Automation {
     pub eligible_elsewhere: Vec<String>,
 }
 
+/// A provider's reserve policy (docs/PROVIDERS.md): the ordinary servers of its automatic entry,
+/// the first being that entry, and the metered reserve ones. A request names positions in
+/// `imported`; a reply names positions among the servers the app kept.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReserveGroup {
+    pub primary: Vec<usize>,
+    pub reserve: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeRequest {
@@ -287,6 +300,12 @@ pub struct MergeRequest {
     #[serde(default)]
     pub explicit_import: bool,
     pub now: f64,
+    /// The feed's reserve policy, as the provider reply resolved it.
+    #[serde(default)]
+    pub reserve: Option<ReserveGroup>,
+    /// The stored ID of the automatic entry of this subscription's last policy.
+    #[serde(default)]
+    pub previous_anchor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -323,6 +342,9 @@ pub struct MergeReply {
     pub nodes: Vec<MergedNode>,
     pub selection: Selection,
     pub skipped: Skipped,
+    /// The reserve policy over the kept servers; absent when the feed has none that holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<ReserveGroup>,
 }
 
 /// Apple stored a bare outbound without a format, or as "xrayOutbound"; it is an Xray profile.
@@ -673,12 +695,107 @@ pub fn merge(mut request: MergeRequest) -> Result<MergeReply, SubscriptionError>
         });
     }
 
-    let selection = select_after_merge(&request, &formats, &nodes);
+    let reserve = request.reserve.as_ref().and_then(|group| {
+        // Positions among the kept servers: a refused one has none.
+        let mut kept = vec![None; request.imported.len()];
+        let mut next = 0;
+        for (index, node) in request.imported.iter().enumerate() {
+            if !node.refused {
+                kept[index] = Some(next);
+                next += 1;
+            }
+        }
+        reserve_group(group, &kept, &formats, &nodes, &accepted)
+    });
+    let mut selection = select_after_merge(&request, &formats, &nodes);
+    if let Some(anchor) = reserve
+        .as_ref()
+        .and_then(|group| group.primary.first().copied())
+    {
+        follow_anchor(&request, &nodes, anchor, &mut selection);
+    }
     Ok(MergeReply {
         nodes,
         selection,
         skipped,
+        reserve,
     })
+}
+
+/// The group over kept positions: 1 to 3 primaries and 1 to 2 reserves, each once, every one a
+/// kept, shown Xray profile that compiles and can join a failover group; else none, and the
+/// subscription has no reserve policy while its servers stay.
+fn reserve_group(
+    group: &ReserveGroup,
+    kept: &[Option<usize>],
+    formats: &[&str],
+    nodes: &[MergedNode],
+    accepted: &[&ImportedNode],
+) -> Option<ReserveGroup> {
+    if !(1..=3).contains(&group.primary.len()) || !(1..=2).contains(&group.reserve.len()) {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut map = |indexes: &[usize]| -> Option<Vec<usize>> {
+        indexes
+            .iter()
+            .map(|&index| {
+                let position = (*kept.get(index)?)?;
+                let config = nodes[position]
+                    .config
+                    .as_ref()
+                    .unwrap_or(&accepted[position].config);
+                (seen.insert(index)
+                    && formats[position] == "xrayProfile"
+                    && !nodes[position].hidden
+                    && crate::rule_sets::can_stand_in(config))
+                .then_some(position)
+            })
+            .collect()
+    };
+    Some(ReserveGroup {
+        primary: map(&group.primary)?,
+        reserve: map(&group.reserve)?,
+    })
+}
+
+/// An explicit import into an empty selection starts on the automatic entry, even when
+/// the first listed server is metered. A selection on the last policy's automatic entry
+/// follows the entry this feed names, unless the user's own recovery list decides. A removed
+/// entry hands over to the new one first; one that stays a server is no longer selected, so that
+/// it does not become a manual, maybe metered, connection.
+fn follow_anchor(
+    request: &MergeRequest,
+    nodes: &[MergedNode],
+    anchor: usize,
+    selection: &mut Selection,
+) {
+    if request.automation.enabled {
+        return;
+    }
+    let first = Candidate::Here { position: anchor };
+    if selection.action == "select" {
+        selection.candidates = vec![first];
+        return;
+    }
+    let (Some(selected), Some(previous)) = (
+        request.selected.as_deref(),
+        request.previous_anchor.as_deref(),
+    ) else {
+        return;
+    };
+    if selected != previous || nodes[anchor].previous_id.as_deref() == Some(selected) {
+        return;
+    }
+    if selection.action == "replace" {
+        selection.candidates.retain(|candidate| candidate != &first);
+        selection.candidates.insert(0, first);
+    } else if selection.action == "keep" {
+        *selection = Selection {
+            action: "anchor",
+            candidates: vec![first],
+        };
+    }
 }
 
 /// An unpaired fetched server for [`pair_by_stable_identity`].
@@ -826,4 +943,2318 @@ fn select_after_merge(request: &MergeRequest, formats: &[&str], nodes: &[MergedN
         action: "replace",
         candidates,
     }
+}
+
+const MAX_FALLBACK_HOSTS: usize = 8;
+const MAX_FALLBACK_HOST_LEN: usize = 253;
+
+/// Allowed option keys in a subscription fetch-options object.
+/// `"fallbackHosts"` is accepted inside `options` only when no separate `fallbackHosts` field is sent.
+const FETCH_OPTION_KEYS: [&str; 7] = [
+    "fallbackHosts",
+    "userAgent",
+    "connectAddress",
+    "httpHost",
+    "fragmentLength",
+    "fragmentInterval",
+    "refreshHours",
+];
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FetchOptionsRequest {
+    pub options: Value,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    pub fallback_hosts: Option<Value>,
+    #[serde(default)]
+    pub require_fallback_hosts: bool,
+    #[serde(default)]
+    pub deduplicate_fallback_hosts: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchOptionsReply {
+    pub schema_version: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<&'static str>,
+    pub fallback_hosts: Vec<String>,
+    pub fetch_options: BTreeMap<String, String>,
+    pub transport_validation: BTreeMap<String, Value>,
+}
+
+impl FetchOptionsReply {
+    fn invalid(issue: &'static str) -> Self {
+        Self {
+            schema_version: 1,
+            ok: false,
+            issue: Some(issue),
+            fallback_hosts: Vec::new(),
+            fetch_options: BTreeMap::new(),
+            transport_validation: BTreeMap::new(),
+        }
+    }
+}
+
+/// Whole ASCII hours in 1..=168 with no leading zero or whitespace.
+pub fn valid_refresh_hours(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 3 || bytes[0] == b'0' {
+        return false;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    matches!(value.parse::<u16>(), Ok(1..=168))
+}
+
+/// Host-only fallback mirror: non-empty ASCII <= 253 bytes, valid host/IPv4/bracketed IPv6,
+/// with no userinfo, port (including default :443), path, query, fragment, or whitespace.
+pub fn valid_fallback_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > MAX_FALLBACK_HOST_LEN {
+        return false;
+    }
+    if !host.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':' | b'[' | b']')
+    }) {
+        return false;
+    }
+    // Reject colons/brackets outside a single bracketed IPv6 literal so default port :443
+    // and bare trailing colons are not stripped by URL normalization.
+    let bracketed = host.starts_with('[') && host.ends_with(']');
+    if !bracketed && host.bytes().any(|byte| matches!(byte, b':' | b'[' | b']')) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(&format!("https://{host}")) else {
+        return false;
+    };
+    url.host_str().is_some_and(|parsed| !parsed.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// Validates subscription fetch options field set, value types, `refreshHours`, and `fallbackHosts`.
+/// Transport-level option checks (`connectAddress`, `httpHost`, `fragmentLength`, `fragmentInterval`,
+/// `userAgent`, and HTTPS URL requirements) remain in Go (`validateSubscriptionFetchOptions`).
+pub fn subscription_fetch_options(
+    request: FetchOptionsRequest,
+) -> Result<FetchOptionsReply, SubscriptionError> {
+    let Some(options) = request.options.as_object() else {
+        return Err(SubscriptionError::Invalid("options"));
+    };
+    let separate_hosts = request.fallback_hosts.is_some();
+    for key in options.keys() {
+        let allowed = FETCH_OPTION_KEYS.contains(&key.as_str())
+            && !(separate_hosts && key == "fallbackHosts");
+        if !allowed {
+            return Ok(FetchOptionsReply::invalid("unknownField"));
+        }
+    }
+    let mut fetch_options = BTreeMap::new();
+    for (key, value) in options {
+        if key == "fallbackHosts" {
+            continue;
+        }
+        let Some(text) = value.as_str() else {
+            return Ok(FetchOptionsReply::invalid("invalidFieldType"));
+        };
+        fetch_options.insert(key.clone(), text.to_owned());
+    }
+    if let Some(hours) = fetch_options.get("refreshHours")
+        && !valid_refresh_hours(hours)
+    {
+        return Ok(FetchOptionsReply::invalid("invalidRefreshHours"));
+    }
+    let raw_hosts = request
+        .fallback_hosts
+        .as_ref()
+        .or_else(|| options.get("fallbackHosts"));
+    let mut fallback_hosts = match raw_hosts {
+        None | Some(Value::Null) => {
+            if request.require_fallback_hosts {
+                return Ok(FetchOptionsReply::invalid("missingFallbackHosts"));
+            }
+            Vec::new()
+        }
+        Some(Value::Array(items)) => {
+            let mut hosts = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(host) = item.as_str() else {
+                    return Ok(FetchOptionsReply::invalid("invalidFieldType"));
+                };
+                hosts.push(host.to_owned());
+            }
+            // Enforce the 8-host cap before deduplication to match Desktop's pre-dedup limit.
+            if hosts.len() > MAX_FALLBACK_HOSTS {
+                return Ok(FetchOptionsReply::invalid("tooManyFallbackHosts"));
+            }
+            if hosts.iter().any(|host| !valid_fallback_host(host)) {
+                return Ok(FetchOptionsReply::invalid("invalidFallbackHost"));
+            }
+            hosts
+        }
+        Some(_) => return Ok(FetchOptionsReply::invalid("invalidFieldType")),
+    };
+    if request.deduplicate_fallback_hosts {
+        let mut seen = HashSet::with_capacity(fallback_hosts.len());
+        fallback_hosts.retain(|host| seen.insert(host.clone()));
+    }
+    let mut transport_validation = BTreeMap::new();
+    for (key, value) in &fetch_options {
+        if key != "refreshHours" {
+            transport_validation.insert(key.clone(), Value::String(value.clone()));
+        }
+    }
+    transport_validation.insert(
+        "fallbackHosts".to_owned(),
+        Value::Array(fallback_hosts.iter().cloned().map(Value::String).collect()),
+    );
+    Ok(FetchOptionsReply {
+        schema_version: 1,
+        ok: true,
+        issue: None,
+        fallback_hosts,
+        fetch_options,
+        transport_validation,
+    })
+}
+
+fn default_managed_interval() -> f64 {
+    DEFAULT_MANAGED_INTERVAL
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RetryMode {
+    #[default]
+    Cap,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AppleStepAction {
+    Succeeded,
+    Failed,
+    Due,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AppleFailureKind {
+    Approval,
+    Other,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AppleScheduleState {
+    pub next_refresh_at: f64,
+    pub retry_index: u32,
+    #[serde(default)]
+    pub retry_at: Option<f64>,
+    #[serde(default)]
+    pub error_category: Option<String>,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ManagedScheduleRequest {
+    #[serde(rename_all = "camelCase")]
+    RetryDelay {
+        failures: u32,
+        #[serde(default)]
+        mode: RetryMode,
+    },
+    #[serde(rename_all = "camelCase")]
+    ClockCheck {
+        #[serde(default)]
+        at: Option<f64>,
+        now: f64,
+        longest: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Interval {
+        #[serde(default)]
+        seconds: Option<f64>,
+        default_seconds: f64,
+    },
+    #[serde(rename_all = "camelCase")]
+    ApprovalWait {
+        now: f64,
+        #[serde(default = "default_managed_interval")]
+        interval: f64,
+        #[serde(default)]
+        existing_at: Option<f64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ManagedOutcome {
+        now: f64,
+        #[serde(default = "default_managed_interval")]
+        interval: f64,
+        failed: bool,
+        previous_failures: u32,
+        #[serde(default)]
+        existing_next_at: Option<f64>,
+        has_approval_required: bool,
+        preserve_existing_approval: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    AppleStep {
+        action: AppleStepAction,
+        state: AppleScheduleState,
+        now: f64,
+        interval: f64,
+        #[serde(default)]
+        jitter: Option<f64>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        failure_kind: Option<AppleFailureKind>,
+    },
+}
+
+fn retry_step(failures: u32, mode: RetryMode) -> (Option<f64>, u32) {
+    match mode {
+        RetryMode::Cap => {
+            let index = (failures.saturating_sub(1) as usize).min(RETRY_DELAYS.len() - 1);
+            (Some(RETRY_DELAYS[index]), failures)
+        }
+        RetryMode::Reset => {
+            let attempt = failures.max(1) as usize;
+            if attempt <= RETRY_DELAYS.len() {
+                (Some(RETRY_DELAYS[attempt - 1]), attempt as u32)
+            } else {
+                (None, 0)
+            }
+        }
+    }
+}
+
+fn clock_check(at: Option<f64>, now: f64, longest: f64) -> (bool, Option<f64>) {
+    let Some(at) = at.filter(|at| at.is_finite()) else {
+        return (false, None);
+    };
+    if at > now + longest + CLOCK_DRIFT_GRACE {
+        (true, Some(now))
+    } else {
+        (at <= now, Some(at))
+    }
+}
+
+fn approval_wait_at(now: f64, interval: f64, existing_at: Option<f64>) -> f64 {
+    let base = now + APPROVAL_WAIT.min(interval);
+    match existing_at {
+        Some(at) if at.is_finite() && at > base => at,
+        _ => base,
+    }
+}
+
+fn require_finite(value: f64, field: &'static str) -> Result<f64, SubscriptionError> {
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(SubscriptionError::Invalid(field))
+}
+
+fn require_span(value: f64, bound: f64, field: &'static str) -> Result<f64, SubscriptionError> {
+    (value.is_finite() && value >= 0.0 && bound.is_finite())
+        .then_some(value)
+        .ok_or(SubscriptionError::Invalid(field))
+}
+
+/// Pure scheduling transitions for managed routing lists and geodata (kept separate from
+/// [`schedule`] / `"subscriptionSchedule"`).
+pub fn managed_refresh_schedule(
+    request: ManagedScheduleRequest,
+) -> Result<Value, SubscriptionError> {
+    match request {
+        ManagedScheduleRequest::RetryDelay { failures, mode } => {
+            let (delay, next) = retry_step(failures, mode);
+            Ok(match mode {
+                RetryMode::Cap => json!({"schemaVersion": 1, "delay": delay, "nextFailures": next}),
+                RetryMode::Reset => json!({"schemaVersion": 1, "delay": delay,
+                    "nextFailures": next, "nextRetryIndex": next}),
+            })
+        }
+        ManagedScheduleRequest::ClockCheck { at, now, longest } => {
+            require_finite(now, "now")?;
+            require_span(longest, now + longest + CLOCK_DRIFT_GRACE, "longest")?;
+            let (due, effective_at) = clock_check(at, now, longest);
+            Ok(json!({"schemaVersion": 1, "due": due, "effectiveAt": effective_at}))
+        }
+        ManagedScheduleRequest::Interval {
+            seconds,
+            default_seconds,
+        } => {
+            require_finite(default_seconds, "defaultSeconds")?;
+            let resolved = seconds
+                .filter(|v| v.is_finite())
+                .map_or(default_seconds, clamp_delay);
+            Ok(json!({"schemaVersion": 1, "seconds": resolved}))
+        }
+        ManagedScheduleRequest::ApprovalWait {
+            now,
+            interval,
+            existing_at,
+        } => {
+            require_finite(now, "now")?;
+            require_span(interval, now + APPROVAL_WAIT.min(interval), "interval")?;
+            let retry_at = approval_wait_at(now, interval, existing_at);
+            Ok(json!({"schemaVersion": 1, "retryAt": retry_at}))
+        }
+        ManagedScheduleRequest::ManagedOutcome {
+            now,
+            interval,
+            failed,
+            previous_failures,
+            existing_next_at,
+            has_approval_required,
+            preserve_existing_approval,
+        } => {
+            require_finite(now, "now")?;
+            require_span(interval, now + interval, "interval")?;
+            let failures = if failed {
+                previous_failures.saturating_add(1)
+            } else {
+                0
+            };
+            let delay = if failed {
+                retry_step(failures, RetryMode::Cap).0.unwrap()
+            } else {
+                interval
+            };
+            let computed = require_finite(now + delay, "now")?;
+            let keep = has_approval_required
+                && existing_next_at.is_some_and(|prev| {
+                    prev.is_finite()
+                        && prev <= now + interval
+                        && (preserve_existing_approval || prev > computed)
+                });
+            let next_refresh_at = if keep {
+                existing_next_at.unwrap()
+            } else {
+                computed
+            };
+            Ok(json!({"schemaVersion": 1, "failures": failures, "nextRefreshAt": next_refresh_at}))
+        }
+        ManagedScheduleRequest::AppleStep {
+            action,
+            mut state,
+            now,
+            interval,
+            jitter,
+            category,
+            failure_kind,
+        } => {
+            require_finite(now, "now")?;
+            let longest = interval * (1.0 + APPLE_JITTER_SHARE);
+            require_span(interval, now + longest + CLOCK_DRIFT_GRACE, "interval")?;
+            require_finite(state.next_refresh_at, "nextRefreshAt")?;
+            if let Some(at) = state.retry_at {
+                require_finite(at, "retryAt")?;
+            }
+            match action {
+                AppleStepAction::Due => {
+                    let target = state.retry_at.unwrap_or(state.next_refresh_at);
+                    let (_, due_at) = clock_check(Some(target), now, longest);
+                    Ok(json!({"schemaVersion": 1, "dueAt": due_at}))
+                }
+                AppleStepAction::Succeeded => {
+                    let bounded = jitter
+                        .filter(|v| v.is_finite())
+                        .map_or(0.0, |v| v.clamp(-1.0, 1.0));
+                    state.next_refresh_at = now + interval * (1.0 + APPLE_JITTER_SHARE * bounded);
+                    state.retry_index = 0;
+                    state.retry_at = None;
+                    state.error_category = None;
+                    state.paused = false;
+                    Ok(json!({"schemaVersion": 1, "state": state}))
+                }
+                AppleStepAction::Failed => {
+                    let category = category.ok_or(SubscriptionError::Invalid("category"))?;
+                    let kind = failure_kind.ok_or(SubscriptionError::Invalid("failureKind"))?;
+                    if clock_check(Some(state.next_refresh_at), now, longest)
+                        .1
+                        .unwrap_or(now)
+                        <= now
+                    {
+                        state.next_refresh_at = now + interval;
+                    }
+                    state.error_category = Some(category);
+                    state.paused = false;
+                    match kind {
+                        AppleFailureKind::Approval => {
+                            state.retry_at = Some(approval_wait_at(now, interval, None));
+                            state.retry_index = 0;
+                        }
+                        AppleFailureKind::Other => {
+                            let (delay, next) =
+                                retry_step(state.retry_index.saturating_add(1), RetryMode::Reset);
+                            state.retry_at = delay.map(|s| now + s);
+                            state.retry_index = next;
+                        }
+                    }
+                    Ok(json!({"schemaVersion": 1, "state": state}))
+                }
+            }
+        }
+    }
+}
+
+/// Xray outbound protocols for which `Vendor/libXray/share/generate_share.go` writes a share link.
+pub(crate) const LINKABLE_PROTOCOLS: [&str; 9] = [
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "socks",
+    "http",
+    "hysteria",
+    "tuic",
+    "shadowquic",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub is_local: bool,
+    #[serde(default)]
+    pub metadata_hide_url: Option<bool>,
+    #[serde(default)]
+    pub has_hidden_node: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeSummary {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub format: String,
+    #[serde(default)]
+    pub hide_url: bool,
+    #[serde(default)]
+    pub outbound_count: Option<u32>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareSubscriptionRequest {
+    source: SourceSummary,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareNodeRequest {
+    source: SourceSummary,
+    node: NodeSummary,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NodeConfigRequest {
+    source: SourceSummary,
+    node: NodeSummary,
+    #[serde(default)]
+    format_first: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareLinksRequest {
+    source: SourceSummary,
+    nodes: Vec<NodeSummary>,
+    #[serde(default)]
+    check_linkable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkableNodesRequest {
+    nodes: Vec<NodeSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupEligibilityRequest {
+    sources: Vec<SourceSummary>,
+    #[serde(default)]
+    route_provider_ids: Vec<Option<String>>,
+}
+
+fn has_linkable_protocol(node: &NodeSummary) -> bool {
+    node.protocol
+        .as_deref()
+        .is_some_and(|protocol| LINKABLE_PROTOCOLS.contains(&protocol))
+}
+
+fn is_linkable(node: &NodeSummary) -> bool {
+    !node.hide_url
+        && (node.format == "telegram"
+            || (node.outbound_count == Some(1) && has_linkable_protocol(node)))
+}
+
+fn validate_object_fields(map: &serde_json::Map<String, Value>) -> Result<(), SubscriptionError> {
+    for key in ["source", "node"] {
+        if let Some(value) = map.get(key)
+            && !value.is_object()
+        {
+            return Err(SubscriptionError::Invalid("object expected"));
+        }
+    }
+    for key in ["sources", "nodes"] {
+        if let Some(value) = map.get(key) {
+            let Some(items) = value.as_array() else {
+                return Err(SubscriptionError::Invalid("array expected"));
+            };
+            if items.iter().any(|item| !item.is_object()) {
+                return Err(SubscriptionError::Invalid("object expected"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates sharing, configuration-view, local share-link and backup eligibility once for every
+/// app, taking only non-secret summaries and rejecting positional JSON arrays or object-shaped
+/// action values.
+pub fn sharing_eligibility(payload: Value) -> Result<Value, SubscriptionError> {
+    let Value::Object(mut map) = payload else {
+        return Err(SubscriptionError::Invalid("payload"));
+    };
+    let Some(Value::String(action)) = map.remove("action") else {
+        return Err(SubscriptionError::Invalid("action"));
+    };
+    validate_object_fields(&map)?;
+    let rest = Value::Object(map);
+    match action.as_str() {
+        "shareSubscription" => {
+            let request: ShareSubscriptionRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("shareSubscription"))?;
+            let reason = if request.source.metadata_hide_url == Some(true) {
+                Some("sharing_disabled")
+            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
+                Some("sharing_refresh_required")
+            } else if request.source.is_local {
+                Some("invalid_profile")
+            } else {
+                None
+            };
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": reason.is_none(),
+                "reason": reason,
+            }))
+        }
+        "shareNode" => {
+            let request: ShareNodeRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("shareNode"))?;
+            let reason = if request.source.metadata_hide_url == Some(true) {
+                Some("sharing_disabled")
+            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
+                Some("sharing_refresh_required")
+            } else if request.node.hide_url {
+                Some("sharing_disabled")
+            } else {
+                None
+            };
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": reason.is_none(),
+                "reason": reason,
+            }))
+        }
+        "nodeConfig" => {
+            let request: NodeConfigRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("nodeConfig"))?;
+            let reason = if request.format_first && request.node.format != "xrayProfile" {
+                Some("unsupported_profile")
+            } else if request.source.metadata_hide_url == Some(true) || request.node.hide_url {
+                Some("sharing_disabled")
+            } else if !request.source.is_local && request.source.metadata_hide_url.is_none() {
+                Some("sharing_refresh_required")
+            } else if !request.format_first && request.node.format != "xrayProfile" {
+                Some("unsupported_profile")
+            } else {
+                None
+            };
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": reason.is_none(),
+                "reason": reason,
+            }))
+        }
+        "shareLinks" => {
+            let request: ShareLinksRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("shareLinks"))?;
+            if !request.source.is_local {
+                return Ok(json!({
+                    "schemaVersion": 1,
+                    "allowed": false,
+                    "reason": "invalid_profile",
+                    "nodeId": null,
+                    "nodeName": null,
+                    "linkableIds": [],
+                }));
+            }
+            if request.source.metadata_hide_url == Some(true) {
+                return Ok(json!({
+                    "schemaVersion": 1,
+                    "allowed": false,
+                    "reason": "sharing_disabled",
+                    "nodeId": null,
+                    "nodeName": null,
+                    "linkableIds": [],
+                }));
+            }
+            let linkable_ids: Vec<&str> = request
+                .nodes
+                .iter()
+                .filter(|node| is_linkable(node))
+                .map(|node| node.id.as_str())
+                .collect();
+            if request.nodes.is_empty() {
+                return Ok(json!({
+                    "schemaVersion": 1,
+                    "allowed": false,
+                    "reason": "invalid_profile",
+                    "nodeId": null,
+                    "nodeName": null,
+                    "linkableIds": [],
+                }));
+            }
+            for node in &request.nodes {
+                if node.hide_url {
+                    return Ok(json!({
+                        "schemaVersion": 1,
+                        "allowed": false,
+                        "reason": "sharing_disabled",
+                        "nodeId": node.id,
+                        "nodeName": node.name,
+                        "linkableIds": linkable_ids,
+                    }));
+                }
+                if node.format != "telegram"
+                    && (node.outbound_count != Some(1)
+                        || (request.check_linkable && !has_linkable_protocol(node)))
+                {
+                    return Ok(json!({
+                        "schemaVersion": 1,
+                        "allowed": false,
+                        "reason": "no_share_link",
+                        "nodeId": node.id,
+                        "nodeName": node.name,
+                        "linkableIds": linkable_ids,
+                    }));
+                }
+            }
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": true,
+                "reason": null,
+                "nodeId": null,
+                "nodeName": null,
+                "linkableIds": linkable_ids,
+            }))
+        }
+        "linkableNodes" => {
+            let request: LinkableNodesRequest = serde_json::from_value(rest)
+                .map_err(|_| SubscriptionError::Invalid("linkableNodes"))?;
+            let linkable_ids: Vec<&str> = request
+                .nodes
+                .iter()
+                .filter(|node| is_linkable(node))
+                .map(|node| node.id.as_str())
+                .collect();
+            Ok(json!({
+                "schemaVersion": 1,
+                "linkableIds": linkable_ids,
+            }))
+        }
+        "backup" => {
+            let request: BackupEligibilityRequest =
+                serde_json::from_value(rest).map_err(|_| SubscriptionError::Invalid("backup"))?;
+            let mut included_ids: Vec<&str> = Vec::new();
+            let mut excluded_ids: HashSet<&str> = HashSet::new();
+            let mut excluded: Vec<(&str, &str, &'static str)> = Vec::new();
+            for source in &request.sources {
+                let reason = if source.metadata_hide_url == Some(true) || source.has_hidden_node {
+                    Some("sharing_disabled")
+                } else if !source.is_local && source.metadata_hide_url.is_none() {
+                    Some("sharing_refresh_required")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    excluded_ids.insert(source.id.as_str());
+                    excluded.push((source.id.as_str(), source.name.as_str(), reason));
+                } else {
+                    included_ids.push(source.id.as_str());
+                }
+            }
+            let kept_routes = request
+                .route_provider_ids
+                .iter()
+                .filter(|provider_id| {
+                    !provider_id
+                        .as_deref()
+                        .is_some_and(|id| !id.is_empty() && excluded_ids.contains(id))
+                })
+                .count();
+            let empty_refusal =
+                if !excluded.is_empty() && included_ids.is_empty() && kept_routes == 0 {
+                    Some(excluded[0].2)
+                } else {
+                    None
+                };
+            let excluded_json: Vec<Value> = excluded
+                .into_iter()
+                .map(|(id, name, reason)| json!({"id": id, "name": name, "reason": reason}))
+                .collect();
+            Ok(json!({
+                "schemaVersion": 1,
+                "allowed": empty_refusal.is_none(),
+                "reason": empty_refusal,
+                "includedIds": included_ids,
+                "excluded": excluded_json,
+            }))
+        }
+        _ => Err(SubscriptionError::Invalid("action")),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Non-secret eligibility facts for consuming a one-time approval challenge.
+/// Callers keep token generation, secret lookup/equality and atomic state mutation local.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalEligibilityRequest {
+    pub has_entry: bool,
+    #[serde(default = "default_true")]
+    pub token_matches: bool,
+    pub subject_matches: bool,
+    #[serde(default = "default_true")]
+    pub format_matches: bool,
+    #[serde(default = "default_true")]
+    pub revision_matches: bool,
+    pub now: f64,
+    #[serde(default)]
+    pub expires_at: Option<f64>,
+    #[serde(default)]
+    pub strict_expiry: bool,
+    #[serde(default)]
+    pub clear_on_mismatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalEligibilityReply {
+    pub allowed: bool,
+    pub consume: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// Decides whether an approval challenge may be consumed and whether its entry must be removed,
+/// using only non-secret match flags and timestamps.
+pub fn approval_eligibility(
+    request: ApprovalEligibilityRequest,
+) -> Result<ApprovalEligibilityReply, SubscriptionError> {
+    let reply = |allowed, consume, reason| ApprovalEligibilityReply {
+        allowed,
+        consume,
+        reason,
+    };
+    if !request.now.is_finite() {
+        return Err(SubscriptionError::Invalid("now"));
+    }
+    if request
+        .expires_at
+        .is_some_and(|expires_at| !expires_at.is_finite())
+    {
+        return Err(SubscriptionError::Invalid("expiresAt"));
+    }
+    if !request.has_entry {
+        return Ok(reply(false, false, Some("missing")));
+    }
+    let Some(expires_at) = request.expires_at else {
+        return Err(SubscriptionError::Invalid("expiresAt"));
+    };
+    for (matches, reason) in [
+        (request.token_matches, "tokenMismatch"),
+        (request.subject_matches, "subjectMismatch"),
+        (request.format_matches, "formatMismatch"),
+        (request.revision_matches, "revisionChanged"),
+    ] {
+        if !matches {
+            return Ok(reply(false, request.clear_on_mismatch, Some(reason)));
+        }
+    }
+    let expired = if request.strict_expiry {
+        request.now >= expires_at
+    } else {
+        request.now > expires_at
+    };
+    if expired {
+        return Ok(reply(false, true, Some("expired")));
+    }
+    Ok(reply(true, true, None))
+}
+
+const CATALOG_MUTATION_SCHEMA_VERSION: u32 = 1;
+const FORMAT_LINK_KEYS: [&str; 3] = ["raw", "json", "clash"];
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum RefreshOutcome {
+    Feed,
+    ApprovalRequired,
+    Cancelled,
+    StaleRevision,
+    AllRefused,
+    EmptyFeed,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum SelectionAction {
+    Keep,
+    Replace,
+    Select,
+    Anchor,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshPreviousNode {
+    id: String,
+    format: String,
+    hidden: bool,
+    favorite: bool,
+    group_overrides: Option<BTreeMap<String, String>>,
+    ip_preference: Option<String>,
+    manual_name: Option<String>,
+    provider_name: Option<String>,
+    last_success_at: Option<f64>,
+    last_success_revision: Option<String>,
+    last_success_session: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshMergedNode {
+    position: usize,
+    previous_id: Option<String>,
+    hidden: bool,
+    unchanged: bool,
+    format: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RefreshMergeCandidate {
+    Elsewhere {
+        #[serde(rename = "id")]
+        id: String,
+    },
+    Here {
+        #[serde(rename = "position")]
+        position: usize,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshMergeSelection {
+    action: SelectionAction,
+    candidates: Vec<RefreshMergeCandidate>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshRecovery {
+    enabled: bool,
+    node_ids: Vec<String>,
+    eligible_elsewhere: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrictSkipped {
+    count: u64,
+    kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshFeedInput {
+    imported_count: usize,
+    notices: Vec<String>,
+    previous_nodes: Vec<RefreshPreviousNode>,
+    merged_nodes: Vec<RefreshMergedNode>,
+    new_node_ids: Vec<String>,
+    merge_selection: RefreshMergeSelection,
+    selection_at_merge: Option<String>,
+    current_selected: Option<String>,
+    explicit_import: bool,
+    recovery: RefreshRecovery,
+    skipped: StrictSkipped,
+    #[serde(rename = "providerHideURL")]
+    provider_hide_url: bool,
+    #[serde(rename = "previousHideURL")]
+    previous_hide_url: bool,
+    previous_format_links: BTreeMap<String, String>,
+    feed_format_links: BTreeMap<String, String>,
+    migrated_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshPlanRequest {
+    outcome: RefreshOutcome,
+    expected_revision: u64,
+    current_revision: u64,
+    feed: Option<RefreshFeedInput>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct RefreshNodePlan {
+    position: usize,
+    id: String,
+    previous_id: Option<String>,
+    feed_index: usize,
+    hidden: bool,
+    keep_revision: bool,
+    favorite: bool,
+    group_overrides: Option<BTreeMap<String, String>>,
+    ip_preference: Option<String>,
+    manual_name: Option<String>,
+    provider_name: String,
+    last_success_at: Option<f64>,
+    last_success_revision: Option<String>,
+    last_success_session: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteSubscription {
+    id: String,
+    is_local: bool,
+    node_ids: Vec<String>,
+    hidden_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MutationAutomation {
+    enabled: bool,
+    node_ids: Vec<String>,
+    russian_entry_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteNodesRequest {
+    selected_node_id: Option<String>,
+    subscriptions: Vec<DeleteSubscription>,
+    target_ids: Vec<String>,
+    per_app_targets: BTreeMap<String, String>,
+    automation: MutationAutomation,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct DeleteSubscriptionPlan {
+    id: String,
+    hide_ids: Vec<String>,
+    remove_ids: Vec<String>,
+    node_ids: Vec<String>,
+    hidden_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShowSubscription {
+    id: String,
+    node_ids: Vec<String>,
+    hidden_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShowNodeRequest {
+    subscriptions: Vec<ShowSubscription>,
+    node_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcileSubscription {
+    id: String,
+    node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcileCatalogRequest {
+    selected_node_id: Option<String>,
+    subscriptions: Vec<ReconcileSubscription>,
+    removed_source_id: Option<String>,
+    assignments: BTreeMap<String, String>,
+    per_app_targets: BTreeMap<String, String>,
+    automation: MutationAutomation,
+}
+
+fn require_object<'a>(
+    value: &'a Value,
+    label: &'static str,
+) -> Result<&'a serde_json::Map<String, Value>, SubscriptionError> {
+    value.as_object().ok_or(SubscriptionError::Invalid(label))
+}
+
+fn require_object_field<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<&'a serde_json::Map<String, Value>, SubscriptionError> {
+    map.get(key)
+        .and_then(Value::as_object)
+        .ok_or(SubscriptionError::Invalid(label))
+}
+
+fn require_optional_object_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<(), SubscriptionError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(SubscriptionError::Invalid(label)),
+    }
+}
+
+fn require_array_of_objects<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<&'a [Value], SubscriptionError> {
+    let items = map
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or(SubscriptionError::Invalid(label))?;
+    if items.iter().any(|item| !item.is_object()) {
+        return Err(SubscriptionError::Invalid(label));
+    }
+    Ok(items.as_slice())
+}
+
+fn require_string_field<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<&'a str, SubscriptionError> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .ok_or(SubscriptionError::Invalid(label))
+}
+
+fn validate_refresh_feed_shape(
+    feed: &serde_json::Map<String, Value>,
+) -> Result<(), SubscriptionError> {
+    for node in require_array_of_objects(feed, "previousNodes", "previousNodes")? {
+        let obj = require_object(node, "previousNodes")?;
+        require_optional_object_field(obj, "groupOverrides", "groupOverrides")?;
+    }
+    let _ = require_array_of_objects(feed, "mergedNodes", "mergedNodes")?;
+    let merge_selection = require_object_field(feed, "mergeSelection", "mergeSelection")?;
+    let _ = require_string_field(merge_selection, "action", "mergeSelection.action")?;
+    for candidate in require_array_of_objects(merge_selection, "candidates", "candidates")? {
+        let obj = require_object(candidate, "candidates")?;
+        let valid_id = obj.len() == 1
+            && obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty());
+        let valid_pos = obj.len() == 1 && obj.get("position").and_then(Value::as_u64).is_some();
+        if !valid_id && !valid_pos {
+            return Err(SubscriptionError::Invalid("candidates"));
+        }
+    }
+    let _ = require_object_field(feed, "recovery", "recovery")?;
+    let _ = require_object_field(feed, "skipped", "skipped")?;
+    let _ = require_object_field(feed, "previousFormatLinks", "previousFormatLinks")?;
+    let _ = require_object_field(feed, "feedFormatLinks", "feedFormatLinks")?;
+    Ok(())
+}
+
+/// Pure catalog mutation planner around `subscriptionMerge`: refresh planning & outcome guards,
+/// all-or-none hide/delete, unhide, and catalog reconciliation.
+pub fn catalog_mutation(payload: Value) -> Result<Value, SubscriptionError> {
+    let mut map = match payload {
+        Value::Object(map) => map,
+        _ => return Err(SubscriptionError::Invalid("payload")),
+    };
+    let op = match map.remove("op") {
+        Some(Value::String(op)) => op,
+        _ => return Err(SubscriptionError::Invalid("op")),
+    };
+    match op.as_str() {
+        "refreshPlan" => {
+            let _ = require_string_field(&map, "outcome", "outcome")?;
+            if let Some(feed_val) = map.get("feed")
+                && !feed_val.is_null()
+            {
+                let feed_obj = require_object(feed_val, "feed")?;
+                validate_refresh_feed_shape(feed_obj)?;
+            }
+            let request: RefreshPlanRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("refreshPlan"))?;
+            refresh_plan(request)
+        }
+        "deleteNodes" => {
+            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
+            let _ = require_object_field(&map, "perAppTargets", "perAppTargets")?;
+            let _ = require_object_field(&map, "automation", "automation")?;
+            let request: DeleteNodesRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("deleteNodes"))?;
+            delete_nodes(request)
+        }
+        "showNode" => {
+            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
+            let request: ShowNodeRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("showNode"))?;
+            show_node(request)
+        }
+        "reconcileCatalog" => {
+            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
+            let _ = require_object_field(&map, "assignments", "assignments")?;
+            let _ = require_object_field(&map, "perAppTargets", "perAppTargets")?;
+            let _ = require_object_field(&map, "automation", "automation")?;
+            let request: ReconcileCatalogRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("reconcileCatalog"))?;
+            reconcile_catalog(request)
+        }
+        _ => Err(SubscriptionError::Invalid("op")),
+    }
+}
+
+fn format_links_filtered(links: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in FORMAT_LINK_KEYS {
+        if let Some(value) = links.get(key)
+            && !value.is_empty()
+        {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    out
+}
+
+fn summarized_skipped(skipped: &StrictSkipped) -> (Option<u64>, Option<String>) {
+    if skipped.count == 0 {
+        return (None, None);
+    }
+    let mut kinds = Vec::new();
+    for kind in &skipped.kinds {
+        if !kind.is_empty() && !kinds.contains(kind) && kinds.len() < MAX_SKIPPED_KINDS {
+            kinds.push(kind.clone());
+        }
+    }
+    (Some(skipped.count), Some(kinds.join(", ")))
+}
+
+fn refresh_plan(request: RefreshPlanRequest) -> Result<Value, SubscriptionError> {
+    if let Some(feed) = request.feed.as_ref() {
+        validate_refresh_feed_semantics(feed)?;
+    } else if request.outcome == RefreshOutcome::Feed {
+        return Err(SubscriptionError::Invalid("feed"));
+    }
+
+    if request.outcome == RefreshOutcome::Cancelled {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "action": "discardCancelled",
+            "apply": false,
+        }));
+    }
+    if request.outcome == RefreshOutcome::StaleRevision
+        || request.expected_revision != request.current_revision
+    {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "action": "discardStale",
+            "apply": false,
+        }));
+    }
+    match request.outcome {
+        RefreshOutcome::ApprovalRequired => {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "action": "awaitApproval",
+                "apply": false,
+            }));
+        }
+        RefreshOutcome::AllRefused => {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "action": "rejectAllRefused",
+                "apply": false,
+                "error": "unsupported_profile",
+            }));
+        }
+        RefreshOutcome::EmptyFeed => {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "action": "rejectEmpty",
+                "apply": false,
+                "error": "unsupported_profile",
+            }));
+        }
+        RefreshOutcome::Feed => {}
+        RefreshOutcome::Cancelled | RefreshOutcome::StaleRevision => unreachable!(),
+    }
+
+    let feed = request.feed.expect("validated above for Feed");
+    if feed.merged_nodes.is_empty() && feed.notices.is_empty() {
+        let action = if feed.imported_count > 0 {
+            "rejectAllRefused"
+        } else {
+            "rejectEmpty"
+        };
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "action": action,
+            "apply": false,
+            "error": "unsupported_profile",
+        }));
+    }
+
+    let previous_by_id: HashMap<&str, &RefreshPreviousNode> = feed
+        .previous_nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut ordered_merged = feed.merged_nodes.clone();
+    ordered_merged.sort_by_key(|node| node.position);
+
+    let mut next_new = feed.new_node_ids.iter();
+    let mut node_plans = Vec::with_capacity(ordered_merged.len());
+    let mut id_by_position = Vec::with_capacity(ordered_merged.len());
+    for merged in &ordered_merged {
+        let previous = merged
+            .previous_id
+            .as_deref()
+            .and_then(|id| previous_by_id.get(id).copied());
+        let id = match previous {
+            Some(prev) => prev.id.clone(),
+            None => next_new
+                .next()
+                .ok_or(SubscriptionError::Invalid("newNodeIds"))?
+                .clone(),
+        };
+        id_by_position.push(id.clone());
+        let keep_revision =
+            previous.is_some_and(|prev| merged.unchanged && prev.format == merged.format);
+        let provider_name = if !merged.name.is_empty() {
+            merged.name.clone()
+        } else {
+            previous
+                .and_then(|prev| prev.provider_name.clone())
+                .unwrap_or_default()
+        };
+        node_plans.push(RefreshNodePlan {
+            position: merged.position,
+            id,
+            previous_id: merged.previous_id.clone(),
+            feed_index: merged.position,
+            hidden: merged.hidden,
+            keep_revision,
+            favorite: previous.is_some_and(|prev| prev.favorite),
+            group_overrides: previous.and_then(|prev| prev.group_overrides.clone()),
+            ip_preference: previous.and_then(|prev| prev.ip_preference.clone()),
+            manual_name: previous.and_then(|prev| prev.manual_name.clone()),
+            provider_name,
+            last_success_at: previous.and_then(|prev| prev.last_success_at),
+            last_success_revision: previous.and_then(|prev| prev.last_success_revision.clone()),
+            last_success_session: previous.and_then(|prev| prev.last_success_session.clone()),
+        });
+    }
+
+    let (selected_action, selected_node_id, replacement_candidates) =
+        resolve_refresh_selection(&feed, &ordered_merged, &node_plans, &id_by_position)?;
+    let ended_selection = selected_action == SelectionAction::Replace && selected_node_id.is_none();
+
+    let hide_url = feed.provider_hide_url || feed.previous_hide_url;
+    let (skipped_servers, skipped_kinds) = summarized_skipped(&feed.skipped);
+    let format_links = if feed
+        .migrated_url
+        .as_deref()
+        .is_some_and(|url| !url.is_empty())
+    {
+        BTreeMap::new()
+    } else {
+        let from_feed = format_links_filtered(&feed.feed_format_links);
+        if from_feed.is_empty() {
+            format_links_filtered(&feed.previous_format_links)
+        } else {
+            from_feed
+        }
+    };
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "action": "apply",
+        "apply": true,
+        "nodePlans": node_plans,
+        "selectedAction": selected_action,
+        "selectedNodeId": selected_node_id,
+        "replacementCandidates": replacement_candidates,
+        "endedSelection": ended_selection,
+        "hideURL": hide_url,
+        "skippedServers": skipped_servers,
+        "skippedKinds": skipped_kinds,
+        "formatLinks": format_links,
+    }))
+}
+
+fn validate_refresh_feed_semantics(feed: &RefreshFeedInput) -> Result<(), SubscriptionError> {
+    if feed.previous_nodes.len() > MAX_NODES || feed.merged_nodes.len() > MAX_NODES {
+        return Err(SubscriptionError::Invalid("too many servers"));
+    }
+    let mut prev_ids = HashSet::with_capacity(feed.previous_nodes.len());
+    for node in &feed.previous_nodes {
+        if node.id.is_empty() || !prev_ids.insert(node.id.as_str()) {
+            return Err(SubscriptionError::Invalid("previousNodes"));
+        }
+        if !matches!(
+            node.format.as_str(),
+            "" | "xrayOutbound" | "xrayProfile" | "telegram"
+        ) {
+            return Err(SubscriptionError::Invalid("previousNodes.format"));
+        }
+        if node.last_success_at.is_some_and(|at| !at.is_finite()) {
+            return Err(SubscriptionError::Invalid("lastSuccessAt"));
+        }
+    }
+    let mut seen_positions = vec![false; feed.merged_nodes.len()];
+    let mut claimed_previous = HashSet::new();
+    let mut needed_new_ids = 0usize;
+    for node in &feed.merged_nodes {
+        if node.position >= feed.merged_nodes.len() || seen_positions[node.position] {
+            return Err(SubscriptionError::Invalid("mergedNodes.position"));
+        }
+        seen_positions[node.position] = true;
+        if !matches!(node.format.as_str(), "xrayProfile" | "telegram") {
+            return Err(SubscriptionError::Invalid("mergedNodes.format"));
+        }
+        match node.previous_id.as_deref() {
+            Some(prev_id) => {
+                if !prev_ids.contains(prev_id) || !claimed_previous.insert(prev_id) {
+                    return Err(SubscriptionError::Invalid("mergedNodes.previousId"));
+                }
+            }
+            None => needed_new_ids += 1,
+        }
+    }
+    if feed.new_node_ids.len() < needed_new_ids {
+        return Err(SubscriptionError::Invalid("newNodeIds"));
+    }
+    let mut seen_new_ids = HashSet::with_capacity(feed.new_node_ids.len());
+    for id in &feed.new_node_ids {
+        if id.is_empty()
+            || !seen_new_ids.insert(id.as_str())
+            || claimed_previous.contains(id.as_str())
+        {
+            return Err(SubscriptionError::Invalid("newNodeIds"));
+        }
+    }
+    for candidate in &feed.merge_selection.candidates {
+        match candidate {
+            RefreshMergeCandidate::Elsewhere { id } if id.is_empty() => {
+                return Err(SubscriptionError::Invalid("candidates"));
+            }
+            RefreshMergeCandidate::Here { position } if *position >= feed.merged_nodes.len() => {
+                return Err(SubscriptionError::Invalid("candidates"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn resolve_refresh_selection(
+    feed: &RefreshFeedInput,
+    ordered_merged: &[RefreshMergedNode],
+    node_plans: &[RefreshNodePlan],
+    id_by_position: &[String],
+) -> Result<(SelectionAction, Option<String>, Vec<String>), SubscriptionError> {
+    let previous_shown: HashSet<&str> = feed
+        .previous_nodes
+        .iter()
+        .filter(|node| !node.hidden)
+        .map(|node| node.id.as_str())
+        .collect();
+    let shown_here: HashSet<&str> = node_plans
+        .iter()
+        .filter(|plan| !plan.hidden)
+        .map(|plan| plan.id.as_str())
+        .collect();
+
+    let selection_changed = feed.selection_at_merge != feed.current_selected;
+    let removed_but_not_replacing = feed
+        .current_selected
+        .as_deref()
+        .is_some_and(|sel| previous_shown.contains(sel) && !shown_here.contains(sel))
+        && feed.merge_selection.action != SelectionAction::Replace;
+
+    if !selection_changed && !removed_but_not_replacing {
+        let mut mapped = Vec::new();
+        let mut seen = HashSet::new();
+        for candidate in &feed.merge_selection.candidates {
+            let id = match candidate {
+                RefreshMergeCandidate::Elsewhere { id } => id.clone(),
+                RefreshMergeCandidate::Here { position } => id_by_position
+                    .get(*position)
+                    .ok_or(SubscriptionError::Invalid("candidates"))?
+                    .clone(),
+            };
+            if seen.insert(id.clone()) {
+                mapped.push(id);
+            }
+        }
+        return Ok(match feed.merge_selection.action {
+            SelectionAction::Keep => (
+                SelectionAction::Keep,
+                feed.current_selected.clone(),
+                Vec::new(),
+            ),
+            SelectionAction::Select => (SelectionAction::Select, mapped.first().cloned(), mapped),
+            SelectionAction::Replace => (SelectionAction::Replace, mapped.first().cloned(), mapped),
+            SelectionAction::Anchor => (SelectionAction::Anchor, mapped.first().cloned(), mapped),
+        });
+    }
+
+    let usable_here: Vec<&str> = node_plans
+        .iter()
+        .zip(ordered_merged)
+        .filter(|(plan, merged)| !plan.hidden && merged.format == "xrayProfile")
+        .map(|(plan, _)| plan.id.as_str())
+        .collect();
+
+    let Some(current) = feed.current_selected.as_deref() else {
+        if feed.explicit_import
+            && let Some(&first) = usable_here.first()
+        {
+            return Ok((
+                SelectionAction::Select,
+                Some(first.to_owned()),
+                vec![first.to_owned()],
+            ));
+        }
+        return Ok((SelectionAction::Keep, None, Vec::new()));
+    };
+
+    if !previous_shown.contains(current) || shown_here.contains(current) {
+        return Ok((SelectionAction::Keep, Some(current.to_owned()), Vec::new()));
+    }
+
+    let here_set: HashSet<&str> = usable_here.iter().copied().collect();
+    let elsewhere_set: HashSet<&str> = feed
+        .recovery
+        .eligible_elsewhere
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    if feed.recovery.enabled {
+        for id in &feed.recovery.node_ids {
+            if (here_set.contains(id.as_str()) || elsewhere_set.contains(id.as_str()))
+                && seen.insert(id.as_str())
+            {
+                candidates.push(id.clone());
+            }
+        }
+    }
+    for &id in &usable_here {
+        if seen.insert(id) {
+            candidates.push(id.to_owned());
+        }
+    }
+    Ok((
+        SelectionAction::Replace,
+        candidates.first().cloned(),
+        candidates,
+    ))
+}
+
+fn reconcile_automation_for_known(
+    automation: &MutationAutomation,
+    known: &HashSet<&str>,
+) -> MutationAutomation {
+    let node_ids: Vec<String> = automation
+        .node_ids
+        .iter()
+        .filter(|id| known.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let kept_set: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+    let russian_entry_node_ids: Vec<String> = automation
+        .russian_entry_node_ids
+        .iter()
+        .filter(|id| kept_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    MutationAutomation {
+        enabled: automation.enabled && !node_ids.is_empty(),
+        node_ids,
+        russian_entry_node_ids,
+    }
+}
+
+fn delete_nodes(request: DeleteNodesRequest) -> Result<Value, SubscriptionError> {
+    let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
+    let mut shown_owner: HashMap<&str, usize> = HashMap::new();
+    for (idx, sub) in request.subscriptions.iter().enumerate() {
+        if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
+            return Err(SubscriptionError::Invalid("subscriptions"));
+        }
+        for node_id in &sub.node_ids {
+            if node_id.is_empty() || shown_owner.insert(node_id.as_str(), idx).is_some() {
+                return Err(SubscriptionError::Invalid("nodeIds"));
+            }
+        }
+        if sub.hidden_node_ids.iter().any(String::is_empty) {
+            return Err(SubscriptionError::Invalid("hiddenNodeIds"));
+        }
+    }
+
+    if request.target_ids.is_empty() {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": false,
+            "error": "emptyTargets",
+        }));
+    }
+
+    let mut deduped = Vec::with_capacity(request.target_ids.len());
+    let mut target_set = HashSet::with_capacity(request.target_ids.len());
+    for target in &request.target_ids {
+        if target_set.insert(target.as_str()) {
+            deduped.push(target.clone());
+        }
+    }
+
+    if request
+        .selected_node_id
+        .as_deref()
+        .is_some_and(|sel| target_set.contains(sel))
+    {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": false,
+            "error": "cannotDeleteSelected",
+        }));
+    }
+
+    let mut targets_by_sub: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for target in &deduped {
+        let Some(&sub_idx) = shown_owner.get(target.as_str()) else {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "ok": false,
+                "error": "notFound",
+            }));
+        };
+        targets_by_sub
+            .entry(sub_idx)
+            .or_default()
+            .push(target.clone());
+    }
+
+    for (&sub_idx, targets) in &targets_by_sub {
+        if request.subscriptions[sub_idx].node_ids.len() <= targets.len() {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "ok": false,
+                "error": "cannotDeleteLastNode",
+            }));
+        }
+    }
+
+    let mut subscription_plans = Vec::with_capacity(targets_by_sub.len());
+    for (sub_idx, targets) in targets_by_sub {
+        let sub = &request.subscriptions[sub_idx];
+        let sub_target_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
+        let remaining_nodes: Vec<String> = sub
+            .node_ids
+            .iter()
+            .filter(|id| !sub_target_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let (hide_ids, remove_ids, hidden_node_ids) = if sub.is_local {
+            (Vec::new(), targets, sub.hidden_node_ids.clone())
+        } else {
+            let mut hidden = sub.hidden_node_ids.clone();
+            let mut hidden_set: HashSet<String> = hidden.iter().cloned().collect();
+            for id in &targets {
+                if hidden_set.insert(id.clone()) {
+                    hidden.push(id.clone());
+                }
+            }
+            (targets, Vec::new(), hidden)
+        };
+        subscription_plans.push(DeleteSubscriptionPlan {
+            id: sub.id.clone(),
+            hide_ids,
+            remove_ids,
+            node_ids: remaining_nodes,
+            hidden_node_ids,
+        });
+    }
+
+    let remapped_per_app_targets: BTreeMap<String, String> = request
+        .per_app_targets
+        .iter()
+        .map(|(app, target)| {
+            let rewritten = target
+                .strip_prefix("node:")
+                .filter(|id| target_set.contains(*id))
+                .map_or_else(|| target.clone(), |_| "routing".to_owned());
+            (app.clone(), rewritten)
+        })
+        .collect();
+
+    let known_after: HashSet<&str> = request
+        .subscriptions
+        .iter()
+        .flat_map(|sub| sub.node_ids.iter().map(String::as_str))
+        .filter(|id| !target_set.contains(*id))
+        .collect();
+    let selected_after = request
+        .selected_node_id
+        .filter(|sel| known_after.contains(sel.as_str()));
+    let automation = reconcile_automation_for_known(&request.automation, &known_after);
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "ok": true,
+        "selectedNodeId": selected_after,
+        "subscriptions": subscription_plans,
+        "remappedPerAppTargets": remapped_per_app_targets,
+        "automation": automation,
+    }))
+}
+
+fn show_node(request: ShowNodeRequest) -> Result<Value, SubscriptionError> {
+    let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
+    for sub in &request.subscriptions {
+        if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
+            return Err(SubscriptionError::Invalid("subscriptions"));
+        }
+    }
+
+    if request.node_id.is_empty() {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": false,
+            "error": "notFound",
+        }));
+    }
+
+    for sub in &request.subscriptions {
+        if !sub.hidden_node_ids.iter().any(|id| id == &request.node_id) {
+            continue;
+        }
+        let mut node_ids = sub.node_ids.clone();
+        if !node_ids.iter().any(|id| id == &request.node_id) {
+            node_ids.push(request.node_id.clone());
+        }
+        let hidden_node_ids: Vec<String> = sub
+            .hidden_node_ids
+            .iter()
+            .filter(|id| *id != &request.node_id)
+            .cloned()
+            .collect();
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": true,
+            "subscriptionId": sub.id,
+            "nodeIds": node_ids,
+            "hiddenNodeIds": hidden_node_ids,
+        }));
+    }
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "ok": false,
+        "error": "notFound",
+    }))
+}
+
+fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, SubscriptionError> {
+    let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
+    let mut known_node_ids = Vec::new();
+    let mut known_set = HashSet::new();
+    let mut removed_node_set = HashSet::new();
+    for sub in &request.subscriptions {
+        if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
+            return Err(SubscriptionError::Invalid("subscriptions"));
+        }
+        if request.removed_source_id.as_deref() == Some(sub.id.as_str()) {
+            for node_id in &sub.node_ids {
+                if node_id.is_empty() {
+                    return Err(SubscriptionError::Invalid("nodeIds"));
+                }
+                removed_node_set.insert(node_id.as_str());
+            }
+            continue;
+        }
+        for node_id in &sub.node_ids {
+            if node_id.is_empty() {
+                return Err(SubscriptionError::Invalid("nodeIds"));
+            }
+            if known_set.insert(node_id.as_str()) {
+                known_node_ids.push(node_id.clone());
+            }
+        }
+    }
+
+    let selected_node_id = request
+        .selected_node_id
+        .filter(|sel| known_set.contains(sel.as_str()));
+    let automation = reconcile_automation_for_known(&request.automation, &known_set);
+    // When deleting a specific subscription, remap only targets pointing to servers owned by
+    // that deleted subscription so pre-existing missing targets (e.g. from an earlier refresh)
+    // remain intact for Connect's explicit missing-server error. When removedSourceId is absent,
+    // general dangling-target cleanup rewrites any unknown server target to "routing".
+    let per_app_targets: BTreeMap<String, String> = request
+        .per_app_targets
+        .iter()
+        .map(|(app, target)| {
+            let should_rewrite = target.strip_prefix("node:").is_some_and(|id| {
+                if request.removed_source_id.is_some() {
+                    removed_node_set.contains(id) && !known_set.contains(id)
+                } else {
+                    !known_set.contains(id)
+                }
+            });
+            let rewritten = if should_rewrite {
+                "routing".to_owned()
+            } else {
+                target.clone()
+            };
+            (app.clone(), rewritten)
+        })
+        .collect();
+    let assignments: BTreeMap<String, String> = request
+        .assignments
+        .iter()
+        .filter(|(source_id, _)| request.removed_source_id.as_deref() != Some(source_id.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "knownNodeIds": known_node_ids,
+        "selectedNodeId": selected_node_id,
+        "automation": automation,
+        "perAppTargets": per_app_targets,
+        "assignments": assignments,
+    }))
+}
+
+/// Wire format of a server node in backup export/restore planning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BackupNodeFormat {
+    XrayProfile,
+    Telegram,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupExportSubscription {
+    pub id: String,
+    pub name: String,
+    pub is_local: bool,
+    pub hide_url: Option<bool>,
+    pub has_hidden_local_node: bool,
+    pub shown_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupRouteRef {
+    pub id: String,
+    pub provider_subscription_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupExportRequest {
+    #[allow(dead_code)]
+    pub op: String,
+    pub subscriptions: Vec<BackupExportSubscription>,
+    pub routes: Vec<BackupRouteRef>,
+    pub assignments: BTreeMap<String, String>,
+    pub selected_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExcludedSubscription {
+    pub id: String,
+    pub name: String,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupExportReply {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub error: Option<&'static str>,
+    pub included_source_ids: Vec<String>,
+    pub excluded: Vec<BackupExcludedSubscription>,
+    pub kept_route_ids: Vec<String>,
+    pub kept_assignments: BTreeMap<String, String>,
+    pub selected_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupRestoreNode {
+    pub id: String,
+    pub format: BackupNodeFormat,
+    pub identity: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupRestoreSubscription {
+    pub id: String,
+    #[allow(dead_code)]
+    pub is_local: bool,
+    pub manual_routing: bool,
+    pub nodes: Vec<BackupRestoreNode>,
+    pub hidden_nodes: Vec<BackupRestoreNode>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupHostIds {
+    pub source_ids: Vec<String>,
+    pub node_ids: Vec<String>,
+    pub route_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupRestoreRequest {
+    #[allow(dead_code)]
+    pub op: String,
+    pub subscriptions: Vec<BackupRestoreSubscription>,
+    pub routes: Vec<BackupRouteRef>,
+    pub assignments: BTreeMap<String, String>,
+    pub selected_node_id: Option<String>,
+    pub host_ids: BackupHostIds,
+    pub previous_nodes: Vec<BackupRestoreNode>,
+    pub per_app_targets: Option<BTreeMap<String, String>>,
+    pub per_app_processes: Option<Vec<String>>,
+    pub per_app_server_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreReply {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub error: Option<&'static str>,
+    pub source_id_map: BTreeMap<String, String>,
+    pub shown_node_id_map: BTreeMap<String, String>,
+    pub all_node_id_map: BTreeMap<String, String>,
+    pub route_id_map: BTreeMap<String, String>,
+    pub route_provider_map: BTreeMap<String, String>,
+    pub assignments: BTreeMap<String, String>,
+    pub manual_routing_source_ids: Vec<String>,
+    pub selected_node_id: Option<String>,
+    pub restored_target_node_ids: BTreeMap<String, String>,
+    pub remapped_per_app_targets: BTreeMap<String, String>,
+    pub moved_apps: Vec<String>,
+}
+
+fn require_object_array<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<&'a [Value], SubscriptionError> {
+    match object.get(key) {
+        Some(Value::Array(items)) if items.iter().all(Value::is_object) => Ok(items),
+        _ => Err(SubscriptionError::Invalid("payload")),
+    }
+}
+
+fn require_restore_node_array<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<&'a [Value], SubscriptionError> {
+    let items = require_object_array(object, key)?;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(SubscriptionError::Invalid("payload"));
+        };
+        if !obj.get("format").is_some_and(Value::is_string) {
+            return Err(SubscriptionError::Invalid("payload"));
+        }
+    }
+    Ok(items)
+}
+
+/// Validates and dispatches the v1 `catalogBackup` FFI operation (`exportPlan` or `restorePlan`).
+/// Rejects positional arrays, non-object nested structures, and non-string enum formats before serde deserialization.
+pub fn catalog_backup(payload: Value) -> Result<Value, SubscriptionError> {
+    let root = payload
+        .as_object()
+        .ok_or(SubscriptionError::Invalid("payload"))?;
+    let op = root
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or(SubscriptionError::Invalid("op"))?;
+    match op {
+        "exportPlan" => {
+            require_object_array(root, "subscriptions")?;
+            require_object_array(root, "routes")?;
+            if !root.get("assignments").is_some_and(Value::is_object) {
+                return Err(SubscriptionError::Invalid("payload"));
+            }
+            export_plan(
+                serde_json::from_value(payload)
+                    .map_err(|_| SubscriptionError::Invalid("payload"))?,
+            )
+        }
+        "restorePlan" => {
+            for sub in require_object_array(root, "subscriptions")? {
+                let obj = sub
+                    .as_object()
+                    .ok_or(SubscriptionError::Invalid("payload"))?;
+                require_restore_node_array(obj, "nodes")?;
+                require_restore_node_array(obj, "hiddenNodes")?;
+            }
+            require_object_array(root, "routes")?;
+            require_restore_node_array(root, "previousNodes")?;
+            let valid_opt = |key: &str, check: fn(&Value) -> bool| {
+                root.get(key)
+                    .is_none_or(|value| value.is_null() || check(value))
+            };
+            if !root.get("assignments").is_some_and(Value::is_object)
+                || !root.get("hostIds").is_some_and(Value::is_object)
+                || !valid_opt("perAppTargets", Value::is_object)
+                || !valid_opt("perAppProcesses", Value::is_array)
+                || !valid_opt("perAppServerIds", Value::is_array)
+            {
+                return Err(SubscriptionError::Invalid("payload"));
+            }
+            restore_plan(
+                serde_json::from_value(payload)
+                    .map_err(|_| SubscriptionError::Invalid("payload"))?,
+            )
+        }
+        _ => Err(SubscriptionError::Invalid("op")),
+    }
+}
+
+fn export_plan(request: BackupExportRequest) -> Result<Value, SubscriptionError> {
+    if request.subscriptions.len() > MAX_NODES || request.routes.len() > MAX_NODES {
+        return Err(SubscriptionError::Invalid("too many items"));
+    }
+    let (mut included_source_ids, mut excluded) = (Vec::new(), Vec::new());
+    let (mut included_ids, mut included_shown_nodes, mut excluded_ids) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    for sub in &request.subscriptions {
+        if sub.shown_node_ids.len() > MAX_NODES {
+            return Err(SubscriptionError::Invalid("too many items"));
+        }
+        let reason = if sub.hide_url == Some(true) || sub.has_hidden_local_node {
+            Some("sharing_disabled")
+        } else if !sub.is_local && sub.hide_url.is_none() {
+            Some("sharing_refresh_required")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            excluded_ids.insert(sub.id.as_str());
+            excluded.push(BackupExcludedSubscription {
+                id: sub.id.clone(),
+                name: sub.name.clone(),
+                reason,
+            });
+        } else {
+            included_ids.insert(sub.id.as_str());
+            included_source_ids.push(sub.id.clone());
+            included_shown_nodes.extend(sub.shown_node_ids.iter().map(String::as_str));
+        }
+    }
+    let (mut kept_route_ids, mut kept_route_set) = (Vec::new(), HashSet::new());
+    for route in &request.routes {
+        let drop_route = route
+            .provider_subscription_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .is_some_and(|provider| excluded_ids.contains(provider));
+        if !drop_route {
+            kept_route_set.insert(route.id.as_str());
+            kept_route_ids.push(route.id.clone());
+        }
+    }
+    if included_source_ids.is_empty() && kept_route_ids.is_empty() && !excluded.is_empty() {
+        return Ok(json!(BackupExportReply {
+            schema_version: 1,
+            error: Some(excluded[0].reason),
+            excluded,
+            ..BackupExportReply::default()
+        }));
+    }
+    let kept_assignments = request
+        .assignments
+        .iter()
+        .filter(|(s, r)| included_ids.contains(s.as_str()) && kept_route_set.contains(r.as_str()))
+        .map(|(s, r)| (s.clone(), r.clone()))
+        .collect();
+    let selected_node_id = request
+        .selected_node_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && included_shown_nodes.contains(*id))
+        .map(str::to_owned);
+    Ok(json!(BackupExportReply {
+        schema_version: 1,
+        ok: true,
+        error: None,
+        included_source_ids,
+        excluded,
+        kept_route_ids,
+        kept_assignments,
+        selected_node_id,
+    }))
+}
+
+fn invalid_backup_reply() -> Value {
+    json!(BackupRestoreReply {
+        schema_version: 1,
+        error: Some("invalid_backup"),
+        ..BackupRestoreReply::default()
+    })
+}
+
+fn valid_host_ids<'a>(ids: &'a [String], expected: usize, seen: &mut HashSet<&'a str>) -> bool {
+    ids.len() == expected
+        && ids
+            .iter()
+            .all(|id| !id.is_empty() && seen.insert(id.as_str()))
+}
+
+fn restore_plan(request: BackupRestoreRequest) -> Result<Value, SubscriptionError> {
+    let total_nodes = request.subscriptions.iter().try_fold(0usize, |acc, sub| {
+        acc.checked_add(sub.nodes.len())
+            .and_then(|n| n.checked_add(sub.hidden_nodes.len()))
+    });
+    let total_nodes = total_nodes.ok_or(SubscriptionError::Invalid("too many items"))?;
+    if request.subscriptions.len() > MAX_NODES
+        || request.routes.len() > MAX_NODES
+        || total_nodes > MAX_NODES
+    {
+        return Err(SubscriptionError::Invalid("too many items"));
+    }
+    let mut seen_host_ids =
+        HashSet::with_capacity(request.subscriptions.len() + total_nodes + request.routes.len());
+    if !valid_host_ids(
+        &request.host_ids.source_ids,
+        request.subscriptions.len(),
+        &mut seen_host_ids,
+    ) || !valid_host_ids(&request.host_ids.node_ids, total_nodes, &mut seen_host_ids)
+        || !valid_host_ids(
+            &request.host_ids.route_ids,
+            request.routes.len(),
+            &mut seen_host_ids,
+        )
+    {
+        return Ok(invalid_backup_reply());
+    }
+
+    let (mut source_id_map, mut shown_node_id_map, mut all_node_id_map) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let mut manual_routing_source_ids = Vec::new();
+    let (mut shown_xray_by_old_id, mut first_shown_xray_by_identity) =
+        (HashMap::new(), HashMap::new());
+    let mut node_cursor = 0usize;
+    for (sub_index, sub) in request.subscriptions.iter().enumerate() {
+        if sub.id.is_empty() || source_id_map.contains_key(&sub.id) {
+            return Ok(invalid_backup_reply());
+        }
+        let new_source_id = &request.host_ids.source_ids[sub_index];
+        source_id_map.insert(sub.id.clone(), new_source_id.clone());
+        if sub.manual_routing {
+            manual_routing_source_ids.push(new_source_id.clone());
+        }
+        for node in &sub.nodes {
+            if node.id.is_empty() || all_node_id_map.contains_key(&node.id) {
+                return Ok(invalid_backup_reply());
+            }
+            let new_node_id = &request.host_ids.node_ids[node_cursor];
+            node_cursor += 1;
+            shown_node_id_map.insert(node.id.clone(), new_node_id.clone());
+            all_node_id_map.insert(node.id.clone(), new_node_id.clone());
+            if node.format == BackupNodeFormat::XrayProfile {
+                shown_xray_by_old_id.insert(node.id.as_str(), new_node_id.as_str());
+                if let Some(identity) = node.identity.as_deref().filter(|s| !s.is_empty()) {
+                    first_shown_xray_by_identity
+                        .entry(identity)
+                        .or_insert(new_node_id.as_str());
+                }
+            }
+        }
+        for node in &sub.hidden_nodes {
+            if node.id.is_empty() || all_node_id_map.contains_key(&node.id) {
+                return Ok(invalid_backup_reply());
+            }
+            all_node_id_map.insert(
+                node.id.clone(),
+                request.host_ids.node_ids[node_cursor].clone(),
+            );
+            node_cursor += 1;
+        }
+    }
+
+    let (mut route_id_map, mut route_provider_map) = (BTreeMap::new(), BTreeMap::new());
+    for (route_index, route) in request.routes.iter().enumerate() {
+        if route.id.is_empty() || route_id_map.contains_key(&route.id) {
+            return Ok(invalid_backup_reply());
+        }
+        let new_route_id = &request.host_ids.route_ids[route_index];
+        route_id_map.insert(route.id.clone(), new_route_id.clone());
+        if let Some(old_provider) = route
+            .provider_subscription_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            && let Some(new_source_id) = source_id_map.get(old_provider)
+        {
+            route_provider_map.insert(new_route_id.clone(), new_source_id.clone());
+        }
+    }
+
+    let mut assignments = BTreeMap::new();
+    for (old_source, old_route) in &request.assignments {
+        let (Some(new_source), Some(new_route)) =
+            (source_id_map.get(old_source), route_id_map.get(old_route))
+        else {
+            return Ok(invalid_backup_reply());
+        };
+        assignments.insert(new_source.clone(), new_route.clone());
+    }
+
+    let selected_node_id = request
+        .selected_node_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .and_then(|id| shown_xray_by_old_id.get(id).copied())
+        .map(str::to_owned);
+
+    let mut previous_by_id = HashMap::new();
+    for node in &request.previous_nodes {
+        previous_by_id.entry(node.id.as_str()).or_insert(node);
+    }
+    let resolve_target = |old_id: &str| -> Option<&str> {
+        if old_id.is_empty() {
+            return None;
+        }
+        if let Some(&new_id) = shown_xray_by_old_id.get(old_id) {
+            return Some(new_id);
+        }
+        let prev = previous_by_id.get(old_id)?;
+        if prev.format != BackupNodeFormat::XrayProfile {
+            return None;
+        }
+        first_shown_xray_by_identity
+            .get(prev.identity.as_deref().filter(|s| !s.is_empty())?)
+            .copied()
+    };
+
+    let mut restored_target_node_ids = BTreeMap::new();
+    for old_id in request.per_app_server_ids.as_deref().unwrap_or(&[]) {
+        if let Some(new_id) = resolve_target(old_id) {
+            restored_target_node_ids.insert(old_id.clone(), new_id.to_owned());
+        }
+    }
+    let (mut remapped_per_app_targets, mut moved_apps) = (BTreeMap::new(), Vec::new());
+    for (app, target) in request.per_app_targets.as_ref().into_iter().flatten() {
+        if let Some(old_id) = target.strip_prefix("node:") {
+            if let Some(new_id) = resolve_target(old_id) {
+                restored_target_node_ids.insert(old_id.to_owned(), new_id.to_owned());
+                remapped_per_app_targets.insert(app.clone(), format!("node:{new_id}"));
+            } else {
+                remapped_per_app_targets.insert(app.clone(), "routing".to_owned());
+                moved_apps.push(app.clone());
+            }
+        } else {
+            remapped_per_app_targets.insert(app.clone(), target.clone());
+        }
+    }
+    let mut process_rank = HashMap::new();
+    for (index, process) in request
+        .per_app_processes
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
+        process_rank.entry(process.as_str()).or_insert(index);
+    }
+    moved_apps.sort_by(|a, b| {
+        process_rank
+            .get(a.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+            .cmp(&process_rank.get(b.as_str()).copied().unwrap_or(usize::MAX))
+            .then_with(|| a.cmp(b))
+    });
+
+    Ok(json!(BackupRestoreReply {
+        schema_version: 1,
+        ok: true,
+        error: None,
+        source_id_map,
+        shown_node_id_map,
+        all_node_id_map,
+        route_id_map,
+        route_provider_map,
+        assignments,
+        manual_routing_source_ids,
+        selected_node_id,
+        restored_target_node_ids,
+        remapped_per_app_targets,
+        moved_apps,
+    }))
 }

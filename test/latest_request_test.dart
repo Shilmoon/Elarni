@@ -123,6 +123,94 @@ final class _ControlledExplain implements RoutingExplain {
   @override
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _run('describe', rule, () => RuleMeaning(form: RuleMeaningForm.domain, domain: rule));
+
+  @override
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) => _run(
+    'routePlan',
+    '$platform:${includedRoutes.join(",")}',
+    () => RoutePlanData(
+      ok: true,
+      canonicalIncluded: includedRoutes,
+      canonicalExcluded: excludedRoutes,
+      hasEffectiveRoutes: true,
+      routesIpv6: false,
+      requiredRoutes: const ['198.18.0.0/15'],
+      preview: NetworkRoutes(
+        included: includedRoutes,
+        excluded: excludedRoutes,
+        includeAll: includeAllNetworks,
+      ),
+      installed: includedRoutes,
+    ),
+  );
+
+  @override
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) => _run('dnsDraft', '${profile['Name'] ?? ''}', () => const DnsDraftData(
+    rows: [], placedRows: [], system: null, hosts: [], importedHosts: [],
+    fakeDns: false, domesticDomainsAbsent: false, implicitOwnerId: null, unsupported: false,
+  ));
+
+  @override
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input) => _run(
+    'dnsCompose',
+    '${input.rows.length}',
+    () => const DnsComposeData(ok: true, issues: [], placedRows: [], set: {}, remove: []),
+  );
+
+  @override
+  Future<RoutingPresetsData> routingPresets() => _run(
+    'presets',
+    '',
+    () => const RoutingPresetsData(
+      russianSites: ['domain:ru'],
+      profileDefaults: {'Name': 'My routing'},
+      customDnsDefaults: {'FakeDNS': 'false'},
+      customDnsFields: ['FakeDNS'],
+    ),
+  );
+
+  @override
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) =>
+      _run('draftNormalize', '${profile['RouteOrder'] ?? ''}', () => RoutingDraftNormalizeData(
+        profile: Map<String, Object?>.from(profile),
+        routeOrder: const [RuleAction.block, RuleAction.proxy, RuleAction.direct],
+        proxyFallback: true,
+      ));
+
+  @override
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) => _run('draftDescribe', '${before['Name'] ?? ''}->${after['Name'] ?? ''}', () =>
+      const RoutingDraftDescribeData(changes: []));
+
+  @override
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) => _run('draftUndo', changeId, () => RoutingDraftUndoData(
+        profile: Map<String, Object?>.from(before),
+      ));
+
+  @override
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) => _run('draftMatchPending', '${previous.length}->${next.length}', () =>
+      RoutingDraftMatchPendingData(matches: List<int?>.filled(next.length, null)));
 }
 
 void main() {
@@ -401,6 +489,22 @@ void main() {
       failUnexpected = false;
       expect(await client.routingDescribe('boom'), const RuleMeaning(form: RuleMeaningForm.domain, domain: 'boom'));
       expect(backend.started.where((s) => s == 'describe:boom').length, 2);
+
+      var failPresets = true;
+      backend.failWith = (op, _) => op == 'presets' && failPresets
+          ? PlatformException(code: 'native_unavailable')
+          : null;
+      expect(client.peekPresets(), isNull);
+      await expectLater(
+        client.routingPresets(),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'native_unavailable')),
+      );
+      expect(client.peekPresets(), isNull);
+      failPresets = false;
+      final loaded = await client.routingPresets();
+      expect(client.peekPresets(), loaded);
+      expect(await client.routingPresets(), loaded);
+      expect(backend.started.where((s) => s == 'presets:').length, 2);
     });
 
     test('clearCache prevents stale write while keeping single-flight FIFO; composes with LatestRequest', () async {

@@ -302,20 +302,9 @@ pub(crate) fn normalize_legacy_reality_names(value: &mut Value) -> Result<(), Co
 }
 
 pub(crate) fn is_client_protocol(protocol: &str) -> bool {
-    matches!(
-        protocol,
-        "vless"
-            | "vmess"
-            | "trojan"
-            | "shadowsocks"
-            | "socks"
-            | "http"
-            | "hysteria"
-            | "tuic"
-            | "shadowquic"
-            | "wireguard"
-            | "amneziawg"
-    )
+    crate::profile::provider_policy_lists()
+        .client_proxy_protocols
+        .contains(protocol)
 }
 
 pub(crate) fn outbound_host(settings: &serde_json::Map<String, Value>) -> Option<String> {
@@ -610,35 +599,39 @@ pub(crate) fn apply_tls_fingerprint(outbound: &mut Value, runtime: &RuntimeOptio
     }
 }
 
+/// Validates an ASCII single number or `low-high` fragmentation range within `min..=max`
+/// and at most 11 bytes (`"65535-65535"`). Shared by `compiler.rs` and `settings.rs`.
+pub(crate) fn valid_fragment_range(value: &str, min: u16, max: u16) -> bool {
+    if value.len() > 11 {
+        return false;
+    }
+    let parts: Vec<_> = value.split('-').collect();
+    if parts.is_empty()
+        || parts.len() > 2
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match (
+        parts[0].parse::<u16>(),
+        parts[parts.len() - 1].parse::<u16>(),
+    ) {
+        (Ok(low), Ok(high)) => low >= min && low <= high && high <= max,
+        _ => false,
+    }
+}
+
 pub(crate) fn apply_outbound_runtime(
     proxy_outbound: &mut Value,
     runtime: &RuntimeOptions,
     fragment_tag: &str,
 ) -> Result<Option<Value>, CompileError> {
-    fn range(value: &str, min: u16, max: u16) -> bool {
-        if value.len() > 11 {
-            return false;
-        }
-        let parts: Vec<_> = value.split('-').collect();
-        if parts.is_empty()
-            || parts.len() > 2
-            || parts
-                .iter()
-                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        match (
-            parts[0].parse::<u16>(),
-            parts[parts.len() - 1].parse::<u16>(),
-        ) {
-            (Ok(low), Ok(high)) => low >= min && low <= high && high <= max,
-            _ => false,
-        }
-    }
-    if (runtime.fragment_packets != "tlshello" && !range(&runtime.fragment_packets, 1, 65535))
-        || !range(&runtime.fragment_length, 1, 65535)
-        || !range(&runtime.fragment_interval, 0, 1000)
+    if (runtime.fragment_packets != "tlshello"
+        && !valid_fragment_range(&runtime.fragment_packets, 1, 65535))
+        || !valid_fragment_range(&runtime.fragment_length, 1, 65535)
+        || !valid_fragment_range(&runtime.fragment_interval, 0, 1000)
     {
         return Err(CompileError::InvalidFragmentation);
     }
@@ -794,6 +787,27 @@ pub(crate) const CUSTOM_DNS_FIELDS: [&str; 10] = [
     "FakeDNS",
 ];
 
+/// Whether a compiled `DnsHosts` key satisfies Xray's static-host key bounds.
+pub(crate) fn valid_static_host_key(domain: &str) -> bool {
+    !domain.is_empty() && domain.len() <= 253 && domain.is_ascii()
+}
+
+/// The unbracketed host of an HTTPS DoH URL, matching the key pinned in `static_hosts`.
+pub(crate) fn doh_url_host(url: &url::Url) -> Option<&str> {
+    (url.scheme() == "https")
+        .then(|| url.host_str())
+        .flatten()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+}
+
+/// Whether a site rule references an external or built-in geodata list, which Custom DNS forbids.
+pub(crate) fn is_geodata_site(site: &str) -> bool {
+    let s = site.trim_start_matches('!').to_ascii_lowercase();
+    "geosite: geoip: ext: ext-ip: ext-site: ext-domain:"
+        .split_whitespace()
+        .any(|p| s.starts_with(p))
+}
+
 /// Custom DNS read as a routing profile's DNS fields are, with their defaults and checks. It holds
 /// DNS fields only, and neither its sites nor its fixed names refer to a geodata list: no profile's
 /// files stand behind them. A fixed name is checked as Xray reads a site rule.
@@ -801,27 +815,15 @@ pub(crate) fn custom_dns_route_model(
     custom: &Value,
 ) -> Result<crate::model::RouteModel, CompileError> {
     let fields = custom.as_object().ok_or(CompileError::InvalidDns)?;
-    let geodata = |site: &str| {
-        let site = site.trim_start_matches('!').to_ascii_lowercase();
-        [
-            "geosite:",
-            "geoip:",
-            "ext:",
-            "ext-ip:",
-            "ext-site:",
-            "ext-domain:",
-        ]
-        .iter()
-        .any(|prefix| site.starts_with(prefix))
-    };
-    let site = |site: &str| geodata(site) || unreadable_geodata(site) || invalid_regexp(site);
+    let site =
+        |site: &str| is_geodata_site(site) || unreadable_geodata(site) || invalid_regexp(site);
     if fields
         .keys()
         .any(|key| !CUSTOM_DNS_FIELDS.contains(&key.as_str()))
         || fields
             .get("DomesticDNSDomains")
             .and_then(Value::as_array)
-            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(is_geodata_site))
         // Ordered lookups' resolvers: no downloaded list and no geodata site either.
         || fields
             .get("DnsLookups")
@@ -836,7 +838,9 @@ pub(crate) fn custom_dns_route_model(
                         || resolver
                             .get("Domains")
                             .and_then(Value::as_array)
-                            .is_some_and(|sites| sites.iter().filter_map(Value::as_str).any(geodata))
+                            .is_some_and(|sites| {
+                                sites.iter().filter_map(Value::as_str).any(is_geodata_site)
+                            })
                 })
             })
         || fields
@@ -952,12 +956,7 @@ pub(crate) fn compile_owned_config(
         .static_hosts
         .iter()
         .map(|(domain, addresses)| {
-            if domain.is_empty()
-                || domain.len() > 253
-                || !domain.is_ascii()
-                || addresses.is_empty()
-                || addresses.len() > 4
-            {
+            if !valid_static_host_key(domain) || addresses.is_empty() || addresses.len() > 4 {
                 return Err(CompileError::InvalidStaticHost);
             }
             let addresses = addresses
@@ -1023,9 +1022,7 @@ pub(crate) fn compile_owned_config(
             if !resolver.bootstrap_ips.is_empty() || named_doh {
                 let host = url
                     .as_ref()
-                    .filter(|url| url.scheme() == "https")
-                    .and_then(|url| url.host_str())
-                    .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+                    .and_then(doh_url_host)
                     .ok_or(CompileError::InvalidDns)?;
                 let port = url
                     .as_ref()
@@ -1092,11 +1089,9 @@ pub(crate) fn compile_owned_config(
                             "ip": [resolver.address], "outboundTag": "elarni-proxy"
                         }),
                     );
-                } else if let Some(url) = url.as_ref().filter(|url| url.scheme() == "https")
-                    && let Some(host) = url
-                        .host_str()
-                        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
-                        .filter(|host| host.parse::<IpAddr>().is_ok())
+                } else if let Some(url) = url.as_ref()
+                    && let Some(host) =
+                        doh_url_host(url).filter(|host| host.parse::<IpAddr>().is_ok())
                     && let Some(port) = url.port_or_known_default()
                 {
                     if resolver.bootstrap_ips.is_empty() {
@@ -1404,39 +1399,21 @@ pub(crate) fn block_tun_own_subnets(
 
 /// A per-app proxy target: SOCKS5 or HTTP on this device, without credentials.
 fn per_app_proxy_outbound(text: &str, config: &Value) -> Result<Value, CompileError> {
-    let url = url::Url::parse(text).map_err(|_| CompileError::InvalidRoute)?;
-    let protocol = match url.scheme() {
-        "socks" | "socks5" => "socks",
-        "http" => "http",
-        _ => return Err(CompileError::InvalidRoute),
-    };
-    // socks:// hosts are opaque to the URL parser, so it never reads them as IPs.
-    let host = match url.host_str().map(|host| host.trim_matches(['[', ']'])) {
-        Some(host) if host.eq_ignore_ascii_case("localhost") => "127.0.0.1".to_owned(),
-        Some(host) => host
-            .parse::<IpAddr>()
-            .ok()
-            .filter(IpAddr::is_loopback)
-            .ok_or(CompileError::InvalidRoute)?
-            .to_string(),
-        None => return Err(CompileError::InvalidRoute),
-    };
-    let port = url
-        .port_or_known_default()
-        .filter(|port| *port != 0)
-        .ok_or(CompileError::InvalidRoute)?;
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || !matches!(url.path(), "" | "/")
-        || url.query().is_some()
-        || url.fragment().is_some()
-        // One of this config's own listeners would loop.
-        || config["inbounds"].as_array().into_iter().flatten()
-            .any(|inbound| inbound["port"].as_u64() == Some(u64::from(port)))
+    let parsed =
+        crate::per_app::parse_per_app_proxy(text).map_err(|_| CompileError::InvalidRoute)?;
+    // One of this config's own listeners would loop.
+    if config["inbounds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|inbound| inbound["port"].as_u64() == Some(u64::from(parsed.port)))
     {
         return Err(CompileError::InvalidRoute);
     }
-    Ok(json!({"protocol": protocol, "settings": {"servers": [{"address": host, "port": port}]}}))
+    Ok(json!({
+        "protocol": parsed.protocol,
+        "settings": {"servers": [{"address": parsed.host, "port": parsed.port}]}
+    }))
 }
 
 /// A per-app server target: a node's outbound, or its profile's first one.
@@ -1588,19 +1565,11 @@ pub(crate) fn apply_per_app_routing_on(
     windows: bool,
 ) -> Result<(), CompileError> {
     use crate::model::PerAppMode;
-    if runtime.per_app_processes.len() > 256
-        || runtime.per_app_processes.iter().any(|name| {
-            name.is_empty()
-                || name.len() > 1024
-                || name.trim() != name
-                || name.chars().any(char::is_control)
-                // "children:" wraps one rule of a program.
-                || name.strip_prefix("children:").is_some_and(|inner| {
-                    inner.is_empty() || inner == "-1" || inner.starts_with("children:")
-                })
-                // "exact:" names a path.
-                || name.strip_prefix("children:").unwrap_or(name) == "exact:"
-        })
+    if runtime.per_app_processes.len() > crate::per_app::MAX_PER_APP_RULES
+        || runtime
+            .per_app_processes
+            .iter()
+            .any(|name| !crate::per_app::valid_per_app_process(name))
     {
         return Err(CompileError::InvalidRoute);
     }

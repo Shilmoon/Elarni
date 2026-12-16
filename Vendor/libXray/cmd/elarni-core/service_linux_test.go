@@ -219,7 +219,7 @@ func listenLinuxService(t *testing.T, answer serviceAnswer) (string, *atomic.Int
 			case serviceHello:
 				_ = linuxWriteFrame(connection, linuxReply{Service: "ready"})
 			case serviceDenial:
-				_ = linuxWriteFrame(connection, linuxReply{Error: "vpn_service_denied"})
+				_ = linuxWriteFrame(connection, linuxReply{vpnReplyBase: vpnReplyBase{Error: "vpn_service_denied"}})
 			case serviceClose:
 				connection.Close()
 				continue
@@ -337,8 +337,8 @@ func TestLinuxServiceChildCarriesRequestsAndEvents(t *testing.T) {
 		if err != nil || command.Action != "start" {
 			return
 		}
-		_ = linuxWriteFrame(server, linuxReply{Logs: []xray.LogEntry{{Seq: 1, Level: "info", Text: "fixture"}}})
-		_ = linuxWriteFrame(server, linuxReply{Ready: true, Adapter: command.Network.Name})
+		_ = linuxWriteFrame(server, linuxReply{vpnReplyBase: vpnReplyBase{Logs: []xray.LogEntry{{Seq: 1, Level: "info", Text: "fixture"}}}})
+		_ = linuxWriteFrame(server, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name}})
 		for {
 			if _, err := linuxReadCommand(server); err != nil {
 				break

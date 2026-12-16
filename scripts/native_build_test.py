@@ -68,6 +68,23 @@ class EnvironmentReuse(unittest.TestCase):
             self.assertIsNotNone(before)
             self.assertNotEqual(before, after)
 
+    def test_provider_policy_lists_edits_invalidate_rust_fingerprint(self):
+        rel_policy = 'Vendor/libXray/share/provider_policy_lists.json'
+        self.assertIn(rel_policy, native_build.FILES['rust'])
+        with tempfile.TemporaryDirectory(prefix='elarni-native-fp-') as temporary:
+            root = Path(temporary)
+            for rel in (*native_build.FILES['rust'], 'scripts/native-build',
+                        'native/elarni-domain/src/profile.rs', 'Vendor/tun2proxy/src/lib.rs',
+                        'Vendor/shadowquic/shadowquic/src/lib.rs'):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('v1\n')
+            before = native_build.fingerprint(root, 'rust', 'test-id')
+            (root / rel_policy).write_text('v2\n')
+            after = native_build.fingerprint(root, 'rust', 'test-id')
+            self.assertIsNotNone(before)
+            self.assertNotEqual(before, after)
+
 
 class BuildAndroidNativeGoToolchain(unittest.TestCase):
     def _load(self):

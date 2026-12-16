@@ -277,9 +277,12 @@ private val LocalReselect = compositionLocalOf { 0 }
         dismissButton = { TextButton({ interaction.subscriptionURL = null }, enabled = !pending) { Text(tr(R.string.cancel)) } })
 }
 
-private val newServerCiphers = listOf("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+internal val newServerCiphers = listOf("2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
     "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305")
-private fun newServerSecurities(protocol: String) = when (protocol) {
+internal val newServerProtocols = listOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "https")
+internal val newServerTransports = listOf("tcp", "ws", "grpc")
+internal fun newServerFlows(protocol: String) = if (protocol == "vless") listOf("", "xtls-rprx-vision") else emptyList()
+internal fun newServerSecurities(protocol: String) = when (protocol) {
     "vless" -> listOf("none", "tls", "reality"); "vmess" -> listOf("none", "tls"); "trojan" -> listOf("tls"); else -> emptyList()
 }
 
@@ -375,7 +378,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                 if (advanced) input("config", R.string.server_config_label, lines = 6)
                 else {
                     input("name", R.string.server_name)
-                    choice("protocol", R.string.server_protocol, listOf("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "https"),
+                    choice("protocol", R.string.server_protocol, newServerProtocols,
                         listOf("VLESS", "VMess", "Trojan", "Shadowsocks", "SOCKS5", "HTTP", "HTTPS"))
                     input("host", R.string.server_address, type = KeyboardType.Uri)
                     input("port", R.string.server_port, type = KeyboardType.Number)
@@ -383,9 +386,9 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                     if (protocol == "shadowsocks") choice("method", R.string.server_cipher, newServerCiphers)
                     if (protocol in listOf("trojan", "shadowsocks")) input("password", R.string.server_password, secret = true)
                     if (protocol in listOf("vless", "vmess")) input("id", R.string.server_uuid, secret = true)
-                    if (protocol == "vless") choice("flow", R.string.server_flow, listOf("", "xtls-rprx-vision"), listOf(tr(R.string.server_none), "xtls-rprx-vision"))
+                    if (protocol == "vless") choice("flow", R.string.server_flow, newServerFlows(protocol), listOf(tr(R.string.server_none), "xtls-rprx-vision"))
                     if (securities.isNotEmpty()) {
-                        choice("transport", R.string.server_transport, listOf("tcp", "ws", "grpc"), listOf("TCP", "WebSocket", "gRPC"))
+                        choice("transport", R.string.server_transport, newServerTransports, listOf("TCP", "WebSocket", "gRPC"))
                         if (draft["transport"] == "ws") { input("path", R.string.server_path); input("hostHeader", R.string.server_host_header) }
                         if (draft["transport"] == "grpc") input("serviceName", R.string.server_service_name)
                         choice("security", R.string.server_security, securities,
@@ -655,7 +658,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                             if (state.loading) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Text(tr(R.string.opening_your_catalog), Modifier.padding(16.dp)) }
                             else screenStates.SaveableStateProvider("$page/$detail/$id") { when (detail) {
                                 "scanQR" -> QRImportScreen(activity, state.busy)
-                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
+                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate, { routingViewed = it }) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "node" -> NodeScreen(catalog, id, activity, state, ::navigate, ::back) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
                                 "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity)
@@ -759,7 +762,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
 
 // Compact, so the server list starts on the first screen; Troubleshooting and recovery live in Settings.
 @Composable private fun ConnectionPanel(catalog: Catalog, state: AppState, activity: MainActivity, scrollServers: () -> Unit, freshness: @Composable () -> Unit = {}) {
-    val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+    val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     val selected = catalog.nodes.firstOrNull { it.string("id") == catalog.selected }
     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         freshness()
@@ -824,7 +827,9 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
             Text(tr(R.string.the_server_passed_no_traffic_at, time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
         }
         if (stalled) Text(tr(R.string.this_server_s_network_cuts_transfers_off), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-        Text(selected?.string("name") ?: tr(R.string.no_server_selected), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = selected != null, onClick = scrollServers).wrapContentHeight(), color = if (selected != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
+        // A provider group's core may use another of its servers than the selected entry: the name says which.
+        val activeName = state.activeNode?.let { id -> catalog.nodes.firstOrNull { it.string("id") == id }?.string("name") }
+        Text(selected?.string("name")?.let { name -> name + activeName?.let { tr(R.string.route_via, it) }.orEmpty() } ?: tr(R.string.no_server_selected), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.heightIn(min = 48.dp).clickable(enabled = selected != null, onClick = scrollServers).wrapContentHeight(), color = if (selected != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant)
         // A subscription update has its Cancel on the update line; Connect waits for it instead of turning into Stop.
         val stoppable = state.busy && !state.refreshing
         Button(onClick = { if (active) activity.repository.requestStop() else if (stoppable) activity.repository.cancel() else activity.connect() }, enabled = active || stoppable || selected != null && !state.refreshing,
@@ -942,37 +947,7 @@ fun updatedAgo(seconds: Double): String = when {
     val favoritesFirst = catalog.settings.optBoolean("favoritesFirst", true)
     // Clock ticks and test progress recompose Home often; its list changes only with these.
     val (sources, countries, rows, bySource, byCountry) = remember(catalog, sourceId, search, country, filter, if (sort == "latency") state.pings to clock else null) {
-    val sources = catalog.sources.filter { sourceId.isEmpty() || it.string("id") == sourceId }
-    val countries = sources.flatMap { it.objects("nodes") }.mapNotNull { locationByName[it.string("name")] }.distinct().sortedBy { it.name }
-                var rows = sources.sortedByDescending { it.optBoolean("pinned") }.flatMap { source -> source.objects("nodes").map { source to it } }
-                    .filter { (source, node) ->
-                        val location = locationByName[node.string("name")]
-                        val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
-                        val stream = outbound?.mapObject("streamSettings")
-                        val matches = listOf(source.string("name"), node.string("name"), location?.name.orEmpty(), outbound?.string("protocol").orEmpty(), if (outbound?.string("protocol") in listOf("tuic", "shadowquic")) "QUIC" else stream?.string("network").orEmpty(), stream?.string("security").orEmpty()).any { it.contains(search, true) }
-                        matches && (country.isEmpty() || country == (location?.code ?: "other")) && (filter != "favorites" || node.optBoolean("favorite"))
-                    }
-                rows = when (sort) {
-                    "alphabet" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { it.second.string("name").lowercase() })
-                    "latency" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { (_, node) -> state.pings[node.string("id")]?.takeIf { pingFresh(node, it, clock) && it.string("status") == "success" }?.optLong("latencyMs", Long.MAX_VALUE) ?: Long.MAX_VALUE })
-                    else -> rows
-                }.let { sorted ->
-                    // Stable, so the order chosen above holds among favorites and among the rest.
-                    if (favoritesFirst) sorted.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { !it.second.optBoolean("favorite") }) else sorted
-                }
-    fun countryGroups(entries: List<Pair<JSONObject, JSONObject>>, owner: String): List<CountryGroup> {
-        val grouped = entries.groupBy { locationByName[it.second.string("name")] }
-        return grouped.keys.sortedWith(compareBy<ServerLocation?> { it == null }.thenBy { it?.name.orEmpty() }).map { CountryGroup("$owner:${it?.code ?: "other"}", it, grouped.getValue(it)) }
-    }
-    // Home's "all" lists each subscription with its countries; "country" and a subscription's own
-    // list group by country alone; the favorites are one list without groups.
-    val nested = sourceId.isEmpty() && filter == "all"
-    HomeList(sources, countries, rows,
-        if (nested) sources.sortedByDescending { it.optBoolean("pinned") }.mapNotNull { source ->
-            // A provider whose feed holds only messages keeps its header, so the messages show.
-            rows.filter { it.first === source }.takeIf { it.isNotEmpty() || source.strings("notices").isNotEmpty() }?.let { SourceGroup(source, countryGroups(it, source.string("id"))) }
-        } else emptyList(),
-        if (nested || filter == "favorites") emptyList() else countryGroups(rows, sourceId))
+        buildHomeServerList(catalog.sources, locationByName, state.pings, clock, sourceId, search, country, filter, sort, favoritesFirst)
     }
     // A search shows what it found, also in a closed group.
     val open: (String) -> Boolean = { search.isNotBlank() || it !in closed }
@@ -1199,10 +1174,55 @@ fun updatedAgo(seconds: Double): String = when {
 
 // A country's servers, each with its subscription. `key` is what a closed group is remembered by:
 // `<subscription>:<code>` under a subscription, `:<code>` in Home's list by country.
-private data class CountryGroup(val key: String, val location: ServerLocation?, val entries: List<Pair<JSONObject, JSONObject>>)
-private data class SourceGroup(val source: JSONObject, val countries: List<CountryGroup>)
-private data class HomeList(val sources: List<JSONObject>, val countries: List<ServerLocation>, val rows: List<Pair<JSONObject, JSONObject>>,
+internal data class CountryGroup(val key: String, val location: ServerLocation?, val entries: List<Pair<JSONObject, JSONObject>>)
+internal data class SourceGroup(val source: JSONObject, val countries: List<CountryGroup>)
+internal data class HomeList(val sources: List<JSONObject>, val countries: List<ServerLocation>, val rows: List<Pair<JSONObject, JSONObject>>,
     val bySource: List<SourceGroup>, val byCountry: List<CountryGroup>)
+
+internal fun buildHomeServerList(
+    catalogSources: List<JSONObject>,
+    locationByName: Map<String, ServerLocation?>,
+    pings: Map<String, JSONObject>,
+    clock: Double,
+    sourceId: String = "",
+    search: String = "",
+    country: String = "",
+    filter: String = "all",
+    sort: String = "provider",
+    favoritesFirst: Boolean = true,
+): HomeList {
+    val sources = catalogSources.filter { sourceId.isEmpty() || it.string("id") == sourceId }
+    val countries = sources.flatMap { it.objects("nodes") }.mapNotNull { locationByName[it.string("name")] }.distinct().sortedBy { it.name }
+    var rows = sources.sortedByDescending { it.optBoolean("pinned") }.flatMap { source -> source.objects("nodes").map { source to it } }
+        .filter { (source, node) ->
+            val location = locationByName[node.string("name")]
+            val outbound = node.mapObject("config").objects("outbounds").firstOrNull { it.string("protocol") !in listOf("freedom", "blackhole", "dns") }
+            val stream = outbound?.mapObject("streamSettings")
+            val matches = listOf(source.string("name"), node.string("name"), location?.name.orEmpty(), outbound?.string("protocol").orEmpty(), if (outbound?.string("protocol") in listOf("tuic", "shadowquic")) "QUIC" else stream?.string("network").orEmpty(), stream?.string("security").orEmpty()).any { it.contains(search, true) }
+            matches && (country.isEmpty() || country == (location?.code ?: "other")) && (filter != "favorites" || node.optBoolean("favorite"))
+        }
+    rows = when (sort) {
+        "alphabet" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { it.second.string("name").lowercase() })
+        "latency" -> rows.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { (_, node) -> pings[node.string("id")]?.takeIf { pingFresh(node, it, clock) && it.string("status") == "success" }?.optLong("latencyMs", Long.MAX_VALUE) ?: Long.MAX_VALUE })
+        else -> rows
+    }.let { sorted ->
+        // Stable, so the order chosen above holds among favorites and among the rest.
+        if (favoritesFirst) sorted.sortedWith(compareBy<Pair<JSONObject, JSONObject>> { !it.first.optBoolean("pinned") }.thenBy { !it.second.optBoolean("favorite") }) else sorted
+    }
+    fun countryGroups(entries: List<Pair<JSONObject, JSONObject>>, owner: String): List<CountryGroup> {
+        val grouped = entries.groupBy { locationByName[it.second.string("name")] }
+        return grouped.keys.sortedWith(compareBy<ServerLocation?> { it == null }.thenBy { it?.name.orEmpty() }).map { CountryGroup("$owner:${it?.code ?: "other"}", it, grouped.getValue(it)) }
+    }
+    // Home's "all" lists each subscription with its countries; "country" and a subscription's own
+    // list group by country alone; the favorites are one list without groups.
+    val nested = sourceId.isEmpty() && filter == "all"
+    return HomeList(sources, countries, rows,
+        if (nested) sources.sortedByDescending { it.optBoolean("pinned") }.mapNotNull { source ->
+            // A provider whose feed holds only messages keeps its header, so the messages show.
+            rows.filter { it.first === source }.takeIf { it.isNotEmpty() || source.strings("notices").isNotEmpty() }?.let { SourceGroup(source, countryGroups(it, source.string("id"))) }
+        } else emptyList(),
+        if (nested || filter == "favorites") emptyList() else countryGroups(rows, sourceId))
+}
 
 // A provider's name is a label and the trace is evidence, so a disagreement is said.
 @Composable private fun ExitLine(node: JSONObject, exit: JSONObject, locations: ServerLocations) {
@@ -1375,8 +1395,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
-@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, title: String = tr(R.string.routing_profile),
-    navigate: ((String, String) -> Unit)? = null) {
+@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, viewRouting: (String) -> Unit, title: String = tr(R.string.routing_profile)) {
+    var creating by rememberSaveable { mutableStateOf(false) }
     val provided = catalog.routes.any { it.string("id") == catalog.assignments.string(sourceID) && it.string("providerSubscriptionId") == sourceID }
     // Inside the tile: below it, the group's rounded clip cut the note's end.
     SettingsChoice(title, catalog.assignments.string(sourceID), listOf("") + catalog.routes.map { it.string("id") },
@@ -1385,12 +1405,13 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)) }} else null) {
         activity.run("assignRouting", obj("id" to sourceID, "routeId" to it))
     }
-    // Nothing to choose yet: New profile makes the first one, which the choice then offers.
-    if (catalog.routes.isEmpty() && navigate != null) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { navigate("route", "") }
+    // Nothing to choose yet: New profile makes the first one, which the choice then offers and the Routing tab shows.
+    if (catalog.routes.isEmpty()) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { creating = true }
+    if (creating) NewRoutingProfileDialog(activity, busy, { creating = false }, viewRouting)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, navigate: (String, String) -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
+@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, navigate: (String, String) -> Unit, viewRouting: (String) -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
     val source = catalog.sources.firstOrNull { it.string("id") == id }
     if (source == null) { EmptyDetail(); return }
     var selecting by rememberSaveable(id) { mutableStateOf(false) }
@@ -1463,7 +1484,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             links.forEach { (title, url) -> FilledTonalButton({ activity.openURL(url) }, Modifier.heightIn(min = 48.dp)) { Text(title) } }
         }
-        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity, navigate = navigate) }
+        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity, viewRouting) }
         SettingsGroup {
             if (remote) {
                 ActionTile(tr(R.string.refresh_2), "refresh", enabled = !busy) { activity.run("refresh", obj("id" to id)) }
@@ -1606,10 +1627,21 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
         dismissButton = { TextButton({ deleting = false }) { Text(tr(R.string.cancel)) } })
 }
 
+/** Explanation shown in ShareServersSheet when some servers in [source] are omitted from [linkableIds]; null when none are omitted. */
+internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): Int? {
+    val omitted = source.objects("nodes").filter { it.string("id") !in linkableIds }
+    if (omitted.isEmpty()) return null
+    val sharingDisabled = source.mapObject("metadata").optBoolean("hideURL") || omitted.all { it.optBoolean("hideURL") }
+    return if (sharingDisabled) R.string.the_provider_disabled_sharing_for_this else R.string.profiles_with_several_outbounds_are_shared
+}
+
 // A local group has no subscription link, so it shares the links of the servers chosen here.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun ShareServersSheet(catalog: Catalog, source: JSONObject, activity: MainActivity, busy: Boolean, dismiss: () -> Unit) {
-    val nodes = source.objects("nodes").filter(catalog::linkable)
+    val allNodes = source.objects("nodes")
+    val linkable = remember(catalog, source) { catalog.linkableIds(allNodes) }
+    val nodes = allNodes.filter { it.string("id") in linkable }
+    val notice = shareServersNotice(source, linkable)
     var chosen by rememberSaveable(source.string("id")) { mutableStateOf(nodes.map { it.string("id") }) }
     val ids = nodes.map { it.string("id") }.filter { it in chosen }
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -1617,7 +1649,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(tr(R.string.share_servers), style = MaterialTheme.typography.headlineSmall)
                 // Only says why some servers are missing from the list.
-                if (nodes.size < source.objects("nodes").size) Text(tr(R.string.profiles_with_several_outbounds_are_shared).trim(),
+                if (notice != null) Text(tr(notice).trim(),
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 nodes.forEach { node ->
                     val nodeId = node.string("id")
@@ -1642,7 +1674,9 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
     if (node == null) { EmptyDetail(); return }
     val telegram = node.string("format") == "telegram"
     // A provider's server is hidden, so that its refresh keeps it out.
-    val remote = catalog.sourceFor(id).has("url")
+    val source = catalog.sourceFor(id)
+    val remote = source.has("url")
+    val canDelete = catalog.selected != id && source.objects("nodes").size > 1
     SettingsColumn {
         SettingsGroup {
             SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save),
@@ -1673,7 +1707,7 @@ private fun nameValidationError(text: String): String? = nameValidationErrorRes(
             if (refusal == null || refusal == "sharing_refresh_required") SettingsTile(tr(R.string.configuration), enabled = !state.busy) {
                 if (refusal == null) navigate("nodeConfig", id) else activity.repository.report(AppFailure(refusal))
             }
-            ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
+            if (canDelete) ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
                 if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2), false) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
                 else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete), true) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
             }
@@ -1783,7 +1817,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
 
 @Composable private fun ResetConnectionTile(state: AppState, activity: MainActivity, summary: String = "") {
     var confirm by rememberSaveable { mutableStateOf(false) }
-    ActionTile(tr(R.string.reset_connection), "reset", summary, enabled = resetConnectionAllowed(state.connection, state.busy), destructive = true) { confirm = true }
+    ActionTile(tr(R.string.reset_connection), "reset", summary, enabled = resetConnectionAllowed(state.controlConnection, state.busy), destructive = true) { confirm = true }
     if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text(tr(R.string.reset_connection_2)) },
         text = { Text(tr(R.string.automatic_recovery_will_stop_your_saved)) },
         confirmButton = { TextButton({ confirm = false; activity.run("repair") { activity.interaction.notice = tr(R.string.connection_reset_tap_connect_when_you) } },
@@ -1792,7 +1826,7 @@ internal fun resetConnectionAllowed(connection: String, busy: Boolean) = !busy &
 }
 
 @Composable private fun BackupSupportScreen(state: AppState, activity: MainActivity, navigate: (String, String) -> Unit) {
-    val active = state.connection in listOf("connected", "connecting", "paused", "disconnecting")
+    val active = state.controlConnection in listOf("connected", "connecting", "paused", "disconnecting")
     SettingsColumn {
         SettingsGroup(tr(R.string.encrypted_backup), tr(R.string.backups_contain_subscriptions_servers_and_routing)) {
             SettingsTile(tr(R.string.create_encrypted_backup), enabled = !state.busy) { navigate("backup", "") }

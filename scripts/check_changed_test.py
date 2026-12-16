@@ -79,6 +79,10 @@ class CheckChangedSelection(unittest.TestCase):
             self.write(f'Vendor/{fork}/flow_controller_connection.go')
             self.assertEqual(self.selection()[0], sorted(['go', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'swift'])
 
+    def test_the_compose_server_contract_fixture_also_runs_flutter(self):
+        self.write('Vendor/libXray/share/testdata/compose_server_cases.json')
+        self.assertEqual(self.selection()[0], sorted(['flutter', 'go', 'windows'] + LINT) if DESKTOP else ['flutter', 'go', 'ios', 'swift'])
+
     def test_documentation_only_runs_nothing(self):
         self.write('README.md', 'changed\n')
         self.write('docs/guide.md')
@@ -95,6 +99,12 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('test/windows_routing_qr.png')
         self.assertEqual(self.selection()[0], ['flutter', 'windows'] if DESKTOP else ['flutter'])
 
+    def test_desktop_snapshot_contract_fixture_runs_flutter_windows_and_swift(self):
+        self.write('test/fixtures/desktop_snapshot_contract.json', '{}\n')
+        selected, notes = self.selection()
+        self.assertEqual(selected, ['flutter', 'swift'] if MAC else ['flutter', 'windows'])
+        self.assertEqual(notes, '')
+
     def test_scripts_and_tun2proxy_map_to_their_own_checks(self):
         self.write('scripts/release_support.py')
         self.write('Vendor/tun2proxy/src/lib.rs')
@@ -104,12 +114,124 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('design/palette.json')
         self.assertEqual(self.selection(), (['scripts'], ''))
 
+    def test_diagnostics_allowlists_and_generated_files_select_all_consuming_checks(self):
+        cases = (
+            ('design/diagnostics_allowlists.json', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
+            ('lib/diagnostics_allowlists.g.dart', ['flutter', 'scripts', 'windows'], ['flutter', 'ios', 'scripts', 'swift']),
+            ('macos/Runner/DiagnosticsAllowlists.generated.swift', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
+            ('ios/Elarni/Elarni/Shared/DiagnosticsAllowlists.generated.swift', ['flutter', 'scripts'], ['flutter', 'ios', 'scripts', 'swift']),
+        )
+        for path, desktop_expected, mac_expected in cases:
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(self.selection(), (mac_expected if MAC else desktop_expected, ''), path)
+                (self.root / path).unlink()
+
     def test_the_shadowquic_client_runs_the_go_checks_that_start_it(self):
         for path in ('Vendor/shadowquic/shadowquic/src/lib.rs', 'native/elarni-shadowquic/src/lib.rs'):
             self.write(path)
             self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'], path)
             (self.root / path).unlink()
 
+    def test_probe_schedule_fixture_selects_all_replaying_checks(self):
+        path = 'native/elarni-domain/tests/fixtures/probe_schedule.json'
+        self.write(path)
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
+        )
+        (self.root / path).unlink()
+
+    def test_shared_version_folder_header_and_fixture_select_scripts_too(self):
+        for path in ('native/shared/version_folder.h', 'native/elarni-domain/tests/fixtures/version_folder_cases.json'):
+            self.write(path)
+            self.assertEqual(
+                self.selection()[0],
+                sorted(['rust', 'scripts', 'windows'] + LINT) if DESKTOP else ['ios', 'rust', 'scripts', 'swift'],
+                path,
+            )
+            (self.root / path).unlink()
+
+    def test_update_and_url_checks_fixture_selects_all_consuming_suites(self):
+        path = 'native/elarni-domain/tests/fixtures/update_and_url_checks.json'
+        self.write(path, '{}\n')
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
+        )
+        (self.root / path).unlink()
+        test_path = 'android/app/src/test/java/com/elarni/UpdateCheckTest.kt'
+        self.write(test_path)
+        self.assertEqual(self.selection(), (['android'], ''))
+
+    def test_protection_and_wifi_fixture_selects_all_replaying_checks(self):
+        path = 'native/elarni-domain/tests/fixtures/protection_and_wifi.json'
+        self.write(path)
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+        )
+        (self.root / path).unlink()
+        test_path = 'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt'
+        self.write(test_path)
+        self.assertEqual(self.selection(), (['android'], ''))
+
+    def test_shared_domain_fixtures_select_flutter_alongside_native_and_apple_checks(self):
+        for path in (
+            'native/elarni-domain/tests/fixtures/recovery_decisions.json',
+            'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
+            'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
+            'native/elarni-domain/tests/fixtures/per_app_routing.json',
+            'native/elarni-domain/tests/fixtures/settings_plan.json',
+            'native/elarni-domain/tests/fixtures/link_actions.json',
+            'native/elarni-domain/tests/fixtures/sharing_eligibility.json',
+            'native/elarni-domain/tests/fixtures/approval_eligibility.json',
+            'native/elarni-domain/tests/fixtures/dns_editor.json',
+            'native/elarni-domain/tests/fixtures/routing_changes.json',
+        ):
+            self.write(path, '{}\n')
+            self.assertEqual(
+                self.selection()[0],
+                sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+                if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+                path,
+            )
+            (self.root / path).unlink()
+
+    def test_route_plans_fixture_runs_all_contract_suites(self):
+        for path in (
+            'native/elarni-domain/tests/fixtures/route_plans.json',
+            'native/elarni-domain/tests/fixtures/subscription_fetch_options.json',
+            'native/elarni-domain/tests/fixtures/catalog_backup.json',
+        ):
+            self.write(path)
+            self.assertEqual(
+                self.selection()[0],
+                sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
+                if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
+                path,
+            )
+            (self.root / path).unlink()
+
+    def test_shared_go_and_rust_policy_and_input_fixtures_run_both_suites(self):
+        for path in (
+            'Vendor/libXray/share/testdata/client_input_cases.json',
+            'Vendor/libXray/share/provider_policy_lists.json',
+            'Vendor/libXray/share/testdata/provider_policy_cases.json',
+            'Vendor/libXray/share/testdata/xdns_cases.json',
+            'Vendor/libXray/share/testdata/xdns_capacity_cases.json',
+        ):
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(
+                    self.selection()[0],
+                    sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'],
+                    path,
+                )
+                (self.root / path).unlink()
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
                      'test/linux_desktop_host_test.cc',
@@ -131,6 +253,12 @@ class CheckChangedSelection(unittest.TestCase):
                 self.assertEqual(notes, '', path)
                 (self.root / path).unlink()
 
+    def test_shared_server_list_and_traffic_fixture_selects_flutter_swift_and_ios(self):
+        self.write('test/fixtures/server_list_and_traffic.json', '{}\n')
+        selected, notes = self.selection()
+        self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
+        self.assertEqual(notes, '')
+
     def test_apple_localization_edits_select_flutter_l10n_checks(self):
         self.write('ios/Elarni/Elarni/Localizable.xcstrings')
         selected, _ = self.selection()
@@ -139,6 +267,26 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('macos/Runner/ru.lproj/MainMenu.strings')
         selected, _ = self.selection()
         self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
+
+    def test_domain_fixture_edits_select_flutter_in_addition_to_native_checks(self):
+        self.write('native/elarni-domain/tests/fixtures/managed_refresh_schedule.json')
+        selected, notes = self.selection()
+        self.assertEqual(
+            selected,
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+        )
+        self.assertEqual(notes, '')
+
+    def test_catalog_mutations_fixture_selects_all_consuming_host_checks(self):
+        self.write('native/elarni-domain/tests/fixtures/catalog_mutations.json')
+        selected, notes = self.selection()
+        self.assertEqual(
+            selected,
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+        )
+        self.assertEqual(notes, '')
 
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group SIGTERM cleanup test')
     def test_sigterm_terminates_running_child_process_groups(self):
@@ -348,6 +496,16 @@ class CIJobSelection(unittest.TestCase):
 
     def test_code_shared_by_the_platforms_runs_every_job(self):
         for path in ('lib/app.dart', 'test/app_test.dart', 'Vendor/Xray-core/proxy/tuic/client.go', 'native/elarni-domain/src/lib.rs',
+                     'native/elarni-domain/tests/fixtures/probe_schedule.json',
+                     'native/elarni-domain/tests/fixtures/protection_and_wifi.json',
+                     'native/elarni-domain/tests/fixtures/recovery_decisions.json',
+                     'native/elarni-domain/tests/fixtures/recovery_lifecycle.json',
+                     'native/shared/version_folder.h', 'native/elarni-domain/tests/fixtures/version_folder_cases.json',
+                     'native/elarni-domain/tests/fixtures/settings_plan.json',
+                     'native/elarni-domain/tests/fixtures/catalog_mutations.json',
+                     'native/elarni-domain/tests/fixtures/catalog_backup.json',
+                     'native/elarni-domain/tests/fixtures/dns_editor.json',
+                     'native/elarni-domain/tests/fixtures/routing_changes.json',
                      'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
             self.assertEqual(self.jobs(path), self.ALL, path)
 

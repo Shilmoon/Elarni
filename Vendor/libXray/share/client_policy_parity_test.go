@@ -1,0 +1,398 @@
+package share
+
+import (
+	"bytes"
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// Embedded because check-android runs the test binary on a device, away from testdata/.
+//
+//go:embed testdata/provider_policy_cases.json
+var providerPolicyCasesJSON []byte
+
+type providerPolicyCorpus struct {
+	ECHConfigList []struct {
+		Name        string `json:"name"`
+		Value       string `json:"value"`
+		RepeatCount int    `json:"repeatCount"`
+		Accept      bool   `json:"accept"`
+	} `json:"echConfigList"`
+	FinalmaskAndTransport []struct {
+		Name   string `json:"name"`
+		Value  any    `json:"value"`
+		Accept bool   `json:"accept"`
+	} `json:"finalmaskAndTransport"`
+	ObservatoryURL []struct {
+		Name   string `json:"name"`
+		Value  string `json:"value"`
+		Accept bool   `json:"accept"`
+	} `json:"observatoryUrl"`
+	ObservatoryDuration []struct {
+		Name   string `json:"name"`
+		Kind   string `json:"kind"`
+		Value  any    `json:"value"`
+		Accept bool   `json:"accept"`
+	} `json:"observatoryDuration"`
+	ObservatorySection []struct {
+		Name                   string         `json:"name"`
+		Section                string         `json:"section"`
+		Outbounds              []any          `json:"outbounds"`
+		Value                  map[string]any `json:"value"`
+		Accept                 bool           `json:"accept"`
+		AcceptStrict           *bool          `json:"acceptStrict"`
+		WantRewrittenSelectors []string       `json:"wantRewrittenSelectors"`
+	} `json:"observatorySection"`
+	PolicyCases []struct {
+		Name   string `json:"name"`
+		Value  any    `json:"value"`
+		Accept bool   `json:"accept"`
+	} `json:"policyCases"`
+}
+
+func TestProviderPolicyListsEmbeddedAndCaseSemantics(t *testing.T) {
+	toSet := func(items ...string) map[string]bool {
+		m := make(map[string]bool, len(items))
+		for _, item := range items {
+			m[item] = true
+		}
+		return m
+	}
+	for name, tc := range map[string]struct {
+		got, want map[string]bool
+	}{
+		"safeTCPFinalMasks":       {safeTCPFinalMasks, toSet("filter", "fragment", "header-custom", "sudoku", "xmc")},
+		"safeUDPFinalMasks":       {safeUDPFinalMasks, toSet("filter", "mkcp-legacy", "noise", "salamander", "sudoku", "udphop")},
+		"allowedClientTransports": {allowedClientTransports, toSet("", "raw", "tcp", "xhttp", "splithttp", "kcp", "mkcp", "grpc", "ws", "websocket", "httpupgrade", "hysteria")},
+		"clientProxyProtocols":    {clientProxyProtocols, toSet("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic", "wireguard", "amneziawg")},
+		"envFields":               {envFields, toSet("address", "port", "listen", "rewriteaddress", "clientip", "ip", "sourceport", "localport", "vlessroute", "remoteports", "qtype", "servers", "hosts")},
+	} {
+		if !maps.Equal(tc.got, tc.want) {
+			t.Fatalf("%s mismatch: got %v, want %v", name, tc.got, tc.want)
+		}
+	}
+
+	for name, raw := range map[string]string{
+		"unknown field": `{"safeTcpFinalMasks":["filter"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"],"extra":[]}`,
+		"trailing JSON": string(providerPolicyListsJSON) + " {}",
+		"empty list":    `{"safeTcpFinalMasks":[],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
+		"duplicate":     `{"safeTcpFinalMasks":["filter","filter"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
+		"uppercase":     `{"safeTcpFinalMasks":["FILTER"],"safeUdpFinalMasks":["filter"],"allowedClientTransports":[""],"clientProxyProtocols":["vless"],"envFields":["address"]}`,
+	} {
+		if _, err := parseProviderPolicyLists([]byte(raw)); err == nil {
+			t.Errorf("parseProviderPolicyLists unexpectedly accepted %s", name)
+		}
+	}
+
+	// Pin Go's case-insensitive clientProxyProtocols lookup in validateObservatorySection
+	// (distinct from Rust compiler::is_client_protocol's exact-lowercase check), while import
+	// still rejects uppercase outbound protocols via checkClientProfile.
+	if err := validateObservatorySection(
+		map[string]any{"subjectSelector": []any{"proxy"}}, false,
+		[]any{map[string]any{"tag": "proxy", "protocol": "VLESS"}}, true,
+	); err != nil {
+		t.Fatalf("validateObservatorySection should keep strings.ToLower(proto): %v", err)
+	}
+	upperRaw := []byte(`{"outbounds":[{"tag":"proxy","protocol":"VLESS","settings":{"address":"127.0.0.1","port":443,"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}}]}`)
+	if _, err := checkClientProfile(upperRaw); err == nil {
+		t.Fatal("checkClientProfile unexpectedly accepted uppercase protocol")
+	}
+}
+
+func TestProviderPolicyParityCorpus(t *testing.T) {
+	dec := json.NewDecoder(bytes.NewReader(providerPolicyCasesJSON))
+	dec.DisallowUnknownFields()
+	var corpus providerPolicyCorpus
+	if err := dec.Decode(&corpus); err != nil {
+		t.Fatalf("decode provider_policy_cases.json: %v", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		t.Fatalf("unexpected trailing token in provider_policy_cases.json: %v", err)
+	}
+	if len(corpus.ECHConfigList) < 25 || len(corpus.FinalmaskAndTransport) < 70 ||
+		len(corpus.ObservatoryURL) < 35 || len(corpus.ObservatoryDuration) < 25 ||
+		len(corpus.ObservatorySection) < 18 || len(corpus.PolicyCases) < 40 {
+		t.Fatalf("unexpectedly small corpus: ech=%d finalmask=%d url=%d dur=%d obs=%d policy=%d",
+			len(corpus.ECHConfigList), len(corpus.FinalmaskAndTransport), len(corpus.ObservatoryURL),
+			len(corpus.ObservatoryDuration), len(corpus.ObservatorySection), len(corpus.PolicyCases))
+	}
+
+	for _, tc := range corpus.ECHConfigList {
+		input := tc.Value
+		if tc.RepeatCount > 1 {
+			input = strings.Repeat(tc.Value, tc.RepeatCount)
+		}
+		if err := validateStaticECHConfigList(input); (err == nil) != tc.Accept {
+			t.Errorf("echConfigList/%s: err=%v, want accept=%v", tc.Name, err, tc.Accept)
+		}
+	}
+	for _, tc := range corpus.FinalmaskAndTransport {
+		if err := validateClientPolicy(tc.Value, "", clientPolicyOptions{}); (err == nil) != tc.Accept {
+			t.Errorf("finalmaskAndTransport/%s: err=%v, want accept=%v", tc.Name, err, tc.Accept)
+		}
+	}
+	for _, tc := range corpus.ObservatoryURL {
+		if err := validatePublicObservatoryURL(tc.Value, http.MethodGet); (err == nil) != tc.Accept {
+			t.Errorf("observatoryUrl/%s (%q): err=%v, want accept=%v", tc.Name, tc.Value, err, tc.Accept)
+		}
+	}
+
+	proxyOutbounds := []any{map[string]any{"tag": "proxy", "protocol": "vless"}}
+	for _, tc := range corpus.ObservatoryDuration {
+		switch tc.Kind {
+		case "interval":
+			if err := validateObservatorySection(map[string]any{"probeInterval": tc.Value}, false, proxyOutbounds, false); (err == nil) != tc.Accept {
+				t.Errorf("observatoryDuration/probeInterval/%s: err=%v, want accept=%v", tc.Name, err, tc.Accept)
+			}
+			if err := validateObservatorySection(map[string]any{"pingConfig": map[string]any{"interval": tc.Value}}, true, proxyOutbounds, false); (err == nil) != tc.Accept {
+				t.Errorf("observatoryDuration/pingConfig.interval/%s: err=%v, want accept=%v", tc.Name, err, tc.Accept)
+			}
+		case "timeout":
+			if err := validateObservatorySection(map[string]any{"pingConfig": map[string]any{"timeout": tc.Value}}, true, proxyOutbounds, false); (err == nil) != tc.Accept {
+				t.Errorf("observatoryDuration/pingConfig.timeout/%s: err=%v, want accept=%v", tc.Name, err, tc.Accept)
+			}
+		default:
+			t.Fatalf("unexpected observatoryDuration kind %q", tc.Kind)
+		}
+	}
+
+	for _, tc := range corpus.ObservatorySection {
+		isBurst := tc.Section == "burstObservatory"
+		if !isBurst && tc.Section != "observatory" {
+			t.Fatalf("unexpected observatorySection %q", tc.Section)
+		}
+		if err := validateObservatorySection(tc.Value, isBurst, tc.Outbounds, false); (err == nil) != tc.Accept {
+			t.Errorf("observatorySection/import/%s: err=%v, want accept=%v", tc.Name, err, tc.Accept)
+		}
+		wantStrict := tc.Accept
+		if tc.AcceptStrict != nil {
+			wantStrict = *tc.AcceptStrict
+		}
+		if err := validateObservatorySection(tc.Value, isBurst, tc.Outbounds, true); (err == nil) != wantStrict {
+			t.Errorf("observatorySection/strict/%s: err=%v, want acceptStrict=%v", tc.Name, err, wantStrict)
+		}
+		if len(tc.WantRewrittenSelectors) > 0 {
+			rewritten := maps.Clone(tc.Value)
+			sel := make([]any, len(tc.WantRewrittenSelectors))
+			for i, s := range tc.WantRewrittenSelectors {
+				sel[i] = s
+			}
+			rewritten["subjectSelector"] = sel
+			if err := validateObservatorySection(rewritten, isBurst, tc.Outbounds, true); err != nil {
+				t.Errorf("observatorySection/rewritten-strict/%s: %v", tc.Name, err)
+			}
+		}
+	}
+	for _, tc := range corpus.PolicyCases {
+		if err := validateClientPolicy(tc.Value, "", clientPolicyOptions{}); (err == nil) != tc.Accept {
+			t.Errorf("policyCases/%s: err=%v, want accept=%v", tc.Name, err, tc.Accept)
+		}
+	}
+}
+
+func compiledRoutingEntries(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(compiledRoutingJSON, &top); err != nil {
+		t.Fatalf("unmarshal compiled_routing.json: %v", err)
+	}
+	entries := make(map[string]json.RawMessage)
+	for name, raw := range top {
+		if name == "rule-sets" {
+			var ruleSets struct {
+				Combined json.RawMessage   `json:"combined"`
+				Alone    []json.RawMessage `json:"alone"`
+			}
+			if err := json.Unmarshal(raw, &ruleSets); err != nil {
+				t.Fatalf("unmarshal rule-sets: %v", err)
+			}
+			entries["rule-sets/combined"] = ruleSets.Combined
+			for i, alone := range ruleSets.Alone {
+				entries[fmt.Sprintf("rule-sets/alone/%d", i)] = alone
+			}
+			continue
+		}
+		entries[name] = raw
+	}
+	return entries
+}
+
+func isTunnelShapedConfig(raw []byte) bool {
+	var cfg struct {
+		Inbounds []struct {
+			Protocol string `json:"protocol"`
+		} `json:"inbounds"`
+	}
+	if json.Unmarshal(raw, &cfg) != nil {
+		return false
+	}
+	var hasTun, hasSocks bool
+	for _, in := range cfg.Inbounds {
+		hasTun = hasTun || in.Protocol == "tun"
+		hasSocks = hasSocks || in.Protocol == "socks"
+	}
+	return hasTun && hasSocks
+}
+
+func TestExecutionBoundaryAcceptsCompiledRoutingFixtures(t *testing.T) {
+	entries := compiledRoutingEntries(t)
+	if len(entries) < 15 {
+		t.Fatalf("expected compiled routing fixtures, got %d", len(entries))
+	}
+	tunnelCount := 0
+	for _, name := range slices.Sorted(maps.Keys(entries)) {
+		raw := entries[name]
+		if err := ValidateClientFileAccess(raw); err != nil {
+			t.Errorf("ValidateClientFileAccess rejected compiled fixture %s: %v", name, err)
+		}
+		if isTunnelShapedConfig(raw) {
+			tunnelCount++
+			if out, err := WindowsTunnelConfig(raw, "elarni-fixture"); err != nil {
+				t.Errorf("WindowsTunnelConfig rejected compiled tunnel fixture %s: %v", name, err)
+			} else if !json.Valid(out) {
+				t.Errorf("WindowsTunnelConfig produced invalid JSON for %s", name)
+			}
+		}
+	}
+	if tunnelCount < 10 {
+		t.Fatalf("expected at least 10 tunnel-shaped compiled fixtures, got %d", tunnelCount)
+	}
+}
+
+func TestExecutionBoundaryRejectsPostCompilationMutations(t *testing.T) {
+	baseRaw := compiledRoutingEntries(t)["tun-profile"]
+	if len(baseRaw) == 0 {
+		t.Fatal("missing tun-profile compiled fixture")
+	}
+	if err := ValidateClientFileAccess(baseRaw); err != nil {
+		t.Fatalf("baseline ValidateClientFileAccess failed: %v", err)
+	}
+	if _, err := WindowsTunnelConfig(baseRaw, "elarni-fixture"); err != nil {
+		t.Fatalf("baseline WindowsTunnelConfig failed: %v", err)
+	}
+
+	cloneBase := func() map[string]any {
+		var cfg map[string]any
+		if err := json.Unmarshal(baseRaw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	marshal := func(v any) []byte {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	ensureMap := func(parent map[string]any, key string) map[string]any {
+		if m, ok := parent[key].(map[string]any); ok {
+			return m
+		}
+		m := map[string]any{}
+		parent[key] = m
+		return m
+	}
+
+	t.Run("ValidateClientFileAccess", func(t *testing.T) {
+		mutations := map[string]struct {
+			mutate        func(map[string]any)
+			importAccepts bool
+		}{
+			"wireguard omitted noKernelTun": {importAccepts: true, mutate: func(c map[string]any) {
+				c["outbounds"] = append(c["outbounds"].([]any), map[string]any{
+					"tag": "wg", "protocol": "wireguard", "settings": map[string]any{"peers": []any{map[string]any{"endpoint": "wg.example:51820"}}},
+				})
+			}},
+			"wireguard null noKernelTun": {importAccepts: true, mutate: func(c map[string]any) {
+				c["outbounds"] = append(c["outbounds"].([]any), map[string]any{
+					"tag": "wg", "protocol": "wireguard", "settings": map[string]any{"noKernelTun": nil, "peers": []any{map[string]any{"endpoint": "wg.example:51820"}}},
+				})
+			}},
+			"amneziawg omitted noKernelTun": {importAccepts: true, mutate: func(c map[string]any) {
+				c["outbounds"] = append(c["outbounds"].([]any), map[string]any{
+					"tag": "awg", "protocol": "amneziawg", "settings": map[string]any{"peers": []any{map[string]any{"endpoint": "awg.example:51820"}}},
+				})
+			}},
+			"observatory empty wildcard matching freedom": {importAccepts: true, mutate: func(c map[string]any) {
+				c["observatory"] = map[string]any{"subjectSelector": []any{""}, "probeURL": "https://probe.example/generate_204"}
+			}},
+			"top-level inbound tproxy": {importAccepts: true, mutate: func(c map[string]any) {
+				c["inbounds"].([]any)[1].(map[string]any)["streamSettings"] = map[string]any{"sockopt": map[string]any{"tproxy": "tproxy"}}
+			}},
+			"injected script": {mutate: func(c map[string]any) {
+				c["routing"].(map[string]any)["script"] = "return 'direct'"
+			}},
+			"injected webhook": {mutate: func(c map[string]any) {
+				c["routing"].(map[string]any)["rules"].([]any)[0].(map[string]any)["webhook"] = map[string]any{"url": "http://127.0.0.1/hook"}
+			}},
+		}
+		for name, tc := range mutations {
+			t.Run(name, func(t *testing.T) {
+				cfg := cloneBase()
+				tc.mutate(cfg)
+				raw := marshal(cfg)
+				if tc.importAccepts {
+					if err := validateImportClientPolicy(raw); err != nil {
+						t.Fatalf("expected import policy to accept %s before execution boundary: %v", name, err)
+					}
+				}
+				if err := ValidateClientFileAccess(raw); err == nil {
+					t.Fatalf("ValidateClientFileAccess unexpectedly accepted %s", name)
+				}
+			})
+		}
+	})
+
+	t.Run("WindowsTunnelConfig", func(t *testing.T) {
+		mutations := map[string]func(map[string]any){
+			"sendThrough set": func(c map[string]any) {
+				c["outbounds"].([]any)[0].(map[string]any)["sendThrough"] = "192.0.2.1"
+			},
+			"reverse section set": func(c map[string]any) {
+				c["reverse"] = map[string]any{"bridges": []any{map[string]any{"tag": "b", "domain": "rev.example"}}}
+			},
+			"useSystemHosts null": func(c map[string]any) {
+				ensureMap(c, "dns")["useSystemHosts"] = nil
+			},
+			"disallowed top-level section key": func(c map[string]any) {
+				c["api"] = map[string]any{"tag": "api"}
+			},
+			"observatory wildcard matching freedom": func(c map[string]any) {
+				c["observatory"] = map[string]any{"subjectSelector": []any{""}, "probeURL": "https://probe.example/generate_204"}
+			},
+			"env in dns hosts": func(c map[string]any) {
+				ensureMap(ensureMap(c, "dns"), "hosts")["secret.example"] = "env:SECRET"
+			},
+			"env in outbound address": func(c map[string]any) {
+				ensureMap(c["outbounds"].([]any)[0].(map[string]any), "settings")["address"] = "env:SECRET"
+			},
+			"invalid ECH dynamic resolver": func(c map[string]any) {
+				stream := ensureMap(c["outbounds"].([]any)[0].(map[string]any), "streamSettings")
+				stream["security"] = "tls"
+				ensureMap(stream, "tlsSettings")["echConfigList"] = "https://dns.example/dns-query"
+			},
+			"invalid finalmask xdns": func(c map[string]any) {
+				ensureMap(c["outbounds"].([]any)[0].(map[string]any), "streamSettings")["finalmask"] = map[string]any{
+					"udp": []any{map[string]any{"type": "xdns"}},
+				}
+			},
+		}
+		for name, mutate := range mutations {
+			t.Run(name, func(t *testing.T) {
+				cfg := cloneBase()
+				mutate(cfg)
+				if _, err := WindowsTunnelConfig(marshal(cfg), "elarni-fixture"); err == nil {
+					t.Fatalf("WindowsTunnelConfig unexpectedly accepted %s", name)
+				}
+			})
+		}
+	})
+}

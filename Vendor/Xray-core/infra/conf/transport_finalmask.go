@@ -881,15 +881,26 @@ type XDNSResolver struct {
 }
 
 type XDNS struct {
-	Domains   []XDNSDomain   `json:"domains"`
-	Resolvers []XDNSResolver `json:"resolvers"`
-	ExtraPoll int32          `json:"extraPoll"`
+	Domains          []XDNSDomain   `json:"domains"`
+	Resolvers        []XDNSResolver `json:"resolvers"`
+	QueriesPerSecond *int32         `json:"queriesPerSecond,omitempty"`
+	ExtraPoll        int32          `json:"extraPoll"`
 }
 
 func (c *XDNS) Build() (proto.Message, error) {
+	var rate int32
+	if c.QueriesPerSecond != nil {
+		rate = *c.QueriesPerSecond
+		if rate < 1 || rate > xdns.MaxQueriesPerSecond {
+			return nil, errors.New("xdns: queriesPerSecond outside 1..1000")
+		}
+	}
 	var domains []*xdns.DomainProto
 	var resolvers []*xdns.ResolverProto
 	for i := range c.Domains {
+		if c.Domains[i].Edns0 < 0 || c.Domains[i].Edns0 > xdns.MaxEDNS0 {
+			return nil, errors.New("xdns: invalid edns0")
+		}
 		if c.Domains[i].LenLimit == 0 {
 			c.Domains[i].LenLimit = 255
 		}
@@ -901,7 +912,7 @@ func (c *XDNS) Build() (proto.Message, error) {
 			if err != nil {
 				return nil, err
 			}
-			errors.LogInfo(context.Background(), domain.Show())
+			errors.LogInfo(context.Background(), "xdns question capacity ", domain.Capacity())
 			domains = append(domains, &xdns.DomainProto{
 				Name:       c.Domains[i].Names[j],
 				LenLimit:   c.Domains[i].LenLimit,
@@ -980,7 +991,7 @@ func (c *XDNS) Build() (proto.Message, error) {
 	if c.ExtraPoll < 0 || c.ExtraPoll > 3 {
 		return nil, errors.New("c.ExtraPoll < 0 || c.ExtraPoll > 3")
 	}
-	return &xdns.Config{Domains: domains, Resolvers: resolvers, ExtraPoll: c.ExtraPoll}, nil
+	return &xdns.Config{Domains: domains, Resolvers: resolvers, ExtraPoll: c.ExtraPoll, QueriesPerSecond: rate}, nil
 }
 
 type XMC struct {

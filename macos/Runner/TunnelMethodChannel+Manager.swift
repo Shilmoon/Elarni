@@ -288,7 +288,12 @@ extension TunnelMethodChannel {
         try await setOnDemand(selected,
           enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
           retainingProtection: settingsStore.current.retainsProtection,
-          untrustedWiFi: untrustedWiFiArmed && !automationConfiguration.enabled)
+          untrustedWiFi: AppleProtectionPolicy.isUntrustedWiFiArmed(
+            connectOnUntrustedWiFi: settingsStore.current.connectOnUntrustedWiFi,
+            coordinatorArmed: commands.untrustedWiFiArmed,
+            intentConnected: true,
+            recoveryEnabled: automationConfiguration.enabled
+          ))
         // Reads overlap: the cached manager shows a rule another read is still saving. That read, or the next
         // one, takes the connection over once the system has confirmed the rule.
         guard onDemandWrites == 0 else { return }
@@ -305,8 +310,12 @@ extension TunnelMethodChannel {
   }
   /// Recovery restarts the tunnel itself while connected, so the Wi-Fi rule then waits as On Demand does.
   var untrustedWiFiArmed: Bool {
-    settingsStore.current.connectOnUntrustedWiFi && commands.untrustedWiFiArmed &&
-      (commands.intent != .connected || !automationConfiguration.enabled)
+    AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: settingsStore.current.connectOnUntrustedWiFi,
+      coordinatorArmed: commands.untrustedWiFiArmed,
+      intentConnected: commands.intent == .connected,
+      recoveryEnabled: automationConfiguration.enabled
+    )
   }
   @MainActor
   func setOnDemand(_ selected: NETunnelProviderManager, enabled: Bool,
@@ -314,8 +323,14 @@ extension TunnelMethodChannel {
                            configurationChanged: Bool = false,
                            untrustedWiFi: Bool = false) async throws {
     // Retained protection must let the OS replace a dead provider before app retries run.
-    let rules: [NEOnDemandRule] = (enabled || retainingProtection) ? [NEOnDemandRuleConnect()]
-      : untrustedWiFi ? TunnelCommandCoordinator.untrustedWiFiRules(trusted: settingsStore.current.trustedWiFiNetworks) : []
+    let rules = AppleProtectionPolicy.onDemandRules(
+      allowOnDemand: true,
+      onDemandEnabled: enabled,
+      retainsProtection: retainingProtection,
+      connectOnUntrustedWiFi: settingsStore.current.connectOnUntrustedWiFi,
+      untrustedWiFiArmed: untrustedWiFi,
+      trustedWiFiNetworks: settingsStore.current.trustedWiFiNetworks
+    )
     func policyMatches() -> Bool {
       selected.isOnDemandEnabled == !rules.isEmpty &&
         TunnelCommandCoordinator.sameRules(selected.onDemandRules ?? [], rules)
@@ -384,7 +399,7 @@ extension TunnelMethodChannel {
       let revision = try store.routing.runtimeRevision(subscriptionID: requestedSubscriptionID)
       // For recovery as the caller leaves it, so that the tunnel is not switched a second time for it.
       let candidate = try makePlan(secretRef: requestedRef, routingRevision: revision,
-        automation: Self.afterManualChoice(automationConfiguration, node: id, subscriptionID: requestedSubscriptionID))
+        automation: automationConfiguration.afterManualChoice(nodeID: id, subscriptionID: requestedSubscriptionID))
       try store.beginSelectionPublication()
       var activated = false
       var restartedProvider = false
@@ -424,7 +439,7 @@ extension TunnelMethodChannel {
             try await connect(automatic: false)
             try await waitForConnected()
           } else {
-            do { try await switchProvider(plan: previousPlan, selected: current) }
+            do { try await switchProvider(plan: previousPlan, selected: current, running: candidate) }
             catch RunnerTunnelError.bridgeLost { try await fullRestartProvider(current, plan: previousPlan) }
           }
           try Task.checkCancellation()
@@ -459,9 +474,10 @@ extension TunnelMethodChannel {
     let plan = try makePlan(secretRef: secretRef, routingRevision: revision)
     try await persistPlan(plan)
   }
+  /// `running`: the plan the provider runs when the system has not saved it.
   @MainActor
   func switchProvider(plan: Data, selected: NETunnelProviderManager, refreshOnly: Bool = false,
-                      debugFault: Data? = nil, automatic: Bool = false, rollback: Bool = false,
+                      debugFault: Data? = nil, automatic: Bool = false, rollback: Bool = false, running: Data? = nil,
                       onMutated: () -> Void = {}) async throws {
     try Task.checkCancellation()
     let candidate = try JSONSerialization.jsonObject(with: plan) as? [String: Any]
@@ -534,8 +550,10 @@ extension TunnelMethodChannel {
     onMutated()
     do {
       responseData = try await withTaskCancellationHandler {
-        // The provider bounds a switch at 15 s and then says whether the old core still runs.
-        try await sendProviderMessage(request, session: session, timeout: 20)
+        // The provider bounds a switch with the plan that runs (TunnelPlan.switchSeconds) and then says whether the
+        // old core still runs.
+        try await sendProviderMessage(request, session: session,
+          timeout: AutomationPolicy.switchSeconds(plan: plan, retained: running ?? corePlanUnsaved ?? saved) + 5)
       } onCancel: {
         Task { @MainActor in try? session.sendProviderMessage(cancellation) { _ in } }
       }
@@ -660,10 +678,8 @@ extension TunnelMethodChannel {
        installed.providerBundleIdentifier == tunnelProtocol.providerBundleIdentifier,
        installed.serverAddress == tunnelProtocol.serverAddress,
        (installed.providerConfiguration as NSDictionary?)?.isEqual(to: tunnelProtocol.providerConfiguration ?? [:]) == true,
-       installed.includeAllNetworks == tunnelProtocol.includeAllNetworks,
+       settingsStore.current.protectionSettings.matches(installed),
        installed.excludeLocalNetworks == tunnelProtocol.excludeLocalNetworks,
-       installed.enforceRoutes == tunnelProtocol.enforceRoutes,
-       installed.disconnectOnSleep == tunnelProtocol.disconnectOnSleep,
        selected.isEnabled && selected.localizedDescription == "Elarni" {
       configurationChanged = false
     }
@@ -726,8 +742,11 @@ extension TunnelMethodChannel {
   /// the user explicitly disconnects or reconnects.
   @MainActor
   func allowsAutomaticProviderRestart(_ selected: NETunnelProviderManager) -> Bool {
-    !settingsStore.current.retainsProtection
-      && (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
+    AppleProtectionPolicy.allowsAutomaticProviderRestart(
+      includeAllNetworks: settingsStore.current.includeAllNetworks,
+      protectOnFailure: settingsStore.current.protectOnFailure,
+      installedIncludeAllNetworks: (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true
+    )
   }
   @MainActor
   func canAutoRestartBridge() -> Bool {
@@ -762,7 +781,9 @@ extension TunnelMethodChannel {
   @MainActor
   func waitForConnected() async throws {
     let selected = try await loadManager()
-    for attempt in 0..<300 {
+    // A provider's reserve group connects once its core has a verdict: as long as the provider gives its start.
+    let plan = (selected.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data
+    for attempt in 0..<Int(AutomationPolicy.startSeconds(plan: plan) / 0.05) {
       try Task.checkCancellation()
       if selected.connection.status == .connected { return }
       if attempt > 10 && [.disconnected, .invalid].contains(selected.connection.status) {
@@ -866,15 +887,17 @@ extension TunnelMethodChannel {
   /// (native/elarni-domain/src/rule_sets.rs), and one it leaves out is not moved to. None for a pinned
   /// server, and none where the tunnel's settings admit no recovery (recoverySettingsHold). Routing rules
   /// do not matter here as they do to the app's own checks: the core's probes go through the server they
-  /// check.
+  /// check. A provider's reserve group (`reserve`) is the core's alone, with nothing the app checks or moves
+  /// by, so the kill switch level and the tunnel's routes do not matter to it either: it needs only the
+  /// backend whose core holds several servers.
   /// `edited`: for recovery as the user is changing it, whose order is taken as given.
   func coreFailover(nodeID: String, routingRevision: RuntimeRoutingRevision?, store: SubscriptionStore,
-                    automation: AutomationConfiguration, edited: Bool,
+                    automation: AutomationConfiguration, edited: Bool, reserve: [String] = [],
                     settings overrideSettings: AppTunnelSettings? = nil) -> [String: Any]? {
     let effectiveSettings = overrideSettings ?? settingsStore.current
     guard automation.enabled, automation.policy != .fixed, automation.nodeIDs.contains(nodeID), !automation.targets.isEmpty,
           let subscription = try? store.subscriptionID(nodeID: nodeID),
-          recoverySettingsHold(for: effectiveSettings) else { return nil }
+          reserve.isEmpty ? recoverySettingsHold(for: effectiveSettings) : !effectiveSettings.xrayTunEnabled else { return nil }
     // A subscription's servers share its rules; a profile that cannot be read gives its servers no tunnel.
     var rules: [String: [String: Any]?] = [:]
     func ruled(_ source: String) -> [String: Any]? {
@@ -910,18 +933,13 @@ extension TunnelMethodChannel {
     }
     let servers = AutomationPolicy.standIns(eligible, kept: kept, limit: AutomationPolicy.coreServerLimit)
     guard !servers.isEmpty else { return nil }
-    return ["servers": servers, "targets": automation.targets.map(\.url), "members": servers.map { members[$0] ?? [:] }]
-  }
-
-  /// Recovery's configuration once the user picked `node` by hand: it becomes the primary, and the
-  /// allowed backups stay.
-  static func afterManualChoice(_ configuration: AutomationConfiguration, node: String, subscriptionID: String) -> AutomationConfiguration {
-    guard configuration.enabled else { return configuration }
-    var next = configuration
-    next.nodeIDs = [node] + (next.policy == .fixed ? [] : next.nodeIDs.filter { $0 != node }.prefix(999))
-    next.russianEntryNodeIDs = next.russianEntryNodeIDs?.filter(next.nodeIDs.contains)
-    next.subscriptionID = subscriptionID
-    return next
+    var failover: [String: Any] = ["servers": servers, "targets": automation.targets.map(\.url), "members": servers.map { members[$0] ?? [:] }]
+    // A provider's reserve group names its metered servers, only while the core holds the whole group.
+    let group = automation.nodeIDs.filter { $0 != nodeID }.compactMap { try? store.outboundRef(nodeID: $0) }
+    if !reserve.isEmpty, group.count == automation.nodeIDs.count - 1, Set(group).isSubset(of: servers) {
+      failover["reserve"] = reserve.compactMap { try? store.outboundRef(nodeID: $0) }
+    }
+    return failover
   }
 
   /// `automation`: recovery's configuration the plan is for, when it is not the current one yet.
@@ -959,9 +977,12 @@ extension TunnelMethodChannel {
     if baseSettings.xrayTunEnabled {
       plan["backend"] = "xrayTun"
     }
+    // A provider's reserve group runs the core's selector on its automatic entry while the user's recovery is off.
+    let core = AutomationConfiguration.core(automation ?? automationConfiguration,
+                                            group: store.providerGroup(nodeID: nodeID))
     if format == "xrayProfile", let failover = coreFailover(nodeID: nodeID, routingRevision: routingRevision, store: store,
-         automation: automation ?? automationConfiguration,
-         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false,
+         automation: core.configuration,
+         edited: automation.map { $0.nodeIDs != automationConfiguration.nodeIDs } ?? false, reserve: core.reserve,
          settings: baseSettings) {
       plan["failover"] = failover
     }

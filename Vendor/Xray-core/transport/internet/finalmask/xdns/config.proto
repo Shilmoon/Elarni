@@ -30,4 +30,5 @@ message Config {
   repeated DomainProto domains = 1;
   repeated ResolverProto resolvers = 2;
   int32 extra_poll = 3;
+  int32 queries_per_second = 4;
 }

@@ -7,7 +7,20 @@ import WidgetKit
 @MainActor @Observable
 final class IOSVPNController {
   private(set) var status: NEVPNStatus = .disconnected
-  private(set) var provider: [String: Any] = [:]
+  private(set) var provider: [String: Any] = [:] {
+    didSet { invalidateGroupChecks(after: oldValue) }
+  }
+  private func invalidateGroupChecks(after oldProvider: [String: Any]) {
+    let previous = oldProvider["failover"] as? [String: Any]
+    let current = provider["failover"] as? [String: Any]
+    if previous?["reserveGroup"] as? Bool == true || current?["reserveGroup"] as? Bool == true {
+      let old = previous?["active"] as? String, active = current?["active"] as? String
+      if old != active || previous?["instance"] as? String != current?["instance"] as? String ||
+          previous?["switches"] as? Int != current?["switches"] as? Int {
+        if let ref = old ?? active { onGroupMove?(ref, active ?? ref) }
+      }
+    }
+  }
   private(set) var connectedAt: Date?
   /// When the connected server started failing the extension's traffic check.
   private(set) var noTrafficSince: Date?
@@ -26,9 +39,11 @@ final class IOSVPNController {
   /// Whether Connect on untrusted Wi-Fi may install its rules now; the app model decides.
   @ObservationIgnored var untrustedWiFiArmed: () -> Bool = { false }
   /// Called when VPN status changes so the app model can flush or clear pending live updates.
+  @ObservationIgnored var onGroupMove: ((String, String) -> Void)?
   @ObservationIgnored var onStatusChange: (() -> Void)?
   /// Invoked after `persist()` saves a plan so the model can stop treating its digest as rolled back.
   @ObservationIgnored var onPersistedPlan: ((Data) -> Void)?
+  @ObservationIgnored private var publishedWidget: ConnectionWidgetStatus.State?
   /// Injectable preference loader so tests can exercise duplicate-manager load and repair without OS VPN preferences.
   @ObservationIgnored var loadPreferences: (() async throws -> [NETunnelProviderManager])?
   private static func isActive(_ status: NEVPNStatus) -> Bool {
@@ -44,11 +59,20 @@ final class IOSVPNController {
   var noTraffic: Bool { providerReady && provider["liveness"] as? String == "noTraffic" }
   /// Small probes pass, but two transfer checks in a row stalled: the server's network cuts transfers off.
   var stalled: Bool { providerReady && provider["liveness"] as? String == "stalled" }
-  /// The provider holds routes but carries no traffic until it is restarted, or a bridge restart left it down.
+  /// The provider holds routes but carries no traffic until it is restarted, or a bridge restart left it down, or a
+  /// provider's reserve group has no server that answers.
   var failed: Bool {
     (active && CoreRestartBudget.coreFailed(provider))
-      || (!active && bridgeRestartFailed)
+      || (!active && bridgeRestartFailed) || groupExhausted
   }
+  /// A provider's reserve group whose core found no server that answers: a failed connection, while its core runs on
+  /// and keeps looking. Recovery is the core's alone (the app's own is off for a group), and clears this once it has one.
+  var groupExhausted: Bool {
+    guard providerReady, let failover = provider["failover"] as? [String: Any] else { return false }
+    return failover["reserveGroup"] as? Bool == true && failover["exhausted"] as? Bool == true
+  }
+  /// What the widget and Control Center show (ConnectionWidgetStatus).
+  var widgetState: ConnectionWidgetStatus.State { ConnectionWidgetStatus.state([status], groupExhausted: groupExhausted) }
   /// The provider's packet bridge stopped on its own; only a full provider restart recovers it.
   var bridgeLost: Bool { active && CoreRestartBudget.bridgeLost(provider) }
   /// Whether stopping and starting the provider automatically is safe: under failure protection (Include all
@@ -56,8 +80,11 @@ final class IOSVPNController {
   /// stopping the failed provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
   /// the user explicitly disconnects or reconnects.
   func allowsAutomaticProviderRestart(settings: IOSTunnelSettings) -> Bool {
-    !settings.retainsProtection
-      && (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
+    AppleProtectionPolicy.allowsAutomaticProviderRestart(
+      includeAllNetworks: settings.includeAllNetworks,
+      protectOnFailure: settings.protectOnFailure,
+      installedIncludeAllNetworks: (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true
+    )
   }
   var extensionID: String { (Bundle.main.bundleIdentifier ?? "com.elarni.ios.Elarni") + ".ElarniPacketTunnel" }
   var savedPlan: Data? { (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data }
@@ -134,13 +161,14 @@ final class IOSVPNController {
     status = manager?.connection.status ?? .disconnected
     connectedAt = manager?.connection.connectedDate
     if status == .connected { bridgeRestartFailed = false }
-    if !active { provider = [:] }
-    let widgetState = ConnectionWidgetStatus.state([status])
+    if !active { provider = [:]; stateReceived = stateRequest }
+    let wasWidget = publishedWidget ?? ConnectionWidgetStatus.state([wasStatus]), widgetState = self.widgetState
+    publishedWidget = widgetState
     ConnectionWidgetStatus.publish(state: widgetState)
     // Control Center shows the toggle's last value until the app reloads it.
     if active != wasActive { ControlCenter.shared.reloadControls(ofKind: ConnectionControlIntent.kind) }
     // The widget also tells connecting from connected.
-    if widgetState != ConnectionWidgetStatus.state([wasStatus]) {
+    if widgetState != wasWidget {
       WidgetCenter.shared.reloadTimelines(ofKind: ConnectionWidgetStatus.kind)
     }
     if status != wasStatus { onStatusChange?() }
@@ -161,20 +189,19 @@ final class IOSVPNController {
     tunnel.providerBundleIdentifier = extensionID
     tunnel.serverAddress = "Elarni"
     tunnel.providerConfiguration = ["planPayload": data, "planDigest": Data(SHA256.hash(data: data))]
-    tunnel.includeAllNetworks = settings.includeAllNetworks
-    tunnel.enforceRoutes = settings.enforceRoutes
-    tunnel.disconnectOnSleep = settings.disconnectOnSleep
+    let protection = settings.protectionSettings
+    protection.apply(to: tunnel)
     selected.protocolConfiguration = tunnel
     selected.localizedDescription = "Elarni"
     selected.isEnabled = true
     // As on macOS, failure protection keeps On Demand so iOS replaces a dead provider.
-    if allowOnDemand && (settings.onDemandEnabled || settings.retainsProtection) {
-      let rule = NEOnDemandRuleConnect(); rule.interfaceTypeMatch = .any
-      selected.onDemandRules = [rule]; selected.isOnDemandEnabled = true
-    } else if settings.connectOnUntrustedWiFi == true && untrustedWiFiArmed() {
-      selected.onDemandRules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: settings.trustedWiFiNetworks ?? [])
-      selected.isOnDemandEnabled = true
-    } else { selected.onDemandRules = nil; selected.isOnDemandEnabled = false }
+    let rules = AppleProtectionPolicy.onDemandRules(
+      allowOnDemand: allowOnDemand,
+      settings: protection,
+      untrustedWiFiArmed: untrustedWiFiArmed()
+    )
+    selected.onDemandRules = rules.isEmpty ? nil : rules
+    selected.isOnDemandEnabled = !rules.isEmpty
     do { try await selected.saveToPreferences() }
     catch {
       // The system kept what it had, and so does this copy of it: `savedPlan` is what a start by the system
@@ -202,7 +229,8 @@ final class IOSVPNController {
     try Task.checkCancellation()
     try session.startTunnel()
     updateStatus()
-    let deadline = Date().addingTimeInterval(30)
+    // A provider's reserve group connects once its core has a verdict (TunnelPlan.startSeconds).
+    let deadline = Date().addingTimeInterval(max(30, AutomationPolicy.startSeconds(plan: data) + 5))
     var started = active
     while true {
       try Task.checkCancellation()
@@ -328,12 +356,26 @@ final class IOSVPNController {
     try await manager.loadFromPreferences()
   }
 
+  @ObservationIgnored private var stateRequest = 0
+  @ObservationIgnored private var stateReceived = 0
+
   func refreshProvider() async throws {
     updateStatus()
     guard connected else { noTrafficSince = nil; return }
-    do { provider = try await message(Data("state".utf8), timeout: 5) }
-    catch { provider = [:]; noTrafficSince = nil; throw error }
+    stateRequest += 1
+    let request = stateRequest
+    let reply: [String: Any]
+    do { reply = try await message(Data("state".utf8), timeout: 5) }
+    catch {
+      if request > stateReceived && !groupExhausted { provider = [:]; noTrafficSince = nil }
+      throw error
+    }
+    guard request > stateReceived, connected else { return }
+    stateReceived = request
+    let wasExhausted = groupExhausted
+    provider = reply
     noTrafficSince = noTraffic ? noTrafficSince ?? Date() : nil
+    if groupExhausted != wasExhausted { updateStatus() }
   }
 
   /// The running extension's log after a line number; it also applies the level the app last chose.
@@ -354,14 +396,14 @@ final class IOSVPNController {
       previous.runtimeSettings.matchesForLiveSwitch(candidate.runtimeSettings) && previous.socksPort == candidate.socksPort && previous.mtu == candidate.mtu
   }
 
-  func replacePlan(_ data: Data, settings: IOSTunnelSettings,
+  func replacePlan(_ data: Data, settings: IOSTunnelSettings, running: Data? = nil,
                    automatic: Bool = false,
                    allowBridgeRestart: () -> Bool = { true },
                    onMutated: () -> Void = {}) async throws {
-    if connected && !bridgeLost && Self.canSwitchLive(from: savedPlan, to: data) {
+    if connected && !bridgeLost && Self.canSwitchLive(from: running ?? savedPlan, to: data) {
       onMutated()
       do {
-        try await switchPlan(data)
+        try await switchPlan(data, running: running)
         return
       } catch IOSAppError.bridgeLost {
         // The packet bridge died before or during the live switch; fall through to a full restart
@@ -403,13 +445,14 @@ final class IOSVPNController {
     try await connect(data, settings: settings, preserveOnDemandOnFailure: automatic && settings.retainsProtection)
   }
 
-  func switchPlan(_ data: Data) async throws {
+  func switchPlan(_ data: Data, running: Data? = nil) async throws {
     let id = UUID().uuidString
     let digest = Data(SHA256.hash(data: data))
     let request = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "switch", "operationID": id,
       "envelope": ["payload": data.base64EncodedString(), "digest": digest.base64EncodedString()]])
     let response: [String: Any]
-    do { response = try await message(request, timeout: 20) }
+    // The provider bounds a switch (TunnelPlan.switchSeconds) and then says whether the old core still runs.
+    do { response = try await message(request, timeout: AutomationPolicy.switchSeconds(plan: data, retained: running ?? savedPlan) + 5) }
     catch {
       if let session = manager?.connection as? NETunnelProviderSession,
          let cancel = try? JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": "cancelSwitch", "operationID": id]) {

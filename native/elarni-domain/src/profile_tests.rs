@@ -2587,6 +2587,77 @@ fn unavailable_balancer_members_close_their_routes_without_disabling_healthy_mem
 }
 
 #[test]
+fn a_failover_balancer_outlives_its_first_server_without_an_address() {
+    // A provider's reserve group starts while its first server's name has no address: the core's
+    // selector moves to another member, so its balancer stays, and the tunnel is usable through
+    // the members that have an address.
+    let config = compile(
+        json!({"outbounds": [node("A", "a.example.com"), node("B", "b.example.com"), node("R", "r.example.com")],
+        "routing": {"rules": [{"type":"field", "network":"tcp,udp", "balancerTag":"pool"}],
+            "balancers":[{"tag":"pool", "selector":["elarni-exact:A"]}]}}),
+        None,
+    );
+    let resolved: std::collections::BTreeMap<String, String> = [
+        ("b.example.com".into(), "192.0.2.2".into()),
+        ("r.example.com".into(), "192.0.2.3".into()),
+    ]
+    .into();
+    let unavailable: std::collections::BTreeSet<String> = ["a.example.com".into()].into();
+    let members: std::collections::BTreeSet<String> = ["A".into(), "B".into(), "R".into()].into();
+    let prepared = crate::profile::prepare_config_with_failover(
+        config.clone(),
+        &resolved,
+        &unavailable,
+        true,
+        &Default::default(),
+        Some(("pool", &members)),
+    )
+    .unwrap();
+    assert_eq!(prepared["outbounds"][0]["protocol"], "blackhole");
+    assert_eq!(prepared["routing"]["balancers"][0]["tag"], "pool");
+    // Xray refuses a balancer without a selector: the closed one stays.
+    assert_eq!(
+        prepared["routing"]["balancers"][0]["selector"],
+        json!(["elarni-exact:A"])
+    );
+    assert!(
+        prepared["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| rule["balancerTag"] == "pool")
+    );
+    // Without the selector the balancer goes, and the tunnel has no usable path.
+    assert!(
+        crate::profile::prepare_config(
+            config.clone(),
+            &resolved,
+            &unavailable,
+            true,
+            &Default::default()
+        )
+        .is_err()
+    );
+    // With no member that has an address, nothing is usable either.
+    assert!(
+        crate::profile::prepare_config_with_failover(
+            config,
+            &Default::default(),
+            &[
+                "a.example.com".into(),
+                "b.example.com".into(),
+                "r.example.com".into()
+            ]
+            .into(),
+            true,
+            &Default::default(),
+            Some(("pool", &members)),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn an_unreachable_selected_member_closes_the_tunnel_even_with_an_unrouted_sibling() {
     // The group carries all traffic; the other member exists but nothing routes to it.
     let config = compile(
@@ -6849,5 +6920,268 @@ fn wildcard_view_keeps_canonical_exact_targets_distinct() {
             )
         };
         assert_ne!(view("127.0.0.2"), view("127.0.0.3"));
+    }
+}
+
+mod provider_policy_parity {
+    use std::collections::BTreeSet;
+
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    use crate::compiler::is_client_protocol;
+    use crate::profile::{
+        is_allowed_client_transport, is_env_field, provider_policy_lists,
+        validate_and_rewrite_observatory, validate_provider_policy,
+        validate_public_observatory_url, validate_static_ech_config_list,
+    };
+
+    const POLICY_LISTS_JSON: &str =
+        include_str!("../../../Vendor/libXray/share/provider_policy_lists.json");
+    const POLICY_CASES_JSON: &str =
+        include_str!("../../../Vendor/libXray/share/testdata/provider_policy_cases.json");
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct RawLists {
+        safe_tcp_final_masks: Vec<String>,
+        safe_udp_final_masks: Vec<String>,
+        allowed_client_transports: Vec<String>,
+        client_proxy_protocols: Vec<String>,
+        env_fields: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct PolicyCorpus {
+        ech_config_list: Vec<EchCase>,
+        finalmask_and_transport: Vec<ValueCase>,
+        observatory_url: Vec<StringCase>,
+        observatory_duration: Vec<DurationCase>,
+        observatory_section: Vec<ObservatorySectionCase>,
+        policy_cases: Vec<ValueCase>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct EchCase {
+        name: String,
+        value: String,
+        #[serde(default)]
+        repeat_count: usize,
+        accept: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StringCase {
+        name: String,
+        value: String,
+        accept: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ValueCase {
+        name: String,
+        value: Value,
+        accept: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DurationCase {
+        name: String,
+        kind: String,
+        value: Value,
+        accept: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct ObservatorySectionCase {
+        name: String,
+        section: String,
+        outbounds: Value,
+        value: Value,
+        accept: bool,
+        #[serde(default)]
+        #[allow(dead_code)]
+        accept_strict: Option<bool>,
+        #[serde(default)]
+        want_rewritten_selectors: Option<Vec<String>>,
+    }
+
+    #[test]
+    fn shared_static_policy_lists_match_and_preserve_case_semantics() {
+        let raw: RawLists = serde_json::from_str(POLICY_LISTS_JSON).expect("raw policy lists");
+        let lists = provider_policy_lists();
+        let expected: [(&str, &Vec<String>, &BTreeSet<String>, &str); 5] = [
+            (
+                "safeTcpFinalMasks",
+                &raw.safe_tcp_final_masks,
+                &lists.safe_tcp_final_masks,
+                "filter,fragment,header-custom,sudoku,xmc",
+            ),
+            (
+                "safeUdpFinalMasks",
+                &raw.safe_udp_final_masks,
+                &lists.safe_udp_final_masks,
+                "filter,mkcp-legacy,noise,salamander,sudoku,udphop",
+            ),
+            (
+                "allowedClientTransports",
+                &raw.allowed_client_transports,
+                &lists.allowed_client_transports,
+                ",raw,tcp,xhttp,splithttp,kcp,mkcp,grpc,ws,websocket,httpupgrade,hysteria",
+            ),
+            (
+                "clientProxyProtocols",
+                &raw.client_proxy_protocols,
+                &lists.client_proxy_protocols,
+                "vless,vmess,trojan,shadowsocks,socks,http,hysteria,tuic,shadowquic,wireguard,amneziawg",
+            ),
+            (
+                "envFields",
+                &raw.env_fields,
+                &lists.env_fields,
+                "address,port,listen,rewriteaddress,clientip,ip,sourceport,localport,vlessroute,remoteports,qtype,servers,hosts",
+            ),
+        ];
+        for (label, vec, set, want) in expected {
+            assert_eq!(vec.len(), set.len(), "{label} contains duplicate entries");
+            for entry in vec {
+                assert_eq!(entry, &entry.to_ascii_lowercase(), "{label}: {entry:?}");
+            }
+            let want_set: BTreeSet<String> = want.split(',').map(str::to_owned).collect();
+            assert_eq!(*set, want_set, "{label}");
+        }
+
+        // Pin exact lowercase semantics for compiler::is_client_protocol (Go uses strings.ToLower).
+        for proto in &lists.client_proxy_protocols {
+            assert!(is_client_protocol(proto), "expected {proto} accepted");
+            assert!(
+                !is_client_protocol(&proto.to_ascii_uppercase()),
+                "compiler::is_client_protocol must stay exact-lowercase for {proto}"
+            );
+        }
+        assert!(!is_client_protocol("freedom") && !is_client_protocol("blackhole"));
+        for transport in &lists.allowed_client_transports {
+            assert!(is_allowed_client_transport(transport));
+            assert!(is_allowed_client_transport(&transport.to_ascii_uppercase()));
+        }
+        assert!(!is_allowed_client_transport("xdrive") && !is_allowed_client_transport("unix"));
+        for field in &lists.env_fields {
+            assert!(is_env_field(field));
+        }
+        assert!(!is_env_field("remarks") && !is_env_field("path"));
+    }
+
+    #[test]
+    fn shared_provider_policy_parity_corpus() {
+        let corpus: PolicyCorpus =
+            serde_json::from_str(POLICY_CASES_JSON).expect("parse provider_policy_cases.json");
+        assert!(corpus.ech_config_list.len() >= 25);
+        assert!(corpus.finalmask_and_transport.len() >= 70);
+        assert!(corpus.observatory_url.len() >= 35);
+        assert!(corpus.observatory_duration.len() >= 25);
+        assert!(corpus.observatory_section.len() >= 18);
+        assert!(corpus.policy_cases.len() >= 40);
+
+        for case in &corpus.ech_config_list {
+            let input = if case.repeat_count > 1 {
+                case.value.repeat(case.repeat_count)
+            } else {
+                case.value.clone()
+            };
+            assert_eq!(
+                validate_static_ech_config_list(&input).is_ok(),
+                case.accept,
+                "echConfigList/{}",
+                case.name
+            );
+        }
+        for case in &corpus.finalmask_and_transport {
+            assert_eq!(
+                validate_provider_policy(&case.value).is_ok(),
+                case.accept,
+                "finalmaskAndTransport/{}",
+                case.name
+            );
+        }
+        for case in &corpus.observatory_url {
+            assert_eq!(
+                validate_public_observatory_url(&case.value).is_ok(),
+                case.accept,
+                "observatoryUrl/{}",
+                case.name
+            );
+        }
+
+        let proxy_tags: BTreeSet<String> = ["proxy".to_owned()].into_iter().collect();
+        for case in &corpus.observatory_duration {
+            match case.kind.as_str() {
+                "interval" => {
+                    let mut obs = json!({"outbounds": [{"tag": "proxy", "protocol": "vless"}], "observatory": {"probeInterval": case.value}});
+                    assert_eq!(
+                        validate_and_rewrite_observatory(&mut obs, &proxy_tags).is_ok(),
+                        case.accept,
+                        "observatoryDuration/probeInterval/{}",
+                        case.name
+                    );
+                    let mut burst = json!({"outbounds": [{"tag": "proxy", "protocol": "vless"}], "burstObservatory": {"pingConfig": {"interval": case.value}}});
+                    assert_eq!(
+                        validate_and_rewrite_observatory(&mut burst, &proxy_tags).is_ok(),
+                        case.accept,
+                        "observatoryDuration/pingConfig.interval/{}",
+                        case.name
+                    );
+                }
+                "timeout" => {
+                    let mut burst = json!({"outbounds": [{"tag": "proxy", "protocol": "vless"}], "burstObservatory": {"pingConfig": {"timeout": case.value}}});
+                    assert_eq!(
+                        validate_and_rewrite_observatory(&mut burst, &proxy_tags).is_ok(),
+                        case.accept,
+                        "observatoryDuration/pingConfig.timeout/{}",
+                        case.name
+                    );
+                }
+                other => panic!("unexpected observatoryDuration kind {other:?}"),
+            }
+        }
+
+        for case in &corpus.observatory_section {
+            let tags: BTreeSet<String> = case
+                .outbounds
+                .as_array()
+                .expect("outbounds array")
+                .iter()
+                .filter_map(|ob| ob.get("tag").and_then(Value::as_str).map(str::to_owned))
+                .collect();
+            let mut owned = json!({"outbounds": case.outbounds, &case.section: case.value});
+            assert_eq!(
+                validate_and_rewrite_observatory(&mut owned, &tags).is_ok(),
+                case.accept,
+                "observatorySection/{}",
+                case.name
+            );
+            if let Some(want) = &case.want_rewritten_selectors {
+                assert_eq!(
+                    owned[&case.section]["subjectSelector"],
+                    json!(want),
+                    "observatorySection/{} rewritten selectors",
+                    case.name
+                );
+            }
+        }
+
+        for case in &corpus.policy_cases {
+            assert_eq!(
+                validate_provider_policy(&case.value).is_ok(),
+                case.accept,
+                "policyCases/{}",
+                case.name
+            );
+        }
     }
 }

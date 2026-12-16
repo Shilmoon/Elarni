@@ -1,6 +1,7 @@
 //! Provider configurations retain their routing graph; Elarni owns local resources.
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,14 @@ pub struct ProfileEndpoint {
     pub supports_tcp_probe: bool,
     pub addresses: Vec<String>,
     pub domain_strategy: String,
+    /// `XDNS_RESOLVER` for an address an XDNS outbound sends its questions to: one of several
+    /// the outbound can do without, written as it stays. None for the server an outbound dials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
+
+/// The `ProfileEndpoint::role` of an XDNS resolver.
+pub(crate) const XDNS_RESOLVER: &str = "xdnsResolver";
 
 pub struct CompiledProfile {
     pub config: Vec<u8>,
@@ -1699,6 +1707,69 @@ pub(crate) fn has_invalid_dialer_proxy(outbound: &Value) -> bool {
     false
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PerAppTargetEligibilityRequest {
+    pub(crate) servers: BTreeMap<String, Value>,
+    pub(crate) rules: Vec<PerAppTargetRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PerAppTargetRule {
+    pub(crate) id: String,
+    pub(crate) server_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PerAppTargetEligibilityResponse {
+    pub(crate) schema_version: u32,
+    pub(crate) chained: Vec<String>,
+    pub(crate) missing: Vec<String>,
+    pub(crate) chained_servers: Vec<String>,
+}
+
+fn per_app_server_is_chained(server: &Value) -> bool {
+    let Some(object) = server.as_object() else {
+        return false;
+    };
+    let outbound = match object.get("outbounds") {
+        Some(outbounds) => match outbounds.as_array().and_then(|items| items.first()) {
+            Some(first) if first.is_object() => first,
+            _ => return false,
+        },
+        None => server,
+    };
+    !has_invalid_dialer_proxy(outbound) && !outbound_dependency_paths(outbound).is_empty()
+}
+
+pub(crate) fn per_app_target_eligibility(
+    request: &PerAppTargetEligibilityRequest,
+) -> PerAppTargetEligibilityResponse {
+    let mut chained_server_set = BTreeSet::new();
+    for (server_id, server) in &request.servers {
+        if per_app_server_is_chained(server) {
+            chained_server_set.insert(server_id.as_str());
+        }
+    }
+    let mut chained = Vec::new();
+    let mut missing = Vec::new();
+    for rule in &request.rules {
+        if !request.servers.contains_key(&rule.server_id) {
+            missing.push(rule.id.clone());
+        } else if chained_server_set.contains(rule.server_id.as_str()) {
+            chained.push(rule.id.clone());
+        }
+    }
+    PerAppTargetEligibilityResponse {
+        schema_version: 1,
+        chained,
+        missing,
+        chained_servers: chained_server_set.into_iter().map(str::to_owned).collect(),
+    }
+}
+
 pub(crate) fn outbound_dependencies(outbound: &Value) -> Vec<&str> {
     let mut result = Vec::new();
     if let Some(tag) = nonempty_tag(outbound.pointer("/streamSettings/sockopt/dialerProxy")) {
@@ -1797,6 +1868,26 @@ fn profile_endpoints_internal<'a>(
             .filter(|value| value.is_object())
             .map(|_| format!("{base}/streamSettings"));
         let settings = &outbound["settings"];
+        if crate::xdns_policy::carries(outbound) {
+            // XDNS sends to its resolvers from sockets of its own, set up as the outbound's are.
+            // The server's address is logical: nothing looks it up or dials it.
+            let strategy = endpoint_strategy(outbound, outbound.get("streamSettings"));
+            for (path, address) in crate::xdns_policy::resolvers(outbound)? {
+                endpoints.push(ProfileEndpoint {
+                    host: address.to_string(),
+                    port: 53,
+                    address_path: format!("{base}{path}"),
+                    stream_path: None,
+                    endpoint_string: true,
+                    physical: true,
+                    supports_tcp_probe: false,
+                    addresses: vec![address.to_string()],
+                    domain_strategy: strategy.unwrap_or("AsIs").to_owned(),
+                    role: Some(XDNS_RESOLVER.to_owned()),
+                });
+            }
+            continue;
+        }
         if freedom_redirect {
             let redirect = redirect.unwrap();
             if redirect.starts_with(':') {
@@ -1828,6 +1919,7 @@ fn profile_endpoints_internal<'a>(
                 supports_tcp_probe: false,
                 addresses: Vec::new(),
                 domain_strategy: String::new(),
+                role: None,
             });
         } else if matches!(
             outbound["protocol"].as_str(),
@@ -1871,6 +1963,7 @@ fn profile_endpoints_internal<'a>(
                     supports_tcp_probe: false,
                     addresses: Vec::new(),
                     domain_strategy: String::new(),
+                    role: None,
                 });
             }
         } else {
@@ -1950,7 +2043,8 @@ fn profile_endpoints_internal<'a>(
             (tag.as_str(), joined)
         })
         .collect();
-    for endpoint in &mut endpoints {
+    // A resolver is complete as read: a literal address that no host entry or stream describes.
+    for endpoint in endpoints.iter_mut().filter(|e| e.role.is_none()) {
         let index = endpoint
             .address_path
             .split('/')
@@ -2118,7 +2212,8 @@ fn compute_probe_lanes(config: &Value, endpoints: &[ProfileEndpoint]) -> Vec<Str
         .map_or(&[][..], Vec::as_slice);
     let mut lanes = BTreeSet::new();
     for endpoint in endpoints {
-        if !endpoint.physical {
+        // A probe dials a server; an XDNS resolver is none.
+        if !endpoint.physical || endpoint.role.is_some() {
             continue;
         }
         let Some(host) = normalize_probe_lane(&endpoint.host) else {
@@ -2213,9 +2308,10 @@ fn pin_selected_config(
     only: Option<&BTreeSet<String>>,
 ) -> Result<Value, CompileError> {
     migrate_removed_keys(&mut config)?;
+    // An XDNS resolver stays as the provider wrote it: an address already, with no TLS name.
     for endpoint in profile_endpoints(&config)?
         .into_iter()
-        .filter(|endpoint| endpoint.physical)
+        .filter(|endpoint| endpoint.physical && endpoint.role.is_none())
     {
         let protocol = endpoint
             .address_path
@@ -2337,32 +2433,77 @@ fn pin_selected_config(
 // Unresolvable physical hops cannot safely be left to resolve after the tunnel
 // captures DNS. Keep their tags as closed routes and remove them from pools.
 pub fn prepare_config(
-    mut config: Value,
+    config: Value,
     resolved: &BTreeMap<String, String>,
     unavailable: &BTreeSet<String>,
     pin: bool,
     pin_hosts: &BTreeSet<String>,
 ) -> Result<Value, CompileError> {
+    prepare_config_with_failover(config, resolved, unavailable, pin, pin_hosts, None)
+}
+
+/// `prepare_config` for a tunnel whose core runs a selector on `failover`'s balancer among its
+/// members (libXray's failover.go): that balancer stays with its closed selector when its pool
+/// empties, as when a provider's reserve group starts while its first server's name has no
+/// address, and its members that have an address count as reached.
+pub fn prepare_config_with_failover(
+    mut config: Value,
+    resolved: &BTreeMap<String, String>,
+    unavailable: &BTreeSet<String>,
+    pin: bool,
+    pin_hosts: &BTreeSet<String>,
+    failover: Option<(&str, &BTreeSet<String>)>,
+) -> Result<Value, CompileError> {
     migrate_removed_keys(&mut config)?;
     let endpoints = profile_endpoints(&config)?;
     let mut failed = BTreeSet::new();
-    for endpoint in endpoints.iter().filter(|endpoint| {
-        endpoint.physical
-            && (unavailable.contains(&endpoint.host)
-                || unavailable.contains(&endpoint.address_path))
-    }) {
+    let down = |endpoint: &ProfileEndpoint| {
+        unavailable.contains(&endpoint.host) || unavailable.contains(&endpoint.address_path)
+    };
+    let mut left_out = Vec::new();
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| endpoint.physical && down(endpoint))
+    {
         let index = endpoint
             .address_path
             .split('/')
             .nth(2)
             .and_then(|value| value.parse::<usize>().ok())
             .ok_or(CompileError::InvalidOutbound)?;
+        // The resolvers of an XDNS outbound are alternatives: it fails when none is left.
+        let base = format!("/outbounds/{index}/");
+        if endpoint.role.is_some()
+            && endpoints.iter().any(|other| {
+                other.role.is_some() && other.address_path.starts_with(&base) && !down(other)
+            })
+        {
+            left_out.push(endpoint.address_path.as_str());
+            continue;
+        }
         failed.insert(
             config["outbounds"][index]["tag"]
                 .as_str()
                 .ok_or(CompileError::InvalidOutbound)?
                 .to_owned(),
         );
+    }
+    // The last first, so that the paths of the ones before it stay good. A resolver object left
+    // with no address goes with its last one.
+    for path in left_out.into_iter().rev() {
+        let mut take = |path: &str| {
+            let (list, at) = path.rsplit_once('/')?;
+            let list = config.pointer_mut(list)?.as_array_mut()?;
+            let at = at.parse::<usize>().ok().filter(|at| *at < list.len())?;
+            list.remove(at);
+            Some(list.is_empty())
+        };
+        if take(path).ok_or(CompileError::InvalidOutbound)? {
+            let resolver = path.rsplit_once("/addrs/").map(|(resolver, _)| resolver);
+            resolver
+                .and_then(&mut take)
+                .ok_or(CompileError::InvalidOutbound)?;
+        }
     }
     let outbounds = config["outbounds"]
         .as_array_mut()
@@ -2401,9 +2542,12 @@ pub fn prepare_config(
             .and_then(Value::as_array_mut)
         {
             for balancer in balancers.iter_mut() {
+                // The selector picks the failover balancer's server itself.
+                let selected = failover.is_some_and(|(tag, _)| balancer["tag"] == tag);
                 let selectors = balancer["selector"]
                     .as_array_mut()
                     .ok_or(CompileError::InvalidRoute)?;
+                let closed = selectors.clone();
                 let removed = selectors
                     .iter()
                     .filter_map(Value::as_str)
@@ -2414,7 +2558,11 @@ pub fn prepare_config(
                         failed.iter().any(|tag| selector_matches(tag, selector))
                     })
                 });
-                if selectors.is_empty() {
+                if selectors.is_empty() && selected {
+                    // Xray refuses a balancer without a selector: it keeps the closed one, and
+                    // the selector moves to a member that has an address.
+                    *selectors = closed;
+                } else if selectors.is_empty() {
                     // A surviving explicit fallback still serves an empty pool.
                     let fallback = balancer["fallbackTag"]
                         .as_str()
@@ -2462,6 +2610,11 @@ pub fn prepare_config(
                 });
             }
         }
+        // The core restores a missing group member in place. Its routing and DNS
+        // must already be installed when its outbound comes back.
+        if let Some((_, members)) = failover {
+            failed.retain(|tag| !members.contains(tag));
+        }
         cleanup_failed_rule_sets(&mut config, &failed);
         // Do not report a usable tunnel when its only client path is closed. A
         // client counts only if routing reaches it: a rule, a balancer or the default.
@@ -2492,6 +2645,11 @@ pub fn prepare_config(
                 continue;
             }
             routed.extend(balancer["fallbackTag"].as_str());
+            if let Some((tag, members)) = failover
+                && balancer["tag"] == tag
+            {
+                routed.extend(members.iter().map(String::as_str));
+            }
             for selector in balancer["selector"]
                 .as_array()
                 .into_iter()
@@ -2589,6 +2747,7 @@ fn append_endpoint(
         supports_tcp_probe: false,
         addresses: Vec::new(),
         domain_strategy: String::new(),
+        role: None,
     });
     Ok(())
 }
@@ -2646,43 +2805,37 @@ fn external_geodata(text: &str) -> bool {
     false
 }
 
-fn is_env_field(folded: &str) -> bool {
-    matches!(
-        folded,
-        "address"
-            | "port"
-            | "listen"
-            | "rewriteaddress"
-            | "clientip"
-            | "ip"
-            | "sourceport"
-            | "localport"
-            | "vlessroute"
-            | "remoteports"
-            | "qtype"
-            | "servers"
-            | "hosts"
-    )
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ProviderPolicyLists {
+    pub(crate) safe_tcp_final_masks: BTreeSet<String>,
+    pub(crate) safe_udp_final_masks: BTreeSet<String>,
+    pub(crate) allowed_client_transports: BTreeSet<String>,
+    pub(crate) client_proxy_protocols: BTreeSet<String>,
+    pub(crate) env_fields: BTreeSet<String>,
 }
 
-fn is_allowed_client_transport(network: &str) -> bool {
-    matches!(
-        network.to_ascii_lowercase().as_str(),
-        "" | "raw"
-            | "tcp"
-            | "xhttp"
-            | "splithttp"
-            | "kcp"
-            | "mkcp"
-            | "grpc"
-            | "ws"
-            | "websocket"
-            | "httpupgrade"
-            | "hysteria"
-    )
+pub(crate) fn provider_policy_lists() -> &'static ProviderPolicyLists {
+    static LISTS: OnceLock<ProviderPolicyLists> = OnceLock::new();
+    LISTS.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../Vendor/libXray/share/provider_policy_lists.json"
+        ))
+        .expect("embedded provider_policy_lists.json must be valid")
+    })
 }
 
-fn validate_static_ech_config_list(text: &str) -> Result<(), CompileError> {
+pub(crate) fn is_env_field(folded: &str) -> bool {
+    provider_policy_lists().env_fields.contains(folded)
+}
+
+pub(crate) fn is_allowed_client_transport(network: &str) -> bool {
+    provider_policy_lists()
+        .allowed_client_transports
+        .contains(&network.to_ascii_lowercase())
+}
+
+pub(crate) fn validate_static_ech_config_list(text: &str) -> Result<(), CompileError> {
     if text.is_empty() {
         return Ok(());
     }
@@ -2779,10 +2932,10 @@ fn validate_finalmask(mask: &serde_json::Map<String, Value>) -> Result<(), Compi
                         .find(|(k, _)| fold_key(k) == "type")
                         .and_then(|(_, v)| v.as_str())
                         .ok_or(CompileError::InvalidOutbound)?;
-                    if !matches!(
-                        kind.to_ascii_lowercase().as_str(),
-                        "filter" | "fragment" | "header-custom" | "sudoku" | "xmc"
-                    ) {
+                    if !provider_policy_lists()
+                        .safe_tcp_final_masks
+                        .contains(&kind.to_ascii_lowercase())
+                    {
                         return Err(CompileError::InvalidOutbound);
                     }
                 }
@@ -2800,10 +2953,10 @@ fn validate_finalmask(mask: &serde_json::Map<String, Value>) -> Result<(), Compi
                         .and_then(|(_, v)| v.as_str())
                         .ok_or(CompileError::InvalidOutbound)?;
                     let lower = kind.to_ascii_lowercase();
-                    if !matches!(
-                        lower.as_str(),
-                        "filter" | "mkcp-legacy" | "noise" | "salamander" | "sudoku" | "udphop"
-                    ) {
+                    if !provider_policy_lists()
+                        .safe_udp_final_masks
+                        .contains(&lower)
+                    {
                         return Err(CompileError::InvalidOutbound);
                     }
                     if lower == "noise"
@@ -2831,7 +2984,7 @@ pub(crate) fn validate_provider_policy(value: &Value) -> Result<(), CompileError
     validate_provider_policy_in(value, "")
 }
 
-fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
+pub(crate) fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
     let Some(root) = profile.as_object() else {
         return Err(CompileError::InvalidOutbound);
     };
@@ -2995,7 +3148,7 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn validate_public_observatory_url(raw: &str) -> Result<(), CompileError> {
+pub(crate) fn validate_public_observatory_url(raw: &str) -> Result<(), CompileError> {
     if raw.is_empty() {
         return Ok(());
     }
@@ -3055,7 +3208,7 @@ fn parse_go_duration_ns(input: &str) -> Option<i64> {
             rest = after_dot;
             while let Some(b) = rest.as_bytes().first().filter(|b| b.is_ascii_digit()) {
                 has_frac = true;
-                if frac_scale < 1_000_000_000 {
+                if frac_scale < 1_000_000_000_000_000_000 {
                     frac_part = frac_part * 10 + i128::from(b - b'0');
                     frac_scale *= 10;
                 }
@@ -3089,12 +3242,13 @@ fn parse_go_duration_ns(input: &str) -> Option<i64> {
     i64::try_from(total).ok()
 }
 
-fn validate_and_rewrite_observatory(
+pub(crate) fn validate_and_rewrite_observatory(
     owned: &mut Value,
     tags: &BTreeSet<String>,
 ) -> Result<(), CompileError> {
     const MIN_INTERVAL_NS: i64 = 10 * 1_000_000_000;
     const MAX_INTERVAL_NS: i64 = 24 * 3600 * 1_000_000_000;
+    const MIN_TIMEOUT_NS: i64 = 1_000_000;
     const MAX_TIMEOUT_NS: i64 = 60 * 1_000_000_000;
 
     let mut protocol_by_tag: BTreeMap<String, String> = BTreeMap::new();
@@ -3168,7 +3322,7 @@ fn validate_and_rewrite_observatory(
                 let text = timeout.as_str().ok_or(CompileError::InvalidRoute)?;
                 if !text.is_empty() {
                     let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
-                    if !(0..=MAX_TIMEOUT_NS).contains(&ns) {
+                    if ns != 0 && !(MIN_TIMEOUT_NS..=MAX_TIMEOUT_NS).contains(&ns) {
                         return Err(CompileError::InvalidRoute);
                     }
                 }

@@ -11,11 +11,13 @@ extension _ProxyCatalog on DesktopProxy {
   // The servers the selected one's core may move to by itself; none where
   // the core is not asked to.
   List<String> _coreBackups(DesktopCatalog catalog) => _coreFailover
-      ? DesktopAutomation.coreBackups(
-          catalogMap(catalog.data['automation'] ?? const {}),
-          catalog,
-        )
+      ? DesktopAutomation.coreBackups(_coreConfig(catalog), catalog)
       : const [];
+
+  // What the core's failover is built from: the user's recovery, or a
+  // provider's reserve group checked by the app's own pages.
+  CatalogMap _coreConfig(DesktopCatalog catalog) =>
+      DesktopAutomation.coreConfig(catalog, _livenessTargets);
 
   // Whether a tunnel started from [candidate] would give its core other
   // servers than one started from [before], or other pages to tell a working
@@ -28,12 +30,22 @@ extension _ProxyCatalog on DesktopProxy {
   ) async {
     final was = _coreBackups(before), now = _coreBackups(candidate);
     if (was.isEmpty && now.isEmpty) return false;
-    List<Object?> pages(DesktopCatalog catalog) => [
-      for (final target in catalogList(
-        catalogMap(catalog.data['automation'] ?? const {})['targets'],
-      ))
-        target['url'],
-    ];
+    // The pages, and which servers are a provider's reserve: a refresh that
+    // only moves a server between the tiers changes the core's request too.
+    // So does one that gives a member of the group another config: unlike a
+    // user's backup, the group is the provider's, which a refresh updates.
+    List<Object?> pages(DesktopCatalog catalog) {
+      final config = _coreConfig(catalog);
+      final reserve = config['reserveNodeIDs'] as List?;
+      return [
+        for (final target in catalogList(config['targets'])) target['url'],
+        ...?reserve,
+        if (reserve != null)
+          for (final id in config['nodeIDs'] as List? ?? const [])
+            catalog.node(id as String)['configurationRevision'] ?? id,
+      ];
+    }
+
     if (jsonEncode(pages(before)) != jsonEncode(pages(candidate))) return true;
     if (jsonEncode(was) == jsonEncode(now)) return false;
     // The compiler takes the first eight of the backups whose tunnel can
@@ -68,7 +80,7 @@ extension _ProxyCatalog on DesktopProxy {
     late final was = configs(before), now = configs(candidate);
     return DesktopAutomation.coreServersChanged(
       _coreNodes.values,
-      catalogMap(candidate.data['automation'] ?? const {}),
+      _coreConfig(candidate),
       candidate,
       revised: (id) => edited && was[id] != now[id],
     );
@@ -113,6 +125,8 @@ extension _ProxyCatalog on DesktopProxy {
   Future<_Prepared> _prepareTunnel(
     DesktopCatalog catalog, {
     bool reload = false,
+    void Function(void Function())? stageAddresses,
+    bool automatic = false,
   }) {
     final layout = reload ? _coreLayout : null;
     return _prepare(
@@ -120,18 +134,24 @@ extension _ProxyCatalog on DesktopProxy {
       catalog.node(layout?.server ?? catalog.selected!),
       reload: reload,
       backups: layout?.backups ?? _coreBackups(catalog),
+      stageAddresses: stageAddresses,
+      automatic: automatic,
     );
   }
 
   // reload prepares a configuration for the running tunnel to take as it is:
   // with the login and the server addresses the tunnel started with, since
   // another login or address would differ from it in more than routing rules.
+  // [stageAddresses] defers cache publication until a live restore succeeds.
+  // [automatic] is a start no user asked for.
   Future<_Prepared> _prepare(
     DesktopCatalog catalog,
     CatalogMap node, {
     bool reload = false,
     List<String> backups = const [],
     int? manualProbe,
+    void Function(void Function())? stageAddresses,
+    bool automatic = false,
   }) async {
     if (catalog.settings.xrayTunEnabled &&
         !catalog.settings.inboundAuthEnabled) {
@@ -183,6 +203,25 @@ extension _ProxyCatalog on DesktopProxy {
     }
 
     final resolved = <String, Object?>{}, unavailable = <String>[];
+    // The servers with an endpoint that cannot have an address on any
+    // network: its name blocked by the hosts it is found under, those hosts
+    // unreadable, or its own addresses none the settings take. Only a lookup
+    // that failed may answer on the next try.
+    final structural = <String>{};
+    // A provider group's members and reserve (docs/PROVIDERS.md).
+    final group = _coreConfig(catalog);
+    final members = [
+      for (final id in group['nodeIDs'] as List? ?? const [])
+        if (id is String) id,
+    ];
+    final reserve = {...?(group['reserveNodeIDs'] as List?)?.cast<String>()};
+    // A start of a group that no user asked for keeps a kept kill switch for
+    // its entry's name too, as for a backup's: the group starts on another
+    // member and asks for the entry again.
+    final keepGuard = automatic && reserve.isNotEmpty && backups.isNotEmpty;
+    final names = stageAddresses == null
+        ? null
+        : <String, List<InternetAddress>>{};
     // A start begins anew: only what this tunnel resolved may be given to its
     // reloads, never an address an earlier tunnel had for the host.
     final addresses = <String, String>{if (reload) ..._tunnelAddresses};
@@ -205,8 +244,10 @@ extension _ProxyCatalog on DesktopProxy {
     Future<void> resolve(CatalogMap endpoint) async {
       final owner = backup(endpoint), optional = owner != null;
       final path = endpoint['addressPath']! as String;
+      final server = owner ?? node['id']! as String;
       if (failedMappings.contains(path)) {
         unavailable.add(path);
+        structural.add(server);
         return;
       }
       // The endpoint as a whole, not only its host: its own address hints
@@ -225,8 +266,9 @@ extension _ProxyCatalog on DesktopProxy {
                 optional ? catalog.node(owner) : node,
               ),
               mapping: mappings[path],
-              optional: optional,
+              optional: optional || keepGuard,
               manualProbe: manualProbe,
+              names: names,
             )).first.address;
       } on Object catch (error) {
         // A declined clear of a crashed helper's kill switch is its own error.
@@ -237,6 +279,17 @@ extension _ProxyCatalog on DesktopProxy {
         if (manualProbe != null && _manualProbeGeneration != manualProbe)
           rethrow;
         unavailable.add(path);
+        final mapping = mappings[path];
+        if (mapping?['blocked'] == true ||
+            (mapping?['addresses'] as List? ??
+                    endpoint['addresses'] as List? ??
+                    const [])
+                .isNotEmpty ||
+            InternetAddress.tryParse(
+                  mapping?['alias'] as String? ?? endpoint['host']! as String,
+                ) !=
+                null)
+          structural.add(server);
       }
     }
 
@@ -254,6 +307,15 @@ extension _ProxyCatalog on DesktopProxy {
     } finally {
       await beside;
     }
+    // A provider group whose member cannot have an address is no group: its
+    // entry runs as any server does, and no reserve takes the traffic.
+    final whole = !members.any(structural.contains);
+    // A provider group's balancer stays while its first server's name has no
+    // address: the core starts on another member.
+    final kept = DesktopAutomation.preparedFailover(
+      compiled.failover,
+      whole ? reserve : const {},
+    );
     final CatalogMap prepared;
     try {
       prepared = await _domainOffCall('prepareConfig', {
@@ -265,6 +327,7 @@ extension _ProxyCatalog on DesktopProxy {
           for (final endpoint in physical)
             if (mappings.containsKey(endpoint['addressPath'])) endpoint['host'],
         }.toList(),
+        'failover': ?kept,
       });
     } on PlatformException catch (error) {
       // Without the servers that did not resolve, nothing is left to connect
@@ -276,33 +339,59 @@ extension _ProxyCatalog on DesktopProxy {
     // resolve: that app has no network, the others connect as before.
     if (perAppOnlyEndpoint(config, unavailable))
       _listener?.call('per_app_target_unresolved');
-    if (catalog.settings.xrayTunEnabled) {
-      _tunnelAddresses = addresses;
-      _tunnelNames = {
-        for (final endpoint in physical)
-          if (mappings[endpoint['addressPath']]?['alias'] as String? ??
-                  endpoint['host']! as String
-              case final name)
-            if (_hostAddresses[name] case final found?)
-              name: [for (final address in found) address.address],
-      };
+    final plan = backups.isEmpty
+        ? null
+        : DesktopAutomation.corePlan(
+            prepared: catalogMap(prepared['config']),
+            compiled: compiled.failover,
+            selected: node['id']! as String,
+            backups: backups,
+            targets: catalogList(group['targets']),
+            transfers: _transferTargets,
+            reserve: reserve,
+            whole: whole,
+            group: [
+              for (final id in members)
+                if (id != node['id']) id,
+            ],
+          );
+    // The balancer kept for a group's selector leads nowhere without one
+    // while the entry is closed.
+    if (kept != null && plan?.spec['reserve'] == null) {
+      final anchor = (kept['members'] as List).firstOrNull;
+      final outbounds = catalogList(catalogMap(prepared['config'])['outbounds']);
+      if (anchor == null || !outbounds.any((outbound) =>
+          outbound['tag'] == anchor &&
+          !const {'blackhole', 'block'}.contains(
+            (outbound['protocol'] as String?)?.toLowerCase(),
+          ))) {
+        throw desktopError('connection_failed');
+      }
+    }
+    void publishAddresses() {
+      if (names != null) _hostAddresses.addAll(names);
+      if (catalog.settings.xrayTunEnabled) {
+        _tunnelAddresses = addresses;
+        _tunnelNames = {
+          for (final endpoint in physical)
+            if (mappings[endpoint['addressPath']]?['alias'] as String? ??
+                    endpoint['host']! as String
+                case final name)
+              if (_hostAddresses[name] case final found?)
+                name: [for (final address in found) address.address],
+        };
+      }
+    }
+    if (stageAddresses == null) {
+      publishAddresses();
+    } else {
+      stageAddresses(publishAddresses);
     }
     return (
       config: jsonEncode(prepared['config']),
       server: node['id']! as String,
       backups: backups,
-      failover: backups.isEmpty
-          ? null
-          : DesktopAutomation.corePlan(
-              prepared: catalogMap(prepared['config']),
-              compiled: compiled.failover,
-              selected: node['id']! as String,
-              backups: backups,
-              targets: catalogList(
-                catalogMap(catalog.data['automation'])['targets'],
-              ),
-              transfers: _transferTargets,
-            ),
+      failover: plan,
     );
   }
 
@@ -330,7 +419,8 @@ extension _ProxyCatalog on DesktopProxy {
       'image': source == 'qrImage',
       'backup': source == 'backup',
     });
-    if (picked['path'] == null) throw desktopError('cancelled');
+    final path = picked['path'];
+    if (path is! String || path.isEmpty) throw desktopError('cancelled');
     final bytes = BytesBuilder(copy: false);
     final limit =
         (source == 'backup'
@@ -340,7 +430,7 @@ extension _ProxyCatalog on DesktopProxy {
             : 8) *
         1024 *
         1024;
-    await for (final chunk in File(picked['path']! as String).openRead()) {
+    await for (final chunk in File(path).openRead()) {
       if (bytes.length + chunk.length > limit)
         throw desktopError('import_too_large');
       bytes.add(chunk);
@@ -451,33 +541,17 @@ extension _ProxyCatalog on DesktopProxy {
 
   // Direct and Block rules and domestic DNS domains may name codes the geofiles
   // lack, which the core then skips; Proxy rules and servers need their codes.
+  // The core of a server under this profile may hold servers of other profiles
+  // behind it (DesktopAutomation.coreCandidates) and reads this profile's files
+  // for them when theirs come from the same links, so related profiles' lists
+  // stay optional here.
   CatalogMap _assetSelectors(DesktopCatalog catalog, CatalogMap route) {
-    final (:needed, :skipped) = DesktopAutomation.geodataNames(catalog, route);
-    final optional = {...skipped};
-    // The core of a server under this profile may hold servers of other
-    // profiles behind it, each with its own rules
-    // (DesktopAutomation.coreCandidates), and reads this profile's files for
-    // them when theirs come from the same links. Their codes stay in the
-    // files. None of them is needed here, and each is asked for by its name
-    // alone: the preparation refuses files that lack a code a rule negates,
-    // and this profile's must not fail for another's rule. The profile whose
-    // rule it is fails its own, and its servers then do not stand in.
-    final links = jsonEncode(DesktopAutomation.geofileLinks(route));
-    for (final other in catalog.routes) {
-      if (route['enabled'] != true ||
-          other['enabled'] != true ||
-          other['id'] == route['id'] ||
-          jsonEncode(DesktopAutomation.geofileLinks(other)) != links)
-        continue;
-      final theirs = DesktopAutomation.geodataNames(catalog, other);
-      for (final name in [...theirs.needed, ...theirs.skipped]) {
-        optional.add(DesktopAutomation.geodataList(name) ?? name);
-      }
-    }
-    return {
-      'selectors': needed.toList()..sort(),
-      'optional': optional.toList()..sort(),
-    };
+    final req = DesktopAutomation.geodataRequirements(
+      catalog,
+      route,
+      includeRelated: route['enabled'] == true,
+    );
+    return {'selectors': req.selectors, 'optional': req.optional};
   }
 
   Future<CatalogMap> _mutate(
@@ -515,7 +589,7 @@ extension _ProxyCatalog on DesktopProxy {
       _checkGeneration(generation);
       // Validate before fetching assets, journaling, or touching the runtime.
       candidate.validate();
-      _validateSettings(candidate.settings);
+      _validateSettings(candidate);
       // Never tear down an active Kill Switch (TUN, kept guard, or System proxy
       // fail-closed block) during an automatic refresh with no replacement.
       final killSwitchActive =
@@ -549,11 +623,17 @@ extension _ProxyCatalog on DesktopProxy {
           'Geoipurl',
           'Geositeurl',
         ].any((key) => profile[key] != oldProfile[key]);
+        final hasGeofileLinks = DesktopAutomation.geofileLinks(
+          route,
+        ).any((link) => link is String && link.isNotEmpty);
         // Skipped codes depend on the rules with complete files too.
         final assetInputsChanged =
-            profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
-            jsonEncode(_assetSelectors(candidate, route)) !=
-                jsonEncode(old == null ? {} : _assetSelectors(before, old));
+            old != null &&
+            !changedURLs &&
+            (profile['UseChunkFiles'] != oldProfile['UseChunkFiles'] ||
+                (hasGeofileLinks &&
+                    jsonEncode(_assetSelectors(candidate, route)) !=
+                        jsonEncode(_assetSelectors(before, old))));
         final needsSelectedAssets = route['id'] == selectedMissingGeo;
         final pendingURLMismatch =
             old != null &&
@@ -578,7 +658,7 @@ extension _ProxyCatalog on DesktopProxy {
         }
       }
       candidate.validate();
-      _validateSettings(candidate.settings);
+      _validateSettings(candidate);
       // Bind health to the final compiled configuration and prepared assets.
       final candidateSemantics = await _semantics(candidate);
       for (final MapEntry(key: id, value: node) in candidateSemantics.entries) {
@@ -651,7 +731,10 @@ extension _ProxyCatalog on DesktopProxy {
       if (restart && candidate.selected != null) {
         try {
           final targets = candidate.perAppTargets(candidate.settings);
-          final chained = DesktopCatalog.chainedPerAppTargets(targets);
+          final chained = DesktopCatalog.chainedPerAppTargets(
+            targets,
+            domain: candidate.domain,
+          );
           if (chained.isNotEmpty) {
             throw desktopError('per_app_target_chained', missing: chained);
           }
@@ -741,7 +824,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             _Prepared? prepared;
             if (candidate.selected != null) {
-              prepared = await _prepareTunnel(candidate);
+              prepared = await _prepareTunnel(candidate, automatic: automatic);
               final validation = await _native('validateConfig', {
                 'configJSON': prepared.config,
                 ...DesktopProxy._runtimeAssets(candidate),
@@ -752,7 +835,7 @@ extension _ProxyCatalog on DesktopProxy {
             }
             if (!tunnel) await stop();
             if (candidate.selected != null)
-              await _start(candidate, generation, prepared: prepared);
+              await _start(candidate, generation, prepared: prepared, automatic: automatic);
             else {
               _state = 'disconnected';
             }
@@ -820,7 +903,7 @@ extension _ProxyCatalog on DesktopProxy {
               wasConnected &&
               generation == _generation &&
               !_disposed)
-            await _start(before, generation);
+            await _start(before, generation, automatic: automatic);
           if (runtimeChanged &&
               !wasConnected &&
               generation == _generation &&
@@ -898,7 +981,12 @@ extension _ProxyCatalog on DesktopProxy {
                 'nodeIds': missing.toList(),
               }),
             )
-          : await DesktopProxy._digestsOff(domainPath, catalog.data, missing);
+          : await DesktopProxy._digestsOff(
+              domainPath,
+              catalog.data,
+              missing,
+              portableDefaults: catalog.portableDefaults,
+            );
       for (final MapEntry(key: id, value: digest) in digests.entries) {
         final node = nodes[id]!..compiled = digest;
         (_compiledMemo[node.shared] ??= {})[node.key] = _Compiled(digest, pass);
@@ -927,133 +1015,138 @@ extension _ProxyCatalog on DesktopProxy {
         await _compile(candidate, candidate.node(candidate.selected!));
   }
 
-  CatalogMap _runtimeSettings(TunnelSettings settings) => settings.toMap()
-    ..remove('subscriptionAutoUpdateHours')
-    ..remove('monitoringEnabled')
-    ..remove('logLevel')
-    ..remove('onDemandEnabled')
-    ..remove('connectOnUntrustedWiFi')
-    ..remove('trustedWiFiNetworks')
-    ..remove('disconnectOnSleep')
-    // A Custom DNS draft changes the tunnel only while it is chosen.
-    ..removeWhere(
-      (key, _) => key == 'customDNS' && settings.profileDNSMode != 'custom',
-    );
+  CatalogMap _settingsPlan(CatalogMap payload) =>
+      DesktopProxy.settingsPlanRequest(_settingsPlanDomain, payload);
 
-  void _validateSettings(TunnelSettings settings) {
-    if (!settings.validFragmentation) throw desktopError('invalid_settings');
-    if (settings.schemaVersion != 1 ||
-        settings.subscriptionAutoUpdateHours < 1 ||
-        settings.subscriptionAutoUpdateHours > 168 ||
-        settings.socksPort < 1 ||
-        settings.socksPort > 65535 ||
-        settings.httpPort < 1 ||
-        settings.httpPort > 65535 ||
-        settings.httpPort == settings.socksPort ||
-        settings.allowLAN && !settings.inboundAuthEnabled ||
-        settings.inboundAuthEnabled && !settings.inboundCredentialsConfigured ||
-        (settings.memoryLimitMB != 0 && settings.memoryLimitMB < 40) ||
-        settings.memoryLimitMB > 4096 ||
-        settings.idleTimeoutSeconds < 30 ||
-        settings.idleTimeoutSeconds > 3600 ||
-        settings.tcpMaxConnections < 1 ||
-        settings.tcpMaxConnections > 4096 ||
-        settings.udpMaxConnections < 1 ||
-        settings.udpMaxConnections > 4096 ||
-        settings.includedRoutes.isEmpty ||
-        settings.includedRoutes.length > 64 ||
-        settings.excludedRoutes.length > 64 ||
-        settings.routeEnforcementError != null ||
-        !{'ipv4', 'ipv6', 'automatic'}.contains(settings.preferredIP) ||
-        !TunnelSettings.logLevels.contains(settings.logLevel) ||
-        !TunnelSettings.tlsFingerprints.contains(settings.tlsFingerprint) ||
-        !{
-          'inherit',
-          'ipv4',
-          'ipv6',
-          'automatic',
-        }.contains(settings.profilePreferredIP) ||
-        !{
-          'inherit',
-          'default',
-          'routing',
-          'custom',
-        }.contains(settings.profileDNSMode) ||
-        !settings.validTrustedWiFi)
+  CatalogMap _runtimeSettings(TunnelSettings settings) {
+    final portable = catalogMap(
+      _settingsPlan({
+        'op': 'runtime',
+        'platform': _linux ? 'linux' : 'windows',
+        'settings': settings.portableMap(),
+      })['runtimeSettings'],
+    );
+    return <String, Object?>{
+      ...portable,
+      'enforceRoutes': settings.enforceRoutes,
+      'includeAllNetworks': settings.includeAllNetworks,
+      'protectOnFailure': settings.protectOnFailure,
+      'blockWithoutVPN': settings.blockWithoutVPN,
+      'resolveServer': settings.resolveServer,
+      'xrayTunEnabled': settings.xrayTunEnabled,
+      'systemProxyEnabled': settings.systemProxyEnabled,
+      'perAppMode': settings.perAppMode,
+      'perAppProcesses': settings.perAppProcesses,
+      'perAppTargets': settings.perAppTargets,
+      'recordDiagnostics': settings.recordDiagnostics,
+      'hideVPNIcon': settings.hideVPNIcon,
+      'answerInbound': settings.answerInbound,
+    };
+  }
+
+  void _validateSettings(DesktopCatalog candidate) {
+    final settings = candidate.settings;
+    final reply = _settingsPlan({
+      'op': 'validate',
+      'platform': _linux ? 'linux' : 'windows',
+      'settings': settings.portableMap(),
+      'hasCredentials': settings.inboundCredentialsConfigured,
+      'initialLoad': false,
+    });
+    if (reply['ok'] != true || settings.routeEnforcementError != null) {
       throw desktopError('invalid_settings');
-    // Custom DNS is saved only as the tunnel reads it, so a refused draft
-    // leaves the working settings as they are.
-    if (settings.customDNS case final custom?) {
+    }
+    final normalized = catalogMap(reply['normalized']);
+    final stored = catalogMap(candidate.data['settings']);
+    var normalizedChanged = false;
+    if (normalized['profileDNSMode'] case final String mode
+        when stored['profileDNSMode'] != mode) {
+      stored['profileDNSMode'] = mode;
+      normalizedChanged = true;
+    }
+    if (normalized['useDNSFromJSON'] case final bool useDns
+        when stored['useDNSFromJSON'] != useDns) {
+      stored['useDNSFromJSON'] = useDns;
+      normalizedChanged = true;
+    }
+    if (normalizedChanged) {
+      candidate.data['settings'] = stored;
+    }
+    _planSettingsRoutes(settings);
+    if (settings.perAppMode != 'off' ||
+        settings.perAppProcesses.isNotEmpty ||
+        settings.perAppTargets.isNotEmpty) {
+      final CatalogMap reply;
       try {
-        _domainRequest('customDns', {'customDns': custom});
+        reply = _domainRequest('perAppRouting', {
+          'op': 'validateSettings',
+          'platform': _linux ? 'linux' : 'windows',
+          'mode': settings.perAppMode,
+          'processes': settings.perAppProcesses,
+          'targets': settings.perAppTargets,
+          'xrayTunEnabled': settings.xrayTunEnabled,
+          'socksPort': settings.socksPort,
+          'httpPort': settings.httpPort,
+          'httpInboundEnabled': settings.httpInboundEnabled,
+        });
       } on PlatformException catch (error) {
         if (error.code == 'native_unavailable') rethrow;
         throw desktopError('invalid_settings');
       }
-    }
-    final included = _canonicalRoutes(settings.includedRoutes);
-    final excluded = _canonicalRoutes(settings.excludedRoutes);
-    final baseIncluded =
-        settings.includeAllNetworks || settings.blockWithoutVPN
-        ? const ['0.0.0.0/0', '::/0']
-        : included;
-    final effectiveExcluded = [
-      ...excluded,
-      if (settings.xrayTunEnabled && !settings.blockWithoutVPN)
-        ...const ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'],
-      if (settings.xrayTunEnabled && settings.hideVPNIcon && !_linux)
-        ...const ['0.0.0.0/8', '::/128'],
-    ];
-    if (!hasEffectiveUserRoutes(baseIncluded, effectiveExcluded)) {
-      throw desktopError('invalid_settings');
-    }
-    if (settings.perAppError case final error?) {
-      if (error.cause == 'ownPort') {
-        final seen = <String>{};
-        final rules = [
-          for (final rule in settings.perAppProcesses)
-            if (seen.add(rule))
-              if (settings.perAppTargets[rule] case final target?
-                  when target.startsWith('proxy:') &&
-                      TunnelSettings.perAppProxyError(
-                            target.substring(6),
-                            settings,
-                          ) ==
-                          'ownPort')
-                rule,
-        ];
-        throw desktopError('per_app_proxy_own_port', missing: rules);
+      final version = reply['schemaVersion'];
+      if (version is! int || version != 1) {
+        throw desktopError('invalid_settings');
       }
-      throw desktopError('invalid_settings');
+      if (reply['ok'] != true) {
+        if (reply['cause'] == 'ownPort') {
+          final rules = [
+            for (final rule in reply['ownPortRules'] as List? ?? const [])
+              if (rule is String) rule,
+          ];
+          throw desktopError('per_app_proxy_own_port', missing: rules);
+        }
+        throw desktopError('invalid_settings');
+      }
     }
   }
 
-  List<String> _canonicalRoutes(List<String> routes) => routes
-      .map((value) {
-        final parts = value.trim().split('/');
-        final ip = parts.length == 2
-            ? InternetAddress.tryParse(parts.first)
-            : null;
-        final bits =
-            parts.length == 2 && RegExp(r'^\d{1,3}$').hasMatch(parts.last)
-            ? int.tryParse(parts.last)
-            : null;
-        if (ip == null ||
-            bits == null ||
-            bits > ip.rawAddress.length * 8 ||
-            (ip.rawAddress.length == 16 &&
-                ip.rawAddress.take(10).every((b) => b == 0) &&
-                ip.rawAddress[10] == 255 &&
-                ip.rawAddress[11] == 255))
-          throw desktopError('invalid_settings');
-        final bytes = Uint8List.fromList(ip.rawAddress);
-        for (var bit = bits; bit < bytes.length * 8; bit++) {
-          bytes[bit ~/ 8] &= ~(1 << (7 - bit % 8));
-        }
-        return '${InternetAddress.fromRawAddress(bytes).address}/$bits';
-      })
-      .toSet()
-      .toList();
+  RoutePlanData _planSettingsRoutes(TunnelSettings settings) {
+    if (settings.includedRoutes.isEmpty ||
+        settings.includedRoutes.length > 64 ||
+        settings.excludedRoutes.length > 64 ||
+        settings.routeEnforcementError != null) {
+      throw desktopError('invalid_settings');
+    }
+    final CatalogMap reply;
+    try {
+      reply = _domainRequest(
+        'routePlan',
+        routePlanPayload(
+          platform: _linux ? 'linux' : 'windows',
+          includedRoutes: settings.includedRoutes,
+          excludedRoutes: settings.excludedRoutes,
+          includeAllNetworks: settings.includeAllNetworks,
+          blockWithoutVpn: settings.blockWithoutVPN,
+          hideVpnIcon: settings.xrayTunEnabled && settings.hideVPNIcon && !_linux,
+          keepDiscovery: !settings.xrayTunEnabled || settings.blockWithoutVPN,
+          enforceRoutes: settings.enforceRoutes,
+        ),
+      );
+    } on PlatformException catch (error) {
+      if (error.code == 'native_unavailable') rethrow;
+      throw desktopError('invalid_settings');
+    }
+    final RoutePlanData plan;
+    try {
+      plan = decodeRoutePlan(reply);
+    } on FormatException {
+      throw desktopError('native_unavailable');
+    }
+    if (!plan.ok || !plan.hasEffectiveRoutes) {
+      throw desktopError('invalid_settings');
+    }
+    return plan;
+  }
 
   CatalogMap _domainRequest(String operation, CatalogMap payload) {
     if (_domainSync case final fn?) return fn(operation, payload);
@@ -1082,6 +1175,7 @@ extension _ProxyCatalog on DesktopProxy {
       domainPath,
       catalog.data,
       node['id']! as String,
+      portableDefaults: catalog.portableDefaults,
     );
   }
 
@@ -1105,6 +1199,7 @@ extension _ProxyCatalog on DesktopProxy {
             catalog.data,
             node['id']! as String,
             backups,
+            portableDefaults: catalog.portableDefaults,
           );
     return (raw: reply['configUtf8']! as String, failover: reply['failover']);
   }

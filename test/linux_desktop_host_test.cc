@@ -89,6 +89,57 @@ static int autostart_after_upgrade(const std::string& installed) {
   return exec == desktop_exec(installed) ? 0 : 1;
 }
 
+#include "../native/shared/version_folder_fixture_json.h"
+
+static void replay_version_folder_fixture() {
+  using elarni::test_fixture::FixtureJson;
+  const std::string relative = "native/elarni-domain/tests/fixtures/version_folder_cases.json";
+  g_autofree char* contents = nullptr;
+  gsize length = 0;
+  if (!g_file_get_contents(relative.c_str(), &contents, &length, nullptr)) {
+    std::string here = __FILE__;
+    for (int up = 0; up < 2; ++up) {
+      const auto sep = here.rfind('/');
+      if (sep != std::string::npos) here.resize(sep);
+    }
+    assert(g_file_get_contents((here + "/" + relative).c_str(), &contents, &length, nullptr));
+  }
+  std::string raw(contents, length);
+  size_t pos = 0;
+  FixtureJson root;
+  assert(elarni::test_fixture::Parse(raw, pos, root) && root.kind == FixtureJson::Kind::kObject);
+  const auto& name_cases = root.fields.at("versionNameCases").items;
+  assert(name_cases.size() >= 20);
+  for (const auto& entry : name_cases) {
+    assert(elarni::version_folder::IsVersionName(entry.fields.at("name").text) == entry.fields.at("expected").flag);
+  }
+  size_t linux_cases = 0;
+  for (const auto& entry : root.fields.at("folderRuleCases").items) {
+    if (entry.fields.at("platform").text != "linux") continue;
+    ++linux_cases;
+    const std::string& path = entry.fields.at("path").text;
+    const auto& exp_root_field = entry.fields.at("expectedCandidateRoot");
+    const auto& exp_folder_field = entry.fields.at("expectedFolder");
+    const std::string expected_root = exp_root_field.kind == FixtureJson::Kind::kString ? exp_root_field.text : "";
+    const std::string expected_folder = exp_folder_field.kind == FixtureJson::Kind::kString ? exp_folder_field.text : "";
+    const auto& dir = entry.fields.at("directory");
+    const std::string& status = dir.fields.at("status").text;
+    assert(elarni::version_folder::CandidateRoot(path, elarni::version_folder::LinuxOptions()) == expected_root);
+    const std::string got = elarni::version_folder::VersionFolderRule(
+        path, elarni::version_folder::LinuxOptions(),
+        [&](const std::string& root_dir, auto&& on_entry) {
+          assert(root_dir == expected_root);
+          if (status != "entries") return false;
+          for (const auto& item : dir.fields.at("entries").items) {
+            if (!on_entry(item.text)) break;
+          }
+          return true;
+        });
+    assert(got == expected_folder);
+  }
+  assert(linux_cases > 0);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2) return autostart_after_upgrade(argv[1]);
   // Runs as a program in an AppImage's mount until killed.
@@ -103,6 +154,10 @@ int main(int argc, char** argv) {
   assert(russian_interface());
   assert(strcmp(tray_state("connected, no traffic"), "подключено, нет трафика") == 0);
   assert(strcmp(tray_state("unknown"), "unknown") == 0);
+  // The tray icon for each look Dart sends; busy starts on the off icon, and no other look is drawn.
+  assert(strcmp(tray_icon_file("on"), "elarni.png") == 0 && strcmp(tray_icon_file("off"), "elarni-tray-off.png") == 0 &&
+      strcmp(tray_icon_file("busy"), "elarni-tray-off.png") == 0 && strcmp(tray_icon_file("warning"), "elarni-tray-warning.png") == 0 &&
+      strcmp(tray_icon_file("failed"), "elarni-tray-failed.png") == 0 && !tray_icon_file("problem") && !tray_icon_file(""));
   // Until the app reports the language it resolved, which Settings can choose.
   chosen_russian = 0;
   assert(!russian_interface() && strcmp(tray_label(1), "Connect") == 0);
@@ -157,25 +212,9 @@ int main(int argc, char** argv) {
   // A saved rule is listed as saved.
   add_app(versioned, versioned_seen, nullptr, (versions + "/2.1.314").c_str());
   assert(versioned.size() == 2);
-  // A rule saved for one version, here one an update removed, is offered the folder of versions.
-  {
-    g_autoptr(FlValue) listed_saved = app_values(applications({versions + "/2.1.200", tools + "/1.0/tool"}));
-    bool offered = false, exact = false;
-    for (size_t index = 0; index < fl_value_get_length(listed_saved); ++index) {
-      auto* app = fl_value_get_list_value(listed_saved, index);
-      const std::string process = fl_value_get_string(fl_value_lookup_string(app, "process"));
-      auto* suggestion = fl_value_lookup_string(app, "suggested");
-      if (process == versions + "/2.1.200")
-        offered = suggestion && fl_value_get_string(suggestion) == versions + "/" &&
-            strcmp(fl_value_get_string(fl_value_lookup_string(app, "name")), "claude") == 0;
-      if (process == tools + "/1.0/tool") exact = !suggestion;
-    }
-    assert(offered && exact);
-  }
-  for (const std::string& file : {versions + "/2.1.300", versions + "/2.1.314", tools + "/1.0/tool"})
-    assert(g_unlink(file.c_str()) == 0);
-  for (const std::string& folder : {versions, std::string(directory) + "/claude", tools + "/1.0", tools + "/plugins", tools})
-    assert(g_rmdir(folder.c_str()) == 0);
+  assert(application_rule("/opt/1.0/tool", rule_name) == "/opt/1.0/tool");
+  assert(application_rule("/opt/2.1.314", rule_name) == "/opt/2.1.314");
+  replay_version_folder_fixture();
 
   // A save name near NAME_MAX leaves no room to suffix the temporary file's name.
   const std::string exported = std::string(directory) + "/" + std::string(245, 'a') + ".json";
@@ -204,6 +243,8 @@ int main(int argc, char** argv) {
   assert(chosen(native).empty());
 
   // "Exec=sh -c ..." names the shell, not the app, so that entry is not listed.
+  // Populate XDG_DATA_HOME/applications before the first applications() / g_app_info_get_all()
+  // call so GLib initializes its desktop-file cache from disk rather than racing its async monitor.
   const std::string entries = data + "/applications";
   assert(g_mkdir_with_parents(entries.c_str(), 0700) == 0);
   const std::string wrapped = "[Desktop Entry]\nType=Application\nName=Wrapped fixture\nExec=sh -c \"exec " + native + "\"\n";
@@ -239,6 +280,25 @@ int main(int argc, char** argv) {
     appimage_listed = appimage_listed || (name == "AppImage fixture" && process == std::string("appimage:") + real_appimage);
   }
   assert(direct_listed && !wrapped_listed && flatpak_listed && !bad_listed && appimage_listed);
+  // A rule saved for one version, here one an update removed, is offered the folder of versions.
+  {
+    g_autoptr(FlValue) listed_saved = app_values(applications({versions + "/2.1.200", tools + "/1.0/tool"}));
+    bool offered = false, exact = false;
+    for (size_t index = 0; index < fl_value_get_length(listed_saved); ++index) {
+      auto* app = fl_value_get_list_value(listed_saved, index);
+      const std::string process = fl_value_get_string(fl_value_lookup_string(app, "process"));
+      auto* suggestion = fl_value_lookup_string(app, "suggested");
+      if (process == versions + "/2.1.200")
+        offered = suggestion && fl_value_get_string(suggestion) == versions + "/" &&
+            strcmp(fl_value_get_string(fl_value_lookup_string(app, "name")), "claude") == 0;
+      if (process == tools + "/1.0/tool") exact = !suggestion;
+    }
+    assert(offered && exact);
+  }
+  for (const std::string& file : {versions + "/2.1.300", versions + "/2.1.314", tools + "/1.0/tool"})
+    assert(g_unlink(file.c_str()) == 0);
+  for (const std::string& folder : {versions, std::string(directory) + "/claude", tools + "/1.0", tools + "/plugins", tools})
+    assert(g_rmdir(folder.c_str()) == 0);
   // A chosen AppImage gets the same rule.
   {
     AppList chosen_apps;
@@ -497,6 +557,17 @@ int main(int argc, char** argv) {
     assert(sent_channel == "flutter/lifecycle" && sent_message == "AppLifecycleState.hidden");
     g_object_unref(messenger);
   }
+
+  // Native openURL guard enforces lowercase https://, http://, or tg://proxy? and rejects control chars.
+  assert(desktop_host_valid_open_url("https://mirror.example/feed.json"));
+  assert(desktop_host_valid_open_url("http://mirror.example/support"));
+  assert(desktop_host_valid_open_url("tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000"));
+  assert(!desktop_host_valid_open_url("HTTPS://mirror.example/feed.json"));
+  assert(!desktop_host_valid_open_url("tg://resolve?domain=elarni"));
+  assert(!desktop_host_valid_open_url("javascript:alert(1)"));
+  assert(!desktop_host_valid_open_url("file:///etc/passwd"));
+  assert(!desktop_host_valid_open_url("https://mirror.example/a\nb"));
+  assert(!desktop_host_valid_open_url("https://mirror.example/a\tb"));
 
   // The camera is a module the runner opens at the first camera call. Where it does not load, as
   // without GStreamer, the camera answers as on a system without a camera: here no module lies

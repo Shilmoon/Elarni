@@ -59,6 +59,13 @@ enum ConnectionWidgetStatus {
     return statuses.contains { $0 == .connecting || $0 == .reasserting } ? .connecting : .disconnected
   }
 
+  /// A running provider's reserve group whose core found no server that answers is not connected: it shows as a
+  /// failed provider does, until its core has a server again (IOSVPNController.groupExhausted).
+  static func state(_ statuses: [NEVPNStatus], groupExhausted: Bool) -> State {
+    let state = state(statuses)
+    return state == .connected && groupExhausted ? .connecting : state
+  }
+
   static func presentation(state: State, server: String?) -> Presentation {
     let name = server.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "No server selected")
     switch state {

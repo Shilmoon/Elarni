@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"sync"
 
 	"github.com/xtls/libxray/xray"
@@ -27,15 +29,53 @@ func relayFailover(status *xray.FailoverStatus) {
 
 // startFailover starts the selector in the core this process runs. One the core cannot take costs
 // the tunnel nothing but the failover: a line says why, and the app, which then gets no status,
-// changes servers as it did before.
-func startFailover(spec *xray.FailoverSpec) {
-	if spec == nil {
-		return
+// changes servers as it did before. It reports false when a provider's reserve policy has no
+// server whose outbound is open (xray.ErrFailoverNoServer), was cancelled via ctx, or found none
+// that works as it started (xray.FailoverStartWorksContext): the tunnel does not start on none.
+func startFailover(ctx context.Context, spec *xray.FailoverSpec) bool {
+	if ctx.Err() != nil {
+		return false
 	}
-	if err := xray.StartFailover(*spec); err != nil {
+	if spec == nil {
+		return true
+	}
+	if err := xray.StartFailover(*spec); errors.Is(err, xray.ErrFailoverNoServer) {
+		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning, Content: "No server of the reserve policy has an address."})
+		return false
+	} else if err != nil {
 		log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
 			Content: "The core does not change servers by itself: " + err.Error()})
+		return ctx.Err() == nil
 	}
+	if !xray.FailoverStartWorksContext(ctx) {
+		xray.StopFailover()
+		return false
+	}
+	return true
+}
+
+// startFailoverUntil runs startFailover with a context that cancels as soon as parent ends or
+// closed is closed, so a cancelled VPN startup exits cleanly instead of blocking until the
+// reserve verdict budget expires.
+func startFailoverUntil(parent context.Context, closed <-chan struct{}, spec *xray.FailoverSpec) (ok, cancelled bool) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	if closed != nil {
+		select {
+		case <-closed:
+			cancel()
+		default:
+			go func() {
+				select {
+				case <-closed:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+		}
+	}
+	ok = startFailover(ctx, spec)
+	return ok, ctx.Err() != nil
 }
 
 // failoverCursor tells a status its reader has from a new one. Each selector counts from one, and

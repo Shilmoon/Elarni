@@ -201,11 +201,27 @@ private struct TabRail: View {
 /// New server: a server typed field by field, or under Advanced as one link or Xray configuration. The core makes its
 /// link and the import a pasted link takes adds it; nothing is downloaded. A refusal keeps the draft with the reason,
 /// and typed secrets go when the sheet closes.
-private struct NewServerSheet: View {
+struct NewServerSheet: View {
   @Environment(IOSAppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
-  private static let ciphers = ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
-                                "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"]
+  static let ciphers = ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
+                        "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"]
+  static let protocolOptions: [(id: String, label: String)] = [
+    ("vless", "VLESS"), ("vmess", "VMess"), ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"),
+    ("socks", "SOCKS5"), ("http", "HTTP"), ("https", "HTTPS"),
+  ]
+  static var protocols: [String] { protocolOptions.map(\.id) }
+  static let transportOptions: [(id: String, label: String)] = [("tcp", "TCP"), ("ws", "WebSocket"), ("grpc", "gRPC")]
+  static var transports: [String] { transportOptions.map(\.id) }
+  static func flows(for proto: String) -> [String] { proto == "vless" ? ["", "xtls-rprx-vision"] : [] }
+  static func securities(for proto: String) -> [String] {
+    switch proto {
+    case "vless": ["none", "tls", "reality"]
+    case "vmess": ["none", "tls"]
+    case "trojan": ["tls"]
+    default: []
+    }
+  }
   @State private var advanced = false
   @State private var config = ""
   @State private var name = ""
@@ -229,14 +245,7 @@ private struct NewServerSheet: View {
   @State private var problem: String?
   @State private var pending = false
 
-  private var securities: [String] {
-    switch proto {
-    case "vless": ["none", "tls", "reality"]
-    case "vmess": ["none", "tls"]
-    case "trojan": ["tls"]
-    default: []
-    }
-  }
+  private var securities: [String] { Self.securities(for: proto) }
   private var credentials: Bool { ["socks", "http", "https"].contains(proto) }
 
   var body: some View {
@@ -261,8 +270,7 @@ private struct NewServerSheet: View {
           Section {
             field("Name", $name, id: "name")
             Picker("Protocol", selection: $proto) {
-              ForEach([("vless", "VLESS"), ("vmess", "VMess"), ("trojan", "Trojan"), ("shadowsocks", "Shadowsocks"),
-                       ("socks", "SOCKS5"), ("http", "HTTP"), ("https", "HTTPS")], id: \.0) { Text(verbatim: $0.1).tag($0.0) }
+              ForEach(Self.protocolOptions, id: \.id) { Text(verbatim: $0.label).tag($0.id) }
             }.accessibilityIdentifier("newServer.protocol")
             field("Address", $host, id: "host").keyboardType(.URL)
             field("Port", $port, id: "port").keyboardType(.numberPad)
@@ -278,13 +286,17 @@ private struct NewServerSheet: View {
             if ["trojan", "shadowsocks"].contains(proto) { secret("Password", $password, id: "password") }
             if ["vless", "vmess"].contains(proto) { secret("UUID", $uuid, id: "id") }
             if proto == "vless" {
-              Picker("Flow", selection: $flow) { Text("None").tag(""); Text(verbatim: "xtls-rprx-vision").tag("xtls-rprx-vision") }
+              Picker("Flow", selection: $flow) {
+                ForEach(Self.flows(for: proto), id: \.self) { value in
+                  if value.isEmpty { Text("None").tag(value) } else { Text(verbatim: value).tag(value) }
+                }
+              }
             }
           }
           if !securities.isEmpty {
             Section {
               Picker("Transport", selection: $transport) {
-                Text(verbatim: "TCP").tag("tcp"); Text(verbatim: "WebSocket").tag("ws"); Text(verbatim: "gRPC").tag("grpc")
+                ForEach(Self.transportOptions, id: \.id) { Text(verbatim: $0.label).tag($0.id) }
               }
               if transport == "ws" {
                 field("Path", $path, id: "path")
@@ -335,16 +347,22 @@ private struct NewServerSheet: View {
   }
 
   /// The form as the core reads it: only the fields of the chosen protocol.
-  private var fields: [String: Any] {
+  static func composeFields(
+    proto: String, name: String = "", host: String = "", port: String = "",
+    username: String = "", password: String = "", uuid: String = "", method: String = "",
+    flow: String = "", transport: String = "", path: String = "", hostHeader: String = "",
+    serviceName: String = "", security: String = "", sni: String = "",
+    fingerprint: String = "", publicKey: String = "", shortID: String = ""
+  ) -> [String: Any] {
     let trim = { (value: String) in value.trimmingCharacters(in: .whitespacesAndNewlines) }
     // An unreadable port is 0, which the core names as the field to fix.
     var fields: [String: Any] = ["protocol": proto, "name": trim(name), "host": trim(host), "port": Int(trim(port)) ?? 0]
-    if credentials { fields["username"] = username; fields["password"] = password }
+    if ["socks", "http", "https"].contains(proto) { fields["username"] = username; fields["password"] = password }
     if ["trojan", "shadowsocks"].contains(proto) { fields["password"] = password }
     if proto == "shadowsocks" { fields["method"] = method }
     if ["vless", "vmess"].contains(proto) { fields["id"] = trim(uuid) }
     if proto == "vless", !flow.isEmpty { fields["flow"] = flow }
-    if !securities.isEmpty {
+    if !securities(for: proto).isEmpty {
       fields["transport"] = transport
       if transport == "ws" { fields["path"] = trim(path); fields["hostHeader"] = trim(hostHeader) }
       if transport == "grpc" { fields["serviceName"] = trim(serviceName) }
@@ -355,8 +373,17 @@ private struct NewServerSheet: View {
     return fields
   }
 
+  private var fields: [String: Any] {
+    Self.composeFields(
+      proto: proto, name: name, host: host, port: port, username: username, password: password,
+      uuid: uuid, method: method, flow: flow, transport: transport, path: path,
+      hostHeader: hostHeader, serviceName: serviceName, security: security, sni: sni,
+      fingerprint: fingerprint, publicKey: publicKey, shortID: shortID
+    )
+  }
+
   /// What the core named for the user to fix.
-  private func describe(field: String) -> String {
+  static func describe(field: String, fields: [String: Any]) -> String {
     let labels: [String: String.LocalizationValue] = ["name": "Name", "host": "Address", "port": "Port", "username": "User name",
       "password": "Password", "id": "UUID", "method": "Cipher", "flow": "Flow", "transport": "Transport", "path": "Path",
       "serviceName": "Service name", "security": "Security", "sni": "Server name (SNI)", "publicKey": "Public key",
@@ -371,6 +398,8 @@ private struct NewServerSheet: View {
     default: return String(localized: "These settings do not make a server Elarni can use.")
     }
   }
+
+  private func describe(field: String) -> String { Self.describe(field: field, fields: fields) }
 
   private func add() {
     guard !pending else { return }
@@ -506,7 +535,7 @@ struct HomeView: View {
               Text("Connected, but this server’s network cuts transfers off. Pages will not load; choose another server.")
                 .font(.footnote).foregroundStyle(AppPalette.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             }
-            if let selected = model.selected {
+            if let selected = model.runningNode {
               Button { withAnimation(reduceMotion ? nil : .default) { scroll.scrollTo("servers", anchor: .top) } } label: {
                 Text(selected.name).font(.title2.bold()).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true).foregroundStyle(AppPalette.text)
                   .frame(minHeight: 44)
@@ -868,7 +897,7 @@ struct ServerDetailView: View {
     } message: { Text("Leave the name empty to use the provider’s name.") }
     // A provider's server is hidden, so that its refresh keeps it out.
     .confirmationDialog(local ? String(localized: "Delete this server?") : String(localized: "Hide this server?"), isPresented: $deleting, titleVisibility: .visible) {
-      Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { if let node = model.nodes.first(where: { $0.id == nodeID }) { model.launch { try model.deleteNode(node); dismiss() } } }
+      Button(local ? String(localized: "Delete server") : String(localized: "Hide server"), role: .destructive) { if let node = model.nodes.first(where: { $0.id == nodeID }) { model.launch { try await model.deleteNode(node); dismiss() } } }
     } message: {
       let name = model.nodes.first { $0.id == nodeID }?.name ?? String(localized: "This server")
       Text(local ? String(localized: "Delete \(name)?") : String(localized: "\(name) stays hidden after refreshes. Show it again from Hidden servers."))

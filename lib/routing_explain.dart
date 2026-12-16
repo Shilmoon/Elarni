@@ -5,8 +5,21 @@ import 'dart:convert';
 import 'platform_services.dart' show PlatformException;
 import 'tunnel_channel.dart' show RoutingProfile;
 
-/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s five
-/// routing explanation operations (`native/elarni-domain/src/routing_explain.rs`).
+/// The most resolvers a profile lists (`MAX_DNS_LOOKUPS` in
+/// `native/elarni-domain/src/routing.rs`).
+const maxDnsLookups = 4;
+
+/// The most names the network's own resolver is asked for first
+/// (`MAX_SYSTEM_DNS_NAMES`).
+const maxSystemDnsNames = 1024;
+
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
+/// explanation and DNS editor operations (`routing_explain.rs`, `dns_editor.rs`).
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
+/// explanation and presets operations (`native/elarni-domain/src/routing_explain.rs`,
+/// `routing.rs`).
+/// Pure-Dart transport interface and wire DTOs for `elarni-domain`'s routing
+/// explanation and draft operations (`routing_explain.rs`, `routing_draft.rs`).
 abstract interface class RoutingExplain {
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -34,6 +47,38 @@ abstract interface class RoutingExplain {
     String rule, [
     GeoFilePaths files = GeoFilePaths.none,
   ]);
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  });
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  });
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input);
+  Future<RoutingPresetsData> routingPresets();
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(
+    Map<String, Object?> profile,
+  );
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  });
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  });
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  });
 }
 
 Map<String, Object?> routingOverviewPayload({
@@ -62,6 +107,65 @@ Map<String, Object?> routingEntriesPayload(GeoFilePaths files, String rule, {int
 
 Map<String, Object?> routingDescribePayload(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
     {'rule': rule, 'files': files.toMap()};
+
+Map<String, Object?> routePlanPayload({
+  required String platform,
+  required List<String> includedRoutes,
+  List<String> excludedRoutes = const [],
+  bool includeAllNetworks = false,
+  bool blockWithoutVpn = false,
+  bool hideVpnIcon = false,
+  bool keepDiscovery = false,
+  bool enforceRoutes = false,
+}) => {
+  'platform': platform,
+  'includedRoutes': includedRoutes,
+  'excludedRoutes': excludedRoutes,
+  'includeAllNetworks': includeAllNetworks,
+  'blockWithoutVpn': blockWithoutVpn,
+  'hideVpnIcon': hideVpnIcon,
+  'keepDiscovery': keepDiscovery,
+  'enforceRoutes': enforceRoutes,
+};
+
+Map<String, Object?> dnsDraftPayload({
+  required Map<String, Object?> profile,
+  List<String>? managedListIds,
+}) => {
+  'profile': profile,
+  if (managedListIds != null) 'managedListIds': managedListIds,
+};
+
+Map<String, Object?> routingDraftNormalizePayload(Map<String, Object?> profile) =>
+    {'op': 'normalize', 'profile': profile};
+
+Map<String, Object?> routingDraftDescribePayload({
+  required Map<String, Object?> before,
+  required Map<String, Object?> after,
+  int? offset,
+  int? limit,
+}) => {
+  'op': 'describe',
+  'before': before,
+  'after': after,
+  if (limit != null) 'limit': limit,
+  if (limit != null && offset != null) 'offset': offset,
+};
+
+Map<String, Object?> routingDraftUndoPayload({
+  required Map<String, Object?> before,
+  required Map<String, Object?> after,
+  required String changeId,
+}) => {'op': 'undo', 'before': before, 'after': after, 'changeId': changeId};
+
+Map<String, Object?> routingDraftMatchPendingPayload({
+  required List<PendingResolverRow> previous,
+  required List<PendingResolverRow> next,
+}) => {
+  'op': 'matchPending',
+  'previous': [for (final row in previous) row.toMap()],
+  'next': [for (final row in next) row.toMap()],
+};
 
 /// Where the selected server's traffic goes Direct (`directSources` in
 /// `native/elarni-domain/src/direct_sources.rs`), in the domain's order.
@@ -164,6 +268,69 @@ final class NetworkRoutes extends _Value {
   @override
   List<Object?> get _props => [included, excluded, includeAll];
 }
+
+/// `routePlan` v1 response (`RoutePlanResponse` in `native/elarni-domain/src/cidr.rs`).
+final class RoutePlanData extends _Value {
+  const RoutePlanData({
+    required this.ok,
+    this.error,
+    required this.canonicalIncluded,
+    required this.canonicalExcluded,
+    required this.hasEffectiveRoutes,
+    required this.routesIpv6,
+    required this.requiredRoutes,
+    this.preview,
+    required this.installed,
+  });
+
+  factory RoutePlanData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutePlanData');
+    final ok = m.flag('ok');
+    final previewMap = m.objOrNull('preview');
+    if (ok && previewMap == null) {
+      throw const FormatException('Expected preview when RoutePlanData.ok is true.');
+    }
+    return RoutePlanData(
+      ok: ok,
+      error: m.strOrNull('error'),
+      canonicalIncluded: m.strs('canonicalIncluded'),
+      canonicalExcluded: m.strs('canonicalExcluded'),
+      hasEffectiveRoutes: m.flag('hasEffectiveRoutes'),
+      routesIpv6: m.flag('routesIpv6'),
+      requiredRoutes: m.strs('requiredRoutes'),
+      preview: previewMap == null
+          ? null
+          : NetworkRoutes(
+              included: previewMap.strs('included'),
+              excluded: previewMap.strs('excluded'),
+              includeAll: previewMap.flag('includeAll'),
+            ),
+      installed: m.strs('installed'),
+    );
+  }
+
+  final bool ok, hasEffectiveRoutes, routesIpv6;
+  final String? error;
+  final List<String> canonicalIncluded, canonicalExcluded, requiredRoutes, installed;
+  final NetworkRoutes? preview;
+
+  @override
+  List<Object?> get _props => [
+    ok,
+    error,
+    canonicalIncluded,
+    canonicalExcluded,
+    hasEffectiveRoutes,
+    routesIpv6,
+    requiredRoutes,
+    preview,
+    installed,
+  ];
+}
+
+/// Decodes a `routePlan` v1 reply, validating `schemaVersion == 1` and shape.
+RoutePlanData decodeRoutePlan(Object? reply) =>
+    RoutePlanData.fromMap(_asMap(reply, 'routePlan'));
 
 enum RuleAction { block, direct, proxy }
 enum RuleField { sites, ips }
@@ -612,6 +779,516 @@ final class RuleMeaning extends _Value {
   ];
 }
 
+/// One ordered resolver row in a `dnsDraft` / `dnsCompose` exchange (`DraftRow`).
+final class DnsDraftRow extends _Value {
+  const DnsDraftRow({
+    required this.id, this.type, this.url = '', this.ip = '', this.domains, this.lists = const [],
+  });
+  factory DnsDraftRow.fromMap(Map<String, Object?> m) => DnsDraftRow(
+    id: m.str('id'), type: m.strOrNull('type'), url: m.str('url'), ip: m.str('ip'),
+    domains: m['domains'] == null ? null : m.strs('domains'), lists: m.strs('lists'),
+  );
+  final String id, url, ip;
+  final String? type;
+  final List<String>? domains;
+  final List<String> lists;
+  bool get general => domains == null;
+  Map<String, Object?> toMap() => {
+    if (id.isNotEmpty) 'id': id,
+    if (type != null) 'type': type,
+    if (url.isNotEmpty) 'url': url,
+    if (ip.isNotEmpty) 'ip': ip,
+    if (domains != null) 'domains': domains,
+    if (lists.isNotEmpty) 'lists': lists,
+  };
+  @override
+  List<Object?> get _props => [id, type, url, ip, domains, lists];
+}
+
+/// One fixed host entry in a `dnsDraft` / `dnsCompose` exchange (`DnsHostEntry`).
+final class DnsHostRow extends _Value {
+  const DnsHostRow({required this.host, required this.address});
+  factory DnsHostRow.fromMap(Map<String, Object?> m) =>
+      DnsHostRow(host: m.str('host'), address: m.str('address'));
+  final String host, address;
+  Map<String, Object?> toMap() => {'host': host, 'address': address};
+  @override
+  List<Object?> get _props => [host, address];
+}
+
+/// `dnsDraft` response (`native/elarni-domain/src/dns_editor.rs`).
+final class DnsDraftData extends _Value {
+  const DnsDraftData({
+    required this.rows, required this.placedRows, required this.system, required this.hosts,
+    required this.importedHosts, required this.fakeDns, required this.domesticDomainsAbsent,
+    required this.implicitOwnerId, required this.unsupported,
+  });
+  factory DnsDraftData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('DnsDraftData');
+    return DnsDraftData(
+      rows: [for (final item in m.objs('rows')) DnsDraftRow.fromMap(item)],
+      placedRows: [for (final item in m.objs('placedRows')) DnsDraftRow.fromMap(item)],
+      system: m['system'] == null ? null : m.strs('system'),
+      hosts: [for (final item in m.objs('hosts')) DnsHostRow.fromMap(item)],
+      importedHosts: m.strs('importedHosts'),
+      fakeDns: m.flag('fakeDns'),
+      domesticDomainsAbsent: m.flag('domesticDomainsAbsent'),
+      implicitOwnerId: m.strOrNull('implicitOwnerId'),
+      unsupported: m.flag('unsupported'),
+    );
+  }
+  final List<DnsDraftRow> rows, placedRows;
+  final List<String>? system;
+  final List<DnsHostRow> hosts;
+  final List<String> importedHosts;
+  final bool fakeDns, domesticDomainsAbsent, unsupported;
+  final String? implicitOwnerId;
+  @override
+  List<Object?> get _props => [
+    rows, placedRows, system, hosts, importedHosts,
+    fakeDns, domesticDomainsAbsent, implicitOwnerId, unsupported,
+  ];
+}
+
+/// One validation issue returned by `dnsCompose` (`DnsIssue`).
+final class DnsComposeIssue extends _Value {
+  const DnsComposeIssue({required this.code, this.rowIndex, this.value});
+  factory DnsComposeIssue.fromMap(Map<String, Object?> m) => DnsComposeIssue(
+    code: m.str('code'), rowIndex: m.intOrNull('rowIndex'), value: m.strOrNull('value'),
+  );
+  final String code;
+  final int? rowIndex;
+  final String? value;
+  @override
+  List<Object?> get _props => [code, rowIndex, value];
+}
+
+/// `dnsCompose` request payload (`DnsComposeRequest`).
+final class DnsComposeInput extends _Value {
+  const DnsComposeInput({
+    required this.original, required this.rows, this.system, this.hosts, this.importedHosts,
+    this.fakeDns, this.managedListIds, this.domesticDomainsAbsent = false,
+    this.implicitOwnerId, this.unsupported = false, this.customDns = false,
+    this.previewPatch = false, this.deduplicateSystem = false,
+  });
+  final Map<String, Object?> original;
+  final List<DnsDraftRow> rows;
+  final List<String>? system, importedHosts, managedListIds;
+  final List<DnsHostRow>? hosts;
+  final bool? fakeDns;
+  final String? implicitOwnerId;
+  final bool domesticDomainsAbsent, unsupported, customDns, previewPatch, deduplicateSystem;
+  Map<String, Object?> toMap() => {
+    'original': original,
+    'rows': [for (final row in rows) row.toMap()],
+    if (system != null) 'system': system,
+    if (hosts != null) 'hosts': [for (final host in hosts!) host.toMap()],
+    if (importedHosts != null) 'importedHosts': importedHosts,
+    if (fakeDns != null) 'fakeDns': fakeDns,
+    if (managedListIds != null) 'managedListIds': managedListIds,
+    if (domesticDomainsAbsent) 'domesticDomainsAbsent': true,
+    if (implicitOwnerId != null) 'implicitOwnerId': implicitOwnerId,
+    if (unsupported) 'unsupported': true,
+    if (customDns) 'customDns': true,
+    if (previewPatch) 'previewPatch': true,
+    if (deduplicateSystem) 'deduplicateSystem': true,
+  };
+  @override
+  List<Object?> get _props => [
+    original, rows, system, hosts, importedHosts, fakeDns, managedListIds,
+    domesticDomainsAbsent, implicitOwnerId, unsupported, customDns, previewPatch, deduplicateSystem,
+  ];
+}
+
+/// `dnsCompose` response (`native/elarni-domain/src/dns_editor.rs`).
+final class DnsComposeData extends _Value {
+  const DnsComposeData({
+    required this.ok, required this.issues, required this.placedRows, required this.set,
+    required this.remove, this.previewSet = const {}, this.previewRemove = const [],
+    this.normalizedSystem,
+  });
+  factory DnsComposeData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('DnsComposeData');
+    return DnsComposeData(
+      ok: m.flag('ok'),
+      issues: [for (final item in m.objs('issues')) DnsComposeIssue.fromMap(item)],
+      placedRows: [for (final item in m.objs('placedRows')) DnsDraftRow.fromMap(item)],
+      set: _deepMap(m.obj('set'), 'set'),
+      remove: m.strs('remove'),
+      previewSet: m['previewSet'] == null ? const {} : _deepMap(m.obj('previewSet'), 'previewSet'),
+      previewRemove: m['previewRemove'] == null ? const [] : m.strs('previewRemove'),
+      normalizedSystem: m['normalizedSystem'] == null ? null : m.strs('normalizedSystem'),
+    );
+  }
+  final bool ok;
+  final List<DnsComposeIssue> issues;
+  final List<DnsDraftRow> placedRows;
+  final Map<String, Object?> set, previewSet;
+  final List<String> remove, previewRemove;
+  final List<String>? normalizedSystem;
+  @override
+  List<Object?> get _props => [
+    ok, issues, placedRows, set, remove, previewSet, previewRemove, normalizedSystem,
+  ];
+}
+
+/// Applies a canonical `dnsCompose` patch onto [profile], removing keys in
+/// [remove], deep-cloning values in [set], and leaving unrelated provider keys
+/// (and already-equal entries' key order) untouched.
+void applyDnsPatch(
+  Map<String, dynamic> profile,
+  Map<String, Object?> set,
+  List<String> remove,
+) {
+  for (final key in remove) {
+    profile.remove(key);
+  }
+  for (final MapEntry(:key, :value) in set.entries) {
+    if (profile.containsKey(key) && _eq(profile[key], value)) continue;
+    profile[key] = _cloneJson(value);
+  }
+}
+
+/// `routingPresets` v1 response: canonical site presets and default profile /
+/// Custom DNS maps owned by `elarni-domain`.
+final class RoutingPresetsData extends _Value {
+  const RoutingPresetsData({
+    required this.russianSites,
+    required this.profileDefaults,
+    required this.customDnsDefaults,
+    required this.customDnsFields,
+  });
+
+  factory RoutingPresetsData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingPresetsData');
+    final presets = m.obj('presets');
+    final russianSites = presets.strs('russianSites');
+    if (russianSites.isEmpty || russianSites.any((site) => site.isEmpty)) {
+      throw const FormatException('Expected non-empty russianSites.');
+    }
+    final defaults = m.obj('defaults');
+    final profileDefaults = defaults.obj('profile');
+    final customDnsDefaults = defaults.obj('customDns');
+    final customDnsFields = defaults.strs('customDnsFields');
+    if (customDnsFields.isEmpty || customDnsFields.any((field) => field.isEmpty)) {
+      throw const FormatException('Expected non-empty customDnsFields.');
+    }
+    return RoutingPresetsData(
+      russianSites: List<String>.unmodifiable(russianSites),
+      profileDefaults: Map<String, Object?>.unmodifiable(profileDefaults),
+      customDnsDefaults: Map<String, Object?>.unmodifiable(customDnsDefaults),
+      customDnsFields: List<String>.unmodifiable(customDnsFields),
+    );
+  }
+
+  final List<String> russianSites;
+  final Map<String, Object?> profileDefaults;
+  final Map<String, Object?> customDnsDefaults;
+  final List<String> customDnsFields;
+
+  @override
+  List<Object?> get _props => [russianSites, profileDefaults, customDnsDefaults, customDnsFields];
+}
+
+/// Discriminator of a single change returned by `routingDraft` `op: "describe"`
+/// (`ChangeDetail` in `native/elarni-domain/src/routing_draft.rs`).
+enum RoutingDraftChangeKind {
+  ruleAdded,
+  ruleMoved,
+  ruleRemoved,
+  sourceAdded,
+  sourceMoved,
+  sourceEdited,
+  sourceRemoved,
+  managedSourcesOrder,
+  order,
+  fallback,
+  setting,
+}
+
+/// `routingDraft` `op: "normalize"` response (`NormalizeResponse`).
+final class RoutingDraftNormalizeData extends _Value {
+  const RoutingDraftNormalizeData({
+    required this.profile,
+    required this.routeOrder,
+    required this.proxyFallback,
+  });
+
+  factory RoutingDraftNormalizeData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftNormalizeData');
+    return RoutingDraftNormalizeData(
+      profile: _deepMap(m.obj('profile'), 'profile'),
+      routeOrder: _routeOrderList(m, 'routeOrder'),
+      proxyFallback: m['proxyFallback'] == null ? null : m.flag('proxyFallback'),
+    );
+  }
+
+  final Map<String, Object?> profile;
+  final List<RuleAction> routeOrder;
+  final bool? proxyFallback;
+
+  Map<String, dynamic> cloneProfile() => _deepMap(profile, 'profile');
+
+  RoutingDraftNormalizeData _clone() => RoutingDraftNormalizeData(
+    profile: _deepMap(profile, 'profile'),
+    routeOrder: List<RuleAction>.unmodifiable(routeOrder),
+    proxyFallback: proxyFallback,
+  );
+
+  @override
+  List<Object?> get _props => [profile, routeOrder, proxyFallback];
+}
+
+/// One change returned by `routingDraft` `op: "describe"` (`RoutingChange`).
+final class RoutingDraftChange extends _Value {
+  const RoutingDraftChange({
+    required this.id,
+    required this.sign,
+    required this.kind,
+    this.rule,
+    this.network,
+    this.sourceId,
+    this.host,
+    this.from,
+    this.to,
+    this.orderHosts = const [],
+    this.order = const [],
+    this.proxy,
+    this.settingId,
+    this.rawKey = false,
+  });
+
+  factory RoutingDraftChange.fromMap(Map<String, Object?> m) {
+    final id = m.str('id');
+    final sign = m.str('sign');
+    final kind = m.en('kind', RoutingDraftChangeKind.values);
+    return switch (kind) {
+      RoutingDraftChangeKind.ruleAdded => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        rule: m.str('rule'),
+        to: m.en('to', RuleAction.values).name,
+        network: m.flag('network'),
+      ),
+      RoutingDraftChangeKind.ruleMoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        rule: m.str('rule'),
+        from: m.en('from', RuleAction.values).name,
+        to: m.en('to', RuleAction.values).name,
+        network: m.flag('network'),
+      ),
+      RoutingDraftChangeKind.ruleRemoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        rule: m.str('rule'),
+        from: m.en('from', RuleAction.values).name,
+        network: m.flag('network'),
+      ),
+      RoutingDraftChangeKind.sourceAdded => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+        to: _sourceDest(m, 'to'),
+      ),
+      RoutingDraftChangeKind.sourceMoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+        from: _sourceDest(m, 'from'),
+        to: _sourceDest(m, 'to'),
+      ),
+      RoutingDraftChangeKind.sourceEdited => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+      ),
+      RoutingDraftChangeKind.sourceRemoved => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        sourceId: m.str('sourceId'),
+        host: m.str('host'),
+        from: _sourceDest(m, 'from'),
+      ),
+      RoutingDraftChangeKind.managedSourcesOrder => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        orderHosts: m.strs('orderHosts'),
+      ),
+      RoutingDraftChangeKind.order => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        order: _routeOrderList(m, 'order'),
+      ),
+      RoutingDraftChangeKind.fallback => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        proxy: m.flag('proxy'),
+      ),
+      RoutingDraftChangeKind.setting => RoutingDraftChange(
+        id: id,
+        sign: sign,
+        kind: kind,
+        settingId: m.str('settingId'),
+        rawKey: m['rawKey'] == null ? false : m.flag('rawKey'),
+      ),
+    };
+  }
+
+  final String id, sign;
+  final RoutingDraftChangeKind kind;
+  final String? rule, sourceId, host, from, to, settingId;
+  final bool? network, proxy;
+  final List<String> orderHosts;
+  final List<RuleAction> order;
+  final bool rawKey;
+
+  @override
+  List<Object?> get _props => [
+    id, sign, kind, rule, network, sourceId, host, from, to,
+    orderHosts, order, proxy, settingId, rawKey,
+  ];
+}
+
+/// `routingDraft` `op: "describe"` response (`DescribeResponse`).
+final class RoutingDraftDescribeData extends _Value {
+  const RoutingDraftDescribeData({required this.changes});
+
+  factory RoutingDraftDescribeData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftDescribeData');
+    return RoutingDraftDescribeData(
+      changes: [for (final item in m.objs('changes')) RoutingDraftChange.fromMap(item)],
+    );
+  }
+
+  final List<RoutingDraftChange> changes;
+
+  @override
+  List<Object?> get _props => [changes];
+}
+
+/// One bounded page of `routingDraft` `op: "describe"` when `limit` is passed.
+final class RoutingDraftDescribePage extends _Value {
+  const RoutingDraftDescribePage({
+    required this.changes,
+    required this.total,
+    required this.hasMore,
+  });
+
+  factory RoutingDraftDescribePage.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftDescribePage');
+    final total = m.numInt('total');
+    if (total < 0) {
+      throw const FormatException('RoutingDraftDescribePage: negative total');
+    }
+    return RoutingDraftDescribePage(
+      changes: [for (final item in m.objs('changes')) RoutingDraftChange.fromMap(item)],
+      total: total,
+      hasMore: m.flag('hasMore'),
+    );
+  }
+
+  final List<RoutingDraftChange> changes;
+  final int total;
+  final bool hasMore;
+
+  @override
+  List<Object?> get _props => [changes, total, hasMore];
+}
+
+/// `routingDraft` `op: "undo"` response (`UndoResponse`).
+final class RoutingDraftUndoData extends _Value {
+  const RoutingDraftUndoData({required this.profile});
+
+  factory RoutingDraftUndoData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftUndoData');
+    return RoutingDraftUndoData(profile: _deepMap(m.obj('profile'), 'profile'));
+  }
+
+  final Map<String, Object?> profile;
+
+  Map<String, dynamic> cloneProfile() => _deepMap(profile, 'profile');
+
+  RoutingDraftUndoData _clone() =>
+      RoutingDraftUndoData(profile: _deepMap(profile, 'profile'));
+
+  @override
+  List<Object?> get _props => [profile];
+}
+
+/// Resolver row descriptor passed to `routingDraft` `op: "matchPending"`
+/// (`PendingResolverRow` in `native/elarni-domain/src/routing_draft.rs`).
+final class PendingResolverRow extends _Value {
+  const PendingResolverRow({
+    this.type,
+    this.ip = '',
+    this.url = '',
+    this.domains,
+    this.lists = const [],
+  });
+
+  factory PendingResolverRow.fromMap(Map<String, Object?> m) => PendingResolverRow(
+    type: m.strOrNull('type'),
+    ip: m.strOrNull('ip') ?? '',
+    url: m.strOrNull('url') ?? '',
+    domains: m['domains'] == null ? null : m.strs('domains'),
+    lists: m['lists'] == null ? const [] : m.strs('lists'),
+  );
+
+  final String? type;
+  final String ip, url;
+  final List<String>? domains;
+  final List<String> lists;
+
+  Map<String, Object?> toMap() => {
+    'type': type,
+    'ip': ip,
+    'url': url,
+    'domains': domains,
+    'lists': lists,
+  };
+
+  @override
+  List<Object?> get _props => [type, ip, url, domains, lists];
+}
+
+/// `routingDraft` `op: "matchPending"` response (`MatchPendingResponse`).
+final class RoutingDraftMatchPendingData extends _Value {
+  const RoutingDraftMatchPendingData({required this.matches});
+
+  factory RoutingDraftMatchPendingData.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftMatchPendingData');
+    return RoutingDraftMatchPendingData(
+      matches: [
+        for (final item in m.arr('matches'))
+          item == null
+              ? null
+              : item is int && item >= 0
+              ? item
+              : throw const FormatException('Expected non-negative int or null in matches'),
+      ],
+    );
+  }
+
+  final List<int?> matches;
+
+  @override
+  List<Object?> get _props => [matches];
+}
+
 sealed class _CachedExplain {
   const _CachedExplain();
 }
@@ -683,6 +1360,69 @@ final class RoutingExplainClient implements RoutingExplain {
   RuleMeaning? peekDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _peek<RuleMeaning>('routingDescribe', routingDescribePayload(rule, files));
 
+  RoutePlanData? peekRoutePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) => _peek<RoutePlanData>(
+    'routePlan',
+    routePlanPayload(
+      platform: platform,
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: includeAllNetworks,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+      keepDiscovery: keepDiscovery,
+      enforceRoutes: enforceRoutes,
+    ),
+  );
+
+  DnsDraftData? peekDnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) => _peek<DnsDraftData>(
+    'dnsDraft',
+    dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+  );
+
+  DnsComposeData? peekDnsCompose(DnsComposeInput input) =>
+      _peek<DnsComposeData>('dnsCompose', input.toMap());
+  RoutingPresetsData? peekPresets() =>
+      _peek<RoutingPresetsData>('routingPresets', const {});
+  RoutingDraftNormalizeData? peekDraftNormalize(Map<String, Object?> profile) =>
+      _peek<RoutingDraftNormalizeData>('routingDraft', routingDraftNormalizePayload(profile))?._clone();
+
+  RoutingDraftDescribeData? peekDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) => _peek<RoutingDraftDescribeData>(
+    'routingDraft',
+    routingDraftDescribePayload(before: before, after: after),
+  );
+
+  RoutingDraftUndoData? peekDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) => _peek<RoutingDraftUndoData>(
+    'routingDraft',
+    routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+  )?._clone();
+
+  RoutingDraftMatchPendingData? peekDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) => _peek<RoutingDraftMatchPendingData>(
+    'routingDraft',
+    routingDraftMatchPendingPayload(previous: previous, next: next),
+  );
+
   @override
   Future<RoutingOverviewData> routingOverview({
     required String profile,
@@ -722,7 +1462,101 @@ final class RoutingExplainClient implements RoutingExplain {
   Future<RuleMeaning> routingDescribe(String rule, [GeoFilePaths files = GeoFilePaths.none]) =>
       _request('routingDescribe', routingDescribePayload(rule, files), () => _backend.routingDescribe(rule, files));
 
-  static String _cacheKey(String op, Map<String, Object?> payload) => jsonEncode([op, payload]);
+  @override
+  Future<RoutePlanData> routePlan({
+    required String platform,
+    required List<String> includedRoutes,
+    List<String> excludedRoutes = const [],
+    bool includeAllNetworks = false,
+    bool blockWithoutVpn = false,
+    bool hideVpnIcon = false,
+    bool keepDiscovery = false,
+    bool enforceRoutes = false,
+  }) => _request(
+    'routePlan',
+    routePlanPayload(
+      platform: platform,
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: includeAllNetworks,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+      keepDiscovery: keepDiscovery,
+      enforceRoutes: enforceRoutes,
+    ),
+    () => _backend.routePlan(
+      platform: platform,
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: includeAllNetworks,
+      blockWithoutVpn: blockWithoutVpn,
+      hideVpnIcon: hideVpnIcon,
+      keepDiscovery: keepDiscovery,
+      enforceRoutes: enforceRoutes,
+    ),
+  );
+
+  @override
+  Future<DnsDraftData> dnsDraft({
+    required Map<String, Object?> profile,
+    List<String>? managedListIds,
+  }) => _request(
+    'dnsDraft',
+    dnsDraftPayload(profile: profile, managedListIds: managedListIds),
+    () => _backend.dnsDraft(profile: profile, managedListIds: managedListIds),
+  );
+
+  @override
+  Future<DnsComposeData> dnsCompose(DnsComposeInput input) => _request(
+    'dnsCompose',
+    input.toMap(),
+    () => _backend.dnsCompose(input),
+  );
+
+  @override
+  Future<RoutingPresetsData> routingPresets() =>
+      _request('routingPresets', const {}, _backend.routingPresets, queued: false);
+
+  @override
+  Future<RoutingDraftNormalizeData> routingDraftNormalize(Map<String, Object?> profile) => _request(
+    'routingDraft',
+    routingDraftNormalizePayload(profile),
+    () => _backend.routingDraftNormalize(profile),
+  ).then((value) => value._clone());
+
+  @override
+  Future<RoutingDraftDescribeData> routingDraftDescribe({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) => _request(
+    'routingDraft',
+    routingDraftDescribePayload(before: before, after: after),
+    () => _backend.routingDraftDescribe(before: before, after: after),
+  );
+
+  @override
+  Future<RoutingDraftUndoData> routingDraftUndo({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+    required String changeId,
+  }) => _request(
+    'routingDraft',
+    routingDraftUndoPayload(before: before, after: after, changeId: changeId),
+    () => _backend.routingDraftUndo(before: before, after: after, changeId: changeId),
+  ).then((value) => value._clone());
+
+  @override
+  Future<RoutingDraftMatchPendingData> routingDraftMatchPending({
+    required List<PendingResolverRow> previous,
+    required List<PendingResolverRow> next,
+  }) => _request(
+    'routingDraft',
+    routingDraftMatchPendingPayload(previous: previous, next: next),
+    () => _backend.routingDraftMatchPending(previous: previous, next: next),
+  );
+
+  static String _cacheKey(String op, Map<String, Object?> payload) =>
+      jsonEncode([op, _canonicalSort(payload)]);
 
   _CachedExplain? _get(String key) {
     final entry = _cache.remove(key);
@@ -744,7 +1578,12 @@ final class RoutingExplainClient implements RoutingExplain {
     return entry is _CachedExplainValue ? entry.value as T? : null;
   }
 
-  Future<T> _request<T>(String op, Map<String, Object?> payload, Future<T> Function() run) {
+  Future<T> _request<T>(
+    String op,
+    Map<String, Object?> payload,
+    Future<T> Function() run, {
+    bool queued = true,
+  }) {
     final key = _cacheKey(op, payload);
     final cached = _get(key);
     if (cached case _CachedExplainValue(:final value)) return Future<T>.value(value as T);
@@ -760,14 +1599,14 @@ final class RoutingExplainClient implements RoutingExplain {
     _inFlight[key] = future;
 
     void start() {
-      _running = true;
+      if (queued) _running = true;
       Future<T>.sync(run).then(
         (value) {
           if (_cacheEpoch == epoch) {
             _put(key, _CachedExplainValue(value));
             if (identical(_inFlight[key], future)) _inFlight.remove(key);
           }
-          _finish();
+          if (queued) _finish();
           completer.complete(value);
         },
         onError: (Object error, StackTrace stackTrace) {
@@ -777,13 +1616,13 @@ final class RoutingExplainClient implements RoutingExplain {
             }
             if (identical(_inFlight[key], future)) _inFlight.remove(key);
           }
-          _finish();
+          if (queued) _finish();
           completer.completeError(error, stackTrace);
         },
       );
     }
 
-    if (_running) {
+    if (queued && _running) {
       _queue.addLast(start);
     } else {
       start();
@@ -802,7 +1641,10 @@ final class RoutingExplainClient implements RoutingExplain {
 
 extension _Json on Map<String, Object?> {
   void checkSchema(String label) {
-    if (this['schemaVersion'] != 1) throw FormatException('Unsupported $label schemaVersion.');
+    final version = this['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw FormatException('Unsupported $label schemaVersion.');
+    }
   }
   String str(String k) => this[k] is String ? this[k]! as String : throw FormatException('Expected string: $k');
   String? strOrNull(String k) => this[k] == null ? null : str(k);
@@ -837,6 +1679,33 @@ Map<String, Object?> _asMap(Object? value, String label) {
   return out;
 }
 
+Object? _canonicalSort(Object? value) => switch (value) {
+  final Map map => {
+    for (final k in map.keys.map((e) => '$e').toList()..sort()) k: _canonicalSort(map[k]),
+  },
+  final List list => [for (final item in list) _canonicalSort(item)],
+  _ => value,
+};
+
+List<RuleAction> _routeOrderList(Map<String, Object?> m, String key) {
+  final items = [
+    for (final raw in m.strs(key))
+      RuleAction.values.asNameMap()[raw] ?? (throw FormatException('Invalid $key item: $raw')),
+  ];
+  if (items.length != 3 || items.toSet().length != 3) {
+    throw FormatException('Expected 3 distinct actions in $key.');
+  }
+  return List<RuleAction>.unmodifiable(items);
+}
+
+String _sourceDest(Map<String, Object?> m, String key) {
+  final value = m.str(key);
+  if (!const {'block', 'direct', 'proxy', 'dns'}.contains(value)) {
+    throw FormatException('Invalid $key: $value');
+  }
+  return value;
+}
+
 DomainStrategy _domainStrategy(Object? value) => switch (value) {
   'AsIs' => DomainStrategy.asIs,
   'IPIfNonMatch' => DomainStrategy.ipIfNonMatch,
@@ -850,6 +1719,32 @@ DnsType _dnsType(Object? value) => switch (value) {
   _ => throw FormatException('Invalid dnsType: $value'),
 };
 
+Map<String, Object?> _deepMap(Map<String, Object?> map, String label) => {
+  for (final MapEntry(:key, :value) in map.entries) key: _deepJson(value, '$label.$key'),
+};
+
+Object? _deepJson(Object? value, String label) => switch (value) {
+  final Map map => <String, Object?>{
+    for (final MapEntry(:key, :value) in map.entries)
+      key is String
+          ? key
+          : throw FormatException('Expected string key in $label.'): _deepJson(
+        value,
+        '$label.$key',
+      ),
+  },
+  final List list => [for (final item in list) _deepJson(item, '$label[]')],
+  _ => value,
+};
+
+Object? _cloneJson(Object? value) => switch (value) {
+  final Map map => <String, dynamic>{
+    for (final MapEntry(:key, :value) in map.entries) '$key': _cloneJson(value),
+  },
+  final List list => [for (final item in list) _cloneJson(item)],
+  _ => value,
+};
+
 bool _eq(Object? a, Object? b) {
   if (identical(a, b)) return true;
   if (a is List && b is List) {
@@ -859,8 +1754,21 @@ bool _eq(Object? a, Object? b) {
     }
     return true;
   }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final MapEntry(:key, :value) in a.entries) {
+      if (!b.containsKey(key) || !_eq(value, b[key])) return false;
+    }
+    return true;
+  }
   return a == b;
 }
 
-int _hash(Object? value) =>
-    value is List ? Object.hashAll([for (final item in value) _hash(item)]) : value.hashCode;
+int _hash(Object? value) => switch (value) {
+  final List list => Object.hashAll([for (final item in list) _hash(item)]),
+  final Map map => Object.hashAll([
+    for (final key in map.keys.map((e) => '$e').toList()..sort())
+      Object.hash(key, _hash(map[key])),
+  ]),
+  _ => value.hashCode,
+};

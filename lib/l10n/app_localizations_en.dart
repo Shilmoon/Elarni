@@ -349,6 +349,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get cancel => 'Cancel';
 
   @override
+  String get create => 'Create';
+
+  @override
   String get expectedHttpStatus => 'Expected HTTP status';
 
   @override
@@ -5204,4 +5207,62 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get checkDnsUncertain => 'A list not read yet may change this.';
+
+  @override
+  String get trayShowElarni => 'Show Elarni';
+
+  @override
+  String get trayQuitElarni => 'Quit Elarni';
+
+  @override
+  String get trayStateDisconnected => 'disconnected';
+
+  @override
+  String get trayStatePreparing => 'preparing';
+
+  @override
+  String get trayStatePrepared => 'prepared';
+
+  @override
+  String get trayStateConnecting => 'connecting';
+
+  @override
+  String get trayStateConnected => 'connected';
+
+  @override
+  String get trayStateDisconnecting => 'disconnecting';
+
+  @override
+  String get trayStateReasserting => 'reasserting';
+
+  @override
+  String get trayStateReconnecting => 'reconnecting';
+
+  @override
+  String get trayStateInvalid => 'invalid';
+
+  @override
+  String get trayStateFailed => 'failed';
+
+  @override
+  String get trayStateConnectedNoTraffic => 'connected, no traffic';
+
+  @override
+  String get trayStateConnectedTransfersCutOff =>
+      'connected, transfers cut off';
+
+  @override
+  String get expiryReminderTitle => 'Subscription expires soon';
+
+  @override
+  String expiryReminderBody(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          '$count subscriptions expire within three days. Open Elarni for details.',
+      one: '1 subscription expires within three days. Open Elarni for details.',
+    );
+    return '$_temp0';
+  }
 }

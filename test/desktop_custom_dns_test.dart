@@ -4,6 +4,8 @@ import 'package:elarni/tunnel_channel.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/routing_explain_fixture.dart';
+
 void main() {
   // Windows and Linux save Custom DNS only as the domain's customDns checks
   // it, as the tunnel reads it: a refused draft changes nothing saved.
@@ -27,12 +29,48 @@ void main() {
       },
       platformIO: (_, _) async => {},
       domainSync: (op, p) {
-        if (op != 'customDns') return {};
-        checked.add(p['customDns']);
-        if (catalogMap(p['customDns'])['RemoteDNSIP'] == 'dns.example') {
-          throw PlatformException(code: 'invalid_routing');
+        if (op == 'routePlan') return RoutePlanFixture.shared.domain(op, p);
+        if (op != 'settingsPlan') return {};
+        if (p['op'] == 'defaults') {
+          return {'schemaVersion': 1, ...const TunnelSettings().portableMap()};
         }
-        return {'schemaVersion': 1, 'customDns': p['customDns']};
+        final settings = catalogMap(p['settings']);
+        if (p['op'] == 'runtime') {
+          final projected = copyCatalog(settings);
+          if (settings['profileDNSMode'] != 'custom') {
+            projected.remove('customDNS');
+          }
+          return {
+            'schemaVersion': 1,
+            'effectivePreferredIp': settings['preferredIP'] ?? 'ipv4',
+            'runtimeSettings': projected,
+            'compilerRuntime': <String, Object?>{},
+          };
+        }
+        if (settings['customDNS'] case final custom?) {
+          checked.add(custom);
+          if (catalogMap(custom)['RemoteDNSIP'] == 'dns.example') {
+            return {
+              'schemaVersion': 1,
+              'ok': false,
+              'error': 'invalid_settings',
+            };
+          }
+        }
+        if (!const {'inherit', 'default', 'routing', 'custom'}
+            .contains(settings['profileDNSMode'])) {
+          return {
+            'schemaVersion': 1,
+            'ok': false,
+            'error': 'invalid_settings',
+          };
+        }
+        return {
+          'schemaVersion': 1,
+          'ok': true,
+          'migratedMemoryLimit': false,
+          'normalized': settings,
+        };
       },
       domainIO: (_, _) async => {},
     );

@@ -10,6 +10,7 @@ import 'package:elarni/headless.dart';
 import 'package:elarni/tunnel_channel.dart'
     show NativeTunnelControl, recordingBuild;
 import 'package:elarni/windows_private_directory.dart';
+import 'support/subscription_domain.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -295,6 +296,15 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
       proxy = DesktopProxy(
         corePath: 'unused-core',
         domainPath: 'unused-domain',
+        domainSync: (operation, payload) {
+          if (operation == 'classifyLinkAction') {
+            return {'schemaVersion': 1, 'kind': 'nonCommand', 'action': null};
+          }
+          if (operation == 'settingsPlan') {
+            return settingsPlanDomain(operation, payload);
+          }
+          throw UnsupportedError('Unexpected domain operation: $operation');
+        },
         unattended: true,
         startProcess: (_) =>
             Future.error(const ProcessException('unused-core', [])),
@@ -419,6 +429,7 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
             {
               'id': 'source',
               'name': 'Fixture',
+              'status': 'needsApproval',
               'url': 'secret-url',
               'nodes': [
                 {
@@ -445,6 +456,10 @@ echo "/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (f
     );
     final profiles = await control.profiles();
     expect(jsonEncode(profiles), isNot(contains('secret')));
+    expect(
+      catalogList(profiles['subscriptions']).single['status'],
+      'approval_required',
+    );
     expect((await control.node('one')).id, 'one');
     await expectLater(
       control.node('Same'),

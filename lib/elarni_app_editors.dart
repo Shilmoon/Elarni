@@ -2273,6 +2273,7 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   Future<void> _editRouting(RoutingProfile profile) async {
+    _routingOpenEpoch++;
     final controller = TextEditingController(text: profile.json);
     String? error;
     await _showEditorDialog<void>(
@@ -2332,21 +2333,49 @@ extension _HomeEditors on _ElarniHomeState {
     controller.dispose();
   }
 
+  Future<RoutingPresetsData?> _loadRoutingPresets({required int open}) async {
+    final cached = _explainClient.peekPresets();
+    if (cached != null) return cached;
+    try {
+      final loaded = await _explainClient.routingPresets();
+      if (!mounted || _routingOpenEpoch != open) return null;
+      return loaded;
+    } on Object {
+      if (mounted && _routingOpenEpoch == open) {
+        _set(() => _message = l10n.routingChangeFailed);
+      }
+      return null;
+    }
+  }
+
   /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
-  /// go back to the view it was opened from. Without a profile it is New
-  /// profile: a draft with the defaults Android and iOS start from, which
-  /// Save adds as one more profile and Cancel leaves unsaved.
+  /// go back to the view it was opened from. Without a profile it is the new
+  /// one Settings > DNS offers: a draft with the defaults Android and iOS
+  /// start from, which Save adds as one more profile and Cancel leaves
+  /// unsaved.
   Future<void> _editStructuredRouting(
     RoutingProfile? profile, {
     int initialSection = 0,
   }) async {
-    if (!await _leaveRoutingView() || !mounted) return;
+    final open = ++_routingOpenEpoch;
+    if (!await _leaveRoutingView() || !mounted || _routingOpenEpoch != open) {
+      return;
+    }
+    final String initialJson;
+    if (profile != null) {
+      initialJson = profile.json;
+    } else {
+      final presets = await _loadRoutingPresets(open: open);
+      if (presets == null || !mounted || _routingOpenEpoch != open) return;
+      initialJson = jsonEncode(presets.profileDefaults);
+    }
     _set(() {
+      _routingOpenEpoch++;
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
         id: profile?.id,
         name: profile?.name ?? l10n.newRoutingProfile,
-        json: profile?.json ?? jsonEncode(_newRoutingProfile),
+        json: initialJson,
         section: initialSection,
         // Settings' Edit DNS goes back to Settings.
         from: reopened ? _routingEditing?.from ?? _page : _page,
@@ -2365,13 +2394,25 @@ extension _HomeEditors on _ElarniHomeState {
   /// them and chooses Custom DNS; Cancel and Save go back to the view it was
   /// opened from.
   Future<void> _editCustomDns() async {
-    if (!await _leaveRoutingView() || !mounted) return;
+    final open = ++_routingOpenEpoch;
+    if (!await _leaveRoutingView() || !mounted || _routingOpenEpoch != open) {
+      return;
+    }
+    final Map<String, Object?> initial;
+    if (_settings.customDNS case final saved?) {
+      initial = saved;
+    } else {
+      final presets = await _loadRoutingPresets(open: open);
+      if (presets == null || !mounted || _routingOpenEpoch != open) return;
+      initial = presets.customDnsDefaults;
+    }
     _set(() {
+      _routingOpenEpoch++;
       final reopened = _page == DesktopPage.routing && _routingTab == 3;
       _routingEditing = (
         id: null,
         name: l10n.customDns,
-        json: jsonEncode(_settings.customDNS ?? newCustomDns),
+        json: jsonEncode(initial),
         section: 1,
         from: reopened ? _routingEditing?.from ?? _page : _page,
         back: reopened ? _routingEditing?.back : _routingTab,
@@ -2425,38 +2466,122 @@ extension _HomeEditors on _ElarniHomeState {
     onClose: (_) => _set(() => _closeRoutingEditor(editing)),
   );
 
-  /// What a new profile starts with, as on Android and iOS.
-  static const _newRoutingProfile = {
-    'Name': 'My routing',
-    'GlobalProxy': 'true',
-    'RouteOrder': 'block-direct-proxy',
-    'DomainStrategy': 'AsIs',
-    'RemoteDNSType': 'DoU',
-    'RemoteDNSIP': '1.1.1.1',
-    'DomesticDNSType': 'DoU',
-    'DomesticDNSIP': '1.1.1.1',
-    'UseChunkFiles': 'true',
-    'FakeDNS': 'false',
-  };
-
-  /// New profile's Save: one more profile, which the Routing page then shows
-  /// with Use for the subscription it shows; nothing is assigned.
-  Future<bool> _createRouting(String content) async {
-    String? created;
+  /// New profile's Create, or Save of the draft Settings > DNS opens: one more
+  /// profile, which the Routing page then shows with Use for the subscription
+  /// it shows; nothing is assigned. [created] gets the profile's ID.
+  Future<bool> _createRouting(
+    String content, {
+    void Function(String id)? created,
+  }) async {
+    String? id;
     final saved = await _runRouting(() async {
       final value = await widget.tunnelControl.createRoutingProfile(content);
-      created = value.createdId;
+      id = value.createdId;
       return value;
     });
-    if (saved && mounted && created != null) {
-      _set(() => _viewedRoutingProfile = created);
+    if (saved && id != null) {
+      created?.call(id!);
+      if (mounted) _set(() => _viewedRoutingProfile = id);
     }
     return saved;
+  }
+
+  /// New profile: asks only for its name. Create adds a profile of the
+  /// defaults under it, which the Routing page then shows; the page it was
+  /// asked on stays. [edit] opens its rules next, for Rules' own Edit.
+  Future<void> _nameNewRoutingProfile({bool edit = false}) async {
+    final open = ++_routingOpenEpoch;
+    final presets = await _loadRoutingPresets(open: open);
+    if (presets == null || !mounted || _routingOpenEpoch != open) return;
+    final defaults = presets.profileDefaults;
+    final initial = defaults['Name'] is String
+        ? defaults['Name']! as String
+        : 'My routing';
+    final controller = TextEditingController(text: initial)
+      ..selection = TextSelection(baseOffset: 0, extentOffset: initial.length);
+    // The profile this dialog made: a refresh may add others meanwhile.
+    String? made;
+    String? error;
+    await _showEditorDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) {
+          Future<void> create() async {
+            final name = controller.text.trim();
+            if (_busy || name.isEmpty) return;
+            if (error != null) update(() => error = null);
+            final saved = await _commitEditor(
+              context,
+              () => _createRouting(
+                jsonEncode({...defaults, 'Name': name}),
+                created: (id) => made = id,
+              ),
+            );
+            if (saved == false && context.mounted) {
+              final failure = _takeDialogError();
+              if (failure != null) update(() => error = failure);
+            }
+          }
+
+          return AlertDialog(
+            title: Text(l10n.newRoutingProfile),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ElarniField(
+                    label: l10n.profileName,
+                    child: TextField(
+                      key: const Key('routing-new-profile-name'),
+                      controller: controller,
+                      autofocus: true,
+                      // The domain takes a name of at most 128 bytes.
+                      inputFormatters: [
+                        TextInputFormatter.withFunction(
+                          (old, next) =>
+                              utf8.encode(next.text.trim()).length > 128
+                              ? old
+                              : next,
+                        ),
+                      ],
+                      onSubmitted: (_) => unawaited(create()),
+                    ),
+                  ),
+                  if (error != null) _dialogError(context, error!),
+                ],
+              ),
+            ),
+            actions: <Widget>[
+              _EditorCancelButton(saving: _editorSaving),
+              ListenableBuilder(
+                listenable: controller,
+                builder: (context, _) => FilledButton(
+                  key: const Key('routing-new-profile-create'),
+                  onPressed: controller.text.trim().isEmpty
+                      ? null
+                      : () => unawaited(create()),
+                  child: Text(l10n.create),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    controller.dispose();
+    if (!edit || !mounted) return;
+    final created = _routing.profiles
+        .where((profile) => profile.id == made)
+        .firstOrNull;
+    if (created != null) await _editStructuredRouting(created);
   }
 
   /// Shows what the editor [editing] was opened from: a Routing view, or
   /// Settings with Routing as it was.
   void _closeRoutingEditor(_RoutingEditing editing) {
+    _routingOpenEpoch++;
     _routingTab = editing.back;
     _routingEditing = null;
     _page = editing.from;

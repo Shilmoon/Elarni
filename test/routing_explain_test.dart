@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui' show Locale;
 
 import 'package:elarni/desktop_proxy.dart';
@@ -255,8 +256,13 @@ void main() {
     expect(domainFailureCode('routingEntries', parse), 'not_a_list_rule');
     expect(domainFailureCode('routingLists', parse), 'native_unavailable');
     expect(domainFailureCode('routingDescribe', parse), 'native_unavailable');
+    expect(domainFailureCode('routePlan', parse), 'native_unavailable');
+    expect(domainFailureCode('dnsDraft', parse), 'native_unavailable');
+    expect(domainFailureCode('dnsCompose', parse), 'native_unavailable');
+    expect(domainFailureCode('routingPresets', parse), 'native_unavailable');
+    expect(domainFailureCode('routingDraft', parse), 'native_unavailable');
 
-    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe']) {
+    for (final op in const ['routingOverview', 'routingCheck', 'routingLists', 'routingEntries', 'routingDescribe', 'routePlan', 'dnsDraft', 'dnsCompose', 'routingPresets', 'routingDraft']) {
       for (final err in const <Object>[invalidArg, panic, FormatException('bad')]) {
         expect(domainFailureCode(op, err), 'native_unavailable', reason: '$op $err');
       }
@@ -277,19 +283,39 @@ void main() {
         if (operation == 'routingOverview' && payload['profile'] == '{bad') {
           throw PlatformException(code: 'invalid_routing');
         }
+        if (operation == 'routePlan') {
+          return RoutePlanFixture.shared.lookup(payload) ??
+              (throw PlatformException(code: 'native_unavailable'));
+        }
+        if (operation == 'routingPresets' && payload.isEmpty) {
+          return routingPresetsFixture;
+        }
+        if (operation == 'routingDraft') {
+          return RoutingChangesFixture.shared.lookup(operation, payload) ??
+              (throw PlatformException(code: 'native_unavailable'));
+        }
         return fixture.lookup(operation, payload) ??
-            (throw PlatformException(code: 'native_unavailable'));
+            DnsDomainReplay.shared.call(operation, payload);
       },
     );
     addTearDown(proxy.dispose);
 
     expect(await proxy.control.routingDescribe('domain:ru'), const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru'));
     expect(await proxy.control.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
+    final plan = await proxy.control.routePlan(platform: 'windows', includedRoutes: const ['10.0.0.0/8']);
+    expect(plan.ok, isTrue);
+    expect(plan.preview!.included, const ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30']);
+    expect(await proxy.control.routingPresets(), RoutingPresetsData.fromMap(routingPresetsFixture));
+    final draftNorm = RoutingChangesFixture.shared.cases.firstWhere((c) => c.payload['op'] == 'normalize');
+    final normResult = await proxy.control.routingDraftNormalize(
+      Map<String, Object?>.from(draftNorm.payload['profile']! as Map),
+    );
+    expect(normResult.routeOrder, [RuleAction.direct, RuleAction.block, RuleAction.proxy]);
     await expectLater(
       proxy.control.routingOverview(profile: '{bad'),
       throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')),
     );
-    expect(calls, ['routingDescribe', 'routingEntries', 'routingOverview']);
+    expect(calls, ['routingDescribe', 'routingEntries', 'routePlan', 'routingPresets', 'routingDraft', 'routingOverview']);
   });
 
   test('DTO decoders reject unsupported schemaVersion or malformed shapes', () {
@@ -297,171 +323,157 @@ void main() {
     expect(() => RuleMeaning.fromMap({'schemaVersion': 1, 'form': 'futureForm'}), throwsFormatException);
     expect(() => RoutingEntriesData.fromMap({'schemaVersion': 1, 'unread': false}), throwsFormatException);
     expect(() => CheckTarget.fromMap({'name': 'a', 'address': '1.1.1.1'}), throwsFormatException);
+    expect(() => decodeRoutePlan({'schemaVersion': 2, 'ok': true}), throwsFormatException);
   });
 
-  group('effectiveRoutes', () {
-    const discovery = ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'];
-    const hideIcon = ['0.0.0.0/8', '::/128'];
-    const allDefault = ['0.0.0.0/0', '::/0'];
+  test('DTO decoders reject missing required fields and unknown enum values across all 5 operations', () {
+    Map<String, Object?> copyOf(String name) =>
+        jsonDecode(jsonEncode(fixture.cases.singleWhere((c) => c.name == name).response)) as Map<String, Object?>;
+    Map<String, Object?> mutate(String name, void Function(Map<String, Object?> m) fn) { final m = copyOf(name); fn(m); return m; }
 
-    test('matches desktop tunnel routes across OS, mode, discovery, hideVPNIcon, kill switch, and split routes', () {
-      const cases = <(String, TunnelSettings, bool, bool, NetworkRoutes?)>[
-        ('Win proxy mode -> null', TunnelSettings(xrayTunEnabled: false), true, false, null),
-        ('Linux proxy mode -> null', TunnelSettings(xrayTunEnabled: false), true, true, null),
-        (
-          'macOS always VPN even with xrayTunEnabled false',
-          TunnelSettings(xrayTunEnabled: false), false, false,
-          NetworkRoutes(included: allDefault, excluded: discovery, includeAll: true),
-        ),
-        (
-          'Win TUN default excludes discovery',
-          TunnelSettings(xrayTunEnabled: true), true, false,
-          NetworkRoutes(included: allDefault, excluded: discovery, includeAll: true),
-        ),
-        (
-          'Win TUN blockWithoutVPN keeps discovery and sets includeAll',
-          TunnelSettings(xrayTunEnabled: true, blockWithoutVPN: true, includedRoutes: ['10.0.0.0/8'], excludedRoutes: ['192.168.0.0/16']),
-          true, false,
-          NetworkRoutes(included: allDefault, excluded: ['192.168.0.0/16'], includeAll: true),
-        ),
-        (
-          'Win TUN includeAllNetworks without blockWithoutVPN still excludes discovery',
-          TunnelSettings(xrayTunEnabled: true, includeAllNetworks: true, blockWithoutVPN: false, includedRoutes: ['10.0.0.0/8']),
-          true, false,
-          NetworkRoutes(included: allDefault, excluded: discovery, includeAll: true),
-        ),
-        (
-          'macOS includeAllNetworks keeps discovery and sets includeAll',
-          TunnelSettings(includeAllNetworks: true, includedRoutes: ['10.0.0.0/8'], excludedRoutes: ['192.168.0.0/16']),
-          false, false,
-          NetworkRoutes(included: allDefault, excluded: ['192.168.0.0/16'], includeAll: true),
-        ),
-        (
-          'macOS blockWithoutVPN alone does not keep discovery or set includeAll',
-          TunnelSettings(blockWithoutVPN: true, includeAllNetworks: false, includedRoutes: ['10.0.0.0/8']),
-          false, false,
-          NetworkRoutes(included: ['10.0.0.0/8', '198.18.0.0/15'], excluded: discovery, includeAll: false),
-        ),
-        (
-          'hideVPNIcon adds exclusions on Windows',
-          TunnelSettings(xrayTunEnabled: true, hideVPNIcon: true, excludedRoutes: ['192.168.0.0/16']),
-          true, false,
-          NetworkRoutes(included: allDefault, excluded: ['192.168.0.0/16', ...discovery, ...hideIcon], includeAll: true),
-        ),
-        (
-          'hideVPNIcon adds exclusions on macOS',
-          TunnelSettings(hideVPNIcon: true, includeAllNetworks: true),
-          false, false,
-          NetworkRoutes(included: allDefault, excluded: hideIcon, includeAll: true),
-        ),
-        (
-          'hideVPNIcon ignored on Linux',
-          TunnelSettings(xrayTunEnabled: true, hideVPNIcon: true, blockWithoutVPN: true),
-          true, true,
-          NetworkRoutes(included: allDefault, excluded: [], includeAll: true),
-        ),
-        (
-          'custom IPv4-only routes add IPv4 FakeDNS and tunnel DNS pools',
-          TunnelSettings(xrayTunEnabled: true, includedRoutes: ['10.0.0.0/8']),
-          true, false,
-          NetworkRoutes(included: ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30'], excluded: discovery, includeAll: false),
-        ),
-        (
-          'custom IPv6 routes on desktopCore add IPv4 and IPv6 FakeDNS and tunnel DNS',
-          TunnelSettings(xrayTunEnabled: true, includedRoutes: ['10.0.0.0/8', '2001:db8::/32']),
-          true, true,
-          NetworkRoutes(
-            included: ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', '198.51.100.252/30', 'fc00::/18', 'fd76:6f75:7465::/126'],
-            excluded: discovery,
-            includeAll: false,
-          ),
-        ),
-        (
-          'custom IPv6 routes on macOS add fc00::/18 and 2001:2::1/128',
-          TunnelSettings(includedRoutes: ['10.0.0.0/8', '2001:db8::/32']),
-          false, false,
-          NetworkRoutes(included: ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', 'fc00::/18', '2001:2::1/128'], excluded: discovery, includeAll: false),
-        ),
-        (
-          'split default IPv4-only keeps includeAll false',
-          TunnelSettings(xrayTunEnabled: true, includedRoutes: ['0.0.0.0/0']),
-          true, false,
-          NetworkRoutes(included: ['0.0.0.0/0', '198.18.0.0/15', '198.51.100.252/30'], excluded: discovery, includeAll: false),
-        ),
-        (
-          'split default IPv6-only keeps includeAll false',
-          TunnelSettings(includedRoutes: ['::/0']),
-          false, false,
-          NetworkRoutes(included: ['::/0', '198.18.0.0/15', 'fc00::/18', '2001:2::1/128'], excluded: discovery, includeAll: false),
-        ),
-      ];
-      for (final (name, settings, desktopCore, linux, expected) in cases) {
-        expect(effectiveRoutes(settings, desktopCore: desktopCore, linux: linux), expected, reason: name);
-      }
-    });
+    for (final k in const ['schemaVersion', 'groups', 'managed', 'proxyFallback', 'domainStrategy', 'dns']) {
+      expect(() => RoutingOverviewData.fromMap(copyOf('overview: roscom with lists')..remove(k)), throwsFormatException, reason: 'overview -$k');
+    }
+    for (final k in const ['schemaVersion', 'outsideVpn', 'alsoMatch', 'unchecked', 'uncertain']) {
+      expect(() => RoutingCheckData.fromMap(copyOf('check: roscom site hit with later match')..remove(k)), throwsFormatException, reason: 'check -$k');
+    }
+    expect(() => RoutingCheckData.fromMap(copyOf('check: roscom site hit with later match')..['target'] = const <String, Object?>{}), throwsFormatException);
+    expect(() => RoutingListsData.fromMap(copyOf('lists: read site and network files')..remove('schemaVersion')), throwsFormatException);
+    expect(() => RoutingListsData.fromMap({'schemaVersion': 1, 'sites': [{'rule': 'geosite:a'}], 'networks': null}), throwsFormatException);
+    for (final k in const ['schemaVersion', 'kind', 'code', 'inverted', 'missing', 'count', 'examples']) {
+      expect(() => RoutingEntriesData.fromMap(copyOf('entries: site list with limit')..remove(k)), throwsFormatException, reason: 'entries -$k');
+    }
+    for (final m in [
+      {'schemaVersion': 1},
+      copyOf('describe: managed list url')..remove('url'),
+      copyOf('describe: read site list')..remove('state'),
+      copyOf('describe: valid address')..remove('valid'),
+    ]) {
+      expect(() => RuleMeaning.fromMap(m), throwsFormatException);
+    }
 
-    test('subtracts protected FakeDNS and tunnel DNS ranges from excluded and derives IPv6 post-exclusion', () {
-      final desktop = effectiveRoutes(
-        const TunnelSettings(
-          xrayTunEnabled: true,
-          excludedRoutes: ['fc00::/7', '198.18.0.0/15', '198.51.100.0/24', '192.168.0.0/16'],
-        ),
-        desktopCore: true,
-        linux: false,
-      )!;
-      expect(desktop.excluded, isNot(contains('198.18.0.0/15')));
-      expect(desktop.excluded, isNot(contains('fc00::/7')));
-      expect(desktop.excluded, isNot(contains('198.51.100.0/24')));
-      expect(desktop.excluded, contains('192.168.0.0/16'));
-      expect(desktop.excluded, contains('198.51.100.0/25'));
-      expect(desktop.excluded, isNot(contains('198.51.100.252/30')));
-      expect(desktop.excluded, isNot(contains('fd76:6f75:7465::/126')));
+    // Unknown enum values across every enum decoder.
+    for (final bad in [
+      copyOf('overview: roscom with lists')..['domainStrategy'] = 'Future',
+      copyOf('overview: roscom with lists')..['networkNote'] = 'Future',
+      mutate('overview: roscom with lists', (m) => ((m['groups']! as List).first as Map)['action'] = 'future'),
+      mutate('overview: roscom with lists', (m) => ((((m['groups']! as List).first as Map)['rules']! as List).first as Map)['field'] = 'future'),
+      mutate('overview: roscom with lists', (m) => (((((m['groups']! as List).first as Map)['rules']! as List).first as Map)['label']! as Map)['kind'] = 'future'),
+      mutate('overview: roscom with lists', (m) => (((m['dns']! as Map)['resolvers']! as List).first as Map)['type'] = 'DoQ'),
+      mutate('overview: roscom with lists', (m) => (((m['dns']! as Map)['resolvers']! as List).first as Map)['answers'] = 'some'),
+    ]) {
+      expect(() => RoutingOverviewData.fromMap(bad), throwsFormatException);
+    }
+    expect(() => RoutingCheckData.fromMap(copyOf('check: roscom site hit with later match')..['action'] = 'future'), throwsFormatException);
+    expect(() => RoutingCheckData.fromMap(copyOf('check: editor fallback notes addressNext')..['note'] = 'futureNote'), throwsFormatException);
+    expect(() => RoutingEntriesData.fromMap(copyOf('entries: site list with limit')..['kind'] = 'future'), throwsFormatException);
+    expect(() => RuleMeaning.fromMap(copyOf('describe: read site list')..['state'] = 'future'), throwsFormatException);
+    expect(() => RuleMeaning.fromMap(copyOf('describe: read site list')..['kind'] = 'future'), throwsFormatException);
+  });
 
-      final macos = effectiveRoutes(
-        const TunnelSettings(
-          excludedRoutes: ['fc00::/7', '198.18.0.0/15', '198.51.100.0/24', '2001:2::/48'],
-        ),
-        desktopCore: false,
-        linux: false,
-      )!;
-      expect(macos.excluded, isNot(contains('198.18.0.0/15')));
-      expect(macos.excluded, isNot(contains('fc00::/7')));
-      expect(macos.excluded, isNot(contains('2001:2::/48')));
-      expect(macos.excluded, contains('198.51.100.0/24'));
-      expect(macos.excluded, contains('fd00::/8'));
+  test('RoutingExplainClient caches refused check/entries and drops stale in-flight results across clearCache', () async {
+    final fake = StandaloneFakeRoutingExplain();
+    final client = RoutingExplainClient(fake);
+    var failOverview = true;
+    fake.explainHandler = (op, payload) {
+      if (op == 'routingCheck' && payload['profile'] == '{bad') throw PlatformException(code: 'invalid_routing');
+      if (op == 'routingEntries' && payload['rule'] == 'domain:ru') throw PlatformException(code: 'not_a_list_rule');
+      if (op == 'routingOverview' && failOverview) throw PlatformException(code: 'invalid_routing');
+      return null;
+    };
 
-      final v6ExcludedDefault = effectiveRoutes(
-        const TunnelSettings(
-          xrayTunEnabled: true,
-          excludedRoutes: ['::/0'],
-        ),
-        desktopCore: true,
-        linux: false,
-      )!;
-      expect(v6ExcludedDefault.excluded, contains('::/0'));
+    for (var i = 0; i < 2; i++) {
+      await expectLater(client.routingCheck(profile: '{bad', target: 'example.com'),
+          throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')));
+    }
+    expect(client.peekCheck(profile: '{bad', target: 'example.com'), isNull);
+    expect(fake.explainCalls.where((c) => c.operation == 'routingCheck').length, 1);
 
-      final v6ExcludedCustom = effectiveRoutes(
-        const TunnelSettings(
-          xrayTunEnabled: true,
-          includedRoutes: ['10.0.0.0/8', '2001:db8::/32'],
-          excludedRoutes: ['2001:db8::/32'],
-        ),
-        desktopCore: true,
-        linux: false,
-      )!;
-      expect(v6ExcludedCustom.included, ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15', '198.51.100.252/30']);
-      expect(v6ExcludedCustom.excluded, contains('2001:db8::/32'));
+    expect(await client.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
+    expect(await client.routingEntries(GeoFilePaths.none, 'domain:ru'), isNull);
+    expect(fake.explainCalls.where((c) => c.operation == 'routingEntries').length, 1);
 
-      final macosV6Excluded = effectiveRoutes(
-        const TunnelSettings(
-          includedRoutes: ['10.0.0.0/8', '2001:db8::/32'],
-          excludedRoutes: ['2001:db8::/32', 'fc00::/7'],
+    // Stale success or invalid_routing completing after clearCache must not pollute the new epoch's cache.
+    final describeGate = Completer<void>();
+    fake.explainGate = (op, _) => op == 'routingDescribe' ? describeGate.future : Future<void>.value();
+    final staleDescribe = client.routingDescribe('domain:ru');
+    await Future<void>.delayed(Duration.zero);
+    client.clearCache();
+    describeGate.complete();
+    expect(await staleDescribe, const RuleMeaning(form: RuleMeaningForm.tld, tld: 'ru'));
+    expect(client.peekDescribe('domain:ru'), isNull);
+
+    final overviewGate = Completer<void>();
+    fake.explainGate = (op, _) => op == 'routingOverview' && !overviewGate.isCompleted ? overviewGate.future : Future<void>.value();
+    final ov = fixture.cases.firstWhere((c) => c.operation == 'routingOverview');
+    final profile = ov.payload['profile']! as String, files = _filesFromPayload(ov.payload), udp = ov.payload['serverCarriesUdp'] as bool? ?? true;
+    final staleOverview = client.routingOverview(profile: profile, files: files, serverCarriesUdp: udp);
+    await Future<void>.delayed(Duration.zero);
+    client.clearCache();
+    overviewGate.complete();
+    await expectLater(staleOverview, throwsA(isA<PlatformException>().having((e) => e.code, 'code', 'invalid_routing')));
+    failOverview = false;
+    expect(await client.routingOverview(profile: profile, files: files, serverCarriesUdp: udp), RoutingOverviewData.fromMap(ov.response));
+  });
+
+  group('routePlan client', () {
+    test('routePlanPayload builds canonical camelCase wire shape and RoutingExplainClient caches per key', () async {
+      expect(
+        routePlanPayload(
+          platform: 'windows',
+          includedRoutes: const ['10.0.0.0/8'],
+          excludedRoutes: const ['10.1.0.0/16'],
+          blockWithoutVpn: true,
+          keepDiscovery: true,
         ),
-        desktopCore: false,
-        linux: false,
-      )!;
-      expect(macosV6Excluded.included, ['10.0.0.0/8', '2001:db8::/32', '198.18.0.0/15']);
-      expect(macosV6Excluded.excluded, containsAll(['2001:db8::/32', 'fc00::/7']));
+        {
+          'platform': 'windows',
+          'includedRoutes': const ['10.0.0.0/8'],
+          'excludedRoutes': const ['10.1.0.0/16'],
+          'includeAllNetworks': false,
+          'blockWithoutVpn': true,
+          'hideVpnIcon': false,
+          'keepDiscovery': true,
+          'enforceRoutes': false,
+        },
+      );
+
+      final fake = StandaloneFakeRoutingExplain();
+      final client = RoutingExplainClient(fake);
+      expect(
+        client.peekRoutePlan(platform: 'macos', includedRoutes: const ['0.0.0.0/0', '::/0']),
+        isNull,
+      );
+      final first = await client.routePlan(
+        platform: 'macos',
+        includedRoutes: const ['0.0.0.0/0', '::/0'],
+      );
+      expect(first.ok, isTrue);
+      expect(first.preview!.includeAll, isTrue);
+      expect(first.preview!.excluded, const ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8']);
+      expect(fake.explainCalls.length, 1);
+
+      expect(
+        client.peekRoutePlan(platform: 'macos', includedRoutes: const ['0.0.0.0/0', '::/0']),
+        first,
+      );
+      final second = await client.routePlan(
+        platform: 'macos',
+        includedRoutes: const ['0.0.0.0/0', '::/0'],
+      );
+      expect(second, first);
+      expect(fake.explainCalls.length, 1);
+
+      client.clearCache();
+      expect(
+        client.peekRoutePlan(platform: 'macos', includedRoutes: const ['0.0.0.0/0', '::/0']),
+        isNull,
+      );
+      await client.routePlan(
+        platform: 'macos',
+        includedRoutes: const ['0.0.0.0/0', '::/0'],
+      );
+      expect(fake.explainCalls.length, 2);
     });
   });
 

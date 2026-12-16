@@ -6,9 +6,10 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart' show sha256;
 import 'awake_timeout.dart';
-import 'cidr.dart';
+import 'bounded_process.dart';
 import 'platform_services.dart';
 import 'domain_ffi.dart';
+import 'routing_explain.dart' show RoutePlanData, decodeRoutePlan, routePlanPayload;
 import 'tunnel_channel.dart';
 import 'wifi_network.dart';
 import 'desktop_catalog.dart';
@@ -61,7 +62,10 @@ final class DesktopProxy {
     SystemProxySession? systemProxy,
     bool? coreFailover,
     bool? linux,
+    Future<ProcessResult> Function(String executable, List<String> arguments)?
+    runRouteCommand,
     Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int)? tcpDial,
+    Future<List<InternetAddress>> Function(String host)? hostLookup,
   }) : _startProcess =
            startProcess ??
            ((path) => Process.start(path, const [], runInShell: false)),
@@ -102,7 +106,9 @@ final class DesktopProxy {
        _systemProxy = systemProxy,
        _coreFailover = coreFailover ?? (Platform.isLinux || Platform.isWindows),
        _linux = linux ?? Platform.isLinux,
-       _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel)));
+       _runRouteCommand = runRouteCommand,
+       _tcpDial = tcpDial ?? ((a, p) => Socket.startConnect(a, p).then((t) => (connected: t.socket.then((s) => s.destroy()), cancel: t.cancel))),
+       _hostLookupIO = hostLookup ?? InternetAddress.lookup;
   final String corePath, domainPath;
   // Links come from web pages and other apps. Imports and stops wait for the
   // user; without a window to ask, they are declined. The prompt is
@@ -118,6 +124,8 @@ final class DesktopProxy {
   ]) => _invoke(method, arguments);
   final Future<Process> Function(String) _startProcess;
   final Future<({Future<void> connected, void Function() cancel})> Function(InternetAddress, int) _tcpDial;
+  // The system resolver, for a name looked up outside a running VPN.
+  final Future<List<InternetAddress>> Function(String host) _hostLookupIO;
   final DesktopRequest? _catalogIO, _platformIO, _domainIO;
   final DomainRequest? _domainSync;
   final Future<String> Function(Future<String> Function(Uint8List))?
@@ -134,6 +142,11 @@ final class DesktopProxy {
   // to one by itself, without a restart (Vendor/libXray/xray/failover.go).
   // On Linux and Windows, which run this class; tests choose.
   final bool _coreFailover, _linux;
+  final Future<ProcessResult> Function(
+    String executable,
+    List<String> arguments,
+  )?
+  _runRouteCommand;
   // The server each outbound of the running tunnel's failover is, and the
   // core's last status of it: null until its first, and with no failover.
   Map<String, String> _coreNodes = const {};
@@ -148,6 +161,22 @@ final class DesktopProxy {
   // The revision of each of those servers' configs the core runs. A refresh
   // may give a backup another one, which the tunnel does not take.
   Map<String, Object?> _coreRevisions = const {};
+  Map<String, Set<String>> _coreProbeLanes = const {};
+  // What the running core was started with, the session its helper compares
+  // a reload with, whether it runs a provider's reserve group (its selector
+  // then owns the choice among the group, docs/PROVIDERS.md), and the core's
+  // last ask to look up its missing servers' names again: the one being
+  // answered, and a newer one that waits for it.
+  _Prepared? _coreReady;
+  CatalogMap? _coreSession;
+  bool _coreGroup = false;
+  Object? _coreResolve;
+  CatalogMap? _restoreAsked;
+  bool _restoring = false;
+  // How often a provider group's core moved to another member: what was seen
+  // through the tunnel before a move is not of the member it runs on.
+  int _coreMoves = 0;
+  final _lastActiveMove = <String, int>{};
   bool _followingCore = false;
   bool _proxyReleased = false;
   Future<void>? _proxyRelease;
@@ -227,13 +256,16 @@ final class DesktopProxy {
   int? _pathGeneration;
   int _pathEpoch = 0;
   // What the connection reports: 'noTraffic' first, then a confirmed stall.
-  String? get _reportedLiveness =>
-      _liveness != 'noTraffic' && _transferStalls >= 2 ? 'stalled' : _liveness;
+  // A provider group's core that found no member working has none, whatever
+  // the small checks through it say.
+  String? get _reportedLiveness => _coreGroupExhausted
+      ? 'noTraffic'
+      : _liveness != 'noTraffic' && _transferStalls >= 2
+      ? 'stalled'
+      : _liveness;
   double _pathReadAt = -1000;
   final DateTime Function() _refreshClock;
-  static final _platform = MethodChannel(
-    Platform.isLinux ? 'com.elarni/linux' : 'com.elarni/windows',
-  );
+  static final _platform = desktopPlatformChannel(linux: Platform.isLinux);
   late final TunnelControl control = NativeTunnelControl(
     invoke: _invoke,
     importListener: (listener) => _listener = listener,
@@ -319,7 +351,10 @@ final class DesktopProxy {
   // change; a new core (epoch) starts over. Cleared when the tunnel stops.
   int _connectionsEpoch = 0;
   final Map<int, CatalogMap> _connections = {};
-  DesktopAutomation _automation = DesktopAutomation({});
+  late DesktopAutomation _automation = DesktopAutomation(
+    {},
+    domain: _recoveryDomain,
+  );
   final Stopwatch _clock = Stopwatch()..start();
   Timer? _automationTimer;
   Duration? _lastAutomationDelay;
@@ -389,26 +424,51 @@ final class DesktopProxy {
   Future<void> _links = Future<void>.value();
   int _linkStopGeneration = 0;
 
+  ConnectionAction? _classifyLinkAction(String value) {
+    if (value.length > 4 * 1024 * 1024 ||
+        utf8.encode(value).length > 4 * 1024 * 1024) {
+      return null;
+    }
+    return ConnectionAction.decode(
+      _domainRequest('classifyLinkAction', {'link': value}),
+    );
+  }
+
   Future<void> handleLinks(List<String> values) {
     // A stop link must reach the command owner while a connect link is pending.
-    final action = values.length == 1
-        ? ConnectionAction.fromLink(values.single)
-        : null;
+    var classified = false;
+    ConnectionAction? action;
+    if (values.length == 1) {
+      try {
+        action = _classifyLinkAction(values.single);
+        classified = true;
+      } on Object {
+        action = null;
+      }
+    }
     final generation = _linkStopGeneration;
     if (action == ConnectionAction.disconnect ||
         action == ConnectionAction.toggle && _automation.intent) {
-      return _handleLinks(values, generation);
+      return _handleLinks(values, generation, classified, action);
     }
-    return _links = _links.then((_) => _handleLinks(values, generation));
+    return _links = _links.then(
+      (_) => _handleLinks(values, generation, classified, action),
+    );
   }
 
-  Future<void> _handleLinks(List<String> values, int generation) async {
+  Future<void> _handleLinks(
+    List<String> values,
+    int generation, [
+    bool preclassified = false,
+    ConnectionAction? preclassifiedAction,
+  ]) async {
     String? failure;
     for (final value in values.take(16)) {
       final scheme = Uri.tryParse(value)?.scheme.toLowerCase();
       if (!{
         'elarni',
         'happ',
+        'incy',
         'vless',
         'vmess',
         'trojan',
@@ -422,14 +482,15 @@ final class DesktopProxy {
         'shadowquic',
         'vpn',
         'wireguard',
-        'incy',
       }.contains(scheme))
         continue;
       if (_disposed) return;
       try {
         if (utf8.encode(value).length > 4 * 1024 * 1024)
           throw desktopError('import_too_large');
-        final action = ConnectionAction.fromLink(value);
+        final action = preclassified
+            ? preclassifiedAction
+            : _classifyLinkAction(value);
         if (action != null) {
           if (action == ConnectionAction.status) continue;
           final stop =
@@ -566,11 +627,15 @@ final class DesktopProxy {
             if (envelope['version'] != 1 || envelope['committed'] is! Map)
               throw const FormatException();
             pending = envelope['pending'];
+            final portableDefaults = DesktopProxy.portableDefaults(
+              _settingsPlanDomain,
+            );
             _catalog = DesktopCatalog(
               catalogMap(envelope['committed']),
               _native,
               _domainRequest,
               clock: _refreshClock,
+              portableDefaults: portableDefaults,
             )..validate();
           } on PlatformException {
             rethrow;
@@ -584,11 +649,15 @@ final class DesktopProxy {
           if (migrated || pending != null)
             await _save({'version': 1, 'committed': _catalog!.data});
         } else {
+          final portableDefaults = DesktopProxy.portableDefaults(
+            _settingsPlanDomain,
+          );
           _catalog = DesktopCatalog(
-            DesktopCatalog.empty(),
+            DesktopCatalog.empty(portableDefaults: portableDefaults),
             _native,
             _domainRequest,
             clock: _refreshClock,
+            portableDefaults: portableDefaults,
           );
           await _save({'version': 1, 'committed': _catalog!.data});
         }
@@ -602,6 +671,7 @@ final class DesktopProxy {
             final Map episode => catalogMap(episode),
             _ => {},
           },
+          domain: _recoveryDomain,
         );
         _automation.intent = _catalog!.data['connectionIntent'] == true;
         try {
@@ -783,12 +853,14 @@ final class DesktopProxy {
                   final context = _compileContext(
                     catalog,
                     routing,
-                    _preferring(settings, preference),
+                    settings,
+                    nodeIpPreference: preference,
                   );
                   final chained = DesktopCatalog.chainedPerAppTargets(
                     catalogList(
                       catalogMap(context['runtime'])['perAppTargets'],
                     ),
+                    domain: catalog.domain,
                   );
                   if (chained.isNotEmpty) {
                     throw desktopError(
@@ -806,10 +878,8 @@ final class DesktopProxy {
                       context: _compileContext(
                         catalog,
                         routing,
-                        _preferring(
-                          settings,
-                          preference,
-                        ).copyWith(perAppMode: 'off'),
+                        settings.copyWith(perAppMode: 'off'),
+                        nodeIpPreference: preference,
                       ),
                       error: null,
                     );
@@ -843,12 +913,15 @@ final class DesktopProxy {
   static Future<Map<String, String>> _digestsOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(
       path,
       (request) => {
-        for (final input in _compileInputs(_workerCatalog(data, request)))
+        for (final input in _compileInputs(
+          _workerCatalog(data, request, portableDefaults: portableDefaults),
+        ))
           if (nodeIds.contains(input.node['id']))
             input.node['id']! as String: sha256
                 .convert(
@@ -870,12 +943,13 @@ final class DesktopProxy {
   static Future<Set<String>> _refusedOff(
     String path,
     CatalogMap data,
-    Set<String> nodeIds,
-  ) => Isolate.run(
+    Set<String> nodeIds, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
       final refused = <String>{};
       for (final input in _compileInputs(
-        _workerCatalog(data, request),
+        _workerCatalog(data, request, portableDefaults: portableDefaults),
         checking: true,
       )) {
         if (input.context == null || !nodeIds.contains(input.node['id']))
@@ -891,16 +965,36 @@ final class DesktopProxy {
     }),
   );
 
+  static String compileWithWorker(
+    CatalogMap data,
+    DomainRequest request,
+    String nodeId, {
+    CatalogMap? portableDefaults,
+  }) {
+    final catalog = _workerCatalog(
+      data,
+      request,
+      portableDefaults: portableDefaults,
+    );
+    return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
+        as String;
+  }
+
   static Future<String> _compileOff(
     String path,
     CatalogMap data,
-    String nodeId,
-  ) => Isolate.run(
-    () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
-      return _compileWith(request, catalog, catalog.node(nodeId))['configUtf8']!
-          as String;
-    }),
+    String nodeId, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
+    () => _withDomain(
+      path,
+      (request) => compileWithWorker(
+        data,
+        request,
+        nodeId,
+        portableDefaults: portableDefaults,
+      ),
+    ),
   );
 
   // The config of a tunnel whose core may move to [backups] by itself, and
@@ -909,10 +1003,15 @@ final class DesktopProxy {
     String path,
     CatalogMap data,
     String nodeId,
-    List<String> backups,
-  ) => Isolate.run(
+    List<String> backups, {
+    CatalogMap? portableDefaults,
+  }) => Isolate.run(
     () => _withDomain(path, (request) {
-      final catalog = _workerCatalog(data, request);
+      final catalog = _workerCatalog(
+        data,
+        request,
+        portableDefaults: portableDefaults,
+      );
       final reply = _compileWith(
         request,
         catalog,
@@ -925,11 +1024,13 @@ final class DesktopProxy {
 
   static DesktopCatalog _workerCatalog(
     CatalogMap data,
-    DomainRequest request,
-  ) => DesktopCatalog(
+    DomainRequest request, {
+    CatalogMap? portableDefaults,
+  }) => DesktopCatalog(
     data,
     (_, _) => throw StateError('Compile workers make no platform calls.'),
     request,
+    portableDefaults: portableDefaults ?? DesktopProxy.portableDefaults(request),
   );
 
   static T _withDomain<T>(String path, T Function(DomainRequest) work) {
@@ -1000,7 +1101,8 @@ final class DesktopProxy {
       _compileContext(
         catalog,
         routeID == null ? null : catalog.route(routeID as String),
-        _nodeSettings(catalog, node),
+        catalog.settings,
+        nodeIpPreference: node['ipPreference'] as String?,
         failoverCandidates: DesktopAutomation.coreCandidates(catalog, backups),
       ),
       node,
@@ -1028,9 +1130,65 @@ final class DesktopProxy {
         'per_app_target_chained',
         missing: DesktopCatalog.chainedPerAppTargets(
           catalogList(catalogMap(context['runtime'])['perAppTargets']),
+          domain: request,
         ),
       );
     }
+  }
+
+  /// Test-only fallback for `settingsPlan` when pure-Dart tests pass a
+  /// placeholder [domainPath] without [domainSync]. Always null in production.
+  static DomainRequest? testSettingsPlanFallback;
+
+  DomainRequest get _settingsPlanDomain =>
+      _domainSync == null &&
+          testSettingsPlanFallback != null &&
+          !File(domainPath).existsSync()
+      ? testSettingsPlanFallback!
+      : _domainRequest;
+
+  /// Calls `settingsPlan` through [domain] and enforces `schemaVersion == 1`.
+  static CatalogMap settingsPlanRequest(
+    DomainRequest domain,
+    CatalogMap payload,
+  ) {
+    final reply = domain('settingsPlan', payload);
+    final version = reply['schemaVersion'];
+    if (version is! int || version != 1) {
+      throw desktopError('native_unavailable');
+    }
+    return reply;
+  }
+
+  /// Portable settings defaults from Rust `settingsPlan(op: "defaults")`.
+  static CatalogMap portableDefaults(DomainRequest domain) =>
+      settingsPlanRequest(domain, const {'op': 'defaults'});
+
+  /// Migrates legacy saved probe modes (such as `activeProxy` -> `proxy`) via
+  /// Rust `settingsPlan`, returning [fallback] for absent or invalid values.
+  static String migrateProbeMode(
+    Object? raw,
+    DomainRequest domain, {
+    String? platform,
+    String fallback = 'tcp',
+  }) {
+    if (raw is! String) return fallback;
+    final reply = settingsPlanRequest(domain, {
+      'op': 'validate',
+      'platform':
+          platform ??
+          (Platform.isMacOS
+              ? 'macos'
+              : Platform.isLinux
+              ? 'linux'
+              : 'windows'),
+      'settings': {'probeMode': raw},
+      'hasCredentials': false,
+      'initialLoad': true,
+    });
+    if (reply['ok'] != true) return fallback;
+    final mode = catalogMap(reply['normalized'])['probeMode'];
+    return mode is String ? mode : fallback;
   }
 
   // Everything a compile takes besides the server's own config.
@@ -1038,35 +1196,28 @@ final class DesktopProxy {
     DesktopCatalog catalog,
     CatalogMap? routing,
     TunnelSettings nodeSettings, {
+    String? nodeIpPreference,
+    String? platform,
     List<CatalogMap> failoverCandidates = const [],
   }) {
     final settings = nodeSettings.listeners;
+    final plan = settingsPlanRequest(catalog.domain, {
+      'op': 'runtime',
+      'platform': platform ?? (Platform.isLinux ? 'linux' : 'windows'),
+      'settings': settings.portableMap(),
+      if (nodeIpPreference != null) 'nodeIpPreference': nodeIpPreference,
+    });
     return {
       'routes': routing?['enabled'] == true ? routing!['routeModel'] : null,
       'socksPort': settings.socksPort,
       'packetBackend': settings.xrayTunEnabled ? 'xrayTun' : 'nativeTun2Proxy',
       'tunMtu': 1500,
-      if (settings.profilePreferredIP != 'inherit')
-        'preferredIp': settings.profilePreferredIP,
+      if (plan['profilePreferredIp'] case final String preferredIp)
+        'preferredIp': preferredIp,
       'runtime': {
-        'httpInboundEnabled': settings.httpInboundEnabled,
-        'httpPort': settings.httpPort,
-        'allowLan': settings.allowLAN,
+        ...catalogMap(plan['compilerRuntime']),
         if (settings.inboundAuthEnabled)
           'inboundAuth': catalog.data['inboundCredentials'],
-        'fragmentationEnabled': settings.fragmentationEnabled,
-        'fragmentPackets': settings.fragmentPackets,
-        'fragmentLength': settings.fragmentLength,
-        'fragmentInterval': settings.fragmentInterval,
-        'muxEnabled': settings.muxEnabled,
-        'tlsFingerprint': settings.tlsFingerprint,
-        'preferredIp': settings.preferredIP,
-        'connectionIdleSeconds': settings.idleTimeoutSeconds,
-        'sniffingEnabled': settings.sniffingEnabled,
-        'useDnsFromJson': settings.useDNSFromJSON,
-        'profileDnsMode': settings.profileDNSMode,
-        if (settings.profileDNSMode == 'custom' && settings.customDNS != null)
-          'customDns': settings.customDNS,
         'perAppMode': settings.perAppMode,
         'perAppProcesses': settings.perAppProcesses,
         'perAppTargets': catalog.perAppTargets(settings),
@@ -1159,7 +1310,8 @@ final class DesktopProxy {
     return _state == 'connected' &&
         active != null &&
         active != _catalog?.selected &&
-        !_followingCore;
+        !_followingCore &&
+        !_coreGroup;
   }
 
   Duration _nextAutomationDelay() {
@@ -1178,10 +1330,11 @@ final class DesktopProxy {
       } else {
         final enabled = _automationConfig['enabled'] == true;
         final dead =
+            _coreGroupExhausted ||
             _state == 'connected' &&
-            !_coreSelecting &&
-            _livenessFailures >= 2 &&
-            _trafficServer == _ProxyAutomation._serverRevision(catalog);
+                !_coreSelecting &&
+                _livenessFailures >= 2 &&
+                _trafficServer == _ProxyAutomation._serverRevision(catalog);
         if (!enabled && _state == 'connected' && !dead) {
           if (_liveness == 'ok' && _automation.recovering) consider(now);
         } else {
@@ -1298,6 +1451,17 @@ final class DesktopProxy {
       _listener?.call(code);
   }
 
+  CatalogMap _recoveryDomain(String operation, CatalogMap payload) {
+    if (_domainSync case final fn?) {
+      final reply = fn(operation, payload);
+      if (reply.isNotEmpty || recoveryDomainOverride == null) return reply;
+    }
+    if (recoveryDomainOverride case final override?) {
+      return override(operation, payload);
+    }
+    return _domainRequest(operation, payload);
+  }
+
   /// Ends the connection and the helpers. With the kill switch on, the
   /// helper lifts its block first; [keepBlock] (a quit for an update)
   /// leaves it in place until the new build connects.
@@ -1354,6 +1518,9 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
         ? 'unsupported_profile'
         : 'invalid_profile',
   'subscriptionSchedule' => 'invalid_profile',
+  'recoveryDecision' || 'recoveryLifecycle' => 'invalid_automation',
+  'perAppTargetEligibility' => 'invalid_configuration',
+  'sharingEligibility' => 'invalid_profile',
   'routingOverview' || 'routingCheck' =>
     error is ElarniDomainFailure && error.parseError
         ? 'invalid_routing'
@@ -1362,7 +1529,13 @@ String domainFailureCode(String operation, Object error) => switch (operation) {
     error is ElarniDomainFailure && error.parseError
         ? 'not_a_list_rule'
         : 'native_unavailable',
-  'routingLists' || 'routingDescribe' => 'native_unavailable',
+  'routingLists' || 'routingDescribe' || 'routePlan' || 'dnsDraft' || 'dnsCompose' || 'routingPresets' => 'native_unavailable',
+  'routingDraft' =>
+    error is ElarniDomainFailure && error.responseTooLarge
+        ? 'response_too_large'
+        : 'native_unavailable',
+  'perAppRouting' => 'invalid_settings',
+  'settingsPlan' => 'invalid_settings',
   _ => 'invalid_routing',
 };
 

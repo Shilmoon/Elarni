@@ -310,11 +310,6 @@ struct RoutingFiles: Hashable, Sendable {
 
 /// The VPN's network routes, as Settings › Apps & routes saves them.
 struct RoutingNetworkRoutes: Hashable, Sendable {
-  private static let discoveryRoutes = ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"]
-  private static let hideVPNIconRoutes = ["0.0.0.0/8", "::/128"]
-  private static let requiredV4 = ["198.18.0.0/15"]
-  private static let requiredV6 = ["fc00::/18", "2001:2::1/128"]
-
   var included: [String]
   var excluded: [String]
   var includeAll: Bool
@@ -325,18 +320,22 @@ struct RoutingNetworkRoutes: Hashable, Sendable {
     includeAll = settings.includeAllNetworks
     hideVPNIcon = settings.hideVPNIcon == true
   }
-  /// Effective tunnel routes matching TunnelSettingsFactory: discovery exclusions (unless
-  /// includeAllNetworks keeps everything inside), hide-icon exclusions, and FakeDNS/DNS pools.
+  /// Effective tunnel routes computed by the Rust domain crate (`routePlan`, platform `"ios"`).
   var payload: [String: Any] {
-    let rawExcluded = excluded + (includeAll ? [] : Self.discoveryRoutes) + (hideVPNIcon ? Self.hideVPNIconRoutes : [])
-    let routesIPv6 = TunnelSettingsFactory.routesIPv6(includedRoutes: included, excludedRoutes: rawExcluded)
-    let effectiveIncluded = includeAll
-      ? ["0.0.0.0/0", "::/0"]
-      : included + Self.requiredV4 + (routesIPv6 ? Self.requiredV6 : [])
-    var effectiveExcluded = TunnelSettingsFactory.protectedExclusions(excluded, routesIPv6: routesIPv6)
-    if !includeAll { effectiveExcluded += Self.discoveryRoutes }
-    if hideVPNIcon { effectiveExcluded += Self.hideVPNIconRoutes }
-    return ["included": effectiveIncluded, "excluded": effectiveExcluded, "includeAll": includeAll]
+    if let preview = TunnelSettingsFactory.routePlan(
+      platform: "ios",
+      includedRoutes: included,
+      excludedRoutes: excluded,
+      includeAllNetworks: includeAll,
+      hideVPNIcon: hideVPNIcon
+    )?.preview {
+      return [
+        "included": preview.included,
+        "excluded": preview.excluded,
+        "includeAll": preview.includeAll,
+      ]
+    }
+    return ["included": included, "excluded": excluded, "includeAll": includeAll]
   }
   /// Whether every address goes into the VPN.
   var all: Bool { includeAll || Set(included).isSuperset(of: ["0.0.0.0/0", "::/0"]) }
@@ -364,22 +363,16 @@ enum RoutingExplain {
 
   /// One request through the domain crate's JSON envelope; blocks, so call it off the main actor.
   nonisolated static func request(_ operation: String, payload: [String: Any]) throws -> Data {
-    guard elarni_abi_version() == ELARNI_ABI_VERSION,
-          JSONSerialization.isValidJSONObject(payload),
-          let request = try? JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "operation": operation, "payload": payload]),
-          let handle = elarni_handle_new() else { throw Failure.failed }
-    defer { elarni_handle_free(handle) }
-    var output = ElarniBuffer(data: nil, len: 0, capacity: 0)
-    let status = request.withUnsafeBytes { bytes in
-      elarni_request(handle, bytes.bindMemory(to: UInt8.self).baseAddress, request.count, &output)
+    let reply: DomainBridge.RawReply
+    do {
+      reply = try DomainBridge.request(operation, payload: payload, checkABI: true)
+    } catch {
+      throw Failure.failed
     }
-    defer { elarni_buffer_free(output) }
-    guard let bytes = output.data else { throw Failure.failed }
-    let data = Data(bytes: bytes, count: output.len)
-    guard status == ELARNI_STATUS_OK else {
-      let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-      guard status == ELARNI_STATUS_PARSE_ERROR else { throw Failure.failed }
-      switch body?["code"] as? String {
+    guard let data = reply.data else { throw Failure.failed }
+    guard reply.status == ELARNI_STATUS_OK else {
+      guard reply.status == ELARNI_STATUS_PARSE_ERROR else { throw Failure.failed }
+      switch reply.jsonObject()?["code"] as? String {
       case "invalidRouting": throw Failure.invalidRouting
       case "notAListRule": throw Failure.notAList
       default: throw Failure.failed

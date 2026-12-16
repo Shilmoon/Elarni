@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import '../lib/bounded_process.dart';
 import '../lib/desktop_proxy.dart';
 
 const desktop = MethodChannel('com.elarni/desktop');
@@ -149,7 +150,7 @@ Future<void> exercise() async {
     'Autostart removal',
   );
   passed.add('system-info-autostart');
-  final routes = (await native('routeTable'))! as Map;
+  final routes = await readLinuxRouteTableSnapshot();
   check(
     (routes['table'] as String).isNotEmpty && (routes['timestamp'] as num) > 0,
     'Route diagnostics',
@@ -245,6 +246,7 @@ Future<void> exercise() async {
   );
   await desktop.invokeMethod<void>('setStatus', {
     'state': 'disconnected',
+    'icon': 'off',
     'canConnect': true,
     'canDisconnect': false,
   });

@@ -141,6 +141,7 @@
     <string name="shared_components">Shared components</string>
     <string name="android_components">Android components</string>
     <string name="cancel">Cancel</string>
+    <string name="create">Create</string>
     <string name="reset">Reset</string>
     <string name="automatic_recovery_will_stop_your_saved">Automatic recovery will stop. Your saved catalog stays on this device.</string>
     <string name="reset_connection_2">Reset connection?</string>
@@ -1196,6 +1197,7 @@
     <string name="dns_move_up">Move up</string>
     <string name="dns_move_down">Move down</string>
     <string name="dns_keep_one_general">Keep one resolver for every other site: add another before removing this one or giving it only some sites.</string>
+    <string name="dns_lookups_unsupported">This DNS configuration version cannot be edited or saved by this version of Elarni.</string>
     <string name="dns_move_lists_first">Its downloaded DNS lists need another resolver first: move them, or remove them under Advanced.</string>
     <string name="dns_remove_resolver">Remove resolver</string>
     <string name="dns_list_answered_by">Answered by resolver %1$d</string>

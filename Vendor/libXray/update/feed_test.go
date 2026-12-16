@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -329,4 +330,102 @@ func FuzzParseFeed(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestUpdateAndURLChecksFixture(t *testing.T) {
+	fixturePath := filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "update_and_url_checks.json")
+	data, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Policy struct {
+			MaxUpdateAssets int `json:"maxUpdateAssets"`
+		} `json:"policy"`
+		URLCases []struct {
+			Name    string `json:"name"`
+			URL     string `json:"url"`
+			URLSpec *struct {
+				Prefix string `json:"prefix"`
+				Repeat string `json:"repeat"`
+				Count  int    `json:"count"`
+			} `json:"urlSpec"`
+			UpdateFeed     bool `json:"updateFeed"`
+			UpdateDownload bool `json:"updateDownload"`
+		} `json:"urlCases"`
+	}
+	if err := json.Unmarshal(data, &fixture); err != nil || len(fixture.URLCases) == 0 {
+		t.Fatalf("failed to load shared url fixture: %v", err)
+	}
+	if fixture.Policy.MaxUpdateAssets != MaxAssets {
+		t.Fatalf("policy.maxUpdateAssets=%d, want %d", fixture.Policy.MaxUpdateAssets, MaxAssets)
+	}
+
+	for _, tc := range fixture.URLCases {
+		rawURL := tc.URL
+		if tc.URLSpec != nil {
+			rawURL = tc.URLSpec.Prefix + strings.Repeat(tc.URLSpec.Repeat, tc.URLSpec.Count)
+		}
+		t.Run(tc.Name, func(t *testing.T) {
+			// 1. updateFeed via Check() address validator.
+			fetched := false
+			_, checkErr := Check(context.Background(), rawURL, "0.6.0", "", func(context.Context, string, int64, string) ([]byte, error) {
+				fetched = true
+				return []byte(`{"version":"0.7.0","url":"https://mirror.example/elarni/"}`), nil
+			})
+			if (checkErr == nil) != tc.UpdateFeed {
+				t.Fatalf("Check(%q): err=%v, want allowed=%v", rawURL, checkErr, tc.UpdateFeed)
+			}
+			if fetched != tc.UpdateFeed {
+				t.Fatalf("Check(%q): fetched=%v, want %v", rawURL, fetched, tc.UpdateFeed)
+			}
+
+			// 2. updateFeed via ParseFeed() page URL validator.
+			pageBody, err := json.Marshal(map[string]any{"version": "0.7.0", "url": rawURL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, pageErr := ParseFeed(pageBody, "0.6.0", "")
+			if (pageErr == nil) != tc.UpdateFeed {
+				t.Fatalf("ParseFeed pageURL(%q): err=%v, want allowed=%v", rawURL, pageErr, tc.UpdateFeed)
+			}
+
+			// 3. updateDownload via ParseFeed() asset URL validator and Download() asset address check.
+			assetBody, err := json.Marshal(map[string]any{
+				"version": "0.7.0",
+				"url":     "https://mirror.example/elarni/",
+				"assets":  []map[string]any{{"name": "Elarni-0.7.0.pkg", "url": rawURL}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := ParseFeed(assetBody, "0.6.0", "")
+			if err != nil {
+				t.Fatalf("ParseFeed asset wrapper failed: %v", err)
+			}
+			if got := len(parsed.Assets) == 1; got != tc.UpdateDownload {
+				t.Fatalf("ParseFeed assetURL(%q): kept=%v, want %v", rawURL, got, tc.UpdateDownload)
+			}
+
+			downloadFetched := false
+			_, dlErr := Download(context.Background(), Request{
+				Assets: []Asset{
+					{Name: SumsName, URL: rawURL},
+					{Name: SignatureName, URL: "https://mirror.example/SHA256SUMS.sig"},
+				},
+				Kind:      Deb,
+				Directory: t.TempDir(),
+			}, "0.6.0", func(context.Context, string, int64, string) ([]byte, error) {
+				downloadFetched = true
+				return nil, errors.New("sentinel_fetch_reached")
+			})
+			if tc.UpdateDownload {
+				if !downloadFetched || errorText(dlErr) != "sentinel_fetch_reached" {
+					t.Fatalf("Download(%q): fetched=%v err=%v, want fetch reached", rawURL, downloadFetched, dlErr)
+				}
+			} else if downloadFetched || !errors.Is(dlErr, errUnsigned) {
+				t.Fatalf("Download(%q): fetched=%v err=%v, want refused before fetch (%v)", rawURL, downloadFetched, dlErr, errUnsigned)
+			}
+		})
+	}
 }

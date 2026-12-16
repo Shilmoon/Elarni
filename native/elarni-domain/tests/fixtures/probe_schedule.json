@@ -1,0 +1,228 @@
+{
+  "schemaVersion": 1,
+  "about": "Cross-platform probe scheduling and per-caller request-limit contract. Lane keys are opaque strings (raw domains on desktop/Android, SHA-256 hex hashes on Apple). Per-lane spacing is 500 ms and concurrency cap is 2. Per-caller request limits are pinned explicitly without widening any platform.",
+  "constants": {"laneGapMs": 500, "maxConcurrentPerLane": 2},
+  "scheduleCases": [
+    {
+      "name": "spacing_raw_domains_500ms_gap_and_overlap",
+      "kind": "spacing",
+      "steps": [
+        {"op": "check", "nowMs": 1000, "keys": ["hop-a.example", "sni-shared.example"], "expectDelayMs": 0},
+        {"op": "start", "nowMs": 1000, "keys": ["hop-a.example", "sni-shared.example"]},
+        {"op": "check", "nowMs": 1100, "keys": ["hop-b.example", "sni-shared.example"], "expectDelayMs": 400},
+        {"op": "check", "nowMs": 1100, "keys": ["hop-c.example", "sni-other.example"], "expectDelayMs": 0},
+        {"op": "start", "nowMs": 1100, "keys": ["hop-c.example", "sni-other.example"]},
+        {"op": "check", "nowMs": 1499, "keys": ["hop-a.example"], "expectDelayMs": 1},
+        {"op": "check", "nowMs": 1500, "keys": ["hop-a.example"], "expectDelayMs": 0},
+        {"op": "start", "nowMs": 1500, "keys": ["hop-a.example"]},
+        {"op": "check", "nowMs": 1500, "keys": [], "expectDelayMs": 0},
+        {"op": "check", "nowMs": 1999, "keys": ["hop-a.example"], "expectDelayMs": 1}
+      ]
+    },
+    {
+      "name": "spacing_opaque_hashed_keys_and_multi_key_max",
+      "kind": "spacing",
+      "steps": [
+        {"op": "start", "nowMs": 2000, "keys": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]},
+        {"op": "start", "nowMs": 2200, "keys": ["60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"]},
+        {"op": "check", "nowMs": 2300, "keys": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"], "expectDelayMs": 400},
+        {"op": "check", "nowMs": 2300, "keys": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "fd61a03af4f77d870fc21e05e7e80678095c92d808cfb3b5c279ee04c74aca13"], "expectDelayMs": 200},
+        {"op": "check", "nowMs": 2699, "keys": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"], "expectDelayMs": 1},
+        {"op": "check", "nowMs": 2700, "keys": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"], "expectDelayMs": 0}
+      ]
+    },
+    {
+      "name": "spacing_sleep_clock_jump_clears_stale_starts",
+      "kind": "spacing",
+      "steps": [
+        {"op": "start", "nowMs": 1000, "keys": ["edge.example", "sni.example"]},
+        {"op": "check", "nowMs": 121000, "keys": ["edge.example"], "expectDelayMs": 0},
+        {"op": "start", "nowMs": 121000, "keys": ["fresh.example"]},
+        {"op": "check", "nowMs": 121050, "keys": ["sni.example"], "expectDelayMs": 0},
+        {"op": "check", "nowMs": 121050, "keys": ["fresh.example"], "expectDelayMs": 450}
+      ]
+    },
+    {
+      "name": "lanes_concurrency_cap_spacing_fair_progress_and_finish",
+      "kind": "lanes",
+      "items": [
+        {"id": "n1", "keys": ["shared-host.example", "sni-1.example"]},
+        {"id": "n2", "keys": ["shared-host.example", "sni-2.example"]},
+        {"id": "n3", "keys": ["shared-host.example", "sni-3.example"]},
+        {"id": "n4", "keys": ["other-host.example", "sni-4.example"]}
+      ],
+      "steps": [
+        {"op": "next", "nowMs": 0, "expectId": "n1"},
+        {"op": "next", "nowMs": 0, "expectId": "n4"},
+        {"op": "next", "nowMs": 499, "expectId": null},
+        {"op": "nextDelay", "nowMs": 499, "expectDelayMs": 1},
+        {"op": "next", "nowMs": 500, "expectId": "n2"},
+        {"op": "next", "nowMs": 1000, "expectId": null},
+        {"op": "nextDelay", "nowMs": 1000, "expectDelayMs": null},
+        {"op": "finish", "keys": ["shared-host.example", "sni-1.example"]},
+        {"op": "nextDelay", "nowMs": 1000, "expectDelayMs": 0},
+        {"op": "next", "nowMs": 1000, "expectId": "n3"},
+        {"op": "nextDelay", "nowMs": 1000, "expectDelayMs": null}
+      ]
+    },
+    {
+      "name": "lanes_opaque_hashed_overlapping_sni_and_shared_starts",
+      "kind": "lanes",
+      "items": [
+        {"id": "h1", "keys": ["1111111111111111111111111111111111111111111111111111111111111111", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+        {"id": "h2", "keys": ["2222222222222222222222222222222222222222222222222222222222222222", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+        {"id": "h3", "keys": ["3333333333333333333333333333333333333333333333333333333333333333", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]}
+      ],
+      "steps": [
+        {"op": "externalStart", "nowMs": 1000, "keys": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+        {"op": "next", "nowMs": 1100, "expectId": "h3"},
+        {"op": "nextDelay", "nowMs": 1100, "expectDelayMs": 400},
+        {"op": "next", "nowMs": 1499, "expectId": null},
+        {"op": "nextDelay", "nowMs": 1499, "expectDelayMs": 1},
+        {"op": "next", "nowMs": 1500, "expectId": "h1"},
+        {"op": "next", "nowMs": 1999, "expectId": null},
+        {"op": "nextDelay", "nowMs": 1999, "expectDelayMs": 1},
+        {"op": "next", "nowMs": 2000, "expectId": "h2"}
+      ]
+    },
+    {
+      "name": "lanes_sleep_jump_clears_stale_spacing_keeps_concurrency",
+      "kind": "lanes",
+      "items": [{"id": "s1", "keys": ["edge-a.example"]}, {"id": "s2", "keys": ["edge-a.example"]}, {"id": "s3", "keys": ["edge-a.example"]}],
+      "steps": [
+        {"op": "next", "nowMs": 1000, "expectId": "s1"},
+        {"op": "next", "nowMs": 1500, "expectId": "s2"},
+        {"op": "next", "nowMs": 60000, "expectId": null},
+        {"op": "nextDelay", "nowMs": 60000, "expectDelayMs": null},
+        {"op": "finish", "keys": ["edge-a.example"]},
+        {"op": "nextDelay", "nowMs": 60000, "expectDelayMs": 0},
+        {"op": "next", "nowMs": 60000, "expectId": "s3"}
+      ]
+    },
+    {
+      "name": "probe_budget_seconds_and_double_mode_gap",
+      "kind": "budget",
+      "cases": [
+        {"timeout": 5, "samples": 0, "mode": "default", "expectSeconds": 5, "expectLimitMs": 5000},
+        {"timeout": 5, "samples": 0, "mode": "double", "expectSeconds": 5, "expectLimitMs": 5500},
+        {"timeout": 5, "samples": 3, "mode": "double", "expectSeconds": 20, "expectLimitMs": 20000},
+        {"timeout": 5, "samples": 0, "mode": "keepalive", "expectSeconds": 5, "expectLimitMs": 5000},
+        {"timeout": 2, "samples": 3, "mode": "default", "expectSeconds": 8, "expectLimitMs": 8000},
+        {"timeout": 15, "samples": 5, "mode": "default", "expectSeconds": 90, "expectLimitMs": 90000},
+        {"timeout": 5, "samples": -1, "mode": "default", "expectSeconds": 5, "expectLimitMs": 5000}
+      ]
+    },
+    {
+      "name": "probe_deadline_fit_boundaries",
+      "kind": "deadline",
+      "cases": [
+        {"nowSec": 39.5, "deadlineSec": 60.0, "timeout": 5, "samples": 3, "fitsInclusive": true, "fitsStrict": true},
+        {"nowSec": 40.0, "deadlineSec": 60.0, "timeout": 5, "samples": 3, "fitsInclusive": true, "fitsStrict": false},
+        {"nowSec": 40.5, "deadlineSec": 60.0, "timeout": 5, "samples": 3, "fitsInclusive": false, "fitsStrict": false},
+        {"nowSec": 55.0, "deadlineSec": 60.0, "timeout": 5, "samples": 3, "fitsInclusive": false, "fitsStrict": false},
+        {"nowSec": 100.0, "deadlineSec": null, "timeout": 5, "samples": 3, "fitsInclusive": true, "fitsStrict": true}
+      ]
+    },
+    {
+      "name": "spaced_attempt_deadline_and_cancellation",
+      "kind": "spacedAttempt",
+      "cases": [
+        {"name": "waits_remaining_gap_and_succeeds", "preStartMs": 1000, "startNowMs": 1010, "keys": ["selected.example", "sni.example"], "deadlineSec": 100.0, "budgetSec": 5, "waitExtraMs": 0, "cancelDuringWait": false, "expectWaitsMs": [490], "expectProbes": 1, "expectCut": false, "expectCancelled": false},
+        {"name": "gap_pushes_attempt_past_deadline", "preStartMs": 55000, "startNowMs": 55100, "keys": ["selected.example"], "deadlineSec": 60.4, "budgetSec": 5, "waitExtraMs": 0, "cancelDuringWait": false, "expectWaitsMs": [], "expectProbes": 0, "expectCut": true, "expectCancelled": false},
+        {"name": "post_wait_clock_jump_cuts_before_probe", "preStartMs": 50000, "startNowMs": 50100, "keys": ["selected.example"], "deadlineSec": 60.0, "budgetSec": 5, "waitExtraMs": 5000, "cancelDuringWait": false, "expectWaitsMs": [400], "expectProbes": 0, "expectCut": true, "expectCancelled": false},
+        {"name": "cancellation_during_spacing_rethrows_before_probe", "preStartMs": 1000, "startNowMs": 1100, "keys": ["selected.example"], "deadlineSec": 100.0, "budgetSec": 5, "waitExtraMs": 0, "cancelDuringWait": true, "expectWaitsMs": [400], "expectProbes": 0, "expectCut": false, "expectCancelled": true}
+      ]
+    }
+  ],
+  "requestLimitCases": [
+    {"name": "go_proxy_timeout_min_1", "caller": "go", "protocol": "proxy", "request": {"timeout": 1, "method": "GET", "mode": "default", "expectedStatus": 204, "expectedBody": "", "samples": 0}, "accepted": true},
+    {"name": "go_proxy_timeout_max_15", "caller": "go", "protocol": "proxy", "request": {"timeout": 15, "method": "GET", "mode": "default", "expectedStatus": 204, "expectedBody": "", "samples": 0}, "accepted": true},
+    {"name": "go_proxy_timeout_0_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 0, "method": "GET", "mode": "default", "expectedStatus": 204, "expectedBody": ""}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_timeout_16_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 16, "method": "GET", "mode": "default", "expectedStatus": 204, "expectedBody": ""}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_status_200_ok", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 200, "expectedBody": ""}, "accepted": true},
+    {"name": "go_proxy_status_299_ok", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 299, "expectedBody": ""}, "accepted": true},
+    {"name": "go_proxy_status_199_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 199, "expectedBody": ""}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_status_300_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 300, "expectedBody": ""}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_head_empty_body_ok", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "HEAD", "mode": "default", "expectedStatus": 204, "expectedBody": ""}, "accepted": true},
+    {"name": "go_proxy_head_nonempty_body_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "HEAD", "mode": "default", "expectedStatus": 200, "expectedBody": "ok"}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_method_post_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "POST", "mode": "default", "expectedStatus": 204, "expectedBody": ""}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_expected_body_missing_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 204, "omitExpectedBody": true}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_expected_body_4096_ok", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 200, "expectedBodyRepeat": 4096}, "accepted": true},
+    {"name": "go_proxy_expected_body_4097_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 200, "expectedBodyRepeat": 4097}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_trace_get_ok", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 200, "expectedBody": "", "trace": true}, "accepted": true},
+    {"name": "go_proxy_trace_head_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "HEAD", "mode": "default", "expectedStatus": 200, "expectedBody": "", "trace": true}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_samples_5_ok", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 204, "expectedBody": "", "samples": 5}, "accepted": true},
+    {"name": "go_proxy_samples_neg1_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 204, "expectedBody": "", "samples": -1}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_proxy_samples_6_rejected", "caller": "go", "protocol": "proxy", "request": {"timeout": 5, "method": "GET", "mode": "default", "expectedStatus": 204, "expectedBody": "", "samples": 6}, "accepted": false, "error": "invalid_response_contract"},
+    {"name": "go_transfer_timeout_1_idle_default_ok", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 1, "method": "GET", "samples": 0, "transferIdleMs": 0}, "accepted": true},
+    {"name": "go_transfer_timeout_15_idle_4000_ok", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 15, "method": "GET", "samples": 0, "transferIdleMs": 4000}, "accepted": true},
+    {"name": "go_transfer_timeout_0_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 0, "method": "GET"}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_timeout_16_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 16, "method": "GET"}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_head_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 5, "method": "HEAD"}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_trace_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 5, "method": "GET", "trace": true}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_samples_nonzero_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 5, "method": "GET", "samples": 1}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_idle_99_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 5, "method": "GET", "transferIdleMs": 99}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_idle_100_timeout_1_ok", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 1, "method": "GET", "transferIdleMs": 100}, "accepted": true},
+    {"name": "go_transfer_idle_999_timeout_1_ok", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 1, "method": "GET", "transferIdleMs": 999}, "accepted": true},
+    {"name": "go_transfer_idle_equals_timeout_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 1, "method": "GET", "transferIdleMs": 1000}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_idle_4000_timeout_4_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 4, "method": "GET", "transferIdleMs": 4000}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "go_transfer_idle_4001_rejected", "caller": "go", "protocol": "transfer", "request": {"transfer": true, "timeout": 10, "method": "GET", "transferIdleMs": 4001}, "accepted": false, "error": "invalid_transfer_check"},
+    {"name": "desktop_tcp_timeout_0_rejected", "caller": "desktop", "protocol": "tcp", "request": {"protocol": "tcp", "timeout": 0}, "accepted": false, "error": "invalid_request"},
+    {"name": "desktop_tcp_timeout_1_ok", "caller": "desktop", "protocol": "tcp", "request": {"protocol": "tcp", "timeout": 1}, "accepted": true},
+    {"name": "desktop_tcp_timeout_60_ok", "caller": "desktop", "protocol": "tcp", "request": {"protocol": "tcp", "timeout": 60}, "accepted": true},
+    {"name": "desktop_tcp_timeout_61_rejected", "caller": "desktop", "protocol": "tcp", "request": {"protocol": "tcp", "timeout": 61}, "accepted": false, "error": "invalid_request"},
+    {"name": "desktop_icmp_timeout_0_rejected", "caller": "desktop", "protocol": "icmp", "request": {"protocol": "icmp", "timeout": 0}, "accepted": false, "error": "invalid_request"},
+    {"name": "desktop_icmp_timeout_1_ok", "caller": "desktop", "protocol": "icmp", "request": {"protocol": "icmp", "timeout": 1}, "accepted": true},
+    {"name": "desktop_icmp_timeout_60_ok", "caller": "desktop", "protocol": "icmp", "request": {"protocol": "icmp", "timeout": 60}, "accepted": true},
+    {"name": "desktop_icmp_timeout_61_rejected", "caller": "desktop", "protocol": "icmp", "request": {"protocol": "icmp", "timeout": 61}, "accepted": false, "error": "invalid_request"},
+    {"name": "desktop_proxy_timeout_0_rejected", "caller": "desktop", "protocol": "proxy", "request": {"protocol": "proxy", "timeout": 0}, "accepted": false, "error": "invalid_request"},
+    {"name": "desktop_proxy_timeout_1_ok", "caller": "desktop", "protocol": "proxy", "request": {"protocol": "proxy", "timeout": 1}, "accepted": true, "goAccepted": true},
+    {"name": "desktop_proxy_timeout_15_ok", "caller": "desktop", "protocol": "proxy", "request": {"protocol": "proxy", "timeout": 15}, "accepted": true, "goAccepted": true},
+    {"name": "desktop_proxy_timeout_16_passes_guard_bounded_by_go", "caller": "desktop", "protocol": "proxy", "request": {"protocol": "proxy", "timeout": 16}, "accepted": true, "goAccepted": false},
+    {"name": "desktop_proxy_timeout_60_passes_guard_bounded_by_go", "caller": "desktop", "protocol": "proxy", "request": {"protocol": "proxy", "timeout": 60}, "accepted": true, "goAccepted": false},
+    {"name": "desktop_proxy_timeout_61_rejected", "caller": "desktop", "protocol": "proxy", "request": {"protocol": "proxy", "timeout": 61}, "accepted": false, "error": "invalid_request"},
+    {"name": "desktop_proxy_timeout_string_rejected", "caller": "desktop", "protocol": "proxy", "request": {"protocol": "proxy", "timeout": "5"}, "accepted": false, "error": "invalid_request"},
+    {"name": "macos_proxy_timeout_4_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 4, "url": "https://www.gstatic.com/generate_204"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_timeout_5_ok", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204"}, "accepted": true},
+    {"name": "macos_proxy_timeout_15_ok", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 15, "url": "https://www.gstatic.com/generate_204"}, "accepted": true},
+    {"name": "macos_proxy_timeout_16_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 16, "url": "https://www.gstatic.com/generate_204"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_active_proxy_ok", "caller": "macos", "protocol": "activeProxy", "request": {"protocol": "activeProxy", "method": "GET", "mode": "double", "timeout": 5, "url": "https://www.gstatic.com/generate_204"}, "accepted": true},
+    {"name": "macos_tcp_ok", "caller": "macos", "protocol": "tcp", "request": {"protocol": "tcp", "method": "GET", "mode": "keepalive", "timeout": 5, "url": "https://www.gstatic.com/generate_204"}, "accepted": true},
+    {"name": "macos_icmp_ok", "caller": "macos", "protocol": "icmp", "request": {"protocol": "icmp", "method": "HEAD", "mode": "default", "timeout": 15, "url": "https://www.gstatic.com/generate_204"}, "accepted": true},
+    {"name": "macos_unknown_protocol_rejected", "caller": "macos", "protocol": "udp", "request": {"protocol": "udp", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_unknown_method_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "POST", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_unknown_mode_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "burst", "timeout": 5, "url": "https://www.gstatic.com/generate_204"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_status_199_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "expectedStatus": 199}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_status_300_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "expectedStatus": 300}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_head_nonempty_body_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "HEAD", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "expectedStatus": 200, "expectedBody": "ok"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_body_4096_ok", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "expectedStatus": 200, "expectedBodyRepeat": 4096}, "accepted": true},
+    {"name": "macos_proxy_body_4097_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "expectedStatus": 200, "expectedBodyRepeat": 4097}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_trace_head_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "HEAD", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "trace": true}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_tcp_trace_rejected", "caller": "macos", "protocol": "tcp", "request": {"protocol": "tcp", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "trace": true}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_icmp_trace_rejected", "caller": "macos", "protocol": "icmp", "request": {"protocol": "icmp", "method": "GET", "mode": "default", "timeout": 5, "url": "https://www.gstatic.com/generate_204", "trace": true}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_ftp_url_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "ftp://example.test/check"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_userinfo_url_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "https://user@example.test/check"}, "accepted": false, "error": "operation_failed"},
+    {"name": "macos_proxy_fragment_url_rejected", "caller": "macos", "protocol": "proxy", "request": {"protocol": "proxy", "method": "GET", "mode": "default", "timeout": 5, "url": "https://example.test/check#frag"}, "accepted": false, "error": "operation_failed"},
+    {"name": "android_timeout_0_rejected", "caller": "android", "protocol": "proxy", "request": {"probeTimeout": 0}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_timeout_1_ok", "caller": "android", "protocol": "proxy", "request": {"probeTimeout": 1}, "accepted": true},
+    {"name": "android_timeout_15_ok", "caller": "android", "protocol": "proxy", "request": {"probeTimeout": 15}, "accepted": true},
+    {"name": "android_timeout_16_rejected", "caller": "android", "protocol": "proxy", "request": {"probeTimeout": 16}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_mode_active_proxy_normalized", "caller": "android", "protocol": "activeProxy", "request": {"probeMode": "activeProxy"}, "accepted": true, "normalizedMode": "proxy"},
+    {"name": "android_mode_tcp_ok", "caller": "android", "protocol": "tcp", "request": {"probeMode": "tcp"}, "accepted": true},
+    {"name": "android_mode_icmp_ok", "caller": "android", "protocol": "icmp", "request": {"probeMode": "icmp"}, "accepted": true},
+    {"name": "android_mode_unknown_rejected", "caller": "android", "protocol": "udp", "request": {"probeMode": "udp"}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_status_199_rejected", "caller": "android", "protocol": "proxy", "request": {"probeExpectedStatus": 199}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_status_200_ok", "caller": "android", "protocol": "proxy", "request": {"probeExpectedStatus": 200}, "accepted": true},
+    {"name": "android_status_299_ok", "caller": "android", "protocol": "proxy", "request": {"probeExpectedStatus": 299}, "accepted": true},
+    {"name": "android_status_300_rejected", "caller": "android", "protocol": "proxy", "request": {"probeExpectedStatus": 300}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_head_empty_body_ok", "caller": "android", "protocol": "proxy", "request": {"probeMethod": "HEAD", "probeExpectedBody": ""}, "accepted": true},
+    {"name": "android_head_nonempty_body_rejected", "caller": "android", "protocol": "proxy", "request": {"probeMethod": "HEAD", "probeExpectedBody": "ok"}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_body_4096_ok", "caller": "android", "protocol": "proxy", "request": {"probeMethod": "GET", "probeExpectedBodyRepeat": 4096}, "accepted": true},
+    {"name": "android_body_4097_rejected", "caller": "android", "protocol": "proxy", "request": {"probeMethod": "GET", "probeExpectedBodyRepeat": 4097}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_method_post_rejected", "caller": "android", "protocol": "proxy", "request": {"probeMethod": "POST"}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_variant_unknown_rejected", "caller": "android", "protocol": "proxy", "request": {"probeVariant": "burst"}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_url_ftp_rejected", "caller": "android", "protocol": "proxy", "request": {"probeURL": "ftp://example.test/check"}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_url_userinfo_rejected", "caller": "android", "protocol": "proxy", "request": {"probeURL": "https://user@example.test/check"}, "accepted": false, "error": "invalid_settings"},
+    {"name": "android_url_fragment_rejected", "caller": "android", "protocol": "proxy", "request": {"probeURL": "https://example.test/check#frag"}, "accepted": false, "error": "invalid_settings"}
+  ]
+}

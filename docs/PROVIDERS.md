@@ -11,3 +11,146 @@ lines in the body. When a response carries `elarni://routing/` links, only those
 apply and `happ://` or `incy://` links are ignored, so one response can carry
 routing for Happ and for Elarni side by side. Some panels, such as 3x-ui, send
 their Happ routing to every client.
+
+## XDNS query rate and response size (preview)
+
+Released clients still skip XDNS profiles. These settings describe the
+provider contract under test.
+
+For a compatible preview build, put these settings in the XDNS entry of
+`streamSettings.finalmask.udp`. Replace the documentation addresses with
+one or two distinct public IP addresses of UDP resolvers on port 53
+authorized for this traffic. Both must reach the same tunnel service.
+
+```json
+{
+  "type": "xdns",
+  "settings": {
+    "domains": [{"names": ["t.example.com"], "types": [16], "edns0": 16384}],
+    "queriesPerSecond": 500,
+    "resolvers": [{"addrs": ["udp://192.0.2.53:53", "udp://192.0.2.54:53"]}]
+  }
+}
+```
+
+- `queriesPerSecond` accepts an integer from 1 to 1000. All connections to
+  this outbound share that many questions per second, including polls and
+  acknowledgements. Profiles without this field share the original 100
+  questions per second. The process ceiling is 1000. Low rates can leave
+  too little room for a full mKCP segment.
+- With two usable addresses the client distributes questions across both
+  and can wait for answers from both at once. Each question goes to one
+  address. The split need not be equal. One remaining usable address can
+  carry the tunnel alone. At most 64 questions per resolver and 128 in
+  total may be outstanding.
+- `edns0` advertises the maximum UDP DNS reply size per tunnel domain.
+  Omit it or use 0 for classic DNS without EDNS (512 bytes). The authority
+  must also support the chosen size. Large replies can fragment or be
+  dropped. Start with 1232 bytes on untested paths. Use higher values and
+  rates only on infrastructure that permits them.
+
+Older clients may skip profiles with these settings. Both JSON and the
+encoded `fm` in a VLESS link carry the same mask.
+
+## Reserve servers
+
+A provider can name a few ordinary servers and one or two reserve servers, such
+as metered mobile-network exits, that clients should use only when no ordinary
+server works. Older Elarni versions and other clients ignore the policy and
+show the same servers as before.
+
+### Where the policy goes
+
+Send the policy with the final HTTPS subscription response. Cleartext HTTP
+responses cannot activate a reserve. Choose one of these two places:
+
+- one `Elarni-Reserve` HTTP header, or
+- one line `#elarni-reserve: <value>` in the body, plain or base64-encoded.
+
+A header wins over a body line, even when the header is invalid. Two headers or
+two lines count as no policy. Redirects, account pages and single pasted links
+never carry one.
+
+The value is the UTF-8 JSON object below, base64url-encoded without padding,
+at most 4096 encoded bytes:
+
+```json
+{"v":1,"primary":["Auto","NL","FI"],"reserve":["Mobile A","Mobile B"]}
+```
+
+- `v` is `1`. Any other version, an unknown field, a repeated key or trailing
+  data makes the whole policy count as absent.
+- `primary` lists one to three ordinary servers. The first is the automatic
+  entry. Give it a stable, recognizable name such as "Auto". Its position
+  in the subscription list does not matter.
+  `reserve` lists one or two reserve servers.
+- Names are the exact server names in the same response, such as a link's
+  `#name`. Each must name exactly one server. A name may be up to 128 bytes, with
+  no control characters, and may appear only once in the policy. A server
+  without a name of its own, a Telegram proxy, or a reserve that shares an
+  address and port with an ordinary server makes the policy absent.
+
+To encode, for example in Python:
+
+```python
+import base64, json
+policy = {"v": 1, "primary": ["Auto", "NL", "FI"], "reserve": ["Mobile A", "Mobile B"]}
+data = json.dumps(policy, separators=(",", ":"), sort_keys=True).encode()
+print(base64.urlsafe_b64encode(data).rstrip(b"=").decode())
+```
+
+This prints the value that the libXray test `TestProviderReserveGuideRoundTrip`
+serves from a loopback feed and reads back:
+
+```text
+Elarni-Reserve: eyJwcmltYXJ5IjpbIkF1dG8iLCJOTCIsIkZJIl0sInJlc2VydmUiOlsiTW9iaWxlIEEiLCJNb2JpbGUgQiJdLCJ2IjoxfQ
+```
+
+When the policy changes, also change the response's `ETag` or `Last-Modified`.
+A `304 Not Modified` answer keeps the stored copy, including its old policy.
+
+### What clients do
+
+On a fresh install, importing the subscription selects the automatic entry.
+The user just presses Connect. Importing another subscription preserves an
+existing selection. A background refresh never fills an empty selection.
+
+The policy applies while the automatic entry is selected and the user's own
+connection recovery is off. A user's own recovery, even a fixed server, wins.
+Hiding or deleting any server of the group turns the policy
+off until the server is shown again. When a refresh names a
+new automatic entry and the old group is active, the selection follows the new
+entry. A manual selection stays in place. If a member is blocked by configuration
+or the group exceeds the client's limits, the client leaves out the reserves.
+
+On iOS and macOS, the core can switch servers inside the running tunnel with
+the [kill switch](KILL_SWITCH.md) set to Off, Standard or Strict. The subscription
+does not change that setting or the user's route choices. On macOS, use the
+default native tun2proxy backend. The optional Xray TUN backend does not
+support these groups.
+
+- Elarni checks each server through itself with its own HTTPS pages, which must
+  answer `204` with a verified certificate and no redirect. Pages a provider or
+  user supplies are not used for the group.
+- Every ordinary server is tried before a reserve. Moving between ordinary and
+  reserve servers also needs a successful download check of a public file of at
+  least 128 KB.
+- On a reserve, Elarni checks one ordinary server at a time after 30 seconds,
+  1 minute and then every 3 minutes, and at once after a network change. It moves
+  back after two successful checks a few seconds apart and a download check.
+- Only new connections move. Connections already open on a reserve keep using
+  it until they close, so a long call or download can still consume reserve
+  traffic.
+- Checks of a reserve server, when Elarni tries it and while it is in use,
+  consume some of its data.
+- A server whose name does not resolve for now stays in the group. Elarni
+  starts on the next ordinary server, or on a reserve when no ordinary server's
+  name resolves, and looks the name up again after 30 seconds, 1 minute and
+  then every 3 minutes. A network change triggers an immediate check. macOS
+  also checks on wake. iOS and Android treat at least ten minutes asleep as a
+  network change. The server must pass the same checks before Elarni returns.
+- After resolving the servers, Elarni waits up to 62 seconds for the first
+  verdict. If no server passes at connect time, the connection fails.
+
+The policy is a preference, not a quota: Elarni does not cap, meter or bill
+reserve traffic.

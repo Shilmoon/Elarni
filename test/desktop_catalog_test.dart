@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,6 +8,8 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'catalog_backup_contract_test.dart' show fakeCatalogBackup;
+import 'support/routing_explain_fixture.dart';
 import 'support/subscription_domain.dart';
 
 void main() {
@@ -207,14 +210,17 @@ void main() {
     DesktopCatalog catalogOf(CatalogMap data) => DesktopCatalog(
       {...DesktopCatalog.empty(), ...data},
       (method, payload) async => throw StateError(method),
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => {'identity': jsonEncode(payload)},
-        'decodeRouting' => {
-          'import': {'profile': jsonDecode(payload['content']! as String)},
-        },
-        'mergeManagedRouting' => {'routeModel': <String, Object?>{}},
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogBackup' => fakeCatalogBackup(payload),
+            'catalogIdentity' => {'identity': jsonEncode(payload)},
+            'decodeRouting' => {
+              'import': {'profile': jsonDecode(payload['content']! as String)},
+            },
+            'mergeManagedRouting' => {'routeModel': <String, Object?>{}},
+            _ => throw StateError(operation),
+          },
     );
     Matcher refused(String code) => throwsA(
       isA<PlatformException>().having((error) => error.code, 'code', code),
@@ -396,7 +402,8 @@ void main() {
         (m, _) async => m == 'importClientProfiles'
             ? {'profiles': [{'format': 'xrayProfile', 'config': edited}]}
             : throw StateError(m),
-        (op, _) => throw StateError(op),
+        (op, payload) =>
+            subscriptionDomain(op, payload) ?? (throw StateError(op)),
       );
       await expectLater(
         catalog.replaceNodeConfig('fresh-1', '{}'),
@@ -444,10 +451,14 @@ void main() {
       final catalog = DesktopCatalog(
         data,
         (method, payload) async => throw StateError(method),
-        (operation, payload) => switch (operation) {
-          'catalogIdentity' => {'identity': jsonEncode(payload)},
-          _ => throw StateError(operation),
-        },
+        (operation, payload) =>
+            subscriptionDomain(operation, payload) ??
+            switch (operation) {
+              'catalogBackup' => fakeCatalogBackup(payload),
+              'catalogIdentity' => {'identity': jsonEncode(payload)},
+              'perAppRouting' => _perAppTargetStandIn(payload),
+              _ => throw StateError(operation),
+            },
       );
       const settings = TunnelSettings(
         xrayTunEnabled: true,
@@ -504,50 +515,59 @@ void main() {
   // The compiler refuses a chained per-app server without saying for which
   // rule, so the window said "an app" whichever of several it was.
   test('the per-app targets on a chained server are named in order', () {
-    CatalogMap server(Object? sockopt, {bool wrapped = true}) {
-      final outbound = {
-        'protocol': 'vless',
-        'streamSettings': {'sockopt': sockopt},
-      };
-      return wrapped
-          ? {
-              'outbounds': [
-                outbound,
-                {'tag': 'hop', 'protocol': 'freedom'},
-              ],
-            }
-          : outbound;
+    final fixture = _PerAppEligibilityFixture.load();
+    final path1 = fixture.byName(
+      'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
+    );
+    final malformed = fixture.byName('malformed server shapes are unchained');
+    final servers1 = catalogMap(catalogMap(path1['payload'])['servers']);
+    final malformedServers = catalogMap(
+      catalogMap(malformed['payload'])['servers'],
+    );
+    final sharedChained = servers1['wrapped-chained'];
+    var calls = 0;
+    CatalogMap? lastPayload;
+    CatalogMap replay(String operation, CatalogMap payload) {
+      calls++;
+      lastPayload = payload;
+      return fixture.replay(operation, payload);
     }
 
     expect(
       DesktopCatalog.chainedPerAppTargets([
-        {'process': 'plain.exe', 'target': 'server', 'server': server({})},
-        {
-          'process': 'telegram.exe',
-          'target': 'server',
-          'server': server({'dialerProxy': 'hop'}),
-        },
+        {'process': 'plain.exe', 'target': 'server', 'server': servers1['wrapped-plain']},
+        {'process': 'telegram.exe', 'target': 'server', 'server': sharedChained},
         {'process': 'game.exe', 'target': 'block'},
-        {
-          'process': 'null.exe',
-          'target': 'server',
-          'server': server({'dialerProxy': null}),
-        },
-        // A bare outbound, as the compiler also takes it.
-        {
-          'process': 'steam.exe',
-          'target': 'server',
-          'server': server({'dialerProxy': 'hop'}, wrapped: false),
-        },
-        {
-          'process': 'empty.exe',
-          'target': 'server',
-          'server': {'outbounds': []},
-        },
-      ]),
-      ['telegram.exe', 'steam.exe'],
+        {'process': 'discord.exe', 'target': 'server', 'server': sharedChained},
+        {'process': 'steam.exe', 'target': 'server', 'server': servers1['bare-chained']},
+        {'process': 'empty.exe', 'target': 'server', 'server': malformedServers['empty-outbounds']},
+      ], domain: replay),
+      ['telegram.exe', 'discord.exe', 'steam.exe'],
     );
-    expect(DesktopCatalog.chainedPerAppTargets([]), isEmpty);
+    expect(calls, 1);
+    // Shared server object is deduplicated into one entry in payload['servers'].
+    expect(catalogMap(lastPayload!['servers']).length, 4);
+    expect(catalogList(lastPayload!['rules']).length, 5);
+
+    // Empty targets and non-server targets short-circuit without calling FFI.
+    expect(
+      DesktopCatalog.chainedPerAppTargets(
+        const [],
+        domain: (op, _) => throw StateError('unexpected $op'),
+      ),
+      isEmpty,
+    );
+    expect(
+      DesktopCatalog.chainedPerAppTargets(
+        const [
+          {'process': 'game.exe', 'target': 'block'},
+          {'process': 'curl.exe', 'target': 'proxy', 'proxy': 'socks5://127.0.0.1:2080'},
+        ],
+        domain: (op, _) => throw StateError('unexpected $op'),
+      ),
+      isEmpty,
+    );
+
     final error = desktopError(
       'per_app_target_chained',
       missing: ['telegram.exe'],
@@ -602,16 +622,20 @@ void main() {
         ).toMap(),
       },
       (method, payload) async => throw StateError(method),
-      (operation, payload) => switch (operation) {
-        'catalogIdentity' => () {
-          identities++;
-          // As the core refuses a configuration it cannot read.
-          if (jsonEncode(payload).contains('broken.example'))
-            throw desktopError('invalid_routing');
-          return {'identity': jsonEncode(payload)};
-        }(),
-        _ => throw StateError(operation),
-      },
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'catalogBackup' => fakeCatalogBackup(payload),
+            'catalogIdentity' => () {
+              identities++;
+              // As the core refuses a configuration it cannot read.
+              if (jsonEncode(payload).contains('broken.example'))
+                throw desktopError('invalid_routing');
+              return {'identity': jsonEncode(payload)};
+            }(),
+            'perAppRouting' => _perAppTargetStandIn(payload),
+            _ => throw StateError(operation),
+          },
     );
     String restoredID(DesktopCatalog catalog, String name) =>
         [
@@ -732,52 +756,127 @@ void main() {
     });
 
     test(
-      'chainedPerAppTargets matches compiler 4-path spec including downloadSettings echSockopt',
+      'perAppTargetEligibility replays the shared Rust golden fixture and validates schemaVersion',
       () {
-        CatalogMap serverTarget(String process, CatalogMap stream) => {
-          'process': process,
-          'target': 'server',
-          'server': {
-            'outbounds': [
-              {'streamSettings': stream},
-            ],
-          },
-        };
-        final targets = <CatalogMap>[
-          serverTarget('null.exe', {'sockopt': {'dialerProxy': null}}),
-          serverTarget('empty.exe', {'sockopt': {'dialerProxy': ''}}),
-          serverTarget('nonstring.exe', {'sockopt': {'dialerProxy': 1}}),
-          serverTarget('mixed-invalid.exe', {
-            'sockopt': {'dialerProxy': 'relay'},
-            'tlsSettings': {'echSockopt': {'dialerProxy': 1}},
-          }),
-          serverTarget('direct-chain.exe', {'sockopt': {'dialerProxy': 'relay'}}),
-          serverTarget('ech-chain.exe', {'tlsSettings': {'echSockopt': {'dialerProxy': 'relay'}}}),
-          serverTarget('xhttp-chain.exe', {
-            'network': 'xhttp',
-            'xhttpSettings': {'extra': {'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}}},
-          }),
-          serverTarget('xhttp-penetrate.exe', {
-            'network': 'xhttp',
-            'sockopt': {'penetrate': true},
-            'xhttpSettings': {'extra': {'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}}},
-          }),
-          serverTarget('xhttp-penetrate-ech.exe', {
-            'network': 'xhttp',
-            'sockopt': {'penetrate': true},
-            'xhttpSettings': {'extra': {'downloadSettings': {'tlsSettings': {'echSockopt': {'dialerProxy': 'relay'}}}}},
-          }),
-          serverTarget('xhttp-nonmap-extra.exe', {
-            'network': 'xhttp',
-            'xhttpSettings': {'extra': 'ignored', 'downloadSettings': {'sockopt': {'dialerProxy': 'relay'}}},
-          }),
-        ];
-        expect(DesktopCatalog.chainedPerAppTargets(targets), [
-          'direct-chain.exe',
-          'ech-chain.exe',
-          'xhttp-chain.exe',
-          'xhttp-penetrate-ech.exe',
-        ]);
+        final fixture = _PerAppEligibilityFixture.load();
+        expect(fixture.cases.length, greaterThanOrEqualTo(14));
+
+        for (final entry in fixture.cases) {
+          final name = entry['name']! as String;
+          final payload = catalogMap(entry['payload']);
+          final servers = catalogMap(payload['servers']);
+          final rules = catalogList(payload['rules']);
+          final response = catalogMap(entry['response']);
+          var calls = 0;
+          final decoded = DesktopCatalog.perAppTargetEligibility(
+            servers: servers,
+            rules: rules,
+            domain: (operation, sent) {
+              calls++;
+              expect(operation, 'perAppTargetEligibility', reason: name);
+              expect(sent, {'servers': servers, 'rules': rules}, reason: name);
+              return response;
+            },
+          );
+          expect(calls, rules.isEmpty ? 0 : 1, reason: name);
+          expect(decoded.chained, response['chained'], reason: name);
+          expect(decoded.missing, response['missing'], reason: name);
+          expect(
+            decoded.chainedServers,
+            response['chainedServers'],
+            reason: name,
+          );
+
+          // Replay existing-server rules through DesktopCatalog.chainedPerAppTargets
+          // and DesktopCatalog.chainedPerAppTargetRules in a single batched call.
+          final existingTargets = <CatalogMap>[
+            for (final rule in rules)
+              if (servers.containsKey(rule['serverId']))
+                {
+                  'process': rule['id']! as String,
+                  'target': 'server',
+                  'server': servers[rule['serverId']],
+                },
+          ];
+          var targetCalls = 0;
+          final targetChained = DesktopCatalog.chainedPerAppTargets(
+            existingTargets,
+            domain: (op, sent) {
+              targetCalls++;
+              return fixture.replay(op, sent);
+            },
+          );
+          expect(targetCalls, existingTargets.isEmpty ? 0 : 1, reason: name);
+          expect(targetChained, response['chained'], reason: name);
+
+          final catalog = DesktopCatalog(
+            {
+              ...DesktopCatalog.empty(),
+              'subscriptions': [
+                {
+                  'id': 'sub',
+                  'nodes': [
+                    for (final MapEntry(:key, :value) in servers.entries)
+                      {
+                        'id': key,
+                        'name': key,
+                        'format': 'xrayProfile',
+                        'config': value,
+                      },
+                  ],
+                },
+              ],
+            },
+            (method, _) async => throw StateError(method),
+            fixture.replay,
+          );
+          // TunnelSettings perAppTargets is keyed by unique process name.
+          final targetMap = <String, String>{
+            for (final rule in rules)
+              rule['id']! as String: 'node:${rule['serverId']}',
+          };
+          final active = TunnelSettings(
+            xrayTunEnabled: true,
+            perAppMode: 'bypass',
+            perAppProcesses: targetMap.keys.toList(),
+            perAppTargets: targetMap,
+          );
+          expect(
+            catalog.chainedPerAppTargetRules(active),
+            response['chained'],
+            reason: name,
+          );
+          expect(
+            catalog.chainedPerAppTargetRules(active.copyWith(perAppMode: 'off')),
+            isEmpty,
+            reason: '$name off',
+          );
+        }
+
+        for (final bad in <CatalogMap>[
+          {'chained': <String>[], 'missing': <String>[], 'chainedServers': <String>[]},
+          {'schemaVersion': 2, 'chained': <String>[], 'missing': <String>[], 'chainedServers': <String>[]},
+          {'schemaVersion': '1', 'chained': <String>[], 'missing': <String>[], 'chainedServers': <String>[]},
+          {'schemaVersion': 1, 'chained': 'not-a-list', 'missing': <String>[], 'chainedServers': <String>[]},
+          {'schemaVersion': 1, 'chained': [1], 'missing': <String>[], 'chainedServers': <String>[]},
+          {'schemaVersion': 1, 'chained': <String>[], 'missing': [null], 'chainedServers': <String>[]},
+          {'schemaVersion': 1, 'chained': <String>[], 'missing': <String>[], 'chainedServers': [true]},
+        ]) {
+          expect(
+            () => DesktopCatalog.decodePerAppTargetEligibility(bad),
+            throwsA(
+              isA<PlatformException>().having(
+                (e) => e.code,
+                'code',
+                'invalid_configuration',
+              ),
+            ),
+          );
+        }
+        expect(
+          domainFailureCode('perAppTargetEligibility', StateError('bad')),
+          'invalid_configuration',
+        );
       },
     );
 
@@ -1016,11 +1115,19 @@ void main() {
       isEmpty,
     );
     // Retargeting an app from chained server A to chained server B is newly chained.
+    final eligibilityFixture = _PerAppEligibilityFixture.load();
+    final chainedConfig = catalogMap(
+      catalogMap(
+        eligibilityFixture.byName(
+          'path 1: streamSettings.sockopt.dialerProxy wrapped and bare',
+        )['payload'],
+      )['servers'],
+    )['wrapped-chained'];
     DesktopCatalog chainedCat(String id) => DesktopCatalog({
       ...DesktopCatalog.empty(),
       'settings': settings.copyWith(perAppProcesses: ['telegram.exe'], perAppTargets: {'telegram.exe': 'node:$id'}).toMap(),
-      'subscriptions': [{'id': 'sub', 'nodes': [for (final n in ['a', 'b']) {'id': n, 'name': n, 'format': 'xrayProfile', 'config': {'outbounds': [{'protocol': 'vless', 'streamSettings': {'sockopt': {'dialerProxy': 'hop'}}}, {'tag': 'hop', 'protocol': 'freedom'}]}}]}],
-    }, (m, p) async => throw StateError(m), (o, p) => throw StateError(o));
+      'subscriptions': [{'id': 'sub', 'nodes': [for (final n in ['a', 'b']) {'id': n, 'name': n, 'format': 'xrayProfile', 'config': chainedConfig}]}],
+    }, (m, p) async => throw StateError(m), eligibilityFixture.replay);
     expect(chainedCat('a').perAppTargetsChainedSince(chainedCat('a')), isEmpty);
     expect(chainedCat('b').perAppTargetsChainedSince(chainedCat('a')), ['telegram.exe']);
   });
@@ -1425,30 +1532,30 @@ void main() {
 
   // A resolver's own sites only choose who answers a name, as the domestic
   // resolver's do: a file that lacks their lists is read as empty ones.
-  test('resolver sites are skipped geodata, as domestic DNS domains', () {
+  test('resolver sites are passed through to geodataRequirements', () {
+    CatalogMap? captured;
+    final routeModel = {
+      'rules': [{'action': 'proxy', 'domains': ['geosite:youtube'], 'ips': <String>[]}],
+      'dnsPolicy': {
+        'remote': {'address': '1.1.1.1'},
+        'domestic': {'address': '8.8.8.8'},
+        'lookups': [{'address': '1.1.1.1'}, {'address': '8.8.8.8', 'domains': ['geosite:category-ru']}],
+      },
+    };
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
-    );
-    final names = DesktopAutomation.geodataNames(catalog, {
-      'id': 'r',
-      'routeModel': {
-        'rules': [
-          {'action': 'proxy', 'domains': ['geosite:youtube'], 'ips': <String>[]},
-        ],
-        'dnsPolicy': {
-          'remote': {'address': '1.1.1.1'},
-          'domestic': {'address': '8.8.8.8'},
-          'lookups': [
-            {'address': '1.1.1.1'},
-            {'address': '8.8.8.8', 'domains': ['geosite:category-ru']},
-          ],
-        },
+      (operation, payload) {
+        expect(operation, 'geodataRequirements');
+        captured = payload;
+        return {'schemaVersion': 1, 'selectors': ['geosite:youtube'], 'optional': ['geosite:category-ru'], 'lists': ['geosite:category-ru', 'geosite:youtube'], 'hasExternal': false, 'digest': 'resolver-lookups-digest'};
       },
-    });
-    expect(names.needed, {'geosite:youtube'});
-    expect(names.skipped, {'geosite:category-ru'});
+    );
+    final req = DesktopAutomation.geodataRequirements(catalog, {'id': 'r', 'enabled': true, 'routeModel': routeModel});
+    expect(captured?['routeModel'], routeModel);
+    expect(captured?['includeRelated'], isFalse);
+    expect(req.selectors, ['geosite:youtube']);
+    expect(req.optional, ['geosite:category-ru']);
   });
 
   // Only the user turns System DNS on: their own save of a profile keeps its
@@ -1791,7 +1898,9 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          (throw StateError(operation)),
     );
     CatalogMap source(String id) => {
       'id': id,
@@ -2017,6 +2126,107 @@ void main() {
 
   // A refused server takes no stored server's place (N-7): the feed is
   // applied again with it left out before pairing.
+  test('a provider reserve policy is kept by server, and its selected entry '
+      'follows a new one', () async {
+    CatalogMap server(String name) => {
+      'format': 'xrayProfile',
+      'name': name,
+      'config': {
+        'outbounds': [
+          {
+            'protocol': 'trojan',
+            'settings': {'address': '$name.example', 'port': 443},
+          },
+        ],
+      },
+    };
+    CatalogMap? policy = {
+      'primary': [0, 1],
+      'reserve': [2],
+    };
+    CatalogMap? selection;
+    final merges = <CatalogMap>[];
+    final catalog = DesktopCatalog(
+      DesktopCatalog.empty(),
+      (method, payload) async => switch (method) {
+        'fetchSubscription' => {
+          'body': 'feed',
+          'headers': {},
+          'url': payload['url'],
+        },
+        'importClientProfiles' => {
+          'profiles': [server('a'), server('b'), server('c')],
+          'provider': {'reserve': ?policy},
+        },
+        _ => throw StateError(method),
+      },
+      (operation, payload) {
+        if (operation == 'subscriptionMerge') merges.add(payload);
+        final reply = subscriptionDomain(operation, payload)!;
+        // The stand-in keeps every server, so positions stay as they came.
+        return {
+          ...reply,
+          'reserve': ?payload['reserve'],
+          'selection': ?selection,
+        };
+      },
+    );
+    catalog.putSource({
+      'id': 'feed',
+      'name': 'Feed',
+      'url': 'https://feed.example/sub',
+      'format': 'source',
+      'status': 'ready',
+      'nodes': <Object?>[],
+    });
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    final ids = [
+      for (final node in catalogList(catalog.source('feed')['nodes']))
+        node['id'],
+    ];
+    expect(merges.last['reserve'], policy);
+    expect(merges.last.containsKey('previousAnchor'), false);
+    expect(catalog.source('feed')['reserve'], {
+      'primary': [ids[0], ids[1]],
+      'reserve': [ids[2]],
+    });
+    // The provider names another entry, which the selected one follows.
+    catalog.data['selectedNodeId'] = ids[0];
+    selection = {
+      'action': 'anchor',
+      'candidates': [
+        {'position': 1},
+      ],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    expect(merges.last['previousAnchor'], ids[0]);
+    expect(catalog.selected, ids[1]);
+    // A refresh without a policy leaves the subscription without one.
+    policy = selection = null;
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    expect(catalog.source('feed').containsKey('reserve'), false);
+    expect(catalog.selected, ids[1]);
+    // The selected server is the entry again; the user hides its reserve,
+    // which ends the group. The next policy's entry does not move the
+    // selection, which is the user's own now.
+    policy = {
+      'primary': [1, 0],
+      'reserve': [2],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    catalog.deleteNode(ids[2]! as String);
+    expect(catalog.source('feed')['reserve'], {
+      'primary': [ids[1], ids[0]],
+      'reserve': [ids[2]],
+    });
+    policy = {
+      'primary': [0, 1],
+      'reserve': [2],
+    };
+    catalog.applyFeed('feed', await catalog.fetchFeed('feed'));
+    expect(merges.last.containsKey('previousAnchor'), false);
+  });
+
   test('a refresh leaves out the servers the compiler refuses', () async {
     CatalogMap server(String name, String protocol) => {
       'format': 'xrayProfile',
@@ -2199,9 +2409,10 @@ void main() {
         'importClientProfiles' => {'profiles': feed, 'provider': provider},
         _ => throw StateError(method),
       },
-      (operation, payload) =>
-          subscriptionDomain(operation, payload) ??
-          (throw StateError(operation)),
+      (operation, payload) => operation == 'catalogBackup'
+          ? fakeCatalogBackup(payload)
+          : subscriptionDomain(operation, payload) ??
+              (throw StateError(operation)),
     );
     catalog.putSource({
       'id': 'feed',
@@ -2597,6 +2808,9 @@ void main() {
         return {};
       },
       platformIO: (_, _) async => {},
+      domainSync: (op, payload) => op == 'routePlan'
+          ? RoutePlanFixture.shared.domain(op, payload)
+          : settingsPlanDomain(op, payload),
     );
     addTearDown(proxy.dispose);
     final base = await proxy.control.tunnelSettings();
@@ -2634,6 +2848,9 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        domainSync: (op, payload) => op == 'routePlan'
+            ? RoutePlanFixture.shared.domain(op, payload)
+            : settingsPlanDomain(op, payload),
       );
       addTearDown(proxy.dispose);
       final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);
@@ -2679,11 +2896,158 @@ void main() {
         ],
       },
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          switch (operation) {
+            'perAppRouting' => _perAppTargetStandIn(payload),
+            _ => throw StateError(operation),
+          },
     );
     catalog.deleteNode('drop');
     expect(catalog.settings.perAppTargets, {'a.exe': 'routing', 'b.exe': 'node:keep', 'c.exe': 'direct'});
     catalog.routePerAppTargetsInstead(['keep']);
     expect(catalog.settings.perAppTargets['b.exe'], 'routing');
   });
+}
+
+/// Replays Rust-pinned verdicts from
+/// `native/elarni-domain/tests/fixtures/per_app_target_eligibility.json`
+/// without implementing any chain-detection logic in Dart.
+final class _PerAppEligibilityFixture {
+  _PerAppEligibilityFixture._(this.cases, this._chainedByServerJson);
+
+  final List<CatalogMap> cases;
+  final Map<String, bool> _chainedByServerJson;
+
+  factory _PerAppEligibilityFixture.load() {
+    final raw = File(
+      'native/elarni-domain/tests/fixtures/per_app_target_eligibility.json',
+    ).readAsStringSync();
+    final decoded = catalogMap(jsonDecode(raw));
+    final cases = catalogList(decoded['cases']);
+    final byConfig = <String, bool>{};
+    for (final entry in cases) {
+      final servers = catalogMap(catalogMap(entry['payload'])['servers']);
+      final chainedServers = {
+        for (final id in catalogMap(entry['response'])['chainedServers']! as List)
+          id! as String,
+      };
+      for (final MapEntry(:key, :value) in servers.entries) {
+        final canonical = _canonicalJson(value);
+        final isChained = chainedServers.contains(key);
+        final previous = byConfig.putIfAbsent(canonical, () => isChained);
+        if (previous != isChained) {
+          throw StateError('Conflicting fixture verdict for $key');
+        }
+      }
+    }
+    return _PerAppEligibilityFixture._(cases, byConfig);
+  }
+
+  CatalogMap byName(String name) =>
+      cases.singleWhere((entry) => entry['name'] == name);
+
+  CatalogMap replay(String operation, CatalogMap payload) {
+    if (operation != 'perAppTargetEligibility') {
+      throw StateError('Unexpected operation: $operation');
+    }
+    final servers = catalogMap(payload['servers']);
+    final rules = catalogList(payload['rules']);
+    final chainedServers = <String>[];
+    final chainedSet = <String>{};
+    for (final MapEntry(:key, :value) in servers.entries) {
+      final canonical = _canonicalJson(value);
+      final isChained = _chainedByServerJson[canonical];
+      if (isChained == null) {
+        throw StateError('Server config not pinned in fixture: $canonical');
+      }
+      if (isChained) {
+        chainedSet.add(key);
+        chainedServers.add(key);
+      }
+    }
+    chainedServers.sort();
+    final chained = <String>[];
+    final missing = <String>[];
+    for (final rule in rules) {
+      final id = rule['id']! as String;
+      final serverId = rule['serverId']! as String;
+      if (!servers.containsKey(serverId)) {
+        missing.add(id);
+      } else if (chainedSet.contains(serverId)) {
+        chained.add(id);
+      }
+    }
+    return {
+      'schemaVersion': 1,
+      'chained': chained,
+      'missing': missing,
+      'chainedServers': chainedServers,
+    };
+  }
+
+  static String _canonicalJson(Object? value) => jsonEncode(_sortKeys(value));
+
+  static Object? _sortKeys(Object? value) => switch (value) {
+    final Map map => {
+      for (final k in map.keys.map((k) => '$k').toList()..sort())
+        k: _sortKeys(map[k]),
+    },
+    final List list => [for (final item in list) _sortKeys(item)],
+    _ => value,
+  };
+}
+
+CatalogMap _perAppTargetStandIn(CatalogMap payload) {
+  final op = payload['op'];
+  final targets = Map<String, String>.from(payload['targets']! as Map);
+  if (op == 'deleteTargets') {
+    final deleted = (payload['deletedNodeIds']! as List).cast<String>().toSet();
+    final updated = <String, String>{};
+    var changed = false;
+    final moved = <String>[];
+    for (final MapEntry(:key, :value) in targets.entries) {
+      if (value.startsWith('node:') && deleted.contains(value.substring(5))) {
+        updated[key] = 'routing';
+        changed = true;
+        moved.add(key);
+      } else {
+        updated[key] = value;
+      }
+    }
+    return {
+      'schemaVersion': 1,
+      'targets': updated,
+      'moved': moved,
+      'changed': changed,
+    };
+  }
+  if (op == 'remapTargets') {
+    final nodeIdMap = Map<String, String>.from(payload['nodeIdMap']! as Map);
+    final shown = (payload['shownNodeIds'] as List?)?.cast<String>().toSet();
+    final fallback = Map<String, String>.from(
+      payload['identityFallback'] as Map? ?? const {},
+    );
+    final updated = <String, String>{};
+    final moved = <String>[];
+    for (final MapEntry(:key, :value) in targets.entries) {
+      if (value.startsWith('node:')) {
+        final id = value.substring(5);
+        final direct = nodeIdMap[id];
+        final found = (direct != null && (shown == null || shown.contains(direct)))
+            ? direct
+            : fallback[id];
+        if (found != null) {
+          updated[key] = 'node:$found';
+        } else {
+          updated[key] = 'routing';
+          moved.add(key);
+        }
+      } else {
+        updated[key] = value;
+      }
+    }
+    return {'schemaVersion': 1, 'targets': updated, 'moved': moved};
+  }
+  throw StateError('unexpected perAppRouting op: $op');
 }

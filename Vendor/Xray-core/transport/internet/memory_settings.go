@@ -63,8 +63,12 @@ func ToMemoryStreamConfig(s *StreamConfig) (*MemoryStreamConfig, error) {
 			tcpMasks = append(tcpMasks, instance.(finalmask.TCPMask))
 		}
 		for i := range s.Udpmasks {
-			instance := common.Must2(s.Udpmasks[i].GetInstance())
-			udpMasks = append(udpMasks, instance.(finalmask.UDPMask))
+			mask := common.Must2(s.Udpmasks[i].GetInstance()).(finalmask.UDPMask)
+			// Keep state such as the XDNS query budget local to this outbound (Elarni).
+			if owned, ok := mask.(interface{ Owned() finalmask.UDPMask }); ok {
+				mask = owned.Owned()
+			}
+			udpMasks = append(udpMasks, mask)
 		}
 
 		dialTCP := func(ctx context.Context, dest net.Destination) (net.Conn, error) {

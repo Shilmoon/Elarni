@@ -2,10 +2,15 @@ package com.elarni
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 
 class AutomationTest {
+    @Before fun setUpDomain() { Automation.defaultDomain = RecoveryTestDomain::invoke }
+    @After fun tearDownDomain() { Automation.defaultDomain = Native::domain }
+
     private fun ready() = Automation(JSONObject()).apply { intent = true; online = true }
 
     @Test fun lowestLatencySwitchesOnlyForAClearGain() {
@@ -814,6 +819,11 @@ class AutomationTest {
         assertNotEquals(inputs(config()), inputs(config("targets" to JSONArray(listOf(obj("id" to "one", "url" to "https://two.example/"))))))
         assertNotEquals(inputs(config()), inputs(config("enabled" to false)))
         assertEquals("Without a server to move to, the pages are nobody's", inputs(config("enabled" to false)), inputs(config("policy" to "fixed", "targets" to JSONArray())))
+        // A provider's refresh that only moves a server between its tiers, with the same servers in the same order.
+        val tiers = config("reserveNodeIDs" to JSONArray(listOf("d")))
+        assertEquals(Automation.coreBackups(tiers, "b", stands::contains), Automation.coreBackups(config("reserveNodeIDs" to JSONArray(listOf("a", "d"))), "b", stands::contains))
+        assertNotEquals(inputs(tiers), inputs(config("reserveNodeIDs" to JSONArray(listOf("a", "d")))))
+        assertNotEquals(inputs(config()), inputs(tiers))
     }
 
     // The core keeps the servers it was started with, whatever the selection has followed it to since. A tunnel starts again
@@ -911,41 +921,51 @@ class AutomationTest {
     // The core reads the selected server's files for a backup's rules too. A list those files lack is an empty one in them, where
     // a rule matches nothing and a negated one everything; the preparation of each profile's files says which ("skippedGeodata").
     @Test fun aBackupWhoseRulesNameAListOnlyOneProfilesFilesHaveDoesNotReadTheSameLists() {
-        fun same(held: List<String> = emptyList(), own: List<String> = emptyList(), ips: List<String> = emptyList(), domains: List<String> = emptyList(), config: JSONObject = JSONObject(),
-                 heldDigest: String? = "geoip-v1", ownDigest: String? = "geoip-v1"): Boolean {
+        fun same(held: List<String> = emptyList(), own: List<String> = emptyList(), ips: List<String> = emptyList(), domains: List<String> = emptyList(),
+            config: JSONObject = JSONObject(), lists: List<String> = emptyList(), heldDigest: String? = "geoip-v1", ownDigest: String? = "geoip-v1", expectDomainCall: Boolean = true): Boolean {
             fun route(id: String, rule: JSONObject, empty: List<String>, digest: String?) = obj("id" to id, "enabled" to true, "profile" to obj("Geoipurl" to "https://fixture.invalid/geoip.dat"),
                 "geofileStatus" to "ready", "skippedGeodata" to JSONArray(empty),
                 "geofiles" to JSONArray(if (digest != null) listOf(obj("name" to "geoip", "originalSha256" to digest)) else emptyList<Any>()),
                 "routeModel" to obj("rules" to JSONArray(listOf(rule))))
-            val routes = listOf(route("r1", obj("action" to "direct", "domains" to JSONArray(), "ips" to JSONArray(listOf("geoip:us"))), held, heldDigest),
-                route("r2", obj("action" to "direct", "domains" to JSONArray(domains), "ips" to JSONArray(ips)), own, ownDigest))
+            val r2 = route("r2", obj("action" to "direct", "domains" to JSONArray(domains), "ips" to JSONArray(ips)), own, ownDigest)
+            val routes = listOf(route("r1", obj("action" to "direct", "domains" to JSONArray(), "ips" to JSONArray(listOf("geoip:us"))), held, heldDigest), r2)
             val sources = listOf(obj("id" to "one", "nodes" to JSONArray(listOf(obj("id" to "a", "format" to "xrayProfile", "config" to JSONObject())))),
                 obj("id" to "two", "nodes" to JSONArray(listOf(obj("id" to "b", "format" to "xrayProfile", "config" to config)))))
-            return Automation.coreCandidates(sources, routes, obj("one" to "r1", "two" to "r2"), JSONObject(), "a", listOf("b")).single().getBoolean("sameGeofiles")
+            var calls = 0
+            val domain: (JSONObject) -> JSONObject = { req ->
+                calls++
+                assertFalse(req.getBoolean("includeRelated"))
+                assertEquals(Catalog.canonical(r2.getJSONObject("routeModel")), Catalog.canonical(req.getJSONObject("routeModel")))
+                assertEquals(Catalog.canonical(JSONArray(listOf(config))), Catalog.canonical(req.getJSONArray("servers")))
+                obj("schemaVersion" to 1, "selectors" to JSONArray(lists), "optional" to JSONArray(), "lists" to JSONArray(lists), "hasExternal" to false, "digest" to "stub")
+            }
+            val result = Automation.coreCandidates(sources, routes, obj("one" to "r1", "two" to "r2"), JSONObject(), "a", listOf("b"), domain).single().getBoolean("sameGeofiles")
+            assertEquals(if (expectDomainCall) 1 else 0, calls)
+            return result
         }
-        assertTrue(same(ips = listOf("geoip:ru")))
+        assertTrue(same(ips = listOf("geoip:ru"), expectDomainCall = false))
         // Independently refreshed files from the same link with different contents (or missing digests across revisions) must not be shared.
-        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = "geoip-v2"))
-        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = null))
-        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = null, ownDigest = "geoip-v1"))
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = "geoip-v2", expectDomainCall = false))
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = "geoip-v1", ownDigest = null, expectDomainCall = false))
+        assertFalse(same(ips = listOf("geoip:ru"), heldDigest = null, ownDigest = "geoip-v1", expectDomainCall = false))
         // Empty in the files the core holds, the list itself in its own: however its rule writes the name.
-        listOf("geoip:ru", "!geoip:RU", "geoip:!ru").forEach { assertFalse(it, same(held = listOf("geoip:ru"), ips = listOf(it))) }
-        assertFalse(same(held = listOf("geosite:test"), domains = listOf("geosite:TEST@ads")))
+        listOf("geoip:ru", "!geoip:RU", "geoip:!ru").forEach { assertFalse(it, same(held = listOf("geoip:ru"), ips = listOf(it), lists = listOf("geoip:ru"))) }
+        assertFalse(same(held = listOf("geosite:test"), domains = listOf("geosite:TEST@ads"), lists = listOf("geosite:test")))
         // And a list its own server's profile names, in a rule or a DNS hosts key.
-        assertFalse(same(held = listOf("geoip:ru"), config = obj("routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(listOf("geoip:ru")), "outboundTag" to "proxy")))))))
-        assertFalse(same(held = listOf("geosite:ads"), config = obj("dns" to obj("hosts" to obj("GeoSite:ads" to "127.0.0.1")))))
+        assertFalse(same(held = listOf("geoip:ru"), config = obj("routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(listOf("geoip:ru")), "outboundTag" to "proxy"))))), lists = listOf("geoip:ru")))
+        assertFalse(same(held = listOf("geosite:ads"), config = obj("dns" to obj("hosts" to obj("GeoSite:ads" to "127.0.0.1"))), lists = listOf("geosite:ads")))
         // The list itself in the files the core holds, empty in its own.
-        assertFalse(same(own = listOf("geoip:ru"), ips = listOf("geoip:ru")))
-        // Empty in both, as its own tunnel reads it.
-        assertTrue(same(held = listOf("geoip:ru"), own = listOf("geoip:ru"), ips = listOf("geoip:ru")))
+        assertFalse(same(own = listOf("geoip:ru"), ips = listOf("geoip:ru"), lists = listOf("geoip:ru")))
+        // Empty in both, as its own tunnel reads it (fast-path skips domain call).
+        assertTrue(same(held = listOf("geoip:ru"), own = listOf("geoip:ru"), ips = listOf("geoip:ru"), expectDomainCall = false))
         // A list its rules do not name, and a file they name whole.
-        assertTrue(same(held = listOf("geoip:ru"), ips = listOf("geoip:us")))
-        assertTrue(same(held = listOf("geoip:ru"), ips = listOf("ext:geoip.dat:ru")))
+        assertTrue(same(held = listOf("geoip:ru"), ips = listOf("geoip:us"), lists = listOf("geoip:us")))
+        assertTrue(same(held = listOf("geoip:ru"), ips = listOf("ext:geoip.dat:ru"), lists = emptyList()))
     }
 
     // The core of a server under a profile may hold servers of other profiles behind it, and reads this profile's reduced files
-    // for their rules when theirs come from the same links: their lists stay in the files, each by its name alone, and none of
-    // them is needed here, so this profile's preparation does not fail for another's rule.
+    // for their rules when theirs come from the same links: only enabled profiles over the same links and xrayProfile server
+    // configs are forwarded to Rust geodataRequirements.
     @Test fun aProfilesReducedFilesKeepTheListsOfTheOtherProfilesOverTheSameLinks() {
         val links = obj("Geoipurl" to "https://fixture.invalid/geoip.dat", "Geositeurl" to "https://fixture.invalid/geosite.dat")
         fun route(id: String, rules: List<JSONObject>, profile: JSONObject = links, enabled: Boolean = true, domestic: List<String> = emptyList()) = obj("id" to id, "enabled" to enabled,
@@ -953,31 +973,62 @@ class AutomationTest {
         fun rule(action: String, vararg names: String) = obj("action" to action, "ips" to JSONArray(names.toList()))
         fun node(id: String, vararg names: String, format: String = "xrayProfile") = obj("id" to id, "format" to format,
             "config" to obj("routing" to obj("rules" to JSONArray(listOf(obj("ip" to JSONArray(names.toList())))))))
-        val sources = listOf(obj("id" to "one", "nodes" to JSONArray(listOf(node("a", "geoip:private"), node("link", "geoip:link", format = "telegram")))),
-            obj("id" to "two", "nodes" to JSONArray(listOf(node("b", "geoip:cn")))), obj("id" to "three", "nodes" to JSONArray(listOf(node("c", "geoip:other")))))
+        val nodeA = node("a", "geoip:private")
+        val nodeB = node("b", "geoip:cn")
+        val nodeC = node("c", "geoip:other")
+        val sources = listOf(obj("id" to "one", "nodes" to JSONArray(listOf(nodeA, node("link", "geoip:link", format = "telegram")))),
+            obj("id" to "two", "nodes" to JSONArray(listOf(nodeB))), obj("id" to "three", "nodes" to JSONArray(listOf(nodeC))))
         val assignments = obj("one" to "r1", "two" to "r2", "three" to "r3")
-        fun selectors(id: String, second: Boolean = true, first: Boolean = true) = Automation.assetSelectors(sources, listOf(
-            route("r1", listOf(rule("proxy", "geoip:work"), rule("direct", "geoip:us")), enabled = first, domestic = listOf("geosite:home")),
-            route("r2", listOf(rule("proxy", "!geoip:RU", "ext:geoip.dat:xx"), rule("block", "geosite:TEST@ads")), enabled = second),
-            route("r3", listOf(rule("proxy", "geoip:far")), profile = obj("Geoipurl" to "https://other.invalid/geoip.dat")),
-            route("r4", listOf(rule("proxy", "geoip:off")), enabled = false)), assignments, id)
-        // Its own: what its Proxy rules and its servers name is needed, what its Direct and Block rules and domestic domains name may be missing.
-        val (needed, optional) = selectors("r1")
-        assertEquals(setOf("geoip:work", "geoip:private"), needed)
-        assertEquals(setOf("geoip:us", "geosite:home", "geoip:ru", "ext:geoip.dat:xx", "geosite:test", "geoip:cn"), optional)
-        assertEquals(setOf("!geoip:RU", "ext:geoip.dat:xx", "geoip:cn") to setOf("geosite:TEST@ads", "geoip:work", "geoip:us", "geosite:home", "geoip:private"), selectors("r2"))
-        assertEquals("Lists of other links are other lists", setOf("geoip:far", "geoip:other") to emptySet<String>(), selectors("r3"))
-        assertEquals("A profile that is off stands behind nobody", setOf("geoip:us", "geosite:home"), selectors("r1", second = false).second)
-        assertEquals("Nor does one hold another's lists", setOf("geoip:us", "geosite:home"), selectors("r1", first = false).second)
+        fun ask(id: String, second: Boolean = true, first: Boolean = true, reply: JSONObject): Pair<JSONObject, GeodataRequirements> {
+            var captured: JSONObject? = null
+            val routes = listOf(
+                route("r1", listOf(rule("proxy", "geoip:work"), rule("direct", "geoip:us")), enabled = first, domestic = listOf("geosite:home")),
+                route("r2", listOf(rule("proxy", "!geoip:RU", "ext:geoip.dat:xx"), rule("block", "geosite:TEST@ads")), enabled = second),
+                route("r3", listOf(rule("proxy", "geoip:far")), profile = obj("Geoipurl" to "https://other.invalid/geoip.dat")),
+                route("r4", listOf(rule("proxy", "geoip:off")), enabled = false),
+            )
+            val got = Automation.assetSelectors(sources, routes, assignments, id) { req -> captured = req; reply }
+            return captured!! to got
+        }
+        val stubReply = obj("schemaVersion" to 1, "selectors" to JSONArray(listOf("geoip:private", "geoip:work")),
+            "optional" to JSONArray(listOf("ext:geoip.dat:xx", "geoip:cn", "geoip:ru", "geoip:us", "geosite:home", "geosite:test")),
+            "lists" to JSONArray(listOf("geoip:private", "geoip:us", "geoip:work", "geosite:home")), "hasExternal" to false, "digest" to "d1")
+        val (p1, r1) = ask("r1", reply = stubReply)
+        assertTrue(p1.getBoolean("includeRelated"))
+        assertTrue(p1.getBoolean("includeRelatedExternal"))
+        assertTrue(p1.getBoolean("preserveExternalCase"))
+        assertEquals("Only xrayProfile servers are forwarded", Catalog.canonical(JSONArray(listOf(nodeA.get("config")))), Catalog.canonical(p1.getJSONArray("servers")))
+        assertEquals("Only enabled related profile over same links is included", 1, p1.getJSONArray("relatedProfiles").length())
+        assertEquals(Catalog.canonical(JSONArray(listOf(nodeB.get("config")))), Catalog.canonical(p1.getJSONArray("relatedProfiles").getJSONObject(0).getJSONArray("servers")))
+        assertEquals(listOf("geoip:private", "geoip:work"), r1.selectors)
+        assertEquals(listOf("ext:geoip.dat:xx", "geoip:cn", "geoip:ru", "geoip:us", "geosite:home", "geosite:test"), r1.optional)
+        val (p3, _) = ask("r3", reply = stubReply)
+        assertEquals("Lists of other links are excluded", 0, p3.getJSONArray("relatedProfiles").length())
+        assertEquals(Catalog.canonical(JSONArray(listOf(nodeC.get("config")))), Catalog.canonical(p3.getJSONArray("servers")))
+        val (pSecondOff, _) = ask("r1", second = false, reply = stubReply)
+        assertEquals("A profile that is off stands behind nobody", 0, pSecondOff.getJSONArray("relatedProfiles").length())
+        val (pFirstOff, _) = ask("r1", first = false, reply = stubReply)
+        assertFalse("Disabled profile disables includeRelated", pFirstOff.getBoolean("includeRelated"))
+        assertEquals("Disabled profile sends no servers", 0, pFirstOff.getJSONArray("servers").length())
+        assertEquals("Disabled profile holds no related profiles", 0, pFirstOff.getJSONArray("relatedProfiles").length())
     }
 
-    // A resolver's own sites only choose who answers a name, as the domestic resolver's do: the files may lack their lists.
+    // A resolver's own sites only choose who answers a name, as the domestic resolver's do: the routeModel is sent verbatim to Rust.
     @Test fun aResolversOwnSitesMayBeMissingFromTheFiles() {
-        val route = obj("id" to "r1", "enabled" to true, "profile" to JSONObject(), "routeModel" to obj(
+        val routeModel = obj(
             "rules" to JSONArray(listOf(obj("action" to "proxy", "domains" to JSONArray(listOf("geosite:youtube"))))),
             "dnsPolicy" to obj("lookups" to JSONArray(listOf(obj("address" to "1.1.1.1"),
-                obj("address" to "8.8.8.8", "domains" to JSONArray(listOf("geosite:category-ru"))))))))
-        assertEquals(setOf("geosite:youtube") to setOf("geosite:category-ru"), Automation.geodataNames(route, emptyList()))
+                obj("address" to "8.8.8.8", "domains" to JSONArray(listOf("geosite:category-ru")))))))
+        val route = obj("id" to "r1", "enabled" to true, "profile" to JSONObject(), "routeModel" to routeModel)
+        var captured: JSONObject? = null
+        val got = Automation.geodataRequirements(emptyList(), listOf(route), JSONObject(), "r1", includeRelated = false) { req ->
+            captured = req
+            obj("schemaVersion" to 1, "selectors" to JSONArray(listOf("geosite:youtube")), "optional" to JSONArray(listOf("geosite:category-ru")),
+                "lists" to JSONArray(listOf("geosite:category-ru", "geosite:youtube")), "hasExternal" to false, "digest" to "lookups-digest")
+        }
+        assertEquals(Catalog.canonical(routeModel), Catalog.canonical(captured!!.getJSONObject("routeModel")))
+        assertEquals(listOf("geosite:youtube"), got.selectors)
+        assertEquals(listOf("geosite:category-ru"), got.optional)
     }
 
     // A profile's files are reduced when a tunnel under it starts. Another profile over the same links that came since is not
@@ -986,17 +1037,26 @@ class AutomationTest {
         val links = obj("Geoipurl" to "https://fixture.invalid/geoip.dat")
         fun route(id: String, name: String, profile: JSONObject = links) = obj("id" to id, "enabled" to true, "profile" to profile,
             "routeModel" to obj("rules" to JSONArray(listOf(obj("action" to "proxy", "ips" to JSONArray(listOf(name)))))))
-        fun stale(routes: List<JSONObject>) = Automation.assetsStale(emptyList(), routes, JSONObject(), "r1")
+        var calls = 0
+        val stubDomain: (JSONObject) -> JSONObject = { req ->
+            calls++
+            val rels = req.getJSONArray("relatedProfiles")
+            val digest = "d:" + Catalog.canonical(req.getJSONObject("routeModel")) + "|" + if (req.getBoolean("includeRelated")) Catalog.canonical(rels) else "[]"
+            obj("schemaVersion" to 1, "selectors" to JSONArray(), "optional" to JSONArray(), "lists" to JSONArray(), "hasExternal" to false, "digest" to digest)
+        }
+        fun stale(routes: List<JSONObject>) = Automation.assetsStale(emptyList(), routes, JSONObject(), "r1", stubDomain)
         val own = route("r1", "geoip:us")
         val alone = listOf(own); val both = listOf(own, route("r2", "geoip:ru"))
         assertFalse("Files from before the lists were kept with them were made for its own", stale(alone))
         assertTrue(stale(both))
-        own.put("assetLists", Automation.assetLists(Automation.assetSelectors(emptyList(), both, JSONObject(), "r1")))
+        own.put("assetLists", Automation.assetSelectors(emptyList(), both, JSONObject(), "r1", stubDomain).digest)
         assertFalse(stale(both))
         assertTrue("The other profile went", stale(alone))
         assertTrue("It names another list", stale(listOf(own, route("r2", "geoip:cn"))))
         assertFalse("A profile over other links", stale(both + route("r3", "geoip:far", obj("Geoipurl" to "https://other.invalid/geoip.dat"))))
+        val before = calls
         assertFalse("Without links there are no files", stale(listOf(route("r1", "geoip:us", JSONObject()).put("assetLists", "other"))))
+        assertEquals("Without links geodataRequirements is not called", before, calls)
     }
 
     // The core holds each of its servers as the tunnel its own start compiled then: a change of the routing profile or the IP
@@ -1072,14 +1132,87 @@ class AutomationTest {
         assertFalse(Automation.corePlan(prepared(), compiled, "own", listOf("x", "y", "z"), targets, emptyList())!!.spec.has("transfers"))
     }
 
+    // A provider's reserve group (docs/PROVIDERS.md) runs the core's selector on its automatic entry only, with the app's own
+    // pages; the saved recovery stays off, and the user's own recovery, or a member that is gone, ends the group.
+    @Test fun aProviderReserveGroupRunsOnlyOnItsEntry() {
+        fun catalog(selected: String, automation: JSONObject? = null, shown: List<String> = listOf("a", "b", "c", "d")) = obj(
+            "selectedNodeId" to selected, "subscriptions" to JSONArray(listOf(obj("id" to "s",
+                "nodes" to JSONArray(shown.map { obj("id" to it, "format" to "xrayProfile") }),
+                "reserve" to obj("primary" to JSONArray(listOf("a", "b")), "reserve" to JSONArray(listOf("d"))))))).apply {
+            if (automation != null) put("automation", automation) }.let(::Catalog)
+        val group = catalog("a").providerGroup()!!
+        assertEquals(listOf("a", "b"), group.primary); assertEquals(listOf("d"), group.reserve)
+        val config = catalog("a").coreConfig()!!
+        assertEquals(listOf("a", "b", "d"), config.strings("nodeIDs")); assertEquals(listOf("d"), config.strings("reserveNodeIDs"))
+        assertEquals(Catalog.canonical(Automation.defaultTargets), Catalog.canonical(config.getJSONArray("targets")))
+        assertEquals(listOf("b", "d"), Automation.coreBackups(config, "a", { true }))
+        assertFalse(catalog("a").data.has("automation"))
+        assertNull("A server picked by hand connects as it is", catalog("b").providerGroup())
+        assertNull("A hidden member ends the group", catalog("a", shown = listOf("a", "b", "c")).providerGroup())
+        val own = obj("enabled" to true, "policy" to "fixed", "nodeIDs" to JSONArray(listOf("a")))
+        assertNull("The user's own recovery wins", catalog("a", own).providerGroup())
+        assertEquals(Catalog.canonical(own), Catalog.canonical(catalog("a", own).coreConfig()!!))
+    }
+
+    @Test fun theCoreIsToldAReserveGroupOnlyWhenTheCompilerTookEveryMember() {
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
+            obj("tag" to "f-1", "candidate" to 0), obj("tag" to "f-2", "candidate" to 2))))
+        val prepared = obj("routing" to obj("balancers" to JSONArray(listOf(obj("tag" to "elarni-failover")))),
+            "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2").map { obj("tag" to it, "protocol" to "vless") }))
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/", "expectedStatus" to 204))
+        val transfers = listOf(obj("id" to "big", "url" to "https://big.example/file"))
+        val plan = Automation.corePlan(prepared, compiled, "own", listOf("x", "y", "z"), targets, transfers, setOf("z"), listOf("x", "z"))!!
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"],"reserve":["f-2"],"targets":[{"expectedStatus":204,"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(plan.spec))
+        // y, a member, was not compiled: the ordinary servers carry on without the reserve.
+        val left = Automation.corePlan(prepared, compiled, "own", listOf("x", "y", "z"), targets, transfers, setOf("z"), listOf("x", "y", "z"))!!
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1"],"targets":[{"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(left.spec))
+    }
+
+    // A name that has no address now is not a member the group lost: the core keeps it as missing (the entry too), starts on
+    // another member and asks for it again; the app then hands it the outbounds that resolved.
+    @Test fun aReserveGroupKeepsMembersWithoutAnAddress() {
+        val compiled = obj("balancer" to "elarni-failover", "members" to JSONArray(listOf(obj("tag" to "proxy"),
+            obj("tag" to "f-1", "candidate" to 0), obj("tag" to "f-2", "candidate" to 1))))
+        fun prepared(vararg closed: String) = obj("routing" to obj("balancers" to JSONArray(listOf(obj("tag" to "elarni-failover")))),
+            "outbounds" to JSONArray(listOf("proxy", "f-1", "f-2").map { obj("tag" to it, "protocol" to if (it in closed) "blackhole" else "vless") }))
+        val targets = listOf(obj("id" to "one", "url" to "https://one.example/", "expectedStatus" to 204))
+        val transfers = listOf(obj("id" to "big", "url" to "https://big.example/file"))
+        fun plan(vararg closed: String) = Automation.corePlan(prepared(*closed), compiled, "own", listOf("x", "z"), targets, transfers,
+            setOf("z"), listOf("x", "z"))
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"],"missing":["proxy"],"reserve":["f-2"],"targets":[{"expectedStatus":204,"url":"https://one.example/"}],"transfers":[{"url":"https://big.example/file"}]}""",
+            Catalog.canonical(plan("proxy")!!.spec))
+        assertEquals(mapOf("proxy" to "own", "f-1" to "x", "f-2" to "z"), plan("proxy")!!.nodes)
+        assertEquals(listOf("proxy", "f-1"), plan("proxy", "f-1")!!.spec.strings("missing"))
+        assertNull(plan("proxy", "f-1", "f-2"))
+        assertNull(Automation.corePlan(prepared("f-1"), compiled, "own", listOf("x", "z"), targets, transfers,
+            setOf("z"), listOf("x", "z"), excluded = setOf("f-1")))
+        // Without a group the selected server's own outbound is still needed.
+        assertNull(Automation.corePlan(prepared("proxy"), compiled, "own", listOf("x", "z"), targets, transfers))
+        assertEquals("""{"balancer":"elarni-failover","members":["proxy","f-1","f-2"]}""",
+            Catalog.canonical(Automation.preparedFailover(compiled, setOf("z"))!!))
+        assertNull(Automation.preparedFailover(compiled, emptySet()))
+        // The core's ask, and the outbounds that have an address now.
+        val reply = obj("running" to true, "status" to obj("active" to "f-2", "resolve" to 3, "restoreToken" to "path-3", "members" to JSONArray(listOf(
+            obj("tag" to "proxy", "state" to "missing"), obj("tag" to "f-1", "state" to "standby"), obj("tag" to "f-2", "state" to "active")))))
+        val state = Automation.coreState(reply, plan("proxy")!!.nodes)!!
+        assertEquals("path-3", state.restoreToken)
+        assertEquals(3L, state.resolve); assertEquals(setOf("proxy"), state.missing)
+        val running = prepared("proxy", "f-1")
+        val restored = Automation.restoredOutbounds(running, prepared(), setOf("proxy", "f-1", "f-2"))
+        assertEquals(listOf("proxy", "f-1"), restored.map { it.string("tag") })
+        assertEquals(emptyList<String>(), Automation.restoredOutbounds(running, prepared("proxy", "f-1"), setOf("proxy")).map { it.string("tag") })
+    }
+
     @Test fun theSelectionFollowsTheServerTheCoreUses() {
         val nodes = mapOf("proxy" to "own", "f-2" to "z")
         fun reply(active: String, exhausted: Boolean = false, running: Boolean = true) =
             obj("running" to running, "status" to obj("seq" to 4, "active" to active, "switches" to 1, "exhausted" to exhausted))
-        assertEquals(CoreState("z", selects = true), Automation.coreState(reply("f-2"), nodes))
-        assertEquals(CoreState("own", selects = true), Automation.coreState(reply("proxy"), nodes))
+        assertEquals(CoreState("z", selects = true, switches = 1), Automation.coreState(reply("f-2"), nodes))
+        assertEquals(CoreState("own", selects = true, switches = 1), Automation.coreState(reply("proxy"), nodes))
         // With no server left that answers the core stays where it is, and recovery is this app's again.
-        assertEquals(CoreState("z", selects = false), Automation.coreState(reply("f-2", exhausted = true), nodes))
+        assertEquals(CoreState("z", selects = false, switches = 1), Automation.coreState(reply("f-2", exhausted = true), nodes))
         assertNull("Another tunnel's outbound", Automation.coreState(reply("f-9"), nodes))
         assertNull(Automation.coreState(reply("f-2", running = false), nodes))
         assertNull(Automation.coreState(obj("running" to true), nodes))
