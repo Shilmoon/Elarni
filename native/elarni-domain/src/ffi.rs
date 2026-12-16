@@ -6,10 +6,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::compiler::{
-    CompileError, compile_xray_config, compile_xray_outbound_config_with_options,
+    CompileError, compile_xray_config, compile_xray_config_v2, compile_xray_outbound_config_v2,
+    compile_xray_outbound_config_with_options,
 };
 use crate::model::{
-    CompileRequest, PacketBackend, RouteModel, RuntimeOptions, SecretMaterial, SecretRef,
+    CompileRequest, PacketBackend, PreferredIp, RouteModel, RouteModelV2, RuntimeOptions,
+    SecretMaterial, SecretRef,
 };
 use crate::parser::parse_hy2_uri;
 use crate::routing::decode_routing;
@@ -148,7 +150,93 @@ struct CompileProfileRequest {
     tun_mtu: u16,
     #[serde(default)]
     runtime: RuntimeOptions,
-    preferred_ip: Option<crate::model::PreferredIp>,
+    preferred_ip: Option<PreferredIp>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictCompileUriRequest {
+    uri: String,
+    authentication_ref: SecretRef,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    obfuscation_ref: Option<SecretRef>,
+    #[serde(default, deserialize_with = "crate::policy::some_object")]
+    routes: Option<RouteModel>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    routes_v2: Option<RouteModelV2>,
+    socks_port: u16,
+    #[serde(default)]
+    packet_backend: PacketBackend,
+    #[serde(default = "default_tun_mtu")]
+    tun_mtu: u16,
+    #[serde(default, deserialize_with = "crate::policy::deserialize_object")]
+    runtime: RuntimeOptions,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_version: Option<u32>,
+}
+
+struct StrictCompileUriRequest(RawStrictCompileUriRequest);
+
+impl<'de> Deserialize<'de> for StrictCompileUriRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::policy::deserialize_object(deserializer).map(Self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictCompileOutboundRequest {
+    outbound: crate::policy::UniqueJsonValue,
+    #[serde(default, deserialize_with = "crate::policy::some_object")]
+    routes: Option<RouteModel>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    routes_v2: Option<RouteModelV2>,
+    socks_port: u16,
+    #[serde(default)]
+    packet_backend: PacketBackend,
+    #[serde(default = "default_tun_mtu")]
+    tun_mtu: u16,
+    #[serde(default, deserialize_with = "crate::policy::deserialize_object")]
+    runtime: RuntimeOptions,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_version: Option<u32>,
+}
+
+struct StrictCompileOutboundRequest(RawStrictCompileOutboundRequest);
+
+impl<'de> Deserialize<'de> for StrictCompileOutboundRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::policy::deserialize_object(deserializer).map(Self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawStrictCompileProfileRequest {
+    profile: crate::policy::UniqueJsonValue,
+    #[serde(default, deserialize_with = "crate::policy::some_object")]
+    routes: Option<RouteModel>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    routes_v2: Option<RouteModelV2>,
+    socks_port: u16,
+    #[serde(default)]
+    packet_backend: PacketBackend,
+    #[serde(default = "default_tun_mtu")]
+    tun_mtu: u16,
+    #[serde(default, deserialize_with = "crate::policy::deserialize_object")]
+    runtime: RuntimeOptions,
+    #[serde(default, deserialize_with = "crate::policy::some_string_enum")]
+    preferred_ip: Option<PreferredIp>,
+    #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+    policy_version: Option<u32>,
+}
+
+struct StrictCompileProfileRequest(RawStrictCompileProfileRequest);
+
+impl<'de> Deserialize<'de> for StrictCompileProfileRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::policy::deserialize_object(deserializer).map(Self)
+    }
 }
 
 fn default_tun_mtu() -> u16 {
@@ -664,77 +752,25 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             };
             explained(crate::routing_explain::routing_describe(&payload))
         }
-        "compileHy2Uri" => {
-            let payload: CompileUriRequest = match serde_json::from_value(envelope.payload) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    return (
-                        ELARNI_STATUS_INVALID_ARGUMENT,
-                        json!({"error": "invalid compile URI payload"}),
-                    );
-                }
-            };
-            let parsed = match parse_hy2_uri(
-                &payload.uri,
-                payload.authentication_ref,
-                payload.obfuscation_ref,
-            ) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    return (
-                        ELARNI_STATUS_PARSE_ERROR,
-                        json!({"error": error.to_string()}),
-                    );
-                }
-            };
-            let endpoint_host = parsed.endpoint.host.clone();
-            let authentication_ref = parsed.endpoint.secret_ref.clone();
-            let obfuscation_password = parsed.obfuscation_password.map(|value| SecretMaterial {
-                secret_ref: parsed
-                    .endpoint
-                    .obfuscation
-                    .as_ref()
-                    .expect("parser requires obfuscation metadata")
-                    .password_ref
-                    .clone(),
-                value,
-            });
-            let request = CompileRequest {
-                endpoint: parsed.endpoint,
-                authentication: SecretMaterial {
-                    secret_ref: authentication_ref,
-                    value: parsed.authentication,
-                },
-                obfuscation_password,
-                routes: payload.routes,
-                socks_port: payload.socks_port,
-                packet_backend: payload.packet_backend,
-                tun_mtu: payload.tun_mtu,
-                runtime: payload.runtime,
-            };
-            match compile_xray_config(&request) {
-                Ok(config) => (
-                    ELARNI_STATUS_OK,
-                    json!({
-                        "schemaVersion": 1,
-                        "configUtf8": String::from_utf8_lossy(&config),
-                        "endpointHost": endpoint_host
-                    }),
-                ),
-                Err(error) => (
-                    compile_error_status(&error),
-                    json!({"error": error.to_string()}),
-                ),
-            }
-        }
-        "compileProfile" => match compiled_profile(envelope.payload) {
-            Ok((result, candidates)) => (ELARNI_STATUS_OK, profile_response(&result, candidates)),
+        "compileHy2Uri" => match compiled_hy2_uri(request, envelope.payload) {
+            Ok((config, endpoint_host, policy_version)) => (
+                ELARNI_STATUS_OK,
+                outbound_response(&config, &endpoint_host, policy_version),
+            ),
             Err(refused) => refused,
         },
-        "compileOutbound" => match compiled_outbound(envelope.payload) {
-            Ok((config, endpoint_host)) => {
-                (ELARNI_STATUS_OK, outbound_response(&config, &endpoint_host))
-            }
+        "compileProfile" => match compiled_profile_request(request, envelope.payload) {
+            Ok((result, candidates, policy_version)) => (
+                ELARNI_STATUS_OK,
+                profile_response(&result, candidates, policy_version),
+            ),
+            Err(refused) => refused,
+        },
+        "compileOutbound" => match compiled_outbound_request(request, envelope.payload) {
+            Ok((config, endpoint_host, policy_version)) => (
+                ELARNI_STATUS_OK,
+                outbound_response(&config, &endpoint_host, policy_version),
+            ),
             Err(refused) => refused,
         },
         "directSources" => direct_sources(envelope.payload),
@@ -870,8 +906,12 @@ fn policy_error_response(error: crate::policy::PolicyError) -> (ElarniStatus, Va
 }
 
 /// What `compileProfile` answers for [result], compiled from a payload that names failover
-/// candidates when [candidates].
-fn profile_response(result: &crate::profile::CompiledProfile, candidates: bool) -> Value {
+/// candidates when [candidates] and policy routing when [policy_version] is `Some`.
+fn profile_response(
+    result: &crate::profile::CompiledProfile,
+    candidates: bool,
+    policy_version: Option<u32>,
+) -> Value {
     let mut response = json!({
         "schemaVersion": 1, "configUtf8": String::from_utf8_lossy(&result.config),
         "endpoints": result.endpoints,
@@ -884,16 +924,387 @@ fn profile_response(result: &crate::profile::CompiledProfile, candidates: bool) 
     if candidates {
         response["failoverLeftOut"] = json!(result.left_out);
     }
+    if let Some(version) = policy_version {
+        response["policyVersion"] = json!(version);
+    }
     response
 }
 
-/// What `compileOutbound` answers for [config], compiled for the server at [endpoint_host].
-fn outbound_response(config: &[u8], endpoint_host: &str) -> Value {
-    json!({
+/// What `compileOutbound` and `compileHy2Uri` answer for [config], compiled for the server at
+/// [endpoint_host], preserving the exact v1 shape when [policy_version] is `None`.
+fn outbound_response(config: &[u8], endpoint_host: &str, policy_version: Option<u32>) -> Value {
+    let mut response = json!({
         "schemaVersion": 1,
         "configUtf8": String::from_utf8_lossy(config),
         "endpointHost": endpoint_host
-    })
+    });
+    if let Some(version) = policy_version {
+        response["policyVersion"] = json!(version);
+    }
+    response
+}
+
+fn payload_requests_policy_compilation(payload: &Value) -> bool {
+    let Some(obj) = payload.as_object() else {
+        return false;
+    };
+    obj.contains_key("policyVersion")
+        || obj.contains_key("routesV2")
+        || obj
+            .get("runtime")
+            .and_then(Value::as_object)
+            .is_some_and(|rt| rt.contains_key("policyRouting"))
+}
+
+fn policy_invalid_response(message: &str) -> (ElarniStatus, Value) {
+    (
+        ELARNI_STATUS_INVALID_ARGUMENT,
+        json!({
+            "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+            "error": message,
+        }),
+    )
+}
+
+fn policy_unsupported_version_response(field: &str, version: u32) -> (ElarniStatus, Value) {
+    (
+        ELARNI_STATUS_UNSUPPORTED_VERSION,
+        json!({
+            "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+            "error": format!("unsupported {field} version: {version}"),
+            "policyVersionMin": crate::policy::ROUTING_POLICY_VERSION,
+            "policyVersionMax": crate::policy::ROUTING_POLICY_VERSION,
+        }),
+    )
+}
+
+fn policy_compile_error_response(error: &CompileError) -> (ElarniStatus, Value) {
+    match error {
+        CompileError::UnsupportedPolicyVersion(ver) => {
+            policy_unsupported_version_response("policyVersion", *ver)
+        }
+        CompileError::PolicyBudgetExceeded {
+            dimension,
+            actual,
+            allowed,
+        } => {
+            let mut body = json!({
+                "code": error.policy_error_code().as_str(),
+                "dimension": dimension,
+                "allowed": allowed,
+                "error": error.to_string(),
+            });
+            if let Some(actual) = actual {
+                body["actual"] = json!(actual);
+            }
+            (ELARNI_STATUS_COMPILE_ERROR, body)
+        }
+        CompileError::InvalidPolicy(_) => (
+            ELARNI_STATUS_INVALID_ARGUMENT,
+            json!({
+                "code": error.policy_error_code().as_str(),
+                "error": error.to_string(),
+            }),
+        ),
+        other => (
+            compile_error_status(other),
+            json!({
+                "code": other.policy_error_code().as_str(),
+                "error": other.to_string(),
+            }),
+        ),
+    }
+}
+
+type CompiledOutboundResult = Result<(Vec<u8>, String, Option<u32>), (ElarniStatus, Value)>;
+type CompiledProfileResult =
+    Result<(crate::profile::CompiledProfile, bool, Option<u32>), (ElarniStatus, Value)>;
+
+/// Strictly probes raw request bytes for duplicate keys and version markers before typed decode.
+fn probe_policy_compile_request(request: &[u8]) -> Result<(), (ElarniStatus, Value)> {
+    let Ok(probe) =
+        serde_json::from_slice::<TypedRequestEnvelope<crate::policy::UniqueJsonValue>>(request)
+    else {
+        return Err(policy_invalid_response("invalid policy compile payload"));
+    };
+    let Some(map) = probe.payload.0.as_object() else {
+        return Err(policy_invalid_response("invalid policy compile payload"));
+    };
+    let Some(ver_val) = map.get("policyVersion") else {
+        return Err(policy_invalid_response(
+            "policyVersion is required for policy routing compilation",
+        ));
+    };
+    let Some(ver) = ver_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+        return Err(policy_invalid_response("invalid policyVersion"));
+    };
+    if ver != crate::policy::ROUTING_POLICY_VERSION {
+        return Err(policy_unsupported_version_response("policyVersion", ver));
+    }
+    if let Some(pr_ver) = map
+        .get("runtime")
+        .and_then(|rt| rt.get("policyRouting"))
+        .and_then(|pr| pr.get("version"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        && pr_ver != crate::policy::ROUTING_POLICY_VERSION
+    {
+        return Err(policy_unsupported_version_response(
+            "policyRouting.version",
+            pr_ver,
+        ));
+    }
+    if let Some(r2_ver) = map
+        .get("routesV2")
+        .and_then(|r| r.get("version"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        && r2_ver != crate::model::ROUTE_MODEL_V2_VERSION
+    {
+        return Err(policy_unsupported_version_response(
+            "routesV2.version",
+            r2_ver,
+        ));
+    }
+    Ok(())
+}
+
+fn compiled_hy2_uri(raw_request: &[u8], payload: Value) -> CompiledOutboundResult {
+    if !payload_requests_policy_compilation(&payload) {
+        let payload: CompileUriRequest = serde_json::from_value(payload).map_err(|_| {
+            (
+                ELARNI_STATUS_INVALID_ARGUMENT,
+                json!({"error": "invalid compile URI payload"}),
+            )
+        })?;
+        let parsed = parse_hy2_uri(
+            &payload.uri,
+            payload.authentication_ref,
+            payload.obfuscation_ref,
+        )
+        .map_err(|error| {
+            (
+                ELARNI_STATUS_PARSE_ERROR,
+                json!({"error": error.to_string()}),
+            )
+        })?;
+        let endpoint_host = parsed.endpoint.host.clone();
+        let authentication_ref = parsed.endpoint.secret_ref.clone();
+        let obfuscation_password = parsed.obfuscation_password.map(|value| SecretMaterial {
+            secret_ref: parsed
+                .endpoint
+                .obfuscation
+                .as_ref()
+                .expect("parser requires obfuscation metadata")
+                .password_ref
+                .clone(),
+            value,
+        });
+        let request = CompileRequest {
+            endpoint: parsed.endpoint,
+            authentication: SecretMaterial {
+                secret_ref: authentication_ref,
+                value: parsed.authentication,
+            },
+            obfuscation_password,
+            routes: payload.routes,
+            socks_port: payload.socks_port,
+            packet_backend: payload.packet_backend,
+            tun_mtu: payload.tun_mtu,
+            runtime: payload.runtime,
+        };
+        let config = compile_xray_config(&request).map_err(|error| {
+            (
+                compile_error_status(&error),
+                json!({"error": error.to_string()}),
+            )
+        })?;
+        return Ok((config, endpoint_host, None));
+    }
+
+    probe_policy_compile_request(raw_request)?;
+    let Ok(typed) =
+        serde_json::from_slice::<TypedRequestEnvelope<StrictCompileUriRequest>>(raw_request)
+    else {
+        return Err(policy_invalid_response("invalid compile URI payload"));
+    };
+    let req = typed.payload.0;
+    let policy_version = req
+        .policy_version
+        .ok_or_else(|| policy_invalid_response("policyVersion is required"))?;
+    if req.routes.is_some() && req.routes_v2.is_some() {
+        return Err(policy_invalid_response(
+            "routes and routesV2 are mutually exclusive",
+        ));
+    }
+    if req.routes.is_none() && req.routes_v2.is_none() {
+        return Err(policy_invalid_response("routes or routesV2 is required"));
+    }
+    if req.runtime.policy_routing.is_some() && req.routes_v2.is_none() {
+        return Err(policy_invalid_response(
+            "routesV2 is required when policyRouting is present",
+        ));
+    }
+    let parsed =
+        parse_hy2_uri(&req.uri, req.authentication_ref, req.obfuscation_ref).map_err(|error| {
+            (
+                ELARNI_STATUS_PARSE_ERROR,
+                json!({
+                    "code": crate::policy::PolicyErrorCode::PolicyInvalid.as_str(),
+                    "error": error.to_string(),
+                }),
+            )
+        })?;
+    let endpoint_host = parsed.endpoint.host.clone();
+    let authentication_ref = parsed.endpoint.secret_ref.clone();
+    let obfuscation_password = parsed.obfuscation_password.map(|value| SecretMaterial {
+        secret_ref: parsed
+            .endpoint
+            .obfuscation
+            .as_ref()
+            .expect("parser requires obfuscation metadata")
+            .password_ref
+            .clone(),
+        value,
+    });
+    let authentication = SecretMaterial {
+        secret_ref: authentication_ref,
+        value: parsed.authentication,
+    };
+    let compiled = if let Some(routes_v2) = req.routes_v2 {
+        compile_xray_config_v2(
+            &parsed.endpoint,
+            &authentication,
+            obfuscation_password.as_ref(),
+            &routes_v2,
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &req.runtime,
+        )
+    } else {
+        compile_xray_config(&CompileRequest {
+            endpoint: parsed.endpoint,
+            authentication,
+            obfuscation_password,
+            routes: req.routes.expect("checked above"),
+            socks_port: req.socks_port,
+            packet_backend: req.packet_backend,
+            tun_mtu: req.tun_mtu,
+            runtime: req.runtime,
+        })
+    };
+    compiled
+        .map(|config| (config, endpoint_host, Some(policy_version)))
+        .map_err(|error| policy_compile_error_response(&error))
+}
+
+fn compiled_profile_request(raw_request: &[u8], payload: Value) -> CompiledProfileResult {
+    if !payload_requests_policy_compilation(&payload) {
+        return compiled_profile(payload).map(|(result, candidates)| (result, candidates, None));
+    }
+    probe_policy_compile_request(raw_request)?;
+    let Ok(typed) =
+        serde_json::from_slice::<TypedRequestEnvelope<StrictCompileProfileRequest>>(raw_request)
+    else {
+        return Err(policy_invalid_response("invalid profile compile payload"));
+    };
+    let req = typed.payload.0;
+    let policy_version = req
+        .policy_version
+        .ok_or_else(|| policy_invalid_response("policyVersion is required"))?;
+    if !req.profile.0.is_object() {
+        return Err(policy_invalid_response("profile must be a JSON object"));
+    }
+    if req.routes.is_some() && req.routes_v2.is_some() {
+        return Err(policy_invalid_response(
+            "routes and routesV2 are mutually exclusive",
+        ));
+    }
+    if req.runtime.policy_routing.is_some() && req.routes_v2.is_none() {
+        return Err(policy_invalid_response(
+            "routesV2 is required when policyRouting is present",
+        ));
+    }
+    let has_candidates = !req.runtime.failover_candidates.is_empty();
+    let compiled = if let Some(routes_v2) = req.routes_v2 {
+        crate::profile::compile_profile_v2(
+            req.profile.0,
+            &routes_v2,
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &req.runtime,
+            req.preferred_ip,
+        )
+    } else {
+        crate::profile::compile_profile(
+            req.profile.0,
+            req.routes.as_ref(),
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &req.runtime,
+            req.preferred_ip,
+        )
+    };
+    compiled
+        .map(|result| (result, has_candidates, Some(policy_version)))
+        .map_err(|error| policy_compile_error_response(&error))
+}
+
+fn compiled_outbound_request(raw_request: &[u8], payload: Value) -> CompiledOutboundResult {
+    if !payload_requests_policy_compilation(&payload) {
+        return compiled_outbound(payload).map(|(config, host)| (config, host, None));
+    }
+    probe_policy_compile_request(raw_request)?;
+    let Ok(typed) =
+        serde_json::from_slice::<TypedRequestEnvelope<StrictCompileOutboundRequest>>(raw_request)
+    else {
+        return Err(policy_invalid_response("invalid outbound compile payload"));
+    };
+    let req = typed.payload.0;
+    let policy_version = req
+        .policy_version
+        .ok_or_else(|| policy_invalid_response("policyVersion is required"))?;
+    if !req.outbound.0.is_object() {
+        return Err(policy_invalid_response("outbound must be a JSON object"));
+    }
+    if req.routes.is_some() && req.routes_v2.is_some() {
+        return Err(policy_invalid_response(
+            "routes and routesV2 are mutually exclusive",
+        ));
+    }
+    if req.routes.is_none() && req.routes_v2.is_none() {
+        return Err(policy_invalid_response("routes or routesV2 is required"));
+    }
+    if req.runtime.policy_routing.is_some() && req.routes_v2.is_none() {
+        return Err(policy_invalid_response(
+            "routesV2 is required when policyRouting is present",
+        ));
+    }
+    let compiled = if let Some(routes_v2) = req.routes_v2 {
+        compile_xray_outbound_config_v2(
+            req.outbound.0,
+            &routes_v2,
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &req.runtime,
+        )
+    } else {
+        compile_xray_outbound_config_with_options(
+            req.outbound.0,
+            req.routes.as_ref().expect("checked above"),
+            req.socks_port,
+            req.packet_backend,
+            req.tun_mtu,
+            &req.runtime,
+        )
+    };
+    compiled
+        .map(|(config, host)| (config, host, Some(policy_version)))
+        .map_err(|error| policy_compile_error_response(&error))
 }
 
 /// `compileProfile`'s payload compiled, with whether it names failover candidates; or the status
@@ -972,12 +1383,12 @@ fn direct_sources(mut payload: Value) -> (ElarniStatus, Value) {
     let profile = payload.get("profile").is_some();
     let compiled = if profile {
         compiled_profile(payload).map(|(result, candidates)| {
-            let response = profile_response(&result, candidates);
+            let response = profile_response(&result, candidates, None);
             (response, result.config, result.prefix)
         })
     } else {
         compiled_outbound(payload).map(|(config, endpoint_host)| {
-            let response = outbound_response(&config, &endpoint_host);
+            let response = outbound_response(&config, &endpoint_host, None);
             let prefix = crate::direct_sources::OUTBOUND_PREFIX.to_owned();
             (response, config, prefix)
         })

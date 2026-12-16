@@ -4,9 +4,10 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::policy::{
-    MAX_POLICY_RULES, PolicyError, UnavailableReason, deserialize_object, deserialize_unique_map,
-    ensure_limit, some_non_null, some_object, some_string_enum, validate_effective_rule_id,
-    validate_managed_source_id, validate_rule_matchers,
+    MAX_POLICY_RULES, PolicyError, PolicyGroupStrategy, UnavailableReason, UniqueJsonValue,
+    deserialize_object, deserialize_unique_map, ensure_limit, some_non_null, some_object,
+    some_string_enum, validate_effective_rule_id, validate_managed_source_id,
+    validate_rule_matchers,
 };
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -107,7 +108,7 @@ pub enum PacketBackend {
     XrayTun,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreferredIp {
     Ipv4,
@@ -229,6 +230,9 @@ pub struct RuntimeOptions {
     /// Include all networks): a profile's System DNS names go to its resolvers like any other.
     #[serde(default)]
     pub system_dns_unavailable: bool,
+    /// Versioned per-rule policy routing runtime closure (Plan §3.2). Absent for all v1 compiles.
+    #[serde(default, deserialize_with = "some_non_null")]
+    pub policy_routing: Option<PolicyRoutingRuntime>,
 }
 
 impl Default for RuntimeOptions {
@@ -258,7 +262,145 @@ impl Default for RuntimeOptions {
             failover_candidates: Vec::new(),
             failover_budget: None,
             system_dns_unavailable: false,
+            policy_routing: None,
         }
+    }
+}
+
+/// One validated standalone policy server target supplied in [`PolicyRoutingRuntime::servers`]
+/// (Plan §3.2). Carries credentials and private host mappings; `Debug` is redacted.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyServerTarget {
+    pub slot: u32,
+    pub server: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_ip: Option<PreferredIp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dns_hosts: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyServerTarget {
+    slot: u32,
+    server: UniqueJsonValue,
+    #[serde(default, deserialize_with = "some_string_enum")]
+    preferred_ip: Option<PreferredIp>,
+    #[serde(default, deserialize_with = "deserialize_unique_map")]
+    dns_hosts: BTreeMap<String, Vec<String>>,
+}
+
+impl<'de> Deserialize<'de> for PolicyServerTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyServerTarget = deserialize_object(deserializer)?;
+        if !raw.server.0.is_object() {
+            return Err(de::Error::custom(
+                "policy target server must be a JSON object",
+            ));
+        }
+        Ok(Self {
+            slot: raw.slot,
+            server: raw.server.0,
+            preferred_ip: raw.preferred_ip,
+            dns_hosts: raw.dns_hosts,
+        })
+    }
+}
+
+impl fmt::Debug for PolicyServerTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicyServerTarget(slot={}, preferred_ip={:?}, dns_hosts={}, server=[REDACTED])",
+            self.slot,
+            self.preferred_ip,
+            self.dns_hosts.len()
+        )
+    }
+}
+
+/// Reachable policy server-group runtime entry in [`PolicyRoutingRuntime::groups`] (Plan §3.2).
+/// Group compilation lands in PR 09; non-empty groups are rejected cleanly in PR 08.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyGroupRuntime {
+    pub slot: u32,
+    pub strategy: PolicyGroupStrategy,
+    pub members: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyGroupRuntime {
+    slot: u32,
+    strategy: PolicyGroupStrategy,
+    members: Vec<u32>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    selected: Option<u32>,
+}
+
+impl<'de> Deserialize<'de> for PolicyGroupRuntime {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyGroupRuntime = deserialize_object(deserializer)?;
+        Ok(Self {
+            slot: raw.slot,
+            strategy: raw.strategy,
+            members: raw.members,
+            selected: raw.selected,
+        })
+    }
+}
+
+/// Versioned policy routing runtime closure passed via `RuntimeOptions::policy_routing` (Plan §3.2).
+/// Closed JSON object rejecting unknown fields, duplicate keys, positional arrays, and explicit
+/// `null`s; `Debug` is redacted.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyRoutingRuntime {
+    pub version: u32,
+    pub budget_class: DeviceClass,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<PolicyServerTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<PolicyGroupRuntime>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPolicyRoutingRuntime {
+    version: u32,
+    budget_class: DeviceClass,
+    #[serde(default)]
+    servers: Vec<PolicyServerTarget>,
+    #[serde(default)]
+    groups: Vec<PolicyGroupRuntime>,
+}
+
+impl<'de> Deserialize<'de> for PolicyRoutingRuntime {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawPolicyRoutingRuntime = deserialize_object(deserializer)?;
+        Ok(Self {
+            version: raw.version,
+            budget_class: raw.budget_class,
+            servers: raw.servers,
+            groups: raw.groups,
+        })
+    }
+}
+
+impl fmt::Debug for PolicyRoutingRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PolicyRoutingRuntime(version={}, budget_class={:?}, servers={}, groups={})",
+            self.version,
+            self.budget_class,
+            self.servers.len(),
+            self.groups.len()
+        )
     }
 }
 
@@ -1000,5 +1142,24 @@ impl RouteModelV2 {
         let encoded_bytes = self.encoded_json_bytes()?;
         let actual = usize::try_from(encoded_bytes).unwrap_or(usize::MAX);
         ensure_limit("effectiveRouteModelBytes", actual, max_bytes)
+    }
+
+    /// Projects DNS, static-host, fallback, and strategy settings into a rule-free v1 [`RouteModel`]
+    /// scaffold for base DNS/inbound/helper compilation without altering v1 behavior.
+    pub(crate) fn dns_scaffold(&self) -> RouteModel {
+        let dns_servers = if self.dns_servers.is_empty() {
+            vec!["1.1.1.1".to_owned()]
+        } else {
+            self.dns_servers.clone()
+        };
+        RouteModel {
+            rules: Vec::new(),
+            dns_servers,
+            static_hosts: self.static_hosts.clone(),
+            fallback_action: self.fallback_action,
+            domain_strategy: self.domain_strategy,
+            fake_dns: self.fake_dns,
+            dns_policy: self.dns_policy.clone(),
+        }
     }
 }

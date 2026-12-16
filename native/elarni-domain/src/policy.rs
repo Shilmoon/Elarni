@@ -2244,3 +2244,164 @@ where
     }
     deserializer.deserialize_map(Visitor(std::marker::PhantomData))
 }
+
+/// Recursive JSON value deserializer rejecting duplicate object keys and non-finite numbers.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct UniqueJsonValue(pub(crate) serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = UniqueJsonValue;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("valid JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Bool(v)))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Number(v.into())))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| UniqueJsonValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::String(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::String(v)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<UniqueJsonValue>()? {
+                    out.push(item.0);
+                }
+                Ok(UniqueJsonValue(serde_json::Value::Array(out)))
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, v)) = map.next_entry::<String, UniqueJsonValue>()? {
+                    if out.insert(k, v.0).is_some() {
+                        return Err(de::Error::custom("duplicate object key"));
+                    }
+                }
+                Ok(UniqueJsonValue(serde_json::Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Validates per-target scoped endpoint DNS host mappings on a [`crate::model::PolicyServerTarget`].
+pub(crate) fn validate_policy_server_dns_hosts(
+    hosts: &BTreeMap<String, Vec<String>>,
+) -> Result<(), PolicyError> {
+    ensure_limit("dnsHosts", hosts.len(), crate::routing::MAX_DNS_HOSTS)?;
+    let mut seen_folded = BTreeSet::new();
+    for (domain, targets) in hosts {
+        let Some(exact) = crate::profile::exact_host_key(domain) else {
+            return Err(PolicyError::InvalidField("dnsHosts"));
+        };
+        if exact.is_empty()
+            || domain.len() > 253
+            || !domain.is_ascii()
+            || domain.chars().any(|c| c.is_whitespace() || c.is_control())
+            || !seen_folded.insert(exact)
+            || targets.is_empty()
+            || targets.len() > 4
+        {
+            return Err(PolicyError::InvalidField("dnsHosts"));
+        }
+        for target in targets {
+            if target.is_empty()
+                || target.len() > 253
+                || !target.is_ascii()
+                || target.chars().any(|c| c.is_whitespace() || c.is_control())
+                || target.to_ascii_lowercase().starts_with("env:")
+            {
+                return Err(PolicyError::InvalidField("dnsHosts"));
+            }
+            if target.parse::<IpAddr>().is_err() && target.contains(['/', '\\', ':', '@', '?', '#'])
+            {
+                return Err(PolicyError::InvalidField("dnsHosts"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a v2 effective route model and optional fixed-target [`crate::model::PolicyRoutingRuntime`]
+/// closure before standalone server extraction and placement (Plan §§2.2, 3.2, 4.3 PR 08).
+pub fn validate_fixed_policy_routing(
+    routes: &RouteModelV2,
+    runtime: Option<&crate::model::PolicyRoutingRuntime>,
+) -> Result<(), PolicyError> {
+    let mut slots = BTreeSet::new();
+    if let Some(rt) = runtime {
+        if rt.version != ROUTING_POLICY_VERSION {
+            return Err(PolicyError::UnsupportedVersion {
+                field: "policyRouting.version",
+                version: rt.version,
+            });
+        }
+        if !rt.groups.is_empty() {
+            return Err(PolicyError::Code(PolicyErrorCode::PolicyRuntimeUnsupported));
+        }
+        routes.validate_for_device_class(rt.budget_class, true)?;
+        ensure_limit(
+            "servers",
+            rt.servers.len(),
+            crate::policy_budget::COMMON_MAX_OUTBOUNDS,
+        )?;
+        for target in &rt.servers {
+            if !slots.insert(target.slot) {
+                return Err(PolicyError::InvalidField("servers"));
+            }
+            if !target.server.is_object() {
+                return Err(PolicyError::InvalidField("server"));
+            }
+            validate_policy_server_dns_hosts(&target.dns_hosts)?;
+        }
+    } else {
+        routes.validate()?;
+    }
+    for rule in &routes.rules {
+        match rule.target {
+            EffectiveTarget::Group { .. } => {
+                return Err(PolicyError::Code(PolicyErrorCode::PolicyRuntimeUnsupported));
+            }
+            EffectiveTarget::Server { slot } if !slots.contains(&slot) => {
+                return Err(PolicyError::ReferenceMissing("server"));
+            }
+            EffectiveTarget::Block
+            | EffectiveTarget::Direct
+            | EffectiveTarget::Proxy
+            | EffectiveTarget::Server { .. }
+            | EffectiveTarget::Unavailable { .. } => {}
+        }
+    }
+    Ok(())
+}

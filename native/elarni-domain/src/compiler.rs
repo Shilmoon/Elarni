@@ -6,8 +6,9 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::model::{
-    CompileRequest, EffectiveRuleV2, EffectiveTarget, PacketBackend, PreferredIp, RouteAction,
-    RouteDomainStrategy, RouteModelV2, RouteRule, RuntimeOptions,
+    CanonicalHy2Endpoint, CompileRequest, DeviceClass, EffectiveRuleV2, EffectiveTarget,
+    PacketBackend, PolicyRoutingRuntime, PolicyServerTarget, PreferredIp, RouteAction,
+    RouteDomainStrategy, RouteModel, RouteModelV2, RouteRule, RuntimeOptions, SecretMaterial,
 };
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -44,24 +45,129 @@ pub enum CompileError {
     InvalidConnectionIdle,
     #[error("policy server and group targets are not supported by this compiler path")]
     UnsupportedPolicyTarget,
+    #[error("unsupported policy version: {0}")]
+    UnsupportedPolicyVersion(u32),
+    #[error("a policy target server is chained through another outbound")]
+    PolicyTargetChained,
+    #[error("a policy target server does not resolve to an unambiguous standalone client outbound")]
+    PolicyTargetAmbiguous,
+    #[error("a policy rule references a missing server target")]
+    PolicyReferenceMissing,
+    #[error("policy server groups are not supported by fixed-target compilation")]
+    PolicyGroupUnsupported,
+    #[error("a policy target profile contains a group cycle")]
+    PolicyGroupCycle,
+    #[error("policy budget exceeded on {dimension}")]
+    PolicyBudgetExceeded {
+        dimension: crate::policy_budget::BudgetDimension,
+        actual: Option<u64>,
+        allowed: u64,
+    },
+    #[error("invalid policy field: {0}")]
+    InvalidPolicy(&'static str),
 }
 
-pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileError> {
-    if request.endpoint.schema_version != 1 {
+impl CompileError {
+    /// Stable Plan §3.8 machine-readable error code for policy-aware callers.
+    pub const fn policy_error_code(&self) -> crate::policy::PolicyErrorCode {
+        use crate::policy::PolicyErrorCode;
+        match self {
+            Self::PolicyTargetChained | Self::PerAppTargetChained => {
+                PolicyErrorCode::PolicyTargetChained
+            }
+            Self::PolicyTargetAmbiguous => PolicyErrorCode::PolicyTargetAmbiguous,
+            Self::PolicyReferenceMissing => PolicyErrorCode::PolicyReferenceMissing,
+            Self::PolicyGroupUnsupported | Self::UnsupportedPolicyTarget => {
+                PolicyErrorCode::PolicyRuntimeUnsupported
+            }
+            Self::PolicyGroupCycle => PolicyErrorCode::PolicyGroupCycle,
+            Self::PolicyBudgetExceeded { .. } => PolicyErrorCode::PolicyBudgetExceeded,
+            _ => PolicyErrorCode::PolicyInvalid,
+        }
+    }
+}
+
+pub(crate) fn policy_error_to_compile(err: crate::policy::PolicyError) -> CompileError {
+    use crate::policy::{PolicyError, PolicyErrorCode};
+    match err {
+        PolicyError::UnsupportedVersion { version, .. } => {
+            CompileError::UnsupportedPolicyVersion(version)
+        }
+        PolicyError::LimitExceeded { field, actual, max } => {
+            let dimension = match field {
+                "effectiveRouteModelBytes" | "routeModelBytes" => {
+                    crate::policy_budget::BudgetDimension::EffectiveRouteModelBytes
+                }
+                "servers" => crate::policy_budget::BudgetDimension::AdditionalUniquePolicyServers,
+                _ => crate::policy_budget::BudgetDimension::FinalOutbounds,
+            };
+            CompileError::PolicyBudgetExceeded {
+                dimension,
+                actual: Some(actual as u64),
+                allowed: max as u64,
+            }
+        }
+        PolicyError::ReferenceMissing(_) => CompileError::PolicyReferenceMissing,
+        PolicyError::MemberUnavailable(_) => CompileError::PolicyTargetAmbiguous,
+        PolicyError::InvalidField(field) => CompileError::InvalidPolicy(field),
+        PolicyError::Code(PolicyErrorCode::PolicyTargetChained) => {
+            CompileError::PolicyTargetChained
+        }
+        PolicyError::Code(PolicyErrorCode::PolicyTargetAmbiguous) => {
+            CompileError::PolicyTargetAmbiguous
+        }
+        PolicyError::Code(PolicyErrorCode::PolicyGroupCycle) => CompileError::PolicyGroupCycle,
+        PolicyError::Code(PolicyErrorCode::PolicyRuntimeUnsupported) => {
+            CompileError::PolicyGroupUnsupported
+        }
+        PolicyError::Code(PolicyErrorCode::PolicyBudgetExceeded) => {
+            CompileError::PolicyBudgetExceeded {
+                dimension: crate::policy_budget::BudgetDimension::EffectiveRouteModelBytes,
+                actual: None,
+                allowed: crate::policy_budget::COMMON_MAX_ROUTE_MODEL_BYTES as u64,
+            }
+        }
+        PolicyError::Code(_) => CompileError::InvalidPolicy("policy"),
+    }
+}
+
+pub(crate) fn budget_error_to_compile(err: crate::policy_budget::BudgetError) -> CompileError {
+    use crate::policy_budget::BudgetError;
+    match err {
+        BudgetError::Exceeded {
+            dimension,
+            actual,
+            allowed,
+        } => CompileError::PolicyBudgetExceeded {
+            dimension,
+            actual: Some(actual),
+            allowed,
+        },
+        BudgetError::Overflow { dimension, allowed } => CompileError::PolicyBudgetExceeded {
+            dimension,
+            actual: None,
+            allowed,
+        },
+        BudgetError::Policy(policy) => policy_error_to_compile(policy),
+    }
+}
+
+fn build_hy2_proxy_outbound(
+    endpoint: &CanonicalHy2Endpoint,
+    authentication: &SecretMaterial,
+    obfuscation_password: Option<&SecretMaterial>,
+) -> Result<Value, CompileError> {
+    if endpoint.schema_version != 1 {
         return Err(CompileError::SchemaVersion);
     }
-    if request.socks_port == 0 {
-        return Err(CompileError::InvalidSocksPort);
-    }
-    request
-        .endpoint
+    endpoint
         .secret_ref
         .validate()
         .map_err(|_| CompileError::SecretReference)?;
-    if request.authentication.secret_ref != request.endpoint.secret_ref {
+    if authentication.secret_ref != endpoint.secret_ref {
         return Err(CompileError::SecretReference);
     }
-    if request.authentication.value.is_empty() {
+    if authentication.value.is_empty() {
         return Err(CompileError::EmptySecret);
     }
 
@@ -73,7 +179,7 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
         },
         "hysteriaSettings": {
             "version": 2,
-            "auth": request.authentication.value
+            "auth": authentication.value
         }
     });
     let stream = stream_settings.as_object_mut().expect("JSON object");
@@ -81,40 +187,36 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
         .get_mut("tlsSettings")
         .and_then(Value::as_object_mut)
         .expect("TLS object");
-    if let Some(server_name) = &request.endpoint.server_name {
+    if let Some(server_name) = &endpoint.server_name {
         tls.insert("serverName".to_owned(), json!(server_name));
     }
-    if !request.endpoint.alpn.is_empty() {
-        tls.insert("alpn".to_owned(), json!(request.endpoint.alpn));
+    if !endpoint.alpn.is_empty() {
+        tls.insert("alpn".to_owned(), json!(endpoint.alpn));
     }
-    if let Some(fingerprint) = &request.endpoint.fingerprint {
+    if let Some(fingerprint) = &endpoint.fingerprint {
         tls.insert("fingerprint".to_owned(), json!(fingerprint));
     }
 
-    if request.endpoint.port_hop.is_some()
-        || request.endpoint.bandwidth.upload.is_some()
-        || request.endpoint.bandwidth.download.is_some()
-        || request.endpoint.obfuscation.is_some()
+    if endpoint.port_hop.is_some()
+        || endpoint.bandwidth.upload.is_some()
+        || endpoint.bandwidth.download.is_some()
+        || endpoint.obfuscation.is_some()
     {
         let mut final_mask = serde_json::Map::new();
-        if request.endpoint.bandwidth.upload.is_some()
-            || request.endpoint.bandwidth.download.is_some()
-        {
+        if endpoint.bandwidth.upload.is_some() || endpoint.bandwidth.download.is_some() {
             let mut quic = serde_json::Map::new();
             quic.insert("congestion".to_owned(), json!("brutal"));
-            if let Some(upload) = &request.endpoint.bandwidth.upload {
+            if let Some(upload) = &endpoint.bandwidth.upload {
                 quic.insert("brutalUp".to_owned(), json!(upload));
             }
-            if let Some(download) = &request.endpoint.bandwidth.download {
+            if let Some(download) = &endpoint.bandwidth.download {
                 quic.insert("brutalDown".to_owned(), json!(download));
             }
             final_mask.insert("quicParams".to_owned(), Value::Object(quic));
         }
         let mut udp_masks = Vec::new();
-        if let Some(obfuscation) = &request.endpoint.obfuscation {
-            let secret = request
-                .obfuscation_password
-                .as_ref()
+        if let Some(obfuscation) = &endpoint.obfuscation {
+            let secret = obfuscation_password
                 .filter(|secret| secret.secret_ref == obfuscation.password_ref)
                 .filter(|secret| !secret.value.is_empty())
                 .ok_or(CompileError::ObfuscationSecret)?;
@@ -123,7 +225,7 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
                 "settings": {"password": secret.value}
             }));
         }
-        if let Some(hop) = &request.endpoint.port_hop {
+        if let Some(hop) = &endpoint.port_hop {
             // Hysteria hops from a new local socket too. The mask dials, and Xray
             // applies masks last to first with only the first allowed to dial.
             let mut settings = serde_json::Map::new();
@@ -140,19 +242,34 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
         stream.insert("finalmask".to_owned(), Value::Object(final_mask));
     }
 
-    let proxy_outbound = json!({
+    Ok(json!({
         "tag": "elarni-proxy",
         "protocol": "hysteria",
         "settings": {
             "version": 2,
-            "address": request.endpoint.host,
-            "port": request.endpoint.port
+            "address": endpoint.host,
+            "port": endpoint.port
         },
         "streamSettings": stream_settings
-    });
+    }))
+}
+
+pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileError> {
+    if request.endpoint.schema_version != 1 {
+        return Err(CompileError::SchemaVersion);
+    }
+    if request.socks_port == 0 {
+        return Err(CompileError::InvalidSocksPort);
+    }
+    let proxy_outbound = build_hy2_proxy_outbound(
+        &request.endpoint,
+        &request.authentication,
+        request.obfuscation_password.as_ref(),
+    )?;
     compile_server_config(
         proxy_outbound,
         &request.routes,
+        None,
         request.socks_port,
         request.packet_backend,
         request.tun_mtu,
@@ -160,20 +277,54 @@ pub fn compile_xray_config(request: &CompileRequest) -> Result<Vec<u8>, CompileE
     )
 }
 
+/// Compiles a Hysteria2 endpoint with a v2 effective route model and optional fixed-server
+/// [`PolicyRoutingRuntime`] (Plan §§2.2, 3.2, 3.5, 4.3 PR 08).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_xray_config_v2(
+    endpoint: &CanonicalHy2Endpoint,
+    authentication: &SecretMaterial,
+    obfuscation_password: Option<&SecretMaterial>,
+    routes_v2: &RouteModelV2,
+    socks_port: u16,
+    packet_backend: PacketBackend,
+    tun_mtu: u16,
+    runtime: &RuntimeOptions,
+) -> Result<Vec<u8>, CompileError> {
+    if endpoint.schema_version != 1 {
+        return Err(CompileError::SchemaVersion);
+    }
+    if socks_port == 0 {
+        return Err(CompileError::InvalidSocksPort);
+    }
+    let proxy_outbound = build_hy2_proxy_outbound(endpoint, authentication, obfuscation_password)?;
+    let scaffold = routes_v2.dns_scaffold();
+    compile_server_config(
+        proxy_outbound,
+        &scaffold,
+        Some(routes_v2),
+        socks_port,
+        packet_backend,
+        tun_mtu,
+        runtime,
+    )
+}
+
 /// One server's config. Fragmentation is best effort, as in `compile_profile`: a server that
 /// cannot carry fragments connects without them; invalid fragment settings still fail.
 fn compile_server_config(
     proxy_outbound: Value,
-    routes: &crate::model::RouteModel,
+    routes: &RouteModel,
+    routes_v2: Option<&RouteModelV2>,
     socks_port: u16,
     packet_backend: PacketBackend,
     tun_mtu: u16,
     runtime: &RuntimeOptions,
 ) -> Result<Vec<u8>, CompileError> {
     let compile = |runtime: &RuntimeOptions| {
-        compile_owned_config(
+        compile_owned_config_internal(
             proxy_outbound.clone(),
             routes,
+            routes_v2,
             socks_port,
             packet_backend,
             tun_mtu,
@@ -192,7 +343,7 @@ fn compile_server_config(
 
 pub fn compile_xray_outbound_config_with_options(
     mut outbound: Value,
-    routes: &crate::model::RouteModel,
+    routes: &RouteModel,
     socks_port: u16,
     packet_backend: PacketBackend,
     tun_mtu: u16,
@@ -206,6 +357,35 @@ pub fn compile_xray_outbound_config_with_options(
     let config = compile_server_config(
         outbound,
         routes,
+        None,
+        socks_port,
+        packet_backend,
+        tun_mtu,
+        runtime,
+    )?;
+    Ok((config, endpoint_host))
+}
+
+/// Compiles a standalone client outbound with a v2 effective route model and optional fixed-server
+/// [`PolicyRoutingRuntime`] (Plan §§2.2, 3.2, 3.5, 4.3 PR 08).
+pub fn compile_xray_outbound_config_v2(
+    mut outbound: Value,
+    routes_v2: &RouteModelV2,
+    socks_port: u16,
+    packet_backend: PacketBackend,
+    tun_mtu: u16,
+    runtime: &RuntimeOptions,
+) -> Result<(Vec<u8>, String), CompileError> {
+    if socks_port == 0 {
+        return Err(CompileError::InvalidSocksPort);
+    }
+    let endpoint_host = normalize_client_outbound(&mut outbound)?;
+    outbound["tag"] = json!("elarni-proxy");
+    let scaffold = routes_v2.dns_scaffold();
+    let config = compile_server_config(
+        outbound,
+        &scaffold,
+        Some(routes_v2),
         socks_port,
         packet_backend,
         tun_mtu,
@@ -893,13 +1073,39 @@ pub(crate) fn custom_dns_routes(
 }
 
 pub(crate) fn compile_owned_config(
-    mut proxy_outbound: Value,
-    routes: &crate::model::RouteModel,
+    proxy_outbound: Value,
+    routes: &RouteModel,
     socks_port: u16,
     packet_backend: PacketBackend,
     tun_mtu: u16,
     runtime: &RuntimeOptions,
 ) -> Result<Vec<u8>, CompileError> {
+    compile_owned_config_internal(
+        proxy_outbound,
+        routes,
+        None,
+        socks_port,
+        packet_backend,
+        tun_mtu,
+        runtime,
+    )
+}
+
+fn compile_owned_config_internal(
+    mut proxy_outbound: Value,
+    routes: &RouteModel,
+    routes_v2: Option<&RouteModelV2>,
+    socks_port: u16,
+    packet_backend: PacketBackend,
+    tun_mtu: u16,
+    runtime: &RuntimeOptions,
+) -> Result<Vec<u8>, CompileError> {
+    if let Some(v2) = routes_v2 {
+        crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
+            .map_err(policy_error_to_compile)?;
+    } else if runtime.policy_routing.is_some() {
+        return Err(CompileError::InvalidPolicy("routesV2"));
+    }
     let mut default_dns_routes;
     let routes = if let Some(custom) = custom_dns_routes(runtime)? {
         // Custom DNS takes the resolvers alone: the rules, the fallback and the hosts stay the
@@ -929,7 +1135,11 @@ pub(crate) fn compile_owned_config(
         return Err(CompileError::InvalidTunMtu);
     }
     crate::routing::validate_effective_targets(routes).map_err(|_| CompileError::InvalidRoute)?;
-    let mut routing_rules = compile_routes(&routes.rules, routes.fallback_action)?;
+    let mut routing_rules = if routes_v2.is_some() {
+        Vec::new()
+    } else {
+        compile_routes(&routes.rules, routes.fallback_action)?
+    };
     let mut dns_servers = routes
         .dns_servers
         .iter()
@@ -1346,14 +1556,93 @@ pub(crate) fn compile_owned_config(
         "statsInboundDownlink": true
     });
     close_with_app(&mut config);
-    apply_per_app_routing(&mut config, runtime, "elarni-")?;
-    if config["outbounds"]
-        .as_array()
-        .is_none_or(|items| items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS)
-    {
-        return Err(CompileError::InvalidOutbound);
+    if let Some(v2) = routes_v2 {
+        let mut registry =
+            crate::outbound_registry::OutboundRegistry::from_compiled_config_with_options(
+                &config,
+                "elarni-",
+                runtime.preferred_ip,
+                &[],
+            )
+            .map_err(|_| CompileError::InvalidOutbound)?;
+        let tunnel_hosts = config["dns"]["hosts"].clone();
+        let mut restart_reasons = Vec::new();
+        let layer = compile_policy_fixed_layer(
+            v2,
+            runtime.policy_routing.as_ref(),
+            runtime,
+            &tunnel_hosts,
+            &mut registry,
+            &[],
+            &mut restart_reasons,
+            PolicyRouteTargets {
+                proxy_tag: "elarni-proxy",
+                direct_tag: "elarni-direct",
+                block_tag: "elarni-block",
+                fallback_when_none: "elarni-block",
+            },
+        )?;
+        let base_idx = config["outbounds"]
+            .as_array()
+            .ok_or(CompileError::InvalidOutbound)?
+            .len();
+        let placed_tags: Vec<String> = layer
+            .extra_outbounds
+            .iter()
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        if let Some(outbounds) = config["outbounds"].as_array_mut() {
+            for (_, outbound) in layer.extra_outbounds {
+                outbounds.push(outbound);
+            }
+        }
+        if !layer.policy_hosts.is_empty() {
+            config[crate::profile::POLICY_HOSTS_KEY] = Value::Object(layer.policy_hosts);
+        }
+        if !layer.policy_strategies.is_empty() {
+            config[crate::profile::POLICY_STRATEGIES_KEY] = Value::Object(layer.policy_strategies);
+        }
+        if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+            rules.extend(layer.routes.xray_rules());
+        }
+        // Populate final physical endpoint paths for placed PolicyFixed outbounds before budget check.
+        let eps = crate::profile::profile_endpoints(&config)?;
+        for (offset, tag) in placed_tags.iter().enumerate() {
+            let idx = base_idx + offset;
+            let placed =
+                crate::outbound_registry::placed_endpoints_for_outbound(&eps, idx, Some(idx));
+            registry
+                .set_endpoints(tag, placed)
+                .map_err(|_| CompileError::InvalidOutbound)?;
+        }
+        apply_per_app_routing_with_registry(
+            &mut config,
+            runtime,
+            "elarni-",
+            cfg!(windows),
+            Some(&mut registry),
+            &[],
+            Some(&mut restart_reasons),
+        )?;
+        block_tun_own_subnets(&mut config, "elarni-block", packet_backend);
+        if let Some(pr) = &runtime.policy_routing {
+            enforce_policy_compile_budget(&registry, &config, pr.budget_class)?;
+        } else if config["outbounds"]
+            .as_array()
+            .is_none_or(|items| items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS)
+        {
+            return Err(CompileError::InvalidOutbound);
+        }
+    } else {
+        apply_per_app_routing(&mut config, runtime, "elarni-")?;
+        if config["outbounds"]
+            .as_array()
+            .is_none_or(|items| items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS)
+        {
+            return Err(CompileError::InvalidOutbound);
+        }
+        block_tun_own_subnets(&mut config, "elarni-block", packet_backend);
     }
-    block_tun_own_subnets(&mut config, "elarni-block", packet_backend);
     serde_json::to_vec(&config).map_err(|_| CompileError::InvalidRoute)
 }
 
@@ -2517,4 +2806,633 @@ pub fn compile_routes_v2(routes: &RouteModelV2) -> Result<CompiledRoutesV2, Comp
         arms,
         fallback: fallback_rule(fallback),
     })
+}
+
+/// Built-in target tags supplied to [`compile_policy_fixed_layer`].
+#[derive(Clone, Copy)]
+pub(crate) struct PolicyRouteTargets<'a> {
+    pub(crate) proxy_tag: &'a str,
+    pub(crate) direct_tag: &'a str,
+    pub(crate) block_tag: &'a str,
+    pub(crate) fallback_when_none: &'a str,
+}
+
+/// Compiled fixed-server policy layer ready to merge into either a standalone outbound config or a
+/// provider profile tunnel (Plan §§2.2, 4.3 PR 08).
+pub(crate) struct CompiledPolicyFixedLayer {
+    pub(crate) routes: CompiledRoutesV2,
+    pub(crate) extra_outbounds: Vec<(String, Value)>,
+    pub(crate) policy_hosts: serde_json::Map<String, Value>,
+    pub(crate) policy_strategies: serde_json::Map<String, Value>,
+}
+
+struct ExtractedFixedServer {
+    outbound: Value,
+    effective: crate::outbound_registry::EffectiveOutboundConfig,
+    endpoints: Vec<crate::outbound_registry::PlacedEndpointPath>,
+    scoped_hosts: BTreeMap<String, Vec<String>>,
+    strategy_override: Option<&'static str>,
+    is_http: bool,
+}
+
+fn is_non_client_xray_protocol(protocol: &str) -> bool {
+    matches!(protocol, "freedom" | "blackhole" | "dns" | "loopback")
+}
+
+fn has_malformed_sockopt(outbound: &Value) -> bool {
+    let bad_obj = |val: Option<&Value>| val.is_some_and(|v| !v.is_null() && !v.is_object());
+    if bad_obj(outbound.pointer("/streamSettings/sockopt"))
+        || bad_obj(outbound.pointer("/streamSettings/tlsSettings/echSockopt"))
+    {
+        return true;
+    }
+    if let Some((download, _)) =
+        crate::profile::download_settings(&outbound["streamSettings"], "/streamSettings")
+        && (bad_obj(download.pointer("/sockopt"))
+            || bad_obj(download.pointer("/tlsSettings/echSockopt")))
+    {
+        return true;
+    }
+    false
+}
+
+fn inspect_fixed_target_groups(profile: &Value) -> Result<(), CompileError> {
+    let Some(groups_val) = profile.get("elarniGroups") else {
+        return Ok(());
+    };
+    let groups = groups_val.as_array().ok_or(CompileError::InvalidOutbound)?;
+    if groups.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS {
+        return Err(CompileError::InvalidOutbound);
+    }
+    let outbounds = profile["outbounds"]
+        .as_array()
+        .ok_or(CompileError::InvalidOutbound)?;
+    let outbound_tags: BTreeSet<&str> =
+        outbounds.iter().filter_map(|o| o["tag"].as_str()).collect();
+    let mut group_names = BTreeSet::new();
+    let mut group_options: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut has_ambiguous_group = false;
+    for item in groups {
+        let obj = item.as_object().ok_or(CompileError::InvalidOutbound)?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(CompileError::InvalidOutbound)?;
+        if !outbound_tags.contains(name) || !group_names.insert(name) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or(CompileError::InvalidOutbound)?;
+        let options_arr = obj
+            .get("options")
+            .and_then(Value::as_array)
+            .filter(|arr| {
+                !arr.is_empty() && arr.len() <= crate::policy_budget::COMMON_MAX_OUTBOUNDS
+            })
+            .ok_or(CompileError::InvalidOutbound)?;
+        let mut opts = Vec::with_capacity(options_arr.len());
+        for opt in options_arr {
+            opts.push(opt.as_str().ok_or(CompileError::InvalidOutbound)?);
+        }
+        if kind != "select" {
+            has_ambiguous_group = true;
+        } else {
+            let selected = obj
+                .get("selected")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if !selected.is_some_and(|sel| opts.contains(&sel)) {
+                has_ambiguous_group = true;
+            }
+        }
+        group_options.insert(name, opts);
+    }
+    let edges: BTreeMap<&str, Vec<&str>> = group_options
+        .iter()
+        .map(|(&name, opts)| {
+            let next: Vec<&str> = opts
+                .iter()
+                .copied()
+                .filter(|opt| group_names.contains(opt))
+                .collect();
+            (name, next)
+        })
+        .collect();
+    crate::policy::validate_acyclic_group_graph(&edges).map_err(policy_error_to_compile)?;
+    if has_ambiguous_group {
+        return Err(CompileError::PolicyTargetAmbiguous);
+    }
+    Ok(())
+}
+
+fn apply_target_preferred_ip(
+    outbound: &mut Value,
+    preferred_ip: Option<PreferredIp>,
+) -> Result<Option<&'static str>, CompileError> {
+    let strategy = match preferred_ip {
+        Some(PreferredIp::Ipv4) => "ForceIPv4",
+        Some(PreferredIp::Ipv6) => "ForceIPv6",
+        Some(PreferredIp::Automatic) | None => return Ok(None),
+    };
+    let protocol = outbound["protocol"]
+        .as_str()
+        .ok_or(CompileError::InvalidOutbound)?;
+    if matches!(protocol, "wireguard" | "amneziawg") {
+        let settings = outbound
+            .get_mut("settings")
+            .and_then(Value::as_object_mut)
+            .ok_or(CompileError::InvalidOutbound)?;
+        settings.insert("domainStrategy".to_owned(), json!(strategy));
+        return Ok(None);
+    }
+    // ShadowQUIC forbids streamSettings in Xray; record its strategy in elarniPolicyStrategies.
+    if protocol == "shadowquic" {
+        return Ok(Some(strategy));
+    }
+    let set_sockopt_strategy =
+        |stream: &mut serde_json::Map<String, Value>| -> Result<(), CompileError> {
+            let sockopt = stream.entry("sockopt").or_insert_with(|| json!({}));
+            if sockopt.is_null() {
+                *sockopt = json!({});
+            }
+            let sockopt = sockopt
+                .as_object_mut()
+                .ok_or(CompileError::InvalidOutbound)?;
+            sockopt.insert("domainStrategy".to_owned(), json!(strategy));
+            Ok(())
+        };
+    let root = outbound
+        .as_object_mut()
+        .ok_or(CompileError::InvalidOutbound)?;
+    let stream_val = root.entry("streamSettings").or_insert_with(|| json!({}));
+    if stream_val.is_null() {
+        *stream_val = json!({});
+    }
+    let stream_obj = stream_val
+        .as_object_mut()
+        .ok_or(CompileError::InvalidOutbound)?;
+    set_sockopt_strategy(stream_obj)?;
+    let penetrate =
+        outbound.pointer("/streamSettings/sockopt/penetrate") == Some(&Value::Bool(true));
+    if !penetrate
+        && let Some((_, dl_path)) =
+            crate::profile::download_settings(&outbound["streamSettings"], "/streamSettings")
+        && let Some(dl_obj) = outbound
+            .pointer_mut(&dl_path)
+            .and_then(Value::as_object_mut)
+    {
+        set_sockopt_strategy(dl_obj)?;
+    }
+    Ok(None)
+}
+
+fn extract_fixed_server_target(
+    target: &PolicyServerTarget,
+    tunnel_dns_hosts: &Value,
+    runtime: &RuntimeOptions,
+) -> Result<ExtractedFixedServer, CompileError> {
+    if !target.server.is_object() {
+        return Err(CompileError::InvalidOutbound);
+    }
+    reject_ambiguous_keys(&target.server)?;
+    crate::policy::validate_policy_server_dns_hosts(&target.dns_hosts)
+        .map_err(policy_error_to_compile)?;
+
+    let is_profile = target.server.get("outbounds").is_some();
+    let (first_raw, profile_dns_hosts) = if is_profile {
+        let mut profile = target.server.clone();
+        crate::profile::validate_provider_policy_profile(&profile)?;
+        if profile["outbounds"].as_array().is_none_or(|items| {
+            items.is_empty() || items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS
+        }) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        inspect_fixed_target_groups(&profile)?;
+        crate::profile::apply_group_selections(&mut profile)?;
+        if profile
+            .pointer("/routing/rules")
+            .is_some_and(|v| !v.is_null() && !v.is_array())
+        {
+            return Err(CompileError::InvalidOutbound);
+        }
+        let first = profile["outbounds"][0].clone();
+        let first_obj = first.as_object().ok_or(CompileError::InvalidOutbound)?;
+        let protocol = first_obj
+            .get("protocol")
+            .and_then(Value::as_str)
+            .ok_or(CompileError::InvalidOutbound)?;
+        if is_non_client_xray_protocol(protocol) {
+            return Err(CompileError::PolicyTargetAmbiguous);
+        }
+        if !is_client_protocol(protocol) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        // Check chained dependencies on the first outbound before ambiguity so chained profiles
+        // report PolicyTargetChained instead of PolicyTargetAmbiguous.
+        check_fixed_outbound_unchained(&first)?;
+        let outbounds = profile["outbounds"]
+            .as_array()
+            .ok_or(CompileError::InvalidOutbound)?;
+        if crate::profile::chooses_among_servers(&profile, outbounds) {
+            return Err(CompileError::PolicyTargetAmbiguous);
+        }
+        let dns_hosts = match profile.pointer("/dns/hosts") {
+            None | Some(Value::Null) => serde_json::Map::new(),
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => return Err(CompileError::InvalidDns),
+        };
+        (first, dns_hosts)
+    } else {
+        let first = target.server.clone();
+        let first_obj = first.as_object().ok_or(CompileError::InvalidOutbound)?;
+        let protocol = first_obj
+            .get("protocol")
+            .and_then(Value::as_str)
+            .ok_or(CompileError::InvalidOutbound)?;
+        if is_non_client_xray_protocol(protocol) {
+            return Err(CompileError::PolicyTargetAmbiguous);
+        }
+        if !is_client_protocol(protocol) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        crate::profile::validate_provider_policy(&first)?;
+        check_fixed_outbound_unchained(&first)?;
+        (first, serde_json::Map::new())
+    };
+
+    let mut wrapper = json!({"outbounds": [first_raw]});
+    crate::profile::migrate_removed_keys(&mut wrapper)?;
+    let mut outbound = wrapper["outbounds"][0].take();
+    if has_malformed_sockopt(&outbound) || crate::profile::has_invalid_dialer_proxy(&outbound) {
+        return Err(CompileError::InvalidOutbound);
+    }
+    if !crate::profile::outbound_dependencies(&outbound).is_empty() {
+        return Err(CompileError::PolicyTargetChained);
+    }
+    strip_vless_reverse(&mut outbound);
+    if let Some(obj) = outbound.as_object_mut() {
+        obj.remove("tag");
+        obj.remove("sendThrough");
+    }
+    normalize_client_outbound(&mut outbound)?;
+    // Validate every endpoint (including XHTTP downloadSettings and WireGuard peers).
+    let _ = crate::profile::profile_endpoints(&json!({"outbounds": [&outbound]}))?;
+    apply_tls_fingerprint(&mut outbound, runtime);
+    let strategy_override = apply_target_preferred_ip(&mut outbound, target.preferred_ip)?;
+
+    // Build target-scoped DNS hosts: explicit PolicyServerTarget.dns_hosts wins over the target
+    // profile's dns.hosts; unrelated host entries never enter scoped_hosts or tunnel dns.hosts.
+    let mut target_own_hosts = profile_dns_hosts;
+    for (domain, addrs) in &target.dns_hosts {
+        let needle = crate::profile::host_key(domain);
+        target_own_hosts.retain(|existing, _| crate::profile::host_key(existing) != needle);
+        target_own_hosts.insert(domain.clone(), json!(addrs));
+    }
+    let own_eps = crate::profile::profile_endpoints(&json!({
+        "outbounds": [&outbound],
+        "dns": {"hosts": Value::Object(target_own_hosts.clone())},
+    }))?;
+    let scoped_hosts: BTreeMap<String, Vec<String>> =
+        crate::profile::own_hosts(&own_eps, 0).into_iter().collect();
+
+    // Effective DNS view for full-config deduplication: tunnel hosts overlaid by target's exact
+    // host mappings (target wins on conflict; unrelated exact hosts are ignored by view_for).
+    let mut effective_dns_hosts = tunnel_dns_hosts.as_object().cloned().unwrap_or_default();
+    for (name, val) in &target_own_hosts {
+        if crate::profile::exact_host_key(name).is_some() {
+            let needle = crate::profile::host_key(name);
+            effective_dns_hosts.retain(|existing, _| crate::profile::host_key(existing) != needle);
+            effective_dns_hosts.insert(name.clone(), val.clone());
+        }
+    }
+    let effective_dns_val = Value::Object(effective_dns_hosts);
+    let effective_eps = crate::profile::profile_endpoints(&json!({
+        "outbounds": [&outbound],
+        "dns": {"hosts": &effective_dns_val},
+    }))?;
+    let dns_view = crate::profile::outbound_dns_view(&effective_eps, 0, &effective_dns_val);
+    let placed_eps =
+        crate::outbound_registry::placed_endpoints_for_outbound(&effective_eps, 0, None);
+    let effective_ip = target.preferred_ip.unwrap_or(PreferredIp::Automatic);
+    let effective = crate::outbound_registry::EffectiveOutboundConfig::new(
+        outbound.clone(),
+        effective_ip,
+        dns_view,
+        scoped_hosts.clone(),
+    )
+    .map_err(|_| CompileError::InvalidOutbound)?;
+    let is_http = outbound["protocol"].as_str() == Some("http");
+    Ok(ExtractedFixedServer {
+        outbound,
+        effective,
+        endpoints: placed_eps,
+        scoped_hosts,
+        strategy_override,
+        is_http,
+    })
+}
+
+fn check_fixed_outbound_unchained(raw: &Value) -> Result<(), CompileError> {
+    if has_malformed_sockopt(raw) || crate::profile::has_invalid_dialer_proxy(raw) {
+        return Err(CompileError::InvalidOutbound);
+    }
+    if !crate::profile::outbound_dependencies(raw).is_empty() {
+        return Err(CompileError::PolicyTargetChained);
+    }
+    if let Some(proxy) = raw.get("proxySettings").filter(|v| !v.is_null()) {
+        let proxy_obj = proxy.as_object().ok_or(CompileError::InvalidOutbound)?;
+        let tag = proxy_obj.get("tag");
+        if tag.is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err(CompileError::InvalidOutbound);
+        }
+        let has_tag = tag.and_then(Value::as_str).is_some_and(|t| !t.is_empty());
+        let plain_wg = matches!(raw["protocol"].as_str(), Some("wireguard" | "amneziawg"))
+            && proxy_obj.get("transportLayer") != Some(&Value::Bool(true));
+        if has_tag && !plain_wg {
+            return Err(CompileError::PolicyTargetChained);
+        }
+    }
+    Ok(())
+}
+
+fn expand_policy_rule_arms(
+    rule: &EffectiveRuleV2,
+    outbound_tag: &str,
+    rule_tag_prefix: Option<&str>,
+    http_udp_block_tag: Option<&str>,
+) -> Result<Vec<CompiledRouteArmV2>, CompileError> {
+    let base = expand_effective_rule_v2(rule, outbound_tag)?;
+    let logical_index = rule.origin.index();
+    let mut out = Vec::with_capacity(if http_udp_block_tag.is_some() {
+        base.len() * 2
+    } else {
+        base.len()
+    });
+    for mut arm in base {
+        let arm_suffix = match arm.arm {
+            CompiledRouteArmKind::Domain => "domain",
+            CompiledRouteArmKind::Ip => "ip",
+        };
+        if let Some(block_tag) = http_udp_block_tag {
+            let mut tcp_rule = arm.rule.clone();
+            tcp_rule["network"] = json!("tcp");
+            if let Some(prefix) = rule_tag_prefix {
+                tcp_rule["ruleTag"] = json!(format!("{prefix}{logical_index}-{arm_suffix}-tcp"));
+            }
+            out.push(CompiledRouteArmV2 {
+                logical_rule_id: arm.logical_rule_id.clone(),
+                logical_index: arm.logical_index,
+                arm: arm.arm,
+                rule: tcp_rule,
+            });
+            let mut udp_rule = arm.rule;
+            udp_rule["network"] = json!("udp");
+            udp_rule["outboundTag"] = json!(block_tag);
+            if let Some(prefix) = rule_tag_prefix {
+                udp_rule["ruleTag"] =
+                    json!(format!("{prefix}{logical_index}-{arm_suffix}-udp-drop"));
+            }
+            out.push(CompiledRouteArmV2 {
+                logical_rule_id: arm.logical_rule_id,
+                logical_index: arm.logical_index,
+                arm: arm.arm,
+                rule: udp_rule,
+            });
+        } else {
+            if let Some(prefix) = rule_tag_prefix {
+                arm.rule["ruleTag"] = json!(format!("{prefix}{logical_index}-{arm_suffix}"));
+            }
+            out.push(arm);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_policy_fixed_layer(
+    routes_v2: &RouteModelV2,
+    policy_routing: Option<&PolicyRoutingRuntime>,
+    runtime: &RuntimeOptions,
+    tunnel_dns_hosts: &Value,
+    registry: &mut crate::outbound_registry::OutboundRegistry,
+    retained: &[crate::outbound_registry::RetainedOutbound],
+    restart_reasons: &mut Vec<crate::outbound_registry::RestartReason>,
+    targets: PolicyRouteTargets<'_>,
+) -> Result<CompiledPolicyFixedLayer, CompileError> {
+    use crate::outbound_registry::{
+        LogicalOwner, OutboundRegistryError, OwnershipDomain, POLICY_FIXED_RULE_PREFIX,
+        POLICY_RULE_PREFIX, PlacementRequest,
+    };
+
+    crate::policy::validate_fixed_policy_routing(routes_v2, policy_routing)
+        .map_err(policy_error_to_compile)?;
+
+    let mut extracted_by_slot: BTreeMap<u32, ExtractedFixedServer> = BTreeMap::new();
+    if let Some(pr) = policy_routing {
+        for server_target in &pr.servers {
+            let extracted = extract_fixed_server_target(server_target, tunnel_dns_hosts, runtime)?;
+            extracted_by_slot.insert(server_target.slot, extracted);
+        }
+    }
+
+    // Collect placement requests for every rule targeting a fixed server, preserving rule order
+    // and attaching every LogicalOwner::PolicyFixed for diagnostics and reverse lookup.
+    let mut placement_rule_indices: Vec<(usize, u32)> = Vec::new();
+    let mut placement_requests: Vec<PlacementRequest> = Vec::new();
+    let mut needs_policy_block = false;
+    for (rule_idx, rule) in routes_v2.rules.iter().enumerate() {
+        match rule.target {
+            EffectiveTarget::Server { slot } => {
+                let extracted = extracted_by_slot
+                    .get(&slot)
+                    .ok_or(CompileError::PolicyReferenceMissing)?;
+                if extracted.is_http {
+                    needs_policy_block = true;
+                }
+                placement_rule_indices.push((rule_idx, slot));
+                placement_requests.push(PlacementRequest::new(
+                    OwnershipDomain::PolicyFixed,
+                    extracted.effective.clone(),
+                    LogicalOwner::PolicyFixed {
+                        rule_id: rule.id.clone(),
+                        server_slot: slot,
+                    },
+                    extracted.endpoints.clone(),
+                ));
+            }
+            EffectiveTarget::Unavailable { .. } => {
+                needs_policy_block = true;
+            }
+            EffectiveTarget::Group { .. } => return Err(CompileError::PolicyGroupUnsupported),
+            EffectiveTarget::Block | EffectiveTarget::Direct | EffectiveTarget::Proxy => {}
+        }
+    }
+
+    let mut tag_by_rule: BTreeMap<usize, String> = BTreeMap::new();
+    let mut materialized: BTreeMap<String, Value> = BTreeMap::new();
+    let mut policy_hosts = serde_json::Map::new();
+    let mut policy_strategies = serde_json::Map::new();
+
+    if !placement_requests.is_empty() {
+        let assigned = registry
+            .reconcile_retained_step(&placement_requests, retained, restart_reasons)
+            .map_err(|err| match err {
+                OutboundRegistryError::BudgetExceeded(budget) => budget_error_to_compile(budget),
+                OutboundRegistryError::InvalidOutbound => CompileError::InvalidOutbound,
+                _ => CompileError::InvalidRoute,
+            })?;
+        for ((rule_idx, slot), tag) in placement_rule_indices.into_iter().zip(assigned) {
+            let extracted = &extracted_by_slot[&slot];
+            materialized.entry(tag.clone()).or_insert_with(|| {
+                let mut outbound = extracted.outbound.clone();
+                outbound["tag"] = json!(tag);
+                outbound
+            });
+            if !extracted.scoped_hosts.is_empty() {
+                let host_map: serde_json::Map<String, Value> = extracted
+                    .scoped_hosts
+                    .iter()
+                    .map(|(k, v)| (k.clone(), json!(v)))
+                    .collect();
+                policy_hosts
+                    .entry(tag.clone())
+                    .or_insert_with(|| Value::Object(host_map));
+            }
+            if let Some(strategy) = extracted.strategy_override {
+                policy_strategies
+                    .entry(tag.clone())
+                    .or_insert_with(|| json!(strategy));
+            }
+            tag_by_rule.insert(rule_idx, tag);
+        }
+    }
+
+    let policy_block_tag = if needs_policy_block {
+        let had_block = registry.entries().any(|entry| {
+            entry.domain == OwnershipDomain::Helper
+                && entry.owners.contains(&LogicalOwner::Helper {
+                    kind: crate::outbound_registry::HelperOwnerKind::PolicyBlock,
+                })
+        });
+        let tag = registry.allocate_policy_block().map_err(|err| match err {
+            OutboundRegistryError::BudgetExceeded(budget) => budget_error_to_compile(budget),
+            _ => CompileError::InvalidOutbound,
+        })?;
+        if !had_block {
+            materialized.entry(tag.clone()).or_insert_with(|| {
+                json!({
+                    "tag": tag,
+                    "protocol": "blackhole",
+                    "settings": {"response": {"type": "none"}}
+                })
+            });
+        }
+        Some(tag)
+    } else {
+        None
+    };
+
+    let unavailable_prefix = format!("{POLICY_RULE_PREFIX}unavailable-rule-");
+    let mut arms = Vec::with_capacity(routes_v2.rules.len());
+    for (rule_idx, rule) in routes_v2.rules.iter().enumerate() {
+        match rule.target {
+            EffectiveTarget::Proxy => {
+                arms.extend(expand_policy_rule_arms(
+                    rule,
+                    targets.proxy_tag,
+                    None,
+                    None,
+                )?);
+            }
+            EffectiveTarget::Direct => {
+                arms.extend(expand_policy_rule_arms(
+                    rule,
+                    targets.direct_tag,
+                    None,
+                    None,
+                )?);
+            }
+            EffectiveTarget::Block => {
+                arms.extend(expand_policy_rule_arms(
+                    rule,
+                    targets.block_tag,
+                    None,
+                    None,
+                )?);
+            }
+            EffectiveTarget::Unavailable { .. } => {
+                let block_tag = policy_block_tag
+                    .as_deref()
+                    .ok_or(CompileError::InvalidOutbound)?;
+                arms.extend(expand_policy_rule_arms(
+                    rule,
+                    block_tag,
+                    Some(&unavailable_prefix),
+                    None,
+                )?);
+            }
+            EffectiveTarget::Server { slot } => {
+                let tag = tag_by_rule
+                    .get(&rule_idx)
+                    .ok_or(CompileError::PolicyReferenceMissing)?;
+                let extracted = &extracted_by_slot[&slot];
+                let udp_drop = if extracted.is_http {
+                    Some(
+                        policy_block_tag
+                            .as_deref()
+                            .ok_or(CompileError::InvalidOutbound)?,
+                    )
+                } else {
+                    None
+                };
+                arms.extend(expand_policy_rule_arms(
+                    rule,
+                    tag,
+                    Some(POLICY_FIXED_RULE_PREFIX),
+                    udp_drop,
+                )?);
+            }
+            EffectiveTarget::Group { .. } => return Err(CompileError::PolicyGroupUnsupported),
+        }
+    }
+
+    let fallback_tag = match routes_v2.fallback_action {
+        Some(RouteAction::Proxy) => targets.proxy_tag,
+        Some(RouteAction::Direct) => targets.direct_tag,
+        Some(RouteAction::Block) => targets.block_tag,
+        None => targets.fallback_when_none,
+    };
+
+    Ok(CompiledPolicyFixedLayer {
+        routes: CompiledRoutesV2 {
+            arms,
+            fallback: fallback_rule(fallback_tag),
+        },
+        extra_outbounds: materialized.into_iter().collect(),
+        policy_hosts,
+        policy_strategies,
+    })
+}
+
+pub(crate) fn enforce_policy_compile_budget(
+    registry: &crate::outbound_registry::OutboundRegistry,
+    config: &Value,
+    budget_class: DeviceClass,
+) -> Result<(), CompileError> {
+    let limits = crate::policy_budget::PolicyBudgetLimits::for_device_class(budget_class, true);
+    let summary = registry.budget_summary().map_err(budget_error_to_compile)?;
+    if summary.policy_fixed_outbounds > limits.additional_unique_policy_servers {
+        return Err(CompileError::PolicyBudgetExceeded {
+            dimension: crate::policy_budget::BudgetDimension::AdditionalUniquePolicyServers,
+            actual: Some(summary.policy_fixed_outbounds),
+            allowed: limits.additional_unique_policy_servers,
+        });
+    }
+    registry
+        .check_final_config_budget(config, &limits)
+        .map_err(budget_error_to_compile)?;
+    Ok(())
 }

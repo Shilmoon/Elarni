@@ -397,3 +397,226 @@ fn go_router_fixture_matches_the_compiler() {
         "stale fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain go_router_fixture"
     );
 }
+
+#[test]
+fn fixed_server_policy_router_fixture_verifies_ordering_arms_and_tag_placement() {
+    use crate::model::{
+        DeviceClass, EffectiveRouteOrigin, EffectiveRuleV2, EffectiveTarget, PolicyRoutingRuntime,
+        PolicyServerTarget, ROUTE_MODEL_V2_VERSION, RouteAction, RouteDomainStrategy, RouteModelV2,
+    };
+    use crate::policy::{ROUTING_POLICY_VERSION, UnavailableReason};
+    use crate::profile::compile_profile_v2;
+
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    let http_node = json!({
+        "tag": "http-node",
+        "protocol": "http",
+        "settings": {"servers": [{"address": "http.fixture.test", "port": 8080}]}
+    });
+    let provider = json!({
+        "outbounds": [
+            vless("proxy", "primary.fixture.test", "00000000-0000-4000-8000-000000000001"),
+            {"tag": "direct", "protocol": "freedom", "settings": {}}
+        ],
+        "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [
+                {"type": "field", "domain": ["full:provider-only.test"], "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+            ]
+        }
+    });
+    let routes_v2 = RouteModelV2 {
+        version: ROUTE_MODEL_V2_VERSION,
+        rules: vec![
+            EffectiveRuleV2 {
+                id: "custom-vless".into(),
+                target: EffectiveTarget::Server { slot: 0 },
+                domains: vec!["full:fixed-a.test".into()],
+                ips: vec!["203.0.113.0/24".into()],
+                origin: EffectiveRouteOrigin::Custom { index: 0 },
+            },
+            EffectiveRuleV2 {
+                id: "custom-http".into(),
+                target: EffectiveTarget::Server { slot: 1 },
+                domains: vec!["domain:fixed-http.test".into()],
+                ips: vec!["198.51.100.0/24".into()],
+                origin: EffectiveRouteOrigin::Custom { index: 1 },
+            },
+            EffectiveRuleV2 {
+                id: "managed:dead".into(),
+                target: EffectiveTarget::Unavailable {
+                    reason: UnavailableReason::Missing,
+                },
+                domains: vec!["full:unavailable.test".into()],
+                ips: vec![],
+                origin: EffectiveRouteOrigin::Managed {
+                    source_id: "dead".into(),
+                    index: 2,
+                },
+            },
+            EffectiveRuleV2 {
+                id: "builtin:direct".into(),
+                target: EffectiveTarget::Direct,
+                domains: vec!["full:direct.test".into()],
+                ips: vec![],
+                origin: EffectiveRouteOrigin::Builtin {
+                    action: RouteAction::Direct,
+                    index: 3,
+                },
+            },
+        ],
+        dns_servers: vec!["192.0.2.53".into()],
+        static_hosts: BTreeMap::new(),
+        fallback_action: None,
+        domain_strategy: Some(RouteDomainStrategy::IpIfNonMatch),
+        fake_dns: false,
+        dns_policy: None,
+    };
+    let runtime = RuntimeOptions {
+        policy_routing: Some(PolicyRoutingRuntime {
+            version: ROUTING_POLICY_VERSION,
+            budget_class: DeviceClass::Desktop,
+            servers: vec![
+                PolicyServerTarget {
+                    slot: 0,
+                    server: vless(
+                        "proxy",
+                        "primary.fixture.test",
+                        "00000000-0000-4000-8000-000000000001",
+                    ),
+                    preferred_ip: Some(PreferredIp::Ipv4),
+                    dns_hosts: BTreeMap::new(),
+                },
+                PolicyServerTarget {
+                    slot: 1,
+                    server: http_node,
+                    preferred_ip: None,
+                    dns_hosts: BTreeMap::new(),
+                },
+            ],
+            groups: Vec::new(),
+        }),
+        ..RuntimeOptions::default()
+    };
+
+    let compiled = compile_profile_v2(
+        provider,
+        &routes_v2,
+        10890,
+        PacketBackend::XrayTun,
+        1500,
+        &runtime,
+        Some(PreferredIp::Ipv4),
+    )
+    .unwrap();
+    let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+    let rules = cfg["routing"]["rules"].as_array().unwrap();
+    let outbounds = cfg["outbounds"].as_array().unwrap();
+
+    // Exact compiled rule order on ingress followed by provider rules and primary fallback.
+    let mut cursor = rules
+        .iter()
+        .position(|r| r["ruleTag"] == "elarni-policy-fixed-rule-0-domain")
+        .expect("fixed rule 0 domain arm");
+    let fixed_vless_tag = rules[cursor]["outboundTag"].as_str().unwrap().to_owned();
+    assert!(fixed_vless_tag.starts_with("elarni-policy-fixed-"));
+    assert_ne!(fixed_vless_tag, "proxy");
+
+    // Rule 0 IP arm immediately follows Rule 0 Domain arm.
+    cursor += 1;
+    assert_eq!(rules[cursor]["ruleTag"], "elarni-policy-fixed-rule-0-ip");
+    assert_eq!(rules[cursor]["outboundTag"], fixed_vless_tag);
+
+    // Rule 1 HTTP: Domain TCP -> Domain UDP drop -> IP TCP -> IP UDP drop.
+    cursor += 1;
+    assert_eq!(
+        rules[cursor]["ruleTag"],
+        "elarni-policy-fixed-rule-1-domain-tcp"
+    );
+    let fixed_http_tag = rules[cursor]["outboundTag"].as_str().unwrap().to_owned();
+    assert!(fixed_http_tag.starts_with("elarni-policy-fixed-"));
+    assert_ne!(fixed_http_tag, fixed_vless_tag);
+    assert_eq!(rules[cursor]["network"], "tcp");
+
+    cursor += 1;
+    assert_eq!(
+        rules[cursor]["ruleTag"],
+        "elarni-policy-fixed-rule-1-domain-udp-drop"
+    );
+    assert_eq!(rules[cursor]["network"], "udp");
+    assert_eq!(rules[cursor]["outboundTag"], "elarni-policy-block");
+
+    cursor += 1;
+    assert_eq!(
+        rules[cursor]["ruleTag"],
+        "elarni-policy-fixed-rule-1-ip-tcp"
+    );
+    assert_eq!(rules[cursor]["network"], "tcp");
+    assert_eq!(rules[cursor]["outboundTag"], fixed_http_tag);
+
+    cursor += 1;
+    assert_eq!(
+        rules[cursor]["ruleTag"],
+        "elarni-policy-fixed-rule-1-ip-udp-drop"
+    );
+    assert_eq!(rules[cursor]["network"], "udp");
+    assert_eq!(rules[cursor]["outboundTag"], "elarni-policy-block");
+
+    // Rule 2 unavailable -> explicit policy block.
+    cursor += 1;
+    assert_eq!(
+        rules[cursor]["ruleTag"],
+        "elarni-policy-unavailable-rule-2-domain"
+    );
+    assert_eq!(rules[cursor]["outboundTag"], "elarni-policy-block");
+
+    // Rule 3 built-in direct.
+    cursor += 1;
+    assert_eq!(rules[cursor]["domain"], json!(["full:direct.test"]));
+    assert_eq!(rules[cursor]["outboundTag"], "elarni-direct");
+
+    // Overlay fallback barrier loops into elarni-provider before provider rules and MATCH.
+    cursor += 1;
+    assert_eq!(rules[cursor]["fallback"], json!(true));
+    assert_eq!(rules[cursor]["outboundTag"], "elarni-proxy");
+    assert_eq!(
+        rules[cursor]["inboundTag"],
+        json!(["elarni-tun", "elarni-socks"])
+    );
+
+    // Provider rules remain intact and scoped to Default Proxy / provider outbounds only.
+    cursor += 1;
+    assert_eq!(rules[cursor]["domain"], json!(["full:provider-only.test"]));
+    assert_eq!(rules[cursor]["outboundTag"], "direct");
+    cursor += 1;
+    assert_eq!(rules[cursor]["network"], "tcp,udp");
+    assert_eq!(rules[cursor]["outboundTag"], "proxy");
+    assert!(rules[cursor].get("fallback").is_none());
+    cursor += 1;
+    assert_eq!(rules[cursor]["fallback"], json!(true));
+    assert_eq!(rules[cursor]["outboundTag"], "proxy");
+    assert_eq!(cursor + 1, rules.len());
+
+    // All placed tags exist in outbounds and prepare_config leaves clean Xray JSON.
+    assert!(outbounds.iter().any(|o| o["tag"] == fixed_vless_tag));
+    assert!(outbounds.iter().any(|o| o["tag"] == fixed_http_tag));
+    assert!(outbounds.iter().any(|o| o["tag"] == "elarni-policy-block"));
+    let resolved: BTreeMap<String, String> = compiled
+        .endpoints
+        .iter()
+        .filter(|e| e.physical)
+        .map(|e| (e.address_path.clone(), "127.0.0.1".into()))
+        .collect();
+    let prepared =
+        prepare_config(cfg, &resolved, &BTreeSet::new(), true, &BTreeSet::new()).unwrap();
+    assert!(prepared.get("elarniPolicyHosts").is_none());
+    assert!(prepared.get("elarniPolicyStrategies").is_none());
+}

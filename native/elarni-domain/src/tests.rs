@@ -2494,3 +2494,360 @@ fn v2_legacy_derivation_matches_v1_for_escaped_dotless_regexp_matchers() {
         v1_xray
     );
 }
+
+#[test]
+fn ffi_policy_fixed_server_roundtrip_v1_compat_and_closed_json_validation() {
+    use crate::model::{
+        DeviceClass, PolicyGroupRuntime, PolicyRoutingRuntime, PolicyServerTarget, PreferredIp,
+    };
+    use crate::policy::{PolicyGroupStrategy, ROUTING_POLICY_VERSION};
+
+    let handle = FfiHandle::new();
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {"address": host, "port": 443, "id": id, "encryption": "none"},
+            "streamSettings": {"network": "raw", "security": "tls", "tlsSettings": {"serverName": host}}
+        })
+    };
+    let primary_node = vless(
+        "proxy",
+        "primary.ffi.test",
+        "00000000-0000-4000-8000-000000000001",
+    );
+    let fixed_node = vless(
+        "fixed",
+        "fixed.ffi.test",
+        "00000000-0000-4000-8000-000000000002",
+    );
+    let v1_routes = json!({
+        "rules": [{"action": "direct", "domains": ["full:local.test"], "ips": []}],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    });
+    let routes_v2 = json!({
+        "version": 2,
+        "rules": [{
+            "id": "r-fixed",
+            "target": {"kind": "server", "slot": 0},
+            "domains": ["full:policy.ffi.test"],
+            "ips": [],
+            "origin": {"kind": "custom", "index": 0}
+        }],
+        "dnsServers": ["1.1.1.1"],
+        "fallbackAction": "proxy"
+    });
+    let policy_routing = json!({
+        "version": 1,
+        "budgetClass": "desktop",
+        "servers": [{
+            "slot": 0,
+            "server": fixed_node,
+            "preferredIp": "ipv4",
+            "dnsHosts": {"fixed.ffi.test": ["198.51.100.20"]}
+        }]
+    });
+
+    // 1. Exact v1 backward compatibility when policy fields are absent (no policyVersion key).
+    for (op, payload) in [
+        (
+            "compileProfile",
+            json!({"profile": {"outbounds": [primary_node]}, "routes": v1_routes, "socksPort": 1080}),
+        ),
+        (
+            "compileOutbound",
+            json!({"outbound": primary_node, "routes": v1_routes, "socksPort": 1080}),
+        ),
+        (
+            "compileHy2Uri",
+            json!({
+                "uri": "hy2://supersecret@hy2.ffi.test:443?sni=hy2.ffi.test",
+                "authenticationRef": {"id": "profile.auth"},
+                "routes": v1_routes,
+                "socksPort": 1080
+            }),
+        ),
+    ] {
+        let req = json!({"schemaVersion": 1, "operation": op, "payload": payload});
+        let (status, resp) = handle.request(req.to_string().as_bytes());
+        assert_eq!(status, ELARNI_STATUS_OK, "v1 {op}");
+        let body = resp.unwrap();
+        assert_eq!(body["schemaVersion"], 1, "v1 {op}");
+        assert!(
+            body.get("policyVersion").is_none(),
+            "v1 {op} must omit policyVersion"
+        );
+    }
+
+    // 2. Policy fixed-server round-trip across compileProfile, compileOutbound, and compileHy2Uri.
+    for (op, payload) in [
+        (
+            "compileProfile",
+            json!({
+                "policyVersion": 1,
+                "profile": {"outbounds": [primary_node]},
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": policy_routing}
+            }),
+        ),
+        (
+            "compileOutbound",
+            json!({
+                "policyVersion": 1,
+                "outbound": primary_node,
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": policy_routing}
+            }),
+        ),
+        (
+            "compileHy2Uri",
+            json!({
+                "policyVersion": 1,
+                "uri": "hy2://supersecret@hy2.ffi.test:443?sni=hy2.ffi.test",
+                "authenticationRef": {"id": "profile.auth"},
+                "routesV2": routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": policy_routing}
+            }),
+        ),
+    ] {
+        let req = json!({"schemaVersion": 1, "operation": op, "payload": payload});
+        let (status, resp) = handle.request(req.to_string().as_bytes());
+        assert_eq!(status, ELARNI_STATUS_OK, "v2 {op}: {resp:?}");
+        let body = resp.unwrap();
+        assert_eq!(body["schemaVersion"], 1);
+        assert_eq!(body["policyVersion"], 1);
+        let cfg: Value = serde_json::from_str(body["configUtf8"].as_str().unwrap()).unwrap();
+        let has_fixed = cfg["outbounds"].as_array().unwrap().iter().any(|o| {
+            o["tag"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("elarni-policy-fixed-"))
+        });
+        assert!(has_fixed, "v2 {op} must materialize PolicyFixed outbound");
+    }
+
+    // 3. Closed JSON validation: missing policyVersion, unsupported version, explicit null,
+    // unknown field, duplicate keys (nested), mutual exclusion, and positional arrays.
+    let invalid_cases = [
+        // Missing policyVersion
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080, "runtime": {"policyRouting": policy_routing}}
+        })
+        .to_string(),
+        // Unknown field
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": 1, "extraField": true, "profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080, "runtime": {"policyRouting": policy_routing}}
+        })
+        .to_string(),
+        // Explicit null on policyVersion / routesV2 / preferredIp
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": null, "profile": {"outbounds": [primary_node]}, "socksPort": 1080}
+        })
+        .to_string(),
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": 1, "profile": {"outbounds": [primary_node]}, "routesV2": null, "socksPort": 1080}
+        })
+        .to_string(),
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": 1, "profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080, "preferredIp": null, "runtime": {"policyRouting": policy_routing}}
+        })
+        .to_string(),
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": 1, "profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080, "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [{"slot": 0, "server": fixed_node, "preferredIp": null}]}}}
+        })
+        .to_string(),
+        // routes + routesV2 mutually exclusive
+        json!({
+            "schemaVersion": 1, "operation": "compileOutbound",
+            "payload": {"policyVersion": 1, "outbound": primary_node, "routes": v1_routes, "routesV2": routes_v2, "socksPort": 1080, "runtime": {"policyRouting": policy_routing}}
+        })
+        .to_string(),
+        // policyRouting without routesV2
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": 1, "profile": {"outbounds": [primary_node]}, "routes": v1_routes, "socksPort": 1080, "runtime": {"policyRouting": policy_routing}}
+        })
+        .to_string(),
+        // Nested duplicate JSON key inside server target
+        format!(
+            r#"{{"schemaVersion":1,"operation":"compileProfile","payload":{{"policyVersion":1,"profile":{{"outbounds":[{primary_node}]}},"routesV2":{routes_v2},"socksPort":1080,"runtime":{{"policyRouting":{{"version":1,"budgetClass":"desktop","servers":[{{"slot":0,"slot":0,"server":{fixed_node}}}]}}}}}}}}"#
+        ),
+        // Positional array for PolicyServerTarget
+        json!({
+            "schemaVersion": 1, "operation": "compileProfile",
+            "payload": {"policyVersion": 1, "profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080, "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [[0, fixed_node, "ipv4", {}]]}}}
+        })
+        .to_string(),
+    ];
+    for raw in invalid_cases {
+        let (status, resp) = handle.request(raw.as_bytes());
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected invalid for {raw}"
+        );
+        assert_eq!(resp.unwrap()["code"], "policy_invalid", "raw={raw}");
+    }
+
+    // Unsupported version -> ELARNI_STATUS_UNSUPPORTED_VERSION with version bounds.
+    let unsup = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {"policyVersion": 2, "profile": {"outbounds": [primary_node]}, "routesV2": routes_v2, "socksPort": 1080}
+    });
+    let (status, resp) = handle.request(unsup.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_UNSUPPORTED_VERSION);
+    let body = resp.unwrap();
+    assert_eq!(body["policyVersionMin"], 1);
+    assert_eq!(body["policyVersionMax"], 1);
+
+    // 4. Typed policy error codes round-trip cleanly.
+    let mut chained = fixed_node.clone();
+    chained["streamSettings"]["sockopt"] = json!({"dialerProxy": "hop"});
+    let chained_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [{"slot": 0, "server": chained}]}}
+        }
+    });
+    let (status, resp) = handle.request(chained_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
+    assert_eq!(resp.unwrap()["code"], "policy_target_chained");
+
+    let group_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": {
+                "version": 2,
+                "rules": [{
+                    "id": "r-grp",
+                    "target": {"kind": "group", "slot": 0},
+                    "domains": ["full:g.test"],
+                    "ips": [],
+                    "origin": {"kind": "custom", "index": 0}
+                }],
+                "dnsServers": ["1.1.1.1"],
+                "fallbackAction": "proxy"
+            },
+            "socksPort": 1080,
+            "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": []}}
+        }
+    });
+    let (status, resp) = handle.request(group_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
+    assert_eq!(resp.unwrap()["code"], "policy_runtime_unsupported");
+
+    let missing_slot_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": []}}
+        }
+    });
+    let (status, resp) = handle.request(missing_slot_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
+    assert_eq!(resp.unwrap()["code"], "policy_reference_missing");
+
+    let ambiguous_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": routes_v2,
+            "socksPort": 1080,
+            "runtime": {"policyRouting": {"version": 1, "budgetClass": "desktop", "servers": [{
+                "slot": 0,
+                "server": {"outbounds": [{"tag": "direct", "protocol": "freedom", "settings": {}}]}
+            }]}}
+        }
+    });
+    let (status, resp) = handle.request(ambiguous_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
+    assert_eq!(resp.unwrap()["code"], "policy_target_ambiguous");
+
+    let ios_rules: Vec<Value> = (0..9)
+        .map(|i| {
+            json!({
+                "id": format!("r-{i}"),
+                "target": {"kind": "server", "slot": i},
+                "domains": [format!("full:ios-{i}.ffi.test")],
+                "ips": [],
+                "origin": {"kind": "custom", "index": i}
+            })
+        })
+        .collect();
+    let ios_servers: Vec<Value> = (0..9)
+        .map(|i| {
+            json!({
+                "slot": i,
+                "server": vless("s", &format!("s{i}.ffi.test"), "00000000-0000-4000-8000-000000000002")
+            })
+        })
+        .collect();
+    let budget_req = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {"outbounds": [primary_node]},
+            "routesV2": {"version": 2, "rules": ios_rules, "dnsServers": ["1.1.1.1"], "fallbackAction": "proxy"},
+            "socksPort": 1080,
+            "runtime": {"policyRouting": {"version": 1, "budgetClass": "ios", "servers": ios_servers}}
+        }
+    });
+    let (status, resp) = handle.request(budget_req.to_string().as_bytes());
+    assert_eq!(status, ELARNI_STATUS_COMPILE_ERROR);
+    let body = resp.unwrap();
+    assert_eq!(body["code"], "policy_budget_exceeded");
+    assert_eq!(body["actual"], 9);
+    assert_eq!(body["allowed"], 8);
+
+    // 5. Redacted Debug output on PolicyServerTarget, PolicyGroupRuntime, PolicyRoutingRuntime.
+    let secret_target = PolicyServerTarget {
+        slot: 0,
+        server: json!({"protocol": "vless", "settings": {"address": "secret-host.internal", "id": "SECRET-UUID-9999"}}),
+        preferred_ip: Some(PreferredIp::Ipv4),
+        dns_hosts: BTreeMap::from([("secret-host.internal".into(), vec!["198.51.100.77".into()])]),
+    };
+    let secret_rt = PolicyRoutingRuntime {
+        version: ROUTING_POLICY_VERSION,
+        budget_class: DeviceClass::Ios,
+        servers: vec![secret_target.clone()],
+        groups: vec![PolicyGroupRuntime {
+            slot: 1,
+            strategy: PolicyGroupStrategy::Fallback,
+            members: vec![0],
+            selected: Some(0),
+        }],
+    };
+    let dbg_target = format!("{secret_target:?}");
+    let dbg_rt = format!("{secret_rt:?}");
+    for leaked in ["SECRET-UUID-9999", "secret-host.internal", "198.51.100.77"] {
+        assert!(
+            !dbg_target.contains(leaked),
+            "leaked {leaked} in {dbg_target}"
+        );
+        assert!(!dbg_rt.contains(leaked), "leaked {leaked} in {dbg_rt}");
+    }
+}

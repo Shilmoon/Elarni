@@ -11,7 +11,9 @@ use crate::compiler::{
     CompileError, apply_outbound_runtime, compile_owned_config, compile_routes, fallback_rule,
     is_client_protocol, normalize_legacy_reality_names,
 };
-use crate::model::{PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RuntimeOptions};
+use crate::model::{
+    PacketBackend, PreferredIp, ProfileDnsMode, RouteModel, RouteModelV2, RuntimeOptions,
+};
 
 pub use crate::rule_sets::FailoverLeftOut;
 
@@ -627,6 +629,16 @@ pub(crate) fn own_hosts(endpoints: &[ProfileEndpoint], index: usize) -> Vec<Fail
 /// never sees it.
 pub(crate) const FAILOVER_HOSTS_KEY: &str = "elarniFailoverHosts";
 
+/// Per-outbound scoped endpoint DNS hosts for compiled policy targets (`{tag: {host: [ip]}}`).
+/// Overrides tunnel `dns.hosts` strictly for that policy target's endpoints without mutating or
+/// polluting `config["dns"]["hosts"]`. `profile_endpoints` reads it and `prepare_config` removes it.
+pub(crate) const POLICY_HOSTS_KEY: &str = "elarniPolicyHosts";
+
+/// Per-outbound IP-family strategy override for policy targets whose protocol cannot carry
+/// `streamSettings.sockopt.domainStrategy` (`shadowquic`): `{tag: "ForceIPv4" | "ForceIPv6"}`.
+/// `profile_endpoints` reads it and `prepare_config` removes it.
+pub(crate) const POLICY_STRATEGIES_KEY: &str = "elarniPolicyStrategies";
+
 /// What went to the first outbound goes to a balancer that selects only it; the core's failover
 /// overrides that selection with a server that stands in. A provider's balancer may have the name.
 ///
@@ -800,6 +812,56 @@ pub fn compile_profile(
     .map(|compiled| compiled.profile)
 }
 
+/// Compiles a profile with a v2 effective route model and optional fixed-server
+/// [`crate::model::PolicyRoutingRuntime`] (Plan §§2.2, 3.2, 3.5, 4.3 PR 08).
+pub fn compile_profile_v2(
+    profile: Value,
+    routes_v2: &RouteModelV2,
+    socks_port: u16,
+    backend: PacketBackend,
+    mtu: u16,
+    runtime: &RuntimeOptions,
+    preferred_ip: Option<PreferredIp>,
+) -> Result<CompiledProfile, CompileError> {
+    compile_profile_v2_with_retained(
+        profile,
+        routes_v2,
+        socks_port,
+        backend,
+        mtu,
+        runtime,
+        preferred_ip,
+        &[],
+    )
+    .map(|compiled| compiled.profile)
+}
+
+/// Compiles a profile with a v2 effective route model and optional fixed-server policy targets
+/// while reconciling placed outbound tags against an in-memory `retained` snapshot (F1 & F4).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_profile_v2_with_retained(
+    profile: Value,
+    routes_v2: &RouteModelV2,
+    socks_port: u16,
+    backend: PacketBackend,
+    mtu: u16,
+    runtime: &RuntimeOptions,
+    preferred_ip: Option<PreferredIp>,
+    retained: &[crate::outbound_registry::RetainedOutbound],
+) -> Result<CompiledProfileReconciled, CompileError> {
+    compile_profile_internal(
+        profile,
+        None,
+        Some(routes_v2),
+        socks_port,
+        backend,
+        mtu,
+        runtime,
+        preferred_ip,
+        retained,
+    )
+}
+
 /// Compiles a profile while reconciling placed outbound tags against an in-memory `retained`
 /// snapshot from a previous compile (F4), returning the compiled profile, the new retained
 /// snapshot, and the [`crate::outbound_registry::ReconciliationReport`].
@@ -814,12 +876,41 @@ pub fn compile_profile_with_retained(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<CompiledProfileReconciled, CompileError> {
+    compile_profile_internal(
+        profile,
+        routes,
+        None,
+        socks_port,
+        backend,
+        mtu,
+        runtime,
+        preferred_ip,
+        retained,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_profile_internal(
+    profile: Value,
+    routes: Option<&RouteModel>,
+    routes_v2: Option<&RouteModelV2>,
+    socks_port: u16,
+    backend: PacketBackend,
+    mtu: u16,
+    runtime: &RuntimeOptions,
+    preferred_ip: Option<PreferredIp>,
+    retained: &[crate::outbound_registry::RetainedOutbound],
+) -> Result<CompiledProfileReconciled, CompileError> {
+    if routes_v2.is_none() && runtime.policy_routing.is_some() {
+        return Err(CompileError::InvalidPolicy("routesV2"));
+    }
     let prefix;
     let (config, failover, left_out, next_retained, reconciliation) =
         if runtime.failover_candidates.is_empty() {
-            let (tunnel, restart_reasons) = compile_tunnel_with_retained(
+            let (tunnel, restart_reasons) = compile_tunnel_internal(
                 profile,
                 routes,
+                routes_v2,
                 socks_port,
                 backend,
                 mtu,
@@ -844,10 +935,21 @@ pub fn compile_profile_with_retained(
             // server would be started with has no servers behind it.
             let mut own = runtime.clone();
             let candidates = std::mem::take(&mut own.failover_candidates);
-            let budget = own.failover_budget.take();
-            let (tunnel, restart_reasons) = compile_tunnel_with_retained(
+            let requested_budget = own.failover_budget.take();
+            let budget = match (requested_budget, own.policy_routing.as_ref()) {
+                (Some(req), Some(pr)) => Some(req.intersect(
+                    crate::model::FailoverBudget::for_device_class(pr.budget_class, true),
+                )),
+                (None, Some(pr)) => Some(crate::model::FailoverBudget::for_device_class(
+                    pr.budget_class,
+                    true,
+                )),
+                (req, None) => req,
+            };
+            let (tunnel, restart_reasons) = compile_tunnel_internal(
                 profile,
                 routes,
+                routes_v2,
                 socks_port,
                 backend,
                 mtu,
@@ -857,6 +959,8 @@ pub fn compile_profile_with_retained(
             )?;
             prefix = tunnel.prefix.clone();
             own.failover_servers.clear();
+            let mut v1_candidate_own = own.clone();
+            v1_candidate_own.policy_routing = None;
             let (config, failover, left_out, registry, reconciliation) = crate::rule_sets::stand_in(
                 tunnel,
                 &candidates,
@@ -864,24 +968,29 @@ pub fn compile_profile_with_retained(
                 retained,
                 restart_reasons,
                 |server, candidate_routes, same_routes, candidate_preferred_ip| {
-                    compile_tunnel_with_retained(
-                        server,
-                        if same_routes {
-                            routes
-                        } else {
-                            candidate_routes
-                        },
-                        socks_port,
-                        backend,
-                        mtu,
-                        &own,
-                        if same_routes && candidate_preferred_ip.is_none() {
-                            preferred_ip
-                        } else {
-                            candidate_preferred_ip
-                        },
-                        retained,
-                    )
+                    let eff_ip = if same_routes && candidate_preferred_ip.is_none() {
+                        preferred_ip
+                    } else {
+                        candidate_preferred_ip
+                    };
+                    if same_routes {
+                        compile_tunnel_internal(
+                            server, routes, routes_v2, socks_port, backend, mtu, &own, eff_ip,
+                            retained,
+                        )
+                    } else {
+                        compile_tunnel_internal(
+                            server,
+                            candidate_routes,
+                            None,
+                            socks_port,
+                            backend,
+                            mtu,
+                            &v1_candidate_own,
+                            eff_ip,
+                            retained,
+                        )
+                    }
                     .map(|(candidate_tunnel, _)| candidate_tunnel)
                 },
             );
@@ -930,7 +1039,7 @@ pub(crate) fn compile_tunnel(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_tunnel_with_retained(
-    mut profile: Value,
+    profile: Value,
     routes: Option<&RouteModel>,
     socks_port: u16,
     backend: PacketBackend,
@@ -939,6 +1048,39 @@ pub(crate) fn compile_tunnel_with_retained(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
+    compile_tunnel_internal(
+        profile,
+        routes,
+        None,
+        socks_port,
+        backend,
+        mtu,
+        runtime,
+        preferred_ip,
+        retained,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_tunnel_internal(
+    mut profile: Value,
+    routes: Option<&RouteModel>,
+    routes_v2: Option<&RouteModelV2>,
+    socks_port: u16,
+    backend: PacketBackend,
+    mtu: u16,
+    runtime: &RuntimeOptions,
+    preferred_ip: Option<PreferredIp>,
+    retained: &[crate::outbound_registry::RetainedOutbound],
+) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
+    if let Some(v2) = routes_v2 {
+        crate::policy::validate_fixed_policy_routing(v2, runtime.policy_routing.as_ref())
+            .map_err(crate::compiler::policy_error_to_compile)?;
+    } else if runtime.policy_routing.is_some() {
+        return Err(CompileError::InvalidPolicy("routesV2"));
+    }
+    let scaffold_routes = routes_v2.map(RouteModelV2::dns_scaffold);
+    let routes = scaffold_routes.as_ref().or(routes);
     crate::compiler::reject_ambiguous_keys(&profile)?;
     apply_group_selections(&mut profile)?;
     let inherit_dns_settings = reads_profile_dns(runtime, routes);
@@ -1295,10 +1437,11 @@ pub(crate) fn compile_tunnel_with_retained(
     // No provider outbound is passed to this builder: standalone defaults must
     // not overwrite its mux, target strategy, DNS or default route.
     let mut owned_runtime = runtime.clone();
-    // Apply the process gate only after the provider graph and app overlay merge.
+    // Apply the process gate and policy targets only after the provider graph and app overlay merge.
     owned_runtime.per_app_mode = crate::model::PerAppMode::Off;
     owned_runtime.fragmentation_enabled = false;
     owned_runtime.preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
+    owned_runtime.policy_routing = None;
     // Custom without resolvers takes the app's default, as Default does.
     if matches!(
         runtime.profile_dns_mode,
@@ -1526,7 +1669,124 @@ pub(crate) fn compile_tunnel_with_retained(
         target.apply_to_rule(&mut reentry);
         rules.push(reentry);
     }
-    if let Some(routes) = routes {
+
+    // Prepare helper outbounds and finalized tunnel DNS hosts before placing fixed policy targets
+    // so PolicyFixed tags avoid every helper tag and compute their effective DNS view against
+    // the exact finalized tunnel dns.hosts.
+    let bootstrap_prefix = format!("{prefix}dns-bootstrap-");
+    let mut helper_outbounds = Vec::new();
+    for helper in owned["outbounds"].as_array().unwrap().iter().skip(1) {
+        let mut helper = helper.clone();
+        rename_owned_refs(&mut helper, &prefix);
+        if has_dns_bootstrap
+            && dns_proxy.is_some()
+            && helper["tag"]
+                .as_str()
+                .is_some_and(|tag| tag.starts_with(&bootstrap_prefix))
+            && let Some(dialer) = helper.pointer_mut("/streamSettings/sockopt/dialerProxy")
+        {
+            *dialer = json!(dns_proxy_tag);
+        }
+        helper_outbounds.push(helper);
+    }
+    if has_dns_bootstrap && dns_proxy.is_some() {
+        helper_outbounds.push(json!({
+            "tag": dns_proxy_tag,
+            "protocol": "loopback",
+            "settings": {"inboundTag": dns_reentry_tag}
+        }));
+    }
+    helper_outbounds.extend(fragments);
+    helper_outbounds.push(
+        json!({"tag": proxy_tag, "protocol": "loopback", "settings": {"inboundTag": reentry_tag}}),
+    );
+    if inherit_dns && let Some(dns) = provider_dns {
+        if !dns.is_object() {
+            return Err(CompileError::InvalidDns);
+        }
+        owned["dns"] = dns.clone();
+        // A provider DNS without a tag takes the tag of Elarni's compiled DNS client: the two
+        // then forward their lookups alike, so a server under either stands in for one under
+        // the other without a restart. No rule of an inheriting tunnel names that tag. A
+        // provider's own tag stays, as its rules may name it.
+        if nonempty_tag(dns.get("tag")).is_none() {
+            owned["dns"]["tag"] = json!("elarni-dns-client");
+        }
+        let dns_tag = owned["dns"]["tag"].clone();
+        // Lookups other than A and AAAA follow the inherited resolvers too.
+        let (forwarder, forward) = (format!("{prefix}dns"), format!("{prefix}dns-forward"));
+        for outbound in &mut helper_outbounds {
+            if outbound["tag"] == forwarder.as_str() {
+                outbound["settings"] = crate::compiler::dns_forward_settings(
+                    &dns["servers"],
+                    owned_runtime.preferred_ip,
+                );
+            } else if outbound["tag"] == forward.as_str() {
+                outbound["settings"]["inboundTag"] = dns_tag.clone();
+            }
+        }
+    } else if let Some(dns) = provider_dns {
+        // Provider hosts may be the only address of its own servers, whichever DNS
+        // replaces the provider's; the app's and routing profile's hosts still win.
+        let hosts = dns
+            .as_object()
+            .ok_or(CompileError::InvalidDns)?
+            .get("hosts");
+        if let Some(hosts) = hosts.filter(|hosts| !hosts.is_null()) {
+            if !owned["dns"]["hosts"].is_object() {
+                owned["dns"]["hosts"] = json!({});
+            }
+            let owned_hosts = owned["dns"]["hosts"].as_object_mut().unwrap();
+            for (name, address) in hosts.as_object().ok_or(CompileError::InvalidDns)? {
+                owned_hosts
+                    .entry(name.clone())
+                    .or_insert_with(|| address.clone());
+            }
+        }
+    }
+
+    let mut policy_outbounds = Vec::new();
+    let mut policy_hosts = serde_json::Map::new();
+    let mut policy_strategies = serde_json::Map::new();
+    if let Some(v2) = routes_v2 {
+        for helper in &helper_outbounds {
+            if let Some(tag) = helper["tag"].as_str() {
+                registry.namespace_mut().add_occupied(tag.to_owned());
+            }
+        }
+        let direct_tag = format!("{prefix}direct");
+        let block_tag = format!("{prefix}block");
+        let finalized_tunnel_hosts = owned["dns"]["hosts"].clone();
+        let layer = crate::compiler::compile_policy_fixed_layer(
+            v2,
+            runtime.policy_routing.as_ref(),
+            runtime,
+            &finalized_tunnel_hosts,
+            &mut registry,
+            retained,
+            &mut restart_reasons,
+            crate::compiler::PolicyRouteTargets {
+                proxy_tag: &proxy_tag,
+                direct_tag: &direct_tag,
+                block_tag: &block_tag,
+                // Always close the ingress overlay with a loopback fallback into provider routing
+                // so a provider MATCH / catch-all rule can never hijack pass-2 IP rules on ingress.
+                fallback_when_none: &proxy_tag,
+            },
+        )?;
+        let mut overlay = layer.routes.xray_rules();
+        for rule in &mut overlay {
+            rule["inboundTag"] = json!(ingress);
+        }
+        rules.extend(overlay);
+        policy_outbounds = layer
+            .extra_outbounds
+            .into_iter()
+            .map(|(_, ob)| ob)
+            .collect();
+        policy_hosts = layer.policy_hosts;
+        policy_strategies = layer.policy_strategies;
+    } else if let Some(routes) = routes {
         let mut overlay = compile_routes(&routes.rules, routes.fallback_action)?;
         if routes.fallback_action.is_none() {
             overlay.pop();
@@ -1563,80 +1823,18 @@ pub(crate) fn compile_tunnel_with_retained(
     };
     routing_object.insert("rules".into(), json!(rules));
 
-    let bootstrap_prefix = format!("{prefix}dns-bootstrap-");
-    for helper in owned["outbounds"].as_array().unwrap().iter().skip(1) {
-        let mut helper = helper.clone();
-        rename_owned_refs(&mut helper, &prefix);
-        if has_dns_bootstrap
-            && dns_proxy.is_some()
-            && helper["tag"]
-                .as_str()
-                .is_some_and(|tag| tag.starts_with(&bootstrap_prefix))
-            && let Some(dialer) = helper.pointer_mut("/streamSettings/sockopt/dialerProxy")
-        {
-            *dialer = json!(dns_proxy_tag);
-        }
-        outbounds.push(helper);
-    }
-    if has_dns_bootstrap && dns_proxy.is_some() {
-        outbounds.push(json!({
-            "tag": dns_proxy_tag,
-            "protocol": "loopback",
-            "settings": {"inboundTag": dns_reentry_tag}
-        }));
-    }
-    outbounds.extend(fragments);
-    outbounds.push(
-        json!({"tag": proxy_tag, "protocol": "loopback", "settings": {"inboundTag": reentry_tag}}),
-    );
+    outbounds.extend(helper_outbounds);
+    outbounds.extend(policy_outbounds);
     owned["outbounds"] = json!(outbounds);
     owned["routing"] = routing;
-    if inherit_dns && let Some(dns) = provider_dns {
-        if !dns.is_object() {
-            return Err(CompileError::InvalidDns);
-        }
-        owned["dns"] = dns.clone();
-        // A provider DNS without a tag takes the tag of Elarni's compiled DNS client: the two
-        // then forward their lookups alike, so a server under either stands in for one under
-        // the other without a restart. No rule of an inheriting tunnel names that tag. A
-        // provider's own tag stays, as its rules may name it.
-        if nonempty_tag(dns.get("tag")).is_none() {
-            owned["dns"]["tag"] = json!("elarni-dns-client");
-        }
-        let dns_tag = owned["dns"]["tag"].clone();
-        // Lookups other than A and AAAA follow the inherited resolvers too.
-        let (forwarder, forward) = (format!("{prefix}dns"), format!("{prefix}dns-forward"));
-        for outbound in owned["outbounds"].as_array_mut().unwrap() {
-            if outbound["tag"] == forwarder.as_str() {
-                outbound["settings"] = crate::compiler::dns_forward_settings(
-                    &dns["servers"],
-                    owned_runtime.preferred_ip,
-                );
-            } else if outbound["tag"] == forward.as_str() {
-                outbound["settings"]["inboundTag"] = dns_tag.clone();
-            }
-        }
-    } else if let Some(dns) = provider_dns {
-        // Provider hosts may be the only address of its own servers, whichever DNS
-        // replaces the provider's; the app's and routing profile's hosts still win.
-        let hosts = dns
-            .as_object()
-            .ok_or(CompileError::InvalidDns)?
-            .get("hosts");
-        if let Some(hosts) = hosts.filter(|hosts| !hosts.is_null()) {
-            if !owned["dns"]["hosts"].is_object() {
-                owned["dns"]["hosts"] = json!({});
-            }
-            let owned_hosts = owned["dns"]["hosts"].as_object_mut().unwrap();
-            for (name, address) in hosts.as_object().ok_or(CompileError::InvalidDns)? {
-                owned_hosts
-                    .entry(name.clone())
-                    .or_insert_with(|| address.clone());
-            }
-        }
-    }
     if !failover_hosts.is_empty() {
         owned[FAILOVER_HOSTS_KEY] = Value::Object(failover_hosts);
+    }
+    if !policy_hosts.is_empty() {
+        owned[POLICY_HOSTS_KEY] = Value::Object(policy_hosts);
+    }
+    if !policy_strategies.is_empty() {
+        owned[POLICY_STRATEGIES_KEY] = Value::Object(policy_strategies);
     }
     for section in [
         "observatory",
@@ -1720,7 +1918,14 @@ pub(crate) fn compile_tunnel_with_retained(
                         crate::outbound_registry::classify_helper_kind(tag, outbound, &prefix);
                     registry
                         .register_helper_with_tag(tag.to_owned(), effective, kind, placed_eps)
-                        .map_err(|_| CompileError::InvalidOutbound)?;
+                        .map_err(|err| match err {
+                            crate::outbound_registry::OutboundRegistryError::BudgetExceeded(b)
+                                if runtime.policy_routing.is_some() =>
+                            {
+                                crate::compiler::budget_error_to_compile(b)
+                            }
+                            _ => CompileError::InvalidOutbound,
+                        })?;
                 }
                 Some(crate::outbound_registry::OwnershipDomain::Provider) => {
                     let is_client = outbound["protocol"]
@@ -1772,13 +1977,15 @@ pub(crate) fn compile_tunnel_with_retained(
         retained,
         Some(&mut restart_reasons),
     )?;
-    if owned["outbounds"]
+    crate::compiler::block_tun_own_subnets(&mut owned, &format!("{prefix}block"), backend);
+    if let Some(pr) = &runtime.policy_routing {
+        crate::compiler::enforce_policy_compile_budget(&registry, &owned, pr.budget_class)?;
+    } else if owned["outbounds"]
         .as_array()
         .is_none_or(|items| items.len() > crate::policy_budget::COMMON_MAX_OUTBOUNDS)
     {
         return Err(CompileError::InvalidOutbound);
     }
-    crate::compiler::block_tun_own_subnets(&mut owned, &format!("{prefix}block"), backend);
     Ok((
         Tunnel {
             config: owned,
@@ -1939,7 +2146,7 @@ fn rename_owned_refs(value: &mut Value, prefix: &str) {
 
 // Xray 26.10.29 removed outbound proxySettings for sockopt.dialerProxy, which dials the same
 // chain. A plain (not transport-layer) proxy never carried a WireGuard bind socket, so it goes.
-fn migrate_removed_keys(config: &mut Value) -> Result<(), CompileError> {
+pub(crate) fn migrate_removed_keys(config: &mut Value) -> Result<(), CompileError> {
     let outbounds = config.get_mut("outbounds").and_then(Value::as_array_mut);
     for object in outbounds
         .into_iter()
@@ -2184,6 +2391,8 @@ fn profile_endpoints_internal<'a>(
     let dns_hosts = &config["dns"]["hosts"];
     let rule_sets = &config[crate::rule_sets::RULE_SETS_KEY]["sets"];
     let failover_hosts = &config[FAILOVER_HOSTS_KEY];
+    let policy_hosts_raw = &config[POLICY_HOSTS_KEY];
+    let policy_strategies = &config[POLICY_STRATEGIES_KEY];
     let mut migrated = json!({"outbounds": config["outbounds"]});
     migrate_removed_keys(&mut migrated)?;
     let config = &migrated;
@@ -2351,6 +2560,20 @@ fn profile_endpoints_internal<'a>(
         .flatten()
         .map(|set| (&set["members"], by_name(&set["dns"]["hosts"])))
         .collect();
+    // A policy target's own scoped hosts override tunnel dns.hosts strictly for that target's
+    // endpoints (`POLICY_HOSTS_KEY`), without polluting `config["dns"]["hosts"]`.
+    let policy_hosts: BTreeMap<&str, BTreeMap<String, &Value>> = policy_hosts_raw
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(tag, own)| {
+            let mut joined = hosts.clone();
+            for (name, addresses) in by_name(own) {
+                joined.insert(name, addresses);
+            }
+            (tag.as_str(), joined)
+        })
+        .collect();
     // A backup of the tunnel's own rules is resolved by the tunnel's hosts, and by its own for
     // its server's names those do not give (`FAILOVER_HOSTS_KEY`).
     let failover_hosts: BTreeMap<&str, BTreeMap<String, &Value>> = failover_hosts
@@ -2381,6 +2604,11 @@ fn profile_endpoints_internal<'a>(
                     .is_some_and(|members| members.contains(&outbound["tag"]))
             })
             .map(|(_, hosts)| hosts)
+            .or_else(|| {
+                outbound["tag"]
+                    .as_str()
+                    .and_then(|tag| policy_hosts.get(tag))
+            })
             .or_else(|| {
                 outbound["tag"]
                     .as_str()
@@ -2421,6 +2649,13 @@ fn profile_endpoints_internal<'a>(
             stream
         };
         endpoint.domain_strategy = endpoint_strategy(outbound, stream)
+            .or_else(|| {
+                outbound["tag"]
+                    .as_str()
+                    .and_then(|tag| policy_strategies.get(tag))
+                    .and_then(Value::as_str)
+                    .filter(|strategy| !strategy.is_empty())
+            })
             .unwrap_or("AsIs")
             .to_owned();
         // A WireGuard peer has no stream path; its bind socket dials with the outbound's sockopt.
@@ -2642,8 +2877,9 @@ fn pin_selected_config(
         // resolves through Xray's DNS, which the tunnel may route through this
         // same server. Reuse the physical lookup so neither becomes a bootstrap
         // dependency.
-        if only.is_some_and(|hosts| !hosts.contains(&endpoint.host))
-            && !matches!(protocol, Some("wireguard" | "amneziawg"))
+        if only.is_some_and(|hosts| {
+            !hosts.contains(&endpoint.host) && !hosts.contains(&endpoint.address_path)
+        }) && !matches!(protocol, Some("wireguard" | "amneziawg"))
             && endpoint.domain_strategy.eq_ignore_ascii_case("AsIs")
         {
             continue;
@@ -2963,14 +3199,16 @@ pub fn prepare_config(
         let static_hosts = endpoints
             .iter()
             .filter(|endpoint| !endpoint.addresses.is_empty())
-            .map(|endpoint| endpoint.host.clone())
+            .map(|endpoint| endpoint.address_path.clone())
             .chain(pin_hosts.iter().cloned())
             .collect();
         pin_selected_config(config, resolved, Some(&static_hosts))?
     };
-    // The backups' own addresses were read with the endpoints; the core is not handed them.
+    // Internal per-outbound host and strategy maps were read with the endpoints; the core never sees them.
     if let Some(root) = config.as_object_mut() {
         root.remove(FAILOVER_HOSTS_KEY);
+        root.remove(POLICY_HOSTS_KEY);
+        root.remove(POLICY_STRATEGIES_KEY);
     }
     Ok(config)
 }
@@ -3246,7 +3484,7 @@ pub(crate) fn validate_provider_policy(value: &Value) -> Result<(), CompileError
     validate_provider_policy_in(value, "")
 }
 
-fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
+pub(crate) fn validate_provider_policy_profile(profile: &Value) -> Result<(), CompileError> {
     let Some(root) = profile.as_object() else {
         return Err(CompileError::InvalidOutbound);
     };
