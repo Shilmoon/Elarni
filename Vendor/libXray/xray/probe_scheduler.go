@@ -487,9 +487,12 @@ type activeProbeSlot struct {
 	waitingDynamic int
 	released       bool
 	waitAbortErr   error
+	baseCtx        context.Context
+	probeCtx       context.Context
 }
 
 type dynamicKeyWaiter struct {
+	ctx         context.Context
 	newKey      string
 	spacingKeys []string
 	slot        *activeProbeSlot
@@ -620,11 +623,13 @@ type ProbeScheduler struct {
 	loopDone   chan struct{}
 	wg         sync.WaitGroup
 
-	descMu      sync.RWMutex
-	descVersion uint64
-	descConfig  string
-	primaryTag  string
-	descriptors map[string]OutboundProbeDescriptor
+	descMu         sync.RWMutex
+	descVersion    uint64
+	descConfig     string
+	primaryTag     string
+	defaultDesc    OutboundProbeDescriptor
+	hasDefaultDesc bool
+	descriptors    map[string]OutboundProbeDescriptor
 }
 
 // NewProbeScheduler creates and starts a ProbeScheduler with validated options.
@@ -1320,6 +1325,7 @@ func (s *ProbeScheduler) executeFlight(f *inFlightProbe, onAdmitted []flightAdmi
 		item.cb(adm)
 	}
 	probeCtx, cancelTimeout := withClockTimeout(f.cancelCtx, s.clock, f.networkTimeout, errProbeNetworkTimeout)
+	s.setSlotContexts(f.slot, f.cancelCtx, probeCtx)
 	runRes := f.fn(probeCtx, adm)
 	waitAbortErr := s.captureWaitAbort(f.slot, f.cancelCtx, probeCtx)
 	cancelTimeout()
@@ -1367,12 +1373,36 @@ func (s *ProbeScheduler) executeInline(
 	}()
 
 	probeCtx, cancelTimeout := withClockTimeout(baseCtx, s.clock, networkTimeout, errProbeNetworkTimeout)
+	s.setSlotContexts(adm.slot, baseCtx, probeCtx)
 	runRes := fn(probeCtx, adm)
 	waitAbortErr := s.captureWaitAbort(adm.slot, baseCtx, probeCtx)
 	cancelTimeout()
 
 	completedAt := s.clock.Now()
 	return buildProbeResult(baseCtx, probeCtx, adm, completedAt, runRes, waitAbortErr)
+}
+
+func (s *ProbeScheduler) setSlotContexts(slot *activeProbeSlot, baseCtx, probeCtx context.Context) {
+	if slot == nil {
+		return
+	}
+	s.mu.Lock()
+	slot.baseCtx = baseCtx
+	slot.probeCtx = probeCtx
+	s.mu.Unlock()
+}
+
+func slotContextAbortErrLocked(slot *activeProbeSlot, ctx context.Context) error {
+	if slot != nil && slot.baseCtx != nil && slot.baseCtx.Err() != nil {
+		return classifyDialWaitContextError(slot.baseCtx)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return classifyDialWaitContextError(ctx)
+	}
+	if slot != nil && slot.probeCtx != nil && slot.probeCtx.Err() != nil {
+		return classifyDialWaitContextError(slot.probeCtx)
+	}
+	return nil
 }
 
 func (s *ProbeScheduler) captureWaitAbort(slot *activeProbeSlot, baseCtx, probeCtx context.Context) error {
@@ -1701,6 +1731,13 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 		s.mu.Unlock()
 		return ErrProbeNetworkChanged
 	}
+	if abortErr := slotContextAbortErrLocked(slot, ctx); abortErr != nil {
+		if slot.waitAbortErr == nil {
+			slot.waitAbortErr = abortErr
+		}
+		s.mu.Unlock()
+		return abortErr
+	}
 
 	// Break circular hold-and-wait before checking dynamic IP readiness: drop pendingDialByKey
 	// and release any stale previously-learned speculative IP keys that do not match ipKey.
@@ -1739,6 +1776,7 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 	}
 
 	dw := &dynamicKeyWaiter{
+		ctx:         ctx,
 		newKey:      newKey,
 		spacingKeys: spacingKeys,
 		slot:        slot,
@@ -1751,7 +1789,16 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 
 	select {
 	case err := <-dw.resCh:
-		if err != nil {
+		if err == nil {
+			s.mu.Lock()
+			if abortErr := slotContextAbortErrLocked(slot, ctx); abortErr != nil {
+				if slot.waitAbortErr == nil {
+					slot.waitAbortErr = abortErr
+				}
+				err = abortErr
+			}
+			s.mu.Unlock()
+		} else {
 			s.mu.Lock()
 			if slot.waitAbortErr == nil {
 				slot.waitAbortErr = err
@@ -1779,7 +1826,7 @@ func classifyDialWaitContextError(ctx context.Context) error {
 	if errors.Is(cause, errProbeNetworkTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return ErrProbeQueueTimeout
 	}
-	if _, nonFailure := ClassifyProbeSchedulerError(cause); nonFailure && cause != nil {
+	if _, nonFailure := ClassifyProbeSchedulerError(cause); nonFailure && cause != nil && !errors.Is(cause, context.Canceled) {
 		return cause
 	}
 	if err := ctx.Err(); err != nil {
@@ -1904,6 +1951,16 @@ func (s *ProbeScheduler) dispatchDynamicWaitersLocked(now time.Time) {
 				dw.slot.waitAbortErr = ErrProbeNetworkChanged
 			}
 			trySendErr(dw.resCh, ErrProbeNetworkChanged)
+			continue
+		}
+		if abortErr := slotContextAbortErrLocked(dw.slot, dw.ctx); abortErr != nil {
+			if dw.slot.waitAbortErr == nil {
+				dw.slot.waitAbortErr = abortErr
+			}
+			if dw.slot.waitingDynamic > 0 {
+				dw.slot.waitingDynamic--
+			}
+			trySendErr(dw.resCh, abortErr)
 			continue
 		}
 		if s.canStartDialLocked(dw.newKey, dw.spacingKeys, now) {
@@ -2969,7 +3026,7 @@ func (s *ProbeScheduler) UpdateConfigDescriptorsVersioned(configJSON string, ver
 	if unchanged {
 		return
 	}
-	descs, primary := extractOutboundProbeDescriptors(configJSON)
+	descs, primary, defaultDesc, hasDefaultDesc := extractOutboundProbeDescriptors(configJSON)
 	s.descMu.Lock()
 	if version > 0 {
 		if version < s.descVersion {
@@ -2983,6 +3040,8 @@ func (s *ProbeScheduler) UpdateConfigDescriptorsVersioned(configJSON string, ver
 	}
 	s.descConfig = configJSON
 	s.primaryTag = primary
+	s.defaultDesc = defaultDesc
+	s.hasDefaultDesc = hasDefaultDesc
 	s.descriptors = descs
 	s.descMu.Unlock()
 }
@@ -3002,13 +3061,14 @@ func (s *ProbeScheduler) RegisterTargetDescriptor(desc OutboundProbeDescriptor) 
 		s.descriptors = make(map[string]OutboundProbeDescriptor)
 	}
 	s.descriptors[desc.Tag] = desc
-	if s.primaryTag == "" {
+	if s.primaryTag == "" && !s.hasDefaultDesc {
 		s.primaryTag = desc.Tag
 	}
 	s.descMu.Unlock()
 }
 
-// PrimaryOutboundTag returns the first tagged outbound extracted from the active config.
+// PrimaryOutboundTag returns the first outbound's tag extracted from the active config (empty when
+// the default outbound is untagged).
 func (s *ProbeScheduler) PrimaryOutboundTag() string {
 	if s == nil {
 		return ""
@@ -3017,6 +3077,36 @@ func (s *ProbeScheduler) PrimaryOutboundTag() string {
 	tag := s.primaryTag
 	s.descMu.RUnlock()
 	return tag
+}
+
+func (s *ProbeScheduler) defaultStaticDescriptorKeys() []string {
+	if s == nil {
+		return nil
+	}
+	s.descMu.RLock()
+	has := s.hasDefaultDesc
+	var keys []string
+	if has {
+		keys = slices.Clone(s.defaultDesc.Keys)
+	}
+	s.descMu.RUnlock()
+	return keys
+}
+
+func (s *ProbeScheduler) defaultOutboundDescriptorSnapshot() ([]string, OutboundProbeDescriptor, bool) {
+	if s == nil {
+		return nil, OutboundProbeDescriptor{}, false
+	}
+	s.descMu.RLock()
+	desc := s.defaultDesc
+	has := s.hasDefaultDesc
+	s.descMu.RUnlock()
+	if !has {
+		return nil, OutboundProbeDescriptor{}, false
+	}
+	staticKeys := slices.Clone(desc.Keys)
+	desc.Keys = slices.Clone(desc.Keys)
+	return staticKeys, desc, true
 }
 
 func (s *ProbeScheduler) staticDescriptorKeys(tag string) []string {
@@ -3060,30 +3150,37 @@ func (s *ProbeScheduler) OutboundDescriptor(tag string) (OutboundProbeDescriptor
 	return desc, ok
 }
 
-func extractOutboundProbeDescriptors(configJSON string) (map[string]OutboundProbeDescriptor, string) {
+func extractOutboundProbeDescriptors(configJSON string) (map[string]OutboundProbeDescriptor, string, OutboundProbeDescriptor, bool) {
 	result := make(map[string]OutboundProbeDescriptor)
 	if strings.TrimSpace(configJSON) == "" {
-		return result, ""
+		return result, "", OutboundProbeDescriptor{}, false
 	}
 	var root map[string]any
 	if err := json.Unmarshal([]byte(configJSON), &root); err != nil {
-		return result, ""
+		return result, "", OutboundProbeDescriptor{}, false
 	}
 	globalHosts := extractStaticDNSHosts(root)
 	perTagHosts := extractPerTagStaticDNSHosts(root)
 	rawOutbounds, _ := foldedValue(root, "outbounds").([]any)
 	byTag := make(map[string]map[string]any, len(rawOutbounds))
 	primaryTag := ""
+	defaultSeen := false
+	var untaggedDefault map[string]any
 	for _, item := range rawOutbounds {
 		ob, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
 		tag, _ := foldedString(ob, "tag")
-		if tag != "" {
-			if primaryTag == "" {
+		if !defaultSeen {
+			defaultSeen = true
+			if tag != "" {
 				primaryTag = tag
+			} else {
+				untaggedDefault = ob
 			}
+		}
+		if tag != "" {
 			byTag[tag] = ob
 		}
 	}
@@ -3091,7 +3188,13 @@ func extractOutboundProbeDescriptors(configJSON string) (map[string]OutboundProb
 		desc := buildOutboundProbeDescriptor(tag, ob, byTag, globalHosts, perTagHosts)
 		result[tag] = desc
 	}
-	return result, primaryTag
+	var defaultDesc OutboundProbeDescriptor
+	hasDefaultDesc := false
+	if untaggedDefault != nil {
+		defaultDesc = buildOutboundProbeDescriptor("", untaggedDefault, byTag, globalHosts, perTagHosts)
+		hasDefaultDesc = true
+	}
+	return result, primaryTag, defaultDesc, hasDefaultDesc
 }
 
 func extractHostsFromMap(hostsObj map[string]any, dst map[string][]string) {
@@ -3291,7 +3394,11 @@ func buildOutboundProbeDescriptor(
 	}
 	slices.Sort(keys)
 	if len(keys) == 0 {
-		keys = []string{"outbound:" + strings.ToLower(tag)}
+		if tag == "" {
+			keys = []string{"outbound:__default__"}
+		} else {
+			keys = []string{"outbound:" + strings.ToLower(tag)}
+		}
 	}
 
 	return OutboundProbeDescriptor{

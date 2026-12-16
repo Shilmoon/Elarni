@@ -312,9 +312,25 @@ func (v *SimpleSystemDialer) Dial(ctx context.Context, src net.Address, dest net
 		if resolver == nil {
 			resolver = gonet.DefaultResolver
 		}
-		if ips, err := resolver.LookupIPAddr(ctx, dest.Address.Domain()); err == nil && len(ips) > 0 {
-			dest.Address = net.IPAddress(ips[0].IP)
+		ips, err := resolver.LookupIPAddr(ctx, dest.Address.Domain())
+		if err != nil {
+			return nil, err
 		}
+		var chosen gonet.IP
+		for _, ip := range ips {
+			if len(ip.IP) > 0 {
+				chosen = ip.IP
+				break
+			}
+		}
+		if len(chosen) == 0 {
+			return nil, &gonet.DNSError{
+				Err:        "no such host",
+				Name:       dest.Address.Domain(),
+				IsNotFound: true,
+			}
+		}
+		dest.Address = net.IPAddress(chosen)
 	}
 	if obs := session.ProbeDialObserverFromContext(ctx); obs != nil {
 		if err := obs(ctx, dest.Network.SystemString(), dest.NetAddr()); err != nil {

@@ -3,6 +3,7 @@ package internet
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	gonet "net"
 	"sync/atomic"
 	"syscall"
@@ -321,6 +322,109 @@ func TestDefaultSystemDialerNilSockoptMultiIPHostnameSingleAttempt(t *testing.T)
 		host, _, herr := gonet.SplitHostPort(gotAdapter)
 		if herr != nil || gonet.ParseIP(host) == nil {
 			t.Fatalf("SimpleSystemDialer did not narrow domain to numeric IP: obs=%q adapter=%q", gotObs, gotAdapter)
+		}
+	})
+
+	t.Run("simple_system_dialer_resolution_error_fails_before_adapter", func(t *testing.T) {
+		prev := systemDialResolver
+		systemDialResolver = &gonet.Resolver{
+			PreferGo: true,
+			Dial: func(context.Context, string, string) (gonet.Conn, error) {
+				return nil, errors.New("dns resolver unreachable")
+			},
+		}
+		t.Cleanup(func() { systemDialResolver = prev })
+
+		adapter := &stubSystemDialerAdapter{}
+		sd := WithAdapter(adapter)
+		var obsCalls atomic.Int32
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ctx = session.ContextWithProbe(ctx)
+		ctx = session.ContextWithProbeDialObserver(ctx, func(context.Context, string, string) error {
+			obsCalls.Add(1)
+			return nil
+		})
+		conn, dialErr := sd.Dial(ctx, nil, dest, nil)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if dialErr == nil {
+			t.Fatal("SimpleSystemDialer.Dial succeeded despite DNS resolution error")
+		}
+		if got := adapter.calls.Load(); got != 0 {
+			t.Fatalf("SimpleSystemDialer called adapter %d times on DNS error, want 0", got)
+		}
+		if got := obsCalls.Load(); got != 0 {
+			t.Fatalf("SimpleSystemDialer invoked dial observer %d times on DNS error, want 0", got)
+		}
+	})
+
+	t.Run("simple_system_dialer_empty_resolution_fails_before_adapter", func(t *testing.T) {
+		pc, lerr := gonet.ListenPacket("udp", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		go func() {
+			buf := make([]byte, 1500)
+			for {
+				n, addr, rerr := pc.ReadFrom(buf)
+				if rerr != nil {
+					return
+				}
+				if n < 12 {
+					continue
+				}
+				qEnd := 12
+				for qEnd < n && buf[qEnd] != 0 {
+					qEnd += int(buf[qEnd]) + 1
+				}
+				if qEnd+5 > n {
+					continue
+				}
+				questionEnd := qEnd + 5
+				resp := make([]byte, 0, questionEnd)
+				resp = append(resp, buf[:questionEnd]...)
+				resp[2] = 0x81
+				resp[3] = 0x80
+				binary.BigEndian.PutUint16(resp[6:8], 0) // NOERROR, 0 answers
+				_, _ = pc.WriteTo(resp, addr)
+			}
+		}()
+		stubAddr := pc.LocalAddr().String()
+		prev := systemDialResolver
+		systemDialResolver = &gonet.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, _, _ string) (gonet.Conn, error) {
+				var rd gonet.Dialer
+				return rd.DialContext(ctx, "udp", stubAddr)
+			},
+		}
+		t.Cleanup(func() { systemDialResolver = prev })
+
+		adapter := &stubSystemDialerAdapter{}
+		sd := WithAdapter(adapter)
+		var obsCalls atomic.Int32
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ctx = session.ContextWithProbe(ctx)
+		ctx = session.ContextWithProbeDialObserver(ctx, func(context.Context, string, string) error {
+			obsCalls.Add(1)
+			return nil
+		})
+		conn, dialErr := sd.Dial(ctx, nil, dest, nil)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if dialErr == nil {
+			t.Fatal("SimpleSystemDialer.Dial succeeded despite empty DNS resolution")
+		}
+		if got := adapter.calls.Load(); got != 0 {
+			t.Fatalf("SimpleSystemDialer called adapter %d times on empty DNS result, want 0", got)
+		}
+		if got := obsCalls.Load(); got != 0 {
+			t.Fatalf("SimpleSystemDialer invoked dial observer %d times on empty DNS result, want 0", got)
 		}
 	})
 }

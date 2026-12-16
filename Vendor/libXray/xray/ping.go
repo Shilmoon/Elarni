@@ -25,8 +25,9 @@ const maxRunningCoreRouteRetries = 4
 var errRunningCoreRouteChanged = errors.New("running core route changed while queued")
 
 type runningCoreRouteInfo struct {
-	outboundTag string
-	owner       routing.FlowOwnerKey
+	outboundTag    string
+	defaultHandler outbound.Handler
+	owner          routing.FlowOwnerKey
 }
 
 // PingRunningCore checks a target through the running core's routing and shared ProbeScheduler,
@@ -66,7 +67,7 @@ func PingRunningCore(ctx context.Context, timeout int, rawURL, method string, sa
 			BypassCache:    true,
 			BypassCoalesce: true,
 		}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
-			curRoute, routeErr := verifyRunningCoreAdmittedRoute(server, sched, rawURL, routeInfo.outboundTag, staticKeys)
+			curRoute, routeErr := verifyRunningCoreAdmittedRoute(server, sched, rawURL, routeInfo, staticKeys)
 			if routeErr != nil {
 				return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: routeErr}
 			}
@@ -130,7 +131,7 @@ func TransferRunningCore(ctx context.Context, rawURL string, limits nodep.Transf
 			BypassCache:    true,
 			BypassCoalesce: true,
 		}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
-			curRoute, routeErr := verifyRunningCoreAdmittedRoute(server, sched, rawURL, routeInfo.outboundTag, staticKeys)
+			curRoute, routeErr := verifyRunningCoreAdmittedRoute(server, sched, rawURL, routeInfo, staticKeys)
 			if routeErr != nil {
 				return ProbeRunResult{Outcome: ProbeOutcomeCancelled, Err: routeErr}
 			}
@@ -180,6 +181,8 @@ func runningCoreProbeContext(rawURL string) (*core.Instance, *ProbeScheduler, ru
 	)
 	if routeInfo.outboundTag != "" {
 		staticKeys, desc, hasDesc = sched.OutboundDescriptorSnapshot(routeInfo.outboundTag)
+	} else if routeInfo.defaultHandler != nil {
+		staticKeys, desc, hasDesc = sched.defaultOutboundDescriptorSnapshot()
 	}
 	coreServerMu.Unlock()
 
@@ -206,7 +209,7 @@ func runningCoreProbeContext(rawURL string) (*core.Instance, *ProbeScheduler, ru
 	return server, sched, routeInfo, staticKeys, keys, nil
 }
 
-func verifyRunningCoreAdmittedRoute(server *core.Instance, sched *ProbeScheduler, rawURL, expectedTag string, expectedStaticKeys []string) (runningCoreRouteInfo, error) {
+func verifyRunningCoreAdmittedRoute(server *core.Instance, sched *ProbeScheduler, rawURL string, expected runningCoreRouteInfo, expectedStaticKeys []string) (runningCoreRouteInfo, error) {
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer != server || server == nil || !server.IsHealthy() || coreProbeScheduler != sched {
@@ -216,11 +219,16 @@ func verifyRunningCoreAdmittedRoute(server *core.Instance, sched *ProbeScheduler
 		sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 	}
 	curRoute := resolveRunningCoreRouteWithFallback(server, sched, rawURL)
-	if curRoute.outboundTag != expectedTag {
+	if curRoute.outboundTag != expected.outboundTag || curRoute.defaultHandler != expected.defaultHandler || curRoute.owner != expected.owner {
 		return runningCoreRouteInfo{}, errRunningCoreRouteChanged
 	}
-	if expectedTag != "" {
-		curStatic := sched.staticDescriptorKeys(expectedTag)
+	if expected.outboundTag != "" {
+		curStatic := sched.staticDescriptorKeys(expected.outboundTag)
+		if !slices.Equal(curStatic, expectedStaticKeys) {
+			return runningCoreRouteInfo{}, errRunningCoreRouteChanged
+		}
+	} else if expected.defaultHandler != nil {
+		curStatic := sched.defaultStaticDescriptorKeys()
 		if !slices.Equal(curStatic, expectedStaticKeys) {
 			return runningCoreRouteInfo{}, errRunningCoreRouteChanged
 		}
@@ -232,8 +240,10 @@ func resolveRunningCoreRouteWithFallback(server *core.Instance, sched *ProbeSche
 	routeInfo := resolveRunningCoreRoutedOutbound(server, rawURL)
 	if routeInfo.outboundTag == "" && server != nil {
 		if manager, ok := server.GetFeature(outbound.ManagerType()).(outbound.Manager); ok && manager != nil {
-			if def := manager.GetDefaultHandler(); def != nil && def.Tag() != "" {
+			if def := manager.GetDefaultHandler(); def != nil {
 				routeInfo.outboundTag = def.Tag()
+				routeInfo.defaultHandler = def
+				return routeInfo
 			}
 		}
 	}

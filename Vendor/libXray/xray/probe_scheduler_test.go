@@ -3675,3 +3675,385 @@ func TestProbeSchedulerCancelledQueuedFollowerOnAdmittedCallbackNeverRuns(t *tes
 	sched.Stop()
 	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
 }
+
+// Regression for Verify-2 Item #1: when the active core's default outbound handler is untagged
+// (outbounds[0] has no "tag"), PingRunningCore and TransferRunningCore MUST route through that
+// untagged default handler and pace its keys rather than substituting the first tagged outbound.
+func TestPingAndTransferRunningCoreUntaggedDefaultHandlerNotSubstituted(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/transfer", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, 64*1024))
+	})
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendSrv := &http.Server{Handler: mux}
+	go backendSrv.Serve(backendLn)
+	t.Cleanup(func() { _ = backendSrv.Close() })
+	backendAddr := backendLn.Addr().String()
+
+	startConnectProxy := func(hits *atomic.Int32) int {
+		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				hits.Add(1)
+				go func(conn net.Conn) {
+					defer conn.Close()
+					buf := make([]byte, 4096)
+					if _, rerr := conn.Read(buf); rerr != nil {
+						return
+					}
+					up, derr := net.Dial("tcp", backendAddr)
+					if derr != nil {
+						return
+					}
+					defer up.Close()
+					_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						b := make([]byte, 4096)
+						for {
+							n, rerr := conn.Read(b)
+							if n > 0 {
+								if _, werr := up.Write(b[:n]); werr != nil {
+									return
+								}
+							}
+							if rerr != nil {
+								return
+							}
+						}
+					}()
+					b2 := make([]byte, 32*1024)
+					for {
+						n, rerr := up.Read(b2)
+						if n > 0 {
+							if _, werr := conn.Write(b2[:n]); werr != nil {
+								break
+							}
+						}
+						if rerr != nil {
+							break
+						}
+					}
+					_ = conn.Close()
+					<-done
+				}(c)
+			}
+		}()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+
+	var hitsDefault, hitsOther atomic.Int32
+	portDefault := startConnectProxy(&hitsDefault)
+	portOther := startConnectProxy(&hitsOther)
+
+	cfgRaw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"dns": map[string]any{
+			"hosts": map[string]any{
+				"untagged-default.local": "127.0.0.1",
+				"other-proxy.local":      "127.0.0.1",
+			},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"rules":          []any{},
+		},
+		"outbounds": []any{
+			// Untagged default outbound (no "tag" field).
+			map[string]any{
+				"protocol": "http",
+				"settings": map[string]any{
+					"address": "untagged-default.local",
+					"port":    portDefault,
+				},
+				"streamSettings": map[string]any{
+					"network":     "tcp",
+					"security":    "none",
+					"tlsSettings": map[string]any{"serverName": "sni-default.example"},
+					"sockopt":     map[string]any{"domainStrategy": "UseIP"},
+				},
+			},
+			map[string]any{
+				"tag":      "other",
+				"protocol": "http",
+				"settings": map[string]any{
+					"address": "other-proxy.local",
+					"port":    portOther,
+				},
+				"streamSettings": map[string]any{
+					"network":     "tcp",
+					"security":    "none",
+					"tlsSettings": map[string]any{"serverName": "sni-other.example"},
+					"sockopt":     map[string]any{"domainStrategy": "UseIP"},
+				},
+			},
+		},
+	})
+	if err := RunXrayFromJSON(string(cfgRaw)); err != nil {
+		t.Fatalf("RunXrayFromJSON failed: %v", err)
+	}
+
+	sched := ActiveProbeScheduler()
+	if got := sched.PrimaryOutboundTag(); got != "" {
+		t.Fatalf("PrimaryOutboundTag() = %q for untagged default outbound, want empty", got)
+	}
+
+	if _, _, err := PingRunningCore(context.Background(), 2, "http://untagged-default-target.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204}); err != nil {
+		t.Fatalf("PingRunningCore via untagged default failed: %v", err)
+	}
+	if hitsDefault.Load() != 1 || hitsOther.Load() != 0 {
+		t.Fatalf("PingRunningCore routed to wrong outbound: default=%d other=%d", hitsDefault.Load(), hitsOther.Load())
+	}
+
+	// Verify untagged default's keys are paced while "other"'s keys were not charged.
+	defaultKeyRes := sched.Run(context.Background(), ProbeRequest{
+		Keys:           []string{"sni-default.example"},
+		MaxQueueWait:   10 * time.Millisecond,
+		BypassCache:    true,
+		BypassCoalesce: true,
+	}, func(context.Context, ProbeAdmission) ProbeRunResult {
+		return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+	})
+	if defaultKeyRes.Outcome != ProbeOutcomeQueueTimeout {
+		t.Fatalf("untagged default SNI key was not paced: %+v", defaultKeyRes)
+	}
+	otherKeyRes := sched.Run(context.Background(), ProbeRequest{
+		Keys:           []string{"sni-other.example"},
+		MaxQueueWait:   10 * time.Millisecond,
+		BypassCache:    true,
+		BypassCoalesce: true,
+	}, func(context.Context, ProbeAdmission) ProbeRunResult {
+		return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+	})
+	if otherKeyRes.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("unrelated tagged outbound key was unexpectedly paced: %+v", otherKeyRes)
+	}
+
+	tr, err := TransferRunningCore(context.Background(), "http://untagged-default-target.test/transfer", nodep.TransferLimits{
+		Pass:  32 * 1024,
+		Total: 3 * time.Second,
+		Idle:  2 * time.Second,
+	})
+	if err != nil || tr.Verdict != nodep.TransferOK {
+		t.Fatalf("TransferRunningCore via untagged default = %+v, err=%v; want TransferOK", tr, err)
+	}
+	if hitsDefault.Load() != 2 || hitsOther.Load() != 0 {
+		t.Fatalf("TransferRunningCore routed to wrong outbound: default=%d other=%d", hitsDefault.Load(), hitsOther.Load())
+	}
+}
+
+// Regression for Verify-2 Item #3: if a dynamic waiter's probe timeout or context expires
+// immediately before another probe releases the contested IP (before captureWaitAbort and the
+// observer's cancellation branch run), dispatchDynamicWaitersLocked MUST abort the expired waiter
+// rather than granting it and letting the timeout become failure evidence.
+func TestProbeSchedulerExpiredDynamicWaiterBeforeHolderReleaseNeverBecomesFailureEvidence(t *testing.T) {
+	for _, bypassCoalesce := range []bool{true, false} {
+		mode := "coalesced"
+		if bypassCoalesce {
+			mode = "inline"
+		}
+		t.Run("probe_timeout_before_holder_release_"+mode, func(t *testing.T) {
+			beforeGoroutines := baselineGoroutines()
+			baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+			clock := newFakeProbeClock(baseTime)
+			sched := NewProbeScheduler(ProbeSchedulerOptions{
+				SessionID:            "sess-exp-dyn-" + mode,
+				MaxGlobalConcurrency: 4,
+				MaxPerKeyConcurrency: 1,
+				MinKeySpacing:        DefaultProbeKeySpacing,
+				Clock:                clock,
+			})
+
+			holdStarted := make(chan struct{})
+			releaseHold := make(chan struct{})
+			holdDone := make(chan ProbeResult, 1)
+			go func() {
+				holdDone <- sched.Run(context.Background(), ProbeRequest{
+					Keys: []string{"holder-exp.example"}, TrackDialStart: true, BypassCoalesce: true,
+				}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+					if err := adm.MarkDialStart(ctx, "198.51.100.77:443"); err != nil {
+						return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+					}
+					close(holdStarted)
+					<-releaseHold
+					return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+				})
+			}()
+			<-holdStarted
+
+			// Advance past the 500ms spacing so releasing holder immediately makes the contested IP
+			// eligible under canStartDialLocked.
+			clock.Advance(DefaultProbeKeySpacing)
+
+			waiterTimedOut := make(chan struct{})
+			allowFnReturn := make(chan struct{})
+			markErrCh := make(chan error, 1)
+			resCh := make(chan ProbeResult, 1)
+			go func() {
+				resCh <- sched.Run(context.Background(), ProbeRequest{
+					Keys:           []string{"waiter-exp-" + mode + ".example"},
+					NetworkTimeout: 300 * time.Millisecond,
+					TrackDialStart: true,
+					BypassCoalesce: bypassCoalesce,
+					Compat: ProbeCompatibility{
+						EffectiveServerIdentity: "id-exp-dyn-" + mode,
+						DNSView:                 "dns",
+						Transport:               "vless|tcp|tls",
+						ProbeTarget:             "http://probe.test/",
+						ProbeType:               ProbeTypeOrdinary,
+					},
+				}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
+					// Keep obsCtx live until dispatchDynamicWaitersLocked runs so dw stays queued
+					// in s.dynamicWaiters at the instant holder releases the contested IP.
+					go func() {
+						markErrCh <- adm.MarkDialStart(context.Background(), "198.51.100.77:443")
+					}()
+					<-dialCtx.Done()
+					close(waiterTimedOut)
+					<-allowFnReturn
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: errors.New("dispatcher timed out")}
+				})
+			}()
+
+			waitCondition(t, 2*time.Second, "waiter queued in dynamicWaiters", func() bool {
+				sched.mu.Lock()
+				n := len(sched.dynamicWaiters)
+				sched.mu.Unlock()
+				return n == 1
+			})
+
+			// 1. Trigger waiter's network timeout BEFORE holder releases the contested IP.
+			clock.Advance(300 * time.Millisecond)
+			<-waiterTimedOut
+
+			// 2. Release holder while fn is still paused before captureWaitAbort -> triggers
+			// releaseSlotsLocked -> processLocked -> dispatchDynamicWaitersLocked!
+			close(releaseHold)
+			if hRes := <-holdDone; hRes.Outcome != ProbeOutcomeSuccess {
+				t.Fatalf("holder result = %+v, want success", hRes)
+			}
+
+			// 3. Expired dynamic waiter MUST be aborted with ErrProbeQueueTimeout, never granted!
+			markErr := <-markErrCh
+			if !errors.Is(markErr, ErrProbeQueueTimeout) {
+				t.Fatalf("expired dynamic waiter MarkDialStart err = %v, want ErrProbeQueueTimeout", markErr)
+			}
+
+			// 4. Now let fn return ProbeOutcomeFailed -> captureWaitAbort MUST see waitAbortErr
+			// and classify the probe as non-failure ProbeOutcomeQueueTimeout!
+			close(allowFnReturn)
+			res := <-resCh
+			if res.Outcome != ProbeOutcomeQueueTimeout || res.Outcome.IsFailureEvidence() || !errors.Is(res.Err, ErrProbeQueueTimeout) {
+				t.Fatalf("expired waiter released before captureWaitAbort = %+v (failure=%v), want non-failure ProbeOutcomeQueueTimeout",
+					res, res.Outcome.IsFailureEvidence())
+			}
+
+			sched.Stop()
+			assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+		})
+	}
+
+	t.Run("waiter_ctx_cancelled_before_dispatch_never_granted", func(t *testing.T) {
+		beforeGoroutines := baselineGoroutines()
+		baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+		clock := newFakeProbeClock(baseTime)
+		sched := NewProbeScheduler(ProbeSchedulerOptions{
+			SessionID:            "sess-exp-dwctx",
+			MaxGlobalConcurrency: 4,
+			MaxPerKeyConcurrency: 1,
+			MinKeySpacing:        DefaultProbeKeySpacing,
+			Clock:                clock,
+		})
+
+		holderSlotCh := make(chan *activeProbeSlot, 1)
+		releaseHold := make(chan struct{})
+		holdDone := make(chan ProbeResult, 1)
+		go func() {
+			holdDone <- sched.Run(context.Background(), ProbeRequest{
+				Keys: []string{"holder-dwctx.example"}, TrackDialStart: true, BypassCoalesce: true,
+			}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+				if err := adm.MarkDialStart(ctx, "198.51.100.78:443"); err != nil {
+					return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+				}
+				holderSlotCh <- adm.slot
+				<-releaseHold
+				return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+			})
+		}()
+		holderSlot := <-holderSlotCh
+		clock.Advance(DefaultProbeKeySpacing)
+
+		obsCtx, obsCancel := context.WithCancel(context.Background())
+		allowFnReturn := make(chan struct{})
+		markErrCh := make(chan error, 1)
+		resCh := make(chan ProbeResult, 1)
+		go func() {
+			resCh <- sched.Run(context.Background(), ProbeRequest{
+				Keys:           []string{"waiter-dwctx.example"},
+				NetworkTimeout: 5 * time.Second,
+				TrackDialStart: true,
+				BypassCoalesce: true,
+			}, func(_ context.Context, adm ProbeAdmission) ProbeRunResult {
+				go func() {
+					markErrCh <- adm.MarkDialStart(obsCtx, "198.51.100.78:443")
+				}()
+				<-allowFnReturn
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: errors.New("dial aborted")}
+			})
+		}()
+
+		waitCondition(t, 2*time.Second, "waiter queued in dynamicWaiters", func() bool {
+			sched.mu.Lock()
+			n := len(sched.dynamicWaiters)
+			sched.mu.Unlock()
+			return n == 1
+		})
+
+		// Cancel dw.ctx and immediately free the contested IP + dispatch while holding sched.mu
+		// so the observer goroutine cannot run removeDynamicWaiterLocked first.
+		sched.mu.Lock()
+		obsCancel()
+		sched.releaseSlotsLocked(holderSlot)
+		sched.dispatchDynamicWaitersLocked(clock.Now())
+		remaining := len(sched.dynamicWaiters)
+		sched.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("dynamicWaiters remaining after dispatch = %d, want 0", remaining)
+		}
+
+		markErr := <-markErrCh
+		if !errors.Is(markErr, ErrProbeCancelled) {
+			t.Fatalf("cancelled dw.ctx MarkDialStart err = %v, want ErrProbeCancelled", markErr)
+		}
+
+		close(allowFnReturn)
+		res := <-resCh
+		if res.Outcome != ProbeOutcomeCancelled || res.Outcome.IsFailureEvidence() {
+			t.Fatalf("cancelled dw.ctx waiter result = %+v (failure=%v), want non-failure ProbeOutcomeCancelled",
+				res, res.Outcome.IsFailureEvidence())
+		}
+
+		close(releaseHold)
+		<-holdDone
+		sched.Stop()
+		assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+	})
+}
