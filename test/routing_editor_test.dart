@@ -1092,5 +1092,86 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'delayed normalization preserves DNS undo convergence and pending-text ownership with duplicate domains',
+      (tester) async {
+        final normalizeGate = Completer<void>();
+        final normalizeStarted = Completer<void>();
+        final fake = StandaloneFakeRoutingExplain(
+          handler: editorDraftOverview,
+          gate: (operation, payload) async {
+            if (operation == 'routingDraft' && payload['op'] == 'normalize') {
+              if (!normalizeStarted.isCompleted) normalizeStarted.complete();
+              await normalizeGate.future;
+            }
+          },
+        );
+        final value = profile()
+          ..['ManagedSources'] = [
+            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+          ]
+          ..['DnsLookups'] = {
+            'Version': 1,
+            'Resolvers': [
+              {'Type': 'DoU', 'IP': '1.1.1.1'},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': ['a.example', 'a.example'], 'Lists': ['l1']},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': ['a.example', 'a.example'], 'Lists': ['l2']},
+            ],
+          };
+        await tester.binding.setSurfaceSize(const Size(1100, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final explain = RoutingExplainClient(fake);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(16),
+                child: RoutingEditor(
+                  json: jsonEncode(value),
+                  explain: explain,
+                  overviewSettle: Duration.zero,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await normalizeStarted.future;
+        // Switch to DNS and type pending text BEFORE initial normalization completes.
+        await tester.tap(find.text('DNS'));
+        await tester.pump();
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-field:dns-add:2')),
+          'delayed.internal',
+        );
+        await tester.pump();
+        // Release delayed normalization, then reorder resolver 2 up and undo the reorder.
+        normalizeGate.complete();
+        await tester.pumpAndSettle();
+        await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          'delayed.internal',
+        );
+        await tapShown(tester, find.byKey(const ValueKey('routing-undo:0')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          'delayed.internal',
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('routing-changes')),
+            matching: find.text('No changes'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
   });
 }

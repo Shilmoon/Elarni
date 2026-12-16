@@ -460,7 +460,23 @@ class _RoutingEditorState extends State<RoutingEditor> {
       }
     }
     final dns = readDnsLookups(profile);
-    writeDnsLookups(profile, dns);
+    writeDnsLookups(
+      profile,
+      DnsLookupsDraft(
+        rows: [
+          for (final row in dns.rows)
+            DnsLookupRow(
+              type: row.type,
+              url: row.url.trim(),
+              ip: row.ip.trim(),
+              domains: row.domains?.toSet().toList(),
+              lists: [...row.lists],
+            ),
+        ],
+        system: dns.system?.toList(),
+        domesticDomainsAbsent: dns.domesticDomainsAbsent,
+      ),
+    );
     return profile;
   }
 

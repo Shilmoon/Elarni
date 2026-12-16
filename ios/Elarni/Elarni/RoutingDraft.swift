@@ -74,7 +74,6 @@ struct RoutingDraftChange: Equatable {
 
 enum RoutingDraftDomainError: Error, Equatable {
   case invalidResponse
-  case responseTooLarge
 }
 
 /// Typed synchronous bridge to Rust `elarni-domain` `"routingDraft"` v1 with strict `schemaVersion == 1` validation.
@@ -101,8 +100,6 @@ enum RoutingDraftDomain {
       return try decodeDescribe(response)
     } catch RoutingStoreError.responseTooLarge {
       return try describePaged(before: before, after: after)
-    } catch RoutingDraftDomainError.responseTooLarge {
-      return try describePaged(before: before, after: after)
     }
   }
 
@@ -122,9 +119,6 @@ enum RoutingDraftDomain {
         ])
         page = try decodeDescribePage(response)
       } catch RoutingStoreError.responseTooLarge where limit > 1 {
-        limit /= 2
-        continue
-      } catch RoutingDraftDomainError.responseTooLarge where limit > 1 {
         limit /= 2
         continue
       }
