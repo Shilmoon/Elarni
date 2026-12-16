@@ -5965,7 +5965,7 @@ struct HitRefV2 {
     target: EffectiveTarget,
     matcher: String,
     normalized: String,
-    inverted_set: Vec<String>,
+    inverted_list_set: Option<std::sync::Arc<[String]>>,
 }
 
 fn find_overlaps_v2(
@@ -5999,17 +5999,17 @@ fn find_overlaps_v2(
         let inverted_list_set = ip_rule.set(true, true);
         let inverted_cidr_known = inverted_cidr_set.iter().all(|(_, e)| e.known());
         let inverted_list_known = inverted_list_set.iter().all(|(_, e)| e.known());
-        let canonical_inverted_keys = |set: &[(usize, &IpEntry)]| -> Vec<String> {
-            let mut keys: Vec<String> = set
+        let inverted_list_keys: Option<std::sync::Arc<[String]>> = if inverted_list_set.is_empty() {
+            None
+        } else {
+            let mut keys: Vec<String> = inverted_list_set
                 .iter()
                 .map(|(_, e)| normalize_explain_matcher(RuleField::Ips, &e.text))
                 .collect();
             keys.sort();
             keys.dedup();
-            keys
+            Some(keys.into())
         };
-        let inverted_cidr_keys = canonical_inverted_keys(&inverted_cidr_set);
-        let inverted_list_keys = canonical_inverted_keys(&inverted_list_set);
         if !hits.is_empty() {
             networks.prepare();
             let inverted_cidr_overlap = if !inverted_cidr_set.is_empty() && inverted_cidr_known {
@@ -6051,7 +6051,7 @@ fn find_overlaps_v2(
                     &norm,
                     false,
                     true,
-                    &[],
+                    None,
                     exact_earlier,
                     raw,
                     any_different,
@@ -6065,19 +6065,15 @@ fn find_overlaps_v2(
                 let norm = normalize_explain_matcher(RuleField::Ips, &entry.text);
                 let exact_earlier = exact_seen.get(&(RuleField::Ips, norm.clone())).copied();
                 let mut any_different = false;
-                let (entry_set_known, current_inverted_set, raw) = if entry.inverted {
+                let (entry_set_known, current_inverted_list_set, raw) = if entry.inverted {
                     let (known, keys, cached) = if entry.is_list {
                         (
                             inverted_list_known,
-                            inverted_list_keys.as_slice(),
+                            inverted_list_keys.as_deref(),
                             inverted_list_overlap.as_ref(),
                         )
                     } else {
-                        (
-                            inverted_cidr_known,
-                            inverted_cidr_keys.as_slice(),
-                            inverted_cidr_overlap.as_ref(),
-                        )
+                        (inverted_cidr_known, None, inverted_cidr_overlap.as_ref())
                     };
                     if let Some((raw, diff)) = cached {
                         any_different = *diff;
@@ -6091,7 +6087,7 @@ fn find_overlaps_v2(
                             any_different = true;
                         }
                     });
-                    (entry.known(), [].as_slice(), raw)
+                    (entry.known(), None, raw)
                 };
                 if let Some(view) = build_overlap_view_v2(
                     prepared,
@@ -6101,7 +6097,7 @@ fn find_overlaps_v2(
                     &norm,
                     entry.inverted,
                     entry_set_known,
-                    current_inverted_set,
+                    current_inverted_list_set,
                     exact_earlier,
                     raw,
                     any_different,
@@ -6125,7 +6121,7 @@ fn find_overlaps_v2(
                 target: rule.target,
                 matcher: text.clone(),
                 normalized: norm,
-                inverted_set: Vec::new(),
+                inverted_list_set: None,
             });
         }
         let ranks: Vec<usize> = (hits.len()..hits.len() + ip_rule.entries.len()).collect();
@@ -6135,14 +6131,10 @@ fn find_overlaps_v2(
             exact_seen
                 .entry((RuleField::Ips, norm.clone()))
                 .or_insert(order);
-            let inverted_set = if entry.inverted {
-                if entry.is_list {
-                    inverted_list_keys.clone()
-                } else {
-                    inverted_cidr_keys.clone()
-                }
+            let inverted_list_set = if entry.inverted && entry.is_list {
+                inverted_list_keys.clone()
             } else {
-                Vec::new()
+                None
             };
             hits.push(HitRefV2 {
                 rule_id: rule.id.clone(),
@@ -6150,7 +6142,7 @@ fn find_overlaps_v2(
                 target: rule.target,
                 matcher: entry.text.clone(),
                 normalized: norm,
-                inverted_set,
+                inverted_list_set,
             });
         }
         networks.add(&ip_rule, &ranks);
@@ -6168,7 +6160,7 @@ fn build_overlap_view_v2(
     norm: &str,
     entry_inverted: bool,
     entry_set_known: bool,
-    current_inverted_set: &[String],
+    current_inverted_list_set: Option<&[String]>,
     exact_earlier: Option<usize>,
     raw: Option<RawOverlap>,
     any_different: bool,
@@ -6212,8 +6204,9 @@ fn build_overlap_view_v2(
                     // IPv6 independently per inverted list set, so without loaded GeoIP assets
                     // an earlier inverted list rule provably covers this rule only when both rules
                     // share the exact same normalized inverted list set.
-                    let complete = !current_inverted_set.is_empty()
-                        && hits[earlier_idx].inverted_set == current_inverted_set;
+                    let complete = current_inverted_list_set.is_some_and(|current| {
+                        hits[earlier_idx].inverted_list_set.as_deref() == Some(current)
+                    });
                     (
                         1,
                         usize::from(complete),
