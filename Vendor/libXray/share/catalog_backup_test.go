@@ -181,3 +181,66 @@ func TestCatalogBackupKeepsRenamesFavoritesAndHiddenServers(t *testing.T) {
 		}
 	}
 }
+
+// Backups written by Desktop Dart, Android Kotlin, and Apple Swift (with hidden nodes,
+// renamed servers, favorites, providerProfile, manualRouting, groupOverrides, and host-specific
+// null/empty optional fields) must all validate, seal, open, and round-trip identically.
+func TestCatalogBackupCrossWriterRoundTripAndInvalidPassword(t *testing.T) {
+	const password = "cross-writer-backup-password"
+	const xrayConfig = `{"outbounds":[{"protocol":"freedom","tag":"proxy"}],"elarniGroups":[{"name":"PROXY","options":["one","two"],"selected":"two"}]}`
+	const tgConfig = `{"url":"tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"}`
+	const routeProfile = `{"Name":"Shared Rules","GlobalProxy":true,"BlockSites":["example.invalid"]}`
+
+	writers := map[string]string{
+		// Desktop Dart emits hiddenNodes: [] on local groups and omits null optional fields.
+		"desktop": `{"version":1,"selectedNodeId":"desk-n1","subscriptions":[` +
+			`{"id":"desk-local","name":"My servers","manualRouting":true,"nodes":[{"id":"desk-n1","name":"Custom NL","providerName":"NL-1","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":"ipv6","favorite":true},{"id":"desk-tg","name":"TG","format":"telegram","config":` + tgConfig + `}],"hiddenNodes":[{"id":"desk-h1","name":"Hidden NL","format":"xrayProfile","config":` + xrayConfig + `}]}],` +
+			`"routes":[{"id":"desk-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"desk-local","enabled":true,"edited":true}],` +
+			`"assignments":{"desk-local":"desk-r1"}}`,
+		// Android Kotlin emits selectedNodeId: null when unset and omits empty hiddenNodes.
+		"android": `{"version":1,"selectedNodeId":null,"subscriptions":[` +
+			`{"id":"and-remote","name":"Provider","url":"https://provider.invalid/sub","shareLink":"https://provider.invalid/sub","fallbackHosts":["fallback.invalid"],"fetchOptions":{"userAgent":"Elarni/1.0","refreshHours":"12"},"manualRouting":true,"nodes":[{"id":"and-n1","name":"Renamed","providerName":"Orig","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":"ipv4","favorite":true}],"hiddenNodes":[{"id":"and-h1","name":"Hidden","format":"xrayProfile","config":` + xrayConfig + `}]}],` +
+			`"routes":[{"id":"and-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"and-remote","enabled":true,"edited":false},{"id":"and-r2","profile":` + routeProfile + `,"enabled":false,"edited":true}],` +
+			`"assignments":{"and-remote":"and-r1"}}`,
+		// Apple Swift emits ipPreference: null and empty groupOverrides: {} / fallbackHosts: [] / fetchOptions: {}.
+		"apple": `{"version":1,"selectedNodeId":"app-n1","subscriptions":[` +
+			`{"id":"app-sub","name":"Apple Sub","url":"https://provider.invalid/feed","fallbackHosts":[],"fetchOptions":{},"manualRouting":true,"nodes":[{"id":"app-n1","name":"My Apple Node","providerName":"NL-Apple","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{"PROXY":"two"},"ipPreference":null,"favorite":true},{"id":"app-tg","name":"TG","format":"telegram","config":` + tgConfig + `,"groupOverrides":{},"ipPreference":null}],"hiddenNodes":[{"id":"app-h1","name":"Hidden Apple","format":"xrayProfile","config":` + xrayConfig + `,"groupOverrides":{},"ipPreference":null}]}],` +
+			`"routes":[{"id":"app-r1","profile":` + routeProfile + `,"providerProfile":` + routeProfile + `,"providerSubscriptionId":"app-sub","enabled":true,"edited":true}],` +
+			`"assignments":{"app-sub":"app-r1"}}`,
+	}
+
+	for writer, doc := range writers {
+		t.Run(writer, func(t *testing.T) {
+			sealed, err := SealCatalogBackup(json.RawMessage(doc), password)
+			if err != nil {
+				t.Fatalf("%s seal failed: %v", writer, err)
+			}
+			if strings.Contains(sealed, "provider.invalid") || strings.Contains(sealed, "Shared Rules") {
+				t.Fatalf("%s backup leaked plaintext", writer)
+			}
+			if _, err := OpenCatalogBackup(sealed, "wrong-cross-writer-password"); err == nil || err.Error() != "invalid_backup" {
+				t.Fatalf("%s wrong password expected invalid_backup, got %v", writer, err)
+			}
+			if _, err := OpenCatalogBackup(sealed, "short"); err == nil || err.Error() != "invalid_backup_password" {
+				t.Fatalf("%s short password expected invalid_backup_password, got %v", writer, err)
+			}
+			opened, err := OpenCatalogBackup(sealed, password)
+			if err != nil {
+				t.Fatalf("%s open failed: %v", writer, err)
+			}
+			validated, err := ValidateCatalogBackup(opened)
+			if err != nil {
+				t.Fatalf("%s validate after open failed: %v", writer, err)
+			}
+			if len(validated.Subscriptions) != 1 || !validated.Subscriptions[0].ManualRouting ||
+				len(validated.Subscriptions[0].HiddenNodes) != 1 ||
+				validated.Subscriptions[0].Nodes[0].ProviderName == "" ||
+				!validated.Subscriptions[0].Nodes[0].Favorite ||
+				validated.Subscriptions[0].Nodes[0].GroupOverrides["PROXY"] != "two" ||
+				len(validated.Routes) < 1 || validated.Routes[0].ProviderProfile == nil ||
+				len(validated.Assignments) != 1 {
+				t.Fatalf("%s round-trip lost fields: %+v", writer, validated)
+			}
+		})
+	}
+}

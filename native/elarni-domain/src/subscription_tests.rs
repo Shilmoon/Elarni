@@ -441,3 +441,171 @@ fn times_read_back_exactly() {
         &missed[..missed.len().min(3)]
     );
 }
+
+const CATALOG_BACKUP_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/catalog_backup.json"
+);
+
+fn format_catalog_backup_fixture(about: &str, cases: &[Value]) -> String {
+    let mut out = format!(
+        "{{\n \"schemaVersion\": 1,\n \"about\": {},\n \"cases\": [\n",
+        serde_json::to_string(about).unwrap()
+    );
+    for (index, case) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if index + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+#[test]
+fn catalog_backup_fixture_matches_the_library() {
+    let committed_text = std::fs::read_to_string(CATALOG_BACKUP_FIXTURE)
+        .expect("missing catalog_backup.json fixture");
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(committed["schemaVersion"], json!(1));
+    let about = committed["about"].as_str().unwrap();
+    let cases = committed["cases"].as_array().unwrap();
+    assert!(cases.len() >= 30, "expected 30+ cases, got {}", cases.len());
+
+    let mut seen_names = std::collections::HashSet::new();
+    let mut saw_hidden_fallback_regression = false;
+    let mut regenerated = Vec::with_capacity(cases.len());
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        assert!(seen_names.insert(name), "duplicate fixture case: {name}");
+        assert_eq!(case["operation"], json!("catalogBackup"), "{name}");
+        let payload = case["payload"].clone();
+        let (status, actual) = call("catalogBackup", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual["schemaVersion"], json!(1), "{name}: {actual}");
+        if name == "restore_per_app_hidden_direct_id_falls_back_to_shown_identity" {
+            saw_hidden_fallback_regression = true;
+            assert_eq!(actual["ok"], json!(true), "{name}: {actual}");
+            assert_eq!(
+                actual["restoredTargetNodeIds"],
+                json!({"dev-h": "new-shown-h-1"}),
+                "{name}: {actual}"
+            );
+            assert_eq!(
+                actual["remappedPerAppTargets"],
+                json!({"com.app": "node:new-shown-h-1"}),
+                "{name}: {actual}"
+            );
+            assert_eq!(actual["movedApps"], json!([]), "{name}: {actual}");
+        }
+        regenerated.push(json!({
+            "name": name,
+            "operation": "catalogBackup",
+            "payload": payload,
+            "response": actual,
+        }));
+    }
+    assert!(
+        saw_hidden_fallback_regression,
+        "missing hidden-direct-ID shown-identity fallback regression case"
+    );
+
+    let expected_text = format_catalog_backup_fixture(about, &regenerated);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(CATALOG_BACKUP_FIXTURE, &expected_text).unwrap();
+    }
+    let final_text = std::fs::read_to_string(CATALOG_BACKUP_FIXTURE).unwrap();
+    let final_doc: Value = serde_json::from_str(&final_text).unwrap();
+    for (committed_case, expected_case) in final_doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&regenerated)
+    {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(committed_case, expected_case, "stale fixture case '{name}'");
+    }
+    assert_eq!(
+        final_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting"
+    );
+}
+
+#[test]
+fn catalog_backup_malformed_requests_are_refused() {
+    let valid_export = json!({
+        "op": "exportPlan",
+        "subscriptions": [],
+        "routes": [],
+        "assignments": {},
+        "selectedNodeId": null,
+    });
+    let valid_restore = json!({
+        "op": "restorePlan",
+        "subscriptions": [],
+        "routes": [],
+        "assignments": {},
+        "selectedNodeId": null,
+        "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []},
+        "previousNodes": [],
+    });
+
+    for payload in [
+        // Non-object top-level payload & positional arrays.
+        json!(null),
+        json!(true),
+        json!(42),
+        json!("exportPlan"),
+        json!(["exportPlan", [], [], {}, null]),
+        json!(["restorePlan", [], [], {}, null, [[], [], []], []]),
+        // Missing, non-string, or unknown op.
+        json!({}),
+        json!({"op": null}),
+        json!({"op": 1}),
+        json!({"op": "unknownOp"}),
+        // Missing required fields (no #[serde(default)]).
+        json!({"op": "exportPlan"}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": []}),
+        json!({"op": "exportPlan", "subscriptions": [{"id": "s1", "name": "S1"}], "routes": [], "assignments": {}}),
+        json!({"op": "restorePlan"}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "nodes": [], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": [], "routeIds": []}, "previousNodes": []}),
+        // Positional arrays for nested structs/maps.
+        json!({"op": "exportPlan", "subscriptions": [["s1", "S1", true, false, false, []]], "routes": [], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [["r1", null]], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [], "assignments": []}),
+        json!({"op": "restorePlan", "subscriptions": [["s1", true, false, [], []]], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": [], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [["n1", "xrayProfile", null]], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [], "hiddenNodes": [["h1", "xrayProfile", null]]}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [["r1", null]], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": ["r"]}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": [[], [], []], "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [["p1", "xrayProfile", null]]}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": [], "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "perAppTargets": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "perAppProcesses": {}}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "perAppServerIds": "n1"}),
+        // Unknown fields (deny_unknown_fields at every level).
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [], "assignments": {}, "extra": 1}),
+        json!({"op": "exportPlan", "subscriptions": [{"id": "s1", "name": "S1", "isLocal": true, "hideUrl": false, "hasHiddenLocalNode": false, "shownNodeIds": [], "extra": 1}], "routes": [], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [{"id": "r1", "extra": 1}], "assignments": {}}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "extra": 1}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": [], "extra": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": "xrayProfile", "extra": 1}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        // Invalid enum / field types.
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": "xrayOutbound"}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [{"id": "p1", "format": "bogus"}]}),
+        json!({"op": "exportPlan", "subscriptions": [{"id": "s1", "name": "S1", "isLocal": true, "hideUrl": "yes", "hasHiddenLocalNode": false, "shownNodeIds": []}], "routes": [], "assignments": {}}),
+        json!({"op": "exportPlan", "subscriptions": [], "routes": [], "assignments": {}, "selectedNodeId": 123}),
+    ] {
+        let (status, reply) = call("catalogBackup", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+
+    // Sanity check valid baselines succeed.
+    assert_eq!(call("catalogBackup", valid_export).0, ELARNI_STATUS_OK);
+    assert_eq!(call("catalogBackup", valid_restore).0, ELARNI_STATUS_OK);
+}

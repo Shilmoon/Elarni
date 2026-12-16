@@ -405,6 +405,7 @@ struct NativeControlChecks {
     await record("perAppTargetRestoreCheck") { try await perAppTargetRestoreCheck(defaults: defaults) }
     await record("perAppTargetRestoreFallbackCheck") { try await perAppTargetRestoreFallbackCheck(defaults: defaults) }
     await record("perAppTargetRestoreHiddenCheck") { try await perAppTargetRestoreHiddenCheck(defaults: defaults) }
+    await record("catalogBackupContractCheck") { try await catalogBackupContractCheck(defaults: defaults) }
     await record("perAppTargetRefreshCheck") { try await perAppTargetRefreshCheck(defaults: defaults) }
     await record("missingTargetSettingsCheck") { try await missingTargetSettingsCheck(defaults: defaults) }
     await record("replacedTargetSettingsCheck") { try await replacedTargetSettingsCheck(defaults: defaults) }
@@ -4259,6 +4260,99 @@ struct NativeControlChecks {
         "\(String(describing: targets)), \(String(describing: hidden)) hidden servers")
     }
     print("PASS a restore gives the routing target to an app whose server the backup holds only hidden")
+  }
+
+  /// Shared Rust `catalogBackup` golden fixtures over live FFI, strict `schemaVersion == 1` validation
+  /// (including CFBoolean `true`), the hidden-direct-ID -> shown-identity fallback regression, and cross-writer restore.
+  static func catalogBackupContractCheck(defaults: UserDefaults) async throws {
+    for bad: Any in [NSNull(), 0, 2, "1", true, 1.5] {
+      let m: [String: Any] = ["schemaVersion": bad, "ok": true]
+      do { _ = try RoutingDomainDecoder.decodeCatalogBackupExportPlan(m); throw Failure(message: "export accepted \(bad)") } catch is RoutingStoreError {}
+      do { _ = try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(m); throw Failure(message: "restore accepted \(bad)") } catch is RoutingStoreError {}
+    }
+    let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+      .deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_backup.json")
+    guard let fixture = try JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any],
+          fixture["schemaVersion"] as? Int == 1, let cases = fixture["cases"] as? [[String: Any]], cases.count >= 30 else {
+      throw Failure(message: "invalid catalog_backup.json fixture")
+    }
+    for entry in cases {
+      guard let name = entry["name"] as? String, let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any], let op = payload["op"] as? String else {
+        throw Failure(message: "malformed catalog_backup.json case")
+      }
+      if op == "exportPlan" {
+        guard try RoutingDomainDecoder.catalogBackupExportPlan(payload) == RoutingDomainDecoder.decodeCatalogBackupExportPlan(expected) else {
+          throw Failure(message: "catalogBackup exportPlan mismatch on \(name)")
+        }
+      } else {
+        guard try RoutingDomainDecoder.catalogBackupRestorePlan(payload) == RoutingDomainDecoder.decodeCatalogBackupRestorePlan(expected) else {
+          throw Failure(message: "catalogBackup restorePlan mismatch on \(name)")
+        }
+      }
+    }
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-backup-contract-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let (store, selected, _) = try await twoSubscriptions(directory.appendingPathComponent("device"))
+    let selectedConfig = try store.outbound(nodeID: selected.node)
+    try TunnelCommandCoordinator(defaults: defaults).persist(.disconnected)
+    let manager = SwitchManager(plan: Data("{}".utf8)); manager.fixtureSession.fixtureStatus = .disconnected
+    let messenger = ControlMessenger()
+    let controller = TunnelMethodChannel(messenger: messenger, defaults: defaults, observesSystem: false,
+      makeSubscriptions: { store }, loadPreferences: { [manager] })
+    defer { withExtendedLifetime(controller) {} }
+    let savedSettings = defaults.data(forKey: "ElarniTunnelSettingsV1")
+    defer { defaults.set(savedSettings, forKey: "ElarniTunnelSettingsV1"); defaults.removeObject(forKey: TunnelMethodChannel.automationKey) }
+    let app = "/Applications/Regression.app/"
+    _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
+      "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
+    let diffCfg: [String: Any] = ["outbounds": [["protocol": "socks", "tag": "proxy", "settings": ["servers": [["address": "127.0.0.1", "port": 1086]]]]]]
+    let routeProfile: [String: Any] = ["Name": "Cross Writer Rules", "GlobalProxy": true, "BlockSites": ["example.invalid"],
+      "RemoteDNSType": "DoU", "DomesticDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSIP": "1.1.1.1"]
+    let doc: [String: Any] = [
+      "version": 1, "selectedNodeId": "shown-match",
+      "subscriptions": [
+        ["id": "sub-1", "name": "Local One", "nodes": [["id": "other-shown", "name": "Other", "format": "xrayProfile", "config": diffCfg]],
+         "hiddenNodes": [["id": selected.node, "name": "Hidden Same ID", "format": "xrayProfile", "config": diffCfg]]],
+        ["id": "sub-2", "name": "Remote Two", "url": "https://provider.invalid/feed", "manualRouting": true,
+         "nodes": [
+           ["id": "shown-match", "name": "My Renamed Server", "providerName": "Provider Server",
+            "format": "xrayProfile", "config": selectedConfig, "favorite": true, "ipPreference": "ipv6"],
+           ["id": "tg-1", "name": "TG", "format": "telegram",
+            "config": ["url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"]],
+         ],
+         "hiddenNodes": [["id": "hid-2", "name": "Hidden Two", "format": "xrayProfile", "config": diffCfg]]],
+      ],
+      "routes": [["id": "r-prov", "profile": routeProfile, "providerProfile": routeProfile,
+                  "providerSubscriptionId": "sub-2", "enabled": true, "edited": true]],
+      "assignments": ["sub-2": "r-prov"],
+    ]
+    let password = "cross-writer-backup-password"
+    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": doc, "password": password])["text"] as! String
+    let beforeSnapshot = store.snapshot() as NSDictionary
+    do {
+      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "wrong-backup-password", "headless": true, "content": sealed])
+      throw Failure(message: "wrong backup password was accepted")
+    } catch let failure as Failure where failure.message.hasPrefix("restoreCatalogBackup: ") {}
+    guard (store.snapshot() as NSDictionary).isEqual(beforeSnapshot),
+          try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String] == [app: "node:\(selected.node)"] else {
+      throw Failure(message: "wrong password modified catalog or per-app targets")
+    }
+    _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": sealed])
+    let subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    guard subs.count == 2, let sub2ID = subs[1]["id"] as? String,
+          let sub2Nodes = subs[1]["nodes"] as? [[String: Any]], sub2Nodes.count == 2,
+          let shownMatchID = sub2Nodes[0]["id"] as? String, shownMatchID != selected.node,
+          sub2Nodes[0]["name"] as? String == "My Renamed Server", sub2Nodes[0]["favorite"] as? Bool == true,
+          sub2Nodes[0]["ipPreference"] as? String == "ipv6", (subs[1]["hiddenNodes"] as? [Any])?.count == 1,
+          store.routing.isManual(subscriptionID: sub2ID), store.selectedNodeID() == shownMatchID else {
+      throw Failure(message: "cross-writer backup restore lost expected fields: \(subs)")
+    }
+    let targetsAfter = try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String]
+    guard targetsAfter == [app: "node:\(shownMatchID)"] else {
+      throw Failure(message: "hidden direct ID regression failed: expected node:\(shownMatchID), got \(String(describing: targetsAfter))")
+    }
+    print("PASS catalogBackup contract fixtures, schemaVersion==1 guard, hidden-ID shown-identity fallback, and cross-writer restore")
   }
 
   // While connected, an update that drops the server an app is routed through still publishes, as

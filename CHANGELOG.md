@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: backup export inclusion/exclusion filtering and restore ID/reference/per-app-target remapping now live in the shared Rust `elarni-domain` `catalogBackup` v1 operation across Desktop Dart, Android Kotlin, and Apple Swift (fixing hidden-selection restore drift and the Apple hidden-direct-ID per-app identity fallback order bug), while Go `share/catalog_backup.go` retains backup validation/encryption and each host keeps atomic staging/commit/rollback.
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.
 - For contributors: the retired Dart routing modules are gone (`rule_check.dart`, `geodata.dart`, `profile_lists.dart`, `idna_nfc.dart`, their tests, and the legacy `RoutingRules`/`ruleLabel`/`ruleName` helpers in `routing_overview.dart`); routing explain and geodata indexing live in Rust `elarni-domain`, covered by `routing_explain_tests.rs`, `geodata_tests.rs` and `test/routing_explain_test.dart`.
