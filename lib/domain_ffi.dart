@@ -24,6 +24,9 @@ final class ElarniDomainFailure extends FormatException {
 
   /// The native code refused the input syntax (ELARNI_STATUS_PARSE_ERROR).
   bool get parseError => status == ELARNI_STATUS_PARSE_ERROR;
+
+  /// The native response exceeded the FFI response cap (ELARNI_STATUS_RESPONSE_TOO_LARGE).
+  bool get responseTooLarge => status == ELARNI_STATUS_RESPONSE_TOO_LARGE;
 }
 
 final class ElarniDomainFfi {

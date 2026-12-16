@@ -58,6 +58,10 @@ pub struct NormalizeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct DescribeResponse {
     pub changes: Vec<RoutingChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -247,7 +251,36 @@ pub fn describe_changes(
         .into_iter()
         .map(|(change, _)| change)
         .collect();
-    DescribeResponse { changes }
+    DescribeResponse {
+        changes,
+        total: None,
+        has_more: None,
+    }
+}
+
+/// Computes a bounded page of user-facing changes between `before` and `after`, keeping
+/// `total` and `has_more` so large valid edits stay under the FFI response size cap while
+/// preserving every change's independent undo ID.
+pub fn describe_changes_paged(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+    offset: usize,
+    limit: usize,
+) -> DescribeResponse {
+    let all: Vec<RoutingChange> = describe_with_plans(before, after)
+        .into_iter()
+        .map(|(change, _)| change)
+        .collect();
+    let total = all.len();
+    let start = offset.min(total);
+    let end = start.saturating_add(limit).min(total);
+    let has_more = end < total;
+    let changes = all.into_iter().skip(start).take(end - start).collect();
+    DescribeResponse {
+        changes,
+        total: Some(total),
+        has_more: Some(has_more),
+    }
 }
 
 /// Independently reverts the single change named by `change_id` on a clone of `after`.

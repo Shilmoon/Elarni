@@ -857,6 +857,19 @@ fn routing_draft(payload: Value) -> (ElarniStatus, Value) {
             {
                 return invalid();
             }
+            if obj.contains_key("offset") && !obj.contains_key("limit") {
+                return invalid();
+            }
+            if let Some(raw_offset) = obj.get("offset")
+                && raw_offset.as_u64().is_none()
+            {
+                return invalid();
+            }
+            if let Some(raw_limit) = obj.get("limit")
+                && !raw_limit.as_u64().is_some_and(|n| n > 0)
+            {
+                return invalid();
+            }
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct Payload {
@@ -864,14 +877,27 @@ fn routing_draft(payload: Value) -> (ElarniStatus, Value) {
                 _op: String,
                 before: serde_json::Map<String, Value>,
                 after: serde_json::Map<String, Value>,
+                #[serde(default)]
+                offset: Option<usize>,
+                #[serde(default)]
+                limit: Option<usize>,
             }
             let Ok(request) = serde_json::from_value::<Payload>(payload) else {
                 return invalid();
             };
-            explained(crate::routing_draft::describe_changes(
-                &request.before,
-                &request.after,
-            ))
+            if let Some(limit) = request.limit {
+                explained(crate::routing_draft::describe_changes_paged(
+                    &request.before,
+                    &request.after,
+                    request.offset.unwrap_or(0),
+                    limit,
+                ))
+            } else {
+                explained(crate::routing_draft::describe_changes(
+                    &request.before,
+                    &request.after,
+                ))
+            }
         }
         "undo" => {
             if !obj.get("before").is_some_and(Value::is_object)

@@ -30,6 +30,7 @@ Java_com_elarni_NativeBindings_domain(JNIEnv *env, jobject self, jbyteArray inpu
         if (result) (*env)->SetByteArrayRegion(env, result, 0, (jsize)output.len, (const jbyte *)output.data);
     } else {
         fail(env, status == ELARNI_STATUS_PER_APP_TARGET_CHAINED ? "per_app_target_chained"
+                  : status == ELARNI_STATUS_RESPONSE_TOO_LARGE ? "response_too_large"
                   : status == ELARNI_STATUS_COMPILE_ERROR ? "unsupported_profile" : "invalid_input");
     }
     elarni_buffer_free(output);

@@ -267,4 +267,45 @@ class RoutingChangesContractTest {
         assertTrue(changes[2].rawKey)
         assertEquals("profileName", changes[2].subject)
     }
+
+    @Test
+    fun describeFallsBackToPagedRequestsOnResponseTooLargeAndPropagatesFailures() {
+        val all = listOf(
+            obj("id" to "rule:add:direct:site:a.example", "sign" to "+", "kind" to "ruleAdded", "rule" to "a.example", "to" to "direct", "network" to false),
+            obj("id" to "rule:add:direct:site:b.example", "sign" to "+", "kind" to "ruleAdded", "rule" to "b.example", "to" to "direct", "network" to false),
+            obj("id" to "rule:add:direct:site:c.example", "sign" to "+", "kind" to "ruleAdded", "rule" to "c.example", "to" to "direct", "network" to false),
+        )
+        val seenLimits = mutableListOf<Int?>()
+        val pagedDomain: (String, JSONObject) -> JSONObject = { op, payload ->
+            assertEquals("routingDraft", op)
+            val limit = if (payload.has("limit")) payload.getInt("limit") else null
+            seenLimits += limit
+            if (limit == null || limit > 2) throw AppFailure("response_too_large")
+            val offset = payload.optInt("offset", 0)
+            val end = minOf(offset + limit, all.size)
+            obj(
+                "schemaVersion" to 1,
+                "changes" to JSONArray(all.subList(offset, end)),
+                "total" to all.size,
+                "hasMore" to (end < all.size),
+            )
+        }
+        val changes = RoutingChanges.describe(obj(), obj(), pagedDomain)
+        assertEquals(listOf("a.example", "b.example", "c.example"), changes.map { it.subject })
+        assertNull(seenLimits.first())
+
+        // Non-size failures remain failures instead of silently becoming an empty change list.
+        val failure = assertThrows(AppFailure::class.java) {
+            RoutingChanges.describe(obj(), obj()) { _, _ -> throw AppFailure("invalid_input") }
+        }
+        assertEquals("invalid_input", failure.code)
+
+        // Malformed paged responses fail strictly.
+        assertThrows(AppFailure::class.java) {
+            RoutingDraftDomain.decodeDescribePage(obj("schemaVersion" to 1, "changes" to JSONArray(), "total" to -1, "hasMore" to false))
+        }
+        assertThrows(AppFailure::class.java) {
+            RoutingDraftDomain.decodeDescribePage(obj("schemaVersion" to 1, "changes" to JSONArray(), "total" to 1.0, "hasMore" to false))
+        }
+    }
 }

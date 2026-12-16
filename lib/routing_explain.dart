@@ -85,7 +85,15 @@ Map<String, Object?> routingDraftNormalizePayload(Map<String, Object?> profile) 
 Map<String, Object?> routingDraftDescribePayload({
   required Map<String, Object?> before,
   required Map<String, Object?> after,
-}) => {'op': 'describe', 'before': before, 'after': after};
+  int? offset,
+  int? limit,
+}) => {
+  'op': 'describe',
+  'before': before,
+  'after': after,
+  if (limit != null) 'limit': limit,
+  if (limit != null && offset != null) 'offset': offset,
+};
 
 Map<String, Object?> routingDraftUndoPayload({
   required Map<String, Object?> before,
@@ -839,6 +847,35 @@ final class RoutingDraftDescribeData extends _Value {
 
   @override
   List<Object?> get _props => [changes];
+}
+
+/// One bounded page of `routingDraft` `op: "describe"` when `limit` is passed.
+final class RoutingDraftDescribePage extends _Value {
+  const RoutingDraftDescribePage({
+    required this.changes,
+    required this.total,
+    required this.hasMore,
+  });
+
+  factory RoutingDraftDescribePage.fromMap(Map<String, Object?> m) {
+    m.checkSchema('RoutingDraftDescribePage');
+    final total = m.numInt('total');
+    if (total < 0) {
+      throw const FormatException('RoutingDraftDescribePage: negative total');
+    }
+    return RoutingDraftDescribePage(
+      changes: [for (final item in m.objs('changes')) RoutingDraftChange.fromMap(item)],
+      total: total,
+      hasMore: m.flag('hasMore'),
+    );
+  }
+
+  final List<RoutingDraftChange> changes;
+  final int total;
+  final bool hasMore;
+
+  @override
+  List<Object?> get _props => [changes, total, hasMore];
 }
 
 /// `routingDraft` `op: "undo"` response (`UndoResponse`).

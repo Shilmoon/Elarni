@@ -70,13 +70,59 @@ object RoutingDraftDomain {
         return decodeNormalize(response)
     }
 
+    internal data class DescribePage(
+        val changes: List<RoutingDraftChange>,
+        val total: Int,
+        val hasMore: Boolean,
+    )
+
     fun describe(
         before: JSONObject,
         after: JSONObject,
         domain: (String, JSONObject) -> JSONObject = Native::domain,
-    ): List<RoutingDraftChange> {
+    ): List<RoutingDraftChange> = try {
         val response = domain("routingDraft", obj("op" to "describe", "before" to before, "after" to after))
-        return decodeDescribe(response)
+        decodeDescribe(response)
+    } catch (error: AppFailure) {
+        if (error.code != "response_too_large") throw error
+        describePaged(before, after, domain)
+    }
+
+    private fun describePaged(
+        before: JSONObject,
+        after: JSONObject,
+        domain: (String, JSONObject) -> JSONObject,
+    ): List<RoutingDraftChange> {
+        val changes = mutableListOf<RoutingDraftChange>()
+        var offset = 0
+        var limit = 10_000
+        while (true) {
+            val page = try {
+                decodeDescribePage(
+                    domain(
+                        "routingDraft",
+                        obj(
+                            "op" to "describe",
+                            "before" to before,
+                            "after" to after,
+                            "offset" to offset,
+                            "limit" to limit,
+                        ),
+                    ),
+                )
+            } catch (error: AppFailure) {
+                if (error.code == "response_too_large" && limit > 1) {
+                    limit /= 2
+                    continue
+                }
+                throw error
+            }
+            if (page.changes.isEmpty() && page.hasMore) throw AppFailure("invalid_input")
+            changes.addAll(page.changes)
+            offset += page.changes.size
+            if (!page.hasMore) break
+        }
+        return changes
     }
 
     fun undo(
@@ -127,6 +173,18 @@ object RoutingDraftDomain {
     internal fun decodeDescribe(response: JSONObject): List<RoutingDraftChange> = try {
         requireSchemaV1(response)
         response.strictArray("changes").strictObjects().map(::decodeChange)
+    } catch (error: AppFailure) {
+        throw error
+    } catch (error: JSONException) {
+        throw AppFailure("invalid_input", error)
+    }
+
+    internal fun decodeDescribePage(response: JSONObject): DescribePage = try {
+        requireSchemaV1(response)
+        val total = response.strictNonNegativeInt("total")
+        val hasMore = response.strictBoolean("hasMore")
+        val changes = response.strictArray("changes").strictObjects().map(::decodeChange)
+        DescribePage(changes, total, hasMore)
     } catch (error: AppFailure) {
         throw error
     } catch (error: JSONException) {
@@ -257,6 +315,14 @@ object RoutingDraftDomain {
 
     private fun JSONObject.strictBoolean(key: String): Boolean =
         opt(key) as? Boolean ?: throw AppFailure("invalid_input")
+
+    private fun JSONObject.strictNonNegativeInt(key: String): Int {
+        val raw = opt(key)
+        if (raw !is Int && raw !is Long) throw AppFailure("invalid_input")
+        val value = (raw as Number).toLong()
+        if (value < 0L || value > Int.MAX_VALUE.toLong()) throw AppFailure("invalid_input")
+        return value.toInt()
+    }
 
     private fun JSONObject.strictObject(key: String): JSONObject =
         opt(key) as? JSONObject ?: throw AppFailure("invalid_input")

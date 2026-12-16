@@ -11,6 +11,7 @@ enum RoutingStoreError: Error {
   // Selectors whose codes the geofiles lack although a Proxy rule or another reference needs them.
   case missingGeodata([String])
   case routeModelTooLarge
+  case responseTooLarge
   // A geofile the core would load whole is over 64 MiB.
   case geofileTooLarge
 }
@@ -1612,6 +1613,7 @@ enum RoutingDomainDecoder {
 
   static func request(_ operation: String, payload: [String: Any]) throws -> [String: Any] {
     let reply = try requestStatus(operation, payload: payload)
+    if reply.status == ELARNI_STATUS_RESPONSE_TOO_LARGE { throw RoutingStoreError.responseTooLarge }
     guard reply.status == ELARNI_STATUS_OK, let response = reply.response else { throw RoutingStoreError.invalidImport }
     return response
   }
@@ -1621,11 +1623,12 @@ enum RoutingDomainDecoder {
   private static let explainQueue = DispatchQueue(label: "elarni.mac.routing-explain", qos: .userInitiated)
 
   enum ExplainError: Error, Equatable, Sendable {
-    case invalidRouting, notAListRule, nativeUnavailable
+    case invalidRouting, notAListRule, responseTooLarge, nativeUnavailable
     var code: String {
       switch self {
       case .invalidRouting: "invalid_routing"
       case .notAListRule: "not_a_list_rule"
+      case .responseTooLarge: "response_too_large"
       case .nativeUnavailable: "native_unavailable"
       }
     }
@@ -1665,6 +1668,9 @@ enum RoutingDomainDecoder {
   }
 
   static func explainFailure(operation: String, status: ElarniStatus, response: [String: Any]?) -> ExplainError {
+    if status == ELARNI_STATUS_RESPONSE_TOO_LARGE && operation == "routingDraft" {
+      return .responseTooLarge
+    }
     guard status == ELARNI_STATUS_PARSE_ERROR else { return .nativeUnavailable }
     let code = response?["code"] as? String
     switch operation {

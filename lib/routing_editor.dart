@@ -177,6 +177,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
     RuleAction.direct,
   ];
   bool? _proxyFallback;
+  bool _initialNormalized = false;
+  late String _initialRawJson;
+  late Map<String, dynamic> _initialRawProfile;
+  late Map<String, String> _initialListTexts;
+  Object? _initialRouteOrder;
+  Object? _initialGlobalProxy;
 
   late LatestRequest<RoutingOverviewData> _overview =
       LatestRequest<RoutingOverviewData>(settle: widget.overviewSettle)
@@ -226,6 +232,9 @@ class _RoutingEditorState extends State<RoutingEditor> {
     super.initState();
     _section = widget.initialSection;
     final profile = Map<String, dynamic>.from(jsonDecode(widget.json) as Map);
+    _initialRawProfile = _cloneProfile(profile);
+    _initialRouteOrder = profile['RouteOrder'];
+    _initialGlobalProxy = profile['GlobalProxy'];
     for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
       _geofileTexts[key] = '${profile[key] ?? profile[alias] ?? ''}';
       for (final name in [key, alias]) {
@@ -233,8 +242,12 @@ class _RoutingEditorState extends State<RoutingEditor> {
       }
     }
     _load(profile);
+    _initialListTexts = {
+      for (final key in _lists) key: _fields[key]!.text,
+    };
     _baseline = _compose();
     _baselineJson = jsonEncode(_baseline);
+    _initialRawJson = _baselineJson;
     _syncNormalize(_profile, notify: false);
     _syncDescribe(_baseline, _baselineJson, notify: false);
     _syncOverview(_baselineJson, notify: false);
@@ -356,9 +369,6 @@ class _RoutingEditorState extends State<RoutingEditor> {
           lists: [...row.lists],
         ),
     ];
-    final carryPending = _dnsRows.any(
-      (row) => row.add.text.isNotEmpty || row.stash.isNotEmpty,
-    );
     setState(() => _undoing = true);
     try {
       final undone = await client.routingDraftUndo(
@@ -372,6 +382,11 @@ class _RoutingEditorState extends State<RoutingEditor> {
         return;
       }
       final nextProfile = undone.cloneProfile();
+      // Re-evaluate pending text after the await so text typed while Undo was
+      // in flight is carried over instead of discarded.
+      final carryPending = _dnsRows.any(
+        (row) => row.add.text.isNotEmpty || row.stash.isNotEmpty,
+      );
       List<int?>? pendingMatches;
       if (carryPending) {
         final nextDns = readDnsLookups(nextProfile);
@@ -409,10 +424,103 @@ class _RoutingEditorState extends State<RoutingEditor> {
     }
   }
 
+  Map<String, dynamic> _composeNormalizedBaseline(Map<String, dynamic> normalized) {
+    final profile = _cloneProfile(normalized);
+    profile['FakeDNS'] ??= profile['FakeDns'] ?? 'false';
+    profile['UseChunkFiles'] ??= 'true';
+    for (final key in _lists) {
+      final value = profile[key];
+      final text = value is List ? value.join('\n') : value?.toString() ?? '';
+      profile[key] = text
+          .trim()
+          .split(RegExp(r'[\r\n]+'))
+          .map((item) => item.trim())
+          .where((item) => item.isNotEmpty)
+          .toSet()
+          .toList();
+    }
+    final nameText = (profile['Name']?.toString() ?? '').trim();
+    profile['Name'] = nameText.isEmpty ? null : nameText;
+    for (final alias in const [
+      'RemoteDNSIp',
+      'RemoteDns',
+      'DomesticDNSIp',
+      'DomesticDns',
+      'FakeDns',
+    ]) {
+      profile.remove(alias);
+    }
+    for (final MapEntry(key: key, value: alias) in _geofiles.entries) {
+      for (final name in [key, alias]) {
+        if (_geofileSaved.containsKey(name)) {
+          profile[name] = _geofileSaved[name];
+        } else {
+          profile.remove(name);
+        }
+      }
+    }
+    final dns = readDnsLookups(profile);
+    writeDnsLookups(profile, dns);
+    return profile;
+  }
+
+  void _applyNormalized(RoutingDraftNormalizeData normalized) {
+    if (!_initialNormalized) {
+      _initialNormalized = true;
+      final normalizedProfile = normalized.cloneProfile();
+      final unedited =
+          jsonEncode(_compose()) == _initialRawJson &&
+          _dnsRows.every((row) => row.add.text.isEmpty) &&
+          _systemAdd.text.isEmpty;
+      if (unedited) {
+        _routeOrder = normalized.routeOrder;
+        _proxyFallback = normalized.proxyFallback;
+        _load(normalizedProfile);
+        _baseline = _compose();
+        _baselineJson = jsonEncode(_baseline);
+      } else {
+        _baseline = _composeNormalizedBaseline(normalizedProfile);
+        _baselineJson = jsonEncode(_baseline);
+        if (_profile['RouteOrder'] == _initialRouteOrder) {
+          _routeOrder = normalized.routeOrder;
+        }
+        if (_profile['GlobalProxy'] == _initialGlobalProxy) {
+          _proxyFallback = normalized.proxyFallback;
+        }
+        for (final key in _lists) {
+          final controller = _fields[key];
+          if (controller != null && controller.text == _initialListTexts[key]) {
+            final value = normalizedProfile[key];
+            controller.text = value is List
+                ? value.join('\n')
+                : value?.toString() ?? '';
+          }
+        }
+        for (final alias in const [
+          'RemoteDNSIp',
+          'RemoteDns',
+          'DomesticDNSIp',
+          'DomesticDns',
+          'FakeDns',
+        ]) {
+          _profile.remove(alias);
+        }
+        for (final key in const ['RemoteDNSIP', 'DomesticDNSIP', 'FakeDNS']) {
+          if (_profile[key] == _initialRawProfile[key] &&
+              normalizedProfile.containsKey(key)) {
+            _profile[key] = normalizedProfile[key];
+          }
+        }
+      }
+      return;
+    }
+    _routeOrder = normalized.routeOrder;
+    _proxyFallback = normalized.proxyFallback;
+  }
+
   void _onDraftNormalizeChanged() {
     if (_draftNormalize.value case final normalized?) {
-      _routeOrder = normalized.routeOrder;
-      _proxyFallback = normalized.proxyFallback;
+      _applyNormalized(normalized);
     }
     if (mounted) setState(() {});
   }
@@ -423,21 +531,24 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   void _syncNormalize(Map<String, dynamic> profile, {required bool notify}) {
     final client = widget.explain;
-    final key = (
-      client,
-      client.cacheEpoch,
-      profile['RouteOrder'],
-      profile['GlobalProxy'],
-    );
+    final key = !_initialNormalized
+        ? (client, client.cacheEpoch, 'initial', _initialRawJson)
+        : (
+            client,
+            client.cacheEpoch,
+            profile['RouteOrder'],
+            profile['GlobalProxy'],
+          );
     if (_draftNormalize.key == key &&
         (_draftNormalize.hasValue || _draftNormalize.pending)) {
       return;
     }
-    final snapshot = _cloneProfile(profile);
+    final snapshot = _cloneProfile(
+      !_initialNormalized ? _initialRawProfile : profile,
+    );
     final cached = client.peekDraftNormalize(snapshot);
     if (cached != null) {
-      _routeOrder = cached.routeOrder;
-      _proxyFallback = cached.proxyFallback;
+      _applyNormalized(cached);
       _draftNormalize.resolve(key, cached, notify: notify);
       return;
     }
@@ -525,8 +636,8 @@ class _RoutingEditorState extends State<RoutingEditor> {
 
   /// The profile as it opened, written as Save writes it, so only edits
   /// count as changes.
-  late final Map<String, dynamic> _baseline;
-  late final String _baselineJson;
+  late Map<String, dynamic> _baseline;
+  late String _baselineJson;
 
   @override
   void dispose() {
@@ -1839,7 +1950,10 @@ class _RoutingEditorState extends State<RoutingEditor> {
         ),
         ChangesPanel(
           changes: changes,
-          onUndo: _undoing || _draftDescribe.pending ? null : _undo,
+          failed: _draftDescribe.error != null,
+          onUndo: _undoing || _draftDescribe.pending || _draftDescribe.error != null
+              ? null
+              : _undo,
         ),
       ],
     );

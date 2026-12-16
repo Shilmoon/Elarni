@@ -7,8 +7,9 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use crate::ffi::{
-    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ElarniBuffer, ElarniStatus,
-    elarni_buffer_free, elarni_handle_free, elarni_handle_new, elarni_request,
+    ELARNI_STATUS_INVALID_ARGUMENT, ELARNI_STATUS_OK, ELARNI_STATUS_RESPONSE_TOO_LARGE,
+    ElarniBuffer, ElarniStatus, elarni_buffer_free, elarni_handle_free, elarni_handle_new,
+    elarni_request,
 };
 
 const FIXTURE: &str = concat!(
@@ -953,6 +954,14 @@ fn ffi_rejects_malformed_shapes_positional_arrays_externally_tagged_enums_and_un
         json!({"op": "describe", "before": {}, "after": []}),
         json!({"op": "describe", "before": null, "after": {}}),
         json!({"op": "describe", "before": {}, "after": {}, "extra": true}),
+        json!({"op": "describe", "before": {}, "after": {}, "offset": 0}),
+        json!({"op": "describe", "before": {}, "after": {}, "limit": 0}),
+        json!({"op": "describe", "before": {}, "after": {}, "limit": -1}),
+        json!({"op": "describe", "before": {}, "after": {}, "limit": 1.0}),
+        json!({"op": "describe", "before": {}, "after": {}, "limit": "10"}),
+        json!({"op": "describe", "before": {}, "after": {}, "offset": -1, "limit": 10}),
+        json!({"op": "describe", "before": {}, "after": {}, "offset": 1.5, "limit": 10}),
+        json!({"op": "describe", "before": {}, "after": {}, "offset": true, "limit": 10}),
         // undo shape violations & unknown fields.
         json!({"op": "undo", "before": {}, "after": {}, "changeId": 123}),
         json!({"op": "undo", "before": {}, "after": {}, "changeId": null}),
@@ -1284,4 +1293,112 @@ fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() 
     }));
     assert_eq!(status, ELARNI_STATUS_OK);
     assert_eq!(exact_equal["changes"], json!([]));
+}
+
+#[test]
+fn large_valid_100k_additions_describe_via_pagination_and_undo_independently() {
+    let handle = Handle::new();
+    let total_rules = 100_000usize;
+    let rules: Vec<Value> = (0..total_rules)
+        .map(|i| Value::String(format!("domain:s{i}.example")))
+        .collect();
+    let before = json!({
+        "Name": "Large",
+        "RouteOrder": "block-direct-proxy",
+        "GlobalProxy": "true",
+        "DirectSites": []
+    });
+    let after = json!({
+        "Name": "Large",
+        "RouteOrder": "block-direct-proxy",
+        "GlobalProxy": "true",
+        "DirectSites": rules
+    });
+
+    // Confirm decodeRouting accepts the 100,000-rule profile.
+    let decode_req = serde_json::to_vec(&json!({
+        "schemaVersion": 1,
+        "operation": "decodeRouting",
+        "payload": {"content": serde_json::to_string(&after).unwrap()}
+    }))
+    .unwrap();
+    let (decode_status, _) = handle.call_raw(&decode_req);
+    assert_eq!(decode_status, ELARNI_STATUS_OK);
+
+    // Unpaginated describe exceeds the 12 MiB FFI response cap.
+    let (single_status, single_body) = handle.call(json!({
+        "op": "describe",
+        "before": before,
+        "after": after
+    }));
+    assert_eq!(single_status, ELARNI_STATUS_RESPONSE_TOO_LARGE);
+    assert_eq!(single_body, Value::Null);
+
+    // Paged describe retrieves all 100,000 changes with exact total/hasMore metadata.
+    let page_size = 10_000usize;
+    let mut offset = 0usize;
+    let mut collected: Vec<Value> = Vec::with_capacity(total_rules);
+    let mut pages = 0usize;
+    loop {
+        let (status, page) = handle.call(json!({
+            "op": "describe",
+            "before": before,
+            "after": after,
+            "offset": offset,
+            "limit": page_size
+        }));
+        assert_eq!(status, ELARNI_STATUS_OK, "page {pages} failed");
+        assert_eq!(page["schemaVersion"], json!(1));
+        assert_eq!(page["total"], json!(total_rules));
+        let items = page["changes"].as_array().expect("changes array");
+        collected.extend(items.iter().cloned());
+        offset += items.len();
+        pages += 1;
+        let has_more = page["hasMore"].as_bool().expect("hasMore bool");
+        if !has_more {
+            break;
+        }
+    }
+    assert_eq!(pages, 10);
+    assert_eq!(collected.len(), total_rules);
+    assert_eq!(collected[0]["rule"], json!("domain:s0.example"));
+    assert_eq!(
+        collected[total_rules - 1]["rule"],
+        json!(format!("domain:s{}.example", total_rules - 1))
+    );
+
+    // Undoing one rule from the 100,000-rule edit succeeds and drops only that rule.
+    let target_id = collected[42_000]["id"].as_str().unwrap().to_owned();
+    let (undo_status, undone) = handle.call(json!({
+        "op": "undo",
+        "before": before,
+        "after": after,
+        "changeId": target_id
+    }));
+    assert_eq!(undo_status, ELARNI_STATUS_OK);
+    let remaining = undone["profile"]["DirectSites"]
+        .as_array()
+        .expect("DirectSites array");
+    assert_eq!(remaining.len(), total_rules - 1);
+    assert!(
+        !remaining
+            .iter()
+            .any(|v| v.as_str() == Some("domain:s42000.example"))
+    );
+    assert_eq!(remaining[0], json!("domain:s0.example"));
+    assert_eq!(
+        remaining[remaining.len() - 1],
+        json!(format!("domain:s{}.example", total_rules - 1))
+    );
+
+    // Unpaginated small describe omits total and hasMore to keep the v1 shape intact.
+    let (small_status, small_body) = handle.call(json!({
+        "op": "describe",
+        "before": {"DirectSites": []},
+        "after": {"DirectSites": ["example.com"]}
+    }));
+    assert_eq!(small_status, ELARNI_STATUS_OK);
+    let small_obj = small_body.as_object().unwrap();
+    assert!(!small_obj.contains_key("total"));
+    assert!(!small_obj.contains_key("hasMore"));
 }

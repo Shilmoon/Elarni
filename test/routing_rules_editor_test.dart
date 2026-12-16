@@ -341,7 +341,14 @@ void main() {
   testWidgets('a rule says what it matches, moves and is removed', (
     tester,
   ) async {
-    final editor = await _open(tester);
+    final initial = _profile()
+      ..['DirectSites'] = [
+        'domain:ru',
+        'lkfl2.nalog.ru',
+        'lkfl2.nalog.ru',
+        'geosite:whitelist',
+      ];
+    final editor = await _open(tester, initial);
     final details = find.byKey(const Key('routing-rule-details'));
     final height = tester.getSize(_lane('direct')).height;
     await tester.tap(find.text('whitelist · 2 sites'));

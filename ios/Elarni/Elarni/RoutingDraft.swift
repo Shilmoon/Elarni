@@ -74,6 +74,7 @@ struct RoutingDraftChange: Equatable {
 
 enum RoutingDraftDomainError: Error, Equatable {
   case invalidResponse
+  case responseTooLarge
 }
 
 /// Typed synchronous bridge to Rust `elarni-domain` `"routingDraft"` v1 with strict `schemaVersion == 1` validation.
@@ -88,9 +89,53 @@ enum RoutingDraftDomain {
     return try decodeNormalize(response)
   }
 
+  struct DescribePage {
+    let changes: [RoutingDraftChange]
+    let total: Int
+    let hasMore: Bool
+  }
+
   static func describe(before: [String: Any], after: [String: Any]) throws -> [RoutingDraftChange] {
-    let response = try requestDomain("routingDraft", ["op": "describe", "before": before, "after": after])
-    return try decodeDescribe(response)
+    do {
+      let response = try requestDomain("routingDraft", ["op": "describe", "before": before, "after": after])
+      return try decodeDescribe(response)
+    } catch RoutingStoreError.responseTooLarge {
+      return try describePaged(before: before, after: after)
+    } catch RoutingDraftDomainError.responseTooLarge {
+      return try describePaged(before: before, after: after)
+    }
+  }
+
+  private static func describePaged(before: [String: Any], after: [String: Any]) throws -> [RoutingDraftChange] {
+    var changes: [RoutingDraftChange] = []
+    var offset = 0
+    var limit = 10_000
+    while true {
+      let page: DescribePage
+      do {
+        let response = try requestDomain("routingDraft", [
+          "op": "describe",
+          "before": before,
+          "after": after,
+          "offset": offset,
+          "limit": limit,
+        ])
+        page = try decodeDescribePage(response)
+      } catch RoutingStoreError.responseTooLarge where limit > 1 {
+        limit /= 2
+        continue
+      } catch RoutingDraftDomainError.responseTooLarge where limit > 1 {
+        limit /= 2
+        continue
+      }
+      if page.changes.isEmpty && page.hasMore {
+        throw RoutingDraftDomainError.invalidResponse
+      }
+      changes.append(contentsOf: page.changes)
+      offset += page.changes.count
+      if !page.hasMore { break }
+    }
+    return changes
   }
 
   static func undo(before: [String: Any], after: [String: Any], changeID: String) throws -> [String: Any] {
@@ -134,6 +179,16 @@ enum RoutingDraftDomain {
       throw RoutingDraftDomainError.invalidResponse
     }
     return try rawChanges.map(decodeChange)
+  }
+
+  static func decodeDescribePage(_ response: [String: Any]) throws -> DescribePage {
+    guard intValue(response["schemaVersion"]) == 1,
+          let total = intValue(response["total"]), total >= 0,
+          let hasMore = boolValue(response["hasMore"]),
+          let rawChanges = response["changes"] as? [Any] else {
+      throw RoutingDraftDomainError.invalidResponse
+    }
+    return DescribePage(changes: try rawChanges.map(decodeChange), total: total, hasMore: hasMore)
   }
 
   static func decodeUndo(_ response: [String: Any]) throws -> [String: Any] {
@@ -251,10 +306,12 @@ enum RoutingDraftDomain {
   }
 
   private static func intValue(_ raw: Any?) -> Int? {
-    guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
-    let double = number.doubleValue
-    guard double.isFinite, floor(double) == double, double >= Double(Int.min), double <= Double(Int.max) else { return nil }
-    return Int(double)
+    guard let number = raw as? NSNumber,
+          CFGetTypeID(number) != CFBooleanGetTypeID(),
+          !CFNumberIsFloatType(number) else { return nil }
+    var value: Int64 = 0
+    guard CFNumberGetValue(number, .sInt64Type, &value) else { return nil }
+    return Int(exactly: value)
   }
 }
 
@@ -653,19 +710,29 @@ enum RoutingChanges {
     }
   }
 
+  /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, preserving
+  /// failures so callers distinguish a failed description from an empty change list.
+  static func describeResult(_ before: [String: Any], _ after: [String: Any], name: (String, Bool) -> String) -> Result<[RoutingChange], Error> {
+    do {
+      let items = try RoutingDraftDomain.describe(before: before, after: after)
+      return .success(items.enumerated().map { offset, item in
+        RoutingChange(
+          id: offset,
+          changeID: item.id,
+          sign: item.sign,
+          text: format(item, name: name),
+          revert: { (try? RoutingDraftDomain.undo(before: before, after: after, changeID: item.id)) ?? after }
+        )
+      })
+    } catch {
+      return .failure(error)
+    }
+  }
+
   /// What saving `after` changes in `before`, computed by Rust `routingDraft` `op: "describe"`, each with independent
   /// undo via Rust `routingDraft` `op: "undo"`. `name` reads a rule as its chip does, disambiguated by `network`.
   static func describe(_ before: [String: Any], _ after: [String: Any], name: (String, Bool) -> String) -> [RoutingChange] {
-    guard let items = try? RoutingDraftDomain.describe(before: before, after: after) else { return [] }
-    return items.enumerated().map { offset, item in
-      RoutingChange(
-        id: offset,
-        changeID: item.id,
-        sign: item.sign,
-        text: format(item, name: name),
-        revert: { (try? RoutingDraftDomain.undo(before: before, after: after, changeID: item.id)) ?? after }
-      )
-    }
+    (try? describeResult(before, after, name: name).get()) ?? []
   }
 
   static func describe(_ before: [String: Any], _ after: [String: Any], name: (String) -> String) -> [RoutingChange] {

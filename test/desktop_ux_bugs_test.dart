@@ -410,7 +410,7 @@ void main() {
           after: reordered,
           changeId: changes.single.id,
         )).profile;
-        expect(jsonEncode(reverted), jsonEncode(before));
+        expect(reverted, equals(before));
 
         // Adding a source when before had no ManagedSources key: undo removes key.
         final withoutKey = Map<String, Object?>.from(before)
@@ -437,7 +437,7 @@ void main() {
           changeId: addChanges.single.id,
         )).profile;
         expect(afterUndo.containsKey('ManagedSources'), isFalse);
-        expect(jsonEncode(afterUndo), jsonEncode(withoutKey));
+        expect(afterUndo, equals(withoutKey));
       },
     );
   });

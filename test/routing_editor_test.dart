@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:elarni/elarni_widgets.dart';
 import 'package:elarni/routing_explain.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:elarni/routing_editor.dart';
 
@@ -21,11 +23,12 @@ Future<void> openEditor(
   void Function(String?) saved, {
   bool systemDnsUnavailable = false,
   String? systemDnsNotice,
+  RoutingExplain? backend,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final explain = RoutingExplainClient(
-    StandaloneFakeRoutingExplain(handler: editorDraftOverview),
+    backend ?? StandaloneFakeRoutingExplain(handler: editorDraftOverview),
   );
   await tester.pumpWidget(
     MaterialApp(
@@ -1003,6 +1006,89 @@ void main() {
         expect(
           tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
           'pending.internal',
+        );
+      },
+    );
+
+    testWidgets(
+      'undo preserves pending site text typed while the undo request is in flight',
+      (tester) async {
+        final undoGate = Completer<void>();
+        final undoStarted = Completer<void>();
+        final fake = StandaloneFakeRoutingExplain(
+          handler: editorDraftOverview,
+          gate: (operation, payload) async {
+            if (operation == 'routingDraft' && payload['op'] == 'undo') {
+              if (!undoStarted.isCompleted) undoStarted.complete();
+              await undoGate.future;
+            }
+          },
+        );
+        final value = profile()
+          ..['ManagedSources'] = [
+            {'id': 'l1', 'url': 'https://lists.example/l1.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+            {'id': 'l2', 'url': 'https://lists.example/l2.txt', 'destination': 'dns', 'matchMode': 'subdomains'},
+          ]
+          ..['DnsLookups'] = {
+            'Version': 1,
+            'Resolvers': [
+              {'Type': 'DoU', 'IP': '1.1.1.1'},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l1']},
+              {'Type': 'DoU', 'IP': '127.0.0.2', 'Domains': <String>[], 'Lists': ['l2']},
+            ],
+          };
+        await openEditor(tester, value, (_) {}, backend: fake);
+        await section(tester, 'DNS');
+        // Reorder resolver 2 up to index 1 while pending text is empty.
+        await tapShown(tester, find.byKey(const ValueKey('routing-dns-up:2')));
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        // Start Undo; pause it at the gate, then type into the pending field before Undo completes.
+        final undo = find.byKey(const ValueKey('routing-undo:0'));
+        await tester.ensureVisible(undo);
+        await tester.tap(undo);
+        await tester.pump();
+        await undoStarted.future;
+        await tester.enterText(
+          find.byKey(const ValueKey('routing-field:dns-add:1')),
+          'typed-during-undo.example',
+        );
+        await tester.pump();
+        undoGate.complete();
+        await tester.pumpAndSettle();
+        // Text typed while Undo was in flight must survive onto the moved-back resolver (index 2).
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:1'))).controller!.text,
+          '',
+        );
+        expect(
+          tester.widget<TextField>(find.byKey(const ValueKey('routing-field:dns-add:2'))).controller!.text,
+          'typed-during-undo.example',
+        );
+      },
+    );
+
+    testWidgets(
+      'failed routingDraft describe surfaces error instead of claiming No changes',
+      (tester) async {
+        final fake = StandaloneFakeRoutingExplain(
+          handler: (operation, payload) {
+            if (operation == 'routingDraft' && payload['op'] == 'describe') {
+              throw PlatformException(code: 'native_unavailable');
+            }
+            return editorDraftOverview(operation, payload);
+          },
+        );
+        await openEditor(tester, profile(), (_) {}, backend: fake);
+        expect(find.byKey(const Key('routing-changes-error')), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('routing-changes')),
+            matching: find.text('No changes'),
+          ),
+          findsNothing,
         );
       },
     );

@@ -929,9 +929,57 @@ final class NativeTunnelControl implements TunnelControl {
   Future<RoutingDraftDescribeData> routingDraftDescribe({
     required Map<String, Object?> before,
     required Map<String, Object?> after,
-  }) async => RoutingDraftDescribeData.fromMap(
-    await _mapResult('routingDraft', routingDraftDescribePayload(before: before, after: after)),
-  );
+  }) async {
+    try {
+      return RoutingDraftDescribeData.fromMap(
+        await _mapResult(
+          'routingDraft',
+          routingDraftDescribePayload(before: before, after: after),
+        ),
+      );
+    } on PlatformException catch (error) {
+      if (error.code != 'response_too_large') rethrow;
+      return _routingDraftDescribePaged(before: before, after: after);
+    }
+  }
+
+  Future<RoutingDraftDescribeData> _routingDraftDescribePaged({
+    required Map<String, Object?> before,
+    required Map<String, Object?> after,
+  }) async {
+    final changes = <RoutingDraftChange>[];
+    var offset = 0;
+    var limit = 10000;
+    while (true) {
+      final RoutingDraftDescribePage page;
+      try {
+        page = RoutingDraftDescribePage.fromMap(
+          await _mapResult(
+            'routingDraft',
+            routingDraftDescribePayload(
+              before: before,
+              after: after,
+              offset: offset,
+              limit: limit,
+            ),
+          ),
+        );
+      } on PlatformException catch (error) {
+        if (error.code == 'response_too_large' && limit > 1) {
+          limit = limit ~/ 2;
+          continue;
+        }
+        rethrow;
+      }
+      if (page.changes.isEmpty && page.hasMore) {
+        throw const FormatException('RoutingDraftDescribePage: stalled pagination');
+      }
+      changes.addAll(page.changes);
+      offset += page.changes.length;
+      if (!page.hasMore) break;
+    }
+    return RoutingDraftDescribeData(changes: changes);
+  }
 
   @override
   Future<RoutingDraftUndoData> routingDraftUndo({

@@ -78,7 +78,12 @@ struct RoutingEditor: View {
 
   var body: some View {
     let current = composed
-    let changes = RoutingChanges.describe(baseline, current, name: ruleName)
+    let changesResult = RoutingChanges.describeResult(baseline, current, name: ruleName)
+    let changes = (try? changesResult.get()) ?? []
+    let describeFailed: Bool = {
+      if case .failure = changesResult { return true }
+      return false
+    }()
     let dirty = !changes.isEmpty || !Self.sameJSON(baseline, current)
     AppForm {
       if custom {
@@ -114,17 +119,21 @@ struct RoutingEditor: View {
       ToolbarItem(placement: .confirmationAction) { Button("Save") { save() }.appConfirmButton().disabled(model.busy).accessibilityIdentifier("routing.editor.save") }
     }
     .safeAreaInset(edge: .bottom) {
-      if !changes.isEmpty {
+      if !changes.isEmpty || (dirty && describeFailed) {
         Button { showChanges = true } label: {
           HStack {
-            Text("\(changes.count) changes").font(.subheadline.weight(.semibold))
+            if describeFailed {
+              Text("Couldn’t complete the operation").font(.subheadline.weight(.semibold))
+            } else {
+              Text("\(changes.count) changes").font(.subheadline.weight(.semibold))
+            }
             Spacer()
             Text("Show").font(.subheadline)
             Image(systemName: "chevron.up").font(.footnote.weight(.semibold))
           }
           .padding(.horizontal, 16).padding(.vertical, 12)
           .foregroundStyle(AppPalette.onAccent)
-          .background(appFill(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
+          .background(describeFailed ? AppPalette.danger : appFill(model.preferences.accent), in: RoundedRectangle(cornerRadius: 14))
           .contentShape(RoundedRectangle(cornerRadius: 14))
         }
         .buttonStyle(.plain).padding(.horizontal, 16).padding(.bottom, 8)
@@ -156,7 +165,13 @@ struct RoutingEditor: View {
       }
     }
     .sheet(isPresented: $showChanges) {
-      RoutingChangesSheet(changes: changes, undo: { draft.load($0.revert()) }, discard: { draft.load(baseline) }, save: save)
+      RoutingChangesSheet(
+        changes: changes,
+        describeFailed: describeFailed,
+        undo: { draft.load($0.revert()) },
+        discard: { draft.load(baseline) },
+        save: save
+      )
     }
     .task(id: OverviewInput(json: draft.json, files: files, udp: serverCarriesUdp)) { await loadOverview() }
     .task(id: files) { lists = await RoutingListsCache.shared.lists(files) }

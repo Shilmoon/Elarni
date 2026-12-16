@@ -211,7 +211,7 @@ final class RoutingChangesContractTests: XCTestCase {
     let savedRequest = RoutingDraftDomain.requestDomain
     defer { RoutingDraftDomain.requestDomain = savedRequest }
 
-    let badVersions: [Any?] = [nil, 0, 2, "1", true, 1.5]
+    let badVersions: [Any?] = [nil, 0, 2, "1", true, 1.0, 1.5]
     for version in badVersions {
       func withVersion(_ base: [String: Any]) -> [String: Any] {
         var copy = base
@@ -232,5 +232,64 @@ final class RoutingChangesContractTests: XCTestCase {
     XCTAssertThrowsError(try RoutingDraftDomain.decodeNormalize(["schemaVersion": 1, "profile": [:], "routeOrder": ["block", "block", "direct"], "proxyFallback": true]))
     XCTAssertThrowsError(try RoutingDraftDomain.decodeDescribe(["schemaVersion": 1, "changes": [["id": "x", "sign": "~", "kind": "futureKind"]]]))
     XCTAssertThrowsError(try RoutingDraftDomain.decodeMatchPending(["schemaVersion": 1, "matches": [3]], previousCount: 2))
+    XCTAssertThrowsError(try RoutingDraftDomain.decodeDescribePage(["schemaVersion": 1, "changes": [], "total": -1, "hasMore": false]))
+    XCTAssertThrowsError(try RoutingDraftDomain.decodeDescribePage(["schemaVersion": 1, "changes": [], "total": 1.0, "hasMore": false]))
+  }
+
+  func testDescribeFallsBackToPaginationOnResponseTooLargeAndPreservesFailure() throws {
+    let savedRequest = RoutingDraftDomain.requestDomain
+    defer { RoutingDraftDomain.requestDomain = savedRequest }
+
+    let all: [[String: Any]] = [
+      ["id": "rule:add:direct:site:a.example", "sign": "+", "kind": "ruleAdded", "rule": "a.example", "to": "direct", "network": false],
+      ["id": "rule:add:direct:site:b.example", "sign": "+", "kind": "ruleAdded", "rule": "b.example", "to": "direct", "network": false],
+      ["id": "rule:add:direct:site:c.example", "sign": "+", "kind": "ruleAdded", "rule": "c.example", "to": "direct", "network": false],
+    ]
+    var sawUnpaged = false
+    RoutingDraftDomain.requestDomain = { _, payload in
+      guard let limit = payload["limit"] as? Int else {
+        sawUnpaged = true
+        throw RoutingStoreError.responseTooLarge
+      }
+      if limit > 2 { throw RoutingStoreError.responseTooLarge }
+      let offset = payload["offset"] as? Int ?? 0
+      let end = min(offset + limit, all.count)
+      return [
+        "schemaVersion": 1,
+        "changes": Array(all[offset..<end]),
+        "total": all.count,
+        "hasMore": end < all.count,
+      ]
+    }
+
+    let result = RoutingChanges.describeResult([:], [:], name: { rule, _ in rule })
+    let changes = try result.get()
+    XCTAssertTrue(sawUnpaged)
+    XCTAssertEqual(changes.count, 3)
+    XCTAssertEqual(changes.map(\.changeID), [
+      "rule:add:direct:site:a.example",
+      "rule:add:direct:site:b.example",
+      "rule:add:direct:site:c.example",
+    ])
+
+    // Failed describe surfaces as .failure instead of silent empty success.
+    RoutingDraftDomain.requestDomain = { _, _ in throw RoutingStoreError.invalidImport }
+    let failed = RoutingChanges.describeResult([:], [:], name: { rule, _ in rule })
+    if case .success = failed {
+      XCTFail("expected describeResult failure to be preserved")
+    }
+  }
+
+  func testLiveFFILarge100kAdditionsDescribeAndUndo() throws {
+    let total = 100_000
+    let rules = (0..<total).map { "domain:s\($0).example" }
+    let before: [String: Any] = ["Name": "Large", "RouteOrder": "block-direct-proxy", "GlobalProxy": "true", "DirectSites": []]
+    let after: [String: Any] = ["Name": "Large", "RouteOrder": "block-direct-proxy", "GlobalProxy": "true", "DirectSites": rules]
+    let changes = try RoutingDraftDomain.describe(before: before, after: after)
+    XCTAssertEqual(changes.count, total)
+    let undone = try RoutingDraftDomain.undo(before: before, after: after, changeID: changes[42_000].id)
+    let remaining = try XCTUnwrap(undone["DirectSites"] as? [String])
+    XCTAssertEqual(remaining.count, total - 1)
+    XCTAssertFalse(remaining.contains("domain:s42000.example"))
   }
 }

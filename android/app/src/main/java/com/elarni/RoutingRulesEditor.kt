@@ -214,9 +214,11 @@ internal fun changeText(change: RoutingChange, name: (String, Boolean) -> String
     val composed = remember(encoded) { draft.compose() }
     val composedText = remember(composed) { composed.toString() }
     val baseline = remember(baselineText) { JSONObject(baselineText) }
-    val changes = remember(composedText, baselineText) {
-        runCatching { RoutingChanges.describe(baseline, composed) }.getOrDefault(emptyList())
+    val changesResult = remember(composedText, baselineText) {
+        runCatching { RoutingChanges.describe(baseline, composed) }
     }
+    val changes = changesResult.getOrDefault(emptyList())
+    val describeFailed = changesResult.isFailure
     // What Save would write, whether or not the change list names it.
     val dirty = changes.isNotEmpty() || Catalog.canonical(composed) != Catalog.canonical(baseline)
 
@@ -329,8 +331,15 @@ internal fun changeText(change: RoutingChange, name: (String, Boolean) -> String
         if (dirty) Surface({ showChanges = true }, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp).testTag("routing-changes-bar"),
             shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.inverseSurface) {
             Row(Modifier.padding(start = 16.dp, end = 8.dp).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (changes.isEmpty()) tr(R.string.routing_no_changes) else trPlural(R.plurals.routing_changes, changes.size, changes.size), Modifier.weight(1f),
-                    color = MaterialTheme.colorScheme.inverseOnSurface)
+                Text(
+                    when {
+                        describeFailed -> tr(R.string.could_not_load_try_again)
+                        changes.isEmpty() -> tr(R.string.routing_no_changes)
+                        else -> trPlural(R.plurals.routing_changes, changes.size, changes.size)
+                    },
+                    Modifier.weight(1f),
+                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                )
                 Text(tr(R.string.show), Modifier.padding(horizontal = 8.dp), color = MaterialTheme.colorScheme.inversePrimary, fontWeight = FontWeight.SemiBold)
             }
         }
@@ -369,8 +378,18 @@ internal fun changeText(change: RoutingChange, name: (String, Boolean) -> String
     }
     if (showChanges) ModalBottomSheet({ showChanges = false }, Modifier.testTag("routing-changes-sheet")) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(if (changes.isEmpty()) tr(R.string.routing_no_changes) else trPlural(R.plurals.routing_changes, changes.size, changes.size),
-                Modifier.padding(bottom = 6.dp).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+            Text(
+                when {
+                    describeFailed -> tr(R.string.could_not_load_try_again)
+                    changes.isEmpty() -> tr(R.string.routing_no_changes)
+                    else -> trPlural(R.plurals.routing_changes, changes.size, changes.size)
+                },
+                Modifier.padding(bottom = 6.dp).semantics { heading() }.let {
+                    if (describeFailed) it.testTag("routing-changes-error") else it
+                },
+                style = MaterialTheme.typography.titleLarge,
+                color = if (describeFailed) MaterialTheme.colorScheme.error else Color.Unspecified,
+            )
             changes.forEachIndexed { index, change ->
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("routing-change:$index"), verticalAlignment = Alignment.CenterVertically) {
                     Text("${change.sign} ${changeText(change, ::nameOf)}", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge,

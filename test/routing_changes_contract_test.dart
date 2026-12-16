@@ -5,6 +5,8 @@ import 'package:elarni/routing_explain.dart';
 import 'package:elarni/routing_overview.dart';
 import 'package:elarni/routing_rules_editor.dart';
 import 'package:elarni/strings.dart';
+import 'package:elarni/tunnel_channel.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/fake_tunnel_control.dart';
@@ -337,5 +339,83 @@ void main() {
       }),
       throwsFormatException,
     );
+    expect(
+      () => RoutingDraftDescribePage.fromMap({
+        'schemaVersion': 1,
+        'changes': const <Object?>[],
+        'total': -1,
+        'hasMore': false,
+      }),
+      throwsFormatException,
+    );
+    expect(
+      () => RoutingDraftDescribePage.fromMap({
+        'schemaVersion': 1,
+        'changes': const <Object?>[],
+        'total': 1.0,
+        'hasMore': false,
+      }),
+      throwsFormatException,
+    );
+  });
+
+  test('NativeTunnelControl.routingDraftDescribe falls back to paged describe on response_too_large', () async {
+    final calls = <Map<String, Object?>>[];
+    final control = NativeTunnelControl(
+      invoke: (method, [arguments]) async {
+        expect(method, 'routingDraft');
+        final payload = (arguments! as Map).cast<String, Object?>();
+        calls.add(Map<String, Object?>.of(payload));
+        final limit = payload['limit'] as int?;
+        final offset = payload['offset'] as int? ?? 0;
+        if (limit == null || limit > 2) {
+          throw PlatformException(code: 'response_too_large');
+        }
+        final all = [
+          {
+            'id': 'rule:add:direct:site:a.example',
+            'sign': '+',
+            'kind': 'ruleAdded',
+            'rule': 'a.example',
+            'to': 'direct',
+            'network': false,
+          },
+          {
+            'id': 'rule:add:direct:site:b.example',
+            'sign': '+',
+            'kind': 'ruleAdded',
+            'rule': 'b.example',
+            'to': 'direct',
+            'network': false,
+          },
+          {
+            'id': 'rule:add:direct:site:c.example',
+            'sign': '+',
+            'kind': 'ruleAdded',
+            'rule': 'c.example',
+            'to': 'direct',
+            'network': false,
+          },
+        ];
+        final end = (offset + limit).clamp(0, all.length);
+        return {
+          'schemaVersion': 1,
+          'changes': all.sublist(offset, end),
+          'total': all.length,
+          'hasMore': end < all.length,
+        };
+      },
+    );
+    final described = await control.routingDraftDescribe(
+      before: const {'DirectSites': <String>[]},
+      after: const {'DirectSites': ['a.example', 'b.example', 'c.example']},
+    );
+    expect(described.changes.map((c) => c.rule).toList(), [
+      'a.example',
+      'b.example',
+      'c.example',
+    ]);
+    expect(calls.first.containsKey('limit'), isFalse);
+    expect(calls.last['offset'], 2);
   });
 }

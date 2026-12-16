@@ -1763,18 +1763,33 @@ List<ChangeLine> formatRoutingDraftChanges(
 
 /// What Save will change, each with a button that undoes it.
 class ChangesPanel extends StatelessWidget {
-  const ChangesPanel({super.key, required this.changes, this.onUndo});
+  const ChangesPanel({
+    super.key,
+    required this.changes,
+    this.onUndo,
+    this.failed = false,
+  });
 
   final List<ChangeLine> changes;
   final ValueChanged<ChangeLine>? onUndo;
+  final bool failed;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return EditorPanel(
       key: const Key('routing-changes'),
-      title: l10n.routingChanges(changes.length),
+      title: failed ? l10n.routingDataFailed : l10n.routingChanges(changes.length),
       children: [
+        if (failed)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 2),
+            child: Text(
+              l10n.routingChangeFailed,
+              key: const Key('routing-changes-error'),
+              style: TextStyle(color: scheme.error),
+            ),
+          ),
         for (final (index, change) in changes.indexed)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 1),
