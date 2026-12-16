@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/xtls/libxray/nodep"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/app/router"
 	"github.com/xtls/xray-core/features/routing"
 	"golang.org/x/net/proxy"
@@ -2383,5 +2384,322 @@ func TestPolicyFallbackDeferredTransferAndPassiveNonFailureBackoff(t *testing.T)
 	clock.Advance(500 * time.Millisecond)
 	waitCondition(t, 3*time.Second, "passive-evidence probe ran again once gap elapsed", func() bool {
 		return ordinaryCalls.Load() == afterFirst+1
+	})
+}
+
+// 19. Regression for R2 Item #2: a network change interrupting an in-flight stall failover
+// retains A.stalled=true; if A's new-path ordinary probe then fails with reason "probe",
+// failoverRound MUST still require 96,000-byte transfer confirmation on candidate B rather
+// than activating B on a 204 alone.
+func TestPolicyFallbackNetworkChangeDuringStallFailoverKeepsTransferRequirement(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 108)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 30, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	spec := PolicyFallbackSpec{
+		Targets:   []FailoverTarget{{URL: "http://probe.test/generate_204"}},
+		Transfers: []FailoverTarget{{URL: "http://probe.test/big"}},
+	}
+
+	var (
+		mu              sync.Mutex
+		phase           = "init"
+		bFailoverPaused = make(chan struct{})
+		bFailoverOnce   sync.Once
+		bTransferCalls  atomic.Int32
+	)
+	timings := testFallbackTimings(clock, sched)
+	timings.probeFunc = func(ctx context.Context, _ int, memberSlot int, _ string, probeType ProbeType, _ ProbePriority) (ProbeResult, error) {
+		mu.Lock()
+		p := phase
+		mu.Unlock()
+		switch p {
+		case "init":
+			if memberSlot == 0 {
+				return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 5 * time.Millisecond, CompletedAt: clock.Now()}, nil
+			}
+			return ProbeResult{Outcome: ProbeOutcomeFailed, Err: errors.New("not needed")}, nil
+		case "stall_inflight":
+			if memberSlot == 0 && probeType == ProbeTypeOrdinary {
+				return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 5 * time.Millisecond, CompletedAt: clock.Now()}, nil
+			}
+			if memberSlot == 0 && probeType == ProbeTypeTransfer {
+				return ProbeResult{Outcome: ProbeOutcomeStalled, Err: errors.New("stalled")}, nil
+			}
+			if memberSlot == 1 {
+				bFailoverOnce.Do(func() { close(bFailoverPaused) })
+				<-ctx.Done()
+				return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: ErrProbeCancelled}, nil
+			}
+			return ProbeResult{Outcome: ProbeOutcomeFailed, Err: errors.New("c down")}, nil
+		case "after_net_change":
+			if memberSlot == 0 {
+				// New-path ordinary probe on A fails with reason "probe" (NOT "stalled").
+				return ProbeResult{Outcome: ProbeOutcomeFailed, Err: errors.New("a failed")}, nil
+			}
+			if memberSlot == 1 {
+				if probeType == ProbeTypeOrdinary {
+					return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 4 * time.Millisecond, CompletedAt: clock.Now()}, nil
+				}
+				bTransferCalls.Add(1)
+				return ProbeResult{Outcome: ProbeOutcomeInconclusive, Err: errors.New("b transfer inconclusive")}, nil
+			}
+			return ProbeResult{Outcome: ProbeOutcomeFailed, Err: errors.New("c down")}, nil
+		default: // "b_healthy"
+			if memberSlot == 1 {
+				if probeType == ProbeTypeTransfer {
+					bTransferCalls.Add(1)
+				}
+				return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 4 * time.Millisecond, CompletedAt: clock.Now()}, nil
+			}
+			return ProbeResult{Outcome: ProbeOutcomeFailed, Err: errors.New("down")}, nil
+		}
+	}
+	if err := startPolicyFallback(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
+
+	// Trigger stall on A -> marks A.stalled=true, enters failoverRound and pauses on B's probe.
+	mu.Lock()
+	phase = "stall_inflight"
+	mu.Unlock()
+	exitA.hangTraffic.Store(true)
+	go func() { _, _ = policyDialThroughSOCKS(socksPort, "fallback.test", 2*time.Second) }()
+	coreServerMu.Lock()
+	ctrl := corePolicyFallback
+	coreServerMu.Unlock()
+	waitCondition(t, 3*time.Second, "passive silent flow exceeded stall threshold on A", func() bool {
+		ctrl.mu.Lock()
+		h := ctrl.groups[0].members[0].health
+		cleared := ctrl.groups[0].members[0].clearedReal
+		bal := ctrl.groups[0].balancer
+		ctrl.mu.Unlock()
+		if h == nil {
+			return false
+		}
+		view := h.ViewOwner(proxyman.PolicyGroupHealthOwner(bal), cleared)
+		reason, _, _ := evaluatePolicyHealthEvidence(view, cleared, ctrl.healthNow(), timings.stall)
+		return reason == "silent"
+	})
+	clock.Advance(timings.tick)
+	select {
+	case <-bFailoverPaused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight B failover probe after A stall")
+	}
+
+	// Switch phase BEFORE network change cancels B's probe: on the new path, A fails ordinary probe
+	// with reason "probe", B passes 204 but returns inconclusive transfer, and C fails.
+	mu.Lock()
+	phase = "after_net_change"
+	mu.Unlock()
+	FailoverNetworkChanged()
+
+	// Group MUST require transfer on B (bTransferCalls > 0) and fail closed to blocked rather than
+	// activating B on 204 alone!
+	waitPolicyGroupState(t, 4*time.Second, 0, "blocked after B inconclusive transfer", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Active == nil && g.Reason == "all_members_failed"
+	})
+	if got := bTransferCalls.Load(); got == 0 {
+		t.Fatalf("failover after network change bypassed post-stall transfer check on B: transferCalls=%d", got)
+	}
+
+	// Once B passes transfer on the next recovery pass, B activates cleanly.
+	mu.Lock()
+	phase = "b_healthy"
+	mu.Unlock()
+	clock.Advance(DefaultPolicyFallbackRetryDelay)
+	waitPolicyGroupState(t, 4*time.Second, 0, "B activates after passing transfer", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateDegraded && g.Active != nil && *g.Active == 1
+	})
+}
+
+// 20. Regression for R2 Item #7: when a stalled member previously failed an ordinary probe
+// (stalled=true, reason="probe", hasSample=false) during an already-running checking sweep,
+// resetForNetworkChange restores reason="stalled" and MUST advance PolicySequence and notify.
+func TestPolicyFallbackNetworkResetReasonChangeAdvancesPolicySequenceDuringChecking(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 109)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 40, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	spec := PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}
+
+	inChecking := make(chan struct{})
+	var inCheckingOnce sync.Once
+	timings := testFallbackTimings(clock, sched)
+	timings.probeFunc = func(ctx context.Context, _ int, _ int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+		inCheckingOnce.Do(func() { close(inChecking) })
+		<-ctx.Done()
+		return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: ErrProbeCancelled}, nil
+	}
+	if err := startPolicyFallback(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-inChecking:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial checking sweep")
+	}
+
+	// Place member 0 into the exact state: stalled=true, reason="probe", hasSample=false,
+	// failedAt=zero (no backoff left), while group 0 is already checking (exhausted=false).
+	coreServerMu.Lock()
+	ctrl := corePolicyFallback
+	coreServerMu.Unlock()
+	ctrl.mu.Lock()
+	g := ctrl.groups[0]
+	m0 := g.members[0]
+	m0.stalled = true
+	m0.reason = "probe"
+	m0.failedAt = time.Time{}
+	m0.hasSample = false
+	g.checking = true
+	g.exhausted = false
+	ctrl.mu.Unlock()
+
+	beforeSnap, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeSnap.Groups[0].State != PolicyGroupStateChecking || beforeSnap.Groups[0].Members[0].Reason != "probe" {
+		t.Fatalf("unexpected pre-reset snapshot: %+v", beforeSnap.Groups[0])
+	}
+
+	FailoverNetworkChanged()
+
+	afterSnap, err := ReadPolicyGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterSnap.Groups[0].Members[0].Reason != "stalled" {
+		t.Fatalf("post-reset member 0 reason = %q, want \"stalled\"", afterSnap.Groups[0].Members[0].Reason)
+	}
+	if afterSnap.PolicySequence <= beforeSnap.PolicySequence {
+		t.Fatalf("PolicySequence did not advance on network-reset reason change: before=%d after=%d",
+			beforeSnap.PolicySequence, afterSnap.PolicySequence)
+	}
+	if afterSnap.Groups[0].Generation != beforeSnap.Groups[0].Generation {
+		t.Fatalf("group Generation changed on reason-only update: before=%d after=%d",
+			beforeSnap.Groups[0].Generation, afterSnap.Groups[0].Generation)
+	}
+}
+
+// 21. Regression for R2 Item #8: when passive silent-flow detection coincides with an already-due
+// deferred transfer in the same stepActiveGroup invocation and the immediate transfer returns
+// inconclusive (scheduling backoff), the deferred transfer branch MUST re-read live state and
+// MUST NOT launch a second transfer in the same step.
+func TestPolicyFallbackOverlappingPassiveAndDeferredTransferHonorsBackoff(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 110)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 50, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	spec := PolicyFallbackSpec{
+		Targets:   []FailoverTarget{{URL: "http://probe.test/generate_204"}},
+		Transfers: []FailoverTarget{{URL: "http://probe.test/big"}},
+	}
+
+	var (
+		ordinaryCalls atomic.Int32
+		transferCalls atomic.Int32
+	)
+	timings := testFallbackTimings(clock, sched)
+	timings.gap = time.Second
+	timings.probeFunc = func(_ context.Context, _ int, memberSlot int, _ string, probeType ProbeType, _ ProbePriority) (ProbeResult, error) {
+		if memberSlot != 0 {
+			return ProbeResult{Outcome: ProbeOutcomeFailed, Err: errors.New("unused")}, nil
+		}
+		if probeType == ProbeTypeTransfer {
+			transferCalls.Add(1)
+			return ProbeResult{Outcome: ProbeOutcomeInconclusive, Err: errors.New("inconclusive")}, nil
+		}
+		ordinaryCalls.Add(1)
+		return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 3 * time.Millisecond, CompletedAt: clock.Now()}, nil
+	}
+	if err := startPolicyFallback(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked on A", nil)
+
+	// Create passive silent-flow evidence on A while ALSO marking a deferred transfer already due
+	// (with transferredAt zero so the passive branch invokes runSuspectedTransferCheck immediately).
+	exitA.hangTraffic.Store(true)
+	go func() { _, _ = policyDialThroughSOCKS(socksPort, "fallback.test", 2*time.Second) }()
+	coreServerMu.Lock()
+	ctrl := corePolicyFallback
+	coreServerMu.Unlock()
+	waitCondition(t, 3*time.Second, "passive silent flow exceeded stall threshold", func() bool {
+		ctrl.mu.Lock()
+		h := ctrl.groups[0].members[0].health
+		cleared := ctrl.groups[0].members[0].clearedReal
+		bal := ctrl.groups[0].balancer
+		ctrl.mu.Unlock()
+		if h == nil {
+			return false
+		}
+		view := h.ViewOwner(proxyman.PolicyGroupHealthOwner(bal), cleared)
+		reason, _, _ := evaluatePolicyHealthEvidence(view, cleared, ctrl.healthNow(), timings.stall)
+		return reason == "silent"
+	})
+
+	ordBefore := ordinaryCalls.Load()
+	ctrl.mu.Lock()
+	g := ctrl.groups[0]
+	g.members[0].askedAt = time.Time{}
+	g.members[0].transferredAt = time.Time{}
+	g.suspected = true
+	g.nextTransferAt = clock.Now()
+	g.wake()
+	ctrl.mu.Unlock()
+
+	waitCondition(t, 3*time.Second, "passive ordinary probe and immediate transfer ran", func() bool {
+		return ordinaryCalls.Load() > ordBefore && transferCalls.Load() >= 1
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after overlapping transfer check", nil)
+
+	if got := transferCalls.Load(); got != 1 {
+		t.Fatalf("overlapping passive + deferred transfer ran %d times in one step, want 1", got)
+	}
+
+	// Advancing past the 1 s backoff allows the next transfer attempt cleanly.
+	clock.Advance(time.Second)
+	waitCondition(t, 3*time.Second, "deferred transfer retried after backoff", func() bool {
+		return transferCalls.Load() == 2
 	})
 }

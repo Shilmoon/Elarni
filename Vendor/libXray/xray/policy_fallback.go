@@ -106,9 +106,9 @@ func (m *fallbackMemberState) clearFailure() {
 // resetForNetworkChange clears transient backoff, confirmation, passive-reap, and sample state
 // while preserving any confirmed stall so a small 204 alone cannot clear a stall across path changes.
 func (m *fallbackMemberState) resetForNetworkChange(nowReal time.Time) (observableChanged bool) {
-	if (!m.failedAt.IsZero() && !m.stalled) || m.hasSample {
-		observableChanged = true
-	}
+	prevFailed := !m.failedAt.IsZero() || m.stalled
+	prevReason := m.reason
+	prevHasSample := m.hasSample
 	m.failedAt, m.confirmations = time.Time{}, 0
 	m.doubtedReal, m.failedGen, m.ended, m.askedAt = time.Time{}, 0, false, time.Time{}
 	m.clearedReal, m.probedAt, m.transferredAt = nowReal, time.Time{}, time.Time{}
@@ -118,7 +118,8 @@ func (m *fallbackMemberState) resetForNetworkChange(nowReal time.Time) (observab
 	} else {
 		m.reason = ""
 	}
-	return observableChanged
+	nextFailed := !m.failedAt.IsZero() || m.stalled
+	return prevFailed != nextFailed || prevReason != m.reason || prevHasSample != m.hasSample
 }
 
 func (m *fallbackMemberState) recordFailure(reason string, stalled bool, doubtedReal time.Time, failedGen uint64, now time.Time) {
@@ -1014,7 +1015,7 @@ func (c *policyFallbackController) stepActiveGroup(g *fallbackGroupState, ep fal
 	clearedReal, askedAt, transferredAt := active.clearedReal, active.askedAt, active.transferredAt
 	needsActiveFailover := g.needsActiveFailover
 	unchecked, nextUncheckedAt := g.unchecked, g.nextUncheckedAt
-	passes, doubts, suspected, suspectedBeganReal, nextTransferAt := g.passes, g.doubts, g.suspected, g.suspectedBeganReal, g.nextTransferAt
+	passes, doubts := g.passes, g.doubts
 	nextRecoveryCheckAt, hasHigher := g.nextRecoveryCheckAt, c.hasHigherEligibleLocked(g, activeIdx)
 	c.mu.Unlock()
 
@@ -1147,9 +1148,17 @@ func (c *policyFallbackController) stepActiveGroup(g *fallbackGroupState, ep fal
 	}
 
 	// Deferred suspected-stall 96,000-byte transfer check once suspect backoff elapses.
-	if suspected && len(c.spec.Transfers) > 0 && !nextTransferAt.IsZero() && !c.now().Before(nextTransferAt) {
-		if c.runSuspectedTransferCheck(g, ep, activeIdx, suspectedBeganReal) {
-			return
+	// Re-read live state after passive checks so an immediate transfer result or backoff is honored.
+	if len(c.spec.Transfers) > 0 {
+		c.mu.Lock()
+		runDeferred := c.epochMatchesLocked(ep) && g.active == activeIdx &&
+			g.suspected && !g.nextTransferAt.IsZero() && !c.now().Before(g.nextTransferAt)
+		deferredBeganReal := g.suspectedBeganReal
+		c.mu.Unlock()
+		if runDeferred {
+			if c.runSuspectedTransferCheck(g, ep, activeIdx, deferredBeganReal) {
+				return
+			}
 		}
 	}
 
@@ -1265,6 +1274,9 @@ func (c *policyFallbackController) failoverRound(g *fallbackGroupState, ep fallb
 	}
 	if failedIdx >= 0 && failedIdx < len(g.members) {
 		m := g.members[failedIdx]
+		if m.stalled {
+			stalledFailure = true
+		}
 		m.probedAt = now
 		m.recordFailure(reason, stalledFailure, doubtedReal, oldGen, now)
 	}
