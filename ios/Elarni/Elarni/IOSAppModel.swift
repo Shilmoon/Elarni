@@ -368,6 +368,12 @@ final class IOSAppModel {
           do { try write(next, name: "ios-settings.json"); settings = next } catch { catalog.removeInboundCredentials(ref: reference) }
         }
       }
+      catalog.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
+      catalog.policyCapabilitiesProvider = {
+        let coreCap = (SubscriptionFeedFetcher.corePolicyCapabilities()?["policyGroupImportVersion"] as? Int) ?? 0
+        let effective = ApplePolicyCapabilities.intersect(host: 1, domain: 1, core: coreCap)
+        return ApplePolicyCapabilities(policyGroupImportVersion: effective)
+      }
       catalog.autoUpdateInterval = { [weak self] in Double(self?.preferences.autoUpdateHours ?? 4) * 3600 }
       catalog.recovery = { [weak self] in
         (self?.preferences.automation.enabled ?? false, self?.preferences.automation.nodeIDs ?? [])
@@ -1744,9 +1750,29 @@ final class IOSAppModel {
     }
   }
 
+  private func activePlanSecretRefs() -> Set<String> {
+    guard vpn.active, let data = vpn.savedPlan,
+          let plan = try? JSONDecoder().decode(TunnelPlan.self, from: data) else { return [] }
+    var refs: Set<String> = [plan.secretRef]
+    if let failover = plan.failover { refs.formUnion(failover.servers) }
+    if let inbound = plan.settings?.inboundCredentialRef, !inbound.isEmpty { refs.insert(inbound) }
+    return refs
+  }
+
   /// The sealed backup, and what to say once it is saved: the subscriptions it left out, or nil.
   func exportBackup(password: String) async throws -> (text: String, leftOut: String?) {
-    let backup = try catalog().backupCatalog()
+    let store = try catalog()
+    if store.routing.hasV2PolicyState {
+      let backup = try store.backupCatalogV2()
+      let result = try await NativeAPI.perform("sealCatalogBackupV2", [
+        "catalog": backup.document,
+        "password": password,
+        "policyGroupImportVersion": store.trustedPolicyGroupImportVersion,
+      ])
+      guard let text = result["text"] as? String else { throw IOSAppError.nativeFailure }
+      return (text, Self.backupLeftOut(backup.excluded))
+    }
+    let backup = try store.backupCatalog()
     let result = try await NativeAPI.perform("sealCatalogBackup", ["catalog": backup.document, "password": password])
     guard let text = result["text"] as? String else { throw IOSAppError.nativeFailure }
     return (text, Self.backupLeftOut(backup.excluded))
@@ -1772,16 +1798,53 @@ final class IOSAppModel {
 
   func restoreBackup(text: String, password: String) async throws {
     guard !vpn.active, text.utf8.count <= 12 * 1024 * 1024 else { throw IOSAppError.busy }
-    let result = try await NativeAPI.perform("openCatalogBackup", ["text": text, "password": password])
-    guard let payload = result["catalog"] as? [String: Any] else { throw IOSAppError.nativeFailure }
     let store = try catalog()
+    // Open v1 or v2 without remapIds (v1 rejects remapIds: true); beginBackupRestore validates & remaps fresh IDs.
+    let result = try await NativeAPI.perform("openCatalogBackupV2", [
+      "text": text,
+      "password": password,
+      "policyGroupImportVersion": store.trustedPolicyGroupImportVersion,
+    ])
+    guard let payload = result["catalog"] as? [String: Any] else { throw IOSAppError.nativeFailure }
     do {
       _ = try await store.beginBackupRestore(payload)
       try await vpn.clearSavedPlan()
       var next = preferences; next.automation = AutomationConfiguration(); try savePreferences(next)
       try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
       try store.finishBackupRestore()
+      reload()
     } catch { try store.rollbackPublication(); throw error }
+  }
+
+  func savePolicyGroup(_ group: PolicyGroup, expectedRevision: UInt64) throws {
+    _ = try catalog().savePolicyGroup(group, expectedRevision: expectedRevision)
+    reload()
+  }
+
+  func deletePolicyGroup(id: String, expectedRevision: UInt64) throws {
+    _ = try catalog().deletePolicyGroup(id: id, expectedRevision: expectedRevision)
+    reload()
+  }
+
+  func updateRoutingPolicy(profileID: String, policy: RoutingPolicyDocument?, expectedRevision: UInt64) throws {
+    _ = try catalog().updateRoutingPolicy(profileID: profileID, policy: policy, expectedRevision: expectedRevision)
+    reload()
+  }
+
+  func confirmRoutingTarget(_ confirmation: PolicyIdentityConfirmation) throws -> [String: Any] {
+    let reply = try catalog().confirmRoutingTarget(confirmation)
+    reload()
+    return reply
+  }
+
+  func policyImpact(mutation: PolicyCatalogMutation) throws -> [String: Any] {
+    try catalog().policyImpact(mutation: mutation)
+  }
+
+  func exportRoutingProfile(profileID: String, mode: String = "export", format: String = "json",
+                            acceptLoss: Bool = false, allowManagedSnapshot: Bool = false) throws -> [String: Any] {
+    try catalog().exportRoutingProfile(profileID: profileID, mode: mode, format: format,
+                                       acceptLoss: acceptLoss, allowManagedSnapshot: allowManagedSnapshot)
   }
 
   func repair() async throws {
@@ -2891,6 +2954,9 @@ final class IOSAppModel {
 
   func describe(_ error: Error) -> String {
     if let failure = error as? StorageFailure {
+      if failure.code == StorageFailure.unsupportedVersion {
+        return String(localized: "Elarni’s saved data was written by a newer version of Elarni. Update Elarni before opening this catalog; do not reset storage.")
+      }
       return failure.resettable
         ? String(localized: "Elarni’s saved data on this device can no longer be read. Reset Elarni in Settings › Backup and repair, then restore a backup or add your subscriptions again.")
         : String(localized: "Elarni could not read its saved data on this device. Reopen the app or check available storage, then try again.")
@@ -2933,6 +2999,8 @@ final class IOSAppModel {
       return String(localized: "A geofile is over 64 MB, which the core cannot load whole. Turn on Reduce routing-data size for this profile or use a smaller geofile.")
     case .routeModelTooLarge?:
       return String(localized: "This routing profile is too large for iPhone: its rules and lists exceed 2 MB. Remove some rules or managed lists.")
+    case .policy(let err)?:
+      return err.reason ?? err.code
     default: break
     }
     return (error as? LocalizedError)?.errorDescription ?? String(localized: "The operation could not be completed. Check the configuration and try again.")

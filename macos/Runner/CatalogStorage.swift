@@ -7,6 +7,8 @@ import Foundation
 struct StorageFailure: Error, Equatable {
   static let corrupt = "storage_corrupt"
   static let unavailable = "storage_unavailable"
+  /// Saved by a newer build whose catalog schema this version cannot read; never resettable.
+  static let unsupportedVersion = "storage_unsupported_version"
   let code: String
   var resettable: Bool { code == Self.corrupt }
 
@@ -18,6 +20,14 @@ struct StorageFailure: Error, Equatable {
   init(_ error: Error) {
     if let failure = error as? StorageFailure {
       code = failure.code
+      return
+    }
+    if case .unsupportedSchemaVersion? = error as? RoutingStoreError {
+      code = Self.unsupportedVersion
+      return
+    }
+    if case .unsupportedSchemaVersion? = error as? SubscriptionError {
+      code = Self.unsupportedVersion
       return
     }
     var corrupt = error is DecodingError || (error as? SubscriptionError) == .invalidCatalog

@@ -190,7 +190,9 @@ enum SubscriptionFeedFetcher {
     case "hwid_required": return SubscriptionError.hwidRequired
     case "invalid_target", "invalid_fetch_options", "invalid_settings": return SubscriptionError.invalidURL
     case "input_too_large": return SubscriptionError.feedTooLarge
-    case "invalid_feed": return SubscriptionError.invalidFeed
+    case "invalid_feed", "invalid_backup", "invalid_backup_password": return SubscriptionError.invalidFeed
+    case "unsupported_policy_group_import": return SubscriptionError.incompatibleProfile(
+      "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS.")
     case "canceled", "fetch_cancelled": return CancellationError()
     case let code? where ["dns_failed", "provider_unreachable", "provider_error", "rate_limited",
                           "subscription_denied", "subscription_unavailable", "encrypted_feed"].contains(code):
@@ -261,6 +263,16 @@ enum SubscriptionFeedFetcher {
     if let fallbackURL { request["fallbackURL"] = fallbackURL }
     if let deviceSalt { request["deviceSalt"] = deviceSalt }
     return request
+  }
+
+  /// Queries the linked core's declared policy capabilities (Plan §3.6, §3.7).
+  /// Missing or unrecognized replies fail closed to nil (caller intersects to 0).
+  static func corePolicyCapabilities() -> [String: Any]? {
+#if os(iOS)
+    return try? invoke("policyCapabilities", [:])
+#else
+    return try? invoke("policyCapabilities", [:])
+#endif
   }
 
   /// Runs one fetch method under its own operation, which a cancelled task cancels in the core.

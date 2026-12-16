@@ -110,6 +110,7 @@ final class TunnelMethodChannel {
     "state", "subscriptions", "routingProfiles", "tunnelSettings", "inboundCredentials",
     "automationStatus", "runtimeMetrics", "readLogs", "readConnections", "systemInfo", "routeTable",
     "nodeConfig", "qrCode", "shareLinks", "subscriptionDeviceID", "composeServer",
+    "policyGroups", "routingPolicy", "routingPolicyImpact", "routingPolicyBudget", "exportRoutingProfile",
   ]
   private var maintenanceTimer: Task<Void, Never>?
   private var maintenanceWork: Task<Void, Never>?
@@ -470,11 +471,15 @@ final class TunnelMethodChannel {
             case "deleteNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
-              result(try await self.deleteNodesAndCleanup(ids: [id]))
+              let expectedRev = (arguments["expectedRevision"] as? NSNumber)?.uint64Value
+              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
+              result(try await self.deleteNodesAndCleanup(ids: [id], expectedRevision: expectedRev, approvedImpact: approvedImpact))
             case "deleteNodes":
               let arguments = try Self.arguments(call)
               guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
-              result(try await self.deleteNodesAndCleanup(ids: ids))
+              let expectedRev = (arguments["expectedRevision"] as? NSNumber)?.uint64Value
+              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
+              result(try await self.deleteNodesAndCleanup(ids: ids, expectedRevision: expectedRev, approvedImpact: approvedImpact))
             case "showNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
@@ -516,10 +521,79 @@ final class TunnelMethodChannel {
                     let content = arguments["content"] as? String else {
                 throw RoutingStoreError.invalidImport
               }
+              let discardRemoved = arguments["discardRemovedPolicyRules"] as? Bool ?? false
               let store = try self.subscriptionStore()
               result(try await self.performRoutingMutation(store) {
-                try store.routing.update(id: id, content: content)
+                try store.routing.update(id: id, content: content, discardRemovedPolicyRules: discardRemoved)
               })
+            case "policyGroups":
+              let store = try self.subscriptionStore()
+              result([
+                "revision": store.coordinatedRevision,
+                "policyGroups": try RoutingDomainDecoder.encodeJSONArray(store.routing.policyGroupsSnapshot()),
+              ])
+            case "createPolicyGroup", "updatePolicyGroup":
+              let arguments = try Self.arguments(call)
+              guard let rawGroup = arguments["group"],
+                    let expected = (arguments["expectedRevision"] as? NSNumber)?.uint64Value else {
+                throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+              }
+              let group = try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: rawGroup)
+              let store = try self.subscriptionStore()
+              result(try store.savePolicyGroup(group, expectedRevision: expected))
+            case "deletePolicyGroup":
+              let arguments = try Self.arguments(call)
+              guard let id = arguments["id"] as? String,
+                    let expected = (arguments["expectedRevision"] as? NSNumber)?.uint64Value else {
+                throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+              }
+              result(try self.subscriptionStore().deletePolicyGroup(id: id, expectedRevision: expected))
+            case "routingPolicy":
+              let arguments = try Self.arguments(call)
+              guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
+              let store = try self.subscriptionStore()
+              var response: [String: Any] = ["id": id, "revision": store.coordinatedRevision]
+              if let policy = store.routing.profilePolicy(id: id) {
+                response["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy)
+              } else {
+                response["policy"] = NSNull()
+              }
+              result(response)
+            case "updateRoutingPolicy":
+              let arguments = try Self.arguments(call)
+              guard let id = arguments["id"] as? String,
+                    let expected = (arguments["expectedRevision"] as? NSNumber)?.uint64Value else {
+                throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+              }
+              let policy: RoutingPolicyDocument?
+              if let rawPolicy = arguments["policy"], !(rawPolicy is NSNull) {
+                policy = try RoutingDomainDecoder.decodeJSONObject(RoutingPolicyDocument.self, from: rawPolicy)
+              } else {
+                policy = nil
+              }
+              result(try self.subscriptionStore().updateRoutingPolicy(profileID: id, policy: policy, expectedRevision: expected))
+            case "routingPolicyImpact":
+              let arguments = try Self.arguments(call)
+              let mutation = try Self.parsePolicyMutation(arguments["mutation"])
+              let store = try self.subscriptionStore()
+              result(try store.policyImpact(mutation: mutation, perAppTargets: self.settingsStore.current.perAppTargets))
+            case "confirmRoutingTarget":
+              let arguments = try Self.arguments(call)
+              let confirmation = try RoutingDomainDecoder.decodeJSONObject(PolicyIdentityConfirmation.self, from: arguments["confirmation"] ?? arguments)
+              result(try self.subscriptionStore().confirmRoutingTarget(confirmation))
+            case "routingPolicyBudget":
+              let arguments = try Self.arguments(call)
+              result(try self.subscriptionStore().evaluatePolicyBudget(arguments))
+            case "exportRoutingProfile":
+              let arguments = try Self.arguments(call)
+              guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
+              result(try self.subscriptionStore().exportRoutingProfile(
+                profileID: id,
+                mode: arguments["mode"] as? String ?? "export",
+                format: arguments["format"] as? String ?? "json",
+                acceptLoss: arguments["acceptLoss"] as? Bool ?? false,
+                allowManagedSnapshot: arguments["allowManagedSnapshot"] as? Bool ?? false
+              ))
             case "duplicateRoutingProfile":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
@@ -571,31 +645,57 @@ final class TunnelMethodChannel {
               }
               result(try self.subscriptionStore().updateFetchOptions(id: id, options: options))
             case "exportCatalogBackup":
-              guard let password = try Self.arguments(call)["password"] as? String else { throw SubscriptionError.invalidFeed }
-              // Subscriptions a backup may not hold are left out; the result names them.
-              let backup = try self.subscriptionStore().backupCatalog()
-              let sealed = try await Self.invokeCore(method: "sealCatalogBackup",
-                payload: ["catalog": backup.document, "password": password], timeout: 60)
-              guard let text = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
-              if (call.arguments as? [String: Any])?["headless"] as? Bool == true {
-                result(["text": text, "excluded": backup.excluded])
+              let arguments = try Self.arguments(call)
+              guard let password = arguments["password"] as? String else { throw SubscriptionError.invalidFeed }
+              let store = try self.subscriptionStore()
+              let forceV2 = (arguments["version"] as? Int) == 2
+              let text: String
+              let excluded: [[String: String]]
+              var extraCounts: [String: Any]? = nil
+              if store.routing.hasV2PolicyState || forceV2 {
+                let sealed = try store.sealBackup(password: password, forceV2: true)
+                text = sealed.text
+                excluded = sealed.excluded
+                extraCounts = sealed.counts
+              } else {
+                // Subscriptions a backup may not hold are left out; the result names them.
+                let backup = try store.backupCatalog()
+                let sealed = try await Self.invokeCore(method: "sealCatalogBackup",
+                  payload: ["catalog": backup.document, "password": password], timeout: 60)
+                guard let value = sealed["text"] as? String else { throw SubscriptionError.invalidFeed }
+                text = value
+                excluded = backup.excluded
+              }
+              if arguments["headless"] as? Bool == true {
+                var out: [String: Any] = ["text": text, "excluded": excluded]
+                if let extraCounts { out["excludedCounts"] = extraCounts }
+                result(out)
               } else {
                 try CatalogBackupFile.save(text)
-                result(["excluded": backup.excluded])
+                var out: [String: Any] = ["excluded": excluded]
+                if let extraCounts { out["excludedCounts"] = extraCounts }
+                result(out)
               }
             case "restoreCatalogBackup":
               try await self.stopForCatalogChange()
-              guard let password = try Self.arguments(call)["password"] as? String else { throw SubscriptionError.invalidFeed }
               let arguments = try Self.arguments(call)
+              guard let password = arguments["password"] as? String else { throw SubscriptionError.invalidFeed }
               let text: String
               if arguments["headless"] as? Bool == true {
                 guard let content = arguments["content"] as? String,
                       content.utf8.count <= 12 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }
                 text = content
               } else { text = try CatalogBackupFile.open() }
-              let opened = try await Self.invokeCore(method: "openCatalogBackup",
-                payload: ["text": text, "password": password], timeout: 60)
-              guard let payload = opened["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
+              let payload: [String: Any]
+              if let env = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                 (env["version"] as? Int) == 2 {
+                payload = try SubscriptionStore.openBackup(text: text, password: password).catalog
+              } else {
+                let opened = try await Self.invokeCore(method: "openCatalogBackup",
+                  payload: ["text": text, "password": password], timeout: 60)
+                guard let v1 = opened["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
+                payload = v1
+              }
               let disabled = AutomationConfiguration()
               let disabledData = try JSONEncoder().encode(disabled)
               let store = try self.subscriptionStore()
@@ -718,9 +818,12 @@ final class TunnelMethodChannel {
                 affectedTargets, deletedNodeIDs: deletedNodes, subscriptionID: id, store: store)
               let previousCorePlanStale = self.corePlanStale
               var synchronized = false, stopped = false, savedSettings = false
+              let expectedRev = (arguments["expectedRevision"] as? NSNumber)?.uint64Value
+              let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
               do {
-                deleted = try await store.delete(id: id, perAppTargets: affectedTargets) {
+                deleted = try await store.delete(id: id, perAppTargets: affectedTargets,
+                                                 expectedRevision: expectedRev, approvedImpact: approvedImpact) {
                   // The store has journaled and saved the deletion by now. One that fails earlier leaves
                   // the subscription, so the tunnel, its saved plan and the intent stay as they were.
                   if !affectedTargets.isEmpty {
@@ -926,6 +1029,10 @@ final class TunnelMethodChannel {
           result(FlutterError(code: "input_too_large", message: RoutingStore.geofileTooLargeMessage, details: nil))
         } catch RoutingStoreError.missingGeodata(let missing) {
           result(FlutterError(code: "missing_geodata", message: "Proxy rules and servers need codes the geofiles lack: \(missing.joined(separator: ", ")). Fix the profile or its geofile links.", details: nil))
+        } catch RoutingStoreError.policy(let policyError) {
+          result(FlutterError(code: policyError.code, message: policyError.reason ?? "Policy validation failed.", details: policyError.details))
+        } catch RoutingStoreError.unsupportedSchemaVersion, SubscriptionError.unsupportedSchemaVersion {
+          result(Self.flutterError(StorageFailure.unsupportedVersion))
         } catch let refusal as NodeConfigRefusal {
           result(Self.flutterError(refusal.rawValue))
         } catch FileSaveFailure.invalidRequest {
@@ -1524,6 +1631,7 @@ final class TunnelMethodChannel {
       throw failure
     }
     storageFailure = nil
+    store.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
     store.restorePerAppTargets = { [weak self] in try self?.settingsStore.restorePerAppTargets($0) }
     store.recovery = { [weak self] in
       guard let self else { return (false, []) }
@@ -1730,13 +1838,67 @@ final class TunnelMethodChannel {
   /// Deletes [ids], rewriting per-app server targets naming them to follow routing rules so headless
   /// callers never leave broken targets. Settings roll back if the store deletion or running sync fails.
   @MainActor
-  private func deleteNodesAndCleanup(ids: [String]) async throws -> [String: Any] {
+  private func activePlanSecretRefs() -> Set<String> {
+    guard let manager, ![.disconnected, .invalid].contains(manager.connection.status),
+          let payload = (manager.protocolConfiguration as? NETunnelProviderProtocol)?
+            .providerConfiguration?["planPayload"] as? Data,
+          let plan = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return [] }
+    var refs: Set<String> = []
+    if let primary = plan["secretRef"] as? String, !primary.isEmpty { refs.insert(primary) }
+    if let failover = plan["failover"] as? [String: Any] {
+      for ref in failover["servers"] as? [String] ?? [] where !ref.isEmpty { refs.insert(ref) }
+      for member in failover["members"] as? [[String: Any]] ?? [] {
+        if let ref = member["secretRef"] as? String, !ref.isEmpty { refs.insert(ref) }
+      }
+    }
+    if let settings = plan["settings"] as? [String: Any] {
+      if let inbound = settings["inboundCredentialRef"] as? String, !inbound.isEmpty { refs.insert(inbound) }
+      for target in (settings["perAppTargets"] as? [String: String] ?? [:]).values where target.hasPrefix("server:") {
+        refs.insert(String(target.dropFirst("server:".count)))
+      }
+    }
+    return refs
+  }
+
+  private static func parsePolicyMutation(_ raw: Any?) throws -> PolicyCatalogMutation {
+    guard let map = raw as? [String: Any], let kind = map["kind"] as? String else {
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+    }
+    switch kind {
+    case "deleteServer":
+      guard let srv = map["server"] as? [String: Any],
+            let subID = srv["subscriptionId"] as? String, let nodeID = srv["nodeId"] as? String else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      return .deleteServer(PolicyServerRef(subscriptionId: subID, nodeId: nodeID))
+    case "hideServer":
+      guard let srv = map["server"] as? [String: Any],
+            let subID = srv["subscriptionId"] as? String, let nodeID = srv["nodeId"] as? String else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      return .hideServer(PolicyServerRef(subscriptionId: subID, nodeId: nodeID))
+    case "removeSubscription":
+      guard let id = map["subscriptionId"] as? String else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      return .removeSubscription(id)
+    case "deleteGroup":
+      guard let id = map["groupId"] as? String else {
+        throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+      }
+      return .deleteGroup(id)
+    default:
+      throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
+    }
+  }
+
+  private func deleteNodesAndCleanup(ids: [String], expectedRevision: UInt64? = nil, approvedImpact: Bool = false) async throws -> [String: Any] {
     let store = try subscriptionStore(), deletedIDs = Set(ids), previousSettings = settingsStore.current
     let rewrittenSettings = previousSettings.routingPerAppServersInstead(deletedIDs)
     let affected = previousSettings.perAppTargets.filter { rewrittenSettings.perAppTargets[$0.key] != $0.value }
     let snapshot: [String: Any]
     if affected.isEmpty {
-      snapshot = try store.deleteNodes(ids: ids)
+      snapshot = try store.deleteNodes(ids: ids, expectedRevision: expectedRevision, approvedImpact: approvedImpact)
       await reconcileCorePlanLater()
       return snapshot
     }
@@ -1744,7 +1906,8 @@ final class TunnelMethodChannel {
     let previousStale = corePlanStale
     var savedSettings = false
     do {
-      snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected) {
+      snapshot = try await store.deleteNodes(ids: ids, perAppTargets: affected,
+                                             expectedRevision: expectedRevision, approvedImpact: approvedImpact) {
         try self.settingsStore.save(rewrittenSettings); savedSettings = true
         try await self.reconcileDeleteCorePlan(store: store, requirePerAppTargetSync: requiresSync)
       }
