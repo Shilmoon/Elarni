@@ -11933,7 +11933,8 @@ mod endpoint_ownership_readiness_tests {
             }]
         );
 
-        // Legacy profile_endpoints without manifest still classifies every domain accurately.
+        // Legacy profile_endpoints without failover/manifest does NOT blindly infer Recovery
+        // from tag names when a same-routes backup is absent from balancer selectors/rule sets.
         let plain = profile_endpoints(&cfg).expect("plain profile_endpoints");
         let find_plain = |host: &str| plain.iter().find(|ep| ep.host == host).unwrap();
         assert_eq!(
@@ -11942,7 +11943,7 @@ mod endpoint_ownership_readiness_tests {
         );
         assert_eq!(
             find_plain("rec.own.test").owner_kind,
-            EndpointOwnerKind::Recovery
+            EndpointOwnerKind::Provider
         );
         assert_eq!(
             find_plain("app.own.test").owner_kind,
@@ -13054,5 +13055,67 @@ mod endpoint_ownership_readiness_tests {
         )
         .unwrap();
         assert_eq!(run2.preparation_digest, run3.preparation_digest);
+    }
+
+    #[test]
+    fn r1_f4_invalid_path_resolution_never_overrides_host_unavailability() {
+        let cfg = json!({
+            "outbounds": [vless("main-a", "a.test", "00000000-0000-4000-8000-000000000091")]
+        });
+        let eps = profile_endpoints(&cfg).unwrap();
+        let path_a = eps[0].address_path.clone();
+        assert_eq!(eps[0].domain_strategy, "AsIs");
+
+        // Bogus non-IP resolution for `address_path` must NOT suppress host-level `unavailable`.
+        let eval = evaluate_prepare_config(
+            cfg.clone(),
+            &BTreeMap::from([(path_a.clone(), "bogus".into())]),
+            &BTreeSet::from(["a.test".into()]),
+            false,
+            &BTreeSet::new(),
+            &PrepareOptions::default(),
+        )
+        .unwrap();
+        assert!(!eval.readiness.default_ready);
+        assert!(!eval.readiness.primary_usable);
+        assert_eq!(eval.closed_outbounds, vec!["main-a"]);
+        assert_eq!(
+            eval.path_outcomes[0].status,
+            EndpointPreparationStatus::Failed
+        );
+        assert_eq!(eval.path_outcomes[0].reason.as_deref(), Some("unavailable"));
+        assert_eq!(eval.path_outcomes[0].resolved_address, None);
+        assert_eq!(
+            prepare_config_with_manifest(
+                cfg.clone(),
+                &BTreeMap::from([(path_a.clone(), "bogus".into())]),
+                &BTreeSet::from(["a.test".into()]),
+                false,
+                &BTreeSet::new(),
+                &PrepareOptions::default(),
+            ),
+            Err(CompileError::InvalidOutbound)
+        );
+
+        // A valid IP at `address_path` still overrides host-level unavailability cleanly.
+        let ok = prepare_config_with_manifest(
+            cfg,
+            &BTreeMap::from([(path_a, "198.51.100.77".into())]),
+            &BTreeSet::from(["a.test".into()]),
+            false,
+            &BTreeSet::new(),
+            &PrepareOptions::default(),
+        )
+        .expect("valid IP at address_path overrides host unavailability");
+        assert!(ok.readiness.default_ready);
+        assert!(ok.readiness.primary_usable);
+        assert_eq!(
+            ok.path_outcomes[0].status,
+            EndpointPreparationStatus::Prepared
+        );
+        assert_eq!(
+            ok.path_outcomes[0].resolved_address.as_deref(),
+            Some("198.51.100.77")
+        );
     }
 }

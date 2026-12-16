@@ -1018,7 +1018,6 @@ fn handle_endpoint_operation(
         Ok(report) => {
             let mut body = json!({
                 "schemaVersion": 1,
-                "config": report.config,
                 "readiness": report.readiness,
                 "pathOutcomes": report.path_outcomes,
                 "closedOutbounds": report.closed_outbounds,
@@ -1026,9 +1025,13 @@ fn handle_endpoint_operation(
                 "preparationDigest": report.preparation_digest,
             });
             if let Some(reprepared) = report.policy_manifest {
-                body["policyManifest"] = json!(reprepared);
+                // Avoid duplicating large policy configs as both JSON object and UTF-8 string;
+                // `configUtf8` carries the exact bytes hashed by `policyManifest.configDigest`.
                 body["configUtf8"] = json!(String::from_utf8_lossy(&report.config_bytes));
+                body["policyManifest"] = json!(reprepared);
                 body["groupStatuses"] = json!(report.group_statuses);
+            } else {
+                body["config"] = report.config;
             }
             (ELARNI_STATUS_OK, body)
         }

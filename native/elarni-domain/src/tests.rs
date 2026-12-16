@@ -3819,7 +3819,10 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
     let p1 = rep.unwrap();
     let p1_utf8 = p1["configUtf8"].as_str().unwrap();
-    assert_eq!(serde_json::to_string(&p1["config"]).unwrap(), p1_utf8);
+    assert!(
+        p1.get("config").is_none(),
+        "policy prepareConfig must not duplicate config alongside configUtf8"
+    );
     let m1 = PolicyManifest::from_json_bytes(&serde_json::to_vec(&p1["policyManifest"]).unwrap())
         .expect("decode re-prepared manifest 1");
     assert_eq!(
@@ -3948,4 +3951,509 @@ fn ffi_profile_endpoints_and_prepare_config_f2_f3_roundtrip_and_v1_compat() {
     assert_eq!(v1_body["readiness"]["defaultReady"], true);
     assert_eq!(v1_body["readiness"]["primaryUsable"], true);
     assert!(v1_body["preparationDigest"].is_string());
+}
+
+#[test]
+fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bogus_ip_and_large_config()
+ {
+    use crate::policy_manifest::PolicyManifest;
+
+    let handle = FfiHandle::new();
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {
+                "address": host,
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": host}
+            }
+        })
+    };
+
+    // 1. P1 — Unapproved provider outbound named `elarni-failover-deadbeef` must NEVER be promoted
+    //    to Recovery, even when primary A and approved Recovery R both fail.
+    let spoofed_tag = "elarni-failover-deadbeef";
+    let compile_f1 = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "profile": {
+                "outbounds": [
+                    vless("main-a", "a.r1f1.test", "10000000-0000-4000-8000-000000000001"),
+                    vless(spoofed_tag, "spoof.r1f1.test", "10000000-0000-4000-8000-000000000002")
+                ]
+            },
+            "socksPort": 1080,
+            "runtime": {
+                "failoverServers": [
+                    vless("rec-r", "r.r1f1.test", "10000000-0000-4000-8000-000000000003")
+                ]
+            }
+        }
+    });
+    let (st, rep) = handle.request(compile_f1.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let c1 = rep.unwrap();
+    let cfg1_utf8 = c1["configUtf8"].as_str().unwrap().to_owned();
+    let failover1 = c1["failover"].clone();
+    let fb_tag = failover1["balancer"].as_str().unwrap();
+    assert_ne!(
+        fb_tag, "elarni-failover",
+        "compiler namespace must isolate Recovery away from provider `elarni-failover-*` tags"
+    );
+    let approved_r_tag = failover1["members"][1]["tag"].as_str().unwrap().to_owned();
+    assert_ne!(approved_r_tag, spoofed_tag);
+
+    // Check profileEndpoints BOTH with and without `failover`: spoofed outbound stays `provider`.
+    for with_failover in [true, false] {
+        let mut ep_payload = json!({"configUtf8": cfg1_utf8});
+        if with_failover {
+            ep_payload["failover"] = failover1.clone();
+        }
+        let (st, rep) = handle.request(
+            json!({"schemaVersion": 1, "operation": "profileEndpoints", "payload": ep_payload})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+        let eps = rep.unwrap()["endpoints"].as_array().unwrap().clone();
+        let spoof_ep = eps
+            .iter()
+            .find(|e| e["outboundTag"] == spoofed_tag)
+            .expect("spoofed outbound endpoint present");
+        assert_eq!(spoof_ep["ownerKind"], "provider");
+    }
+
+    // Fail A and approved R while spoofed outbound resolves cleanly -> MUST fail closed!
+    for with_failover in [true, false] {
+        let mut prep_payload = json!({
+            "configUtf8": cfg1_utf8,
+            "resolved": {"spoof.r1f1.test": "198.51.100.99"},
+            "unavailable": ["a.r1f1.test", "r.r1f1.test"],
+            "pin": true,
+            "allowRecoveryFallback": true
+        });
+        if with_failover {
+            prep_payload["failover"] = failover1.clone();
+        }
+        let (st, rep) = handle.request(
+            json!({"schemaVersion": 1, "operation": "prepareConfig", "payload": prep_payload})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_COMPILE_ERROR,
+            "spoofed outbound must not satisfy Recovery (with_failover={with_failover}): {rep:?}"
+        );
+        let body = rep.unwrap();
+        assert_eq!(body["readiness"]["defaultReady"], false);
+        assert_eq!(body["readiness"]["primaryUsable"], false);
+        assert!(body["readiness"].get("selectedRecoveryTag").is_none());
+        assert!(
+            body["readiness"]
+                .get("usableRecoveryTags")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        );
+    }
+
+    // 2a. P1 — Healthy single-site provider route B must NOT conceal a dead default A.
+    let compile_f2a = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {
+                "outbounds": [
+                    vless("main-a", "a.r1f2.test", "20000000-0000-4000-8000-000000000001"),
+                    vless("site-b", "b.r1f2.test", "20000000-0000-4000-8000-000000000002")
+                ],
+                "routing": {
+                    "rules": [{
+                        "type": "field",
+                        "domain": ["full:b.test"],
+                        "outboundTag": "site-b"
+                    }]
+                }
+            },
+            "routesV2": {
+                "version": 2,
+                "rules": [],
+                "dnsServers": ["1.1.1.1"],
+                "fallbackAction": "proxy"
+            },
+            "socksPort": 1080,
+            "runtime": {
+                "policyRouting": {
+                    "version": 1,
+                    "budgetClass": "desktop",
+                    "revision": 11,
+                    "servers": [],
+                    "groups": []
+                }
+            }
+        }
+    });
+    let (st, rep) = handle.request(compile_f2a.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let c2a = rep.unwrap();
+    assert_eq!(c2a["policyManifest"]["requiresDefaultProxy"], true);
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "configUtf8": c2a["configUtf8"],
+                "policyManifest": c2a["policyManifest"],
+                "resolved": {"b.r1f2.test": "198.51.100.2"},
+                "unavailable": ["a.r1f2.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
+    let b2a = rep.unwrap();
+    assert_eq!(b2a["readiness"]["primaryUsable"], false);
+    assert_eq!(b2a["readiness"]["defaultReady"], false);
+
+    // 2b. P1 — Legitimate provider catch-all balancer [A, B]: failing A leaves B serving default.
+    let compile_f2b = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {
+                "outbounds": [
+                    vless("main-a", "a.r1f2b.test", "20000000-0000-4000-8000-000000000011"),
+                    vless("pool-b", "b.r1f2b.test", "20000000-0000-4000-8000-000000000012")
+                ],
+                "routing": {
+                    "balancers": [{
+                        "tag": "pool",
+                        "selector": ["main-a", "pool-b"],
+                        "strategy": {"type": "random"}
+                    }],
+                    "rules": [{
+                        "type": "field",
+                        "network": "tcp,udp",
+                        "balancerTag": "pool"
+                    }]
+                }
+            },
+            "routesV2": {
+                "version": 2,
+                "rules": [],
+                "dnsServers": ["1.1.1.1"],
+                "fallbackAction": "proxy"
+            },
+            "socksPort": 1080,
+            "runtime": {
+                "policyRouting": {
+                    "version": 1,
+                    "budgetClass": "desktop",
+                    "revision": 12,
+                    "servers": [],
+                    "groups": []
+                }
+            }
+        }
+    });
+    let (st, rep) = handle.request(compile_f2b.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let c2b = rep.unwrap();
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "configUtf8": c2b["configUtf8"],
+                "policyManifest": c2b["policyManifest"],
+                "resolved": {"b.r1f2b.test": "198.51.100.22"},
+                "unavailable": ["a.r1f2b.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let b2b = rep.unwrap();
+    assert_eq!(b2b["readiness"]["primaryUsable"], true);
+    assert_eq!(b2b["readiness"]["defaultReady"], true);
+    // And when both A and B fail, the catch-all balancer fails closed.
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "configUtf8": c2b["configUtf8"],
+                "policyManifest": c2b["policyManifest"],
+                "resolved": {},
+                "unavailable": ["a.r1f2b.test", "b.r1f2b.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
+    let b2b_fail = rep.unwrap();
+    assert_eq!(b2b_fail["readiness"]["primaryUsable"], false);
+    assert_eq!(b2b_fail["readiness"]["defaultReady"], false);
+
+    // 3a. P1 — Proxy catch-all followed by unreachable Direct catch-all must NOT exempt profile.
+    let unreachable_direct = json!({
+        "outbounds": [
+            vless("main-a", "a.r1f3.test", "30000000-0000-4000-8000-000000000001"),
+            {"tag": "direct", "protocol": "freedom"}
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "outboundTag": "main-a"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+            ]
+        }
+    });
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": unreachable_direct,
+                "resolved": {},
+                "unavailable": ["a.r1f3.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
+    let b3a = rep.unwrap();
+    assert_eq!(b3a["readiness"]["requiresDefaultProxy"], true);
+    assert_eq!(b3a["readiness"]["explicitDirectFallback"], false);
+    assert_eq!(b3a["readiness"]["defaultReady"], false);
+
+    // 3b. P1 — Direct rule restricted to an unrelated inboundTag must NOT exempt profile.
+    for inbounds in [
+        None,
+        Some(json!([
+            {"tag": "elarni-socks", "protocol": "socks"},
+            {"tag": "elarni-tun", "protocol": "tun"}
+        ])),
+    ] {
+        let mut narrow_inbound = json!({
+            "outbounds": [
+                vless("main-a", "a.r1f3b.test", "30000000-0000-4000-8000-000000000002"),
+                {"tag": "direct", "protocol": "freedom"}
+            ],
+            "routing": {
+                "rules": [
+                    {"type": "field", "inboundTag": ["unrelated-in"], "network": "tcp,udp", "outboundTag": "direct"}
+                ]
+            }
+        });
+        if let Some(ibs) = inbounds {
+            narrow_inbound["inbounds"] = ibs;
+        }
+        let (st, rep) = handle.request(
+            json!({
+                "schemaVersion": 1,
+                "operation": "prepareConfig",
+                "payload": {
+                    "config": narrow_inbound,
+                    "resolved": {},
+                    "unavailable": ["a.r1f3b.test"],
+                    "pin": true
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
+        let b3b = rep.unwrap();
+        assert_eq!(b3b["readiness"]["requiresDefaultProxy"], true);
+        assert_eq!(b3b["readiness"]["explicitDirectFallback"], false);
+        assert_eq!(b3b["readiness"]["defaultReady"], false);
+    }
+
+    // 3c. P1 — Legitimate first Direct catch-all remains exempt when proxy fails.
+    let legit_direct = json!({
+        "outbounds": [
+            vless("main-a", "a.r1f3c.test", "30000000-0000-4000-8000-000000000003"),
+            {"tag": "direct", "protocol": "freedom"}
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "domain": ["full:one.test"], "outboundTag": "main-a"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "direct"},
+                {"type": "field", "network": "tcp,udp", "outboundTag": "main-a"}
+            ]
+        }
+    });
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": legit_direct,
+                "resolved": {},
+                "unavailable": ["a.r1f3c.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let b3c = rep.unwrap();
+    assert_eq!(b3c["readiness"]["explicitDirectFallback"], true);
+    assert_eq!(b3c["readiness"]["requiresDefaultProxy"], false);
+    assert_eq!(b3c["readiness"]["defaultReady"], true);
+
+    // 4. P2 — Invalid non-IP path resolution must NOT override host-level unavailability.
+    let f4_cfg = json!({
+        "outbounds": [
+            vless("main-a", "a.test", "40000000-0000-4000-8000-000000000001")
+        ]
+    });
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": f4_cfg,
+                "resolved": {"/outbounds/0/settings/address": "bogus"},
+                "unavailable": ["a.test"],
+                "pin": false
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_COMPILE_ERROR, "{rep:?}");
+    let b4 = rep.unwrap();
+    assert_eq!(b4["readiness"]["defaultReady"], false);
+    assert_eq!(b4["pathOutcomes"][0]["status"], "failed");
+    assert!(b4["pathOutcomes"][0].get("resolvedAddress").is_none());
+
+    // 5. P2 — Large (~6.8 MiB, 37,000 provider domains) desktop policy config must complete
+    //    `prepareConfig` with `ELARNI_STATUS_OK`, returning `configUtf8` without duplicating `config`.
+    let pad_a = "a".repeat(52);
+    let pad_b = "b".repeat(52);
+    let pad_c = "c".repeat(52);
+    let large_domains: Vec<String> = (0..37_000usize)
+        .map(|i| format!("full:d{i:05}.{pad_a}.{pad_b}.{pad_c}.example.test"))
+        .collect();
+    let grp_srv = vless(
+        "grp-s",
+        "grp.large.test",
+        "50000000-0000-4000-8000-000000000002",
+    );
+    let compile_large = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "policyVersion": 1,
+            "profile": {
+                "outbounds": [
+                    vless("main-a", "a.large.test", "50000000-0000-4000-8000-000000000001"),
+                    {"tag": "provider-direct", "protocol": "freedom"}
+                ],
+                "routing": {
+                    "rules": [{
+                        "type": "field",
+                        "domain": large_domains,
+                        "outboundTag": "provider-direct"
+                    }]
+                }
+            },
+            "routesV2": {
+                "version": 2,
+                "rules": [{
+                    "id": "r-grp",
+                    "target": {"kind": "group", "slot": 0},
+                    "domains": ["full:group.large.test"],
+                    "ips": [],
+                    "origin": {"kind": "custom", "index": 0}
+                }],
+                "dnsServers": ["1.1.1.1"],
+                "fallbackAction": "proxy"
+            },
+            "socksPort": 1080,
+            "runtime": {
+                "policyRouting": {
+                    "version": 1,
+                    "budgetClass": "desktop",
+                    "revision": 55,
+                    "servers": [{"slot": 0, "server": grp_srv}],
+                    "groups": [{
+                        "slot": 0,
+                        "strategy": "select",
+                        "members": [0],
+                        "selected": 0
+                    }]
+                }
+            }
+        }
+    });
+    let (st, rep) = handle.request(compile_large.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let c_large = rep.unwrap();
+    let large_utf8 = c_large["configUtf8"].as_str().unwrap();
+    assert!(
+        large_utf8.len() > 6_000_000 && large_utf8.len() < 8 * 1024 * 1024,
+        "expected ~6.8 MiB compiled policy config, got {} bytes",
+        large_utf8.len()
+    );
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "configUtf8": large_utf8,
+                "policyManifest": c_large["policyManifest"],
+                "resolved": {
+                    "a.large.test": "198.51.100.1",
+                    "grp.large.test": "198.51.100.2"
+                },
+                "unavailable": [],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(
+        st, ELARNI_STATUS_OK,
+        "large policy config must not fail with RESPONSE_TOO_LARGE: {rep:?}"
+    );
+    let p_large = rep.unwrap();
+    assert!(
+        p_large.get("config").is_none(),
+        "policy prepareConfig must omit duplicate `config` object"
+    );
+    let prep_utf8 = p_large["configUtf8"].as_str().unwrap();
+    let m_large =
+        PolicyManifest::from_json_bytes(&serde_json::to_vec(&p_large["policyManifest"]).unwrap())
+            .expect("decode large re-prepared manifest");
+    assert_eq!(
+        m_large.config_digest,
+        crate::catalog::sha256_hex(prep_utf8.as_bytes())
+    );
+    m_large
+        .validate_against_config(prep_utf8.as_bytes())
+        .expect("large re-prepared manifest must validate against configUtf8");
+    assert_eq!(p_large["readiness"]["defaultReady"], true);
+    assert_eq!(p_large["readiness"]["primaryUsable"], true);
+    assert_eq!(p_large["readiness"]["preparedPolicyGroups"], 1);
 }
