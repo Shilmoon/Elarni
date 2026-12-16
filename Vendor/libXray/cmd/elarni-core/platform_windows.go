@@ -76,7 +76,11 @@ func windowsCatalogRoot() (string, error) {
 	return filepath.Join(root, "Elarni"), nil
 }
 
-func windowsPingEndpoint(request pingEndpointRequest) (any, error) {
+func windowsPingEndpoint(payload json.RawMessage) (any, error) {
+	request, err := parsePingEndpointRequest(payload)
+	if err != nil {
+		return nil, err
+	}
 	if bindPhysicalRoutes() != nil {
 		return nil, errors.New("ping_failed")
 	}
@@ -110,10 +114,8 @@ var windowsPlatform = desktopPlatform{
 	clearVPNGuard:    clearVPNGuard,
 	vpnServiceStatus: vpnServiceStatus,
 	setVPNService:    setVPNService,
-	pingEndpoint: func(request pingEndpointRequest, _ json.RawMessage) (any, error) {
-		return windowsPingEndpoint(request)
-	},
-	onPingLoaded: windowsOnPingLoaded,
+	pingEndpoint:     windowsPingEndpoint,
+	onPingLoaded:     windowsOnPingLoaded,
 	acquireCatalog: func(root string) error {
 		var err error
 		catalogLease, err = acquireCatalog(root)

@@ -51,22 +51,23 @@ func parsePingEndpointRequest(payload json.RawMessage) (pingEndpointRequest, err
 // desktopPlatform holds the OS-specific implementations behind the shared Windows/Linux
 // helper dispatch. Optional hooks (such as pingICMP on Linux) remain nil where unsupported.
 type desktopPlatform struct {
-	assetRoot        func() (string, error)
-	catalogRoot      func() (string, error)
-	runVPN           func(json.RawMessage) (any, error)
-	reloadVPN        func(json.RawMessage) (any, error)
-	stopVPN          func(json.RawMessage) (any, error)
-	otherVPNNames    func() []string
-	otherVPNs        func() []otherVPN
-	staleVPNGuard    func() bool
-	clearVPNGuard    func(json.RawMessage) (any, error)
-	vpnServiceStatus func() any
-	setVPNService    func(json.RawMessage) (any, error)
-	pingEndpoint     func(pingEndpointRequest, json.RawMessage) (any, error)
-	pingICMP         func(json.RawMessage) (any, error)
-	onPingLoaded     func(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool)
-	acquireCatalog   func(root string) error
-	catalogOperation func(root, method string, payload json.RawMessage) (any, error)
+	assetRoot            func() (string, error)
+	catalogRoot          func() (string, error)
+	runVPN               func(json.RawMessage) (any, error)
+	reloadVPN            func(json.RawMessage) (any, error)
+	stopVPN              func(json.RawMessage) (any, error)
+	otherVPNNames        func() []string
+	otherVPNs            func() []otherVPN
+	staleVPNGuard        func() bool
+	clearVPNGuard        func(json.RawMessage) (any, error)
+	vpnServiceStatus     func() any
+	setVPNService        func(json.RawMessage) (any, error)
+	pingEndpoint         func(json.RawMessage) (any, error)
+	pingICMP             func(json.RawMessage) (any, error)
+	validateAssetRequest func(json.RawMessage) error
+	onPingLoaded         func(payload json.RawMessage, packetPath bool, assets map[string][]byte) (any, error, bool)
+	acquireCatalog       func(root string) error
+	catalogOperation     func(root, method string, payload json.RawMessage) (any, error)
 }
 
 func (p desktopPlatform) resolveAssetRoot() (string, error) {
@@ -155,17 +156,16 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		if p.pingEndpoint == nil {
 			return nil, nil, false
 		}
-		request, err := parsePingEndpointRequest(payload)
-		if err != nil {
-			return nil, err, true
-		}
-		data, err := p.pingEndpoint(request, payload)
+		data, err := p.pingEndpoint(payload)
 		return data, err, true
 	case "retireRoutingAssets":
 		var request struct {
 			Keep []string `json:"keep"`
 		}
 		if json.Unmarshal(payload, &request) != nil {
+			return nil, errors.New("invalid_assets"), true
+		}
+		if p.validateAssetRequest != nil && p.validateAssetRequest(payload) != nil {
 			return nil, errors.New("invalid_assets"), true
 		}
 		root, err := p.resolveAssetRoot()
@@ -187,6 +187,9 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 			PacketPath    bool   `json:"packetPath"`
 		}
 		if json.Unmarshal(payload, &request) != nil {
+			return nil, errors.New("invalid_assets"), true
+		}
+		if p.validateAssetRequest != nil && p.validateAssetRequest(payload) != nil {
 			return nil, errors.New("invalid_assets"), true
 		}
 		root, err := p.resolveAssetRoot()

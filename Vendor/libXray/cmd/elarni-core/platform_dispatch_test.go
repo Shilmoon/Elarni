@@ -69,7 +69,11 @@ func makeMockDesktopPlatform(t *testing.T, withICMP bool) (desktopPlatform, *[]s
 			record("setVPNService:" + string(payload))
 			return map[string]any{"enabled": true}, nil
 		},
-		pingEndpoint: func(req pingEndpointRequest, payload json.RawMessage) (any, error) {
+		pingEndpoint: func(payload json.RawMessage) (any, error) {
+			req, err := parsePingEndpointRequest(payload)
+			if err != nil {
+				return nil, err
+			}
 			record("pingEndpoint:" + req.address.String())
 			return map[string]any{"delay": int64(12), "port": req.port, "raw": string(payload)}, nil
 		},
@@ -237,10 +241,14 @@ func TestParsePingEndpointRequestValidation(t *testing.T) {
 		{"multicast ipv6", `{"address":"ff02::1","port":443,"timeout":5}`},
 	}
 
-	called := false
-	p := desktopPlatform{
-		pingEndpoint: func(pingEndpointRequest, json.RawMessage) (any, error) {
-			called = true
+	// Local fallback handler validates via parsePingEndpointRequest -> invalid_request.
+	localCalled := false
+	localPlatform := desktopPlatform{
+		pingEndpoint: func(payload json.RawMessage) (any, error) {
+			if _, err := parsePingEndpointRequest(payload); err != nil {
+				return nil, err
+			}
+			localCalled = true
 			return map[string]any{"delay": int64(1)}, nil
 		},
 	}
@@ -249,14 +257,31 @@ func TestParsePingEndpointRequestValidation(t *testing.T) {
 			if _, err := parsePingEndpointRequest(json.RawMessage(tc.payload)); err == nil || err.Error() != "invalid_request" {
 				t.Fatalf("parsePingEndpointRequest(%s): err = %v, want invalid_request", tc.payload, err)
 			}
-			data, err, handled := dispatchDesktopRequest(p, "pingEndpoint", json.RawMessage(tc.payload))
+			data, err, handled := dispatchDesktopRequest(localPlatform, "pingEndpoint", json.RawMessage(tc.payload))
 			if !handled || data != nil || err == nil || err.Error() != "invalid_request" {
 				t.Fatalf("dispatch pingEndpoint(%s): got (%#v, %v, %v), want (nil, invalid_request, true)", tc.payload, data, err, handled)
 			}
-			if called {
-				t.Fatalf("pingEndpoint hook was called for invalid payload %s", tc.payload)
+			if localCalled {
+				t.Fatalf("pingEndpoint dial reached for invalid payload %s", tc.payload)
 			}
 		})
+	}
+
+	// Linux broker-first path receives raw payloads before parsePingEndpointRequest so an active
+	// VPN supervisor child rejection keeps its ping_failed mapping.
+	brokerCalled := false
+	brokerPlatform := desktopPlatform{
+		pingEndpoint: func(payload json.RawMessage) (any, error) {
+			brokerCalled = true
+			if _, err := parsePingEndpointRequest(payload); err != nil {
+				return nil, errors.New("ping_failed")
+			}
+			return map[string]any{"delay": int64(1)}, nil
+		},
+	}
+	data, err, handled := dispatchDesktopRequest(brokerPlatform, "pingEndpoint", json.RawMessage(`{"address":"127.0.0.1","port":443,"timeout":16}`))
+	if !handled || data != nil || err == nil || err.Error() != "ping_failed" || !brokerCalled {
+		t.Fatalf("broker pingEndpoint(timeout=16): got (%#v, %v, %v, called=%v), want (nil, ping_failed, true, called=true)", data, err, handled, brokerCalled)
 	}
 }
 
@@ -288,6 +313,53 @@ func TestDispatchDesktopRequestInvalidJSONAndUnavailableRoots(t *testing.T) {
 				t.Fatalf("%s(%s): unexpected side effects rootCalled=%v pingHookCalled=%v", method, payload, rootCalled, pingHookCalled)
 			}
 		}
+	}
+
+	// Linux early validation rejects non-string proxy/configJSON on all four asset methods
+	// (including packet-path ping) with invalid_assets before reading or installing assets.
+	linuxAssetValidator := func(payload json.RawMessage) error {
+		var request struct {
+			Proxy      string `json:"proxy"`
+			ConfigJSON string `json:"configJSON"`
+		}
+		if json.Unmarshal(payload, &request) != nil {
+			return errors.New("invalid_assets")
+		}
+		return nil
+	}
+	linuxStrict := desktopPlatform{
+		assetRoot: func() (string, error) {
+			rootCalled = true
+			return t.TempDir(), nil
+		},
+		validateAssetRequest: linuxAssetValidator,
+		onPingLoaded: func(json.RawMessage, bool, map[string][]byte) (any, error, bool) {
+			pingHookCalled = true
+			return nil, nil, false
+		},
+	}
+	for _, method := range []string{"runXrayFromJson", "ping", "validateConfig", "profileHostMappings"} {
+		for _, payload := range []string{`{"configJSON":123}`, `{"packetPath":true,"proxy":123}`} {
+			rootCalled, pingHookCalled = false, false
+			data, err, handled := dispatchDesktopRequest(linuxStrict, method, json.RawMessage(payload))
+			if !handled || data != nil || err == nil || err.Error() != "invalid_assets" {
+				t.Fatalf("linux %s(%s): got (%#v, %v, %v), want (nil, invalid_assets, true)", method, payload, data, err, handled)
+			}
+			if rootCalled || pingHookCalled {
+				t.Fatalf("linux %s(%s): unexpected side effects rootCalled=%v pingHookCalled=%v", method, payload, rootCalled, pingHookCalled)
+			}
+		}
+	}
+	// Windows omits validateAssetRequest so non-string configJSON/proxy falls through past asset loading.
+	windowsPermissive := desktopPlatform{
+		assetRoot: func() (string, error) {
+			rootCalled = true
+			return t.TempDir(), nil
+		},
+	}
+	rootCalled = false
+	if _, err, handled := dispatchDesktopRequest(windowsPermissive, "validateConfig", json.RawMessage(`{"configJSON":123}`)); handled || err != nil || !rootCalled {
+		t.Fatalf("windows validateConfig({configJSON:123}): got (err=%v, handled=%v, rootCalled=%v), want (nil, false, true)", err, handled, rootCalled)
 	}
 
 	// Unavailable assetRoot maps any OS error (or nil/empty root) to fixed assets_unavailable.
