@@ -103,6 +103,24 @@ func (m *fallbackMemberState) clearFailure() {
 	m.doubtedReal, m.failedGen, m.ended, m.askedAt = time.Time{}, 0, false, time.Time{}
 }
 
+// resetForNetworkChange clears transient backoff, confirmation, passive-reap, and sample state
+// while preserving any confirmed stall so a small 204 alone cannot clear a stall across path changes.
+func (m *fallbackMemberState) resetForNetworkChange(nowReal time.Time) (observableChanged bool) {
+	if (!m.failedAt.IsZero() && !m.stalled) || m.hasSample {
+		observableChanged = true
+	}
+	m.failedAt, m.confirmations = time.Time{}, 0
+	m.doubtedReal, m.failedGen, m.ended, m.askedAt = time.Time{}, 0, false, time.Time{}
+	m.clearedReal, m.probedAt, m.transferredAt = nowReal, time.Time{}, time.Time{}
+	m.hasSample, m.latencyMs, m.sampledAt = false, 0, time.Time{}
+	if m.stalled {
+		m.reason = "stalled"
+	} else {
+		m.reason = ""
+	}
+	return observableChanged
+}
+
 func (m *fallbackMemberState) recordFailure(reason string, stalled bool, doubtedReal time.Time, failedGen uint64, now time.Time) {
 	if m.failedAt.IsZero() {
 		m.doubtedReal, m.failedGen, m.ended = doubtedReal, failedGen, false
@@ -118,35 +136,40 @@ func (m *fallbackMemberState) recordFailure(reason string, stalled bool, doubted
 	}
 }
 
-func (m *fallbackMemberState) recordSample(res ProbeResult, now time.Time) {
+func (m *fallbackMemberState) recordSample(res ProbeResult, now time.Time) bool {
 	if res.Outcome != ProbeOutcomeSuccess {
-		return
+		return false
 	}
-	m.hasSample, m.latencyMs, m.sampledAt = true, max(res.Latency.Milliseconds(), 0), now
+	lat := max(res.Latency.Milliseconds(), 0)
+	at := now
 	if !res.CompletedAt.IsZero() {
-		m.sampledAt = res.CompletedAt
+		at = res.CompletedAt
 	}
+	changed := !m.hasSample || m.latencyMs != lat || !m.sampledAt.Equal(at)
+	m.hasSample, m.latencyMs, m.sampledAt = true, lat, at
+	return changed
 }
 
 type fallbackGroupState struct {
-	slot                int
-	balancer            string
-	members             []*fallbackMemberState
-	active              int // -1 when blocked / no active member
-	checking            bool
-	needsInitialSweep   bool
-	exhausted           bool
-	statusDirty         bool
-	unchecked           bool
-	nextUncheckedAt     time.Time
-	passes              int
-	doubts              int
-	suspected           bool
-	suspectedBeganReal  time.Time
-	nextTransferAt      time.Time
-	nextRetryAt         time.Time
-	nextRecoveryCheckAt time.Time
-	wakeCh              chan struct{}
+	slot                      int
+	balancer                  string
+	members                   []*fallbackMemberState
+	active                    int // -1 when blocked / no active member
+	checking                  bool
+	needsInitialSweep         bool
+	exhausted                 bool
+	requireTransferOnRecovery bool
+	needsActiveFailover       bool
+	unchecked                 bool
+	nextUncheckedAt           time.Time
+	passes                    int
+	doubts                    int
+	suspected                 bool
+	suspectedBeganReal        time.Time
+	nextTransferAt            time.Time
+	nextRetryAt               time.Time
+	nextRecoveryCheckAt       time.Time
+	wakeCh                    chan struct{}
 }
 
 func (g *fallbackGroupState) wake() {
@@ -157,6 +180,7 @@ func (g *fallbackGroupState) wake() {
 }
 
 func (g *fallbackGroupState) resetActiveTransient() {
+	g.needsActiveFailover = false
 	g.unchecked, g.nextUncheckedAt = false, time.Time{}
 	g.passes, g.doubts, g.suspected, g.suspectedBeganReal, g.nextTransferAt = 0, 0, false, time.Time{}, time.Time{}
 }
@@ -253,6 +277,27 @@ func CheckPolicyFallbackGroup(groupSlot int) error {
 		fb.triggerGroupCheck(groupSlot)
 	}
 	return nil
+}
+
+// ActivePolicyHasStrategy reports whether the active running policy session has at least one
+// installed group with the given strategy.
+func ActivePolicyHasStrategy(strategy PolicyStrategy) bool {
+	coreServerMu.Lock()
+	defer coreServerMu.Unlock()
+	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil {
+		return false
+	}
+	for _, g := range corePolicy.manifest.Groups {
+		if g.Strategy == strategy {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidatePolicyFallbackSpec validates probe target and transfer URLs before starting a controller.
+func ValidatePolicyFallbackSpec(spec PolicyFallbackSpec) error {
+	return validatePolicyFallbackSpec(spec)
 }
 
 func validatePolicyFallbackSpec(spec PolicyFallbackSpec) error {
@@ -491,50 +536,60 @@ func (c *policyFallbackController) notifyNetworkChanged(alreadyNotified *ProbeSc
 	if c.customScheduler && c.scheduler != nil && c.scheduler != alreadyNotified {
 		c.scheduler.NotifyNetworkChanged()
 	}
+	var (
+		oldCancel context.CancelFunc
+		notify    bool
+	)
+	// Lock order: coreServerMu (L2) -> c.mu (L3) -> r.mu (L4).
+	coreServerMu.Lock()
 	c.mu.Lock()
-	if c.stopped {
-		c.mu.Unlock()
-		return
-	}
-	now, nowReal := c.now(), c.healthNow()
-	c.netEpoch++
-	oldCancel := c.probeCancel
-	c.probeCtx, c.probeCancel = context.WithCancel(c.rootCtx)
-	for _, g := range c.groups {
-		anyEligible, hadFailed := false, false
-		for _, m := range g.members {
-			if !m.failedAt.IsZero() || m.stalled {
-				hadFailed = true
+	if !c.stopped {
+		now, nowReal := c.now(), c.healthNow()
+		c.netEpoch++
+		oldCancel = c.probeCancel
+		c.probeCtx, c.probeCancel = context.WithCancel(c.rootCtx)
+		observableChanged := false
+		for _, g := range c.groups {
+			anyEligible := false
+			for _, m := range g.members {
+				if m.resetForNetworkChange(nowReal) {
+					observableChanged = true
+				}
+				if c.isMemberEligible(m) {
+					anyEligible = true
+				}
 			}
-			m.clearFailure()
-			m.clearedReal, m.probedAt, m.transferredAt = nowReal, time.Time{}, time.Time{}
-			m.hasSample, m.latencyMs, m.sampledAt = false, 0, time.Time{}
-			if c.isMemberEligible(m) {
-				anyEligible = true
+			g.resetActiveTransient()
+			if g.active >= 0 {
+				g.unchecked = true
+				if c.hasHigherEligibleLocked(g, g.active) {
+					g.nextRecoveryCheckAt = now.Add(c.timings.recoveryInterval)
+				} else {
+					g.nextRecoveryCheckAt = time.Time{}
+				}
+			} else if anyEligible {
+				if g.exhausted || !g.checking {
+					observableChanged = true
+				}
+				g.exhausted, g.needsInitialSweep, g.checking, g.nextRetryAt = false, true, true, time.Time{}
+			}
+			g.wake()
+		}
+		if observableChanged && coreServer == c.server && coreServer != nil && coreServer.IsHealthy() &&
+			corePolicy != nil && corePolicy.sessionID == c.sessionID {
+			beforeSeq := c.routes.PolicySequence()
+			if afterSnap, err := c.routes.AdvancePolicySequence(); err == nil && afterSnap != nil && afterSnap.PolicySequence() != beforeSeq {
+				notify = true
 			}
 		}
-		g.resetActiveTransient()
-		if g.active >= 0 {
-			g.unchecked = true
-			if hadFailed {
-				g.statusDirty = true
-			}
-			if c.hasHigherEligibleLocked(g, g.active) {
-				g.nextRecoveryCheckAt = now.Add(c.timings.recoveryInterval)
-			} else {
-				g.nextRecoveryCheckAt = time.Time{}
-			}
-		} else if anyEligible {
-			if g.exhausted || !g.checking || hadFailed {
-				g.statusDirty = true
-			}
-			g.exhausted, g.needsInitialSweep, g.checking, g.nextRetryAt = false, true, true, time.Time{}
-		}
-		g.wake()
 	}
 	c.mu.Unlock()
+	coreServerMu.Unlock()
 	if oldCancel != nil {
 		oldCancel()
+	}
+	if notify {
+		policyChanged()
 	}
 }
 
@@ -560,7 +615,7 @@ func (c *policyFallbackController) triggerGroupCheck(groupSlot int) {
 	} else {
 		g.nextRetryAt = now
 		if !g.exhausted {
-			g.needsInitialSweep, g.checking = true, true
+			g.needsInitialSweep = true
 		}
 	}
 	g.wake()
@@ -609,6 +664,9 @@ func (c *policyFallbackController) onReloadLocked(nextSession *PolicySession, po
 			}
 		} else {
 			fg.checking, fg.needsInitialSweep, fg.exhausted = false, false, false
+			if activeM := fg.members[fg.active]; !activeM.failedAt.IsZero() || activeM.stalled {
+				fg.needsActiveFailover = true
+			}
 		}
 		fg.wake()
 	}
@@ -712,7 +770,7 @@ func (c *policyFallbackController) activateMemberLocked(g *fallbackGroupState, s
 	m.clearedReal, m.probedAt = probeBeganReal, now
 	m.recordSample(res, now)
 	g.active = slot
-	g.checking, g.needsInitialSweep, g.exhausted, g.statusDirty = false, false, false, false
+	g.checking, g.needsInitialSweep, g.exhausted, g.requireTransferOnRecovery = false, false, false, false
 	g.nextRetryAt = time.Time{}
 	g.resetActiveTransient()
 	if c.hasHigherEligibleLocked(g, slot) {
@@ -758,19 +816,10 @@ func (c *policyFallbackController) stepGroup(g *fallbackGroupState) (time.Durati
 		return 0, false
 	}
 	c.mu.Lock()
-	activeIdx, needsInitial, exhausted, statusDirty, nextRetryAt := g.active, g.needsInitialSweep, g.exhausted, g.statusDirty, g.nextRetryAt
+	activeIdx, needsInitial, exhausted, nextRetryAt := g.active, g.needsInitialSweep, g.exhausted, g.nextRetryAt
 	anyEligible := c.anyEligibleLocked(g)
 	c.mu.Unlock()
 
-	if statusDirty {
-		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, _ time.Time) bool {
-			if !g.statusDirty {
-				return false
-			}
-			g.statusDirty = false
-			return true
-		})
-	}
 	if !anyEligible && activeIdx < 0 {
 		return 0, false
 	}
@@ -808,6 +857,9 @@ func (c *policyFallbackController) nextDelayForGroup(g *fallbackGroupState) (tim
 		}
 		return c.timings.retryDelay, true
 	}
+	if g.needsActiveFailover {
+		return 0, true
+	}
 
 	delay := c.timings.tick
 	clamp := func(at time.Time) {
@@ -829,33 +881,23 @@ func (c *policyFallbackController) nextDelayForGroup(g *fallbackGroupState) (tim
 	return delay, true
 }
 
-func (c *policyFallbackController) recordProbeFailure(g *fallbackGroupState, ep fallbackEpoch, slot int, outcome ProbeOutcome, publish bool) {
+func (c *policyFallbackController) recordProbeFailure(g *fallbackGroupState, ep fallbackEpoch, slot int, outcome ProbeOutcome) {
 	failNow := c.now()
 	reason, stalled := probeFailureReason(outcome), outcome == ProbeOutcomeStalled
-	if publish {
-		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, _ time.Time) bool {
-			m := g.members[slot]
-			changed := m.failedAt.IsZero() || m.reason != reason
-			m.probedAt = failNow
-			m.recordFailure(reason, stalled, time.Time{}, 0, failNow)
-			return changed
-		})
-		return
-	}
-	c.mu.Lock()
-	if c.epochMatchesLocked(ep) {
+	c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, _ time.Time) bool {
 		m := g.members[slot]
+		changed := m.failedAt.IsZero() || m.reason != reason || (stalled && !m.stalled)
 		m.probedAt = failNow
 		m.recordFailure(reason, stalled, time.Time{}, 0, failNow)
-	}
-	c.mu.Unlock()
+		return changed
+	})
 }
 
 func (c *policyFallbackController) selectFirstUsableCandidate(
 	g *fallbackGroupState,
 	ep fallbackEpoch,
 	cands []fallbackCandidate,
-	requireTransfer, forceBypassCache, publishFailures bool,
+	requireTransfer, forceBypassCache bool,
 	eventName, eventCode string,
 ) (selected, sawNonFailure bool) {
 	for _, item := range cands {
@@ -879,7 +921,7 @@ func (c *policyFallbackController) selectFirstUsableCandidate(
 			continue
 		}
 		if res.Outcome.IsFailureEvidence() {
-			c.recordProbeFailure(g, ep, item.slot, res.Outcome, publishFailures)
+			c.recordProbeFailure(g, ep, item.slot, res.Outcome)
 		} else {
 			sawNonFailure = true
 		}
@@ -890,6 +932,7 @@ func (c *policyFallbackController) selectFirstUsableCandidate(
 func (c *policyFallbackController) runInitialSweep(g *fallbackGroupState, ep fallbackEpoch) {
 	c.mu.Lock()
 	cands := c.eligibleCandidatesLocked(g, -1, -1, time.Time{}, false)
+	requireTransfer := g.requireTransferOnRecovery
 	c.mu.Unlock()
 	if len(cands) == 0 {
 		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, _ time.Time) bool {
@@ -907,22 +950,29 @@ func (c *policyFallbackController) runInitialSweep(g *fallbackGroupState, ep fal
 		return true
 	})
 
-	if selected, _ := c.selectFirstUsableCandidate(g, ep, cands, false, false, false, "policy_fallback_select", "initial"); selected || !c.epochValid(ep) {
+	if selected, sawNonFailure := c.selectFirstUsableCandidate(g, ep, cands, requireTransfer, false, "policy_fallback_select", "initial"); selected || !c.epochValid(ep) {
 		return
-	}
-	c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, now time.Time) bool {
-		anyFailed := false
-		for _, m := range g.members {
-			if c.isMemberEligible(m) && (!m.failedAt.IsZero() || m.stalled) {
-				anyFailed = true
-				break
+	} else {
+		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, now time.Time) bool {
+			anyFailed := false
+			for _, m := range g.members {
+				if c.isMemberEligible(m) && (!m.failedAt.IsZero() || m.stalled) {
+					anyFailed = true
+					break
+				}
 			}
-		}
-		changed := g.checking != !anyFailed || !g.exhausted
-		g.active, g.needsInitialSweep, g.exhausted, g.checking = -1, false, true, !anyFailed
-		g.nextRetryAt = c.computeNextRetryAtLocked(g, now)
-		return changed
-	})
+			changed := g.checking != !anyFailed || !g.exhausted
+			g.active, g.needsInitialSweep, g.exhausted, g.checking = -1, false, true, !anyFailed
+			nextAt := c.computeNextRetryAtLocked(g, now)
+			if sawNonFailure {
+				if floor := now.Add(min(c.timings.retryDelay, max(c.timings.tick, time.Second))); nextAt.Before(floor) {
+					nextAt = floor
+				}
+			}
+			g.nextRetryAt = nextAt
+			return changed
+		})
+	}
 	c.recordFallbackEvent("policy_fallback_exhausted", g.slot, -1, "initial")
 }
 
@@ -930,9 +980,10 @@ func (c *policyFallbackController) runBlockedRecoveryPass(g *fallbackGroupState,
 	now := c.now()
 	c.mu.Lock()
 	cands := c.eligibleCandidatesLocked(g, -1, -1, now, true)
+	requireTransfer := g.requireTransferOnRecovery
 	c.mu.Unlock()
 
-	selected, sawNonFailure := c.selectFirstUsableCandidate(g, ep, cands, false, true, true, "policy_fallback_recover", "blocked_recovery")
+	selected, sawNonFailure := c.selectFirstUsableCandidate(g, ep, cands, requireTransfer, true, "policy_fallback_recover", "blocked_recovery")
 	if selected || !c.epochValid(ep) {
 		return
 	}
@@ -959,7 +1010,9 @@ func (c *policyFallbackController) stepActiveGroup(g *fallbackGroupState, ep fal
 	}
 	active := g.members[activeIdx]
 	activeTag, activePrepared, activeHealth := active.tag, active.prepared, active.health
+	activeStalled, activeReason, activeDoubtedReal := active.stalled, active.reason, active.doubtedReal
 	clearedReal, askedAt, transferredAt := active.clearedReal, active.askedAt, active.transferredAt
+	needsActiveFailover := g.needsActiveFailover
 	unchecked, nextUncheckedAt := g.unchecked, g.nextUncheckedAt
 	passes, doubts, suspected, suspectedBeganReal, nextTransferAt := g.passes, g.doubts, g.suspected, g.suspectedBeganReal, g.nextTransferAt
 	nextRecoveryCheckAt, hasHigher := g.nextRecoveryCheckAt, c.hasHigherEligibleLocked(g, activeIdx)
@@ -972,22 +1025,47 @@ func (c *policyFallbackController) stepActiveGroup(g *fallbackGroupState, ep fal
 	}
 	c.reapFailedMembers(g)
 
+	// Resume failover immediately if a compatible reload retained an already confirmed failed/stalled member.
+	if needsActiveFailover {
+		reason := activeReason
+		if reason == "" {
+			if activeStalled {
+				reason = "stalled"
+			} else {
+				reason = "probe"
+			}
+		}
+		c.mu.Lock()
+		if c.epochMatchesLocked(ep) && g.active == activeIdx {
+			g.needsActiveFailover = false
+		}
+		c.mu.Unlock()
+		c.failoverRound(g, ep, activeIdx, reason, activeDoubtedReal)
+		return
+	}
+
 	// Immediate active verification after network change or explicit check request.
 	if unchecked && (nextUncheckedAt.IsZero() || !c.now().Before(nextUncheckedAt)) {
 		probeBeganReal := c.healthNow()
-		res := c.probeTargets(ep.probeCtx, g.slot, activeIdx, ProbePriorityOutage, true, true)
+		res := c.checkMemberUsable(ep.probeCtx, g.slot, activeIdx, activeStalled, ProbePriorityOutage, false, true)
 		if !c.epochValid(ep) {
 			return
 		}
 		if res.Outcome == ProbeOutcomeSuccess {
-			c.mu.Lock()
-			if c.epochMatchesLocked(ep) && g.active == activeIdx {
-				now := c.now()
-				active.clearedReal, active.probedAt = probeBeganReal, now
-				active.recordSample(res, now)
+			c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, now time.Time) bool {
+				if g.active != activeIdx {
+					return false
+				}
+				m := g.members[activeIdx]
+				wasFailed := !m.failedAt.IsZero() || m.stalled
+				if wasFailed {
+					m.clearFailure()
+				}
+				m.clearedReal, m.probedAt = probeBeganReal, now
+				sampleChanged := m.recordSample(res, now)
 				g.unchecked, g.nextUncheckedAt = false, time.Time{}
-			}
-			c.mu.Unlock()
+				return wasFailed || sampleChanged
+			})
 		} else if res.Outcome.IsFailureEvidence() {
 			c.failoverRound(g, ep, activeIdx, probeFailureReason(res.Outcome), time.Time{})
 			return
@@ -1015,7 +1093,15 @@ func (c *policyFallbackController) stepActiveGroup(g *fallbackGroupState, ep fal
 		if askedAt.IsZero() || now.Sub(askedAt) >= gap {
 			probeBeganReal := c.healthNow()
 			res := c.probeTargets(ep.probeCtx, g.slot, activeIdx, ProbePriorityOutage, true, true)
-			if !c.epochValid(ep) || (!res.Outcome.IsFailureEvidence() && res.Outcome != ProbeOutcomeSuccess) {
+			if !c.epochValid(ep) {
+				return
+			}
+			if !res.Outcome.IsFailureEvidence() && res.Outcome != ProbeOutcomeSuccess {
+				c.mu.Lock()
+				if c.epochMatchesLocked(ep) && g.active == activeIdx {
+					active.askedAt = c.now()
+				}
+				c.mu.Unlock()
 				return
 			}
 			probeEnd := c.now()
@@ -1027,13 +1113,15 @@ func (c *policyFallbackController) stepActiveGroup(g *fallbackGroupState, ep fal
 				c.failoverRound(g, ep, activeIdx, reason, doubtedReal)
 				return
 			}
-			c.mu.Lock()
-			if c.epochMatchesLocked(ep) && g.active == activeIdx {
-				active.clearedReal, active.probedAt, active.askedAt = probeBeganReal, probeEnd, probeEnd
-				active.recordSample(res, probeEnd)
+			c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, _ time.Time) bool {
+				if g.active != activeIdx {
+					return false
+				}
+				m := g.members[activeIdx]
+				m.clearedReal, m.probedAt, m.askedAt = probeBeganReal, probeEnd, probeEnd
 				g.passes++
-			}
-			c.mu.Unlock()
+				return m.recordSample(res, probeEnd)
+			})
 
 			if reason == "silent" && len(c.spec.Transfers) > 0 {
 				wait := doubled(c.timings.suspect, doubts, c.timings.maxSuspectWait)
@@ -1088,6 +1176,17 @@ func (c *policyFallbackController) runSuspectedTransferCheck(g *fallbackGroupSta
 			g.suspected, g.suspectedBeganReal, g.nextTransferAt = false, time.Time{}, time.Time{}
 		}
 		c.mu.Unlock()
+	default:
+		backoff := min(c.timings.retryDelay, max(c.timings.gap, max(c.timings.tick, time.Second)))
+		c.mu.Lock()
+		if c.epochMatchesLocked(ep) && g.active == activeIdx {
+			g.suspected = true
+			if !doubtedReal.IsZero() && (g.suspectedBeganReal.IsZero() || doubtedReal.Before(g.suspectedBeganReal)) {
+				g.suspectedBeganReal = doubtedReal
+			}
+			g.nextTransferAt = c.now().Add(backoff)
+		}
+		c.mu.Unlock()
 	}
 	return false
 }
@@ -1117,7 +1216,7 @@ func (c *policyFallbackController) runHigherPriorityRecoveryCheck(g *fallbackGro
 			continue
 		}
 		if res.Outcome.IsFailureEvidence() {
-			c.recordProbeFailure(g, ep, item.slot, res.Outcome, true)
+			c.recordProbeFailure(g, ep, item.slot, res.Outcome)
 			continue
 		}
 
@@ -1126,19 +1225,28 @@ func (c *policyFallbackController) runHigherPriorityRecoveryCheck(g *fallbackGro
 			c.mu.Unlock()
 			return
 		}
-		m, doneNow := g.members[item.slot], c.now()
-		m.probedAt = doneNow
-		m.recordSample(res, doneNow)
-		m.confirmations++
-		confirmed := m.confirmations >= c.timings.failbackConfirmations
+		willConfirm := g.members[item.slot].confirmations+1 >= c.timings.failbackConfirmations
 		c.mu.Unlock()
 
-		if confirmed && c.commitSelection(g, ep, item.slot, func(g *fallbackGroupState, commitNow time.Time) {
-			c.activateMemberLocked(g, item.slot, res, probeBeganReal, commitNow)
-		}) {
-			c.recordFallbackEvent("policy_fallback_failback", g.slot, item.slot, "confirmed")
-			return
+		if willConfirm {
+			if c.commitSelection(g, ep, item.slot, func(g *fallbackGroupState, commitNow time.Time) {
+				c.activateMemberLocked(g, item.slot, res, probeBeganReal, commitNow)
+			}) {
+				c.recordFallbackEvent("policy_fallback_failback", g.slot, item.slot, "confirmed")
+				return
+			}
+			continue
 		}
+
+		c.commitStatusUpdate(g, ep, func(g *fallbackGroupState, doneNow time.Time) bool {
+			if g.active != activeIdx {
+				return false
+			}
+			m := g.members[item.slot]
+			m.probedAt = doneNow
+			m.confirmations++
+			return m.recordSample(res, doneNow)
+		})
 	}
 }
 
@@ -1163,22 +1271,32 @@ func (c *policyFallbackController) failoverRound(g *fallbackGroupState, ep fallb
 	cands := c.eligibleCandidatesLocked(g, failedIdx, -1, now, true)
 	c.mu.Unlock()
 
-	if selected, _ := c.selectFirstUsableCandidate(g, ep, cands, stalledFailure, false, false, "policy_fallback_failover", reason); selected {
+	if selected, sawNonFailure := c.selectFirstUsableCandidate(g, ep, cands, stalledFailure, false, "policy_fallback_failover", reason); selected {
 		c.reapFailedMembers(g)
 		return
-	}
-	if !c.epochValid(ep) {
-		return
-	}
-	// All eligible candidates failed or are in backoff: fail closed to the reserved blackhole.
-	if c.commitSelection(g, ep, -1, func(g *fallbackGroupState, commitNow time.Time) {
-		g.active, g.checking, g.needsInitialSweep, g.exhausted, g.statusDirty = -1, false, false, true, false
-		g.resetActiveTransient()
-		g.nextRecoveryCheckAt = time.Time{}
-		g.nextRetryAt = c.computeNextRetryAtLocked(g, commitNow)
-	}) {
-		c.reapFailedMembers(g)
-		c.recordFallbackEvent("policy_fallback_exhausted", g.slot, -1, reason)
+	} else {
+		if !c.epochValid(ep) {
+			return
+		}
+		// All eligible candidates failed, returned inconclusive, or are in backoff: fail closed to blackhole.
+		if c.commitSelection(g, ep, -1, func(g *fallbackGroupState, commitNow time.Time) {
+			g.active, g.checking, g.needsInitialSweep, g.exhausted = -1, false, false, true
+			if stalledFailure {
+				g.requireTransferOnRecovery = true
+			}
+			g.resetActiveTransient()
+			g.nextRecoveryCheckAt = time.Time{}
+			nextAt := c.computeNextRetryAtLocked(g, commitNow)
+			if sawNonFailure {
+				if floor := commitNow.Add(min(c.timings.retryDelay, max(c.timings.tick, time.Second))); nextAt.Before(floor) {
+					nextAt = floor
+				}
+			}
+			g.nextRetryAt = nextAt
+		}) {
+			c.reapFailedMembers(g)
+			c.recordFallbackEvent("policy_fallback_exhausted", g.slot, -1, reason)
+		}
 	}
 }
 
@@ -1204,35 +1322,40 @@ func (c *policyFallbackController) computeNextRetryAtLocked(g *fallbackGroupStat
 	return earliest
 }
 
-// reapFailedMembers ends stalled or silent flows strictly for THIS policy group's logical owner.
+// reapFailedMembers closes strictly stalled flows (waiting > stall threshold, never healthy idle
+// keep-alives) for THIS policy group's logical owner, and sweeps generation-wide only for explicitly
+// revoked/unavailable members (Plan §2.3).
 func (c *policyFallbackController) reapFailedMembers(g *fallbackGroupState) {
 	owner, nowReal := proxyman.PolicyGroupHealthOwner(g.balancer), c.healthNow()
 	type reapTarget struct {
-		slot        int
-		tag         string
-		health      *proxyman.Health
-		stalled     bool
-		doubtedReal time.Time
-		failedGen   uint64
-		ended       bool
+		slot      int
+		tag       string
+		health    *proxyman.Health
+		reason    string
+		failedGen uint64
+		ended     bool
 	}
 	c.mu.Lock()
 	var targets []reapTarget
 	for i, m := range g.members {
-		if i == g.active || m.failedAt.IsZero() || m.health == nil {
+		if i == g.active || m.failedAt.IsZero() {
+			continue
+		}
+		if m.health == nil && (m.reason != "unavailable" || m.ended) {
 			continue
 		}
 		targets = append(targets, reapTarget{
-			slot: m.slot, tag: m.tag, health: m.health, stalled: m.reason == "stalled",
-			doubtedReal: m.doubtedReal, failedGen: m.failedGen, ended: m.ended,
+			slot: m.slot, tag: m.tag, health: m.health, reason: m.reason,
+			failedGen: m.failedGen, ended: m.ended,
 		})
 	}
 	c.mu.Unlock()
 
 	for _, t := range targets {
-		_ = t.health.CloseStalledOlderThanForOwner(owner, nowReal, c.timings.stall, t.stalled)
-		if !t.ended && !t.doubtedReal.IsZero() && nowReal.Sub(t.doubtedReal) >= c.timings.stall &&
-			!t.health.ViewOwner(owner, time.Time{}).Heard.After(t.doubtedReal) {
+		if t.health != nil {
+			_ = t.health.CloseStalledOlderThanForOwner(owner, nowReal, c.timings.stall, false)
+		}
+		if t.reason == "unavailable" && !t.ended && t.failedGen > 0 {
 			c.mu.Lock()
 			if t.slot >= 0 && t.slot < len(g.members) {
 				if m := g.members[t.slot]; !m.failedAt.IsZero() && m.failedGen == t.failedGen {
@@ -1264,38 +1387,38 @@ func (c *policyFallbackController) reconcileAvailability(ep fallbackEpoch) {
 
 func (c *policyFallbackController) commitSelection(g *fallbackGroupState, ep fallbackEpoch, memberIdx int, mutate func(g *fallbackGroupState, now time.Time)) bool {
 	notify, committed := false, false
+	// Hold c.mu atomically across epoch check, router update, state mutation, and sequence advance
+	// (strict lock order coreServerMu -> c.mu -> r.mu) so notifyNetworkChanged cannot interleave.
 	coreServerMu.Lock()
 	if c.sessionActiveLocked(ep.revision) {
 		c.mu.Lock()
-		epochOK := c.epochMatchesLocked(ep)
-		targetTag, memberOK := "", true
-		if epochOK && memberIdx >= 0 {
-			if memberIdx >= len(g.members) || !g.members[memberIdx].prepared {
-				memberOK = false
-			} else {
-				targetTag = g.members[memberIdx].tag
+		if c.epochMatchesLocked(ep) {
+			targetTag, memberOK := "", true
+			if memberIdx >= 0 {
+				if memberIdx >= len(g.members) || !g.members[memberIdx].prepared {
+					memberOK = false
+				} else {
+					targetTag = g.members[memberIdx].tag
+				}
+			}
+			if memberOK && (targetTag == "" || isUsablePolicyMemberHandler(c.manager.GetHandler(targetTag))) {
+				beforeSeq := c.routes.PolicySequence()
+				if afterSnap, err := c.routes.UpdatePolicySelections([]router.PolicySelectionUpdate{{
+					Balancer: g.balancer, Member: targetTag,
+				}}); err == nil && afterSnap != nil {
+					if mutate != nil {
+						mutate(g, c.now())
+					}
+					if afterSnap.PolicySequence() != beforeSeq {
+						notify = true
+					} else if seqSnap, seqErr := c.routes.AdvancePolicySequence(); seqErr == nil && seqSnap != nil && seqSnap.PolicySequence() != beforeSeq {
+						notify = true
+					}
+					committed = true
+				}
 			}
 		}
 		c.mu.Unlock()
-
-		if epochOK && memberOK && (targetTag == "" || isUsablePolicyMemberHandler(c.manager.GetHandler(targetTag))) {
-			beforeSeq := c.routes.PolicySequence()
-			if afterSnap, err := c.routes.UpdatePolicySelections([]router.PolicySelectionUpdate{{
-				Balancer: g.balancer, Member: targetTag,
-			}}); err == nil && afterSnap != nil {
-				c.mu.Lock()
-				if mutate != nil {
-					mutate(g, c.now())
-				}
-				c.mu.Unlock()
-				if afterSnap.PolicySequence() != beforeSeq {
-					notify = true
-				} else if seqSnap, seqErr := c.routes.AdvancePolicySequence(); seqErr == nil && seqSnap != nil && seqSnap.PolicySequence() != beforeSeq {
-					notify = true
-				}
-				committed = true
-			}
-		}
 	}
 	coreServerMu.Unlock()
 	if notify {
@@ -1306,17 +1429,17 @@ func (c *policyFallbackController) commitSelection(g *fallbackGroupState, ep fal
 
 func (c *policyFallbackController) commitStatusUpdate(g *fallbackGroupState, ep fallbackEpoch, mutate func(g *fallbackGroupState, now time.Time) bool) {
 	notify := false
+	// Atomic lock scope (coreServerMu -> c.mu -> r.mu) matching commitSelection.
 	coreServerMu.Lock()
 	if c.sessionActiveLocked(ep.revision) {
 		c.mu.Lock()
-		changed := c.epochMatchesLocked(ep) && mutate(g, c.now())
-		c.mu.Unlock()
-		if changed {
+		if c.epochMatchesLocked(ep) && mutate(g, c.now()) {
 			beforeSeq := c.routes.PolicySequence()
 			if afterSnap, err := c.routes.AdvancePolicySequence(); err == nil && afterSnap != nil && afterSnap.PolicySequence() != beforeSeq {
 				notify = true
 			}
 		}
+		c.mu.Unlock()
 	}
 	coreServerMu.Unlock()
 	if notify {

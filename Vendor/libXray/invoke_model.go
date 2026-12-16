@@ -178,6 +178,9 @@ type RunXrayFromJSONRequest struct {
 	// PolicyManifest is the trusted compiled policy manifest to validate and install
 	// strictly before opening listeners (xray/policy.go). Omit when no policy is active.
 	PolicyManifest json.RawMessage `json:"policyManifest,omitempty"`
+	// PolicyFallback configures probe targets and optional 96,000-byte transfer URLs for
+	// installed PolicyStrategyFallback groups (xray/policy_fallback.go).
+	PolicyFallback *xray.PolicyFallbackSpec `json:"policyFallback,omitempty"`
 }
 
 // ReloadRoutingWithPolicyRequest carries a compiled config, its paired PolicyManifest, and the

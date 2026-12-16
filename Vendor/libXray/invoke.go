@@ -676,10 +676,35 @@ func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 	if hasPolicyManifest && apiVersion != 1 {
 		return encodeInvokeNoDataResponse(fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid))
 	}
+	if request.PolicyFallback != nil {
+		if !hasPolicyManifest {
+			return encodeInvokeNoDataResponse(fmt.Errorf("%w: policyFallback requires policyManifest", xray.ErrPolicyInvalid))
+		}
+		if err := xray.ValidatePolicyFallbackSpec(*request.PolicyFallback); err != nil {
+			return encodeInvokeNoDataResponse(err)
+		}
+	}
 	if hasPolicyManifest {
 		err = xray.RunXrayFromJSONWithPolicy(request.ConfigJSON, request.PolicyManifest)
 	} else {
 		err = xray.RunXrayFromJSON(request.ConfigJSON)
+	}
+	if err == nil && hasPolicyManifest && xray.ActivePolicyHasStrategy(xray.PolicyStrategyFallback) {
+		if request.PolicyFallback != nil {
+			if fbErr := xray.StartPolicyFallback(*request.PolicyFallback); fbErr != nil {
+				_ = xray.StopXray()
+				return encodeInvokeNoDataResponse(fbErr)
+			}
+		} else if request.Failover != nil && len(request.Failover.Targets) > 0 {
+			derived := xray.PolicyFallbackSpec{
+				Targets:   request.Failover.Targets,
+				Transfers: request.Failover.Transfers,
+			}
+			if refused := xray.StartPolicyFallback(derived); refused != nil {
+				log.Record(&log.GeneralMessage{Severity: log.Severity_Warning,
+					Content: "Ordered policy fallback could not start: " + refused.Error()})
+			}
+		}
 	}
 	if err == nil && request.Failover != nil {
 		// A selector the core cannot take costs the tunnel nothing but the failover: a line says
@@ -1062,9 +1087,10 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 		return request, false, nil
 	}
 	var (
-		hasPolicyManifest bool
-		configSpan        []byte
-		failoverSpan      []byte
+		hasPolicyManifest  bool
+		configSpan         []byte
+		failoverSpan       []byte
+		policyFallbackSpan []byte
 	)
 	err := scanStrictJSONObject(trimmed, "runXrayFromJson", errInvalidRunXrayPayload,
 		errTrailingRunXrayPayload,
@@ -1106,6 +1132,16 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 				}
 				request.PolicyManifest = trimmed[valStart:valEnd]
 				return valEnd, nil
+			case "policyFallback":
+				if trimmed[pos] != '{' {
+					return pos, fmt.Errorf("%w: policyFallback must be a JSON object", xray.ErrPolicyInvalid)
+				}
+				valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+				if err != nil {
+					return pos, errInvalidRunXrayPayload
+				}
+				policyFallbackSpan = trimmed[valStart:valEnd]
+				return valEnd, nil
 			case "memoryLimitMB", "logLevel", "streamMetrics", "recordDiagnostics", "assetRevision", "reuseSession":
 				// Wrapper options consumed by cmd/elarni-core before forwarding to InvokeRequest.
 				_, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
@@ -1132,7 +1168,82 @@ func decodeRunXrayFromJSONPayload(payload json.RawMessage) (RunXrayFromJSONReque
 		}
 		request.Failover = &spec
 	}
+	if len(policyFallbackSpan) > 0 {
+		spec, err := decodePolicyFallbackSpec(policyFallbackSpan)
+		if err != nil {
+			return request, false, err
+		}
+		request.PolicyFallback = &spec
+	}
 	return request, hasPolicyManifest, nil
+}
+
+func decodePolicyFallbackSpec(raw []byte) (xray.PolicyFallbackSpec, error) {
+	var spec xray.PolicyFallbackSpec
+	trimmed := bytes.TrimSpace(raw)
+	invalidErr := fmt.Errorf("%w: invalid policyFallback", xray.ErrPolicyInvalid)
+	trailingErr := fmt.Errorf("%w: unexpected trailing token in policyFallback", xray.ErrPolicyInvalid)
+	decodeTargets := func(arr []byte) ([]xray.FailoverTarget, error) {
+		var elems []json.RawMessage
+		if err := json.Unmarshal(arr, &elems); err != nil {
+			return nil, invalidErr
+		}
+		out := make([]xray.FailoverTarget, 0, len(elems))
+		for _, elem := range elems {
+			var target xray.FailoverTarget
+			var hasURL bool
+			elemTrimmed := bytes.TrimSpace(elem)
+			if err := scanStrictJSONObject(elemTrimmed, "policyFallback target", invalidErr, trailingErr, func(key string, pos int) (int, error) {
+				if key != "url" {
+					return pos, fmt.Errorf("%w: unknown policyFallback target field", xray.ErrPolicyInvalid)
+				}
+				valStart, valEnd, _, err := scanJSONValueSpan(elemTrimmed, pos, 0)
+				if err != nil || valStart >= valEnd || elemTrimmed[valStart] != '"' {
+					return pos, invalidErr
+				}
+				if err := json.Unmarshal(elemTrimmed[valStart:valEnd], &target.URL); err != nil {
+					return pos, invalidErr
+				}
+				hasURL = true
+				return valEnd, nil
+			}); err != nil {
+				return nil, err
+			}
+			if !hasURL {
+				return nil, invalidErr
+			}
+			out = append(out, target)
+		}
+		return out, nil
+	}
+	err := scanStrictJSONObject(trimmed, "policyFallback", invalidErr, trailingErr, func(key string, pos int) (int, error) {
+		switch key {
+		case "targets", "transfers":
+			if trimmed[pos] != '[' {
+				return pos, invalidErr
+			}
+			valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+			if err != nil {
+				return pos, invalidErr
+			}
+			parsed, err := decodeTargets(trimmed[valStart:valEnd])
+			if err != nil {
+				return pos, err
+			}
+			if key == "targets" {
+				spec.Targets = parsed
+			} else {
+				spec.Transfers = parsed
+			}
+			return valEnd, nil
+		default:
+			return pos, fmt.Errorf("%w: unknown policyFallback field", xray.ErrPolicyInvalid)
+		}
+	})
+	if err != nil {
+		return spec, err
+	}
+	return spec, nil
 }
 
 func skipJSONWS(src []byte, pos int) int {

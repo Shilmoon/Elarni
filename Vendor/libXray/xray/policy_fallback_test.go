@@ -1682,3 +1682,706 @@ func TestPolicyFallbackMultiTargetMixedNonFailureNotFailureEvidence(t *testing.T
 		t.Fatalf("mixed transfer outcome = %q (failure=%v), want rate_limited non-failure", tr.Outcome, tr.Outcome.IsFailureEvidence())
 	}
 }
+
+// 12. Network changes preserve confirmed stalls: neither higher-priority failback nor blocked
+// recovery may accept a misleading small 204 until a 96,000-byte transfer passes.
+func TestPolicyFallbackNetworkChangePreservesConfirmedStall(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	// Part A: higher-priority failback across FailoverNetworkChanged().
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 101)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 21, 0, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	spec := PolicyFallbackSpec{
+		Targets:   []FailoverTarget{{URL: "http://probe.test/generate_204"}},
+		Transfers: []FailoverTarget{{URL: "http://probe.test/big"}},
+	}
+	if err := startPolicyFallback(spec, testFallbackTimings(clock, sched)); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+
+	// Stall A so it fails over to B (degraded).
+	exitA.hangTraffic.Store(true)
+	exitA.stallTransfer.Store(true)
+	go func() { _, _ = policyDialThroughSOCKS(socksPort, "fallback.test", 2*time.Second) }()
+	time.Sleep(180 * time.Millisecond)
+	clock.Advance(300 * time.Millisecond)
+	waitPolicyGroupState(t, 4*time.Second, 0, "A stalled -> degraded on B", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateDegraded && g.Active != nil && *g.Active == 1 &&
+			g.Members[0].State == PolicyMemberStateUnavailable && g.Members[0].Reason == "stalled"
+	})
+
+	// Trigger network change while A still answers 204 quickly and stalls /big!
+	bBeforeNet := exitB.probe204Hits.Load()
+	FailoverNetworkChanged()
+	waitCondition(t, 3*time.Second, "B re-verified on new network path", func() bool {
+		return exitB.probe204Hits.Load() > bBeforeNet
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after network change on B", nil)
+
+	// Two 60 s recovery intervals while A still stalls /big must keep group on B and preserve stalled!
+	for round := 1; round <= 2; round++ {
+		trBefore := exitA.transferHits.Load()
+		clock.Advance(DefaultPolicyFallbackRecoveryInterval)
+		waitCondition(t, 3*time.Second, fmt.Sprintf("post-net-change stall transfer check #%d", round), func() bool {
+			return exitA.transferHits.Load() > trBefore
+		})
+		waitFallbackGroupParked(t, clock, sched, fmt.Sprintf("parked after post-net-change stall check #%d", round), nil)
+		snap, _ := ReadPolicyGroups()
+		if snap.Groups[0].State != PolicyGroupStateDegraded || snap.Groups[0].Active == nil || *snap.Groups[0].Active != 1 {
+			t.Fatalf("misleading 204 cleared stall after network change (round %d): %+v", round, snap.Groups[0])
+		}
+		if snap.Groups[0].Members[0].State != PolicyMemberStateUnavailable || snap.Groups[0].Members[0].Reason != "stalled" {
+			t.Fatalf("member A lost stalled status after network change (round %d): %+v", round, snap.Groups[0].Members[0])
+		}
+	}
+
+	// Unfreeze A's 96 KB transfer -> 2 consecutive confirmations fail back to A cleanly.
+	exitA.stallTransfer.Store(false)
+	exitA.hangTraffic.Store(false)
+	tr1 := exitA.transferHits.Load()
+	clock.Advance(DefaultPolicyFallbackRecoveryInterval)
+	waitCondition(t, 3*time.Second, "1st full transfer confirmation after net change", func() bool {
+		return exitA.transferHits.Load() > tr1
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after 1st post-net-change confirmation", nil)
+	if snap, _ := ReadPolicyGroups(); snap.Groups[0].Active == nil || *snap.Groups[0].Active != 1 {
+		t.Fatalf("failed back on single confirmation after net change: %+v", snap.Groups[0])
+	}
+	clock.Advance(DefaultPolicyFallbackRecoveryInterval)
+	waitPolicyGroupState(t, 4*time.Second, 0, "failed back to A after 2nd 96KB confirmation", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+
+	// Part B: blocked recovery across FailoverNetworkChanged() preserves A's confirmed stall.
+	exitB.refuse()
+	exitC.refuse()
+	exitA.hangTraffic.Store(true)
+	exitA.stallTransfer.Store(true)
+	go func() { _, _ = policyDialThroughSOCKS(socksPort, "fallback.test", 2*time.Second) }()
+	time.Sleep(180 * time.Millisecond)
+	clock.Advance(300 * time.Millisecond)
+	waitPolicyGroupState(t, 4*time.Second, 0, "exhausted to blocked after A stall", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Active == nil && g.Reason == "all_members_failed"
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked in blocked state", nil)
+
+	// Network change triggers immediate sweep; A still returns 204 quickly and stalls /big -> MUST stay blocked!
+	trBeforeBlockedNet := exitA.transferHits.Load()
+	FailoverNetworkChanged()
+	waitCondition(t, 3*time.Second, "blocked post-net-change sweep ran transfer on stalled A", func() bool {
+		return exitA.transferHits.Load() > trBeforeBlockedNet
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked still blocked after post-net-change stall", nil)
+	if snap, _ := ReadPolicyGroups(); snap.Groups[0].State != PolicyGroupStateBlocked || snap.Groups[0].Active != nil {
+		t.Fatalf("blocked stalled A reactivated on 204 after network change: %+v", snap.Groups[0])
+	}
+
+	// Unfreeze A -> passes 96 KB transfer after retry delay -> recovers live.
+	exitA.stallTransfer.Store(false)
+	exitA.hangTraffic.Store(false)
+	clock.Advance(DefaultPolicyFallbackRetryDelay)
+	waitPolicyGroupState(t, 4*time.Second, 0, "A recovers from blocked after 96KB transfer", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+}
+
+// 13. Post-stall exhaustion preserves transfer confirmation on blocked recovery and across network changes
+// even for candidates (B) that previously returned 204 + inconclusive transfer rather than a stall verdict.
+func TestPolicyFallbackBlockedRecoveryPreservesPostStallTransferRequirement(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 102)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 22, 0, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	spec := PolicyFallbackSpec{
+		Targets:   []FailoverTarget{{URL: "http://probe.test/generate_204"}},
+		Transfers: []FailoverTarget{{URL: "http://probe.test/big"}},
+	}
+	if err := startPolicyFallback(spec, testFallbackTimings(clock, sched)); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+
+	// A stalls, B answers 204 quickly with an INCONCLUSIVE transfer (HTTP 500 -> not marked stalled),
+	// and C refuses connections -> group exhausts to blocked with requireTransferOnRecovery = true!
+	exitB.transferInconclusive.Store(true)
+	exitC.refuse()
+	exitA.hangTraffic.Store(true)
+	exitA.stallTransfer.Store(true)
+	go func() { _, _ = policyDialThroughSOCKS(socksPort, "fallback.test", 2*time.Second) }()
+	time.Sleep(180 * time.Millisecond)
+	clock.Advance(300 * time.Millisecond)
+	waitPolicyGroupState(t, 4*time.Second, 0, "exhausted to blocked after A stall + B inconclusive + C refused", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateBlocked && g.Active == nil && g.Reason == "all_members_failed"
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked blocked after stall exhaustion", nil)
+
+	// Next blocked recovery pass MUST still require transfer on B and NOT activate B on 204 alone!
+	bTrBefore := exitB.transferHits.Load()
+	clock.Advance(DefaultPolicyFallbackRetryDelay)
+	waitCondition(t, 3*time.Second, "blocked recovery ran transfer check on B", func() bool {
+		return exitB.transferHits.Load() > bTrBefore
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after inconclusive B transfer on recovery", nil)
+	if snap, _ := ReadPolicyGroups(); snap.Groups[0].State != PolicyGroupStateBlocked || snap.Groups[0].Active != nil {
+		t.Fatalf("B activated on 204 alone during post-stall blocked recovery: %+v", snap.Groups[0])
+	}
+
+	// Network change MUST preserve requireTransferOnRecovery so B still cannot activate on 204 alone!
+	bTrBeforeNet := exitB.transferHits.Load()
+	FailoverNetworkChanged()
+	waitCondition(t, 3*time.Second, "post-net-change recovery ran transfer check on B", func() bool {
+		return exitB.transferHits.Load() > bTrBeforeNet
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after post-net-change inconclusive B transfer", nil)
+	if snap, _ := ReadPolicyGroups(); snap.Groups[0].State != PolicyGroupStateBlocked || snap.Groups[0].Active != nil {
+		t.Fatalf("B activated on 204 alone after network change following stall exhaustion: %+v", snap.Groups[0])
+	}
+
+	// Once B passes the 96,000-byte transfer check, B activates cleanly and clears requireTransferOnRecovery!
+	exitB.transferInconclusive.Store(false)
+	clock.Advance(DefaultPolicyFallbackRetryDelay)
+	waitPolicyGroupState(t, 4*time.Second, 0, "B activates once 96KB transfer passes", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateDegraded && g.Active != nil && *g.Active == 1
+	})
+}
+
+// 14. Stale-epoch commits cannot publish selections or clobber new-path flags once notifyNetworkChanged
+// advances netEpoch, verified both deterministically and under concurrent -race contention.
+func TestPolicyFallbackStaleEpochCommitRejectedAcrossNetworkChange(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 103)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 0, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	spec := PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}
+
+	// Gate probes after initial selection so network change leaves g.unchecked = true predictably.
+	var gateOn atomic.Bool
+	gateCh := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-gateCh:
+		default:
+			close(gateCh)
+		}
+	})
+	timings := testFallbackTimings(clock, sched)
+	timings.probeFunc = func(ctx context.Context, _, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+		if gateOn.Load() {
+			select {
+			case <-gateCh:
+			case <-ctx.Done():
+				return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: ctx.Err()}, nil
+			}
+		}
+		return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 5 * time.Millisecond, CompletedAt: clock.Now()}, nil
+	}
+	if err := startPolicyFallback(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+
+	coreServerMu.Lock()
+	ctrl := corePolicyFallback
+	coreServerMu.Unlock()
+	if ctrl == nil {
+		t.Fatal("expected active fallback controller")
+	}
+	ctrl.mu.Lock()
+	g := ctrl.groups[0]
+	ctrl.mu.Unlock()
+
+	// Capture old epoch, pause probes, then advance network epoch.
+	oldEpoch, ok := ctrl.snapshotEpoch()
+	if !ok {
+		t.Fatal("snapshotEpoch failed")
+	}
+	gateOn.Store(true)
+	FailoverNetworkChanged()
+
+	// Stale-epoch commitSelection to member B MUST return false and leave A active + g.unchecked intact!
+	beforeSnap, _ := ReadPolicyGroups()
+	mutated := false
+	if ctrl.commitSelection(g, oldEpoch, 1, func(g *fallbackGroupState, now time.Time) {
+		mutated = true
+		ctrl.activateMemberLocked(g, 1, ProbeResult{Outcome: ProbeOutcomeSuccess}, time.Now(), now)
+	}) {
+		t.Fatal("stale-epoch commitSelection unexpectedly succeeded after network change")
+	}
+	if mutated {
+		t.Fatal("stale-epoch commitSelection ran mutate callback")
+	}
+	afterSnap, _ := ReadPolicyGroups()
+	if afterSnap.Groups[0].Active == nil || *afterSnap.Groups[0].Active != 0 ||
+		afterSnap.Groups[0].Generation != beforeSnap.Groups[0].Generation ||
+		afterSnap.PolicySequence != beforeSnap.PolicySequence {
+		t.Fatalf("stale-epoch commitSelection mutated router/sequence: before=%+v after=%+v", beforeSnap, afterSnap)
+	}
+	ctrl.mu.Lock()
+	stillUnchecked := g.unchecked
+	ctrl.mu.Unlock()
+	if !stillUnchecked {
+		t.Fatal("stale-epoch commitSelection cleared new-path g.unchecked flag")
+	}
+
+	// Stale-epoch commitStatusUpdate MUST also be ignored.
+	statusMutated := false
+	ctrl.commitStatusUpdate(g, oldEpoch, func(_ *fallbackGroupState, _ time.Time) bool {
+		statusMutated = true
+		return true
+	})
+	if statusMutated {
+		t.Fatal("stale-epoch commitStatusUpdate ran mutate callback")
+	}
+
+	// Concurrent -race stress: interleave notifyNetworkChanged with commitSelection / commitStatusUpdate.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			ctrl.notifyNetworkChanged(nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			ep, ok := ctrl.snapshotEpoch()
+			if !ok {
+				return
+			}
+			ctrl.commitStatusUpdate(g, ep, func(_ *fallbackGroupState, _ time.Time) bool { return false })
+			_ = ctrl.commitSelection(g, ep, 0, nil)
+		}
+	}()
+	wg.Wait()
+	gateOn.Store(false)
+}
+
+// 15. A compatible ReloadRoutingWithPolicy that interrupts an in-flight failover probe while the
+// confirmed failed member is still selected in the router resumes failover immediately instead of
+// stranding the failed member active.
+func TestPolicyFallbackCompatibleReloadResumesFailedActiveFailover(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg1, manifest1 := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 104)
+	_, initial := startPolicyFixture(t, cfg1, manifest1)
+	sessionID := initial.Session
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 30, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+	var aFails atomic.Bool
+	var blockB atomic.Bool
+	bInFlight := make(chan struct{}, 1)
+	timings := testFallbackTimings(clock, sched)
+	timings.probeFunc = func(ctx context.Context, _, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+		switch memberSlot {
+		case 0:
+			if aFails.Load() {
+				return ProbeResult{Outcome: ProbeOutcomeFailed}, nil
+			}
+		case 1:
+			if blockB.Load() {
+				select {
+				case bInFlight <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: ctx.Err()}, nil
+			}
+		}
+		return ProbeResult{Outcome: ProbeOutcomeSuccess, Latency: 5 * time.Millisecond, CompletedAt: clock.Now()}, nil
+	}
+	spec := PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}
+	if err := startPolicyFallback(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active before failure", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+
+	// Fail A while blocking B's failover candidate probe in flight (so router still selects A!).
+	aFails.Store(true)
+	blockB.Store(true)
+	if err := CheckPolicyFallbackGroup(0); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bInFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for B candidate failover probe to start")
+	}
+
+	// Execute a compatible ReloadRoutingWithPolicy (revision 104 -> 105) while B's failover probe is in flight!
+	blockB.Store(false)
+	cfg2, manifest2 := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 105)
+	cfg2Bytes, _ := json.Marshal(cfg2)
+	manifest2["configDigest"] = policySHA256(string(cfg2Bytes))
+	manifest2Bytes, _ := json.Marshal(manifest2)
+	if _, err := ReloadRoutingWithPolicy(string(cfg2Bytes), manifest2Bytes, sessionID, 104); err != nil {
+		t.Fatalf("compatible ReloadRoutingWithPolicy failed: %v", err)
+	}
+
+	// Controller MUST resume failover automatically and switch off failed A onto B without any new passive traffic!
+	waitPolicyGroupState(t, 4*time.Second, 0, "controller resumed failover to B after compatible reload", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateDegraded && g.Active != nil && *g.Active == 1
+	})
+}
+
+// 16. Stall failover reaping closes genuinely stalled flows (waiting > stall) for the affected owner
+// while leaving healthy idle keep-alive connections open and usable (Plan §2.3).
+func TestPolicyFallbackStallReapingPreservesHealthyIdleConnections(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 106)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 45, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+	spec := PolicyFallbackSpec{
+		Targets:   []FailoverTarget{{URL: "http://probe.test/generate_204"}},
+		Transfers: []FailoverTarget{{URL: "http://probe.test/big"}},
+	}
+	if err := startPolicyFallback(spec, testFallbackTimings(clock, sched)); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+
+	// Open TWO connections on the SAME policy group & member (G0, A):
+	// 1. healthyIdle: stays completely idle (no pending request, waiting == 0).
+	// 2. stalledFlow: sends a request that hangs on A (waiting != 0).
+	healthyIdle, brIdle, idleGreet := openHoldThroughSOCKS(t, socksPort, "fallback.test")
+	stalledFlow, brStalled, stalledGreet := openHoldThroughSOCKS(t, socksPort, "fallback.test")
+	if idleGreet != "ready exit-A" || stalledGreet != "ready exit-A" {
+		t.Fatalf("unexpected HOLD greetings: idle=%q stalled=%q", idleGreet, stalledGreet)
+	}
+
+	// Make A hang traffic and stall /big while still answering /generate_204 quickly.
+	exitA.hangTraffic.Store(true)
+	exitA.stallTransfer.Store(true)
+	if _, err := io.WriteString(stalledFlow, "stalled-request\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Let both healthyIdle.heard and stalledFlow.waiting age past timings.stall (120 ms).
+	time.Sleep(180 * time.Millisecond)
+	clock.Advance(300 * time.Millisecond)
+
+	waitPolicyGroupState(t, 4*time.Second, 0, "stall failover A -> B", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateDegraded && g.Active != nil && *g.Active == 1 &&
+			g.Members[0].State == PolicyMemberStateUnavailable && g.Members[0].Reason == "stalled"
+	})
+
+	// Genuinely stalled flow MUST be reaped.
+	_ = stalledFlow.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := brStalled.ReadString('\n'); err == nil {
+		t.Fatal("genuinely stalled connection on (G0, A) was not reaped")
+	}
+
+	// Healthy idle keep-alive connection MUST remain open and usable!
+	exitA.hangTraffic.Store(false)
+	if echoed, err := echoHoldLine(healthyIdle, brIdle, "idle-survived", 2*time.Second); err != nil || echoed != "idle-survived" {
+		t.Fatalf("healthy idle keep-alive connection on (G0, A) was wrongly closed during stall reaping: (%q, %v)", echoed, err)
+	}
+}
+
+// 17. Every observable ReadPolicyGroups() status mutation (candidate failure reason, active check
+// sample update, and 1st higher-priority recovery confirmation) strictly advances PolicySequence and
+// notifies policyListener while keeping group Generation unchanged unless effective choice changes.
+func TestPolicyFallbackObservableStatusChangesAdvancePolicySequence(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	policyEvents := &atomic.Int32{}
+	SetPolicyListener(func() { policyEvents.Add(1) })
+	t.Cleanup(func() { SetPolicyListener(nil) })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 107)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 50, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+	var mu sync.Mutex
+	outcomes := map[int]ProbeOutcome{0: ProbeOutcomeFailed, 1: ProbeOutcomeSuccess, 2: ProbeOutcomeSuccess}
+	latencies := map[int]time.Duration{0: 12 * time.Millisecond, 1: 15 * time.Millisecond, 2: 20 * time.Millisecond}
+	bStarted := make(chan struct{}, 1)
+	bRelease := make(chan struct{})
+	var gateB atomic.Bool
+	gateB.Store(true)
+
+	timings := testFallbackTimings(clock, sched)
+	timings.probeFunc = func(ctx context.Context, _, memberSlot int, _ string, _ ProbeType, _ ProbePriority) (ProbeResult, error) {
+		if memberSlot == 1 && gateB.Load() {
+			select {
+			case bStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-bRelease:
+			case <-ctx.Done():
+				return ProbeResult{Outcome: ProbeOutcomeCancelled, Err: ctx.Err()}, nil
+			}
+		}
+		mu.Lock()
+		o, lat := outcomes[memberSlot], latencies[memberSlot]
+		mu.Unlock()
+		return ProbeResult{Outcome: o, Latency: lat, CompletedAt: clock.Now()}, nil
+	}
+	spec := PolicyFallbackSpec{Targets: []FailoverTarget{{URL: "http://probe.test/generate_204"}}}
+	if err := startPolicyFallback(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial candidate failure reason (member 0 failed while member 1 is still in flight) MUST advance PolicySequence with unchanged Generation!
+	select {
+	case <-bStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for candidate B probe during initial sweep")
+	}
+	candFailSnap, _ := ReadPolicyGroups()
+	if candFailSnap.Groups[0].Members[0].State != PolicyMemberStateUnavailable || candFailSnap.Groups[0].Members[0].Reason != "probe" {
+		t.Fatalf("expected member 0 unavailable/probe during initial sweep: %+v", candFailSnap.Groups[0].Members[0])
+	}
+	// Initial sweep bumped sequence once for checking (1 -> 2), and member 0 failure MUST bump it further (>= 3) while Generation stays 1.
+	if candFailSnap.PolicySequence < initial.PolicySequence+2 || candFailSnap.Groups[0].Generation != initial.Groups[0].Generation {
+		t.Fatalf("candidate failure did not advance PolicySequence independently of Generation: initial=(seq=%d gen=%d) now=(seq=%d gen=%d)",
+			initial.PolicySequence, initial.Groups[0].Generation, candFailSnap.PolicySequence, candFailSnap.Groups[0].Generation)
+	}
+
+	// Release B so B activates (degraded).
+	gateB.Store(false)
+	close(bRelease)
+	degradedSnap := waitPolicyGroupState(t, 3*time.Second, 0, "B active degraded", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateDegraded && g.Active != nil && *g.Active == 1
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked degraded on B", nil)
+
+	// 2. Active check sample update MUST strictly advance PolicySequence and fire policyListener while keeping Generation unchanged!
+	eventsBeforeActive := policyEvents.Load()
+	clock.Advance(5 * time.Second)
+	mu.Lock()
+	latencies[1] = 27 * time.Millisecond
+	mu.Unlock()
+	if err := CheckPolicyFallbackGroup(0); err != nil {
+		t.Fatal(err)
+	}
+	waitCondition(t, 3*time.Second, "active B sample latency updated to 27 ms", func() bool {
+		s, err := ReadPolicyGroups()
+		return err == nil && s.Groups[0].Members[1].LatencyMs != nil && *s.Groups[0].Members[1].LatencyMs == 27
+	})
+	afterActiveCheck, _ := ReadPolicyGroups()
+	if afterActiveCheck.PolicySequence <= degradedSnap.PolicySequence {
+		t.Fatalf("active check sample update bypassed PolicySequence: %d -> %d", degradedSnap.PolicySequence, afterActiveCheck.PolicySequence)
+	}
+	if afterActiveCheck.Groups[0].Generation != degradedSnap.Groups[0].Generation {
+		t.Fatalf("active check sample update wrongly bumped Generation: %d -> %d", degradedSnap.Groups[0].Generation, afterActiveCheck.Groups[0].Generation)
+	}
+	if policyEvents.Load() <= eventsBeforeActive {
+		t.Fatal("active check sample update did not notify policyListener")
+	}
+
+	// 3. 1st higher-priority recovery confirmation MUST strictly advance PolicySequence and fire policyListener while keeping Generation unchanged!
+	waitFallbackGroupParked(t, clock, sched, "parked before 1st recovery confirmation", nil)
+	eventsBeforeConf1 := policyEvents.Load()
+	mu.Lock()
+	outcomes[0] = ProbeOutcomeSuccess
+	latencies[0] = 9 * time.Millisecond
+	mu.Unlock()
+	clock.Advance(DefaultPolicyFallbackRecoveryInterval)
+	waitCondition(t, 3*time.Second, "member A 1st confirmation sample updated to 9 ms", func() bool {
+		s, err := ReadPolicyGroups()
+		return err == nil && s.Groups[0].Members[0].LatencyMs != nil && *s.Groups[0].Members[0].LatencyMs == 9
+	})
+	afterConf1, _ := ReadPolicyGroups()
+	if afterConf1.Groups[0].State != PolicyGroupStateDegraded || afterConf1.Groups[0].Active == nil || *afterConf1.Groups[0].Active != 1 {
+		t.Fatalf("expected group to remain degraded on B after 1st confirmation: %+v", afterConf1.Groups[0])
+	}
+	if afterConf1.PolicySequence <= afterActiveCheck.PolicySequence {
+		t.Fatalf("1st recovery confirmation bypassed PolicySequence: %d -> %d", afterActiveCheck.PolicySequence, afterConf1.PolicySequence)
+	}
+	if afterConf1.Groups[0].Generation != afterActiveCheck.Groups[0].Generation {
+		t.Fatalf("1st recovery confirmation wrongly bumped Generation: %d -> %d", afterActiveCheck.Groups[0].Generation, afterConf1.Groups[0].Generation)
+	}
+	if policyEvents.Load() <= eventsBeforeConf1 {
+		t.Fatal("1st recovery confirmation did not notify policyListener")
+	}
+}
+
+// 18. Deferred transfer checks and passive-evidence probes that return non-failure / inconclusive
+// outcomes apply clean backoff instead of spinning in a tight retry loop.
+func TestPolicyFallbackDeferredTransferAndPassiveNonFailureBackoff(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	exitA := newFallbackTestExit(t, "exit-A")
+	exitB := newFallbackTestExit(t, "exit-B")
+	exitC := newFallbackTestExit(t, "exit-C")
+	defaultObs := newFallbackTestExit(t, "default-proxy")
+	directObs := newFallbackTestExit(t, "direct-observer")
+
+	socksPort := freePort(t)
+	cfg, manifest := makeOrderedFallbackFixture(socksPort, exitA, exitB, exitC, defaultObs, directObs, 108)
+	_, initial := startPolicyFixture(t, cfg, manifest)
+
+	clock := newFakeProbeClock(time.Date(2026, 12, 16, 23, 55, 0, 0, time.UTC))
+	sched := newFakeFallbackScheduler(t, clock, initial.Session)
+
+	var (
+		mu              sync.Mutex
+		ordinaryOutcome = ProbeOutcomeSuccess
+		transferOutcome = ProbeOutcomeRateLimited
+		ordinaryCalls   atomic.Int64
+		transferCalls   atomic.Int64
+	)
+	timings := testFallbackTimings(clock, sched)
+	timings.gap = time.Second
+	timings.probeFunc = func(_ context.Context, _, _ int, _ string, probeType ProbeType, _ ProbePriority) (ProbeResult, error) {
+		mu.Lock()
+		o, tr := ordinaryOutcome, transferOutcome
+		mu.Unlock()
+		if probeType == ProbeTypeTransfer {
+			transferCalls.Add(1)
+			return ProbeResult{Outcome: tr, CompletedAt: clock.Now()}, nil
+		}
+		ordinaryCalls.Add(1)
+		return ProbeResult{Outcome: o, Latency: 5 * time.Millisecond, CompletedAt: clock.Now()}, nil
+	}
+	spec := PolicyFallbackSpec{
+		Targets:   []FailoverTarget{{URL: "http://probe.test/generate_204"}},
+		Transfers: []FailoverTarget{{URL: "http://probe.test/big"}},
+	}
+	if err := startPolicyFallback(spec, timings); err != nil {
+		t.Fatal(err)
+	}
+	waitPolicyGroupState(t, 3*time.Second, 0, "A active", func(g PolicyGroupStatus) bool {
+		return g.State == PolicyGroupStateReady && g.Active != nil && *g.Active == 0
+	})
+
+	coreServerMu.Lock()
+	ctrl := corePolicyFallback
+	coreServerMu.Unlock()
+	ctrl.mu.Lock()
+	g := ctrl.groups[0]
+	// Schedule a deferred suspected transfer check due in 1 s.
+	g.suspected = true
+	g.nextTransferAt = clock.Now().Add(time.Second)
+	g.wake()
+	ctrl.mu.Unlock()
+	waitFallbackGroupParked(t, clock, sched, "parked awaiting deferred transfer", nil)
+
+	// Fire deferred transfer -> returns ProbeOutcomeRateLimited; MUST NOT tight-loop!
+	clock.Advance(time.Second)
+	waitCondition(t, 3*time.Second, "1st deferred transfer ran", func() bool {
+		return transferCalls.Load() == 1
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after rate-limited deferred transfer", nil)
+	time.Sleep(40 * time.Millisecond)
+	clock.Advance(500 * time.Millisecond) // < 1 s backoff
+	time.Sleep(25 * time.Millisecond)
+	if got := transferCalls.Load(); got != 1 {
+		t.Fatalf("deferred transfer tight-looped before backoff elapsed: calls=%d, want 1", got)
+	}
+
+	// Switch to ProbeOutcomeInconclusive and advance past 1 s backoff -> runs exactly once more, then backs off again!
+	mu.Lock()
+	transferOutcome = ProbeOutcomeInconclusive
+	mu.Unlock()
+	clock.Advance(600 * time.Millisecond)
+	waitCondition(t, 3*time.Second, "2nd deferred transfer ran after backoff", func() bool {
+		return transferCalls.Load() == 2
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after inconclusive deferred transfer", nil)
+	time.Sleep(40 * time.Millisecond)
+	if got := transferCalls.Load(); got != 2 {
+		t.Fatalf("inconclusive deferred transfer spun: calls=%d, want 2", got)
+	}
+
+	// Clear suspected transfer and verify passive-evidence non-failure respects gap (1 s) without tight retry!
+	ctrl.mu.Lock()
+	g.suspected, g.nextTransferAt = false, time.Time{}
+	ctrl.mu.Unlock()
+	mu.Lock()
+	ordinaryOutcome = ProbeOutcomeRateLimited
+	mu.Unlock()
+	exitA.refuse()
+	_, _ = policyDialThroughSOCKS(socksPort, "fallback.test", time.Second)
+	ordBefore := ordinaryCalls.Load()
+	clock.Advance(timings.tick)
+	waitCondition(t, 3*time.Second, "passive-evidence probe ran once", func() bool {
+		return ordinaryCalls.Load() > ordBefore
+	})
+	waitFallbackGroupParked(t, clock, sched, "parked after passive-evidence non-failure", nil)
+	afterFirst := ordinaryCalls.Load()
+	// Advancing less than gap (2 * 250 ms = 500 ms < 1 s) must NOT re-probe passive evidence!
+	clock.Advance(timings.tick)
+	waitFallbackGroupParked(t, clock, sched, "parked after 1st sub-gap tick", nil)
+	clock.Advance(timings.tick)
+	waitFallbackGroupParked(t, clock, sched, "parked after 2nd sub-gap tick", nil)
+	time.Sleep(25 * time.Millisecond)
+	if got := ordinaryCalls.Load(); got != afterFirst {
+		t.Fatalf("passive-evidence non-failure retried before gap elapsed: calls=%d, want %d", got, afterFirst)
+	}
+	// Crossing the 1 s gap permits the next passive-evidence probe cleanly.
+	clock.Advance(500 * time.Millisecond)
+	waitCondition(t, 3*time.Second, "passive-evidence probe ran again once gap elapsed", func() bool {
+		return ordinaryCalls.Load() == afterFirst+1
+	})
+}
