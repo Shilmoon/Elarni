@@ -827,3 +827,978 @@ fn select_after_merge(request: &MergeRequest, formats: &[&str], nodes: &[MergedN
         candidates,
     }
 }
+
+const CATALOG_MUTATION_SCHEMA_VERSION: u32 = 1;
+const FORMAT_LINK_KEYS: [&str; 3] = ["raw", "json", "clash"];
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum RefreshOutcome {
+    Feed,
+    ApprovalRequired,
+    Cancelled,
+    StaleRevision,
+    AllRefused,
+    EmptyFeed,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum SelectionAction {
+    Keep,
+    Replace,
+    Select,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshPreviousNode {
+    id: String,
+    format: String,
+    hidden: bool,
+    favorite: bool,
+    group_overrides: Option<BTreeMap<String, String>>,
+    ip_preference: Option<String>,
+    manual_name: Option<String>,
+    provider_name: Option<String>,
+    last_success_at: Option<f64>,
+    last_success_revision: Option<String>,
+    last_success_session: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshMergedNode {
+    position: usize,
+    previous_id: Option<String>,
+    hidden: bool,
+    unchanged: bool,
+    format: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RefreshMergeCandidate {
+    Elsewhere {
+        #[serde(rename = "id")]
+        id: String,
+    },
+    Here {
+        #[serde(rename = "position")]
+        position: usize,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshMergeSelection {
+    action: SelectionAction,
+    candidates: Vec<RefreshMergeCandidate>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshRecovery {
+    enabled: bool,
+    node_ids: Vec<String>,
+    eligible_elsewhere: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrictSkipped {
+    count: u64,
+    kinds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshFeedInput {
+    imported_count: usize,
+    notices: Vec<String>,
+    previous_nodes: Vec<RefreshPreviousNode>,
+    merged_nodes: Vec<RefreshMergedNode>,
+    new_node_ids: Vec<String>,
+    merge_selection: RefreshMergeSelection,
+    selection_at_merge: Option<String>,
+    current_selected: Option<String>,
+    explicit_import: bool,
+    recovery: RefreshRecovery,
+    skipped: StrictSkipped,
+    #[serde(rename = "providerHideURL")]
+    provider_hide_url: bool,
+    #[serde(rename = "previousHideURL")]
+    previous_hide_url: bool,
+    previous_format_links: BTreeMap<String, String>,
+    feed_format_links: BTreeMap<String, String>,
+    migrated_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshPlanRequest {
+    outcome: RefreshOutcome,
+    expected_revision: u64,
+    current_revision: u64,
+    feed: Option<RefreshFeedInput>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct RefreshNodePlan {
+    position: usize,
+    id: String,
+    previous_id: Option<String>,
+    feed_index: usize,
+    hidden: bool,
+    keep_revision: bool,
+    favorite: bool,
+    group_overrides: Option<BTreeMap<String, String>>,
+    ip_preference: Option<String>,
+    manual_name: Option<String>,
+    provider_name: String,
+    last_success_at: Option<f64>,
+    last_success_revision: Option<String>,
+    last_success_session: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteSubscription {
+    id: String,
+    is_local: bool,
+    node_ids: Vec<String>,
+    hidden_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MutationAutomation {
+    enabled: bool,
+    node_ids: Vec<String>,
+    russian_entry_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteNodesRequest {
+    selected_node_id: Option<String>,
+    subscriptions: Vec<DeleteSubscription>,
+    target_ids: Vec<String>,
+    per_app_targets: BTreeMap<String, String>,
+    automation: MutationAutomation,
+    #[serde(default)]
+    allow_delete_selected: bool,
+    #[serde(default)]
+    allow_delete_last_node: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct DeleteSubscriptionPlan {
+    id: String,
+    hide_ids: Vec<String>,
+    remove_ids: Vec<String>,
+    node_ids: Vec<String>,
+    hidden_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShowSubscription {
+    id: String,
+    node_ids: Vec<String>,
+    hidden_node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShowNodeRequest {
+    subscriptions: Vec<ShowSubscription>,
+    node_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcileSubscription {
+    id: String,
+    node_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcileCatalogRequest {
+    selected_node_id: Option<String>,
+    subscriptions: Vec<ReconcileSubscription>,
+    removed_source_id: Option<String>,
+    assignments: BTreeMap<String, String>,
+    per_app_targets: BTreeMap<String, String>,
+    automation: MutationAutomation,
+}
+
+fn require_object<'a>(
+    value: &'a Value,
+    label: &'static str,
+) -> Result<&'a serde_json::Map<String, Value>, SubscriptionError> {
+    value.as_object().ok_or(SubscriptionError::Invalid(label))
+}
+
+fn require_object_field<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<&'a serde_json::Map<String, Value>, SubscriptionError> {
+    map.get(key)
+        .and_then(Value::as_object)
+        .ok_or(SubscriptionError::Invalid(label))
+}
+
+fn require_optional_object_field(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<(), SubscriptionError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err(SubscriptionError::Invalid(label)),
+    }
+}
+
+fn require_array_of_objects<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<&'a [Value], SubscriptionError> {
+    let items = map
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or(SubscriptionError::Invalid(label))?;
+    if items.iter().any(|item| !item.is_object()) {
+        return Err(SubscriptionError::Invalid(label));
+    }
+    Ok(items.as_slice())
+}
+
+fn require_string_field<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+    label: &'static str,
+) -> Result<&'a str, SubscriptionError> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .ok_or(SubscriptionError::Invalid(label))
+}
+
+fn validate_refresh_feed_shape(
+    feed: &serde_json::Map<String, Value>,
+) -> Result<(), SubscriptionError> {
+    for node in require_array_of_objects(feed, "previousNodes", "previousNodes")? {
+        let obj = require_object(node, "previousNodes")?;
+        require_optional_object_field(obj, "groupOverrides", "groupOverrides")?;
+    }
+    let _ = require_array_of_objects(feed, "mergedNodes", "mergedNodes")?;
+    let merge_selection = require_object_field(feed, "mergeSelection", "mergeSelection")?;
+    let _ = require_string_field(merge_selection, "action", "mergeSelection.action")?;
+    for candidate in require_array_of_objects(merge_selection, "candidates", "candidates")? {
+        let obj = require_object(candidate, "candidates")?;
+        let valid_id = obj.len() == 1
+            && obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty());
+        let valid_pos = obj.len() == 1 && obj.get("position").and_then(Value::as_u64).is_some();
+        if !valid_id && !valid_pos {
+            return Err(SubscriptionError::Invalid("candidates"));
+        }
+    }
+    let _ = require_object_field(feed, "recovery", "recovery")?;
+    let _ = require_object_field(feed, "skipped", "skipped")?;
+    let _ = require_object_field(feed, "previousFormatLinks", "previousFormatLinks")?;
+    let _ = require_object_field(feed, "feedFormatLinks", "feedFormatLinks")?;
+    Ok(())
+}
+
+/// Pure catalog mutation planner around `subscriptionMerge`: refresh planning & outcome guards,
+/// all-or-none hide/delete, unhide, and catalog reconciliation.
+pub fn catalog_mutation(payload: Value) -> Result<Value, SubscriptionError> {
+    let mut map = match payload {
+        Value::Object(map) => map,
+        _ => return Err(SubscriptionError::Invalid("payload")),
+    };
+    let op = match map.remove("op") {
+        Some(Value::String(op)) => op,
+        _ => return Err(SubscriptionError::Invalid("op")),
+    };
+    match op.as_str() {
+        "refreshPlan" => {
+            let _ = require_string_field(&map, "outcome", "outcome")?;
+            if let Some(feed_val) = map.get("feed")
+                && !feed_val.is_null()
+            {
+                let feed_obj = require_object(feed_val, "feed")?;
+                validate_refresh_feed_shape(feed_obj)?;
+            }
+            let request: RefreshPlanRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("refreshPlan"))?;
+            refresh_plan(request)
+        }
+        "deleteNodes" => {
+            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
+            let _ = require_object_field(&map, "perAppTargets", "perAppTargets")?;
+            let _ = require_object_field(&map, "automation", "automation")?;
+            let request: DeleteNodesRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("deleteNodes"))?;
+            delete_nodes(request)
+        }
+        "showNode" => {
+            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
+            let request: ShowNodeRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("showNode"))?;
+            show_node(request)
+        }
+        "reconcileCatalog" => {
+            let _ = require_array_of_objects(&map, "subscriptions", "subscriptions")?;
+            let _ = require_object_field(&map, "assignments", "assignments")?;
+            let _ = require_object_field(&map, "perAppTargets", "perAppTargets")?;
+            let _ = require_object_field(&map, "automation", "automation")?;
+            let request: ReconcileCatalogRequest = serde_json::from_value(Value::Object(map))
+                .map_err(|_| SubscriptionError::Invalid("reconcileCatalog"))?;
+            reconcile_catalog(request)
+        }
+        _ => Err(SubscriptionError::Invalid("op")),
+    }
+}
+
+fn format_links_filtered(links: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in FORMAT_LINK_KEYS {
+        if let Some(value) = links.get(key)
+            && !value.is_empty()
+        {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    out
+}
+
+fn summarized_skipped(skipped: &StrictSkipped) -> (Option<u64>, Option<String>) {
+    if skipped.count == 0 {
+        return (None, None);
+    }
+    let mut kinds = Vec::new();
+    for kind in &skipped.kinds {
+        if !kind.is_empty() && !kinds.contains(kind) && kinds.len() < MAX_SKIPPED_KINDS {
+            kinds.push(kind.clone());
+        }
+    }
+    (Some(skipped.count), Some(kinds.join(", ")))
+}
+
+fn refresh_plan(request: RefreshPlanRequest) -> Result<Value, SubscriptionError> {
+    if let Some(feed) = request.feed.as_ref() {
+        validate_refresh_feed_semantics(feed)?;
+    } else if request.outcome == RefreshOutcome::Feed {
+        return Err(SubscriptionError::Invalid("feed"));
+    }
+
+    if request.outcome == RefreshOutcome::Cancelled {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "action": "discardCancelled",
+            "apply": false,
+        }));
+    }
+    if request.outcome == RefreshOutcome::StaleRevision
+        || request.expected_revision != request.current_revision
+    {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "action": "discardStale",
+            "apply": false,
+        }));
+    }
+    match request.outcome {
+        RefreshOutcome::ApprovalRequired => {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "action": "awaitApproval",
+                "apply": false,
+            }));
+        }
+        RefreshOutcome::AllRefused => {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "action": "rejectAllRefused",
+                "apply": false,
+                "error": "unsupported_profile",
+            }));
+        }
+        RefreshOutcome::EmptyFeed => {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "action": "rejectEmpty",
+                "apply": false,
+                "error": "unsupported_profile",
+            }));
+        }
+        RefreshOutcome::Feed => {}
+        RefreshOutcome::Cancelled | RefreshOutcome::StaleRevision => unreachable!(),
+    }
+
+    let feed = request.feed.expect("validated above for Feed");
+    if feed.merged_nodes.is_empty() && feed.notices.is_empty() {
+        let action = if feed.imported_count > 0 {
+            "rejectAllRefused"
+        } else {
+            "rejectEmpty"
+        };
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "action": action,
+            "apply": false,
+            "error": "unsupported_profile",
+        }));
+    }
+
+    let previous_by_id: HashMap<&str, &RefreshPreviousNode> = feed
+        .previous_nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut ordered_merged = feed.merged_nodes.clone();
+    ordered_merged.sort_by_key(|node| node.position);
+
+    let mut next_new = feed.new_node_ids.iter();
+    let mut node_plans = Vec::with_capacity(ordered_merged.len());
+    let mut id_by_position = Vec::with_capacity(ordered_merged.len());
+    for merged in &ordered_merged {
+        let previous = merged
+            .previous_id
+            .as_deref()
+            .and_then(|id| previous_by_id.get(id).copied());
+        let id = match previous {
+            Some(prev) => prev.id.clone(),
+            None => next_new
+                .next()
+                .ok_or(SubscriptionError::Invalid("newNodeIds"))?
+                .clone(),
+        };
+        id_by_position.push(id.clone());
+        let keep_revision =
+            previous.is_some_and(|prev| merged.unchanged && prev.format == merged.format);
+        let provider_name = if !merged.name.is_empty() {
+            merged.name.clone()
+        } else {
+            previous
+                .and_then(|prev| prev.provider_name.clone())
+                .unwrap_or_default()
+        };
+        node_plans.push(RefreshNodePlan {
+            position: merged.position,
+            id,
+            previous_id: merged.previous_id.clone(),
+            feed_index: merged.position,
+            hidden: merged.hidden,
+            keep_revision,
+            favorite: previous.is_some_and(|prev| prev.favorite),
+            group_overrides: previous.and_then(|prev| prev.group_overrides.clone()),
+            ip_preference: previous.and_then(|prev| prev.ip_preference.clone()),
+            manual_name: previous.and_then(|prev| prev.manual_name.clone()),
+            provider_name,
+            last_success_at: previous.and_then(|prev| prev.last_success_at),
+            last_success_revision: previous.and_then(|prev| prev.last_success_revision.clone()),
+            last_success_session: previous.and_then(|prev| prev.last_success_session.clone()),
+        });
+    }
+
+    let (selected_action, selected_node_id, replacement_candidates) =
+        resolve_refresh_selection(&feed, &ordered_merged, &node_plans, &id_by_position)?;
+    let ended_selection = selected_action == SelectionAction::Replace && selected_node_id.is_none();
+
+    let hide_url = feed.provider_hide_url || feed.previous_hide_url;
+    let (skipped_servers, skipped_kinds) = summarized_skipped(&feed.skipped);
+    let format_links = if feed
+        .migrated_url
+        .as_deref()
+        .is_some_and(|url| !url.is_empty())
+    {
+        BTreeMap::new()
+    } else {
+        let from_feed = format_links_filtered(&feed.feed_format_links);
+        if from_feed.is_empty() {
+            format_links_filtered(&feed.previous_format_links)
+        } else {
+            from_feed
+        }
+    };
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "action": "apply",
+        "apply": true,
+        "nodePlans": node_plans,
+        "selectedAction": selected_action,
+        "selectedNodeId": selected_node_id,
+        "replacementCandidates": replacement_candidates,
+        "endedSelection": ended_selection,
+        "hideURL": hide_url,
+        "skippedServers": skipped_servers,
+        "skippedKinds": skipped_kinds,
+        "formatLinks": format_links,
+    }))
+}
+
+fn validate_refresh_feed_semantics(feed: &RefreshFeedInput) -> Result<(), SubscriptionError> {
+    if feed.previous_nodes.len() > MAX_NODES || feed.merged_nodes.len() > MAX_NODES {
+        return Err(SubscriptionError::Invalid("too many servers"));
+    }
+    let mut prev_ids = HashSet::with_capacity(feed.previous_nodes.len());
+    for node in &feed.previous_nodes {
+        if node.id.is_empty() || !prev_ids.insert(node.id.as_str()) {
+            return Err(SubscriptionError::Invalid("previousNodes"));
+        }
+        if !matches!(
+            node.format.as_str(),
+            "" | "xrayOutbound" | "xrayProfile" | "telegram"
+        ) {
+            return Err(SubscriptionError::Invalid("previousNodes.format"));
+        }
+        if node.last_success_at.is_some_and(|at| !at.is_finite()) {
+            return Err(SubscriptionError::Invalid("lastSuccessAt"));
+        }
+    }
+    let mut seen_positions = vec![false; feed.merged_nodes.len()];
+    let mut claimed_previous = HashSet::new();
+    let mut needed_new_ids = 0usize;
+    for node in &feed.merged_nodes {
+        if node.position >= feed.merged_nodes.len() || seen_positions[node.position] {
+            return Err(SubscriptionError::Invalid("mergedNodes.position"));
+        }
+        seen_positions[node.position] = true;
+        if !matches!(node.format.as_str(), "xrayProfile" | "telegram") {
+            return Err(SubscriptionError::Invalid("mergedNodes.format"));
+        }
+        match node.previous_id.as_deref() {
+            Some(prev_id) => {
+                if !prev_ids.contains(prev_id) || !claimed_previous.insert(prev_id) {
+                    return Err(SubscriptionError::Invalid("mergedNodes.previousId"));
+                }
+            }
+            None => needed_new_ids += 1,
+        }
+    }
+    if feed.new_node_ids.len() < needed_new_ids {
+        return Err(SubscriptionError::Invalid("newNodeIds"));
+    }
+    let mut seen_new_ids = HashSet::with_capacity(feed.new_node_ids.len());
+    for id in &feed.new_node_ids {
+        if id.is_empty()
+            || !seen_new_ids.insert(id.as_str())
+            || claimed_previous.contains(id.as_str())
+        {
+            return Err(SubscriptionError::Invalid("newNodeIds"));
+        }
+    }
+    for candidate in &feed.merge_selection.candidates {
+        match candidate {
+            RefreshMergeCandidate::Elsewhere { id } if id.is_empty() => {
+                return Err(SubscriptionError::Invalid("candidates"));
+            }
+            RefreshMergeCandidate::Here { position } if *position >= feed.merged_nodes.len() => {
+                return Err(SubscriptionError::Invalid("candidates"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn resolve_refresh_selection(
+    feed: &RefreshFeedInput,
+    ordered_merged: &[RefreshMergedNode],
+    node_plans: &[RefreshNodePlan],
+    id_by_position: &[String],
+) -> Result<(SelectionAction, Option<String>, Vec<String>), SubscriptionError> {
+    let previous_shown: HashSet<&str> = feed
+        .previous_nodes
+        .iter()
+        .filter(|node| !node.hidden)
+        .map(|node| node.id.as_str())
+        .collect();
+    let shown_here: HashSet<&str> = node_plans
+        .iter()
+        .filter(|plan| !plan.hidden)
+        .map(|plan| plan.id.as_str())
+        .collect();
+
+    let selection_changed = feed.selection_at_merge != feed.current_selected;
+    let removed_but_not_replacing = feed
+        .current_selected
+        .as_deref()
+        .is_some_and(|sel| previous_shown.contains(sel) && !shown_here.contains(sel))
+        && feed.merge_selection.action != SelectionAction::Replace;
+
+    if !selection_changed && !removed_but_not_replacing {
+        let mut mapped = Vec::new();
+        let mut seen = HashSet::new();
+        for candidate in &feed.merge_selection.candidates {
+            let id = match candidate {
+                RefreshMergeCandidate::Elsewhere { id } => id.clone(),
+                RefreshMergeCandidate::Here { position } => id_by_position
+                    .get(*position)
+                    .ok_or(SubscriptionError::Invalid("candidates"))?
+                    .clone(),
+            };
+            if seen.insert(id.clone()) {
+                mapped.push(id);
+            }
+        }
+        return Ok(match feed.merge_selection.action {
+            SelectionAction::Keep => (
+                SelectionAction::Keep,
+                feed.current_selected.clone(),
+                Vec::new(),
+            ),
+            SelectionAction::Select => (SelectionAction::Select, mapped.first().cloned(), mapped),
+            SelectionAction::Replace => (SelectionAction::Replace, mapped.first().cloned(), mapped),
+        });
+    }
+
+    let usable_here: Vec<&str> = node_plans
+        .iter()
+        .zip(ordered_merged)
+        .filter(|(plan, merged)| !plan.hidden && merged.format == "xrayProfile")
+        .map(|(plan, _)| plan.id.as_str())
+        .collect();
+
+    let Some(current) = feed.current_selected.as_deref() else {
+        if feed.explicit_import
+            && let Some(&first) = usable_here.first()
+        {
+            return Ok((
+                SelectionAction::Select,
+                Some(first.to_owned()),
+                vec![first.to_owned()],
+            ));
+        }
+        return Ok((SelectionAction::Keep, None, Vec::new()));
+    };
+
+    if !previous_shown.contains(current) || shown_here.contains(current) {
+        return Ok((SelectionAction::Keep, Some(current.to_owned()), Vec::new()));
+    }
+
+    let here_set: HashSet<&str> = usable_here.iter().copied().collect();
+    let elsewhere_set: HashSet<&str> = feed
+        .recovery
+        .eligible_elsewhere
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    if feed.recovery.enabled {
+        for id in &feed.recovery.node_ids {
+            if (here_set.contains(id.as_str()) || elsewhere_set.contains(id.as_str()))
+                && seen.insert(id.as_str())
+            {
+                candidates.push(id.clone());
+            }
+        }
+    }
+    for &id in &usable_here {
+        if seen.insert(id) {
+            candidates.push(id.to_owned());
+        }
+    }
+    Ok((
+        SelectionAction::Replace,
+        candidates.first().cloned(),
+        candidates,
+    ))
+}
+
+fn reconcile_automation_for_known(
+    automation: &MutationAutomation,
+    known: &HashSet<&str>,
+) -> MutationAutomation {
+    let node_ids: Vec<String> = automation
+        .node_ids
+        .iter()
+        .filter(|id| known.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let kept_set: HashSet<&str> = node_ids.iter().map(String::as_str).collect();
+    let russian_entry_node_ids: Vec<String> = automation
+        .russian_entry_node_ids
+        .iter()
+        .filter(|id| kept_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    MutationAutomation {
+        enabled: automation.enabled && !node_ids.is_empty(),
+        node_ids,
+        russian_entry_node_ids,
+    }
+}
+
+fn delete_nodes(request: DeleteNodesRequest) -> Result<Value, SubscriptionError> {
+    let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
+    let mut shown_owner: HashMap<&str, usize> = HashMap::new();
+    let mut total_nodes = 0usize;
+    for (idx, sub) in request.subscriptions.iter().enumerate() {
+        if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
+            return Err(SubscriptionError::Invalid("subscriptions"));
+        }
+        total_nodes = total_nodes
+            .checked_add(sub.node_ids.len())
+            .and_then(|n| n.checked_add(sub.hidden_node_ids.len()))
+            .ok_or(SubscriptionError::Invalid("too many servers"))?;
+        if total_nodes > MAX_NODES {
+            return Err(SubscriptionError::Invalid("too many servers"));
+        }
+        for node_id in &sub.node_ids {
+            if node_id.is_empty() || shown_owner.insert(node_id.as_str(), idx).is_some() {
+                return Err(SubscriptionError::Invalid("nodeIds"));
+            }
+        }
+        if sub.hidden_node_ids.iter().any(String::is_empty) {
+            return Err(SubscriptionError::Invalid("hiddenNodeIds"));
+        }
+    }
+
+    if request.target_ids.is_empty() {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": false,
+            "error": "emptyTargets",
+        }));
+    }
+
+    let mut deduped = Vec::with_capacity(request.target_ids.len());
+    let mut target_set = HashSet::with_capacity(request.target_ids.len());
+    for target in &request.target_ids {
+        if target_set.insert(target.as_str()) {
+            deduped.push(target.clone());
+        }
+    }
+
+    if !request.allow_delete_selected
+        && request
+            .selected_node_id
+            .as_deref()
+            .is_some_and(|sel| target_set.contains(sel))
+    {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": false,
+            "error": "cannotDeleteSelected",
+        }));
+    }
+
+    let mut targets_by_sub: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for target in &deduped {
+        let Some(&sub_idx) = shown_owner.get(target.as_str()) else {
+            return Ok(json!({
+                "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                "ok": false,
+                "error": "notFound",
+            }));
+        };
+        targets_by_sub
+            .entry(sub_idx)
+            .or_default()
+            .push(target.clone());
+    }
+
+    if !request.allow_delete_last_node {
+        for (&sub_idx, targets) in &targets_by_sub {
+            if request.subscriptions[sub_idx].node_ids.len() <= targets.len() {
+                return Ok(json!({
+                    "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+                    "ok": false,
+                    "error": "cannotDeleteLastNode",
+                }));
+            }
+        }
+    }
+
+    let mut subscription_plans = Vec::with_capacity(targets_by_sub.len());
+    for (sub_idx, targets) in targets_by_sub {
+        let sub = &request.subscriptions[sub_idx];
+        let sub_target_set: HashSet<&str> = targets.iter().map(String::as_str).collect();
+        let remaining_nodes: Vec<String> = sub
+            .node_ids
+            .iter()
+            .filter(|id| !sub_target_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let (hide_ids, remove_ids, hidden_node_ids) = if sub.is_local {
+            (Vec::new(), targets, sub.hidden_node_ids.clone())
+        } else {
+            let mut hidden = sub.hidden_node_ids.clone();
+            let mut hidden_set: HashSet<String> = hidden.iter().cloned().collect();
+            for id in &targets {
+                if hidden_set.insert(id.clone()) {
+                    hidden.push(id.clone());
+                }
+            }
+            (targets, Vec::new(), hidden)
+        };
+        subscription_plans.push(DeleteSubscriptionPlan {
+            id: sub.id.clone(),
+            hide_ids,
+            remove_ids,
+            node_ids: remaining_nodes,
+            hidden_node_ids,
+        });
+    }
+
+    let remapped_per_app_targets: BTreeMap<String, String> = request
+        .per_app_targets
+        .iter()
+        .map(|(app, target)| {
+            let rewritten = target
+                .strip_prefix("node:")
+                .filter(|id| target_set.contains(*id))
+                .map_or_else(|| target.clone(), |_| "routing".to_owned());
+            (app.clone(), rewritten)
+        })
+        .collect();
+
+    let known_after: HashSet<&str> = request
+        .subscriptions
+        .iter()
+        .flat_map(|sub| sub.node_ids.iter().map(String::as_str))
+        .filter(|id| !target_set.contains(*id))
+        .collect();
+    let selected_after = request
+        .selected_node_id
+        .filter(|sel| known_after.contains(sel.as_str()));
+    let automation = reconcile_automation_for_known(&request.automation, &known_after);
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "ok": true,
+        "selectedNodeId": selected_after,
+        "subscriptions": subscription_plans,
+        "remappedPerAppTargets": remapped_per_app_targets,
+        "automation": automation,
+    }))
+}
+
+fn show_node(request: ShowNodeRequest) -> Result<Value, SubscriptionError> {
+    let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
+    let mut total_nodes = 0usize;
+    for sub in &request.subscriptions {
+        if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
+            return Err(SubscriptionError::Invalid("subscriptions"));
+        }
+        total_nodes = total_nodes
+            .checked_add(sub.node_ids.len())
+            .and_then(|n| n.checked_add(sub.hidden_node_ids.len()))
+            .ok_or(SubscriptionError::Invalid("too many servers"))?;
+        if total_nodes > MAX_NODES {
+            return Err(SubscriptionError::Invalid("too many servers"));
+        }
+    }
+
+    if request.node_id.is_empty() {
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": false,
+            "error": "notFound",
+        }));
+    }
+
+    for sub in &request.subscriptions {
+        if !sub.hidden_node_ids.iter().any(|id| id == &request.node_id) {
+            continue;
+        }
+        let mut node_ids = sub.node_ids.clone();
+        if !node_ids.iter().any(|id| id == &request.node_id) {
+            node_ids.push(request.node_id.clone());
+        }
+        let hidden_node_ids: Vec<String> = sub
+            .hidden_node_ids
+            .iter()
+            .filter(|id| *id != &request.node_id)
+            .cloned()
+            .collect();
+        return Ok(json!({
+            "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+            "ok": true,
+            "subscriptionId": sub.id,
+            "nodeIds": node_ids,
+            "hiddenNodeIds": hidden_node_ids,
+        }));
+    }
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "ok": false,
+        "error": "notFound",
+    }))
+}
+
+fn reconcile_catalog(request: ReconcileCatalogRequest) -> Result<Value, SubscriptionError> {
+    let mut sub_ids = HashSet::with_capacity(request.subscriptions.len());
+    let mut known_node_ids = Vec::new();
+    let mut known_set = HashSet::new();
+    let mut total_nodes = 0usize;
+    for sub in &request.subscriptions {
+        if sub.id.is_empty() || !sub_ids.insert(sub.id.as_str()) {
+            return Err(SubscriptionError::Invalid("subscriptions"));
+        }
+        total_nodes = total_nodes
+            .checked_add(sub.node_ids.len())
+            .ok_or(SubscriptionError::Invalid("too many servers"))?;
+        if total_nodes > MAX_NODES {
+            return Err(SubscriptionError::Invalid("too many servers"));
+        }
+        if request.removed_source_id.as_deref() == Some(sub.id.as_str()) {
+            continue;
+        }
+        for node_id in &sub.node_ids {
+            if node_id.is_empty() {
+                return Err(SubscriptionError::Invalid("nodeIds"));
+            }
+            if known_set.insert(node_id.as_str()) {
+                known_node_ids.push(node_id.clone());
+            }
+        }
+    }
+
+    let selected_node_id = request
+        .selected_node_id
+        .filter(|sel| known_set.contains(sel.as_str()));
+    let automation = reconcile_automation_for_known(&request.automation, &known_set);
+    let per_app_targets: BTreeMap<String, String> = request
+        .per_app_targets
+        .iter()
+        .map(|(app, target)| {
+            let rewritten = target
+                .strip_prefix("node:")
+                .filter(|id| !known_set.contains(*id))
+                .map_or_else(|| target.clone(), |_| "routing".to_owned());
+            (app.clone(), rewritten)
+        })
+        .collect();
+    let assignments: BTreeMap<String, String> = request
+        .assignments
+        .iter()
+        .filter(|(source_id, _)| request.removed_source_id.as_deref() != Some(source_id.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    Ok(json!({
+        "schemaVersion": CATALOG_MUTATION_SCHEMA_VERSION,
+        "knownNodeIds": known_node_ids,
+        "selectedNodeId": selected_node_id,
+        "automation": automation,
+        "perAppTargets": per_app_targets,
+        "assignments": assignments,
+    }))
+}

@@ -338,6 +338,27 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 ),
             }
         }
+        "catalogMutation" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid catalog mutation payload"}),
+                );
+            }
+            if !envelope.payload.get("op").is_some_and(Value::is_string) {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid catalog mutation op"}),
+                );
+            }
+            match crate::subscription::catalog_mutation(envelope.payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, reply),
+                Err(error) => (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": error.to_string()}),
+                ),
+            }
+        }
         "profileEndpoints" | "prepareConfig" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]

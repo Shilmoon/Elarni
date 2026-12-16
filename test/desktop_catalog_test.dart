@@ -1791,7 +1791,9 @@ void main() {
     final catalog = DesktopCatalog(
       DesktopCatalog.empty(),
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          (throw StateError(operation)),
     );
     CatalogMap source(String id) => {
       'id': id,
@@ -2679,7 +2681,9 @@ void main() {
         ],
       },
       (method, payload) async => throw StateError(method),
-      (operation, payload) => throw StateError(operation),
+      (operation, payload) =>
+          subscriptionDomain(operation, payload) ??
+          (throw StateError(operation)),
     );
     catalog.deleteNode('drop');
     expect(catalog.settings.perAppTargets, {'a.exe': 'routing', 'b.exe': 'node:keep', 'c.exe': 'direct'});

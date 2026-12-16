@@ -140,6 +140,12 @@ class CheckChangedSelection(unittest.TestCase):
         selected, _ = self.selection()
         self.assertEqual(selected, ['flutter', 'ios', 'swift'] if MAC else ['flutter'])
 
+    def test_catalog_mutations_fixture_selects_all_consuming_host_checks(self):
+        self.write('native/elarni-domain/tests/fixtures/catalog_mutations.json')
+        selected, notes = self.selection()
+        self.assertEqual(selected, sorted(['flutter', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'ios', 'rust', 'swift'])
+        self.assertEqual(notes, '')
+
     @unittest.skipIf(os.name == 'nt', 'POSIX process-group SIGTERM cleanup test')
     def test_sigterm_terminates_running_child_process_groups(self):
         # Child spawns a grandchild process in the same process group and records its PID.
@@ -348,6 +354,7 @@ class CIJobSelection(unittest.TestCase):
 
     def test_code_shared_by_the_platforms_runs_every_job(self):
         for path in ('lib/app.dart', 'test/app_test.dart', 'Vendor/Xray-core/proxy/tuic/client.go', 'native/elarni-domain/src/lib.rs',
+                     'native/elarni-domain/tests/fixtures/catalog_mutations.json',
                      'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
             self.assertEqual(self.jobs(path), self.ALL, path)
 

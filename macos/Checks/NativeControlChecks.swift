@@ -441,6 +441,7 @@ struct NativeControlChecks {
     await record("idlePerformanceAndCachingCheck") { try await idlePerformanceAndCachingCheck(defaults: defaults) }
     await record("storageResetCheck") { try await storageResetCheck(defaults: defaults) }
     await record("loginStartCheck") { try await loginStartCheck() }
+    await record("catalogMutationContractCheck") { try await catalogMutationContractCheck() }
 
     currentCheck = "icmpProbeChecks"
 
@@ -461,7 +462,101 @@ struct NativeControlChecks {
     print("PASS production ICMP probe supports Automatic IPv4/IPv6, address fallback and explicit family")
     guard keychainCalls == 0 else { throw Failure(message: "fixture unexpectedly needed credentials") }
     guard selectionFailures.isEmpty else { throw Failure(message: selectionFailures.joined(separator: "; ")) }
-    print("43 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+    print("44 native control checks passed; no VPN preferences or credentials used; ICMP uses loopback only")
+  }
+
+  /// Replays every golden case of `native/elarni-domain/tests/fixtures/catalog_mutations.json` through live Rust
+  /// `catalogMutation`, checks strict `schemaVersion == 1` validation, and verifies cancelled refreshes never
+  /// replace a newer catalog or discard the last usable server.
+  static func catalogMutationContractCheck() async throws {
+    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    while dir.path != "/" {
+      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_mutations.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      dir.deleteLastPathComponent()
+    }
+    guard let fixtureURL,
+          let fixture = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any],
+          let cases = fixture["cases"] as? [[String: Any]],
+          cases.count >= 40 else {
+      throw Failure(message: "could not load catalog_mutations.json golden fixture")
+    }
+    try SubscriptionStore.validateCatalogMutationSchemaVersion(fixture)
+    var seenOps = Set<String>()
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let expected = entry["response"] as? [String: Any],
+            let op = payload["op"] as? String else {
+        throw Failure(message: "malformed fixture case in catalog_mutations.json")
+      }
+      seenOps.insert(op)
+      let actual = try SubscriptionStore.catalogMutation(payload)
+      let actualBytes = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+      let expectedBytes = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+      guard actualBytes == expectedBytes else {
+        throw Failure(message: "catalogMutation golden mismatch for \(name): got \(String(decoding: actualBytes, as: UTF8.self)) expected \(String(decoding: expectedBytes, as: UTF8.self))")
+      }
+    }
+    guard seenOps == Set(["refreshPlan", "deleteNodes", "showNode", "reconcileCatalog"]) else {
+      throw Failure(message: "golden fixture missing ops: \(seenOps)")
+    }
+
+    // Strict schemaVersion == 1 rejection (missing, null, wrong ints, strings, booleans, floats).
+    let invalidVersions: [Any?] = [nil, NSNull(), 0, 2, "1", true, false, 1.0, 1.5]
+    for bad in invalidVersions {
+      var reply: [String: Any] = ["action": "discardCancelled", "apply": false]
+      if let bad { reply["schemaVersion"] = bad }
+      var rejected = false
+      do { try SubscriptionStore.validateCatalogMutationSchemaVersion(reply) }
+      catch SubscriptionError.invalidFeed { rejected = true }
+      guard rejected else {
+        throw Failure(message: "validateCatalogMutationSchemaVersion accepted invalid version: \(String(describing: bad))")
+      }
+    }
+
+    // Cancelled refresh protection: a cancelled in-flight refresh never overwrites a newer catalog
+    // or discards the last usable server, and leaves status ready.
+    let workDir = FileManager.default.temporaryDirectory.appendingPathComponent("elarni-catalog-mutation-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: workDir) }
+    let store = try makeFixtureStore(in: workDir)
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Last%20Usable")
+    _ = try await store.refresh(id: subID, explicitImport: true)
+    guard let usableID = store.selectedNodeID() else {
+      throw Failure(message: "explicit local import did not select last usable server")
+    }
+    // Reject deleting the selected / last node via Rust catalogMutation.
+    var refusedSelected = false
+    do { _ = try store.deleteNode(id: usableID) } catch SubscriptionError.invalidState { refusedSelected = true }
+    var refusedMissing = false
+    do { _ = try store.deleteNode(id: "missing-node") } catch SubscriptionError.notFound { refusedMissing = true }
+    guard refusedSelected && refusedMissing else {
+      throw Failure(message: "deleteNode did not preserve Apple error codes")
+    }
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      // Mutate catalog while refresh is in flight, then cancel the refresh before publication.
+      _ = try store.renameNode(id: usableID, name: "Newer Name")
+      store.cancelRefreshes()
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    var cancelled = false
+    do { _ = try await store.refresh(id: subID) } catch is CancellationError { cancelled = true }
+    guard cancelled else {
+      throw Failure(message: "cancelled refresh did not throw CancellationError")
+    }
+    let subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    let nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    guard store.selectedNodeID() == usableID,
+          subs.first?["status"] as? String == "ready",
+          nodes.count == 1,
+          nodes.first?["id"] as? String == usableID,
+          nodes.first?["name"] as? String == "Newer Name" else {
+      throw Failure(message: "cancelled refresh altered newer catalog or discarded last usable server: \(subs)")
+    }
+    print("PASS catalogMutation golden fixture (\(cases.count) cases), strict schemaVersion == 1, and cancelled refresh protection")
   }
 
   // Start hidden in the menu bar. No login item is registered and no app defaults are written: the

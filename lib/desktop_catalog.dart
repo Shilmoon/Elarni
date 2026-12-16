@@ -1090,16 +1090,95 @@ final class DesktopCatalog {
     return nodes;
   }
 
+  CatalogMap _catalogMutation(CatalogMap payload) {
+    final CatalogMap reply;
+    try {
+      reply = domain('catalogMutation', payload);
+    } on PlatformException catch (error) {
+      if (error.code == 'invalid_routing') throw desktopError('invalid_profile');
+      rethrow;
+    }
+    if (reply['schemaVersion'] is! int || reply['schemaVersion'] != 1) {
+      throw desktopError('invalid_profile');
+    }
+    return reply;
+  }
+
+  /// Evaluates a non-feed refresh outcome (`cancelled`, `staleRevision`,
+  /// `approvalRequired`, `allRefused`, `emptyFeed`) through Rust `catalogMutation`.
+  CatalogMap planRefreshOutcome(
+    String outcome, {
+    int expectedRevision = 0,
+    int currentRevision = 0,
+  }) => _catalogMutation({
+    'op': 'refreshPlan',
+    'outcome': outcome,
+    'expectedRevision': expectedRevision,
+    'currentRevision': currentRevision,
+  });
+
+  CatalogMap _automationInput() {
+    final auto = catalogMap(data['automation'] ?? const {});
+    return {
+      'enabled': auto['enabled'] == true,
+      'nodeIds': [
+        for (final id in auto['nodeIDs'] as List? ?? const [])
+          if (id is String) id,
+      ],
+      'russianEntryNodeIds': [
+        for (final id in auto['russianEntryNodeIDs'] as List? ?? const [])
+          if (id is String) id,
+      ],
+    };
+  }
+
+  Map<String, String> _perAppTargetsInput() {
+    final settingsMap = catalogMap(data['settings'] ?? const {});
+    final raw = settingsMap['perAppTargets'];
+    if (raw is! Map) return const {};
+    return {
+      for (final MapEntry(:key, :value) in raw.entries)
+        if (key is String && value is String) key: value,
+    };
+  }
+
+  void _applyReconciledAutomation(CatalogMap reconciled) {
+    if (data['automation'] case {'nodeIDs': final List _}) {
+      final current = catalogMap(data['automation']);
+      data['automation'] = {
+        ...current,
+        'nodeIDs': List<String>.from(reconciled['nodeIds']! as List),
+        if (current['russianEntryNodeIDs'] is List)
+          'russianEntryNodeIDs': List<String>.from(
+            reconciled['russianEntryNodeIds']! as List,
+          ),
+        if (reconciled['enabled'] == false) 'enabled': false,
+      };
+    }
+  }
+
+  static Map<String, String> _stringMap(Object? raw) {
+    if (raw is! Map) return const {};
+    return {
+      for (final MapEntry(:key, :value) in raw.entries)
+        if (key is String && value is String) key: value,
+    };
+  }
+
   /// The servers of [imported] as the stored [previous] ones continue them.
   /// The shared domain code pairs them and picks the selection
-  /// (subscriptionMerge); this keeps each pair's user state. [refused] are the
-  /// positions of imported servers the compiler refuses: they take no ID and
-  /// count as skipped. Throws unsupported_profile when every server was.
+  /// (`subscriptionMerge`) and plans user-field/metadata/selection preservation
+  /// (`catalogMutation` `refreshPlan`). [refused] are the positions of imported
+  /// servers the compiler refuses: they take no ID and count as skipped.
+  /// Throws `unsupported_profile` when every server was refused or the feed is
+  /// empty without notices, and `cancelled` on a cancelled or stale revision.
   ({
     List<CatalogMap> nodes,
     List<CatalogMap> hidden,
     CatalogMap selection,
     CatalogMap skipped,
+    bool hideURL,
+    CatalogMap formatLinks,
   })
   mergeNodes(
     CatalogMap imported,
@@ -1107,7 +1186,34 @@ final class DesktopCatalog {
     Set<Object?> hidden = const {},
     Set<int> refused = const {},
     bool explicitImport = false,
+    List<String> notices = const [],
+    bool providerHideURL = false,
+    bool previousHideURL = false,
+    CatalogMap previousFormatLinks = const {},
+    CatalogMap feedFormatLinks = const {},
+    String? migratedURL,
+    int expectedRevision = 0,
+    int currentRevision = 0,
+    String outcome = 'feed',
   }) {
+    if (outcome != 'feed') {
+      final plan = planRefreshOutcome(
+        outcome,
+        expectedRevision: expectedRevision,
+        currentRevision: currentRevision,
+      );
+      if (plan['action'] == 'discardCancelled' ||
+          plan['action'] == 'discardStale') {
+        throw desktopError('cancelled');
+      }
+      if (plan['action'] == 'rejectAllRefused' ||
+          plan['action'] == 'rejectEmpty') {
+        throw desktopError(
+          plan['error'] as String? ?? 'unsupported_profile',
+        );
+      }
+      throw desktopError('invalid_profile');
+    }
     final parsed = [
       for (final item in catalogList(imported['profiles']))
         item['format'] == 'telegram' && item['url'] is String
@@ -1134,6 +1240,7 @@ final class DesktopCatalog {
           if (node['format'] == 'xrayProfile' && !own.contains(node['id']))
             node['id'],
     };
+    final eligibleElsewhere = listed.where(elsewhere.contains).toList();
     final reply = domain('subscriptionMerge', {
       'previous': [
         for (final node in previous)
@@ -1146,12 +1253,7 @@ final class DesktopCatalog {
             if (node['feedIndex'] is int) 'feedIndex': node['feedIndex'],
             if (node['lastSuccessAt'] is num)
               'lastSuccessAt': node['lastSuccessAt'],
-            'groupOverrides': {
-              for (final MapEntry(:key, :value) in catalogMap(
-                node['groupOverrides'] ?? const {},
-              ).entries)
-                if (value is String) key: value,
-            },
+            'groupOverrides': _stringMap(node['groupOverrides']),
           },
       ],
       'imported': [
@@ -1175,7 +1277,7 @@ final class DesktopCatalog {
       'automation': {
         'enabled': automation['enabled'] == true,
         'nodeIDs': listed,
-        'eligibleElsewhere': listed.where(elsewhere.contains).toList(),
+        'eligibleElsewhere': eligibleElsewhere,
       },
       'explicitImport': explicitImport,
       'now': now,
@@ -1184,49 +1286,146 @@ final class DesktopCatalog {
       for (final (index, item) in parsed.indexed)
         if (!refused.contains(index)) item,
     ];
+    final mergedList = catalogList(reply['nodes']);
+    final newNodeIds = [
+      for (final merged in mergedList)
+        if (merged['previousId'] == null) desktopID(),
+    ];
+    final skippedReply = catalogMap(reply['skipped']);
+    final plan = _catalogMutation({
+      'op': 'refreshPlan',
+      'outcome': outcome,
+      'expectedRevision': expectedRevision,
+      'currentRevision': currentRevision,
+      'feed': {
+        'importedCount': parsed.length,
+        'notices': notices,
+        'previousNodes': [
+          for (final node in previous)
+            {
+              'id': node['id'],
+              'format': node['format'],
+              'hidden': hidden.contains(node['id']),
+              'favorite': node['favorite'] == true,
+              'groupOverrides': node['groupOverrides'] is Map
+                  ? _stringMap(node['groupOverrides'])
+                  : null,
+              'ipPreference': node['ipPreference'] as String?,
+              'manualName': node['manualName'] as String?,
+              'providerName': node['name'] is String ? node['name'] : null,
+              'lastSuccessAt': node['lastSuccessAt'] is num
+                  ? (node['lastSuccessAt']! as num).toDouble()
+                  : null,
+              'lastSuccessRevision': node['lastSuccessRevision'] as String?,
+              'lastSuccessSession': node['lastSuccessSession'] as String?,
+            },
+        ],
+        'mergedNodes': [
+          for (final merged in mergedList)
+            () {
+              final position = merged['position']! as int;
+              final item = accepted[position];
+              return {
+                'position': position,
+                'previousId': merged['previousId'],
+                'hidden': merged['hidden'] == true,
+                'unchanged': merged['unchanged'] == true,
+                'format': item['format'],
+                'name': item['name'] is String ? item['name'] : '',
+              };
+            }(),
+        ],
+        'newNodeIds': newNodeIds,
+        'mergeSelection': catalogMap(reply['selection']),
+        'selectionAtMerge': selected,
+        'currentSelected': selected,
+        'explicitImport': explicitImport,
+        'recovery': {
+          'enabled': automation['enabled'] == true,
+          'nodeIds': listed,
+          'eligibleElsewhere': eligibleElsewhere,
+        },
+        'skipped': {
+          'count': skippedReply['count'] is int ? skippedReply['count'] : 0,
+          'kinds': [
+            for (final kind in skippedReply['kinds'] as List? ?? const [])
+              if (kind is String) kind,
+          ],
+        },
+        'providerHideURL': providerHideURL,
+        'previousHideURL': previousHideURL,
+        'previousFormatLinks': _stringMap(previousFormatLinks),
+        'feedFormatLinks': _stringMap(feedFormatLinks),
+        'migratedUrl': migratedURL,
+      },
+    });
+    final action = plan['action'] as String?;
+    if (action == 'discardCancelled' || action == 'discardStale') {
+      throw desktopError('cancelled');
+    }
+    if (action == 'rejectAllRefused' || action == 'rejectEmpty') {
+      throw desktopError(plan['error'] as String? ?? 'unsupported_profile');
+    }
+    if (action != 'apply' || plan['apply'] != true) {
+      throw desktopError('invalid_profile');
+    }
+    final mergedByPosition = {
+      for (final merged in mergedList) merged['position']! as int: merged,
+    };
     final byID = {for (final node in previous) node['id']: node};
     final nodes = <CatalogMap>[], hiddenNodes = <CatalogMap>[];
-    final positions = <int, Object?>{};
-    for (final merged in catalogList(reply['nodes'])) {
-      final position = merged['position']! as int;
+    for (final nodePlan in catalogList(plan['nodePlans'])) {
+      final position = nodePlan['position']! as int;
       final item = accepted[position];
-      final old = byID[merged['previousId']];
+      final merged = mergedByPosition[position]!;
+      final prevId = nodePlan['previousId'];
+      final old = prevId == null ? null : byID[prevId];
       final node = <String, Object?>{
         ...item,
-        'id': old?['id'] ?? desktopID(),
+        'id': nodePlan['id']! as String,
+        'name': nodePlan['providerName']! as String,
         // Its place in this feed, the order the next refresh pairs in.
-        'feedIndex': position,
+        'feedIndex': nodePlan['feedIndex']! as int,
         'config': catalogMap(merged['config'] ?? item['config']),
-        'favorite': old?['favorite'] == true,
-        'configurationRevision': old != null && merged['unchanged'] == true
+        'favorite': nodePlan['favorite'] == true,
+        'configurationRevision': nodePlan['keepRevision'] == true && old != null
             ? old['configurationRevision'] ?? old['id']
             : desktopID(),
-        if (old?['lastSuccessAt'] != null)
-          'lastSuccessAt': old!['lastSuccessAt'],
-        if (old?['lastSuccessRevision'] != null)
-          'lastSuccessRevision': old!['lastSuccessRevision'],
-        if (old?['groupOverrides'] != null)
-          'groupOverrides': old!['groupOverrides'],
-        if (old != null) 'ipPreference': old['ipPreference'],
-        if (old?['manualName'] != null) 'manualName': old!['manualName'],
+        if (nodePlan['lastSuccessAt'] != null)
+          'lastSuccessAt': nodePlan['lastSuccessAt'],
+        if (nodePlan['lastSuccessRevision'] != null)
+          'lastSuccessRevision': nodePlan['lastSuccessRevision'],
+        if (nodePlan['groupOverrides'] != null)
+          'groupOverrides': catalogMap(nodePlan['groupOverrides']),
+        if (old != null) 'ipPreference': nodePlan['ipPreference'],
+        if (nodePlan['manualName'] != null)
+          'manualName': nodePlan['manualName'],
       };
-      positions[position] = node['id'];
-      (merged['hidden'] == true ? hiddenNodes : nodes).add(node);
+      (nodePlan['hidden'] == true ? hiddenNodes : nodes).add(node);
     }
-    final selection = catalogMap(reply['selection']);
-    final first = catalogList(selection['candidates']).firstOrNull;
+    final skippedServers = plan['skippedServers'] as int?;
+    final skippedKinds = plan['skippedKinds'] as String?;
     return (
       nodes: nodes,
       hidden: hiddenNodes,
       selection: {
-        'action': selection['action'],
-        'id': switch (first) {
-          {'id': final String id} => id,
-          {'position': final int position} => positions[position],
-          _ => null,
-        },
+        'action': plan['selectedAction'],
+        'id': plan['selectedNodeId'],
+        'candidates': List<String>.from(
+          plan['replacementCandidates'] as List? ?? const [],
+        ),
+        'ended': plan['endedSelection'] == true,
       },
-      skipped: catalogMap(reply['skipped']),
+      skipped: {
+        'count': skippedServers ?? 0,
+        'kinds': skippedKinds == null || skippedKinds.isEmpty
+            ? const <String>[]
+            : skippedKinds.split(', '),
+        if (skippedServers != null) 'skippedServers': skippedServers,
+        if (skippedKinds != null) 'skippedKinds': skippedKinds,
+      },
+      hideURL: plan['hideURL'] == true,
+      formatLinks: catalogMap(plan['formatLinks'] ?? const {}),
     );
   }
 
@@ -1236,70 +1435,124 @@ final class DesktopCatalog {
   void routePerAppTargetsInstead(Iterable<String> nodeIds) {
     final ids = nodeIds.toSet();
     if (ids.isEmpty) return;
-    final settings = catalogMap(data['settings'] ?? {});
-    if (settings['perAppTargets'] case final Map targets) {
-      var changed = false;
-      final updated = <String, Object?>{};
-      for (final MapEntry(:key, :value) in targets.entries) {
-        if (value is String &&
-            value.startsWith('node:') &&
-            ids.contains(value.substring(5))) {
-          updated[key as String] = 'routing';
-          changed = true;
-        } else {
-          updated[key as String] = value;
-        }
-      }
-      if (changed) {
-        settings['perAppTargets'] = updated;
-        data['settings'] = settings;
-      }
+    final settingsMap = catalogMap(data['settings'] ?? const {});
+    if (settingsMap['perAppTargets'] is! Map) return;
+    final currentTargets = _perAppTargetsInput();
+    if (currentTargets.isEmpty) return;
+    final surviving = <String>{
+      for (final target in currentTargets.values)
+        if (target.startsWith('node:') && !ids.contains(target.substring(5)))
+          target.substring(5),
+    };
+    final plan = _catalogMutation({
+      'op': 'reconcileCatalog',
+      'selectedNodeId': selected,
+      'subscriptions': [
+        {'id': '_surviving', 'nodeIds': surviving.toList()},
+      ],
+      'removedSourceId': null,
+      'assignments': const <String, String>{},
+      'perAppTargets': currentTargets,
+      'automation': _automationInput(),
+    });
+    final updated = catalogMap(plan['perAppTargets']);
+    if (jsonEncode(updated) != jsonEncode(settingsMap['perAppTargets'])) {
+      settingsMap['perAppTargets'] = updated;
+      data['settings'] = settingsMap;
     }
   }
 
   /// The selected server and a subscription's last one stay. A provider's
   /// server is hidden instead, so that its next refresh keeps it out.
-  void deleteNode(String id) {
-    if (id == selected) throw desktopError('invalid_profile');
-    for (final source in sources) {
-      final nodes = catalogList(source['nodes']);
-      if (!nodes.any((node) => node['id'] == id)) continue;
-      if (nodes.length == 1) throw desktopError('invalid_profile');
+  void deleteNode(String id) => deleteNodes([id]);
+
+  /// All-or-none delete/hide of [ids] planned by Rust `catalogMutation`.
+  void deleteNodes(List<String> ids) {
+    final plan = _catalogMutation({
+      'op': 'deleteNodes',
+      'selectedNodeId': selected,
+      'subscriptions': [
+        for (final source in sources)
+          {
+            'id': source['id'],
+            'isLocal': source['url'] == null,
+            'nodeIds': [
+              for (final node in catalogList(source['nodes'])) node['id'],
+            ],
+            'hiddenNodeIds': [
+              for (final node in catalogList(source['hiddenNodes'] ?? []))
+                node['id'],
+            ],
+          },
+      ],
+      'targetIds': ids,
+      'perAppTargets': _perAppTargetsInput(),
+      'automation': _automationInput(),
+    });
+    if (plan['ok'] != true) throw desktopError('invalid_profile');
+    for (final change in catalogList(plan['subscriptions'])) {
+      final subId = change['id']! as String;
+      final source = this.source(subId);
+      final currentNodes = catalogList(source['nodes']);
+      final byId = {for (final node in currentNodes) node['id']: node};
+      final hideIds = List<String>.from(change['hideIds']! as List);
+      final remainingIds = List<String>.from(change['nodeIds']! as List);
       putSource({
         ...source,
-        'nodes': [
-          for (final node in nodes)
-            if (node['id'] != id) node,
-        ],
+        'nodes': [for (final nid in remainingIds) byId[nid]!],
         if (source['url'] != null)
           'hiddenNodes': [
             ...catalogList(source['hiddenNodes'] ?? []),
-            nodes.firstWhere((node) => node['id'] == id),
+            for (final hid in hideIds) byId[hid]!,
           ],
       });
-      routePerAppTargetsInstead([id]);
-      reconcileSelection();
-      return;
     }
-    throw desktopError('invalid_profile');
+    final settingsMap = catalogMap(data['settings'] ?? const {});
+    if (settingsMap['perAppTargets'] is Map) {
+      final remapped = catalogMap(plan['remappedPerAppTargets']);
+      if (jsonEncode(remapped) != jsonEncode(settingsMap['perAppTargets'])) {
+        settingsMap['perAppTargets'] = remapped;
+        data['settings'] = settingsMap;
+      }
+    }
+    data['selectedNodeId'] = plan['selectedNodeId'];
+    _applyReconciledAutomation(catalogMap(plan['automation']));
   }
 
   void showNode(String id) {
-    for (final source in sources) {
-      final hidden = catalogList(source['hiddenNodes'] ?? []);
-      final node = hidden.where((node) => node['id'] == id).firstOrNull;
-      if (node == null) continue;
-      putSource({
-        ...source,
-        'nodes': [...catalogList(source['nodes']), node],
-        'hiddenNodes': [
-          for (final other in hidden)
-            if (other['id'] != id) other,
-        ],
-      });
-      return;
-    }
-    throw desktopError('invalid_profile');
+    final plan = _catalogMutation({
+      'op': 'showNode',
+      'subscriptions': [
+        for (final source in sources)
+          {
+            'id': source['id'],
+            'nodeIds': [
+              for (final node in catalogList(source['nodes'])) node['id'],
+            ],
+            'hiddenNodeIds': [
+              for (final node in catalogList(source['hiddenNodes'] ?? []))
+                node['id'],
+            ],
+          },
+      ],
+      'nodeId': id,
+    });
+    if (plan['ok'] != true) throw desktopError('invalid_profile');
+    final source = this.source(plan['subscriptionId']! as String);
+    final shown = catalogList(source['nodes']);
+    final hidden = catalogList(source['hiddenNodes'] ?? []);
+    final byId = {
+      for (final node in [...shown, ...hidden]) node['id']: node,
+    };
+    putSource({
+      ...source,
+      'nodes': [
+        for (final nid in plan['nodeIds']! as List) byId[nid]!,
+      ],
+      'hiddenNodes': [
+        for (final hid in plan['hiddenNodeIds']! as List) byId[hid]!,
+      ],
+    });
   }
 
   void updateNode(String id, CatalogMap fields) {
@@ -1354,27 +1607,44 @@ final class DesktopCatalog {
             catalogList(source['nodes']).any((node) => node['id'] == previous),
       );
 
-  void reconcileSelection() {
-    final known = {
-      for (final source in sources)
-        for (final node in catalogList(source['nodes'])) node['id'],
-    };
-    if (!known.contains(selected)) data['selectedNodeId'] = null;
-    // Automation checks every listed server; keep it working with the rest,
-    // and off rather than invalid once none is left.
-    if (data['automation'] case {'nodeIDs': final List ids}) {
-      final kept = [
-        for (final id in ids)
-          if (known.contains(id)) id,
-      ];
-      final russian = catalogMap(data['automation'])['russianEntryNodeIDs'];
-      data['automation'] = {
-        ...catalogMap(data['automation']),
-        'nodeIDs': kept,
-        if (russian is List)
-          'russianEntryNodeIDs': russian.where(kept.contains).toList(),
-        if (kept.isEmpty) 'enabled': false,
-      };
+  void reconcileSelection({
+    String? removedSourceId,
+    bool rewritePerAppTargets = false,
+  }) {
+    final currentAssignments = _stringMap(assignments);
+    final plan = _catalogMutation({
+      'op': 'reconcileCatalog',
+      'selectedNodeId': selected,
+      'subscriptions': [
+        for (final source in sources)
+          {
+            'id': source['id'],
+            'nodeIds': [
+              for (final node in catalogList(source['nodes'])) node['id'],
+            ],
+          },
+      ],
+      'removedSourceId': removedSourceId,
+      'assignments': currentAssignments,
+      'perAppTargets': rewritePerAppTargets
+          ? _perAppTargetsInput()
+          : const <String, String>{},
+      'automation': _automationInput(),
+    });
+    data['selectedNodeId'] = plan['selectedNodeId'];
+    _applyReconciledAutomation(catalogMap(plan['automation']));
+    if (removedSourceId != null) {
+      data['assignments'] = catalogMap(plan['assignments']);
+    }
+    if (rewritePerAppTargets) {
+      final settingsMap = catalogMap(data['settings'] ?? const {});
+      if (settingsMap['perAppTargets'] is Map) {
+        final updated = catalogMap(plan['perAppTargets']);
+        if (jsonEncode(updated) != jsonEncode(settingsMap['perAppTargets'])) {
+          settingsMap['perAppTargets'] = updated;
+          data['settings'] = settingsMap;
+        }
+      }
     }
   }
 
@@ -1602,6 +1872,10 @@ final class DesktopCatalog {
       'followAccountPage': true,
     });
     if (feed['warning'] case final Map warning) {
+      final plan = planRefreshOutcome('approvalRequired');
+      if (plan['action'] != 'awaitApproval') {
+        throw desktopError('cancelled');
+      }
       // A captive portal or a redirect may be gone in two hours; the scheduled
       // retry applies nothing over a chain the user did not approve.
       putSource({
@@ -1692,6 +1966,9 @@ final class DesktopCatalog {
     CatalogMap fetched, {
     Set<int> refused = const {},
     bool explicitImport = false,
+    int expectedRevision = 0,
+    int currentRevision = 0,
+    String outcome = 'feed',
   }) {
     final current = source(id);
     final feed = catalogMap(fetched['feed']);
@@ -1702,14 +1979,10 @@ final class DesktopCatalog {
     final migratedURL = imported['newSourceURL'] as String?;
     // The core takes a public feed's message lines ("📊 10GB left", "Device
     // limit reached") out of its servers and returns the ones to show.
-    final profiles = catalogList(imported['profiles']);
     final notices = [
       for (final notice in imported['notices'] as List? ?? const [])
         if (notice is String) notice,
     ];
-    // A feed of messages alone leaves the subscription without servers.
-    if (profiles.isEmpty && notices.isEmpty)
-      throw desktopError('unsupported_profile');
     // Hidden servers match like the rest, and stay hidden while the provider lists them.
     final merged = mergeNodes(
       imported,
@@ -1723,6 +1996,16 @@ final class DesktopCatalog {
       },
       refused: refused,
       explicitImport: explicitImport,
+      notices: notices,
+      providerHideURL: provider['hideURL'] == true,
+      previousHideURL:
+          catalogMap(current['metadata'] ?? const {})['hideURL'] == true,
+      previousFormatLinks: links,
+      feedFormatLinks: catalogMap(feed['formatLinks'] ?? const {}),
+      migratedURL: migratedURL,
+      expectedRevision: expectedRevision,
+      currentRevision: currentRevision,
+      outcome: outcome,
     );
     final usage = catalogMap(provider['usage'] ?? const {});
     final providerNotices = {...?(provider['notices'] as List?)};
@@ -1738,33 +2021,24 @@ final class DesktopCatalog {
         key: provider[key],
       // Nothing clears a known restriction (D-9b): a refresh in a format
       // whose answer omits it, or one after the account page said so.
-      'hideURL':
-          provider['hideURL'] == true ||
-          catalogMap(current['metadata'] ?? const {})['hideURL'] == true,
+      'hideURL': merged.hideURL,
       if (providerNotices.contains('unsupported_directives'))
         'directiveNotice': _directiveNotice,
       if (providerNotices.contains('system_resolver_dns'))
         'dnsNotice':
             "The provider's DNS asks this device's resolver, outside the tunnel. "
             'Elarni uses its own DNS for these servers.',
-      if (skipped['count'] case final int count when count > 0) ...{
+      if (skipped['skippedServers'] case final int count) ...{
         'skippedServers': count,
-        'skippedKinds': (skipped['kinds'] as List? ?? const []).join(', '),
+        'skippedKinds': skipped['skippedKinds'] as String? ?? '',
       },
     };
     final providerLinks = catalogMap(provider['links'] ?? const {});
-    final formatLinks = catalogMap(feed['formatLinks'] ?? const {});
     final newLinks = <String, Object?>{
       'source': feed['url'],
       for (final key in ['support', 'account', 'banner'])
         if (providerLinks[key] is String) key: providerLinks[key],
-      // The formats an account page named stay until one names others (N-1);
-      // a moved subscription names its own again.
-      if (migratedURL == null)
-        for (final format in ['raw', 'json', 'clash'])
-          if ((formatLinks.isEmpty ? links : formatLinks)[format]
-              case final String link)
-            format: link,
+      ...merged.formatLinks,
     };
     final providerName =
         provider['title'] as String? ??
@@ -1811,8 +2085,7 @@ final class DesktopCatalog {
     if (merged.selection['action'] != 'keep')
       data['selectedNodeId'] = merged.selection['id'];
     reconcileSelection();
-    return merged.selection['action'] == 'replace' &&
-        merged.selection['id'] == null;
+    return merged.selection['ended'] == true;
   }
 
   static const _directiveNotice = 'Unsupported provider directives';

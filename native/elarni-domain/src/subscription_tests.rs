@@ -441,3 +441,1014 @@ fn times_read_back_exactly() {
         &missed[..missed.len().min(3)]
     );
 }
+
+const CATALOG_MUTATIONS_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/catalog_mutations.json"
+);
+
+const CATALOG_MUTATIONS_ABOUT: &str = "Golden cases for catalogMutation (refreshPlan, deleteNodes, \
+    showNode, reconcileCatalog). Regenerate with ELARNI_UPDATE_FIXTURES=1 cargo test -p \
+    elarni-domain --locked catalog_mutation_fixture.";
+
+fn base_feed() -> Value {
+    json!({
+        "importedCount": 1,
+        "notices": [],
+        "previousNodes": [
+            {
+                "id": "n1",
+                "format": "xrayProfile",
+                "hidden": false,
+                "favorite": false,
+                "groupOverrides": null,
+                "ipPreference": null,
+                "manualName": null,
+                "providerName": "US 1",
+                "lastSuccessAt": null,
+                "lastSuccessRevision": null,
+                "lastSuccessSession": null
+            }
+        ],
+        "mergedNodes": [
+            {
+                "position": 0,
+                "previousId": "n1",
+                "hidden": false,
+                "unchanged": true,
+                "format": "xrayProfile",
+                "name": "US 1"
+            }
+        ],
+        "newNodeIds": [],
+        "mergeSelection": { "action": "keep", "candidates": [] },
+        "selectionAtMerge": "n1",
+        "currentSelected": "n1",
+        "explicitImport": false,
+        "recovery": { "enabled": false, "nodeIds": [], "eligibleElsewhere": [] },
+        "skipped": { "count": 0, "kinds": [] },
+        "providerHideURL": false,
+        "previousHideURL": false,
+        "previousFormatLinks": {},
+        "feedFormatLinks": {},
+        "migratedUrl": null
+    })
+}
+
+fn feed_request(feed: Value) -> Value {
+    json!({
+        "op": "refreshPlan",
+        "outcome": "feed",
+        "expectedRevision": 1,
+        "currentRevision": 1,
+        "feed": feed
+    })
+}
+
+fn format_catalog_mutations_fixture(cases: &[Value]) -> String {
+    let mut out = String::from("{\n");
+    out.push_str(" \"schemaVersion\": 1,\n");
+    out.push_str(&format!(
+        " \"about\": {},\n",
+        serde_json::to_string(CATALOG_MUTATIONS_ABOUT).unwrap()
+    ));
+    out.push_str(" \"cases\": [\n");
+    for (idx, case) in cases.iter().enumerate() {
+        out.push_str("  ");
+        out.push_str(&serde_json::to_string(case).unwrap());
+        if idx + 1 < cases.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(" ]\n}\n");
+    out
+}
+
+fn catalog_mutation_cases() -> Vec<(&'static str, Value)> {
+    let mut cases: Vec<(&'static str, Value)> = Vec::new();
+
+    // --- 1. User-field preservation & keepRevision ---
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0] = json!({
+            "id": "n1",
+            "format": "xrayProfile",
+            "hidden": false,
+            "favorite": true,
+            "groupOverrides": {"auto": "b", "region": "eu"},
+            "ipPreference": "ipv4",
+            "manualName": "My Favorite",
+            "providerName": "US 1",
+            "lastSuccessAt": 1767220000.5,
+            "lastSuccessRevision": "rev-1",
+            "lastSuccessSession": "sess-1"
+        });
+        feed["mergedNodes"][0]["name"] = json!("US 1 (10GB)");
+        cases.push((
+            "refresh: preserves all user fields and keeps revision when unchanged and same format",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["favorite"] = json!(true);
+        feed["previousNodes"][0]["ipPreference"] = json!("ipv6");
+        feed["previousNodes"][0]["lastSuccessAt"] = json!(1767220000.0);
+        feed["previousNodes"][0]["lastSuccessRevision"] = json!("rev-1");
+        feed["mergedNodes"][0]["unchanged"] = json!(false);
+        cases.push((
+            "refresh: config change resets keepRevision while preserving user fields",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["format"] = json!("xrayOutbound");
+        feed["mergedNodes"][0]["unchanged"] = json!(true);
+        feed["mergedNodes"][0]["format"] = json!("xrayProfile");
+        cases.push((
+            "refresh: legacy xrayOutbound format upgrade resets keepRevision despite unchanged",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["format"] = json!("");
+        feed["mergedNodes"][0]["unchanged"] = json!(true);
+        feed["mergedNodes"][0]["format"] = json!("xrayProfile");
+        cases.push((
+            "refresh: empty legacy format upgrade resets keepRevision",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 1"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE New"}
+        ]);
+        feed["newNodeIds"] = json!(["new-1"]);
+        cases.push((
+            "refresh: unmatched node receives host-supplied newNodeId with default user fields",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["mergedNodes"] = json!([
+            {"position": 2, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "Third"},
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "First"},
+            {"position": 1, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "Second"}
+        ]);
+        feed["newNodeIds"] = json!(["fresh-0", "fresh-2"]);
+        cases.push((
+            "refresh: out-of-order mergedNodes normalize into feed order before assigning newNodeIds",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["manualName"] = json!("Custom Name");
+        feed["previousNodes"][0]["providerName"] = json!("Old Provider");
+        feed["mergedNodes"][0]["name"] = json!("New Provider");
+        cases.push((
+            "refresh: renamed node preserves manualName and updates providerName",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"][0]["hidden"] = json!(true);
+        feed["previousNodes"][0]["favorite"] = json!(true);
+        feed["mergedNodes"][0]["hidden"] = json!(true);
+        cases.push((
+            "refresh: hidden matched node stays hidden and preserves user fields",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 2. Sticky hideURL, formatLinks, skipped ---
+    {
+        let mut feed = base_feed();
+        feed["previousHideURL"] = json!(true);
+        feed["providerHideURL"] = json!(false);
+        cases.push((
+            "refresh: sticky hideURL stays true when provider sends false (D-9b)",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousHideURL"] = json!(false);
+        feed["providerHideURL"] = json!(true);
+        cases.push((
+            "refresh: hideURL becomes true when provider sets true",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousHideURL"] = json!(false);
+        feed["providerHideURL"] = json!(false);
+        cases.push((
+            "refresh: hideURL stays false when both previous and provider are false",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousFormatLinks"] = json!({
+            "raw": "https://provider.example/raw",
+            "json": "https://provider.example/json",
+            "other": "https://provider.example/ignored"
+        });
+        feed["feedFormatLinks"] = json!({});
+        cases.push((
+            "refresh: formatLinks preserves previous raw/json/clash when feed formatLinks empty (N-1)",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousFormatLinks"] = json!({
+            "raw": "https://provider.example/old-raw",
+            "json": "https://provider.example/old-json"
+        });
+        feed["feedFormatLinks"] = json!({
+            "clash": "https://provider.example/new-clash"
+        });
+        cases.push((
+            "refresh: formatLinks replaces previous when feed provides non-empty formatLinks (N-1)",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousFormatLinks"] = json!({
+            "raw": "https://provider.example/raw",
+            "clash": "https://provider.example/clash"
+        });
+        feed["feedFormatLinks"] = json!({"json": "https://provider.example/json"});
+        feed["migratedUrl"] = json!("https://moved.example/sub");
+        cases.push((
+            "refresh: formatLinks resets to empty when migratedUrl is non-empty",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["skipped"] = json!({
+            "count": 12,
+            "kinds": ["ssh", "", "naive", "ssh", "mieru", "juicity", "anytls", "snell"]
+        });
+        cases.push((
+            "refresh: skipped deduplicates, drops empty kinds, and caps at 5",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["skipped"] = json!({
+            "count": 0,
+            "kinds": ["ssh", "naive"]
+        });
+        cases.push((
+            "refresh: skipped count 0 clears skippedServers and skippedKinds",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 3. Selection resolution & D-5 handover ---
+    {
+        let feed = base_feed();
+        cases.push((
+            "refresh: selection keep leaves current selected node unchanged",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "NL"}
+        ]);
+        feed["newNodeIds"] = json!(["new-de", "new-nl"]);
+        feed["mergeSelection"] = json!({
+            "action": "replace",
+            "candidates": [{"id": "elsewhere-1"}, {"position": 0}, {"id": "elsewhere-1"}, {"position": 1}]
+        });
+        cases.push((
+            "refresh: selection replace maps elsewhere ids and feed positions to concrete deduplicated IDs",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1"]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: selection replace with empty candidates clears selectedNodeId and sets endedSelection",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"] = json!([]);
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1", "de-1"]);
+        feed["selectionAtMerge"] = Value::Null;
+        feed["currentSelected"] = Value::Null;
+        feed["explicitImport"] = json!(true);
+        feed["mergeSelection"] = json!({"action": "select", "candidates": [{"position": 1}]});
+        cases.push((
+            "refresh: explicit import selects first tunnel server mapped from position",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n3", "format": "xrayProfile", "hidden": false, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 1"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"},
+            {"position": 2, "previousId": "n3", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 3"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-new"]);
+        feed["mergeSelection"] = json!({"action": "keep", "candidates": []});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        feed["recovery"] = json!({
+            "enabled": true,
+            "nodeIds": ["n2", "other-1", "n3", "tg-new", "other-ineligible", "n3"],
+            "eligibleElsewhere": ["other-1"]
+        });
+        cases.push((
+            "refresh: selection changed between merge and publish recomputes D-5 handover with recovery enabled",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "h1", "format": "xrayProfile", "hidden": true, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "h1", "hidden": true, "unchanged": true, "format": "xrayProfile", "name": "Hidden"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"},
+            {"position": 2, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 1"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1"]);
+        feed["mergeSelection"] = json!({"action": "keep", "candidates": []});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        feed["recovery"] = json!({
+            "enabled": false,
+            "nodeIds": ["other-1"],
+            "eligibleElsewhere": ["other-1"]
+        });
+        cases.push((
+            "refresh: selection changed with recovery disabled hands over to shown non-telegram nodes only",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "DE"}
+        ]);
+        feed["newNodeIds"] = json!(["de-1"]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 0}]});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("other-sub-node");
+        cases.push((
+            "refresh: selection switched to another subscription between merge and publish keeps new selection",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n2", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "US 2"}
+        ]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 0}]});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        cases.push((
+            "refresh: selection switched to surviving node between merge and publish keeps new selection",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["previousNodes"] = json!([
+            {"id": "n1", "format": "xrayProfile", "hidden": false, "favorite": false},
+            {"id": "n2", "format": "xrayProfile", "hidden": false, "favorite": false}
+        ]);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": null, "hidden": false, "unchanged": false, "format": "telegram", "name": "TG"}
+        ]);
+        feed["newNodeIds"] = json!(["tg-1"]);
+        feed["mergeSelection"] = json!({"action": "keep", "candidates": []});
+        feed["selectionAtMerge"] = json!("n1");
+        feed["currentSelected"] = json!("n2");
+        cases.push((
+            "refresh: selection changed to removed node with no usable replacements ends selection",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 4. Explicit refresh outcomes & revision/cancellation guards ---
+    cases.push((
+        "refresh: outcome cancelled discards without applying",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "cancelled",
+            "expectedRevision": 4,
+            "currentRevision": 4
+        }),
+    ));
+    cases.push((
+        "refresh: outcome staleRevision discards without applying",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "staleRevision",
+            "expectedRevision": 4,
+            "currentRevision": 4
+        }),
+    ));
+    {
+        let feed = base_feed();
+        cases.push((
+            "refresh: feed with stale expectedRevision discards without replacing newer catalog",
+            json!({
+                "op": "refreshPlan",
+                "outcome": "feed",
+                "expectedRevision": 4,
+                "currentRevision": 5,
+                "feed": feed
+            }),
+        ));
+    }
+    cases.push((
+        "refresh: outcome approvalRequired awaits approval without touching nodes",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "approvalRequired",
+            "expectedRevision": 2,
+            "currentRevision": 2
+        }),
+    ));
+    cases.push((
+        "refresh: outcome approvalRequired with stale revision discards stale",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "approvalRequired",
+            "expectedRevision": 2,
+            "currentRevision": 3
+        }),
+    ));
+    cases.push((
+        "refresh: outcome allRefused rejects with unsupported_profile (M-13)",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "allRefused",
+            "expectedRevision": 1,
+            "currentRevision": 1
+        }),
+    ));
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(3);
+        feed["mergedNodes"] = json!([]);
+        feed["notices"] = json!([]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: feed with importedCount > 0 and empty mergedNodes/notices rejects allRefused (M-13)",
+            feed_request(feed),
+        ));
+    }
+    cases.push((
+        "refresh: outcome emptyFeed rejects with unsupported_profile",
+        json!({
+            "op": "refreshPlan",
+            "outcome": "emptyFeed",
+            "expectedRevision": 1,
+            "currentRevision": 1
+        }),
+    ));
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(0);
+        feed["mergedNodes"] = json!([]);
+        feed["notices"] = json!([]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: feed with 0 imported and 0 notices rejects emptyFeed",
+            feed_request(feed),
+        ));
+    }
+    {
+        let mut feed = base_feed();
+        feed["importedCount"] = json!(0);
+        feed["mergedNodes"] = json!([]);
+        feed["notices"] = json!(["Subscription expired"]);
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": []});
+        cases.push((
+            "refresh: notices-only feed with 0 servers applies cleanly (M-10)",
+            feed_request(feed),
+        ));
+    }
+
+    // --- 5. deleteNodes ---
+    cases.push((
+        "deleteNodes: remote subscription hides target, remaps perAppTargets, and prunes automation",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2", "n3"], "hiddenNodeIds": ["h0"]}
+            ],
+            "targetIds": ["n2"],
+            "perAppTargets": {"app.a": "node:n2", "app.b": "node:n1", "app.c": "direct"},
+            "automation": {"enabled": true, "nodeIds": ["n1", "n2"], "russianEntryNodeIds": ["n2", "n1"]}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: local subscription removes target permanently without hiding",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "l1",
+            "subscriptions": [
+                {"id": "local", "isLocal": true, "nodeIds": ["l1", "l2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["l2"],
+            "perAppTargets": {"app.a": "node:l2", "app.b": "proxy:127.0.0.1:1080"},
+            "automation": {"enabled": true, "nodeIds": ["l2"], "russianEntryNodeIds": ["l2"]}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: cross-subscription batch hides remote and removes local atomically",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "r1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["r1", "r2", "r3"], "hiddenNodeIds": []},
+                {"id": "local", "isLocal": true, "nodeIds": ["l1", "l2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["r2", "l2", "r3"],
+            "perAppTargets": {"app.r": "node:r3", "app.l": "node:l2", "app.keep": "node:l1"},
+            "automation": {"enabled": true, "nodeIds": ["r1", "r2", "l2"], "russianEntryNodeIds": ["r2"]}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: duplicate targetIds deduplicate cleanly",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["n2", "n2"],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: empty targetIds fails with emptyTargets",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}
+            ],
+            "targetIds": [],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: batch containing selectedNodeId fails atomically with cannotDeleteSelected",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2", "n3"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["n2", "n1"],
+            "perAppTargets": {"app.a": "node:n2"},
+            "automation": {"enabled": true, "nodeIds": ["n1", "n2"], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: missing or already-hidden target fails atomically with notFound",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "remote", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": ["h1"]}
+            ],
+            "targetIds": ["n2", "h1"],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: batch removing last shown node in a subscription fails atomically with cannotDeleteLastNode",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "other",
+            "subscriptions": [
+                {"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []},
+                {"id": "s2", "isLocal": true, "nodeIds": ["other"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["n1", "n2"],
+            "perAppTargets": {},
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+    cases.push((
+        "deleteNodes: allowDeleteSelected and allowDeleteLastNode clears selection and disables empty automation",
+        json!({
+            "op": "deleteNodes",
+            "selectedNodeId": "solo",
+            "subscriptions": [
+                {"id": "local", "isLocal": true, "nodeIds": ["solo"], "hiddenNodeIds": []}
+            ],
+            "targetIds": ["solo"],
+            "perAppTargets": {"app.a": "node:solo"},
+            "automation": {"enabled": true, "nodeIds": ["solo"], "russianEntryNodeIds": ["solo"]},
+            "allowDeleteSelected": true,
+            "allowDeleteLastNode": true
+        }),
+    ));
+
+    // --- 6. showNode ---
+    cases.push((
+        "showNode: appends hidden node to shown nodeIds and removes from hiddenNodeIds",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"], "hiddenNodeIds": ["h1", "h2"]}
+            ],
+            "nodeId": "h1"
+        }),
+    ));
+    cases.push((
+        "showNode: locates hidden node in second subscription",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"], "hiddenNodeIds": []},
+                {"id": "s2", "nodeIds": ["n2"], "hiddenNodeIds": ["h2"]}
+            ],
+            "nodeId": "h2"
+        }),
+    ));
+    cases.push((
+        "showNode: unknown or already-shown node returns notFound",
+        json!({
+            "op": "showNode",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"], "hiddenNodeIds": ["h1"]}
+            ],
+            "nodeId": "n1"
+        }),
+    ));
+
+    // --- 7. reconcileCatalog ---
+    cases.push((
+        "reconcileCatalog: preserves valid selection, automation, perAppTargets, and assignments",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1", "n2"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {"s1": "r1"},
+            "perAppTargets": {"app.a": "node:n2", "app.b": "direct"},
+            "automation": {"enabled": true, "nodeIds": ["n1", "n2"], "russianEntryNodeIds": ["n2"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: clears missing selection and prunes automation and russianEntryNodeIds",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "gone",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {"s1": "r1"},
+            "perAppTargets": {"app.a": "node:n1"},
+            "automation": {"enabled": true, "nodeIds": ["gone", "n1"], "russianEntryNodeIds": ["gone", "n1"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: disables automation when no listed node survives",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {},
+            "perAppTargets": {},
+            "automation": {"enabled": true, "nodeIds": ["gone1", "gone2"], "russianEntryNodeIds": ["gone1"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: removedSourceId excludes source nodes, drops assignment, rewrites perAppTargets, clears selection",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": "s2-n1",
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["s1-n1"]},
+                {"id": "s2", "nodeIds": ["s2-n1", "s2-n2"]}
+            ],
+            "removedSourceId": "s2",
+            "assignments": {"s1": "r1", "s2": "r2"},
+            "perAppTargets": {"app.gone": "node:s2-n2", "app.keep": "node:s1-n1", "app.proxy": "proxy:127.0.0.1:8080"},
+            "automation": {"enabled": true, "nodeIds": ["s2-n1", "s1-n1"], "russianEntryNodeIds": ["s2-n1"]}
+        }),
+    ));
+    cases.push((
+        "reconcileCatalog: rewrites dangling node targets to routing while keeping non-node targets",
+        json!({
+            "op": "reconcileCatalog",
+            "selectedNodeId": null,
+            "subscriptions": [
+                {"id": "s1", "nodeIds": ["n1"]}
+            ],
+            "removedSourceId": null,
+            "assignments": {},
+            "perAppTargets": {
+                "app.dangling": "node:missing",
+                "app.live": "node:n1",
+                "app.direct": "direct",
+                "app.routing": "routing",
+                "app.proxy": "proxy:socks5://127.0.0.1:1080"
+            },
+            "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+        }),
+    ));
+
+    cases
+}
+
+#[test]
+fn catalog_mutation_fixture() {
+    let cases = catalog_mutation_cases();
+    assert!(
+        cases.len() >= 40,
+        "expected >= 40 cases, got {}",
+        cases.len()
+    );
+    let mut expected_cases = Vec::with_capacity(cases.len());
+    for (name, payload) in cases {
+        let (status, response) = call("catalogMutation", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {response}");
+        assert_eq!(response["schemaVersion"], 1, "{name}: {response}");
+        expected_cases.push(json!({
+            "name": name,
+            "payload": payload,
+            "response": response,
+        }));
+    }
+
+    let expected_text = format_catalog_mutations_fixture(&expected_cases);
+    if std::env::var_os("ELARNI_UPDATE_FIXTURES").is_some() {
+        std::fs::write(CATALOG_MUTATIONS_FIXTURE, &expected_text).unwrap();
+    }
+
+    let committed_text = std::fs::read_to_string(CATALOG_MUTATIONS_FIXTURE).expect(
+        "missing fixture: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture",
+    );
+    let committed: Value = serde_json::from_str(&committed_text).unwrap();
+    assert_eq!(committed["schemaVersion"], 1);
+    let committed_cases = committed["cases"].as_array().unwrap();
+    assert_eq!(
+        committed_cases.len(),
+        expected_cases.len(),
+        "stale fixture case count: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
+    );
+    for (committed_case, expected_case) in committed_cases.iter().zip(&expected_cases) {
+        let name = expected_case["name"].as_str().unwrap();
+        assert_eq!(
+            committed_case, expected_case,
+            "stale fixture case '{name}': run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
+        );
+        let (status, actual) = call("catalogMutation", committed_case["payload"].clone());
+        assert_eq!(status, ELARNI_STATUS_OK, "{name}: {actual}");
+        assert_eq!(actual, committed_case["response"], "{name}");
+    }
+    assert_eq!(
+        committed_text.replace("\r\n", "\n"),
+        expected_text,
+        "stale fixture formatting: run ELARNI_UPDATE_FIXTURES=1 cargo test -p elarni-domain --locked catalog_mutation_fixture"
+    );
+}
+
+#[test]
+fn catalog_mutation_rejects_malformed_and_positional_payloads() {
+    let valid_feed = base_feed();
+    let valid_delete = json!({
+        "op": "deleteNodes",
+        "selectedNodeId": "n1",
+        "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1", "n2"], "hiddenNodeIds": []}],
+        "targetIds": ["n2"],
+        "perAppTargets": {},
+        "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+    });
+    let valid_reconcile = json!({
+        "op": "reconcileCatalog",
+        "selectedNodeId": "n1",
+        "subscriptions": [{"id": "s1", "nodeIds": ["n1"]}],
+        "removedSourceId": null,
+        "assignments": {},
+        "perAppTargets": {},
+        "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}
+    });
+
+    let mut bad_payloads = vec![
+        // Non-object top-level payload & missing/non-string/unknown op
+        json!(null),
+        json!([]),
+        json!(["refreshPlan", "cancelled", 1, 1]),
+        json!("refreshPlan"),
+        json!(42),
+        json!({}),
+        json!({"op": null}),
+        json!({"op": 0}),
+        json!({"op": ["refreshPlan"]}),
+        json!({"op": {"refreshPlan": null}}),
+        json!({"op": "unknownOp"}),
+        // refreshPlan: non-string outcome, missing required fields, unknown fields, positional feed/nested arrays
+        json!({"op": "refreshPlan", "outcome": 0, "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": {"cancelled": null}, "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "unknown", "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1, "currentRevision": 1, "extra": true}),
+        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1}),
+        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1, "feed": null}),
+        json!({"op": "refreshPlan", "outcome": "feed", "expectedRevision": 1, "currentRevision": 1, "feed": []}),
+        json!({"op": "refreshPlan", "outcome": "cancelled", "expectedRevision": 1, "currentRevision": 1, "feed": "bad"}),
+        // deleteNodes: positional arrays, missing required fields, unknown fields, duplicate subs/nodes
+        json!({"op": "deleteNodes", "subscriptions": [["s1", false, ["n1"], []]], "targetIds": ["n1"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [], "targetIds": ["n1"], "perAppTargets": [], "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [], "targetIds": ["n1"], "perAppTargets": {}, "automation": [false, [], []]}),
+        json!({"op": "deleteNodes", "subscriptions": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [], "targetIds": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "extra": 1}),
+        json!({"op": "deleteNodes", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}, {"id": "s1", "isLocal": false, "nodeIds": ["n2"], "hiddenNodeIds": []}], "targetIds": ["n2"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "deleteNodes", "subscriptions": [{"id": "s1", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}, {"id": "s2", "isLocal": false, "nodeIds": ["n1"], "hiddenNodeIds": []}], "targetIds": ["n1"], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        // showNode: positional arrays, missing required fields, unknown fields
+        json!({"op": "showNode", "subscriptions": [["s1", [], ["h1"]]], "nodeId": "h1"}),
+        json!({"op": "showNode", "subscriptions": []}),
+        json!({"op": "showNode", "nodeId": "h1"}),
+        json!({"op": "showNode", "subscriptions": [], "nodeId": "h1", "extra": 1}),
+        // reconcileCatalog: positional arrays, missing required fields, unknown fields
+        json!({"op": "reconcileCatalog", "subscriptions": [["s1", ["n1"]]], "assignments": {}, "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": {}, "perAppTargets": [], "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": {}, "perAppTargets": {}, "automation": [false, [], []]}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}}),
+        json!({"op": "reconcileCatalog", "subscriptions": [], "assignments": {}, "perAppTargets": {}, "automation": {"enabled": false, "nodeIds": [], "russianEntryNodeIds": []}, "extra": 1}),
+    ];
+
+    // Nested feed mutations: positional arrays, non-string action, unknown keys, missing required fields, bad refs
+    {
+        let mut feed = valid_feed.clone();
+        feed["previousNodes"] = json!([["n1", "xrayProfile", false, false]]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["previousNodes"][0]["groupOverrides"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergedNodes"] = json!([[0, "n1", false, true, "xrayProfile", "US 1"]]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] = json!(["keep", []]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] = json!({"action": 0, "candidates": []});
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] =
+            json!({"action": "replace", "candidates": [{"id": "a", "position": 0}]});
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergeSelection"] = json!({"action": "replace", "candidates": [{"position": 5}]});
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["recovery"] = json!([false, [], []]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["skipped"] = json!([0, []]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["previousFormatLinks"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["feedFormatLinks"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed.as_object_mut().unwrap().remove("importedCount");
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed.as_object_mut().unwrap().remove("providerHideURL");
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["extra"] = json!(1);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergedNodes"][0]["previousId"] = json!("missing-prev");
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["mergedNodes"][0]["previousId"] = Value::Null;
+        feed["newNodeIds"] = json!([]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut feed = valid_feed.clone();
+        feed["importedCount"] = json!(2);
+        feed["mergedNodes"] = json!([
+            {"position": 0, "previousId": "n1", "hidden": false, "unchanged": true, "format": "xrayProfile", "name": "A"},
+            {"position": 1, "previousId": null, "hidden": false, "unchanged": false, "format": "xrayProfile", "name": "B"}
+        ]);
+        feed["newNodeIds"] = json!(["n1"]);
+        bad_payloads.push(feed_request(feed));
+    }
+    {
+        let mut req = valid_delete.clone();
+        req["automation"].as_object_mut().unwrap().remove("enabled");
+        bad_payloads.push(req);
+    }
+    {
+        let mut req = valid_reconcile.clone();
+        req["automation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("russianEntryNodeIds");
+        bad_payloads.push(req);
+    }
+
+    for payload in bad_payloads {
+        let (status, reply) = call("catalogMutation", payload.clone());
+        assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
+    }
+}
