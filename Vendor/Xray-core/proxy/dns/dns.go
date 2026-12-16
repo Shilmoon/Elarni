@@ -461,7 +461,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 			return net.Destination{}, nil, false, nil
 		}
 		key := scopedKey{pinned: dnsKey, server: server}
-		u, made, err := scoped.getWithError(key, func() *scopedUpstream {
+		u, made, err := scoped.getWithError(key, recoverySequenceFromContext(now), func() *scopedUpstream {
 			dialCtx, dialCancel := context.WithCancel(dialContext(now, dnsKey))
 			upstream := &scopedUpstream{
 				conn: &outboundConn{
@@ -537,7 +537,7 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, d internet.
 		up.noteQuery(id)
 		if err := up.writer.WriteMessage(b); err != nil {
 			up.doneQuery(id)
-			if dnsKey.Owner.Role == routing.FlowOwnerPolicyGroup || hasPolicies {
+			if dnsKey.PinEgress() || hasPolicies {
 				sent.drop(up)
 				return h.rejectNonIPQuery(id, qType, domain, writer, dnsmessage.RCodeServerFailure)
 			}
@@ -1151,13 +1151,16 @@ type scopedKey struct {
 // scopedUpstreams are the scoped upstreams of a link keyed by compact F5 DNSContextKey and
 // server: its request loop adds them, and the answer pump of each drops it when it ends.
 type scopedUpstreams struct {
-	limit        int
-	access       sync.Mutex
-	byServer     map[scopedKey]*scopedUpstream
-	order        []scopedKey
-	retired      map[*scopedUpstream]struct{}
-	retiredOrder []*scopedUpstream
-	closed       bool
+	limit         int
+	access        sync.Mutex
+	byServer      map[scopedKey]*scopedUpstream
+	order         []scopedKey
+	retired       map[*scopedUpstream]struct{}
+	retiredOrder  []*scopedUpstream
+	hasRuleSet    bool
+	latestRuleSet string
+	latestRecSeq  uint64
+	closed        bool
 }
 
 func (s *scopedUpstreams) effectiveLimitLocked() int {
@@ -1272,20 +1275,33 @@ func (s *scopedUpstreams) pickSameOwnerVictimLocked(ownerSlot routing.DNSOwnerSl
 
 // get returns the upstream for key, made with create when there is none yet.
 func (s *scopedUpstreams) get(key scopedKey, create func() *scopedUpstream) (u *scopedUpstream, made bool) {
-	u, made, _ = s.getWithError(key, create)
+	u, made, _ = s.getWithError(key, 0, create)
 	return u, made
 }
 
-// getWithError returns the upstream for key, superseding only prior generations in the same F5
-// owner slot and failing closed with dns.ErrContextLimitExceeded when the pool is full of other
-// distinct active owners.
-func (s *scopedUpstreams) getWithError(key scopedKey, create func() *scopedUpstream) (u *scopedUpstream, made bool, err error) {
+// getWithError returns the upstream for key, superseding prior generations in the same F5 owner
+// slot (including departed rule-set views) and failing closed with dns.ErrContextLimitExceeded
+// when the pool is full of other distinct active owners in the current rule set.
+func (s *scopedUpstreams) getWithError(key scopedKey, recSeq uint64, create func() *scopedUpstream) (u *scopedUpstream, made bool, err error) {
 	s.access.Lock()
 	if s.closed {
 		s.access.Unlock()
 		return nil, false, nil
 	}
+	if incomingCtx, isF5 := key.pinned.(routing.DNSContextKey); isF5 {
+		if s.hasRuleSet && recSeq < s.latestRecSeq && incomingCtx.RuleSet != s.latestRuleSet {
+			s.access.Unlock()
+			return nil, false, dns.ErrStaleContext
+		}
+	}
 	if existing := s.byServer[key]; existing != nil {
+		if incomingCtx, isF5 := key.pinned.(routing.DNSContextKey); isF5 {
+			if !s.hasRuleSet || recSeq > s.latestRecSeq {
+				s.hasRuleSet = true
+				s.latestRuleSet = incomingCtx.RuleSet
+				s.latestRecSeq = recSeq
+			}
+		}
 		s.touchLocked(key)
 		s.access.Unlock()
 		return existing, false, nil
@@ -1304,18 +1320,24 @@ func (s *scopedUpstreams) getWithError(key scopedKey, create func() *scopedUpstr
 				return nil, false, dns.ErrStaleContext
 			}
 		}
+		ruleSetChanged := s.hasRuleSet && recSeq > s.latestRecSeq && incomingCtx.RuleSet != s.latestRuleSet
 		for existingKey := range s.byServer {
 			existingCtx, ok := existingKey.pinned.(routing.DNSContextKey)
 			if !ok {
 				continue
 			}
-			if existingCtx.NetworkGeneration < incomingCtx.NetworkGeneration {
+			if existingCtx.NetworkGeneration < incomingCtx.NetworkGeneration || (ruleSetChanged && existingCtx.RuleSet != incomingCtx.RuleSet) {
 				s.retireKeyLocked(existingKey, &toRetire)
 				continue
 			}
 			if upstreamSlotOf(existingCtx) == slot && existingCtx != incomingCtx {
 				s.retireKeyLocked(existingKey, &toRetire)
 			}
+		}
+		if !s.hasRuleSet || recSeq > s.latestRecSeq {
+			s.hasRuleSet = true
+			s.latestRuleSet = incomingCtx.RuleSet
+			s.latestRecSeq = recSeq
 		}
 		if len(s.byServer) >= limit && len(s.order) > 0 {
 			victimIdx := s.pickSameOwnerVictimLocked(slot)

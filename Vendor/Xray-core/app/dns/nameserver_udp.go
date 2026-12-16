@@ -208,7 +208,16 @@ func (s *ClassicNameServer) addPendingRequest(req *udpDnsRequest) bool {
 	}
 	s.requests[id] = req
 	s.Unlock()
-	common.Must(s.requestsCleanup.Start())
+	// requestsCleanup.Start returns a benign stop error if Close() concurrently cleared pending
+	// requests (or a fast reply already consumed the sole request); handle without panicking.
+	_ = s.requestsCleanup.Start()
+	s.RLock()
+	closedAfter := s.closed
+	s.RUnlock()
+	if closedAfter {
+		_ = s.requestsCleanup.Close()
+		return false
+	}
 	return true
 }
 

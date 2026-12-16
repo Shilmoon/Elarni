@@ -10,6 +10,7 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/probe"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
@@ -231,6 +232,10 @@ func (s *DNS) lookupIPContext(ctx context.Context, domain string, option dns.IPO
 	if s.script != nil {
 		return s.lookupIP(domain, option, record)
 	}
+	// Break recursive bootstrap lookups triggered from inside an isolated resolver dial.
+	if ctx != nil && ctx.Value(ownLinkKey{}) != nil {
+		return s.lookupIP(domain, option, record)
+	}
 	key, ok := dnsContextKeyFromLookup(ctx)
 	if !ok {
 		return s.lookupIP(domain, option, record)
@@ -253,19 +258,120 @@ func dnsContextKeyFromLookup(ctx context.Context) (routing.DNSContextKey, bool) 
 	if key, ok := routing.DNSContextFromContext(ctx); ok {
 		return key, true
 	}
-	if owner, ok := routing.FlowOwnerFromContext(ctx); ok && owner.Role == routing.FlowOwnerPolicyGroup {
-		if pinned := routing.PolicyPinnedFromContext(ctx); pinned != nil {
-			if sel, found := pinned.PolicySelection(owner.PolicyGroup); found {
+	if ctx == nil {
+		return routing.DNSContextKey{}, false
+	}
+	owner, hasOwner := routing.FlowOwnerFromContext(ctx)
+	pp := routing.PolicyPinnedFromContext(ctx)
+	var p routing.Pinned
+	if pp != nil {
+		p = pp
+	} else if pinned, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && pinned != nil {
+		p = pinned
+	}
+
+	if hasOwner {
+		switch owner.Role {
+		case routing.FlowOwnerPolicyGroup:
+			if pp != nil {
+				if sel, found := pp.PolicySelection(owner.PolicyGroup); found {
+					return routing.DNSContextKey{
+						View:              pp.RuleSet(),
+						RuleSet:           pp.RuleSet(),
+						Owner:             owner,
+						Member:            sel.EffectiveTag,
+						OwnerGeneration:   sel.Generation,
+						NetworkGeneration: internet.PathGeneration(),
+					}, true
+				}
+			}
+			return routing.DNSContextKey{}, false
+		case routing.FlowOwnerFixed:
+			selectedTag := ""
+			if outbounds := session.OutboundsFromContext(ctx); len(outbounds) > 0 {
+				for i := len(outbounds) - 1; i >= 0; i-- {
+					if outbounds[i] != nil && outbounds[i].Tag != "" {
+						selectedTag = outbounds[i].Tag
+						break
+					}
+				}
+			}
+			if selectedTag == "" {
+				return routing.DNSContextKey{}, false
+			}
+			var ruleSet string
+			var gen uint64
+			if pp != nil {
+				ruleSet = pp.RuleSet()
+				gen = pp.RouteGeneration()
+			} else if p != nil {
+				ruleSet = p.RuleSet()
+				gen = p.Move()
+			}
+			return routing.DNSContextKey{
+				View:              ruleSet,
+				RuleSet:           ruleSet,
+				Owner:             owner,
+				Member:            selectedTag,
+				OwnerGeneration:   gen,
+				NetworkGeneration: internet.PathGeneration(),
+			}, true
+		case routing.FlowOwnerDirect:
+			if p == nil {
+				return routing.DNSContextKey{}, false
+			}
+			return routing.DNSContextKey{
+				View:              p.RuleSet(),
+				RuleSet:           p.RuleSet(),
+				Owner:             owner,
+				NetworkGeneration: internet.PathGeneration(),
+			}, true
+		case routing.FlowOwnerRecovery:
+			if pp != nil {
+				bal := owner.Balancer
+				if bal == "" {
+					bal = pp.RecoveryBalancer()
+				}
 				return routing.DNSContextKey{
-					View:              pinned.RuleSet(),
-					RuleSet:           pinned.RuleSet(),
-					Owner:             owner,
-					Member:            sel.EffectiveTag,
-					OwnerGeneration:   sel.Generation,
+					View:              pp.RuleSet(),
+					RuleSet:           pp.RuleSet(),
+					Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: bal},
+					Member:            pp.RecoveryMember(),
+					OwnerGeneration:   pp.RecoverySequence(),
 					NetworkGeneration: internet.PathGeneration(),
 				}, true
 			}
+			if p != nil {
+				return routing.DNSContextKey{
+					View:              p.RuleSet(),
+					RuleSet:           p.RuleSet(),
+					Owner:             owner,
+					OwnerGeneration:   p.Move(),
+					NetworkGeneration: internet.PathGeneration(),
+				}, true
+			}
+			return routing.DNSContextKey{}, false
 		}
+	}
+
+	if pp != nil {
+		return routing.DNSContextKey{
+			View:              pp.RuleSet(),
+			RuleSet:           pp.RuleSet(),
+			Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery, Balancer: pp.RecoveryBalancer()},
+			Member:            pp.RecoveryMember(),
+			OwnerGeneration:   pp.RecoverySequence(),
+			NetworkGeneration: internet.PathGeneration(),
+		}, true
+	}
+	if p != nil {
+		return routing.DNSContextKey{
+			View:              p.RuleSet(),
+			RuleSet:           p.RuleSet(),
+			Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerRecovery},
+			OwnerGeneration:   p.Move(),
+			NetworkGeneration: internet.PathGeneration(),
+		}, true
 	}
 	return routing.DNSContextKey{}, false
 }

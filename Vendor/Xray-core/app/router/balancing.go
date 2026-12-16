@@ -161,12 +161,12 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 	// Elarni: a reload of the rules copies each balancer's override into the balancer that takes
 	// its place. A change made meanwhile would go to the one on its way out, and be lost.
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	// Elarni: managed policy balancers are updated through policy selection APIs only, so legacy
 	// balancer overrides cannot mutate policy state or advance global recoverySequence.
 	st := r.loadState()
 	chosen := st.current
 	if chosen != nil && chosen.isManagedPolicy(tag) {
+		r.mu.Unlock()
 		return errors.New("balancer ", tag, " is managed by policy selection")
 	}
 	// Elarni: of the rule set in use, and the decisions that begin from now read the target with
@@ -174,13 +174,19 @@ func (r *Router) SetOverrideTarget(tag, target string) error {
 	activeSet := r.inUse()
 	if b, ok := r.balancersOf(activeSet)[tag]; ok {
 		b.override.Put(target)
+		var eff publishEffect
 		if chosen == nil || chosen.balancer == "" || chosen.balancer == tag {
-			r.publish(activeSet, tag, target)
+			eff = r.publish(activeSet, tag, target)
 		} else {
 			r.refreshOverridesLocked()
 		}
+		r.mu.Unlock()
+		if eff.pathMover != nil {
+			eff.pathMover.PathMoved()
+		}
 		return nil
 	}
+	r.mu.Unlock()
 	return errors.New("cannot find tag")
 }
 

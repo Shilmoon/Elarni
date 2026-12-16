@@ -442,11 +442,17 @@ func (r *Router) refreshOverridesLocked() {
 	r.state.Store(next)
 }
 
+type publishEffect struct {
+	seq         uint64
+	pathMover   dns.PathMover
+	leftRuleSet string
+	leftSet     bool
+}
+
 // publish makes member, reached by balancer under set, the global Recovery server in use while
-// preserving any installed policy group selections. Holds r.mu; returns the previous rule set
-// name when the move leaves another rule set so the caller can retire that view's DNS contexts
-// outside r.mu.
-func (r *Router) publish(set *ruleSet, balancer, member string) (uint64, string, bool) {
+// preserving any installed policy group selections. Holds r.mu; returns deferred DNS notifications
+// (PathMoved and RetireRuleSet) so callers run them strictly outside r.mu.
+func (r *Router) publish(set *ruleSet, balancer, member string) publishEffect {
 	prev := r.loadState()
 	seq := uint64(1)
 	if prev.current != nil {
@@ -469,13 +475,17 @@ func (r *Router) publish(set *ruleSet, balancer, member string) (uint64, string,
 	next := r.buildNextStateLocked(prev, prev.ownRules, nil, global, prev.current, prev.routeGen+1, true)
 	r.state.Store(next)
 	// What that set's DNS sends its name servers goes by this server from now: its connections to
-	// them made through the server before take no new query.
+	// them made through the server before take no new query. Returned for invocation outside r.mu.
+	var mover dns.PathMover
 	if before == nil || before.balancer != balancer || before.member != member {
-		if told, ok := client.(dns.PathMover); ok {
-			told.PathMoved()
-		}
+		mover, _ = client.(dns.PathMover)
 	}
-	return seq, leftRuleSet, leftSet
+	return publishEffect{
+		seq:         seq,
+		pathMover:   mover,
+		leftRuleSet: leftRuleSet,
+		leftSet:     leftSet,
+	}
 }
 
 type policyDNSNotice struct {
@@ -1023,14 +1033,17 @@ func (r *Router) Select(balancer, member, set string) (uint64, error) {
 	// The balancer is told too: it is what a reload copies and what the override is read from.
 	chosen.override.Put(member)
 	retirers := r.policyDNSRetirersLocked()
-	seq, leftRuleSet, leftSet := r.publish(target, balancer, member)
+	eff := r.publish(target, balancer, member)
 	r.mu.Unlock()
-	if leftSet {
+	if eff.pathMover != nil {
+		eff.pathMover.PathMoved()
+	}
+	if eff.leftSet {
 		for _, ret := range retirers {
-			ret.RetireRuleSet(leftRuleSet)
+			ret.RetireRuleSet(eff.leftRuleSet)
 		}
 	}
-	return seq, nil
+	return eff.seq, nil
 }
 
 // Selected is the last global Recovery move: its number, the rule set in use ("" for the router's

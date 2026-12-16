@@ -241,6 +241,10 @@ func followRoutePinned(pinnedCtx context.Context, router routing.Router, handler
 			} else {
 				route, err = router.PickRoute(ctx)
 			}
+		} else if matcher, ok := router.(interface {
+			MatchRoute(routing.Context) (routing.Route, error)
+		}); ok {
+			route, err = matcher.MatchRoute(ctx)
 		} else {
 			route, err = router.PickRoute(ctx)
 		}
@@ -433,7 +437,7 @@ func useIsolatedIPv6Context(now context.Context, key routing.DNSContextKey) bool
 	if key.IsZero() {
 		return false
 	}
-	return key.Owner.Role == routing.FlowOwnerPolicyGroup || (key.Member != "" && routing.DNSEgressPinnedFromContext(now))
+	return key.PinEgress() || (key.Member != "" && routing.DNSEgressPinnedFromContext(now))
 }
 
 func isStaleDNSContextKey(incoming, existing routing.DNSContextKey) bool {

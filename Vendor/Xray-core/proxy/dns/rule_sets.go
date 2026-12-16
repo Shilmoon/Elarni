@@ -203,6 +203,63 @@ func (h *Handler) matchDomainRoute(pinned any, inboundTag, domain string) (routi
 	return nil, nil
 }
 
+func (h *Handler) matchBaselineRoute(pinned any, inboundTag string) (tag string, isBalancer bool) {
+	if h.router == nil {
+		return "", false
+	}
+	ob := &session.Outbound{Target: net.TCPDestination(net.ParseAddress("1.1.1.1"), 443)}
+	content := &session.Content{SkipDNSResolve: true}
+	curTag := inboundTag
+	for range 8 {
+		rctx := &routing_session.Context{
+			Inbound:  &session.Inbound{Tag: curTag},
+			Outbound: ob,
+			Content:  content,
+			Pinned:   pinned,
+		}
+		var route routing.Route
+		var err error
+		if matcher, ok := h.router.(interface {
+			MatchPinnedRoute(routing.Context) (routing.Route, error)
+		}); ok {
+			route, err = matcher.MatchPinnedRoute(rctx)
+		} else if matcher, ok := h.router.(interface {
+			MatchRoute(routing.Context) (routing.Route, error)
+		}); ok {
+			route, err = matcher.MatchRoute(rctx)
+		} else {
+			route, err = h.router.PickRoute(rctx)
+		}
+		if err != nil {
+			if h.handlers != nil {
+				if def := h.handlers.GetDefaultHandler(); def != nil {
+					return def.Tag(), false
+				}
+			}
+			return "", false
+		}
+		if pr, ok := route.(routing.PolicyRoute); ok && pr != nil && (pr.BalancerTag() != "" || pr.PolicyGroup() != "") {
+			isBalancer = true
+		}
+		outTag := route.GetOutboundTag()
+		if h.handlers == nil {
+			return outTag, isBalancer
+		}
+		handler := h.handlers.GetHandler(outTag)
+		if handler == nil {
+			return outTag, isBalancer
+		}
+		if holder, ok := handler.(interface{ GetOutbound() proxy.Outbound }); ok {
+			if next, ok := holder.GetOutbound().(interface{ InboundTag() string }); ok {
+				curTag = next.InboundTag()
+				continue
+			}
+		}
+		return handler.Tag(), isBalancer
+	}
+	return "", false
+}
+
 // dnsContextFor derives the compact comparable F5 routing.DNSContextKey for one DNS query
 // without ever keying by the full routing.Pinned snapshot pointer. useContext reports whether
 // internal DNS lookups should run through LookupIPContext.
@@ -255,9 +312,15 @@ func (h *Handler) dnsContextFor(now context.Context, inboundTag, domain string) 
 					key.Member = outTag
 					key.OwnerGeneration = 0
 				} else {
-					key.Owner = routing.FlowOwnerKey{Role: routing.FlowOwnerFixed}
-					key.Member = outTag
-					key.OwnerGeneration = h.handlerIncarnation(outTag)
+					baseTag, baseBalancer := h.matchBaselineRoute(pinned, inboundTag)
+					if baseBalancer || outTag != baseTag {
+						key.Owner = routing.FlowOwnerKey{Role: routing.FlowOwnerFixed}
+						key.Member = outTag
+						key.OwnerGeneration = h.handlerIncarnation(outTag)
+						useCtx = true
+					} else {
+						key.Member = outTag
+					}
 				}
 			} else if handler != nil && key.Member == "" {
 				key.Member = handler.Tag()
@@ -318,16 +381,25 @@ func (h *Handler) resolver(ctx context.Context) dns.Client {
 	return dns.FlowClient(ctx, h.client)
 }
 
-// upstreamSlotOf maps a DNSContextKey to its logical owner slot for upstream pooling.
-// Global Recovery moves across rule sets supersede the same Recovery slot, while each policy
-// group owns an independent slot so switching G1 never touches G2 or default.
+// upstreamSlotOf maps a DNSContextKey to its logical owner slot on a per-link upstream pool.
+// View and RuleSet are stripped because a link always repins to the active Recovery rule set,
+// so moving between rule sets supersedes the departed view's upstream for the same logical owner
+// instead of letting departed views compete for upstream capacity.
 func upstreamSlotOf(key routing.DNSContextKey) routing.DNSOwnerSlot {
 	slot := key.OwnerSlot()
-	if key.Owner.Role == routing.FlowOwnerRecovery || key.Owner.Role == routing.FlowOwnerUnknown {
-		slot.View = ""
-		slot.RuleSet = ""
-	}
+	slot.View = ""
+	slot.RuleSet = ""
 	return slot
+}
+
+func recoverySequenceFromContext(ctx context.Context) uint64 {
+	if pp := routing.PolicyPinnedFromContext(ctx); pp != nil {
+		return pp.RecoverySequence()
+	}
+	if p, ok := routing.PinnedFromContext(ctx).(routing.Pinned); ok && p != nil {
+		return p.Move()
+	}
+	return 0
 }
 
 type retireTimerHandle struct {
@@ -492,6 +564,9 @@ type upstreams struct {
 	bySlot        map[routing.DNSOwnerSlot]upstreamKey
 	retiring      map[*upstream]struct{}
 	retiringOrder []*upstream
+	hasRuleSet    bool
+	latestRuleSet string
+	latestRecSeq  uint64
 	closed        bool
 }
 
@@ -571,13 +646,23 @@ func (u *upstreams) of(now context.Context, key routing.DNSContextKey, set *sett
 	}
 	uKey := upstreamKey{ctx: key, dest: dest}
 	slot := upstreamSlotOf(key)
+	recSeq := recoverySequenceFromContext(now)
 
 	u.mu.Lock()
 	if u.closed {
 		u.mu.Unlock()
 		return nil, errors.New("outbound connection closed")
 	}
+	if u.hasRuleSet && recSeq < u.latestRecSeq && key.RuleSet != u.latestRuleSet {
+		u.mu.Unlock()
+		return nil, dns.ErrStaleContext
+	}
 	if up := u.open[uKey]; up != nil {
+		if !u.hasRuleSet || recSeq > u.latestRecSeq {
+			u.hasRuleSet = true
+			u.latestRuleSet = key.RuleSet
+			u.latestRecSeq = recSeq
+		}
 		u.mu.Unlock()
 		return up, nil
 	}
@@ -590,13 +675,19 @@ func (u *upstreams) of(now context.Context, key routing.DNSContextKey, set *sett
 	}
 
 	var toRetire []*upstream
+	ruleSetChanged := u.hasRuleSet && recSeq > u.latestRecSeq && key.RuleSet != u.latestRuleSet
 	for existingKey := range u.open {
-		if existingKey.ctx.NetworkGeneration < key.NetworkGeneration {
+		if existingKey.ctx.NetworkGeneration < key.NetworkGeneration || (ruleSetChanged && existingKey.ctx.RuleSet != key.RuleSet) {
 			u.moveToRetiringLocked(existingKey, &toRetire)
 		}
 	}
 	if prevKey, hasPrev := u.bySlot[slot]; hasPrev && prevKey != uKey {
 		u.moveToRetiringLocked(prevKey, &toRetire)
+	}
+	if !u.hasRuleSet || recSeq > u.latestRecSeq {
+		u.hasRuleSet = true
+		u.latestRuleSet = key.RuleSet
+		u.latestRecSeq = recSeq
 	}
 
 	if len(u.open) >= u.effectiveLimitLocked() {

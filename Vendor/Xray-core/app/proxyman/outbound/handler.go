@@ -21,6 +21,7 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/policy"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
@@ -246,7 +247,7 @@ func (h *Handler) Dispatch(ctx context.Context, link *transport.Link) {
 				probe.Emit(ctx, "outbound_dns", err, 0)
 			}
 			errors.LogInfoInner(ctx, err, "failed to resolve ip for target ", ob.Target.Address.Domain())
-			if h.senderSettings.TargetStrategy.ForceIP() {
+			if h.senderSettings.TargetStrategy.ForceIP() || dns.IsTerminalContextError(err) {
 				err := errors.New("failed to resolve ip for target ", ob.Target.Address.Domain()).Base(err)
 				session.SubmitOutboundErrorToOriginator(ctx, err)
 				common.Interrupt(link.Writer)

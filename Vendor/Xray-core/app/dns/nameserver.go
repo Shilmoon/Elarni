@@ -166,7 +166,6 @@ type Client struct {
 	// (expectedIPs, unexpectedIPs, policyID, endpoint, and the single shared FakeDNS pool).
 	newServer  func(ctx context.Context) (Server, error)
 	ownsServer bool
-	customTag  bool
 }
 
 // NewServer creates a name server object according to the network destination url.
@@ -400,9 +399,6 @@ func (c *Client) queryIP(ctx context.Context, domain string, option dns.IPOption
 
 	ctx, cancel := context.WithTimeout(ctx, c.timeoutMs)
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: c.tag})
-	if c.customTag {
-		ctx = contextWithForcedDNSOutbound(ctx, "")
-	}
 	ips, ttl, err := c.server.QueryIP(ctx, domain, option)
 	cancel()
 

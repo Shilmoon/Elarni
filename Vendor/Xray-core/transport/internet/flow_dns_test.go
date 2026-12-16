@@ -428,3 +428,78 @@ func TestDefaultSystemDialerNilSockoptMultiIPHostnameSingleAttempt(t *testing.T)
 		}
 	})
 }
+
+type failingContextDNS struct {
+	err error
+}
+
+func (*failingContextDNS) Type() interface{} { return dns.ClientType() }
+func (*failingContextDNS) Start() error      { return nil }
+func (*failingContextDNS) Close() error      { return nil }
+func (d *failingContextDNS) LookupIP(string, dns.IPOption) ([]net.IP, uint32, error) {
+	return nil, 0, d.err
+}
+func (d *failingContextDNS) LookupIPContext(context.Context, string, dns.IPOption) ([]net.IP, uint32, error) {
+	return nil, 0, d.err
+}
+
+type recordingSystemDialer struct {
+	dials atomic.Int32
+}
+
+func (d *recordingSystemDialer) Dial(context.Context, net.Address, net.Destination, *SocketConfig) (gonet.Conn, error) {
+	d.dials.Add(1)
+	return nil, errors.New("unexpected system dial")
+}
+
+func (d *recordingSystemDialer) DestIpAddress() net.IP { return nil }
+
+// Regression for Round 1 Finding #4: dns.ErrContextLimitExceeded and dns.ErrStaleContext must fail
+// closed across ALL domain strategies (including USE_IP4 and USE_IP) without falling through to
+// the system dialer or system DNS resolver.
+func TestDialSystemAndUDPCandidatesFailClosedOnF5ContextErrors(t *testing.T) {
+	rec := &recordingSystemDialer{}
+	prevDialer := effectiveSystemDialer
+	effectiveSystemDialer = rec
+	t.Cleanup(func() { effectiveSystemDialer = prevDialer })
+
+	for _, errCase := range []struct {
+		name string
+		err  error
+	}{
+		{"context_limit_exceeded", dns.ErrContextLimitExceeded},
+		{"stale_context", dns.ErrStaleContext},
+	} {
+		for _, stratCase := range []struct {
+			name     string
+			strategy DomainStrategy
+		}{
+			{"USE_IP4", DomainStrategy_USE_IP4},
+			{"USE_IP", DomainStrategy_USE_IP},
+		} {
+			t.Run(errCase.name+"_"+stratCase.name, func(t *testing.T) {
+				before := rec.dials.Load()
+				ctx := ContextWithSystemDialerFeatures(context.Background(), func() (dns.Client, outbound.Manager) {
+					return &failingContextDNS{err: errCase.err}, nil
+				})
+				sockopt := &SocketConfig{DomainStrategy: stratCase.strategy}
+
+				conn, dialErr := DialSystem(ctx, net.TCPDestination(net.DomainAddress("blocked.test"), 443), sockopt)
+				if conn != nil {
+					_ = conn.Close()
+				}
+				if !errors.Is(dialErr, errCase.err) {
+					t.Fatalf("DialSystem err = %v, want %v", dialErr, errCase.err)
+				}
+				if got := rec.dials.Load() - before; got != 0 {
+					t.Fatalf("DialSystem fell through to system dialer %d times on %v, want 0", got, errCase.err)
+				}
+
+				cands, udpErr := UDPCandidates(ctx, net.UDPDestination(net.DomainAddress("blocked.test"), 443), sockopt, nil)
+				if len(cands) != 0 || !errors.Is(udpErr, errCase.err) {
+					t.Fatalf("UDPCandidates = (%v, %v), want (nil, %v)", cands, udpErr, errCase.err)
+				}
+			})
+		}
+	}
+}

@@ -941,3 +941,83 @@ func TestF5DNSContextCapFailsClosedWithoutReusingOtherOwners(t *testing.T) {
 	}
 	_ = fmt.Sprintf("verified active=%d", root.ActiveContextCount())
 }
+
+// Regression for Round 1 Finding #2: custom-tagged UDP/DoH resolvers must preserve forced egress
+// when queried under a policy-group or fixed-exit F5 context (zero default dials), while non-pinned
+// lookups keep routing through the resolver's custom inbound tag without forcing an outbound.
+func TestF5CustomTaggedResolverAndFixedExitPinEgress(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		serverAddr string
+	}{
+		{"udp_custom_tag", "192.0.2.53"},
+		{"doh_custom_tag", "h2c://192.0.2.53:443/dns-query"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disp := newF5TestDispatcher(func(exit, _ string) controlledDNSAnswer {
+				switch exit {
+				case "exit-a":
+					return controlledDNSAnswer{ip: [4]byte{10, 1, 0, 1}}
+				case "exit-b":
+					return controlledDNSAnswer{ip: [4]byte{10, 2, 0, 2}}
+				default:
+					return controlledDNSAnswer{ip: [4]byte{10, 8, 0, 8}}
+				}
+			})
+			instance, err := core.New(&core.Config{})
+			common.Must(err)
+			common.Must(instance.AddFeature(disp))
+			ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+			cfg := makeF5DNSConfig("dns-root", tc.serverAddr, false)
+			cfg.NameServer[0].Tag = "custom-dns-tag"
+			root, err := New(ctx, cfg)
+			common.Must(err)
+			common.Must(root.Start())
+			t.Cleanup(func() { _ = root.Close() })
+
+			netGen := internet.PathGeneration()
+			g1Key := routing.DNSContextKey{
+				Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "g1"},
+				Member:            "exit-a",
+				OwnerGeneration:   1,
+				NetworkGeneration: netGen,
+			}
+			fixedKey := routing.DNSContextKey{
+				Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerFixed},
+				Member:            "exit-b",
+				OwnerGeneration:   1,
+				NetworkGeneration: netGen,
+			}
+
+			if got := f5LookupIP(t, root, g1Key, "g1.test", false); got != "10.1.0.1" {
+				t.Fatalf("custom-tag G1 = %s, want 10.1.0.1", got)
+			}
+			if got := f5LookupIP(t, root, fixedKey, "fixed.test", false); got != "10.2.0.2" {
+				t.Fatalf("custom-tag fixed exit-b = %s, want 10.2.0.2", got)
+			}
+			if disp.dialCount("default") != 0 {
+				t.Fatalf("pinned policy/fixed custom-tag lookups leaked %d dials to default", disp.dialCount("default"))
+			}
+			if disp.dialCount("exit-a") != 1 || disp.dialCount("exit-b") != 1 {
+				t.Fatalf("expected 1 dial each on exit-a/exit-b, got exit-a=%d exit-b=%d",
+					disp.dialCount("exit-a"), disp.dialCount("exit-b"))
+			}
+
+			// Legacy non-pinned lookup keeps routing by the resolver's custom inbound tag.
+			ips, _, err := root.LookupIP("plain.test", dns.IPOption{IPv4Enable: true})
+			if err != nil || len(ips) != 1 || ips[0].String() != "10.8.0.8" {
+				t.Fatalf("legacy non-pinned custom-tag lookup = %v (%v), want 10.8.0.8", ips, err)
+			}
+			disp.mu.Lock()
+			lastCtx := disp.ctxs[len(disp.ctxs)-1]
+			disp.mu.Unlock()
+			in := session.InboundFromContext(lastCtx)
+			if in == nil || in.Tag != "custom-dns-tag" {
+				t.Fatalf("legacy non-pinned lookup inbound tag = %v, want custom-dns-tag", in)
+			}
+			if forced := session.GetForcedOutboundTagFromContext(lastCtx); forced != "" {
+				t.Fatalf("legacy non-pinned lookup unexpectedly forced outbound %q", forced)
+			}
+		})
+	}
+}

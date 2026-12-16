@@ -295,7 +295,7 @@ func (k DNSContextKey) OwnerSlot() DNSOwnerSlot {
 
 // PinEgress reports whether resolver connections for k must pin egress to k.Member.
 func (k DNSContextKey) PinEgress() bool {
-	return k.Member != "" && k.Owner.Role == FlowOwnerPolicyGroup
+	return k.Member != "" && (k.Owner.Role == FlowOwnerPolicyGroup || k.Owner.Role == FlowOwnerFixed)
 }
 
 type (

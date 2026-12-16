@@ -160,6 +160,9 @@ func LookupForIPContext(ctx context.Context, domain string, strategy DomainStrat
 		IPv4Enable: (localAddr == nil && strategy.PreferIP4()) || (localAddr != nil && localAddr.Family().IsIPv4() && (strategy.PreferIP4() || strategy.FallbackIP4())),
 		IPv6Enable: (localAddr == nil && strategy.PreferIP6()) || (localAddr != nil && localAddr.Family().IsIPv6() && (strategy.PreferIP6() || strategy.FallbackIP6())),
 	})
+	if dns.IsTerminalContextError(err) {
+		return nil, err
+	}
 	{ // Resolve fallback
 		if (len(ips) == 0 || err != nil) && strategy.HasFallback() && localAddr == nil {
 			ips, _, err = lookupIPForContext(ctx, dnsClient, domain, dns.IPOption{
@@ -453,7 +456,7 @@ func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig
 		ips, err := LookupForIPContext(ctx, dest.Address.Domain(), finalStrategy, src)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
-			if sockopt.DomainStrategy.ForceIP() {
+			if sockopt.DomainStrategy.ForceIP() || dns.IsTerminalContextError(err) {
 				return nil, err
 			}
 		} else if isScheduledProbe(ctx) {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/transport/internet/finalmask"
 	"github.com/xtls/xray-core/transport/internet/finalmask/salamander"
 	"github.com/xtls/xray-core/transport/internet/finalmask/udphop"
@@ -153,7 +154,7 @@ func UDPCandidates(ctx context.Context, dest net.Destination, sockopt *SocketCon
 		resolved, err := LookupForIPContext(ctx, domain, strategy, src)
 		if err != nil {
 			errors.LogErrorInner(ctx, err, "failed to resolve ip")
-			if sockopt.DomainStrategy.ForceIP() {
+			if sockopt.DomainStrategy.ForceIP() || dns.IsTerminalContextError(err) {
 				return nil, err
 			}
 		}

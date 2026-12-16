@@ -24,6 +24,7 @@ import (
 	"github.com/xtls/xray-core/common/task"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/policy"
 	routing_session "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/features/stats"
@@ -350,6 +351,9 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 					ips, err := internet.LookupForIPContext(ctx, dialDest.Address.Domain(), strategy, outGateway)
 					if err != nil { // non-force may still dial with system DNS
 						errors.LogInfoInner(ctx, err, "failed to get IP address for domain ", dialDest.Address.Domain())
+						if dns.IsTerminalContextError(err) {
+							return err
+						}
 						if strategy.ForceIP() {
 							return retry.Again(err) // retry
 						}
@@ -700,8 +704,8 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 					if strategy := w.Handler.resolveStrategy; strategy.HasStrategy() {
 						ips, err := internet.LookupForIPContext(lookupCtx, b.UDP.Address.Domain(), strategy, w.OutGateway)
 						if err != nil {
-							// drop packet if resolve failed when forceIP
-							if strategy.ForceIP() {
+							// drop packet if resolve failed when forceIP or on terminal F5 context error
+							if strategy.ForceIP() || dns.IsTerminalContextError(err) {
 								b.Release()
 								continue
 							}

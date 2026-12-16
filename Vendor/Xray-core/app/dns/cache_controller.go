@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/signal/pubsub"
 	"github.com/xtls/xray-core/common/task"
@@ -367,7 +366,15 @@ func (c *CacheController) updateRecord(req *dnsRequest, rep *IPRecord) {
 		closed := c.closed
 		c.RUnlock()
 		if !closed {
-			common.Must(c.cacheCleanup.Start())
+			// Cleanup.Start returns a benign "nothing to do. stopping..." error if Close()
+			// concurrently closed/emptied the controller before the task ran; never panic.
+			_ = c.cacheCleanup.Start()
+			c.RLock()
+			closedAfter := c.closed
+			c.RUnlock()
+			if closedAfter {
+				_ = c.cacheCleanup.Close()
+			}
 		}
 	}
 }

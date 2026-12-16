@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	goerrors "errors"
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
@@ -18,6 +19,12 @@ var ErrContextLimitExceeded = errors.New("dns context limit exceeded")
 // ErrStaleContext is returned when a lookup arrives with an F5 DNS context generation already
 // superseded by a newer active context in the same owner slot.
 var ErrStaleContext = errors.New("stale dns context")
+
+// IsTerminalContextError reports whether err is a fail-closed F5 DNS context error that callers
+// must propagate immediately without falling through to system DNS or fallback retries.
+func IsTerminalContextError(err error) bool {
+	return goerrors.Is(err, ErrContextLimitExceeded) || goerrors.Is(err, ErrStaleContext)
+}
 
 // ContextClient is implemented by a DNS Client that resolves lookups inside the isolated F5 DNS
 // context carried on ctx (or falls back to its base view when ctx carries none) (Elarni F5).

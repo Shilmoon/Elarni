@@ -179,7 +179,6 @@ func New(ctx context.Context, config *Config) (*DNS, error) {
 		if err != nil {
 			return nil, errors.New("failed to create client").Base(err)
 		}
-		client.customTag = len(ns.Tag) > 0 && ns.Tag != defaultTag
 		clients = append(clients, client)
 	}
 

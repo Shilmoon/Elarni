@@ -2,6 +2,9 @@ package dns
 
 import (
 	"context"
+	"fmt"
+	gonet "net"
+	"net/url"
 	"runtime"
 	"sync"
 	"testing"
@@ -9,10 +12,12 @@ import (
 	"weak"
 
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/dns"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport/internet"
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 // Elarni: what a name server retired for a grace closes with the name server, not when the grace
@@ -344,4 +349,248 @@ func TestRetiredF5DNSContextIsNotHeldByStoppedTimer(t *testing.T) {
 		runtime.GC()
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// Regression for Round 1 Finding #1: Close() racing with periodic cleanup Start() in
+// CacheController.updateRecord and ClassicNameServer.addPendingRequest must never panic.
+func TestPeriodicCleanupStartRacingCloseDoesNotPanic(t *testing.T) {
+	t.Run("cache_controller_synchronized_close", func(t *testing.T) {
+		cc := NewCacheController("test-cc", false, false, 0)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		origExec := cc.cacheCleanup.Execute
+		cc.cacheCleanup.Execute = func() error {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+			return origExec()
+		}
+
+		panicCh := make(chan any, 1)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() {
+				if r := recover(); r != nil {
+					panicCh <- r
+				}
+			}()
+			cc.updateRecord(
+				&dnsRequest{domain: "site.test.", reqType: dnsmessage.TypeA, start: time.Now()},
+				&IPRecord{IP: []net.IP{net.ParseIP("10.0.0.1")}, Expire: time.Now().Add(time.Minute)},
+			)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("cacheCleanup.Execute never entered")
+		}
+		common.Must(cc.Close())
+		close(release)
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("updateRecord did not finish")
+		}
+		select {
+		case p := <-panicCh:
+			t.Fatalf("updateRecord panicked during concurrent Close(): %v", p)
+		default:
+		}
+	})
+
+	t.Run("classic_udp_synchronized_close", func(t *testing.T) {
+		disp := newF5TestDispatcher(func(_, _ string) controlledDNSAnswer {
+			return controlledDNSAnswer{ip: [4]byte{10, 0, 0, 1}}
+		})
+		udpNS := NewClassicNameServer(net.UDPDestination(net.ParseAddress("192.0.2.53"), 53), disp, false, false, 0, nil)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		origExec := udpNS.requestsCleanup.Execute
+		udpNS.requestsCleanup.Execute = func() error {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+			return origExec()
+		}
+
+		panicCh := make(chan any, 1)
+		resCh := make(chan bool, 1)
+		go func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicCh <- r
+				}
+			}()
+			ok := udpNS.addPendingRequest(&udpDnsRequest{
+				dnsRequest: dnsRequest{msg: &dnsmessage.Message{Header: dnsmessage.Header{ID: 42}}},
+				ctx:        context.Background(),
+			})
+			resCh <- ok
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("requestsCleanup.Execute never entered")
+		}
+		common.Must(udpNS.Close())
+		close(release)
+
+		select {
+		case p := <-panicCh:
+			t.Fatalf("addPendingRequest panicked during concurrent Close(): %v", p)
+		case ok := <-resCh:
+			if ok {
+				t.Fatal("addPendingRequest returned true after Close()")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("addPendingRequest did not finish")
+		}
+	})
+}
+
+// Regression for Round 1 Finding #5: QUICNameServer must not hold its mutex across handshakes,
+// so direct Close() returns promptly and F5 context retirement vacates within the 20 ms drain grace
+// even against a silent loopback UDP peer.
+func TestQUICNameServerRetireAndCloseDoNotBlockOnSilentPeer(t *testing.T) {
+	silentPeer, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silentPeer.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, rerr := silentPeer.ReadFrom(buf); rerr != nil {
+				return
+			}
+		}
+	}()
+	port := silentPeer.LocalAddr().(*gonet.UDPAddr).Port
+	rawURL := fmt.Sprintf("quic+local://127.0.0.1:%d", port)
+
+	t.Run("direct_close_during_stalled_handshake", func(t *testing.T) {
+		u, err := url.Parse(rawURL)
+		common.Must(err)
+		ns, err := NewQUICNameServer(u, false, false, 0, nil)
+		common.Must(err)
+
+		queryErr := make(chan error, 1)
+		go func() {
+			_, _, qerr := ns.QueryIP(context.Background(), "silent.test", dns.IPOption{IPv4Enable: true})
+			queryErr <- qerr
+		}()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			ns.RLock()
+			dialing := ns.dialing != nil
+			ns.RUnlock()
+			if dialing {
+				break
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		ns.RLock()
+		dialing := ns.dialing != nil
+		ns.RUnlock()
+		if !dialing {
+			t.Fatal("QUICNameServer never entered handshake")
+		}
+
+		start := time.Now()
+		common.Must(ns.Close())
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("QUICNameServer.Close() blocked for %v during stalled handshake, want < 500ms", elapsed)
+		}
+		select {
+		case qerr := <-queryErr:
+			if qerr == nil {
+				t.Fatal("stalled QUIC query unexpectedly succeeded after Close()")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("stalled QUIC query did not exit promptly after Close()")
+		}
+	})
+
+	t.Run("context_retire_vacates_within_20ms_drain_grace", func(t *testing.T) {
+		disp := newF5TestDispatcher(func(_, _ string) controlledDNSAnswer {
+			return controlledDNSAnswer{ip: [4]byte{10, 0, 0, 1}}
+		})
+		instance, err := core.New(&core.Config{})
+		common.Must(err)
+		common.Must(instance.AddFeature(disp))
+		ctx := context.WithValue(context.Background(), core.XrayKey(1), instance)
+		root, err := New(ctx, makeF5DNSConfig("dns-quic", rawURL, false))
+		common.Must(err)
+		root.SetContextDrainGrace(20 * time.Millisecond)
+		common.Must(root.Start())
+		t.Cleanup(func() { _ = root.Close() })
+
+		k1 := routing.DNSContextKey{
+			Owner:             routing.FlowOwnerKey{Role: routing.FlowOwnerPolicyGroup, PolicyGroup: "g1"},
+			Member:            "exit-silent",
+			OwnerGeneration:   1,
+			NetworkGeneration: internet.PathGeneration(),
+		}
+		lookupDone := make(chan error, 1)
+		go func() {
+			_, _, lerr := root.LookupIPContext(routing.ContextWithDNSContext(context.Background(), k1), "silent.test", dns.IPOption{IPv4Enable: true})
+			lookupDone <- lerr
+		}()
+
+		pool := root.contextPool()
+		var qns *QUICNameServer
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			pool.mu.Lock()
+			if dc := pool.active[k1]; dc != nil {
+				for _, cl := range dc.clients {
+					if s, ok := cl.server.(*QUICNameServer); ok {
+						qns = s
+						break
+					}
+				}
+			}
+			pool.mu.Unlock()
+			if qns != nil {
+				qns.RLock()
+				dialing := qns.dialing != nil
+				qns.RUnlock()
+				if dialing {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		if qns == nil {
+			t.Fatal("QUIC context never became active")
+		}
+
+		start := time.Now()
+		root.RetirePolicyGroup("g1", 2)
+
+		vacateDeadline := time.Now().Add(500 * time.Millisecond)
+		for root.RetiringContextCount() != 0 && time.Now().Before(vacateDeadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if retiring := root.RetiringContextCount(); retiring != 0 {
+			t.Fatalf("retired QUIC context remained in retiring pool (%d) after %v (drain grace 20ms)", retiring, time.Since(start))
+		}
+		select {
+		case lerr := <-lookupDone:
+			if lerr == nil {
+				t.Fatal("stalled QUIC lookup unexpectedly succeeded after drain grace")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("stalled QUIC lookup did not return promptly after drain grace")
+		}
+	})
 }
