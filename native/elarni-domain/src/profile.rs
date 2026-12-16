@@ -3421,7 +3421,7 @@ fn rule_tcp_udp_coverage(rule: &Value) -> (bool, bool) {
         Some(Value::String(s)) => {
             let (mut tcp, mut udp) = (false, false);
             for part in s.split(',') {
-                match part.trim().to_ascii_lowercase().as_str() {
+                match part.to_ascii_lowercase().as_str() {
                     "tcp" => tcp = true,
                     "udp" => udp = true,
                     _ => {}
@@ -3436,7 +3436,7 @@ fn rule_tcp_udp_coverage(rule: &Value) -> (bool, bool) {
             let (mut tcp, mut udp) = (false, false);
             for item in arr {
                 if let Some(s) = item.as_str() {
-                    match s.trim().to_ascii_lowercase().as_str() {
+                    match s.to_ascii_lowercase().as_str() {
                         "tcp" => tcp = true,
                         "udp" => udp = true,
                         _ => {}
@@ -3449,13 +3449,17 @@ fn rule_tcp_udp_coverage(rule: &Value) -> (bool, bool) {
     }
 }
 
-fn port_value_covers_all_ports(v: &Value) -> bool {
+fn parse_xray_port_u16(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok()
+}
+
+fn port_value_covers_all_ports(v: &Value, require_zero: bool) -> bool {
     match v {
         Value::Null => true,
         Value::String(raw) => {
-            if raw.trim().is_empty() {
-                return true;
-            }
             let mut ranges: Vec<(u32, u32)> = Vec::new();
             for part in raw.split(',') {
                 let trimmed = part.trim();
@@ -3463,10 +3467,10 @@ fn port_value_covers_all_ports(v: &Value) -> bool {
                     continue;
                 }
                 let (from, to) = if let Some((a, b)) = trimmed.split_once('-') {
-                    let Ok(from) = a.trim().parse::<u16>() else {
+                    let Some(from) = parse_xray_port_u16(a) else {
                         return false;
                     };
-                    let Ok(to) = b.trim().parse::<u16>() else {
+                    let Some(to) = parse_xray_port_u16(b) else {
                         return false;
                     };
                     if from > to {
@@ -3474,7 +3478,7 @@ fn port_value_covers_all_ports(v: &Value) -> bool {
                     }
                     (u32::from(from), u32::from(to))
                 } else {
-                    let Ok(port) = trimmed.parse::<u16>() else {
+                    let Some(port) = parse_xray_port_u16(trimmed) else {
                         return false;
                     };
                     (u32::from(port), u32::from(port))
@@ -3485,20 +3489,21 @@ fn port_value_covers_all_ports(v: &Value) -> bool {
                 return false;
             }
             ranges.sort_unstable();
+            let min_port = if require_zero { 0 } else { 1 };
             let mut cur_start = ranges[0].0;
             let mut cur_end = ranges[0].1;
             for (start, end) in ranges.into_iter().skip(1) {
                 if start <= cur_end.saturating_add(1) {
                     cur_end = cur_end.max(end);
                 } else {
-                    if cur_start <= 1 && cur_end >= 65_535 {
+                    if cur_start <= min_port && cur_end >= 65_535 {
                         return true;
                     }
                     cur_start = start;
                     cur_end = end;
                 }
             }
-            cur_start <= 1 && cur_end >= 65_535
+            cur_start <= min_port && cur_end >= 65_535
         }
         _ => false,
     }
@@ -5529,7 +5534,6 @@ fn rule_covers_tcp_and_udp(rule: &Value) -> bool {
 
 fn value_is_empty_condition(v: &Value) -> bool {
     v.is_null()
-        || v.as_str().is_some_and(str::is_empty)
         || v.as_array().is_some_and(Vec::is_empty)
         || v.as_object().is_some_and(serde_json::Map::is_empty)
 }
@@ -5538,7 +5542,8 @@ fn rule_has_only_catchall_keys(obj: &serde_json::Map<String, Value>) -> bool {
     obj.iter().all(|(k, v)| match k.as_str() {
         "type" | "network" | "inboundTag" | "outboundTag" | "balancerTag" | "ruleTag"
         | "fallback" | "domainMatcher" => true,
-        "port" | "sourcePort" | "localPort" => port_value_covers_all_ports(v),
+        "port" => port_value_covers_all_ports(v, false),
+        "sourcePort" | "localPort" | "vlessRoute" => port_value_covers_all_ports(v, true),
         _ => value_is_empty_condition(v),
     })
 }

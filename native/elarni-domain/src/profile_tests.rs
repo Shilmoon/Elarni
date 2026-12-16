@@ -14646,5 +14646,153 @@ mod endpoint_ownership_readiness_tests {
                 assert_eq!(tail[1]["network"], "tcp");
             }
         }
+
+        // R2 Finding 2 (plus Xray PortList / StringList / NetworkList siblings): an earlier rule
+        // with an explicitly empty/non-matching condition (`port: " "`, `port: ""`, `port: ","`,
+        // `sourcePort: " "`, `localPort: " "`, `vlessRoute: ""`, `vlessRoute: " "`, `protocol: ""`,
+        // `network: "tcp, udp"`) does NOT match all traffic in Xray, so the subsequent `MATCH,AUTO`
+        // rule remains the effective default: owned DNS must pin to AUTO's managed balancer and
+        // readiness must fail closed when all AUTO members are unavailable (legacy & v2 routes).
+        for (label, non_catchall_rule) in [
+            (
+                "whitespace port",
+                json!({"type": "field", "network": "tcp,udp", "port": " ", "outboundTag": "other"}),
+            ),
+            (
+                "empty string port",
+                json!({"type": "field", "network": "tcp,udp", "port": "", "outboundTag": "other"}),
+            ),
+            (
+                "comma-only port",
+                json!({"type": "field", "network": "tcp,udp", "port": ",", "outboundTag": "other"}),
+            ),
+            (
+                "whitespace sourcePort",
+                json!({"type": "field", "network": "tcp,udp", "sourcePort": " ", "outboundTag": "other"}),
+            ),
+            (
+                "whitespace localPort",
+                json!({"type": "field", "network": "tcp,udp", "localPort": " ", "outboundTag": "other"}),
+            ),
+            (
+                "empty vlessRoute",
+                json!({"type": "field", "network": "tcp,udp", "vlessRoute": "", "outboundTag": "other"}),
+            ),
+            (
+                "whitespace vlessRoute",
+                json!({"type": "field", "network": "tcp,udp", "vlessRoute": " ", "outboundTag": "other"}),
+            ),
+            (
+                "empty string protocol",
+                json!({"type": "field", "network": "tcp,udp", "protocol": "", "outboundTag": "other"}),
+            ),
+            (
+                "space-padded network string",
+                json!({"type": "field", "network": "tcp, udp", "outboundTag": "other"}),
+            ),
+        ] {
+            let prof = json!({
+                "outbounds": [
+                    socks("other", "other.test", 1080),
+                    socks("one", "one.test", 1081),
+                    socks("two", "two.test", 1082),
+                    {"tag": "AUTO", "protocol": "blackhole", "settings": {}}
+                ],
+                "elarniGroups": [
+                    {"name": "AUTO", "type": "url-test", "options": ["one", "two"], "intervalSeconds": 180, "toleranceMs": 50}
+                ],
+                "routing": {
+                    "rules": [
+                        non_catchall_rule,
+                        {"type": "field", "network": "tcp,udp", "outboundTag": "AUTO"}
+                    ]
+                }
+            });
+
+            let compiled_legacy = compile_profile(
+                prof.clone(),
+                Some(&legacy_routes),
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_v1,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label} legacy compile failed: {e:?}"));
+            let compiled_v2 = compile_profile_v2(
+                prof,
+                &v2_routes,
+                1080,
+                PacketBackend::NativeTun2Proxy,
+                1500,
+                &rt_v1,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{label} v2 compile failed: {e:?}"));
+
+            for (route_kind, compiled) in [("legacy", &compiled_legacy), ("v2", &compiled_v2)] {
+                let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
+                let manifest = compiled
+                    .policy_manifest
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{label}/{route_kind} missing policy_manifest"));
+                let expected_bal = &manifest.groups[0].balancer;
+
+                let dns_rule = cfg["routing"]["rules"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["inboundTag"] == json!(["elarni-dns-client"]))
+                    .unwrap_or_else(|| {
+                        panic!("{label}/{route_kind} missing elarni-dns-client rule")
+                    });
+                assert_eq!(
+                    dns_rule["balancerTag"].as_str(),
+                    Some(expected_bal.as_str()),
+                    "{label}/{route_kind} non-catchall earlier rule stole DNS pin: {dns_rule}"
+                );
+                assert!(
+                    dns_rule.get("outboundTag").is_none(),
+                    "{label}/{route_kind} DNS rule must not pin to `other`: {dns_rule}"
+                );
+
+                let prep_opts = PrepareOptions {
+                    policy_manifest: Some(manifest),
+                    failover: compiled.failover.as_ref(),
+                    raw_config_bytes: Some(&compiled.config),
+                    allow_recovery_fallback: false,
+                };
+                let resolved = BTreeMap::from([("other.test".into(), "127.0.0.1".into())]);
+                let unavailable = BTreeSet::from(["one.test".into(), "two.test".into()]);
+                let eval = evaluate_prepare_config(
+                    cfg.clone(),
+                    &resolved,
+                    &unavailable,
+                    true,
+                    &BTreeSet::new(),
+                    &prep_opts,
+                )
+                .expect("evaluate_prepare_config");
+                assert!(
+                    !eval.readiness.default_ready && !eval.readiness.primary_usable,
+                    "{label}/{route_kind} non-catchall earlier rule bypassed dead AUTO readiness: {:?}",
+                    eval.readiness
+                );
+                assert!(
+                    matches!(
+                        prepare_config_with_manifest(
+                            cfg,
+                            &resolved,
+                            &unavailable,
+                            true,
+                            &BTreeSet::new(),
+                            &prep_opts,
+                        ),
+                        Err(CompileError::InvalidOutbound)
+                    ),
+                    "{label}/{route_kind} prepare_config_with_manifest must fail closed"
+                );
+            }
+        }
     }
 }

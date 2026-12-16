@@ -823,11 +823,19 @@ fn group_map(config: &Value) -> BTreeMap<String, (String, Option<String>)> {
         .collect()
 }
 
-/// Effective previous group state with explicit user `groupOverrides` taking precedence over
-/// stale provider `selected` choices on `select` groups.
+/// Effective previous group state used to determine which groups were previously non-Direct.
+///
+/// Explicit user `"DIRECT"` overrides take precedence over stale `old.config` selections on
+/// `select` groups. Non-`"DIRECT"` overrides are applied only when they resolve to a non-Direct
+/// destination (closing the loophole where a `DIRECT` default in `old.config` hid a non-Direct
+/// override, while preventing a previously rejected indirect override like `PROXY -> one` after
+/// `one` became `freedom` from fabricating prior consent to `DIRECT` on subsequent refreshes).
 fn previous_effective_groups(old: &PreviousNode) -> BTreeMap<String, (String, Option<String>)> {
     let mut groups = group_map(&old.config);
     for (name, choice) in &old.group_overrides {
+        if choice != "DIRECT" {
+            continue;
+        }
         match groups.get_mut(name) {
             Some((kind, selected)) if kind == "select" => {
                 *selected = Some(choice.clone());
@@ -836,6 +844,35 @@ fn previous_effective_groups(old: &PreviousNode) -> BTreeMap<String, (String, Op
             None => {
                 groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
             }
+        }
+    }
+    let non_direct_overrides: Vec<(&String, &String)> = old
+        .group_overrides
+        .iter()
+        .filter(|(_, choice)| choice.as_str() != "DIRECT")
+        .collect();
+    for _pass in 0..non_direct_overrides.len() {
+        let mut changed = false;
+        for &(name, choice) in &non_direct_overrides {
+            if target_resolves_to_direct_with_groups(&old.config, &groups, choice) {
+                continue;
+            }
+            match groups.get_mut(name) {
+                Some((kind, selected)) if kind == "select" => {
+                    if selected.as_deref() != Some(choice.as_str()) {
+                        *selected = Some(choice.clone());
+                        changed = true;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    groups.insert(name.clone(), ("select".to_owned(), Some(choice.clone())));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
     groups

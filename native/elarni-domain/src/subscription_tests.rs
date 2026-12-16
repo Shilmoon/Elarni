@@ -1282,5 +1282,131 @@ fn refresh_blocks_indirect_direct_retarget_fake_reject_1024_limits_and_preserves
             reply["nodes"][0]["config"]["elarniGroups"][0]["selected"], "two",
             "cap={cap} prior non-Direct override must still prevent implicit DIRECT fallback: {reply}"
         );
+
+        // R2 Finding 1 (caps 0 & 1): repeated refreshes with retained stale indirect override
+        // (`PROXY -> one` where `one` became `freedom` OR a `select -> DIRECT` group) must stay
+        // non-Direct on the 2nd (and 3rd) refresh instead of treating the stale override as prior
+        // consent to DIRECT.
+        for (case_label, refreshed_cfg, expect_selected, expect_proto) in [
+            (
+                "retargeted freedom with surviving socks",
+                json!({
+                    "outbounds": [
+                        {"tag": "one", "protocol": "freedom", "settings": {}},
+                        socks("two", "two.test", 1082),
+                        {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                        {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+                    ],
+                    "elarniGroups": [
+                        {"name": "PROXY", "type": "select", "options": ["one", "two", "DIRECT"], "selected": "one"}
+                    ],
+                    "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+                }),
+                Some("two"),
+                "socks",
+            ),
+            (
+                "retargeted nested select->DIRECT group",
+                retargeted_group_cfg.clone(),
+                Some("two"),
+                "socks",
+            ),
+            (
+                "retargeted freedom-only fails closed to blackhole",
+                retargeted_freedom_only.clone(),
+                None,
+                "blackhole",
+            ),
+        ] {
+            let (st1, reply1) = call(
+                "subscriptionMerge",
+                json!({
+                    "policyGroupImportVersion": cap,
+                    "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_cfg, "name": "Clash",
+                                  "groupOverrides": {"PROXY": "one"}}],
+                    "imported": [{"format": "xrayProfile", "config": refreshed_cfg, "name": "Clash"}],
+                    "now": 100.0
+                }),
+            );
+            assert_eq!(st1, ELARNI_STATUS_OK, "cap={cap} {case_label} r1: {reply1}");
+            let merged1 = reply1["nodes"][0]["config"]
+                .as_object()
+                .map(|_| reply1["nodes"][0]["config"].clone())
+                .unwrap_or_else(|| refreshed_cfg.clone());
+            assert_eq!(
+                compiled_proxy_protocol(&merged1, cap),
+                expect_proto,
+                "cap={cap} {case_label} r1 protocol mismatch: {merged1}"
+            );
+
+            // Second identical refresh: callers retain `groupOverrides: {"PROXY": "one"}` on top
+            // of the stored `merged1` config.
+            let (st2, reply2) = call(
+                "subscriptionMerge",
+                json!({
+                    "policyGroupImportVersion": cap,
+                    "previous": [{"id": "n1", "format": "xrayProfile", "config": merged1, "name": "Clash",
+                                  "groupOverrides": {"PROXY": "one"}}],
+                    "imported": [{"format": "xrayProfile", "config": refreshed_cfg, "name": "Clash"}],
+                    "now": 200.0
+                }),
+            );
+            assert_eq!(st2, ELARNI_STATUS_OK, "cap={cap} {case_label} r2: {reply2}");
+            let merged2 = reply2["nodes"][0]["config"]
+                .as_object()
+                .map(|_| reply2["nodes"][0]["config"].clone())
+                .unwrap_or_else(|| refreshed_cfg.clone());
+            if let Some(expected_sel) = expect_selected {
+                let proxy_sel = merged2["elarniGroups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|g| g["name"] == "PROXY")
+                    .and_then(|g| g["selected"].as_str());
+                assert_eq!(
+                    proxy_sel,
+                    Some(expected_sel),
+                    "cap={cap} {case_label} r2 must stay on {expected_sel}: {merged2}"
+                );
+            }
+            assert_eq!(
+                compiled_proxy_protocol(&merged2, cap),
+                expect_proto,
+                "cap={cap} {case_label} r2 must not revert to freedom: {merged2}"
+            );
+        }
+
+        // R2 Finding 1 multi-hop non-Direct override symmetry: when old.config defaulted both
+        // PROXY and SUB to DIRECT, but stored overrides chose PROXY -> SUB -> one (socks),
+        // removing `one` and defaulting to DIRECT must still keep PROXY non-Direct (`two`).
+        let prev_multihop_direct = json!({
+            "outbounds": [
+                socks("one", "one.test", 1081),
+                socks("two", "two.test", 1082),
+                {"tag": "SUB", "protocol": "blackhole", "settings": {}},
+                {"tag": "PROXY", "protocol": "blackhole", "settings": {}},
+                {"tag": "DIRECT", "protocol": "freedom", "settings": {}}
+            ],
+            "elarniGroups": [
+                {"name": "SUB", "type": "select", "options": ["DIRECT", "one"], "selected": "DIRECT"},
+                {"name": "PROXY", "type": "select", "options": ["DIRECT", "SUB"], "selected": "DIRECT"}
+            ],
+            "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+        });
+        let (st, reply) = call(
+            "subscriptionMerge",
+            json!({
+                "policyGroupImportVersion": cap,
+                "previous": [{"id": "n1", "format": "xrayProfile", "config": prev_multihop_direct, "name": "Clash",
+                              "groupOverrides": {"PROXY": "SUB", "SUB": "one"}}],
+                "imported": [{"format": "xrayProfile", "config": refreshed_direct_default, "name": "Clash"}],
+                "now": 100.0
+            }),
+        );
+        assert_eq!(st, ELARNI_STATUS_OK, "cap={cap} multihop: {reply}");
+        assert_eq!(
+            reply["nodes"][0]["config"]["elarniGroups"][0]["selected"], "two",
+            "cap={cap} multihop non-Direct override must still block silent DIRECT: {reply}"
+        );
     }
 }
