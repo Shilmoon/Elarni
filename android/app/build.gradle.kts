@@ -49,6 +49,9 @@ val prepareNotices = tasks.register<Sync>("prepareNotices") {
     into(layout.buildDirectory.dir("generated/notices"))
 }
 tasks.named("preBuild") { dependsOn(prepareNotices) }
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    inputs.file(rootProject.file("../native/elarni-domain/tests/fixtures/protection_and_wifi.json"))
+}
 kotlin { jvmToolchain(17) }
 dependencies {
     implementation(files("../../.build/android-native/elarni-libxray.aar"))

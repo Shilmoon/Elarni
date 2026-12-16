@@ -56,8 +56,11 @@ final class IOSVPNController {
   /// stopping the failed provider would drop its routes and leak traffic, so the failed tunnel stays blocking until
   /// the user explicitly disconnects or reconnects.
   func allowsAutomaticProviderRestart(settings: IOSTunnelSettings) -> Bool {
-    !settings.retainsProtection
-      && (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
+    AppleProtectionPolicy.allowsAutomaticProviderRestart(
+      includeAllNetworks: settings.includeAllNetworks,
+      protectOnFailure: settings.protectOnFailure,
+      installedIncludeAllNetworks: (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true
+    )
   }
   var extensionID: String { (Bundle.main.bundleIdentifier ?? "com.elarni.ios.Elarni") + ".ElarniPacketTunnel" }
   var savedPlan: Data? { (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration?["planPayload"] as? Data }
@@ -161,20 +164,19 @@ final class IOSVPNController {
     tunnel.providerBundleIdentifier = extensionID
     tunnel.serverAddress = "Elarni"
     tunnel.providerConfiguration = ["planPayload": data, "planDigest": Data(SHA256.hash(data: data))]
-    tunnel.includeAllNetworks = settings.includeAllNetworks
-    tunnel.enforceRoutes = settings.enforceRoutes
-    tunnel.disconnectOnSleep = settings.disconnectOnSleep
+    let protection = settings.protectionSettings
+    protection.apply(to: tunnel)
     selected.protocolConfiguration = tunnel
     selected.localizedDescription = "Elarni"
     selected.isEnabled = true
     // As on macOS, failure protection keeps On Demand so iOS replaces a dead provider.
-    if allowOnDemand && (settings.onDemandEnabled || settings.retainsProtection) {
-      let rule = NEOnDemandRuleConnect(); rule.interfaceTypeMatch = .any
-      selected.onDemandRules = [rule]; selected.isOnDemandEnabled = true
-    } else if settings.connectOnUntrustedWiFi == true && untrustedWiFiArmed() {
-      selected.onDemandRules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: settings.trustedWiFiNetworks ?? [])
-      selected.isOnDemandEnabled = true
-    } else { selected.onDemandRules = nil; selected.isOnDemandEnabled = false }
+    let rules = AppleProtectionPolicy.onDemandRules(
+      allowOnDemand: allowOnDemand,
+      settings: protection,
+      untrustedWiFiArmed: untrustedWiFiArmed()
+    )
+    selected.onDemandRules = rules.isEmpty ? nil : rules
+    selected.isOnDemandEnabled = !rules.isEmpty
     do { try await selected.saveToPreferences() }
     catch {
       // The system kept what it had, and so does this copy of it: `savedPlan` is what a start by the system

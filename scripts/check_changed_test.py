@@ -118,6 +118,18 @@ class CheckChangedSelection(unittest.TestCase):
             sorted(['android', 'flutter', 'go', 'rust', 'windows'] + LINT)
             if DESKTOP else ['android', 'flutter', 'go', 'ios', 'rust', 'swift'],
         )
+    def test_protection_and_wifi_fixture_selects_all_replaying_checks(self):
+        path = 'native/elarni-domain/tests/fixtures/protection_and_wifi.json'
+        self.write(path)
+        self.assertEqual(
+            self.selection()[0],
+            sorted(['android', 'flutter', 'rust', 'windows'] + LINT)
+            if DESKTOP else ['android', 'flutter', 'ios', 'rust', 'swift'],
+        )
+        (self.root / path).unlink()
+        test_path = 'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt'
+        self.write(test_path)
+        self.assertEqual(self.selection(), (['android'], ''))
 
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
@@ -358,6 +370,7 @@ class CIJobSelection(unittest.TestCase):
     def test_code_shared_by_the_platforms_runs_every_job(self):
         for path in ('lib/app.dart', 'test/app_test.dart', 'Vendor/Xray-core/proxy/tuic/client.go', 'native/elarni-domain/src/lib.rs',
                      'native/elarni-domain/tests/fixtures/probe_schedule.json',
+                     'native/elarni-domain/tests/fixtures/protection_and_wifi.json',
                      'scripts/check-tests', '.github/workflows/checks.yml', 'pubspec.lock', 'include/elarni_ffi.h', 'mise.toml'):
             self.assertEqual(self.jobs(path), self.ALL, path)
 

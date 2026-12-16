@@ -288,7 +288,12 @@ extension TunnelMethodChannel {
         try await setOnDemand(selected,
           enabled: settingsStore.current.onDemandEnabled && !automationConfiguration.enabled,
           retainingProtection: settingsStore.current.retainsProtection,
-          untrustedWiFi: untrustedWiFiArmed && !automationConfiguration.enabled)
+          untrustedWiFi: AppleProtectionPolicy.isUntrustedWiFiArmed(
+            connectOnUntrustedWiFi: settingsStore.current.connectOnUntrustedWiFi,
+            coordinatorArmed: commands.untrustedWiFiArmed,
+            intentConnected: true,
+            recoveryEnabled: automationConfiguration.enabled
+          ))
         // Reads overlap: the cached manager shows a rule another read is still saving. That read, or the next
         // one, takes the connection over once the system has confirmed the rule.
         guard onDemandWrites == 0 else { return }
@@ -305,8 +310,12 @@ extension TunnelMethodChannel {
   }
   /// Recovery restarts the tunnel itself while connected, so the Wi-Fi rule then waits as On Demand does.
   var untrustedWiFiArmed: Bool {
-    settingsStore.current.connectOnUntrustedWiFi && commands.untrustedWiFiArmed &&
-      (commands.intent != .connected || !automationConfiguration.enabled)
+    AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: settingsStore.current.connectOnUntrustedWiFi,
+      coordinatorArmed: commands.untrustedWiFiArmed,
+      intentConnected: commands.intent == .connected,
+      recoveryEnabled: automationConfiguration.enabled
+    )
   }
   @MainActor
   func setOnDemand(_ selected: NETunnelProviderManager, enabled: Bool,
@@ -314,8 +323,14 @@ extension TunnelMethodChannel {
                            configurationChanged: Bool = false,
                            untrustedWiFi: Bool = false) async throws {
     // Retained protection must let the OS replace a dead provider before app retries run.
-    let rules: [NEOnDemandRule] = (enabled || retainingProtection) ? [NEOnDemandRuleConnect()]
-      : untrustedWiFi ? TunnelCommandCoordinator.untrustedWiFiRules(trusted: settingsStore.current.trustedWiFiNetworks) : []
+    let rules = AppleProtectionPolicy.onDemandRules(
+      allowOnDemand: true,
+      onDemandEnabled: enabled,
+      retainsProtection: retainingProtection,
+      connectOnUntrustedWiFi: settingsStore.current.connectOnUntrustedWiFi,
+      untrustedWiFiArmed: untrustedWiFi,
+      trustedWiFiNetworks: settingsStore.current.trustedWiFiNetworks
+    )
     func policyMatches() -> Bool {
       selected.isOnDemandEnabled == !rules.isEmpty &&
         TunnelCommandCoordinator.sameRules(selected.onDemandRules ?? [], rules)
@@ -660,10 +675,8 @@ extension TunnelMethodChannel {
        installed.providerBundleIdentifier == tunnelProtocol.providerBundleIdentifier,
        installed.serverAddress == tunnelProtocol.serverAddress,
        (installed.providerConfiguration as NSDictionary?)?.isEqual(to: tunnelProtocol.providerConfiguration ?? [:]) == true,
-       installed.includeAllNetworks == tunnelProtocol.includeAllNetworks,
+       settingsStore.current.protectionSettings.matches(installed),
        installed.excludeLocalNetworks == tunnelProtocol.excludeLocalNetworks,
-       installed.enforceRoutes == tunnelProtocol.enforceRoutes,
-       installed.disconnectOnSleep == tunnelProtocol.disconnectOnSleep,
        selected.isEnabled && selected.localizedDescription == "Elarni" {
       configurationChanged = false
     }
@@ -726,8 +739,11 @@ extension TunnelMethodChannel {
   /// the user explicitly disconnects or reconnects.
   @MainActor
   func allowsAutomaticProviderRestart(_ selected: NETunnelProviderManager) -> Bool {
-    !settingsStore.current.retainsProtection
-      && (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks != true
+    AppleProtectionPolicy.allowsAutomaticProviderRestart(
+      includeAllNetworks: settingsStore.current.includeAllNetworks,
+      protectOnFailure: settingsStore.current.protectOnFailure,
+      installedIncludeAllNetworks: (selected.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks == true
+    )
   }
   @MainActor
   func canAutoRestartBridge() -> Bool {

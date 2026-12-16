@@ -56,6 +56,7 @@
 		A10000000000000000000039 /* DarwinNetworkProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000038 /* DarwinNetworkProbe.swift */; };
 		E51100000000000000000002 /* ProbeProcess.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51100000000000000000001 /* ProbeProcess.swift */; };
 		E51100000000000000000004 /* TunnelCommandCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51100000000000000000003 /* TunnelCommandCoordinator.swift */; };
+		E53800000000000000000002 /* AppleProtectionPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E53800000000000000000001 /* AppleProtectionPolicy.swift */; };
 		A10000000000000000000004 /* SubscriptionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000003 /* SubscriptionStore.swift */; };
 		A10000000000000000000006 /* ProfileTitle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000005 /* ProfileTitle.swift */; };
 		A10000000000000000000009 /* SubscriptionSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* SubscriptionSafety.swift */; };
@@ -155,6 +156,7 @@
 		A10000000000000000000038 /* DarwinNetworkProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DarwinNetworkProbe.swift; sourceTree = "<group>"; };
 		E51100000000000000000001 /* ProbeProcess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeProcess.swift; sourceTree = "<group>"; };
 		E51100000000000000000003 /* TunnelCommandCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelCommandCoordinator.swift; sourceTree = "<group>"; };
+		E53800000000000000000001 /* AppleProtectionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleProtectionPolicy.swift; sourceTree = "<group>"; };
 		A10000000000000000000003 /* SubscriptionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000005 /* ProfileTitle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileTitle.swift; sourceTree = "<group>"; };
 		A10000000000000000000008 /* SubscriptionSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionSafety.swift; sourceTree = "<group>"; };
@@ -281,6 +283,7 @@
 				A10000000000000000000038 /* DarwinNetworkProbe.swift */,
 				E51100000000000000000001 /* ProbeProcess.swift */,
 				E51100000000000000000003 /* TunnelCommandCoordinator.swift */,
+				E53800000000000000000001 /* AppleProtectionPolicy.swift */,
 				A10000000000000000000012 /* ProviderDebugFaults.swift */,
 				A10000000000000000000038 /* DomainBridge.swift */,
 				A10000000000000000000040 /* AssetRevision.swift */,
@@ -562,6 +565,7 @@
 				A10000000000000000000039 /* DarwinNetworkProbe.swift in Sources */,
 				E51100000000000000000002 /* ProbeProcess.swift in Sources */,
 				E51100000000000000000004 /* TunnelCommandCoordinator.swift in Sources */,
+				E53800000000000000000002 /* AppleProtectionPolicy.swift in Sources */,
 				A10000000000000000000013 /* ProviderDebugFaults.swift in Sources */,
 				A10000000000000000000039 /* DomainBridge.swift in Sources */,
 				A10000000000000000000041 /* AssetRevision.swift in Sources */,

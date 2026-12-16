@@ -3912,6 +3912,179 @@ final class ElarniTests: XCTestCase {
     XCTAssertFalse(settings.includeAllNetworks); XCTAssertNil(settings.protectOnFailure)
   }
 
+  func testProtectionAndWifiContractFixture() async throws {
+    var cursor = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    for _ in 0..<8 {
+      let candidate = cursor.appendingPathComponent("native/elarni-domain/tests/fixtures/protection_and_wifi.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      cursor.deleteLastPathComponent()
+    }
+    let root = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(contentsOf: try XCTUnwrap(fixtureURL))) as? [String: Any]
+    )
+    XCTAssertEqual(root["schemaVersion"] as? Int, 1)
+
+    func parseLevel(_ value: Any?) throws -> AppleKillSwitchLevel {
+      try XCTUnwrap(AppleKillSwitchLevel(rawValue: try XCTUnwrap(value as? String)))
+    }
+    func optionalBool(_ value: Any?) -> Bool? {
+      if value == nil || value is NSNull { return nil }
+      return value as? Bool
+    }
+    func expectedRule(_ raw: [String: Any]) throws -> NEOnDemandRule {
+      let action = try XCTUnwrap(raw["action"] as? String)
+      let rule: NEOnDemandRule = action == "connect" ? NEOnDemandRuleConnect() : NEOnDemandRuleIgnore()
+      rule.interfaceTypeMatch = (raw["interfaceType"] as? String) == "wifi" ? .wiFi : .any
+      if let ssids = raw["ssidMatch"] as? [String] { rule.ssidMatch = ssids }
+      return rule
+    }
+    func evaluate(_ rules: [NEOnDemandRule], onWiFi: Bool, ssid: String?) -> NEOnDemandRuleAction {
+      for rule in rules {
+        let interfaceOK: Bool
+        switch rule.interfaceTypeMatch {
+        case .any: interfaceOK = true
+        case .wiFi: interfaceOK = onWiFi
+        default: interfaceOK = false
+        }
+        guard interfaceOK else { continue }
+        if let allowed = rule.ssidMatch {
+          guard onWiFi, let ssid, allowed.contains(ssid) else { continue }
+        }
+        return rule.action
+      }
+      return .ignore
+    }
+
+    var killSwitchChecked = 0
+    for testCase in try XCTUnwrap(root["killSwitchCases"] as? [[String: Any]]) {
+      killSwitchChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let kind = testCase["kind"] as? String ?? ""
+      let expect = try XCTUnwrap(testCase["expect"] as? [String: Any])
+      let expectedLevel = try parseLevel(expect["level"])
+      let expectedRetains = expect["retainsProtection"] as? Bool == true
+      switch kind {
+      case "derive":
+        let includeAll = testCase["includeAllNetworks"] as? Bool == true
+        let protect = optionalBool(testCase["protectOnFailure"])
+        XCTAssertEqual(AppleKillSwitchLevel.level(includeAllNetworks: includeAll, protectOnFailure: protect), expectedLevel, name)
+        XCTAssertEqual(AppleKillSwitchLevel.retainsProtection(includeAllNetworks: includeAll, protectOnFailure: protect), expectedRetains, name)
+        var settings = IOSTunnelSettings()
+        settings.includeAllNetworks = includeAll
+        settings.protectOnFailure = protect
+        XCTAssertEqual(settings.killSwitch, expectedLevel, name)
+        XCTAssertEqual(settings.retainsProtection, expectedRetains, name)
+      case "transition":
+        let initial = try XCTUnwrap(testCase["initial"] as? [String: Any])
+        var settings = IOSTunnelSettings()
+        settings.includeAllNetworks = initial["includeAllNetworks"] as? Bool == true
+        settings.protectOnFailure = optionalBool(initial["protectOnFailure"])
+        for rawStep in testCase["steps"] as? [String] ?? [] {
+          settings.killSwitch = try parseLevel(rawStep)
+        }
+        XCTAssertEqual(settings.killSwitch, expectedLevel, name)
+        XCTAssertEqual(settings.includeAllNetworks, expect["includeAllNetworks"] as? Bool == true, name)
+        XCTAssertEqual(settings.protectOnFailure, optionalBool(expect["protectOnFailure"]), name)
+        XCTAssertEqual(settings.retainsProtection, expectedRetains, name)
+      case "versionDowngrade":
+        var settings = IOSTunnelSettings()
+        settings.killSwitch = try parseLevel(testCase["chosenLevel"])
+        var encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
+        encoded.removeValue(forKey: "protectOnFailure")
+        let downgraded = try JSONDecoder().decode(IOSTunnelSettings.self, from: JSONSerialization.data(withJSONObject: encoded))
+        XCTAssertEqual(downgraded.killSwitch, expectedLevel, name)
+        XCTAssertEqual(downgraded.includeAllNetworks, expect["includeAllNetworks"] as? Bool == true, name)
+        XCTAssertNil(downgraded.protectOnFailure, name)
+        XCTAssertEqual(downgraded.retainsProtection, expectedRetains, name)
+      default:
+        XCTFail("unexpected killSwitchCases kind: \(kind)")
+      }
+    }
+
+    var onDemandChecked = 0
+    for testCase in try XCTUnwrap(root["onDemandCases"] as? [[String: Any]]) {
+      onDemandChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let input = try XCTUnwrap(testCase["input"] as? [String: Any])
+      let expect = try XCTUnwrap(testCase["expect"] as? [String: Any])
+      var settings = IOSTunnelSettings()
+      settings.includeAllNetworks = input["includeAllNetworks"] as? Bool == true
+      settings.protectOnFailure = optionalBool(input["protectOnFailure"])
+      settings.enforceRoutes = input["enforceRoutes"] as? Bool == true
+      settings.disconnectOnSleep = input["disconnectOnSleep"] as? Bool == true
+      settings.onDemandEnabled = input["onDemandEnabled"] as? Bool == true
+      settings.connectOnUntrustedWiFi = input["connectOnUntrustedWiFi"] as? Bool == true
+      settings.trustedWiFiNetworks = input["trustedWiFiNetworks"] as? [String] ?? []
+
+      let armed = AppleProtectionPolicy.isUntrustedWiFiArmed(
+        connectOnUntrustedWiFi: settings.connectOnUntrustedWiFi == true,
+        coordinatorArmed: input["coordinatorArmed"] as? Bool == true,
+        intentConnected: input["intentConnected"] as? Bool == true,
+        recoveryEnabled: input["recoveryEnabled"] as? Bool == true
+      )
+      XCTAssertEqual(armed, expect["untrustedWiFiArmed"] as? Bool == true, name)
+      XCTAssertEqual(settings.killSwitch, try parseLevel(expect["level"]), name)
+      XCTAssertEqual(settings.retainsProtection, expect["retainsProtection"] as? Bool == true, name)
+
+      let vpn = IOSVPNController()
+      let tunnel = FixtureTunnel(plan: Data("{}".utf8))
+      (tunnel.protocolConfiguration as? NETunnelProviderProtocol)?.includeAllNetworks =
+        input["installedIncludeAllNetworks"] as? Bool == true
+      vpn.manager = tunnel
+      XCTAssertEqual(
+        vpn.allowsAutomaticProviderRestart(settings: settings),
+        expect["allowsAutomaticProviderRestart"] as? Bool == true,
+        name
+      )
+      vpn.untrustedWiFiArmed = { armed }
+      try await vpn.persist(Data("{}".utf8), settings: settings, allowOnDemand: input["allowOnDemand"] as? Bool == true)
+      let expectedRules = try (expect["rules"] as? [[String: Any]] ?? []).map(expectedRule)
+      XCTAssertEqual(tunnel.isOnDemandEnabled, expect["onDemandEnabled"] as? Bool == true, name)
+      XCTAssertTrue(TunnelCommandCoordinator.sameRules(tunnel.onDemandRules ?? [], expectedRules), name)
+      let installed = try XCTUnwrap(tunnel.protocolConfiguration as? NETunnelProviderProtocol)
+      let expectedProto = try XCTUnwrap(expect["protocol"] as? [String: Any])
+      XCTAssertEqual(installed.includeAllNetworks, expectedProto["includeAllNetworks"] as? Bool == true, name)
+      XCTAssertEqual(installed.enforceRoutes, expectedProto["enforceRoutes"] as? Bool == true, name)
+      XCTAssertEqual(installed.disconnectOnSleep, expectedProto["disconnectOnSleep"] as? Bool == true, name)
+    }
+
+    var wifiTrustChecked = 0
+    for testCase in try XCTUnwrap(root["wifiTrustCases"] as? [[String: Any]]) {
+      wifiTrustChecked += 1
+      let name = testCase["name"] as? String ?? "unnamed"
+      let trusted = testCase["trusted"] as? [String] ?? []
+      let onWiFi = testCase["onWiFi"] as? Bool == true
+      let ssid = (testCase["ssid"] is NSNull) ? nil : testCase["ssid"] as? String
+      let expectConnect = testCase["expectConnect"] as? Bool == true
+      if onWiFi {
+        XCTAssertEqual(AppleProtectionPolicy.shouldConnectOnWiFi(ssid: ssid, trusted: trusted), expectConnect, name)
+      }
+      let rules = TunnelCommandCoordinator.untrustedWiFiRules(trusted: trusted)
+      XCTAssertEqual(evaluate(rules, onWiFi: onWiFi, ssid: ssid) == .connect, expectConnect, name)
+    }
+
+    // Exercise manual Stop + relaunch persistence through TunnelCommandCoordinator + AppleProtectionPolicy.
+    let suite = "com.elarni.ios.protection-wifi.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    TunnelCommandCoordinator(defaults: defaults).armUntrustedWiFi()
+    let relaunchedArmed = TunnelCommandCoordinator(defaults: defaults)
+    XCTAssertTrue(AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedArmed.untrustedWiFiArmed,
+      intentConnected: relaunchedArmed.intent == .connected, recoveryEnabled: false
+    ))
+    try relaunchedArmed.persist(.disconnected)
+    let relaunchedStopped = TunnelCommandCoordinator(defaults: defaults)
+    XCTAssertFalse(AppleProtectionPolicy.isUntrustedWiFiArmed(
+      connectOnUntrustedWiFi: true, coordinatorArmed: relaunchedStopped.untrustedWiFiArmed,
+      intentConnected: relaunchedStopped.intent == .connected, recoveryEnabled: false
+    ))
+    XCTAssertGreaterThanOrEqual(killSwitchChecked, 15)
+    XCTAssertGreaterThanOrEqual(onDemandChecked, 15)
+    XCTAssertGreaterThanOrEqual(wifiTrustChecked, 10)
+  }
+
   // The editor treats both fields as one choice: a draft back on its saved level is not dirty (nil and false alike),
   // a merge and a revert carry both fields, and a level saved elsewhere since stays when this page did not change it.
   func testKillSwitchLevelIsOneChoiceInTheRoutesEditor() {

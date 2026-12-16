@@ -88,6 +88,9 @@ def select(paths):
             # Replayed by Go, Flutter, Apple, and Android JVM probe-contract tests.
             if path == 'native/elarni-domain/tests/fixtures/probe_schedule.json':
                 hits |= {'go', 'flutter', 'android'}
+            # Replayed by Flutter, Apple, and Android JVM protection/Wi-Fi contract tests.
+            if path == 'native/elarni-domain/tests/fixtures/protection_and_wifi.json':
+                hits |= {'flutter', 'android'}
             if not path.startswith(('native/elarni-packet-bridge/', 'Vendor/tun2proxy/')):
                 hits.add('windows')
         if path.startswith(('lib/', 'bin/')) or path in ('pubspec.yaml', 'pubspec.lock', 'analysis_options.yaml'):
@@ -109,6 +112,8 @@ def select(paths):
             hits.add('ios')
             if path.endswith(('.xcstrings', '.strings')):
                 hits.add('flutter')
+        if path == 'android/app/src/test/java/com/elarni/ProtectionAndWifiContractTest.kt':
+            hits.add('android')
         if path == 'scripts/check-tests':
             hits |= {'go', 'rust', 'flutter', 'swift'}
         elif path == 'scripts/check-windows':
