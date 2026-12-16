@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 
 struct ServerNode: Identifiable {
   var probeKeys: Set<String> {
@@ -416,14 +415,23 @@ struct IOSTunnelSettings: Codable, Equatable {
           tlsFingerprint == nil || TunnelRuntimeSettings.tlsFingerprints.contains(tlsFingerprint!),
           Self.validFragmentPackets(fragmentPackets),
           Self.validRange(fragmentLength, low: 1, high: 65535), Self.validRange(fragmentInterval, low: 0, high: 1000),
-          includedRoutes.allSatisfy(Self.validCIDR), excludedRoutes.allSatisfy(Self.validCIDR),
-          !requireEffectiveRoutes || TunnelSettingsFactory.hasEffectiveUserRoutes(
-            included: includedRoutes, excluded: effectiveExcludedRoutes),
           (trustedWiFiNetworks ?? []).count <= 64,
           (trustedWiFiNetworks ?? []).allSatisfy({ (1...32).contains($0.utf8.count) &&
             $0.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) }),
-          !enforceRoutes || (!includeAllNetworks && !includedRoutes.contains(where: { $0.hasSuffix("/0") }))
+          !(enforceRoutes && includeAllNetworks)
     else { throw IOSAppError.invalidSettings }
+    guard let routePlan = TunnelSettingsFactory.routePlan(
+      platform: "ios",
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: false,
+      hideVPNIcon: hideVPNIcon == true,
+      keepDiscovery: includeAllNetworks,
+      enforceRoutes: enforceRoutes
+    ),
+    routePlan.ok || (!requireEffectiveRoutes && routePlan.error == "noEffectiveRoutes") else {
+      throw IOSAppError.invalidSettings
+    }
     try runtime().validate()
   }
 
@@ -451,13 +459,5 @@ struct IOSTunnelSettings: Codable, Equatable {
      "perAppMode": "off", "perAppProcesses": []]
     if profileDNSMode == "custom", let custom = RoutingDomainDecoder.customDNSFields(customDNS) { runtime["customDns"] = custom }
     return runtime
-  }
-
-  static func validCIDR(_ value: String) -> Bool {
-    let parts = value.split(separator: "/", omittingEmptySubsequences: false)
-    guard parts.count == 2, let prefix = Int(parts[1]) else { return false }
-    var v4 = in_addr(); var v6 = in6_addr()
-    return ((0...32).contains(prefix) && inet_pton(AF_INET, String(parts[0]), &v4) == 1) ||
-      ((0...128).contains(prefix) && inet_pton(AF_INET6, String(parts[0]), &v6) == 1)
   }
 }

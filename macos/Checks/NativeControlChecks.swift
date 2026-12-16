@@ -6630,33 +6630,34 @@ struct NativeControlChecks {
       throw Failure(message: "expected >= 20 cidrChecks, saw \(cidrChecks.count)")
     }
 
-    // Pre-existing macOS AppTunnelSettings.canonicalCIDR divergences vs strict Rust:
-    // - Network.IPv6Address accepts IPv4-mapped IPv6 literals and zone IDs (`%en0`).
-    // - Swift Int(_:) accepts `+8` and leading-zero `08`.
-    let macPermissiveAccepted: [String: String] = [
-      "::ffff:192.0.2.1/128": "::ffff:192.0.2.1/128",
-      "::ffff:0:0/96": "::ffff:0.0.0.0/96",
-      "::ffff:192.0.2.1/24": "::/24",
-      "10.0.0.0/+8": "10.0.0.0/8",
-      "10.0.0.0/08": "10.0.0.0/8",
-      "fe80::1%en0/64": "fe80::/64",
-    ]
+    // After cutover onto Rust routePlan, macOS AppTunnelSettings matches every strict Rust cidrCheck
+    // with zero permissive divergences (rejecting IPv4-mapped IPv6, zone IDs, signed/+leading-zero masks).
     for item in cidrChecks {
       guard let input = item["input"] as? String else { throw Failure(message: "missing cidrCheck input") }
       let expected = item["canonical"] as? String
       let parsed = try? AppTunnelSettings(arguments: ["excludedRoutes": [input]], base: .defaults).excludedRoutes.first
-      if let permissive = macPermissiveAccepted[input] {
-        guard expected == nil, parsed == permissive else {
-          throw Failure(message: "macOS cidrCheck divergence mismatch for '\(input)': got \(String(describing: parsed)), want \(permissive)")
-        }
-        continue
-      }
       guard parsed == expected else {
         throw Failure(message: "macOS AppTunnelSettings cidrCheck '\(input)': got \(String(describing: parsed)), want \(String(describing: expected))")
       }
     }
 
+    // enforceRoutes rejects non-canonical /0 masks (canonicalized to /0 by Rust routePlan).
+    do {
+      let nonCanonicalZero = try AppTunnelSettings(
+        arguments: ["includedRoutes": ["255.255.255.255/0"], "enforceRoutes": true],
+        base: .defaults
+      )
+      guard nonCanonicalZero.includedRoutes == ["0.0.0.0/0"] else {
+        throw Failure(message: "255.255.255.255/0 did not canonicalize to 0.0.0.0/0")
+      }
+      try nonCanonicalZero.validateRoutePolicy()
+      throw Failure(message: "enforceRoutes accepted non-canonical 255.255.255.255/0")
+    } catch RunnerTunnelError.invalidRouteEnforcement {}
+
     // Live FFI replay across all 5 platforms + macOS AppTunnelSettings parity.
+    // With includeAllNetworks=true and IPv4-only includedRoutes, Rust routePlan expands baseIncluded
+    // to dual-stack (routesIpv6: true), while AppTunnelSettings.routesIPv6 matches TunnelSettingsFactory
+    // (which keeps includedRoutes as configured and passes keepDiscovery: includeAllNetworks).
     let appleIncludeAllV4OnlyCase = "macos: includeAllNetworks with ipv4-only include captures ipv6"
     var macCases = 0
     for entry in cases {
@@ -6704,7 +6705,7 @@ struct NativeControlChecks {
       let wantIPv6 = (want["routesIpv6"] as? Bool) ?? false
       if name == appleIncludeAllV4OnlyCase {
         guard wantIPv6 && !settings.routesIPv6 else {
-          throw Failure(message: "expected pre-existing macOS routesIPv6 divergence for \(name)")
+          throw Failure(message: "expected TunnelPlan routesIPv6 semantics for \(name)")
         }
       } else {
         guard settings.routesIPv6 == wantIPv6 else {
@@ -6713,7 +6714,7 @@ struct NativeControlChecks {
       }
     }
     guard macCases >= 8 else { throw Failure(message: "expected >= 8 macos cases, saw \(macCases)") }
-    print("PASS routePlan v1 FFI (\(cases.count) cases) and macOS AppTunnelSettings parity (\(cidrChecks.count) CIDR checks, \(macCases) macOS cases)")
+    print("PASS routePlan v1 FFI (\(cases.count) cases) and macOS AppTunnelSettings parity (\(cidrChecks.count) strict CIDR checks, \(macCases) macOS cases)")
   }
 }
 

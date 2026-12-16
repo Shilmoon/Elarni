@@ -566,6 +566,98 @@ final class ElarniTests: XCTestCase {
     XCTAssertNoThrow(try partial.validate())
   }
 
+  func testTunnelSettingsFactoryMakeUsesRustRoutePlan() throws {
+    func makePlan(
+      included: [String] = ["0.0.0.0/0", "::/0"],
+      excluded: [String] = [],
+      dns: [String] = ["198.18.0.1", "2001:2::1"],
+      hideVPNIcon: Bool = false
+    ) throws -> TunnelPlan {
+      var settings = IOSTunnelSettings()
+      settings.includedRoutes = included
+      settings.excludedRoutes = excluded
+      settings.hideVPNIcon = hideVPNIcon
+      return TunnelPlan(
+        schemaVersion: 1, secretRef: "fixture", socksPort: 10890, mtu: 1500,
+        dnsServers: dns, controlledRoutes: [], staticHosts: [:],
+        outboundFormat: .xrayOutbound, fallbackAction: .proxy,
+        routingRevision: nil, routingDigest: nil, assetRevision: nil,
+        backend: .nativeTun2Proxy, settings: try settings.runtime()
+      )
+    }
+
+    // 1. Custom IPv4 & IPv6 DNS servers are protected from overlapping user exclusions in dual-stack.
+    let dualCustomDNS = try TunnelSettingsFactory.make(
+      plan: makePlan(excluded: ["1.0.0.0/8", "2606:4700::/32"], dns: ["1.1.1.1", "2606:4700:4700::1111"]),
+      excludedEndpointAddresses: ["192.0.2.10", "2001:db8::10"]
+    )
+    XCTAssertEqual(dualCustomDNS.dnsSettings?.servers, ["1.1.1.1", "2606:4700:4700::1111"])
+    let dualV4Excl = dualCustomDNS.ipv4Settings?.excludedRoutes ?? []
+    XCTAssertFalse(dualV4Excl.contains { $0.destinationAddress == "1.0.0.0" && $0.destinationSubnetMask == "255.0.0.0" })
+    XCTAssertTrue(dualV4Excl.contains { $0.destinationAddress == "1.128.0.0" })
+    let dualV6Excl = dualCustomDNS.ipv6Settings?.excludedRoutes ?? []
+    XCTAssertFalse(dualV6Excl.contains { $0.destinationAddress == "2606:4700::" && $0.destinationNetworkPrefixLength == 32 })
+    XCTAssertTrue(dualV6Excl.contains { $0.destinationAddress == "2606:4700:8000::" })
+
+    // 2. IPv4-only custom routes omit ipv6Settings, drop IPv6 DNS, and keep IPv6 exclusions uncarved.
+    let ipv4Only = try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["10.0.0.0/8"], excluded: ["1.0.0.0/8", "2606:4700::/32"], dns: ["1.1.1.1", "2606:4700:4700::1111"]),
+      excludedEndpointAddresses: ["192.0.2.10"]
+    )
+    XCTAssertNil(ipv4Only.ipv6Settings)
+    XCTAssertEqual(ipv4Only.dnsSettings?.servers, ["1.1.1.1"])
+    XCTAssertEqual(ipv4Only.ipv4Settings?.includedRoutes?.map(\.destinationAddress), ["10.0.0.0", "198.18.0.0"])
+    XCTAssertTrue(
+      TunnelSettingsFactory.protectedExclusions(["2606:4700::/32"], routesIPv6: false, dnsServers: ["2606:4700:4700::1111"])
+        .contains("2606:4700::/32")
+    )
+
+    // 3. keepDiscovery omits discovery routes while keeping custom included routes (without duplicating 198.18.0.0/15 under 0.0.0.0/0).
+    let keepDiscovery = try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["0.0.0.0/0", "2001:db8::/32"], excluded: ["192.0.2.0/24", "2001:db8:1::/48"]),
+      excludedEndpointAddresses: ["203.0.113.1", "2001:db8::1"],
+      keepDiscovery: true
+    )
+    XCTAssertEqual(keepDiscovery.ipv4Settings?.includedRoutes?.count, 1)
+    XCTAssertEqual(keepDiscovery.ipv6Settings?.includedRoutes?.map(\.destinationAddress), ["2001:db8::", "fc00::", "2001:2::1"])
+    XCTAssertEqual(keepDiscovery.ipv4Settings?.excludedRoutes?.map(\.destinationAddress), ["203.0.113.1", "192.0.2.0"])
+    XCTAssertEqual(keepDiscovery.ipv6Settings?.excludedRoutes?.map(\.destinationNetworkPrefixLength), [128, 48])
+
+    // 4. Error semantics preserved: noEffectiveRoutes, noReachableDNS, missingEndpointExclusion.
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["10.0.0.0/8"], excluded: ["10.0.0.0/9", "10.128.0.0/9"]),
+      excludedEndpointAddresses: ["192.0.2.10"]
+    )) { error in
+      XCTAssertEqual(error as? SettingsError, .noEffectiveRoutes)
+    }
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(
+      plan: makePlan(included: ["10.0.0.0/8"], dns: ["2001:2::1"]),
+      excludedEndpointAddresses: ["192.0.2.10"]
+    )) { error in
+      XCTAssertEqual(error as? SettingsError, .noReachableDNS)
+    }
+    XCTAssertThrowsError(try TunnelSettingsFactory.make(
+      plan: makePlan(),
+      excludedEndpointAddresses: []
+    )) { error in
+      XCTAssertEqual(error as? SettingsError, .missingEndpointExclusion)
+    }
+
+    // 5. Max 64 user exclusions combined with discovery + hideVPNIcon remain valid via splitBuiltins.
+    var maxExclusions = IOSTunnelSettings()
+    maxExclusions.excludedRoutes = (0..<64).map { "10.0.\($0).0/24" }
+    maxExclusions.hideVPNIcon = true
+    XCTAssertNoThrow(try maxExclusions.validate())
+    XCTAssertTrue(TunnelSettingsFactory.hasEffectiveUserRoutes(
+      included: maxExclusions.includedRoutes,
+      excluded: maxExclusions.effectiveExcludedRoutes
+    ))
+    XCTAssertEqual(
+      TunnelSettingsFactory.dnsServers(includedRoutes: maxExclusions.includedRoutes, excludedRoutes: maxExclusions.effectiveExcludedRoutes),
+      ["198.18.0.1", "2001:2::1"]
+    )
+  }
+
   func testLegacyCoveredRoutesLoadIntactAllowEditingAndRefuseStart() async throws {
     let file = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
       .appendingPathComponent("Elarni/ios-settings.json")

@@ -360,6 +360,43 @@ fn plan_fixture_cases() -> Vec<(&'static str, Value)> {
             "android: overlapping includes exceeding 4096 before dedup rejected",
             json!({"platform": "android", "includedRoutes": android_overlap_overflow, "excludedRoutes": ["::2/128"]}),
         ),
+        // Apple extraProtectedDns & keepDiscovery extensions
+        (
+            "ios: extraProtectedDns protects custom ipv4 and ipv6 resolvers when routesIpv6 is true",
+            json!({
+                "platform": "ios",
+                "includedRoutes": all,
+                "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
+                "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
+            }),
+        ),
+        (
+            "ios: extraProtectedDns skips ipv6 resolver when routesIpv6 is false",
+            json!({
+                "platform": "ios",
+                "includedRoutes": ten,
+                "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
+                "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
+            }),
+        ),
+        (
+            "ios: keepDiscovery without includeAllNetworks keeps discovery and custom included",
+            json!({
+                "platform": "ios",
+                "includedRoutes": ["0.0.0.0/0", "2001:db8::/32"],
+                "excludedRoutes": ["192.0.2.0/24", "2001:db8:1::/48"],
+                "keepDiscovery": true
+            }),
+        ),
+        (
+            "ios: extraProtectedDns rejects CIDR entry as invalidCidr",
+            json!({
+                "platform": "ios",
+                "includedRoutes": all,
+                "excludedRoutes": [],
+                "extraProtectedDns": ["1.1.1.1/32"]
+            }),
+        ),
     ]
 }
 
@@ -451,6 +488,8 @@ fn ffi_rejects_malformed_route_plan_payloads() {
         json!({"platform": "windows", "includedRoutes": ["10.0.0.0/8"], "excludedRoutes": [null]}),
         json!({"platform": "windows", "includedRoutes": ["10.0.0.0/8"], "unknownField": true}),
         json!({"platform": "windows", "includedRoutes": ["10.0.0.0/8"], "hideVpnIcon": "yes"}),
+        json!({"platform": "ios", "includedRoutes": ["10.0.0.0/8"], "extraProtectedDns": [123]}),
+        json!({"platform": "macos", "includedRoutes": ["10.0.0.0/8"], "extraProtectedDns": "1.1.1.1"}),
     ] {
         let (status, reply) = call_ffi("routePlan", payload.clone());
         assert_eq!(
@@ -458,6 +497,181 @@ fn ffi_rejects_malformed_route_plan_payloads() {
             "expected INVALID_ARGUMENT for {payload}, got {status}: {reply}"
         );
     }
+}
+
+#[test]
+fn extra_protected_dns_and_keep_discovery_on_apple_platforms() {
+    for platform in ["macos", "ios"] {
+        // 1. Custom IPv4 + IPv6 DNS protected when IPv6 is routed.
+        let (status, dual) = call_ffi(
+            "routePlan",
+            json!({
+                "platform": platform,
+                "includedRoutes": ["0.0.0.0/0", "::/0"],
+                "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
+                "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK);
+        assert_eq!(dual["ok"], true);
+        assert_eq!(dual["routesIpv6"], true);
+        assert_eq!(
+            dual["requiredRoutes"],
+            json!(["198.18.0.0/15", "fc00::/18", "2001:2::1/128"])
+        );
+        let dual_excl: Vec<CidrPrefix> = dual["preview"]["excluded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| CidrPrefix::parse(v.as_str().unwrap()).unwrap())
+            .collect();
+        let v4_dns = CidrPrefix::parse_host("1.1.1.1").unwrap();
+        let v6_dns = CidrPrefix::parse_host("2606:4700:4700::1111").unwrap();
+        assert!(!dual_excl.iter().any(|p| p.covers(v4_dns)));
+        assert!(!dual_excl.iter().any(|p| p.covers(v6_dns)));
+        assert!(
+            dual_excl
+                .iter()
+                .any(|p| p.covers(CidrPrefix::parse_host("1.0.0.1").unwrap()))
+        );
+        assert!(
+            dual_excl
+                .iter()
+                .any(|p| p.covers(CidrPrefix::parse_host("2606:4700::1").unwrap()))
+        );
+
+        // 2. When routesIpv6 is false, IPv4 DNS is protected and IPv6 DNS is ignored.
+        let (status, v4_only) = call_ffi(
+            "routePlan",
+            json!({
+                "platform": platform,
+                "includedRoutes": ["10.0.0.0/8"],
+                "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
+                "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK);
+        assert_eq!(v4_only["ok"], true);
+        assert_eq!(v4_only["routesIpv6"], false);
+        let v4_excl: Vec<&str> = v4_only["preview"]["excluded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(!v4_excl.contains(&"1.0.0.0/8"));
+        assert!(v4_excl.contains(&"2606:4700::/32"));
+
+        // 3. Built-in tunnel DNS already covered by required ranges produces identical output.
+        let (_, plain) = call_ffi(
+            "routePlan",
+            json!({
+                "platform": platform,
+                "includedRoutes": ["0.0.0.0/0", "::/0"],
+                "excludedRoutes": ["198.18.0.0/15", "fc00::/7", "2001:2::/48"]
+            }),
+        );
+        let (_, with_builtin) = call_ffi(
+            "routePlan",
+            json!({
+                "platform": platform,
+                "includedRoutes": ["0.0.0.0/0", "::/0"],
+                "excludedRoutes": ["198.18.0.0/15", "fc00::/7", "2001:2::/48"],
+                "extraProtectedDns": ["198.18.0.1", "2001:2::1"]
+            }),
+        );
+        assert_eq!(plain, with_builtin);
+
+        // 4. keepDiscovery: true without includeAllNetworks keeps discovery and does not expand includes.
+        let (status, keep) = call_ffi(
+            "routePlan",
+            json!({
+                "platform": platform,
+                "includedRoutes": ["0.0.0.0/0", "2001:db8::/32"],
+                "excludedRoutes": ["192.0.2.0/24", "2001:db8:1::/48"],
+                "keepDiscovery": true
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK);
+        assert_eq!(keep["ok"], true);
+        assert_eq!(keep["routesIpv6"], true);
+        assert_eq!(keep["preview"]["includeAll"], false);
+        assert_eq!(
+            keep["preview"]["included"],
+            json!(["0.0.0.0/0", "2001:db8::/32", "fc00::/18", "2001:2::1/128"])
+        );
+        assert_eq!(
+            keep["preview"]["excluded"],
+            json!(["192.0.2.0/24", "2001:db8:1::/48"])
+        );
+
+        // 5. Reject malformed, whitespace, CIDR, IPv4-mapped, zone-ID, or non-IP extraProtectedDns.
+        for bad in [
+            "",
+            " 1.1.1.1",
+            "1.1.1.1 ",
+            "1.1.1.1/32",
+            "2001:2::1/128",
+            "::ffff:192.0.2.1",
+            "::ffff:0:0",
+            "fe80::1%en0",
+            "dns.example",
+            "01.1.1.1",
+        ] {
+            let (status, reply) = call_ffi(
+                "routePlan",
+                json!({
+                    "platform": platform,
+                    "includedRoutes": ["10.0.0.0/8"],
+                    "excludedRoutes": [],
+                    "extraProtectedDns": [bad]
+                }),
+            );
+            assert_eq!(status, ELARNI_STATUS_OK, "{platform} {bad}");
+            assert_eq!(reply["ok"], false, "{platform} {bad}");
+            assert_eq!(reply["error"], "invalidCidr", "{platform} {bad}");
+        }
+
+        // 6. Over-limit extraProtectedDns rejected with tooManyRoutes.
+        let over_limit: Vec<String> = (0..=MAX_ROUTE_ENTRIES)
+            .map(|i| format!("192.0.2.{i}"))
+            .collect();
+        let (status, reply) = call_ffi(
+            "routePlan",
+            json!({
+                "platform": platform,
+                "includedRoutes": ["10.0.0.0/8"],
+                "excludedRoutes": [],
+                "extraProtectedDns": over_limit
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "tooManyRoutes");
+    }
+
+    // macOS and iOS produce identical responses for the same request.
+    let (_, mac_res) = call_ffi(
+        "routePlan",
+        json!({
+            "platform": "macos",
+            "includedRoutes": ["0.0.0.0/0", "2001:db8::/32"],
+            "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
+            "keepDiscovery": true,
+            "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
+        }),
+    );
+    let (_, ios_res) = call_ffi(
+        "routePlan",
+        json!({
+            "platform": "ios",
+            "includedRoutes": ["0.0.0.0/0", "2001:db8::/32"],
+            "excludedRoutes": ["1.0.0.0/8", "2606:4700::/32"],
+            "keepDiscovery": true,
+            "extraProtectedDns": ["1.1.1.1", "2606:4700:4700::1111"]
+        }),
+    );
+    assert_eq!(mac_res, ios_res);
 }
 
 #[test]

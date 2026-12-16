@@ -324,32 +324,49 @@ struct AppTunnelSettings: Codable, Equatable {
           let value = try? JSONDecoder().decode(Self.self, from: data) else {
       throw RunnerTunnelError.invalidSettings
     }
-    guard let included = Self.canonicalRoutes(value.includedRoutes),
-          let excluded = Self.canonicalRoutes(value.excludedRoutes) else {
+    guard let routePlan = Self.routePlan(
+      includedRoutes: value.includedRoutes,
+      excludedRoutes: value.excludedRoutes,
+      includeAllNetworks: false,
+      hideVPNIcon: value.hideVPNIcon,
+      keepDiscovery: value.includeAllNetworks,
+      enforceRoutes: false
+    ),
+    routePlan.ok || (base == nil && routePlan.error == "noEffectiveRoutes") else {
       throw RunnerTunnelError.invalidSettings
     }
     self = value
     // Migrate the former 40–50 MiB-only setting: it forces continuous GC on desktop workloads, and
     // the extension runs plans saved with it unlimited. A new choice in that range is refused below.
     if base == nil, (40...50).contains(memoryLimitMB) { memoryLimitMB = 0 }
-    includedRoutes = included
-    excludedRoutes = excluded
+    includedRoutes = routePlan.canonicalIncluded
+    excludedRoutes = routePlan.canonicalExcluded
     try validate(requireEffectiveRoutes: base != nil)
   }
 
-  private var effectiveExcludedRoutes: [String] {
-    excludedRoutes
-      + (includeAllNetworks ? [] : ["224.0.0.0/4", "255.255.255.255/32", "ff00::/8"])
-      + (hideVPNIcon ? ["0.0.0.0/8", "::/128"] : [])
-  }
-
   var routesIPv6: Bool {
-    let ipv6 = includedRoutes.filter { $0.contains(":") }
-    return !ipv6.isEmpty && Self.hasEffectiveUserRoutes(included: ipv6, excluded: effectiveExcludedRoutes)
+    Self.routePlan(
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: false,
+      hideVPNIcon: hideVPNIcon,
+      keepDiscovery: includeAllNetworks,
+      enforceRoutes: false
+    )?.routesIPv6 == true
   }
 
   func validateRoutePolicy() throws {
-    guard !enforceRoutes || (!includeAllNetworks && !includedRoutes.contains(where: { $0.hasSuffix("/0") })) else {
+    guard enforceRoutes else { return }
+    guard !includeAllNetworks,
+          let plan = Self.routePlan(
+            includedRoutes: includedRoutes,
+            excludedRoutes: excludedRoutes,
+            includeAllNetworks: false,
+            hideVPNIcon: hideVPNIcon,
+            keepDiscovery: false,
+            enforceRoutes: true
+          ),
+          plan.error != "invalidRouteEnforcement" else {
       throw RunnerTunnelError.invalidRouteEnforcement
     }
   }
@@ -400,17 +417,22 @@ struct AppTunnelSettings: Codable, Equatable {
             $0.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) }),
           Set(includedRoutes).count == includedRoutes.count,
           Set(excludedRoutes).count == excludedRoutes.count,
-          includedRoutes.allSatisfy(Self.validCIDR),
-          excludedRoutes.allSatisfy(Self.validCIDR),
-          !requireEffectiveRoutes || Self.hasEffectiveUserRoutes(
-            included: includedRoutes.isEmpty ? ["0.0.0.0/0", "::/0"] : includedRoutes,
-            excluded: effectiveExcludedRoutes
-          ),
           perAppTargets.allSatisfy({ process, target in
             (perAppProcesses ?? []).contains(process) && (["direct", "routing", "block"].contains(target) ||
               target.hasPrefix("node:") && (6...133).contains(target.count) ||
               target.hasPrefix("proxy:") && proxyPort(String(target.dropFirst(6))) != nil)
           }) else {
+      throw RunnerTunnelError.invalidSettings
+    }
+    guard let routePlan = Self.routePlan(
+      includedRoutes: includedRoutes,
+      excludedRoutes: excludedRoutes,
+      includeAllNetworks: false,
+      hideVPNIcon: hideVPNIcon,
+      keepDiscovery: includeAllNetworks,
+      enforceRoutes: false
+    ),
+    routePlan.ok || (!requireEffectiveRoutes && routePlan.error == "noEffectiveRoutes") else {
       throw RunnerTunnelError.invalidSettings
     }
     if let ref = inboundCredentialRef {
@@ -586,90 +608,47 @@ struct AppTunnelSettings: Codable, Equatable {
     return runtime
   }
 
-  private static func validCIDR(_ value: String) -> Bool { canonicalCIDR(value) != nil }
-
-  private static func canonicalRoutes(_ values: [String]) -> [String]? {
-    let normalized = values.compactMap(canonicalCIDR)
-    guard normalized.count == values.count else { return nil }
-    var seen = Set<String>()
-    return normalized.filter { seen.insert($0).inserted }
+  private struct RoutePlanReply {
+    let ok: Bool
+    let error: String?
+    let canonicalIncluded: [String]
+    let canonicalExcluded: [String]
+    let routesIPv6: Bool
   }
 
-  private static func canonicalCIDR(_ value: String) -> String? {
-    let parts = value.split(separator: "/", omittingEmptySubsequences: false)
-    guard parts.count == 2, let prefix = Int(parts[1]) else { return nil }
-    if parts[0].contains(":"), (0...128).contains(prefix),
-       let address = IPv6Address(String(parts[0])),
-       let data = masked(address.rawValue, prefix: prefix),
-       let network = IPv6Address(data) {
-      return "\(network)/\(prefix)"
+  private static func routePlan(
+    includedRoutes: [String],
+    excludedRoutes: [String],
+    includeAllNetworks: Bool,
+    hideVPNIcon: Bool,
+    keepDiscovery: Bool,
+    enforceRoutes: Bool
+  ) -> RoutePlanReply? {
+    guard let reply = try? RoutingDomainDecoder.request("routePlan", payload: [
+      "platform": "macos",
+      "includedRoutes": includedRoutes,
+      "excludedRoutes": excludedRoutes,
+      "includeAllNetworks": includeAllNetworks,
+      "hideVpnIcon": hideVPNIcon,
+      "keepDiscovery": keepDiscovery,
+      "enforceRoutes": enforceRoutes,
+    ]),
+    let schemaVersion = reply["schemaVersion"] as? NSNumber,
+    CFGetTypeID(schemaVersion) != CFBooleanGetTypeID(),
+    schemaVersion.intValue == 1,
+    let ok = reply["ok"] as? Bool,
+    let canonicalIncluded = reply["canonicalIncluded"] as? [String],
+    let canonicalExcluded = reply["canonicalExcluded"] as? [String],
+    let routesIPv6 = reply["routesIpv6"] as? Bool else {
+      return nil
     }
-    guard (0...32).contains(prefix), let address = IPv4Address(String(parts[0])),
-          let data = masked(address.rawValue, prefix: prefix),
-          let network = IPv4Address(data) else { return nil }
-    return "\(network)/\(prefix)"
-  }
-
-  private static func masked(_ data: Data, prefix: Int) -> Data? {
-    guard (0...(data.count * 8)).contains(prefix) else { return nil }
-    var bytes = [UInt8](data)
-    for index in bytes.indices {
-      let remaining = prefix - index * 8
-      if remaining <= 0 { bytes[index] = 0 }
-      else if remaining < 8 { bytes[index] &= UInt8((0xff << (8 - remaining)) & 0xff) }
-    }
-    return Data(bytes)
-  }
-
-  private struct ParsedCIDR {
-    let bytes: [UInt8]
-    let bits: Int
-    init?(_ value: String) {
-      let parts = value.split(separator: "/", omittingEmptySubsequences: false)
-      guard parts.count == 2, let bits = Int(parts[1]) else { return nil }
-      let raw = parts[0].contains(":")
-        ? IPv6Address(String(parts[0])).flatMap { AppTunnelSettings.masked($0.rawValue, prefix: bits) }
-        : IPv4Address(String(parts[0])).flatMap { AppTunnelSettings.masked($0.rawValue, prefix: bits) }
-      guard let raw else { return nil }
-      self.bytes = [UInt8](raw)
-      self.bits = bits
-    }
-    private init(bytes: [UInt8], bits: Int) { self.bytes = bytes; self.bits = bits }
-    func overlaps(_ other: ParsedCIDR) -> Bool {
-      guard bytes.count == other.bytes.count else { return false }
-      return (0..<min(bits, other.bits)).allSatisfy {
-        ((bytes[$0 / 8] ^ other.bytes[$0 / 8]) & (0x80 >> UInt8($0 % 8))) == 0
-      }
-    }
-    func covers(_ other: ParsedCIDR) -> Bool { bytes.count == other.bytes.count && bits <= other.bits && overlaps(other) }
-    func subtracting(_ removed: ParsedCIDR) -> [ParsedCIDR] {
-      guard overlaps(removed) else { return [self] }
-      if removed.covers(self) { return [] }
-      return (bits..<removed.bits).map { bit in
-        var sibling = [UInt8](repeating: 0, count: bytes.count)
-        for i in 0..<bit where (removed.bytes[i / 8] & (0x80 >> UInt8(i % 8))) != 0 {
-          sibling[i / 8] |= 0x80 >> UInt8(i % 8)
-        }
-        let flip: UInt8 = 0x80 >> UInt8(bit % 8)
-        if (removed.bytes[bit / 8] & flip) == 0 { sibling[bit / 8] |= flip }
-        return ParsedCIDR(bytes: sibling, bits: bit + 1)
-      }
-    }
-  }
-
-  private static func hasEffectiveUserRoutes(included: [String], excluded: [String]) -> Bool {
-    let parsedIncluded = included.compactMap(ParsedCIDR.init)
-    let parsedExcluded = excluded.compactMap(ParsedCIDR.init)
-    guard parsedIncluded.count == included.count, !parsedIncluded.isEmpty,
-          parsedExcluded.count == excluded.count else { return false }
-    func hasRemainder(_ prefix: ParsedCIDR, from start: Int) -> Bool {
-      for i in start..<parsedExcluded.count where prefix.overlaps(parsedExcluded[i]) {
-        let removed = parsedExcluded[i]
-        return !removed.covers(prefix) && prefix.subtracting(removed).contains { hasRemainder($0, from: i + 1) }
-      }
-      return true
-    }
-    return parsedIncluded.contains { hasRemainder($0, from: 0) }
+    return RoutePlanReply(
+      ok: ok,
+      error: reply["error"] as? String,
+      canonicalIncluded: canonicalIncluded,
+      canonicalExcluded: canonicalExcluded,
+      routesIPv6: routesIPv6
+    )
   }
 }
 final class TunnelSettingsStore {

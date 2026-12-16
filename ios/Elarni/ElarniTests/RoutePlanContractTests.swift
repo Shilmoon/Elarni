@@ -30,40 +30,25 @@ final class RoutePlanContractTests: XCTestCase {
     let checks = try XCTUnwrap(fixture["cidrChecks"] as? [[String: Any]])
     XCTAssertGreaterThanOrEqual(checks.count, 20)
 
-    // Pre-existing Apple inet_pton + Int(prefix) divergences vs strict Rust:
-    // - IPv4-mapped IPv6 literals and IPv6 zone IDs (`%en0`) pass Darwin inet_pton(AF_INET6).
-    // - Signed `+8` and leading-zero `08` pass Swift Int(_:).
-    let applePermissiveAccepted: Set<String> = [
-      "::ffff:192.0.2.1/128",
-      "::ffff:0:0/96",
-      "::ffff:192.0.2.1/24",
-      "10.0.0.0/+8",
-      "10.0.0.0/08",
-      "fe80::1%en0/64",
-    ]
-
+    // After cutover onto Rust routePlan, both IOSTunnelSettings.validate and TunnelSettingsFactory
+    // enforce strict Rust CIDR parsing with zero permissive divergences.
     for item in checks {
       let input = try XCTUnwrap(item["input"] as? String)
       let expected = item["canonical"] as? String
-      let validIOS = IOSTunnelSettings.validCIDR(input)
+      var settings = IOSTunnelSettings()
+      settings.includedRoutes = [input]
+      let validIOS = (try? settings.validate(requireEffectiveRoutes: false)) != nil
       let validFactory = TunnelSettingsFactory.hasEffectiveUserRoutes(included: [input], excluded: [])
 
-      if applePermissiveAccepted.contains(input) {
-        XCTAssertNil(expected, "Rust rejects \(input)")
-        XCTAssertTrue(validIOS, "Expected pre-existing IOSTunnelSettings.validCIDR acceptance for \(input)")
-        XCTAssertTrue(validFactory, "Expected pre-existing TunnelSettingsFactory acceptance for \(input)")
-        continue
-      }
-
-      XCTAssertEqual(validIOS, expected != nil, "IOSTunnelSettings.validCIDR mismatch for '\(input)'")
-      XCTAssertEqual(validFactory, expected != nil, "TunnelSettingsFactory.CIDR mismatch for '\(input)'")
+      XCTAssertEqual(validIOS, expected != nil, "IOSTunnelSettings.validate mismatch for '\(input)'")
+      XCTAssertEqual(validFactory, expected != nil, "TunnelSettingsFactory mismatch for '\(input)'")
     }
   }
 
   func testLiveRoutePlanFFIMatchesAllFixtureCases() throws {
     let fixture = try Self.loadFixture()
     let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
-    XCTAssertGreaterThanOrEqual(cases.count, 40)
+    XCTAssertGreaterThanOrEqual(cases.count, 55)
 
     for entry in cases {
       let name = try XCTUnwrap(entry["name"] as? String)
@@ -86,9 +71,9 @@ final class RoutePlanContractTests: XCTestCase {
     var checkedIOS = 0
     var checkedMacOS = 0
 
-    // Pre-existing Apple divergence: with includeAllNetworks=true and IPv4-only includedRoutes,
-    // TunnelSettingsFactory.routesIPv6 inspects includedRoutes alone (false), while Rust
-    // routePlan expands baseIncluded to ["0.0.0.0/0", "::/0"] (true).
+    // With includeAllNetworks=true and IPv4-only includedRoutes, Rust routePlan expands baseIncluded
+    // to ["0.0.0.0/0", "::/0"] (routesIpv6: true), while TunnelSettingsFactory.routesIPv6 inspects
+    // includedRoutes alone (false) because TunnelPlan keeps configured includedRoutes.
     let appleIncludeAllV4OnlyCase = "macos: includeAllNetworks with ipv4-only include captures ipv6"
 
     for entry in cases {
@@ -103,11 +88,14 @@ final class RoutePlanContractTests: XCTestCase {
       let included = try XCTUnwrap(payload["includedRoutes"] as? [String])
       let excluded = (payload["excludedRoutes"] as? [String]) ?? []
       let includeAll = (payload["includeAllNetworks"] as? Bool) ?? false
+      let keepDiscovery = (payload["keepDiscovery"] as? Bool) ?? false
       let hideVPNIcon = (payload["hideVpnIcon"] as? Bool) ?? false
       let enforceRoutes = (payload["enforceRoutes"] as? Bool) ?? false
+      let extraProtectedDNS = (payload["extraProtectedDns"] as? [String]) ?? []
+      let effectiveKeepDiscovery = includeAll || keepDiscovery
 
       let effectiveExcluded = excluded
-        + (includeAll ? [] : TunnelSettingsFactory.discoveryRoutes)
+        + (effectiveKeepDiscovery ? [] : TunnelSettingsFactory.discoveryRoutes)
         + (hideVPNIcon ? TunnelSettingsFactory.hideVPNIconRoutes : [])
 
       if !ok {
@@ -118,7 +106,23 @@ final class RoutePlanContractTests: XCTestCase {
             "\(name): TunnelSettingsFactory should report no effective routes"
           )
         }
-        if platform == "ios" {
+        if !extraProtectedDNS.isEmpty {
+          var settings = IOSTunnelSettings()
+          settings.includedRoutes = included
+          settings.excludedRoutes = excluded
+          settings.hideVPNIcon = hideVPNIcon
+          let plan = TunnelPlan(
+            schemaVersion: 1, secretRef: "fixture", socksPort: 10890, mtu: 1500,
+            dnsServers: extraProtectedDNS, controlledRoutes: [], staticHosts: [:],
+            outboundFormat: .xrayOutbound, fallbackAction: .proxy,
+            routingRevision: nil, routingDigest: nil, assetRevision: nil,
+            backend: .nativeTun2Proxy, settings: try settings.runtime()
+          )
+          XCTAssertThrowsError(
+            try TunnelSettingsFactory.make(plan: plan, excludedEndpointAddresses: ["192.0.2.10"], keepDiscovery: effectiveKeepDiscovery),
+            "\(name): TunnelSettingsFactory.make should reject malformed extraProtectedDns"
+          )
+        } else if platform == "ios" {
           var settings = IOSTunnelSettings()
           settings.includedRoutes = included
           settings.excludedRoutes = excluded
@@ -142,15 +146,19 @@ final class RoutePlanContractTests: XCTestCase {
       )
       if name == appleIncludeAllV4OnlyCase {
         XCTAssertTrue(wantRoutesIPv6)
-        XCTAssertFalse(gotRoutesIPv6, "Expected pre-existing Apple routesIPv6 divergence for \(name)")
+        XCTAssertFalse(gotRoutesIPv6, "Expected TunnelSettingsFactory routesIPv6 semantics for \(name)")
       } else {
         XCTAssertEqual(gotRoutesIPv6, wantRoutesIPv6, "\(name): routesIPv6 mismatch")
       }
 
       let wantPreview = try XCTUnwrap(response["preview"] as? [String: Any])
       let wantPreviewExcluded = try XCTUnwrap(wantPreview["excluded"] as? [String])
-      let factoryExcluded = TunnelSettingsFactory.protectedExclusions(excluded, routesIPv6: gotRoutesIPv6)
-        + (includeAll ? [] : TunnelSettingsFactory.discoveryRoutes)
+      let factoryExcluded = TunnelSettingsFactory.protectedExclusions(
+        excluded,
+        routesIPv6: gotRoutesIPv6,
+        dnsServers: extraProtectedDNS
+      )
+        + (effectiveKeepDiscovery ? [] : TunnelSettingsFactory.discoveryRoutes)
         + (hideVPNIcon ? TunnelSettingsFactory.hideVPNIconRoutes : [])
       XCTAssertEqual(factoryExcluded, wantPreviewExcluded, "\(name): protectedExclusions mismatch")
 
@@ -163,38 +171,57 @@ final class RoutePlanContractTests: XCTestCase {
         settings.enforceRoutes = enforceRoutes
         XCTAssertNoThrow(try settings.validate(), "\(name): IOSTunnelSettings.validate should accept")
 
-        let networkRoutes = RoutingNetworkRoutes(settings)
-        let networkPayload = networkRoutes.payload
         let wantIncludeAll = try XCTUnwrap(wantPreview["includeAll"] as? Bool)
         let wantPreviewIncluded = try XCTUnwrap(wantPreview["included"] as? [String])
 
-        // RoutingNetworkRoutes.all matches Rust preview.includeAll, whereas pre-existing
-        // RoutingNetworkRoutes.payload["includeAll"] only reports includeAllNetworks.
-        XCTAssertEqual(networkRoutes.all, wantIncludeAll, "\(name): RoutingNetworkRoutes.all mismatch")
-        XCTAssertEqual(
-          networkPayload["includeAll"] as? Bool,
-          includeAll,
-          "\(name): RoutingNetworkRoutes.payload[includeAll] tracks includeAllNetworks"
+        if extraProtectedDNS.isEmpty && !keepDiscovery {
+          let networkRoutes = RoutingNetworkRoutes(settings)
+          let networkPayload = networkRoutes.payload
+          XCTAssertEqual(networkRoutes.all, wantIncludeAll, "\(name): RoutingNetworkRoutes.all mismatch")
+          XCTAssertEqual(
+            networkPayload["includeAll"] as? Bool,
+            wantIncludeAll,
+            "\(name): RoutingNetworkRoutes.payload[includeAll] mismatch"
+          )
+          XCTAssertEqual(
+            networkPayload["excluded"] as? [String],
+            wantPreviewExcluded,
+            "\(name): RoutingNetworkRoutes.payload[excluded] mismatch"
+          )
+          XCTAssertEqual(
+            networkPayload["included"] as? [String],
+            wantPreviewIncluded,
+            "\(name): RoutingNetworkRoutes.payload[included] mismatch"
+          )
+        }
+
+        // Verify TunnelSettingsFactory.make installs matching IPv4/IPv6 routes and DNS reachability.
+        let dns = extraProtectedDNS.isEmpty
+          ? TunnelSettingsFactory.dnsServers(includedRoutes: settings.includedRoutes, excludedRoutes: effectiveExcluded)
+          : extraProtectedDNS
+        let plan = TunnelPlan(
+          schemaVersion: 1, secretRef: "fixture", socksPort: 10890, mtu: 1500,
+          dnsServers: dns, controlledRoutes: [], staticHosts: [:],
+          outboundFormat: .xrayOutbound, fallbackAction: .proxy,
+          routingRevision: nil, routingDigest: nil, assetRevision: nil,
+          backend: .nativeTun2Proxy, settings: try settings.runtime()
         )
-        XCTAssertEqual(
-          networkPayload["excluded"] as? [String],
-          wantPreviewExcluded,
-          "\(name): RoutingNetworkRoutes.payload[excluded] mismatch"
+        let network = try TunnelSettingsFactory.make(
+          plan: plan,
+          excludedEndpointAddresses: ["192.0.2.10", "2001:db8::10"],
+          keepDiscovery: effectiveKeepDiscovery
         )
-        let gotIncluded = try XCTUnwrap(networkPayload["included"] as? [String])
-        if wantIncludeAll && !includeAll {
-          // Pre-existing divergence: when default ["0.0.0.0/0", "::/0"] is listed without
-          // includeAllNetworks=true, RoutingNetworkRoutes.payload appends requiredRoutes
-          // redundantly (identical covered address set).
-          let required = try XCTUnwrap(response["requiredRoutes"] as? [String])
-          XCTAssertEqual(gotIncluded, settings.includedRoutes + required, "\(name): payload[included] divergence")
-        } else {
-          XCTAssertEqual(gotIncluded, wantPreviewIncluded, "\(name): RoutingNetworkRoutes.payload[included] mismatch")
+        XCTAssertEqual(network.ipv6Settings != nil, wantRoutesIPv6, "\(name): ipv6Settings presence mismatch")
+        let expectedV4Count = wantPreviewIncluded.filter { $0.contains(".") }.count
+        XCTAssertEqual(network.ipv4Settings?.includedRoutes?.count, expectedV4Count, "\(name): ipv4 included count mismatch")
+        if wantRoutesIPv6 {
+          let expectedV6Count = wantPreviewIncluded.filter { $0.contains(":") }.count
+          XCTAssertEqual(network.ipv6Settings?.includedRoutes?.count, expectedV6Count, "\(name): ipv6 included count mismatch")
         }
       }
     }
 
-    XCTAssertGreaterThanOrEqual(checkedIOS, 6)
+    XCTAssertGreaterThanOrEqual(checkedIOS, 10)
     XCTAssertGreaterThanOrEqual(checkedMacOS, 8)
   }
 }
