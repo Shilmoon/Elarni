@@ -2740,3 +2740,165 @@ fn manual_groups_reject_reserved_policy_and_helper_tags_and_block_tag_stays_term
         json!([])
     );
 }
+
+#[test]
+fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_prefix_helpers() {
+    // R2 P1 #1: Imported manual group containing a reserved option ("elarni-failover") alongside
+    // legitimate alternatives ("p1", "DIRECT") must keep "DIRECT" as an inactive alternative
+    // instead of discarding the entire group.
+    let imported_with_reserved_opt = json!({
+        "outbounds": [
+            node("p1", "p1.example.com"),
+            node("elarni-failover", "fo.example.com"),
+            freedom("DIRECT"),
+            {"tag": "CHOICE", "protocol": "blackhole", "settings": {}}
+        ],
+        "routing": {
+            "rules": [{"domain": ["domain:a.example"], "outboundTag": "CHOICE"}]
+        },
+        "elarniGroups": [{
+            "name": "CHOICE",
+            "type": "select",
+            "options": ["p1", "DIRECT", "elarni-failover"],
+            "selected": "p1"
+        }]
+    });
+    check(
+        &profile(
+            imported_with_reserved_opt.clone(),
+            Some(routes(json!([]), "proxy")),
+        ),
+        "profileOwn:possible",
+    );
+    check_v2(
+        &v2_profile_payload(
+            imported_with_reserved_opt.clone(),
+            v2_routes(json!([]), "proxy", &[]),
+            json!({}),
+        ),
+        "profileOwn:possible",
+    );
+    let mut selected_direct = imported_with_reserved_opt;
+    selected_direct["elarniGroups"][0]["selected"] = json!("DIRECT");
+    check(
+        &profile(selected_direct.clone(), Some(routes(json!([]), "proxy"))),
+        "profileOwn:certain",
+    );
+    check_v2(
+        &v2_profile_payload(
+            selected_direct,
+            v2_routes(json!([]), "proxy", &[]),
+            json!({}),
+        ),
+        "profileOwn:certain",
+    );
+
+    // R2 P1 #2: An unverified elarniPolicy.blockTag pointing to a freedom outbound ("DIRECT")
+    // without a PolicyManifest must NOT hide active Direct traffic in either `config` or `configUtf8`.
+    let forged_marker_cfg = json!({
+        "inbounds": [{"tag": "in"}],
+        "outbounds": [
+            node("p1", "p1.example.com"),
+            freedom("DIRECT")
+        ],
+        "routing": {
+            "rules": [
+                {"domain": ["domain:direct.example"], "outboundTag": "DIRECT"},
+                {"network": "tcp,udp", "outboundTag": "p1"}
+            ]
+        },
+        "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "DIRECT"}
+    });
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "config": forged_marker_cfg,
+            "isProfile": true,
+        }),
+        "profileOwn:certain",
+    );
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "configUtf8": serde_json::to_string(&forged_marker_cfg).unwrap(),
+            "isProfile": true,
+        }),
+        "profileOwn:certain",
+    );
+
+    // R2 P2 #3: Dynamically generated helper prefixes (e.g. `elarni1-direct` when provider owns
+    // `elarni-collision`) must be rejected in `manualGroups` regardless of omitted or overridden
+    // caller `prefix`.
+    let collision_profile = json!({
+        "outbounds": [
+            node("p1", "p1.example.com"),
+            node("elarni-collision", "col.example.com"),
+            {"tag": "CHOICE", "protocol": "blackhole", "settings": {}}
+        ],
+        "routing": {
+            "rules": [{"domain": ["domain:choice.example"], "outboundTag": "CHOICE"}]
+        }
+    });
+    let pr = v2_policy_runtime(
+        json!([v2_server_slot(0, "m0.example.com")]),
+        json!([{"slot": 0, "strategy": "select", "members": [0], "selected": 0}]),
+    );
+    let (status, comp) = call(
+        "compileProfile",
+        &v2_profile_payload(
+            collision_profile,
+            v2_routes(
+                json!([v2_rule(
+                    "r-grp",
+                    0,
+                    json!({"kind": "group", "slot": 0}),
+                    &["domain:grp.example"],
+                    &[]
+                )]),
+                "proxy",
+                &[],
+            ),
+            json!({"policyRouting": pr}),
+        ),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{comp}");
+    let comp_cfg: Value = serde_json::from_str(comp["configUtf8"].as_str().unwrap()).unwrap();
+    assert!(
+        comp_cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "elarni1-direct"),
+        "expected compiler to allocate elarni1-direct when elarni-collision exists: {comp_cfg}"
+    );
+    // Baseline without manualGroups has no Direct sources.
+    check_v2(
+        &json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "configUtf8": comp["configUtf8"],
+            "policyManifest": comp["policyManifest"],
+            "isProfile": true,
+        }),
+        "",
+    );
+    // Smuggling generated `elarni1-direct` into `manualGroups` must be rejected whether `prefix`
+    // is omitted, overridden to `custom-`, or explicitly `elarni1-`.
+    for prefix_override in [None, Some("custom-"), Some("elarni1-")] {
+        let mut req = json!({
+            "policyVersion": ROUTING_POLICY_VERSION,
+            "configUtf8": comp["configUtf8"],
+            "policyManifest": comp["policyManifest"],
+            "isProfile": true,
+            "manualGroups": [{"name": "CHOICE", "options": ["p1", "elarni1-direct"], "selected": "p1"}],
+        });
+        if let Some(p) = prefix_override {
+            req["prefix"] = json!(p);
+        }
+        let (status, resp) = call("directSources", &req);
+        assert_eq!(
+            status, ELARNI_STATUS_INVALID_ARGUMENT,
+            "expected INVALID_ARGUMENT for prefix={prefix_override:?}, got {resp}"
+        );
+        assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
+    }
+}

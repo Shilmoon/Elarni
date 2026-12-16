@@ -355,13 +355,21 @@ pub(crate) fn extract_profile_manual_alternatives(profile: &Value) -> ManualAlte
         if !opts.contains(&sel)
             || has_policy_prefix_fold(name)
             || name.eq_ignore_ascii_case(PRIMARY_FAILOVER_BALANCER)
-            || opts.iter().any(|opt| {
-                has_policy_prefix_fold(opt) || opt.eq_ignore_ascii_case(PRIMARY_FAILOVER_BALANCER)
-            })
+            || has_policy_prefix_fold(sel)
+            || sel.eq_ignore_ascii_case(PRIMARY_FAILOVER_BALANCER)
         {
             continue;
         }
-        parsed.push((name, opts, sel));
+        let filtered_opts: Vec<&str> = opts
+            .into_iter()
+            .filter(|opt| {
+                !has_policy_prefix_fold(opt) && !opt.eq_ignore_ascii_case(PRIMARY_FAILOVER_BALANCER)
+            })
+            .collect();
+        if filtered_opts.is_empty() {
+            continue;
+        }
+        parsed.push((name, filtered_opts, sel));
     }
     ManualAlternatives {
         group_alt_tags: collect_manual_group_alternatives(&parsed),
@@ -377,12 +385,40 @@ fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+fn outbound_is_blackhole_only(config: &Value, tag: &str) -> bool {
+    let Some(outbounds) = config
+        .as_object()
+        .and_then(|root| folded_entry(root, "outbounds"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    let mut matched = false;
+    for ob in outbounds {
+        let Some(obj) = ob.as_object() else {
+            continue;
+        };
+        if folded_entry(obj, "tag").and_then(Value::as_str) != Some(tag) {
+            continue;
+        }
+        matched = true;
+        if !folded_entry(obj, "protocol")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("blackhole"))
+        {
+            return false;
+        }
+    }
+    matched
+}
+
 fn policy_marker_block_tag(config: &Value) -> Option<&str> {
     let root = config.as_object()?;
     let marker = folded_entry(root, "elarnipolicy")?.as_object()?;
-    folded_entry(marker, "blocktag")
+    let tag = folded_entry(marker, "blocktag")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty())?;
+    outbound_is_blackhole_only(config, tag).then_some(tag)
 }
 
 fn effective_block_tag<'a>(
@@ -391,6 +427,7 @@ fn effective_block_tag<'a>(
 ) -> Option<&'a str> {
     manifest
         .map(|m| m.block_tag.as_str())
+        .filter(|tag| outbound_is_blackhole_only(config, tag))
         .or_else(|| policy_marker_block_tag(config))
 }
 
@@ -405,26 +442,101 @@ fn is_policy_reserved_tag(tag: &str, config: &Value, manifest: Option<&PolicyMan
         })
 }
 
+fn strip_generated_elarni_prefix(tag: &str) -> Option<(&str, &str)> {
+    const FALLBACK_PREFIXES: [&str; 18] = [
+        "x-elarni-",
+        "p-elarni-",
+        "z-elarni-",
+        "m-elarni-",
+        "r-elarni-",
+        "k-elarni-",
+        "n-elarni-",
+        "q-elarni-",
+        "0-elarni-",
+        "1-elarni-",
+        "2-elarni-",
+        "3-elarni-",
+        "4-elarni-",
+        "5-elarni-",
+        "6-elarni-",
+        "7-elarni-",
+        "8-elarni-",
+        "9-elarni-",
+    ];
+    for fallback in FALLBACK_PREFIXES {
+        if starts_with_ignore_ascii_case(tag, fallback) {
+            return Some((&tag[..fallback.len()], &tag[fallback.len()..]));
+        }
+    }
+    if starts_with_ignore_ascii_case(tag, "elarni") {
+        let rest = &tag["elarni".len()..];
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if rest.as_bytes().get(digits) == Some(&b'-') {
+            let prefix_len = "elarni".len() + digits + 1;
+            return Some((&tag[..prefix_len], &tag[prefix_len..]));
+        }
+    }
+    None
+}
+
+fn detected_generated_prefix(config: &Value) -> Option<&str> {
+    let inbounds = config
+        .as_object()
+        .and_then(|root| folded_entry(root, "inbounds"))
+        .and_then(Value::as_array)?;
+    for ib in inbounds {
+        let Some(tag) = ib
+            .as_object()
+            .and_then(|obj| folded_entry(obj, "tag"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if let Some((ns_prefix, suffix)) = strip_generated_elarni_prefix(tag)
+            && ["in", "tun", "socks", "dns-in", "dns-client"]
+                .iter()
+                .any(|known| suffix.eq_ignore_ascii_case(known))
+        {
+            return Some(ns_prefix);
+        }
+    }
+    None
+}
+
 fn is_reserved_elarni_helper_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case(PRIMARY_FAILOVER_BALANCER)
+    if tag.eq_ignore_ascii_case(PRIMARY_FAILOVER_BALANCER)
         || starts_with_ignore_ascii_case(tag, PER_APP_RULE_PREFIX)
+    {
+        return true;
+    }
+    let Some((_, suffix)) = strip_generated_elarni_prefix(tag) else {
+        return false;
+    };
+    [
+        "direct",
+        "block",
+        "proxy",
+        "provider",
+        "dns",
+        "dns-forward",
+        "dns-proxy",
+        "dns-reentry",
+        "failover",
+        "policy-block",
+    ]
+    .iter()
+    .any(|reserved| suffix.eq_ignore_ascii_case(reserved))
         || [
-            "elarni-direct",
-            "elarni-block",
-            "elarni-proxy",
-            "elarni-dns",
-            "elarni-dns-forward",
+            "app-",
+            "dns-bootstrap-",
+            "failover-",
+            "set-",
+            "frag-",
+            "fragment-",
+            "policy-",
         ]
         .iter()
-        .any(|reserved| tag.eq_ignore_ascii_case(reserved))
-        || [
-            "elarni-dns-bootstrap-",
-            "elarni-failover-",
-            "elarni-set-",
-            "elarni-frag-",
-        ]
-        .iter()
-        .any(|reserved| starts_with_ignore_ascii_case(tag, reserved))
+        .any(|reserved| starts_with_ignore_ascii_case(suffix, reserved))
 }
 
 fn is_reserved_manual_group_tag(
@@ -436,6 +548,8 @@ fn is_reserved_manual_group_tag(
     is_policy_reserved_tag(tag, config, manifest)
         || is_reserved_elarni_helper_tag(tag)
         || starts_with_ignore_ascii_case(tag, prefix)
+        || detected_generated_prefix(config)
+            .is_some_and(|detected| starts_with_ignore_ascii_case(tag, detected))
 }
 
 /// Validates and converts caller-supplied `manualGroups` specs for prepared-config analysis.
