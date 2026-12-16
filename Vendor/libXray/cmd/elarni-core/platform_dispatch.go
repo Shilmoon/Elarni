@@ -165,9 +165,6 @@ func dispatchDesktopRequest(p desktopPlatform, method string, payload json.RawMe
 		if json.Unmarshal(payload, &request) != nil {
 			return nil, errors.New("invalid_assets"), true
 		}
-		if p.validateAssetRequest != nil && p.validateAssetRequest(payload) != nil {
-			return nil, errors.New("invalid_assets"), true
-		}
 		root, err := p.resolveAssetRoot()
 		if err != nil {
 			return nil, err, true

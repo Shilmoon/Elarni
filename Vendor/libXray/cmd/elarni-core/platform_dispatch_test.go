@@ -562,6 +562,13 @@ func TestDispatchDesktopRequestPrepareAndRetireRoutingAssets(t *testing.T) {
 
 	p := desktopPlatform{
 		assetRoot: func() (string, error) { return derived, nil },
+		validateAssetRequest: func(payload json.RawMessage) error {
+			var fields struct {
+				Proxy      string `json:"proxy"`
+				ConfigJSON string `json:"configJSON"`
+			}
+			return json.Unmarshal(payload, &fields)
+		},
 	}
 
 	// prepareRoutingAssets creates a revision in derived root and ignores payload root.
@@ -590,7 +597,7 @@ func TestDispatchDesktopRequestPrepareAndRetireRoutingAssets(t *testing.T) {
 		}
 	}
 
-	retPayload, _ := json.Marshal(map[string]any{"root": evil, "keep": []string{keepRev}})
+	retPayload, _ := json.Marshal(map[string]any{"root": evil, "keep": []string{keepRev}, "configJSON": 123})
 	retData, err, handled := dispatchDesktopRequest(p, "retireRoutingAssets", retPayload)
 	if !handled || err != nil || !reflect.DeepEqual(retData, map[string]any{"root": derived}) {
 		t.Fatalf("retireRoutingAssets: got (%#v, %v, %v)", retData, err, handled)
