@@ -1301,29 +1301,84 @@ fn compile_tunnel_internal(
             .register_provider_outbound(tag, provider_eff, Vec::new())
             .map_err(|_| CompileError::InvalidOutbound)?;
     }
-    struct PendingRecoveryServer {
+    struct AdmittedRecoveryServer {
         outbound_index: usize,
         server_index: usize,
-        pre_runtime_hash: u64,
-        input_bytes: usize,
-        dns_view: OutboundDnsView,
         hosts: Vec<(String, Vec<String>)>,
     }
     let required_input_bytes = used_input_bytes;
-    let mut pending_recovery: Vec<PendingRecoveryServer> = Vec::new();
+    let max_input_bytes = policy_limits
+        .and_then(|limits| limits.input_bytes)
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+    let mut tunnel_dns_index = None;
     if led {
         let initial_endpoints = profile_endpoints(&json!({
             "outbounds": &outbounds,
             "dns": {"hosts": &tunnel_dns_hosts_value},
         }))
         .unwrap_or_default();
-        let tunnel_dns_index = DnsHostViewIndex::new(&tunnel_dns_hosts_value);
-        let first_dns_view = tunnel_dns_index.view_for(&initial_endpoints, 0);
+        let index = DnsHostViewIndex::new(&tunnel_dns_hosts_value);
+        let first_dns_view = index.view_for(&initial_endpoints, 0);
         let mut first = outbounds[0].clone();
         first.as_object_mut().unwrap().remove("tag");
         known.push((first, first_dns_view));
+        tunnel_dns_index = Some(index);
+    }
+
+    let mut outbound_runtime = runtime.clone();
+    outbound_runtime.preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
+    let mut unfragmented = outbound_runtime.clone();
+    unfragmented.fragmentation_enabled = false;
+    let apply_runtime_to_outbound =
+        |outbound: &mut Value, index: usize| -> Result<Option<Value>, CompileError> {
+            crate::compiler::apply_tls_fingerprint(outbound, runtime);
+            if !(runtime.fragmentation_enabled || runtime.mux_enabled)
+                || !outbound["protocol"]
+                    .as_str()
+                    .is_some_and(is_client_protocol)
+            {
+                return Ok(None);
+            }
+            let tag = format!("{prefix}fragment-{index}");
+            // A failed attempt may have changed part of the outbound.
+            let mut candidate = outbound.clone();
+            match apply_outbound_runtime(&mut candidate, &outbound_runtime, &tag) {
+                Ok(fragment) => {
+                    *outbound = candidate;
+                    Ok(fragment)
+                }
+                // Fragmentation is best effort: a server that cannot carry fragments, the
+                // primary or a backup, connects without them and keeps the other settings.
+                Err(CompileError::UnsupportedFragmentation) => {
+                    apply_outbound_runtime(outbound, &unfragmented, &tag)?;
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        };
+
+    let mut fragments = Vec::new();
+    for (index, outbound) in outbounds.iter_mut().enumerate() {
+        fragments.extend(apply_runtime_to_outbound(outbound, index)?);
+    }
+    // Keep the compile-scoped registry synchronized with post-fingerprint/fragmentation/mux
+    // primary and provider outbounds, then admit and permanently reserve Recovery members.
+    for outbound in &outbounds[..provider_outbound_count] {
+        let tag = outbound["tag"]
+            .as_str()
+            .ok_or(CompileError::InvalidOutbound)?;
+        registry
+            .update_effective_outbound(tag, outbound.clone())
+            .map_err(|_| CompileError::InvalidOutbound)?;
+    }
+    if led {
+        let tunnel_dns_index = tunnel_dns_index.as_ref().expect("seeded when led");
+        let mut admitted_pending: Vec<AdmittedRecoveryServer> = Vec::new();
+        let mut admitted_effectives: Vec<crate::outbound_registry::EffectiveOutboundConfig> =
+            Vec::new();
+        let mut recovery_requests = Vec::new();
         for (index, server) in runtime.failover_servers.iter().enumerate() {
-            if pending_recovery.len() == FAILOVER_SERVERS {
+            if admitted_pending.len() == FAILOVER_SERVERS {
                 break;
             }
             let server_input_bytes = match policy_limits {
@@ -1371,124 +1426,59 @@ fn compile_tunnel_internal(
             }
             let pre_runtime_hash = crate::outbound_registry::sanitized_outbound_hash(&outbound);
             let outbound_index = outbounds.len();
-            known.push(identity);
-            outbounds.push(outbound);
-            pending_recovery.push(PendingRecoveryServer {
-                outbound_index,
-                server_index: index,
-                pre_runtime_hash,
-                input_bytes: server_input_bytes,
-                dns_view: backup_dns_view,
-                hosts,
-            });
-        }
-    }
-    let mut outbound_runtime = runtime.clone();
-    outbound_runtime.preferred_ip = preferred_ip.unwrap_or(PreferredIp::Automatic);
-    for outbound in outbounds.iter_mut() {
-        crate::compiler::apply_tls_fingerprint(outbound, runtime);
-    }
-    let mut fragments = Vec::new();
-    if runtime.fragmentation_enabled || runtime.mux_enabled {
-        let mut unfragmented = outbound_runtime.clone();
-        unfragmented.fragmentation_enabled = false;
-        for (index, outbound) in outbounds.iter_mut().enumerate() {
-            if !outbound["protocol"]
-                .as_str()
-                .is_some_and(is_client_protocol)
-            {
-                continue;
-            }
-            let tag = format!("{prefix}fragment-{index}");
-            // A failed attempt may have changed part of the outbound.
-            let mut candidate = outbound.clone();
-            match apply_outbound_runtime(&mut candidate, &outbound_runtime, &tag) {
-                Ok(fragment) => {
-                    *outbound = candidate;
-                    fragments.extend(fragment);
-                }
-                // Fragmentation is best effort: a server that cannot carry fragments, the
-                // primary or a backup, connects without them and keeps the other settings.
-                Err(CompileError::UnsupportedFragmentation) => {
-                    apply_outbound_runtime(outbound, &unfragmented, &tag)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    // Keep the compile-scoped registry synchronized with post-fingerprint/fragmentation/mux
-    // primary and provider outbounds, then reconcile and permanently reserve Recovery members.
-    for outbound in &outbounds[..provider_outbound_count] {
-        let tag = outbound["tag"]
-            .as_str()
-            .ok_or(CompileError::InvalidOutbound)?;
-        registry
-            .update_effective_outbound(tag, outbound.clone())
-            .map_err(|_| CompileError::InvalidOutbound)?;
-    }
-    if !pending_recovery.is_empty() {
-        let max_input_bytes = policy_limits
-            .and_then(|limits| limits.input_bytes)
-            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
-        let mut admitted_pending: Vec<PendingRecoveryServer> =
-            Vec::with_capacity(pending_recovery.len());
-        let mut admitted_effectives: Vec<crate::outbound_registry::EffectiveOutboundConfig> =
-            Vec::with_capacity(pending_recovery.len());
-        let mut recovery_requests = Vec::with_capacity(pending_recovery.len());
-        let mut dropped_outbound_indices: Vec<usize> = Vec::new();
-        for pending in pending_recovery {
-            let backup_bootstrap: BTreeMap<String, Vec<String>> =
-                pending.hosts.iter().cloned().collect();
+            let mut transformed = outbound;
+            let candidate_fragment = apply_runtime_to_outbound(&mut transformed, outbound_index)?;
+            let backup_bootstrap: BTreeMap<String, Vec<String>> = hosts.iter().cloned().collect();
             let backup_effective = crate::outbound_registry::EffectiveOutboundConfig::new(
-                outbounds[pending.outbound_index].clone(),
+                transformed.clone(),
                 effective_preferred_ip,
-                pending.dns_view.clone(),
+                backup_dns_view,
                 backup_bootstrap,
             )
             .map_err(|_| CompileError::InvalidOutbound)?;
             // Runtime transforms (for example `runtime.tls_fingerprint`) can collapse distinct
-            // backups onto identical effective configs. Drop duplicates before committing optional
-            // input bytes or reconciling so discarded duplicates consume zero budget.
+            // backups onto identical effective configs. Drop duplicates and over-budget backups
+            // before committing `used_input_bytes`, `known`, `outbounds`, or `fragments`.
             if admitted_effectives.contains(&backup_effective) {
-                dropped_outbound_indices.push(pending.outbound_index);
                 continue;
             }
             if let Some(limit) = max_input_bytes {
                 let Some(next_used) = used_input_bytes
-                    .checked_add(pending.input_bytes)
+                    .checked_add(server_input_bytes)
                     .filter(|&total| total <= limit)
                 else {
-                    dropped_outbound_indices.push(pending.outbound_index);
                     continue;
                 };
                 used_input_bytes = next_used;
             }
+            known.push(identity);
+            outbounds.push(transformed);
+            fragments.extend(candidate_fragment);
             recovery_requests.push(
                 crate::outbound_registry::PlacementRequest::new(
                     crate::outbound_registry::OwnershipDomain::Recovery,
                     backup_effective.clone(),
                     crate::outbound_registry::LogicalOwner::RecoveryMember {
-                        server_index: Some(pending.server_index),
+                        server_index: Some(index),
                         candidate_index: None,
                         rule_set: None,
                     },
                     Vec::new(),
                 )
-                .with_naming_hash(pending.pre_runtime_hash),
+                .with_naming_hash(pre_runtime_hash),
             );
             admitted_effectives.push(backup_effective);
-            admitted_pending.push(pending);
+            admitted_pending.push(AdmittedRecoveryServer {
+                outbound_index,
+                server_index: index,
+                hosts,
+            });
         }
         if !recovery_requests.is_empty() {
             let recovery_tags = registry
                 .reconcile_retained_step(&recovery_requests, retained, &mut restart_reasons)
                 .map_err(|_| CompileError::InvalidOutbound)?;
-            let mut seen_recovery_tags: BTreeSet<String> = BTreeSet::new();
             for (pending, tag) in admitted_pending.into_iter().zip(recovery_tags) {
-                if !seen_recovery_tags.insert(tag.clone()) {
-                    dropped_outbound_indices.push(pending.outbound_index);
-                    continue;
-                }
                 if !pending.hosts.is_empty() {
                     let hosts = pending
                         .hosts
@@ -1503,21 +1493,6 @@ fn compile_tunnel_internal(
                     candidate: None,
                     set: None,
                 });
-            }
-        }
-        if !dropped_outbound_indices.is_empty() {
-            let dropped_fragments: BTreeSet<String> = dropped_outbound_indices
-                .iter()
-                .map(|index| format!("{prefix}fragment-{index}"))
-                .collect();
-            fragments.retain(|frag| {
-                frag["tag"]
-                    .as_str()
-                    .is_none_or(|tag| !dropped_fragments.contains(tag))
-            });
-            dropped_outbound_indices.sort_unstable();
-            for index in dropped_outbound_indices.into_iter().rev() {
-                outbounds.remove(index);
             }
         }
     }

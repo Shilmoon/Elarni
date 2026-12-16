@@ -9974,5 +9974,133 @@ mod policy_fixed_server_tests {
         );
         assert_eq!(failover_5.members[1].server, Some(0));
         assert_eq!(failover_5.members[2].candidate, Some(0));
+
+        // 6) Stale-identity check: a cumulative-budget-rejected `failoverServer` wrapped in large
+        // provider metadata must NOT pollute `known`, so a smaller `failoverCandidate` representing
+        // the exact same server is admitted instead of rejected as `sameServer`.
+        let small_same_srv = vless_node(
+            "same-target",
+            "same-target.tx.test",
+            "00000000-0000-4000-8000-000000000066",
+            None,
+        );
+        let bloated_same_profile = json!({
+            "meta": {"note": "x".repeat(450_000)},
+            "outbounds": [small_same_srv.clone()]
+        });
+        let mut rt_stale = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(
+                0,
+                vless_node(
+                    "fixed",
+                    "fixed.tx.test",
+                    "00000000-0000-4000-8000-000000000002",
+                    None,
+                ),
+                None,
+                BTreeMap::new(),
+            )],
+        );
+        rt_stale.failover_servers = vec![
+            crate::model::FailoverServer(make_fp_backup("fs-large-first", None)),
+            crate::model::FailoverServer(bloated_same_profile),
+        ];
+        rt_stale.failover_candidates = vec![crate::model::FailoverCandidate {
+            server: json!({"outbounds": [small_same_srv]}),
+            routes: None,
+            same_routes: true,
+            preferred_ip: None,
+            same_geofiles: true,
+        }];
+        let compiled_6 = compile_profile_v2(
+            json!({"outbounds": [vless_node(
+                "primary",
+                "primary.tx.test",
+                "00000000-0000-4000-8000-000000000001",
+                None,
+            )]}),
+            &routes_v2,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_stale,
+            None,
+        )
+        .expect("budget-rejected failoverServer must not block smaller candidate of same server");
+        assert!(
+            compiled_6.left_out.is_empty(),
+            "smaller candidate must not be rejected as sameServer: {:?}",
+            compiled_6.left_out
+        );
+        let failover_6 = compiled_6.failover.as_ref().expect("stale failover");
+        assert_eq!(failover_6.members.len(), 3);
+        assert_eq!(failover_6.members[1].server, Some(0));
+        assert_eq!(failover_6.members[2].candidate, Some(0));
+
+        // 7) Member-limit check: cumulative-budget-rejected `failoverServers` must NOT count toward
+        // the 8-member limit, so a 9th affordable `failoverServer` is still considered and admitted.
+        let mut rt_ninth = policy_runtime(
+            DeviceClass::Ios,
+            vec![server_target(
+                0,
+                vless_node(
+                    "fixed",
+                    "fixed.tx.test",
+                    "00000000-0000-4000-8000-000000000002",
+                    None,
+                ),
+                None,
+                BTreeMap::new(),
+            )],
+        );
+        let mut servers = Vec::new();
+        // Server 0 takes ~400 KiB (admitted); servers 1..=7 each take ~400 KiB (exceed cumulative
+        // 768 KiB budget and are rejected); server 8 is small and affordable (must be admitted!).
+        for idx in 0u8..8 {
+            let mut srv = vless_node(
+                &format!("fs-{idx}"),
+                &format!("fs-{idx}.tx.test"),
+                &format!("00000000-0000-4000-8000-0000000000a{idx}"),
+                None,
+            );
+            srv["streamSettings"] = json!({
+                "network": "ws",
+                "security": "tls",
+                "wsSettings": {"path": format!("/{}", "c".repeat(400_000))}
+            });
+            servers.push(crate::model::FailoverServer(srv));
+        }
+        servers.push(crate::model::FailoverServer(vless_node(
+            "fs-ninth",
+            "fs-ninth.tx.test",
+            "00000000-0000-4000-8000-0000000000a9",
+            None,
+        )));
+        rt_ninth.failover_servers = servers;
+        let compiled_7 = compile_profile_v2(
+            json!({"outbounds": [vless_node(
+                "primary",
+                "primary.tx.test",
+                "00000000-0000-4000-8000-000000000001",
+                None,
+            )]}),
+            &routes_v2,
+            1080,
+            PacketBackend::NativeTun2Proxy,
+            1500,
+            &rt_ninth,
+            None,
+        )
+        .expect("9th affordable failoverServer must be admitted after over-budget servers");
+        let failover_7 = compiled_7.failover.as_ref().expect("ninth failover");
+        assert_eq!(
+            failover_7.members.len(),
+            3,
+            "expected primary + server 0 + affordable 9th server 8: {:?}",
+            failover_7.members
+        );
+        assert_eq!(failover_7.members[1].server, Some(0));
+        assert_eq!(failover_7.members[2].server, Some(8));
     }
 }
