@@ -2902,12 +2902,15 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
         assert_eq!(resp["code"], json!("policy_invalid"), "{resp}");
     }
 
-    // Verify-2 Perf (P1): 4,000 blackhole outbounds with a matching elarniPolicy marker must
-    // verify the blockTag once (O(N)) rather than rescanning outbounds per outbound (O(N^2)).
+    // Verify-2 Perf (P1): 4,000 blackhole outbounds with a matching elarniPolicy marker,
+    // manualGroups, and two live recovery rule sets must verify blockTag once per config (O(N)).
     let mut many_outbounds = Vec::with_capacity(4_000);
     many_outbounds
         .push(json!({"tag": "elarni-policy-block", "protocol": "blackhole", "settings": {}}));
-    for i in 1..4_000 {
+    many_outbounds.push(node("p1", "p1.example.com"));
+    many_outbounds.push(node("p2", "p2.example.com"));
+    many_outbounds.push(json!({"tag": "CHOICE", "protocol": "blackhole", "settings": {}}));
+    for i in 4..4_000 {
         many_outbounds
             .push(json!({"tag": format!("bh-{i}"), "protocol": "blackhole", "settings": {}}));
     }
@@ -2916,6 +2919,12 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
         "outbounds": many_outbounds,
         "routing": {"rules": [{"domain": ["domain:a.example"], "outboundTag": "elarni-policy-block"}]},
         "elarniPolicy": {"version": 1, "revision": 1, "blockTag": "elarni-policy-block"},
+        "elarniRuleSets": {
+            "sets": [
+                {"name": "rs-1", "members": ["p1"], "routing": {"rules": [{"domain": ["domain:b.example"], "outboundTag": "elarni-policy-block"}]}},
+                {"name": "rs-2", "members": ["p2"], "routing": {"rules": [{"domain": ["domain:c.example"], "outboundTag": "elarni-policy-block"}]}},
+            ]
+        },
     });
     let started = std::time::Instant::now();
     check_v2(
@@ -2923,13 +2932,14 @@ fn round2_regressions_imported_group_filtering_unverified_marker_and_generated_p
             "policyVersion": ROUTING_POLICY_VERSION,
             "config": big_prepared,
             "isProfile": true,
+            "manualGroups": [{"name": "CHOICE", "options": ["p1", "p2"], "selected": "p1"}],
         }),
         "",
     );
     let elapsed = started.elapsed();
     assert!(
         elapsed.as_secs_f64() < 1.0,
-        "4,000-outbound prepared config took {:?} (expected linear O(N), not O(N^2))",
+        "4,000-outbound prepared config with manualGroups + 2 recovery sets took {:?}",
         elapsed
     );
 }

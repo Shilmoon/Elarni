@@ -262,6 +262,9 @@ pub(crate) struct DirectSourcesContext<'a> {
     pub(crate) failed_outbounds: BTreeSet<String>,
     pub(crate) unprepared_members: BTreeSet<(u32, u32)>,
     pub(crate) manual_alternatives: ManualAlternatives,
+    /// Precomputed verified blackhole `blockTag` for the target config (`Some(tag)` avoids
+    /// rescanning `config["outbounds"]` across manual-group validation and recovery views).
+    pub(crate) verified_block_tag: Option<Option<&'a str>>,
 }
 
 fn collect_manual_group_alternatives(
@@ -421,7 +424,7 @@ fn policy_marker_block_tag(config: &Value) -> Option<&str> {
     outbound_is_blackhole_only(config, tag).then_some(tag)
 }
 
-fn effective_block_tag<'a>(
+pub(crate) fn effective_block_tag<'a>(
     config: &'a Value,
     manifest: Option<&'a PolicyManifest>,
 ) -> Option<&'a str> {
@@ -565,11 +568,12 @@ pub(crate) fn extract_manual_group_specs(
     config: &Value,
     prefix: &str,
     manifest: Option<&PolicyManifest>,
+    verified_block_tag: Option<Option<&str>>,
 ) -> Result<ManualAlternatives, &'static str> {
     if specs.len() > MAX_DIRECT_SOURCE_GROUPS {
         return Err("manualGroups exceeds limit");
     }
-    let block_tag = effective_block_tag(config, manifest);
+    let block_tag = verified_block_tag.unwrap_or_else(|| effective_block_tag(config, manifest));
     let detected_prefix = detected_generated_prefix(config);
     let tags: BTreeSet<&str> = config["outbounds"]
         .as_array()
@@ -2053,6 +2057,7 @@ impl<'a> View<'a> {
         scope: &'a Value,
         default: Option<&'a Value>,
         (prefix, profile, view_set_name): (&str, bool, Option<&'a str>),
+        block_tag: Option<&'a str>,
         context: &'a DirectSourcesContext<'a>,
         entries: Lookup<'a>,
     ) -> Self {
@@ -2103,8 +2108,7 @@ impl<'a> View<'a> {
                 true
             })
             .collect();
-        // Read once: a walk meets the same rule, block tag, and dialers many times.
-        let block_tag = effective_block_tag(config, context.policy_manifest);
+        // Read once: a walk meets the same rule and the same dialers many times.
         let ends = ends(
             &outbounds,
             &context.failed_outbounds,
@@ -2692,6 +2696,9 @@ fn views<'a>(
     let active_set_live =
         active_set.filter(|wanted| live_sets.iter().any(|(name, _)| *name == Some(*wanted)));
 
+    let block_tag = context
+        .verified_block_tag
+        .unwrap_or_else(|| effective_block_tag(config, context.policy_manifest));
     let mut result = Vec::new();
     let include_base = match active_set_live {
         Some(_) => {
@@ -2711,6 +2718,7 @@ fn views<'a>(
                 config,
                 default,
                 (prefix, profile, None),
+                block_tag,
                 context,
                 entries,
             ),
@@ -2730,6 +2738,7 @@ fn views<'a>(
                 set,
                 default,
                 (prefix, profile, Some(name.unwrap_or(""))),
+                block_tag,
                 context,
                 entries,
             ),

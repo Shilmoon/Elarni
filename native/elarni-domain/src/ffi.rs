@@ -1959,6 +1959,7 @@ fn merge_admitted_candidate_manual_sources(
             failed_outbounds: primary_context.failed_outbounds.clone(),
             unprepared_members: cand_unprepared,
             manual_alternatives,
+            verified_block_tag: None,
         };
         let cand_sources = crate::direct_sources::collect_direct_sources_with_context(
             &cand_config,
@@ -1996,6 +1997,7 @@ fn finish_direct_sources_v2(
     opts: DirectSourcesV2Options,
     system_dns_unavailable: bool,
     manual_alternatives: crate::direct_sources::ManualAlternatives,
+    verified_block_tag: Option<Option<&str>>,
     candidate_eval: Option<&CandidateManualEvalContext<'_>>,
 ) -> (ElarniStatus, Value) {
     let unprepared_members = match crate::direct_sources::validate_unprepared_members(
@@ -2019,6 +2021,7 @@ fn finish_direct_sources_v2(
         failed_outbounds: opts.failed_outbounds,
         unprepared_members,
         manual_alternatives,
+        verified_block_tag,
     };
     let mut found = crate::direct_sources::collect_direct_sources_with_context(
         config, prefix, is_profile, &lists, &context,
@@ -2321,6 +2324,7 @@ fn direct_sources_v2(raw_request: &[u8]) -> (ElarniStatus, Value) {
             opts,
             sys_dns_unavail,
             manual,
+            None,
             has_candidates.then_some(&eval),
         );
     }
@@ -2415,6 +2419,7 @@ fn direct_sources_v2(raw_request: &[u8]) -> (ElarniStatus, Value) {
         sys_dns_unavail,
         crate::direct_sources::ManualAlternatives::default(),
         None,
+        None,
     )
 }
 
@@ -2466,12 +2471,14 @@ fn direct_sources_v2_prepared(raw_request: &[u8]) -> (ElarniStatus, Value) {
         Ok(set) => set,
         Err(refused) => return refused,
     };
+    let verified_block_tag = crate::direct_sources::effective_block_tag(&config, manifest.as_ref());
     let manual_alternatives = match req.manual_groups {
         Some(specs) => match crate::direct_sources::extract_manual_group_specs(
             &specs,
             &config,
             &prefix,
             manifest.as_ref(),
+            Some(verified_block_tag),
         ) {
             Ok(alts) => alts,
             Err(msg) => return policy_invalid_response(msg),
@@ -2497,6 +2504,7 @@ fn direct_sources_v2_prepared(raw_request: &[u8]) -> (ElarniStatus, Value) {
         opts,
         sys_dns_unavail,
         manual_alternatives,
+        Some(verified_block_tag),
         None,
     )
 }
