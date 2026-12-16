@@ -843,11 +843,18 @@ const FETCH_OPTION_KEYS: [&str; 7] = [
     "refreshHours",
 ];
 
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FetchOptionsRequest {
     pub options: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub fallback_hosts: Option<Value>,
     #[serde(default)]
     pub require_fallback_hosts: bool,

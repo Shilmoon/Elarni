@@ -830,4 +830,37 @@ fn subscription_fetch_options_malformed_requests_and_boundaries() {
         let (status, reply) = call("subscriptionFetchOptions", payload.clone());
         assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT, "{payload}: {reply}");
     }
+    // Explicit `fallbackHosts: null` still counts as supplying the separate field and must not
+    // silently bypass duplicate-field rejection when `options.fallbackHosts` is also present.
+    for require in [true, false] {
+        let (status, reply) = call(
+            "subscriptionFetchOptions",
+            json!({
+                "options": {"fallbackHosts": ["a.example"]},
+                "fallbackHosts": null,
+                "requireFallbackHosts": require,
+            }),
+        );
+        assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["issue"], "unknownField", "{reply}");
+    }
+    // Standalone separate `fallbackHosts: null` keeps required vs optional behavior.
+    let (status, required_null) = call(
+        "subscriptionFetchOptions",
+        json!({"options": {}, "fallbackHosts": null, "requireFallbackHosts": true}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{required_null}");
+    assert_eq!(required_null["ok"], false, "{required_null}");
+    assert_eq!(
+        required_null["issue"], "missingFallbackHosts",
+        "{required_null}"
+    );
+    let (status, optional_null) = call(
+        "subscriptionFetchOptions",
+        json!({"options": {}, "fallbackHosts": null, "requireFallbackHosts": false}),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{optional_null}");
+    assert_eq!(optional_null["ok"], true, "{optional_null}");
+    assert_eq!(optional_null["fallbackHosts"], json!([]), "{optional_null}");
 }
