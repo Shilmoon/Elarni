@@ -1161,6 +1161,7 @@ fn site_items(rule: &str, entries: Lookup) -> Option<(Vec<(String, bool)>, bool)
     }
 }
 
+#[derive(Clone)]
 struct RawOverlap {
     sites: bool,
     taken: usize,
@@ -1486,26 +1487,21 @@ fn network_overlap_raw(
     })
 }
 
-/// Exact set-difference overlap for an inverted IP set (CIDR or geoip list) in [ip_rule] against
+/// Exact set-difference overlap for a pre-collected inverted IP set (CIDR or geoip list) against
 /// earlier rules in [cover], matching Xray's `HeuristicIPMatcher` semantics where all negated
 /// entries of the same kind in one rule combine into a single complement set.
-fn inverted_network_overlap_raw(
-    ip_rule: &IpRule,
-    entry: &IpEntry,
+fn inverted_set_overlap_raw(
+    set: &[(usize, &IpEntry)],
     cover: &NetworkCover,
     mut on_hit: impl FnMut(usize),
 ) -> Option<RawOverlap> {
-    if !entry.inverted {
-        return None;
-    }
-    let set = ip_rule.set(entry.is_list, true);
     if set.is_empty() || !set.iter().all(|(_, e)| e.known()) {
         return None;
     }
     let (mut taken, mut whole, mut checked) = (0usize, 0usize, 0usize);
     let mut examples = Vec::new();
     for v6 in [false, true] {
-        for (first, last) in inverted_set_ranges(&set, v6) {
+        for (first, last) in inverted_set_ranges(set, v6) {
             checked += 1;
             let (covered, from, to) = cover.find(first, last, v6);
             if from >= to {
@@ -3811,7 +3807,8 @@ impl From<ExplainRuleOrigin> for ExplainDecisionOrigin {
 pub struct ExplainGroupMember {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member_id: Option<String>,
-    pub slot: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4961,10 +4958,12 @@ impl PreparedPolicyExplain {
         group: Option<&PolicyGroup>,
         rt: Option<&ResolvedGroupSnapshot>,
     ) -> EvaluatedGroupStatus {
-        let member_count = group.map_or_else(
-            || rt.map_or(0, |g| g.raw.members.len()),
-            |g| g.members.len(),
-        );
+        let canonical_rt_members: Vec<&RuntimeMemberSnapshot> = if group.is_none() {
+            rt.map_or_else(Vec::new, |g| g.members.values().collect())
+        } else {
+            Vec::new()
+        };
+        let member_count = group.map_or(canonical_rt_members.len(), |g| g.members.len());
         let member_state = |idx: usize| -> Option<ExplainMemberState> {
             match (group, rt) {
                 (Some(g), Some(rt)) => {
@@ -4973,7 +4972,7 @@ impl PreparedPolicyExplain {
                         .get(&CanonicalMemberKey::Id(member.id.clone()))
                         .map(|rm| rm.state)
                 }
-                (None, Some(rt)) => rt.raw.members.get(idx).map(|rm| rm.state),
+                (None, Some(_)) => canonical_rt_members.get(idx).map(|rm| rm.state),
                 _ => None,
             }
         };
@@ -4982,29 +4981,25 @@ impl PreparedPolicyExplain {
             g.members.iter().position(|m| m.id == selected)
         });
         let (state, active_idx, blocked, reason, generation) = if let Some(rt) = rt {
-            let find_active =
-                || -> Option<usize> {
-                    if let Some(id) = rt.raw.active_member_id.as_deref() {
-                        return match group {
-                            Some(g) => g.members.iter().position(|m| m.id == id),
-                            None => rt
-                                .raw
-                                .members
-                                .iter()
-                                .position(|rm| rm.member_id.as_deref() == Some(id)),
-                        };
-                    }
-                    if let Some(s) = rt.raw.active_slot {
-                        return match group {
-                            Some(g) => ((s as usize) < g.members.len()).then_some(s as usize),
-                            None => rt.raw.members.iter().enumerate().find_map(|(i, rm)| {
-                                (rm.slot.unwrap_or(i as u32) == s).then_some(i)
-                            }),
-                        };
-                    }
-                    (0..member_count)
-                        .find(|&idx| member_state(idx) == Some(ExplainMemberState::Active))
-                };
+            let find_active = || -> Option<usize> {
+                if let Some(id) = rt.raw.active_member_id.as_deref() {
+                    return match group {
+                        Some(g) => g.members.iter().position(|m| m.id == id),
+                        None => canonical_rt_members
+                            .iter()
+                            .position(|rm| rm.member_id.as_deref() == Some(id)),
+                    };
+                }
+                if let Some(s) = rt.raw.active_slot {
+                    return match group {
+                        Some(g) => ((s as usize) < g.members.len()).then_some(s as usize),
+                        None => canonical_rt_members
+                            .iter()
+                            .position(|rm| rm.slot == Some(s)),
+                    };
+                }
+                (0..member_count).find(|&idx| member_state(idx) == Some(ExplainMemberState::Active))
+            };
             match rt.raw.state {
                 ExplainGroupState::Ready | ExplainGroupState::Degraded => {
                     if let Some(active) = find_active()
@@ -5154,7 +5149,7 @@ impl PreparedPolicyExplain {
                     rt.and_then(|g| g.members.get(&CanonicalMemberKey::Id(member.id.clone())));
                 members.push(ExplainGroupMember {
                     member_id: Some(member.id.clone()),
-                    slot: m_slot,
+                    slot: Some(m_slot),
                     server: Some(member.server.clone()),
                     server_slot: self.slots.server_slot(&member.server),
                     label: meta.map(|m| m.label.clone()),
@@ -5166,11 +5161,11 @@ impl PreparedPolicyExplain {
                 });
             }
         } else if let Some(rt) = rt {
-            members.reserve(rt.raw.members.len());
-            for (idx, rm) in rt.raw.members.iter().enumerate() {
+            members.reserve(rt.members.len());
+            for rm in rt.members.values() {
                 members.push(ExplainGroupMember {
                     member_id: rm.member_id.clone(),
-                    slot: rm.slot.unwrap_or(idx as u32),
+                    slot: rm.slot,
                     server: None,
                     server_slot: None,
                     label: None,
@@ -5602,6 +5597,35 @@ impl PreparedPolicyExplain {
                 })
             })
             .collect();
+        let canonical_snapshot = self.runtime_snapshot.as_ref().map(|s| {
+            let groups: Vec<_> = s
+                .groups
+                .values()
+                .map(|g| {
+                    let members: Vec<&RuntimeMemberSnapshot> = g.members.values().collect();
+                    serde_json::json!({
+                        "groupId": &g.raw.group_id,
+                        "slot": g.raw.slot,
+                        "generation": g.raw.generation,
+                        "state": g.raw.state,
+                        "activeMemberId": &g.raw.active_member_id,
+                        "activeSlot": g.raw.active_slot,
+                        "reason": &g.raw.reason,
+                        "members": members,
+                    })
+                })
+                .collect();
+            let servers: Vec<&RuntimeServerSnapshot> = s.servers.values().collect();
+            serde_json::json!({
+                "version": s.raw.version,
+                "revision": s.raw.revision,
+                "policySequence": s.raw.policy_sequence,
+                "routeGeneration": s.raw.route_generation,
+                "usingPreviousConfig": s.raw.using_previous_config,
+                "groups": groups,
+                "servers": servers,
+            })
+        });
         let payload = serde_json::json!({
             "policyVersion": ROUTING_POLICY_VERSION,
             "routeModel": &self.route_model,
@@ -5617,7 +5641,7 @@ impl PreparedPolicyExplain {
             "captureRoutes": capture_routes,
             "groups": &self.groups_by_id,
             "servers": servers,
-            "runtimeSnapshot": self.runtime_snapshot.as_ref().map(|s| &s.raw),
+            "runtimeSnapshot": canonical_snapshot,
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         crate::catalog::sha256_hex(&bytes)
@@ -5941,7 +5965,7 @@ struct HitRefV2 {
     target: EffectiveTarget,
     matcher: String,
     normalized: String,
-    inverted_set_len: usize,
+    inverted_set: Vec<String>,
 }
 
 fn find_overlaps_v2(
@@ -5975,8 +5999,41 @@ fn find_overlaps_v2(
         let inverted_list_set = ip_rule.set(true, true);
         let inverted_cidr_known = inverted_cidr_set.iter().all(|(_, e)| e.known());
         let inverted_list_known = inverted_list_set.iter().all(|(_, e)| e.known());
+        let canonical_inverted_keys = |set: &[(usize, &IpEntry)]| -> Vec<String> {
+            let mut keys: Vec<String> = set
+                .iter()
+                .map(|(_, e)| normalize_explain_matcher(RuleField::Ips, &e.text))
+                .collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        };
+        let inverted_cidr_keys = canonical_inverted_keys(&inverted_cidr_set);
+        let inverted_list_keys = canonical_inverted_keys(&inverted_list_set);
         if !hits.is_empty() {
             networks.prepare();
+            let inverted_cidr_overlap = if !inverted_cidr_set.is_empty() && inverted_cidr_known {
+                let mut diff = false;
+                let raw = inverted_set_overlap_raw(&inverted_cidr_set, &networks, |by| {
+                    if hits[by].target != rule.target {
+                        diff = true;
+                    }
+                });
+                Some((raw, diff))
+            } else {
+                None
+            };
+            let inverted_list_overlap = if !inverted_list_set.is_empty() && inverted_list_known {
+                let mut diff = false;
+                let raw = inverted_set_overlap_raw(&inverted_list_set, &networks, |by| {
+                    if hits[by].target != rule.target {
+                        diff = true;
+                    }
+                });
+                Some((raw, diff))
+            } else {
+                None
+            };
             for text in &rule.domains {
                 let norm = normalize_explain_matcher(RuleField::Sites, text);
                 let exact_earlier = exact_seen.get(&(RuleField::Sites, norm.clone())).copied();
@@ -5994,6 +6051,7 @@ fn find_overlaps_v2(
                     &norm,
                     false,
                     true,
+                    &[],
                     exact_earlier,
                     raw,
                     any_different,
@@ -6007,25 +6065,33 @@ fn find_overlaps_v2(
                 let norm = normalize_explain_matcher(RuleField::Ips, &entry.text);
                 let exact_earlier = exact_seen.get(&(RuleField::Ips, norm.clone())).copied();
                 let mut any_different = false;
-                let (entry_set_known, raw) = if entry.inverted {
-                    let known = if entry.is_list {
-                        inverted_list_known
+                let (entry_set_known, current_inverted_set, raw) = if entry.inverted {
+                    let (known, keys, cached) = if entry.is_list {
+                        (
+                            inverted_list_known,
+                            inverted_list_keys.as_slice(),
+                            inverted_list_overlap.as_ref(),
+                        )
                     } else {
-                        inverted_cidr_known
+                        (
+                            inverted_cidr_known,
+                            inverted_cidr_keys.as_slice(),
+                            inverted_cidr_overlap.as_ref(),
+                        )
                     };
-                    let raw = inverted_network_overlap_raw(&ip_rule, entry, &networks, |by| {
-                        if hits[by].target != rule.target {
-                            any_different = true;
-                        }
-                    });
-                    (known, raw)
+                    if let Some((raw, diff)) = cached {
+                        any_different = *diff;
+                        (known, keys, raw.clone())
+                    } else {
+                        (known, keys, None)
+                    }
                 } else {
                     let raw = network_overlap_raw(entry, &networks, |by| {
                         if hits[by].target != rule.target {
                             any_different = true;
                         }
                     });
-                    (entry.known(), raw)
+                    (entry.known(), [].as_slice(), raw)
                 };
                 if let Some(view) = build_overlap_view_v2(
                     prepared,
@@ -6035,6 +6101,7 @@ fn find_overlaps_v2(
                     &norm,
                     entry.inverted,
                     entry_set_known,
+                    current_inverted_set,
                     exact_earlier,
                     raw,
                     any_different,
@@ -6058,7 +6125,7 @@ fn find_overlaps_v2(
                 target: rule.target,
                 matcher: text.clone(),
                 normalized: norm,
-                inverted_set_len: 0,
+                inverted_set: Vec::new(),
             });
         }
         let ranks: Vec<usize> = (hits.len()..hits.len() + ip_rule.entries.len()).collect();
@@ -6068,14 +6135,14 @@ fn find_overlaps_v2(
             exact_seen
                 .entry((RuleField::Ips, norm.clone()))
                 .or_insert(order);
-            let inverted_set_len = if entry.inverted {
+            let inverted_set = if entry.inverted {
                 if entry.is_list {
-                    inverted_list_set.len()
+                    inverted_list_keys.clone()
                 } else {
-                    inverted_cidr_set.len()
+                    inverted_cidr_keys.clone()
                 }
             } else {
-                0
+                Vec::new()
             };
             hits.push(HitRefV2 {
                 rule_id: rule.id.clone(),
@@ -6083,7 +6150,7 @@ fn find_overlaps_v2(
                 target: rule.target,
                 matcher: entry.text.clone(),
                 normalized: norm,
-                inverted_set_len,
+                inverted_set,
             });
         }
         networks.add(&ip_rule, &ranks);
@@ -6101,6 +6168,7 @@ fn build_overlap_view_v2(
     norm: &str,
     entry_inverted: bool,
     entry_set_known: bool,
+    current_inverted_set: &[String],
     exact_earlier: Option<usize>,
     raw: Option<RawOverlap>,
     any_different: bool,
@@ -6140,9 +6208,12 @@ fn build_overlap_view_v2(
                 }
                 None if entry_set_known => return None,
                 None => {
-                    // Unread inverted geoip list: only provably covered when the earlier rule had
-                    // no additional inverted list entries shrinking its complement set.
-                    let complete = hits[earlier_idx].inverted_set_len == 1;
+                    // Unread inverted geoip list: Xray's HeuristicIPMatcher activates IPv4 and
+                    // IPv6 independently per inverted list set, so without loaded GeoIP assets
+                    // an earlier inverted list rule provably covers this rule only when both rules
+                    // share the exact same normalized inverted list set.
+                    let complete = !current_inverted_set.is_empty()
+                        && hits[earlier_idx].inverted_set == current_inverted_set;
                     (
                         1,
                         usize::from(complete),
@@ -6496,7 +6567,6 @@ fn check_target_route_v2(
 fn resolver_route_v2(
     prepared: &PreparedPolicyExplain,
     resolver: &PreparedPolicyResolver,
-    entries: Lookup,
 ) -> (Option<ExplainTargetSummary>, bool) {
     let address = resolver.host.parse::<IpAddr>();
     // Align strictly with compiler.rs:1404-1547:
@@ -6510,34 +6580,25 @@ fn resolver_route_v2(
             true,
         );
     }
-    // 2. In policy v2 (`compiler.rs:1467`), ALL general resolvers (`domains.is_none()`) are pinned
-    //    through `elarni-proxy` (TCP and IP-literal DoH always; plain-IP UDP when default proxy
-    //    carries UDP).
-    if resolver.domains.is_none() {
-        let pinned_proxy = match resolver.kind {
-            PolicyDnsType::Tcp | PolicyDnsType::DoH => true,
-            PolicyDnsType::DoU => prepared.default_proxy.carries_udp,
-        };
-        if pinned_proxy {
-            return (
-                Some(prepared.explain_effective_target_summary(EffectiveTarget::Proxy)),
-                true,
-            );
+    // 2. In policy v2 (`compiler.rs:1467` + `ensure_protected_dns_pin_rules` at
+    //    `compiler.rs:5129-5230`), EVERY reachable resolver — both general and domain-scoped
+    //    (`skipFallback: true` with non-empty `domains`) — has explicit `elarni-dns-client` pin
+    //    rules ahead of user routing rules (TCP and IP-literal DoH always through `elarni-proxy`;
+    //    plain-IP DoU through `elarni-proxy` when default proxy carries UDP, or `elarni-block`
+    //    when default proxy is HTTP-only).
+    let pinned_target = match resolver.kind {
+        PolicyDnsType::Tcp | PolicyDnsType::DoH => EffectiveTarget::Proxy,
+        PolicyDnsType::DoU => {
+            if prepared.default_proxy.carries_udp {
+                EffectiveTarget::Proxy
+            } else {
+                EffectiveTarget::Block
+            }
         }
-    }
-    let Ok(address) = address else {
-        return (None, false);
-    };
-    let Ok(check) = check_target_route_v2(prepared, &Target::Address(address), entries, None)
-    else {
-        return (None, false);
     };
     (
-        check
-            .unchecked
-            .is_empty()
-            .then(|| prepared.explain_effective_target_summary(check.winning_target)),
-        false,
+        Some(prepared.explain_effective_target_summary(pinned_target)),
+        true,
     )
 }
 
@@ -7107,7 +7168,7 @@ pub fn policy_overview_with_lists(
 
     let mut resolvers = Vec::with_capacity(prepared.resolvers.len());
     for resolver in &prepared.resolvers {
-        let (route, forced) = resolver_route_v2(&prepared, resolver, &lookup);
+        let (route, forced) = resolver_route_v2(&prepared, resolver);
         let mut sites = Vec::new();
         for text in resolver.domains.iter().flatten() {
             let view = policy_matcher_view(text, RuleField::Sites, lists);

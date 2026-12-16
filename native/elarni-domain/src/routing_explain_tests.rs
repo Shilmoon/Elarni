@@ -4116,9 +4116,10 @@ fn policy_explain_dns_protected_resolver_routing_and_preliminary_skips_system_dn
             "general resolver[{idx}]: {resolver}"
         );
     }
-    // Scoped IP-literal DoU is NOT forced Proxy; it follows the Direct 192.0.2.0/24 rule.
-    assert_eq!(resolvers[3]["route"]["kind"], "direct");
-    assert_eq!(resolvers[3]["forced"], false);
+    // Scoped IP-literal DoU is ALSO pinned to elarni-proxy by ensure_protected_dns_pin_rules
+    // (compiler.rs:5129-5183), winning ahead of Direct 192.0.2.0/24.
+    assert_eq!(resolvers[3]["route"]["kind"], "proxy");
+    assert_eq!(resolvers[3]["forced"], true);
 
     // Scenario (b): Hostname in SystemDomains with no matching domain rule under IPIfNonMatch
     // requires a preliminary lookup, so Xray skips System DNS (router.go:419).
@@ -4632,4 +4633,353 @@ fn policy_explain_strict_embedded_profile_and_routes_v2_defaults_match_compiler(
     assert_eq!(chk["uncertain"], false);
     assert_eq!(chk["dns"]["preliminaryLookup"], false);
     assert_eq!(chk["dns"]["resolvers"], json!([0]));
+}
+
+#[test]
+fn policy_explain_round2_regressions_dns_creds_snapshot_order_scoped_dns_geoip_and_cidr_perf() {
+    let handle = Handle::new();
+    let secret = "r2-fixture-secret-xyz";
+    let cred_url = format!("https://user:{secret}@resolver.test/dns-query");
+
+    // R2 #1 (P1): Embedded profiles must reject credentials in DoU rows AND malformed legacy DoH
+    // URLs (e.g. fragment) even when explicit DnsLookups replaces legacy DNS fields.
+    let bad_embedded_profiles = [
+        json!({
+            "DnsLookups": {
+                "Version": 1,
+                "Resolvers": [{
+                    "Type": "DoU",
+                    "IP": "192.0.2.1",
+                    "Url": cred_url,
+                }],
+            },
+        }),
+        json!({
+            "RemoteDNSType": "DoU",
+            "RemoteDNSIP": "192.0.2.1",
+            "RemoteDNSDomain": cred_url,
+        }),
+        json!({
+            "RemoteDNSType": "DoH",
+            "RemoteDNSDomain": "https://dns.example/dns-query#frag",
+            "DnsLookups": {
+                "Version": 1,
+                "Resolvers": [{"Type": "DoU", "IP": "192.0.2.1"}],
+            },
+        }),
+        json!({
+            "DomesticDNSType": "DoH",
+            "DomesticDNSDomain": "https://dns.example/dns-query#frag",
+            "DnsLookups": {
+                "Version": 1,
+                "Resolvers": [{"Type": "DoU", "IP": "192.0.2.1"}],
+            },
+        }),
+    ];
+    for prof in bad_embedded_profiles {
+        let prof_str = prof.to_string();
+        for op in ["routingOverview", "routingCheck"] {
+            let mut payload = json!({"policyVersion": 1, "profile": prof_str});
+            if op == "routingCheck" {
+                payload["target"] = json!("example.test");
+            }
+            let (status, resp) = handle.call(op, payload);
+            assert_eq!(status, ELARNI_STATUS_PARSE_ERROR, "{op} {prof}: {resp}");
+            assert!(!resp.to_string().contains(secret), "{op} echoed secret");
+        }
+    }
+
+    // R2 #2 (P1): Without a catalog, snapshot member identity must be 100% order-independent and
+    // must never substitute array index for an omitted slot.
+    let routes_group_slot = json!({
+        "version": 2,
+        "rules": [{
+            "id": "r-grp",
+            "target": {"kind": "group", "slot": 0},
+            "domains": ["domain:media.test"],
+            "ips": [],
+            "origin": {"kind": "custom", "index": 0},
+        }],
+        "fallbackAction": "proxy",
+    });
+    let order_a = json!([
+        {"memberId": "m1", "state": "unavailable"},
+        {"slot": 0, "state": "active"},
+    ]);
+    let order_b = json!([
+        {"slot": 0, "state": "active"},
+        {"memberId": "m1", "state": "unavailable"},
+    ]);
+    let (st_a, chk_a) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1,
+            "routesV2": routes_group_slot,
+            "runtimeSnapshot": {
+                "version": 1,
+                "groups": [{"slot": 0, "generation": 1, "state": "ready", "activeSlot": 0, "members": order_a}],
+            },
+            "target": "media.test",
+        }),
+    );
+    let (st_b, chk_b) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1,
+            "routesV2": routes_group_slot,
+            "runtimeSnapshot": {
+                "version": 1,
+                "groups": [{"slot": 0, "generation": 1, "state": "ready", "activeSlot": 0, "members": order_b}],
+            },
+            "target": "media.test",
+        }),
+    );
+    assert_eq!(st_a, ELARNI_STATUS_OK, "{chk_a}");
+    assert_eq!(st_b, ELARNI_STATUS_OK, "{chk_b}");
+    assert_eq!(chk_a, chk_b, "snapshot member order changed decision");
+    assert_eq!(
+        chk_a["decision"]["actualChoice"]["kind"], "groupMember",
+        "{chk_a}"
+    );
+    assert_eq!(
+        chk_a["decision"]["actualChoice"]["member"]["slot"], 0,
+        "{chk_a}"
+    );
+    assert_eq!(
+        chk_a["decision"]["actualChoice"]["member"]["state"], "active",
+        "{chk_a}"
+    );
+    assert_eq!(chk_a["decision"]["target"]["state"], "ready", "{chk_a}");
+    assert_eq!(chk_a["decision"]["target"]["blocked"], false, "{chk_a}");
+
+    // R2 #4 (P1): Scoped IP-literal DoU resolver 192.0.2.4 inside Direct 192.0.2.0/24 must agree
+    // with compileOutbound (pinned to elarni-proxy before Direct 192.0.2.0/24; blocked on HTTP-only
+    // default proxy that carries no UDP).
+    let scoped_routes = json!({
+        "version": 2,
+        "rules": [{
+            "id": "r-direct-cidr",
+            "target": {"kind": "direct"},
+            "domains": [],
+            "ips": ["192.0.2.0/24"],
+            "origin": {"kind": "custom", "index": 0},
+        }],
+        "fallbackAction": "proxy",
+        "domainStrategy": "IPIfNonMatch",
+        "dnsPolicy": {
+            "remote": {"address": "192.0.2.1"},
+            "domestic": {"address": "192.0.2.2"},
+            "lookups": [
+                {"address": "192.0.2.1"},
+                {"address": "192.0.2.2"},
+                {"address": "https://192.0.2.3/dns-query"},
+                {"address": "192.0.2.4", "domains": ["domain:lan.test"]},
+            ],
+        },
+    });
+    let (ov_st, ov) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "routesV2": scoped_routes}),
+    );
+    assert_eq!(ov_st, ELARNI_STATUS_OK, "{ov}");
+    assert_eq!(ov["dns"]["resolvers"][3]["route"]["kind"], "proxy");
+    assert_eq!(ov["dns"]["resolvers"][3]["forced"], true);
+
+    let (co_st, compiled) = handle.call(
+        "compileOutbound",
+        json!({
+            "policyVersion": 1,
+            "outbound": {
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "edge.example.com",
+                        "port": 443,
+                        "users": [{"id": "11111111-1111-4111-8111-111111111111", "encryption": "none"}]
+                    }]
+                },
+                "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "edge.example.com"}}
+            },
+            "routesV2": scoped_routes,
+            "socksPort": 1080,
+            "tunMtu": 1500,
+        }),
+    );
+    assert_eq!(co_st, ELARNI_STATUS_OK, "{compiled}");
+    let cfg: Value = serde_json::from_str(compiled["configUtf8"].as_str().unwrap()).unwrap();
+    let rules = cfg["routing"]["rules"].as_array().unwrap();
+    let pin_pos = rules
+        .iter()
+        .position(|r| {
+            r["inboundTag"] == json!(["elarni-dns-client"])
+                && r["ip"] == json!(["192.0.2.4"])
+                && r["outboundTag"] == "elarni-proxy"
+        })
+        .expect("compileOutbound must pin scoped resolver 192.0.2.4 to elarni-proxy");
+    let direct_pos = rules
+        .iter()
+        .position(|r| r["ip"] == json!(["192.0.2.0/24"]) && r["outboundTag"] == "elarni-direct")
+        .expect("Direct CIDR rule missing");
+    assert!(
+        pin_pos < direct_pos,
+        "scoped resolver pin ({pin_pos}) must precede Direct CIDR ({direct_pos})"
+    );
+    // HTTP-only default proxy (no UDP) forces plain-IP DoU to block (matching compiler.rs:5096).
+    let (ov_http_st, ov_http) = handle.call(
+        "routingOverview",
+        json!({
+            "policyVersion": 1,
+            "routesV2": scoped_routes,
+            "defaultProxy": {"kind": "node", "carriesUdp": false},
+        }),
+    );
+    assert_eq!(ov_http_st, ELARNI_STATUS_OK, "{ov_http}");
+    assert_eq!(ov_http["dns"]["resolvers"][3]["route"]["kind"], "block");
+    assert_eq!(ov_http["dns"]["resolvers"][3]["forced"], true);
+
+    // R2 #7 (P2): Unread inverted GeoIP coverage must not assert complete/never when the later
+    // rule adds another inverted GeoIP list (whose address families are unknown).
+    let geoip_rules = json!({
+        "version": 2,
+        "rules": [
+            {
+                "id": "r-direct-not-ru",
+                "target": {"kind": "direct"},
+                "domains": [],
+                "ips": ["geoip:!ru"],
+                "origin": {"kind": "custom", "index": 0},
+            },
+            {
+                "id": "r-block-not-ru-private",
+                "target": {"kind": "block"},
+                "domains": [],
+                "ips": ["geoip:!ru", "geoip:!private"],
+                "origin": {"kind": "custom", "index": 1},
+            },
+        ],
+        "fallbackAction": "proxy",
+    });
+    let (g_st, g_ov) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "routesV2": geoip_rules}),
+    );
+    assert_eq!(g_st, ELARNI_STATUS_OK, "{g_ov}");
+    let g_overlaps = g_ov["overlaps"].as_array().unwrap();
+    let ru_overlap = g_overlaps
+        .iter()
+        .find(|o| o["ruleId"] == "r-block-not-ru-private" && o["normalizedMatcher"] == "geoip:!ru")
+        .expect("expected overlap entry for identical unread geoip:!ru");
+    assert_eq!(ru_overlap["complete"], false, "{ru_overlap}");
+    assert_eq!(ru_overlap["never"], false, "{ru_overlap}");
+
+    // Control: identical unread inverted sets [geoip:!ru] -> [geoip:!ru] share exact address
+    // families and remain provably shadowed (complete: true, never: true).
+    let same_geoip_rules = json!({
+        "version": 2,
+        "rules": [
+            {
+                "id": "r-direct-not-ru",
+                "target": {"kind": "direct"},
+                "domains": [],
+                "ips": ["geoip:!ru"],
+                "origin": {"kind": "custom", "index": 0},
+            },
+            {
+                "id": "r-block-not-ru",
+                "target": {"kind": "block"},
+                "domains": [],
+                "ips": ["geoip:!ru"],
+                "origin": {"kind": "custom", "index": 1},
+            },
+        ],
+        "fallbackAction": "proxy",
+    });
+    let (sg_st, sg_ov) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "routesV2": same_geoip_rules}),
+    );
+    assert_eq!(sg_st, ELARNI_STATUS_OK, "{sg_ov}");
+    assert_eq!(sg_ov["overlaps"][0]["complete"], true, "{sg_ov}");
+    assert_eq!(sg_ov["overlaps"][0]["never"], true, "{sg_ov}");
+
+    // With loaded GeoIP fixture (IPv4-only RU + IPv6-only PRIVATE), 2001:db8::1 reaches Block
+    // and overlap reports never: false.
+    let v4_ru_v6_priv_dir = TempDir::new("r2-v4-ru-v6-priv");
+    let v4_ru_v6_priv_path = v4_ru_v6_priv_dir.write(
+        "geoip.dat",
+        &file(&[
+            ip("RU", &[cidr("198.51.100.0", 24)], false),
+            ip("PRIVATE", &[cidr("fc00::", 7)], false),
+        ]),
+    );
+    let (gl_st, gl_ov) = handle.call(
+        "routingOverview",
+        json!({
+            "policyVersion": 1,
+            "routesV2": geoip_rules,
+            "files": {"networks": v4_ru_v6_priv_path},
+        }),
+    );
+    assert_eq!(gl_st, ELARNI_STATUS_OK, "{gl_ov}");
+    for o in gl_ov["overlaps"].as_array().unwrap() {
+        assert_eq!(o["never"], false, "IPv6 2001:db8::1 must reach Block: {o}");
+    }
+    let (gl_chk_st, gl_chk) = handle.call(
+        "routingCheck",
+        json!({
+            "policyVersion": 1,
+            "routesV2": geoip_rules,
+            "files": {"networks": v4_ru_v6_priv_path},
+            "target": "2001:db8::1",
+        }),
+    );
+    assert_eq!(gl_chk_st, ELARNI_STATUS_OK, "{gl_chk}");
+    assert_eq!(gl_chk["decision"]["target"]["kind"], "block", "{gl_chk}");
+    assert_eq!(
+        gl_chk["decision"]["actualChoice"]["kind"], "block",
+        "{gl_chk}"
+    );
+
+    // R2 Perf (P2): 16,000 inverted CIDRs after an unrelated preceding domain rule must run in
+    // O(N log N) (sub-second), not O(N^2) (previously >6s in release).
+    let mut inverted_cidrs = Vec::with_capacity(16_000);
+    for i in 0u32..16_000 {
+        let a = 10 + ((i >> 16) & 0xff);
+        let b = (i >> 8) & 0xff;
+        let c = i & 0xff;
+        inverted_cidrs.push(format!("!{a}.{b}.{c}.0/24"));
+    }
+    let perf_routes = json!({
+        "version": 2,
+        "rules": [
+            {
+                "id": "r-dom",
+                "target": {"kind": "direct"},
+                "domains": ["domain:unrelated.test"],
+                "ips": [],
+                "origin": {"kind": "custom", "index": 0},
+            },
+            {
+                "id": "r-inv-cidrs",
+                "target": {"kind": "block"},
+                "domains": [],
+                "ips": inverted_cidrs,
+                "origin": {"kind": "custom", "index": 1},
+            },
+        ],
+        "fallbackAction": "proxy",
+    });
+    let started = std::time::Instant::now();
+    let (p_st, p_ov) = handle.call(
+        "routingOverview",
+        json!({"policyVersion": 1, "routesV2": perf_routes}),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(p_st, ELARNI_STATUS_OK, "{p_ov}");
+    assert_eq!(p_ov["overlaps"], json!([]));
+    assert!(
+        elapsed.as_secs_f64() < 2.0,
+        "16,000 inverted CIDRs took {:?} (expected non-quadratic O(N log N))",
+        elapsed
+    );
 }

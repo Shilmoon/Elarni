@@ -617,6 +617,7 @@ pub(crate) fn decode_routing_strict(input: &str) -> Result<RoutingImport, Routin
     }
     let mut profile: HappRoutingProfile = serde_json::from_value(serde_json::Value::Object(fields))
         .map_err(|_| RoutingError::InvalidJson)?;
+    validate_strict_embedded_dns(&profile)?;
     profile.fill_happ_defaults();
     let route_model = profile.to_route_model()?;
     crate::compiler::validate_routing_model(&route_model)
@@ -626,6 +627,54 @@ pub(crate) fn decode_routing_strict(input: &str) -> Result<RoutingImport, Routin
         profile,
         route_model,
     })
+}
+
+/// Validates every DNS field present on a strict embedded profile BEFORE `fill_happ_defaults()`
+/// or `DnsLookups` precedence can drop legacy fields or ignore a `DoU` row's `Url`.
+fn validate_strict_embedded_dns(profile: &HappRoutingProfile) -> Result<(), RoutingError> {
+    for (domain, ip, legacy_ip, field) in [
+        (
+            &profile.remote_dns_domain,
+            &profile.remote_dns_ip,
+            &profile.legacy_remote_dns,
+            "RemoteDNS",
+        ),
+        (
+            &profile.domestic_dns_domain,
+            &profile.domestic_dns_ip,
+            &profile.legacy_domestic_dns,
+            "DomesticDNS",
+        ),
+    ] {
+        if !domain.is_empty() && crate::compiler::valid_doh_dns_server(domain).is_none() {
+            return Err(RoutingError::InvalidField(field));
+        }
+        if (!ip.is_empty() && ip.parse::<IpAddr>().is_err())
+            || (!legacy_ip.is_empty() && legacy_ip.parse::<IpAddr>().is_err())
+        {
+            return Err(RoutingError::InvalidField(field));
+        }
+    }
+    if let Some(lookups) = &profile.dns_lookups {
+        for row in &lookups.resolvers {
+            match row.kind {
+                DnsType::DoH => {
+                    if crate::compiler::valid_doh_dns_server(&row.url).is_none() {
+                        return Err(RoutingError::InvalidField("DnsLookups"));
+                    }
+                    if !row.ip.is_empty() && row.ip.parse::<IpAddr>().is_err() {
+                        return Err(RoutingError::InvalidField("DnsLookups"));
+                    }
+                }
+                DnsType::DoU => {
+                    if !row.url.is_empty() || row.ip.parse::<IpAddr>().is_err() {
+                        return Err(RoutingError::InvalidField("DnsLookups"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [import] without the names asked of the network's own resolver
