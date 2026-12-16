@@ -542,6 +542,11 @@ pub(crate) fn classify_rule_object_ownership(
             return RuleReferenceOwnership::ExplicitNonDefault;
         }
     }
+    if let Some(balancer_tag) = rule.get("balancerTag").and_then(Value::as_str)
+        && crate::policy_manifest::has_policy_prefix_fold(balancer_tag)
+    {
+        return RuleReferenceOwnership::PolicyGroup;
+    }
     if let Some(registry) = registry
         && let Some(target_tag) = rule.get("outboundTag").and_then(Value::as_str)
         && let Some(entry) = registry.entry(target_tag)
@@ -2684,11 +2689,24 @@ impl OutboundRegistry {
         Ok(())
     }
 
-    fn attach_owner(&mut self, tag: &str, owner: LogicalOwner) {
+    pub(crate) fn attach_owner(&mut self, tag: &str, owner: LogicalOwner) {
         if let Some(&idx) = self.index_by_tag.get(tag)
             && !self.entries[idx].owners.contains(&owner)
         {
             self.entries[idx].owners.push(owner);
+        }
+    }
+
+    pub(crate) fn set_recovery_rule_set(&mut self, tag: &str, rule_set: Option<String>) {
+        if let Some(&idx) = self.index_by_tag.get(tag) {
+            for owner in &mut self.entries[idx].owners {
+                if let LogicalOwner::RecoveryMember {
+                    rule_set: slot_set, ..
+                } = owner
+                {
+                    *slot_set = rule_set.clone();
+                }
+            }
         }
     }
 

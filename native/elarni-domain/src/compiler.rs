@@ -3949,6 +3949,7 @@ pub(crate) fn stage_optional_policy_input_bytes(
     used: usize,
     server: &Value,
     routes: Option<&RouteModel>,
+    routes_v2: Option<&RouteModelV2>,
     limits: &crate::policy_budget::PolicyBudgetLimits,
 ) -> Result<usize, CompileError> {
     let Some(max_input_bytes) = limits.input_bytes else {
@@ -3966,6 +3967,15 @@ pub(crate) fn stage_optional_policy_input_bytes(
         staged = crate::policy_budget::checked_add_serialized_json_bytes(
             staged,
             cand_routes,
+            max_input_bytes,
+            crate::policy_budget::BudgetDimension::InputBytes,
+        )
+        .map_err(budget_error_to_compile)?;
+    }
+    if let Some(cand_routes_v2) = routes_v2 {
+        staged = crate::policy_budget::checked_add_serialized_json_bytes(
+            staged,
+            cand_routes_v2,
             max_input_bytes,
             crate::policy_budget::BudgetDimension::InputBytes,
         )

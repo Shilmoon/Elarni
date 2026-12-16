@@ -379,16 +379,23 @@ impl PolicyManifestDraft {
         config: &Value,
         policy_servers: u64,
     ) -> Result<(PolicyManifest, PolicyBudgetReport), PolicyManifestError> {
-        let required_rule_sets: Vec<String> = config
+        let mut required_rule_sets = Vec::new();
+        if let Some(sets) = config
             .get(crate::rule_sets::RULE_SETS_KEY)
             .and_then(|section| section.get("sets"))
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|set| set.get("name").and_then(Value::as_str))
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
+        {
+            for set in sets {
+                let Some(name) = set
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return Err(PolicyManifestError::InvalidRequiredRuleSet);
+                };
+                required_rule_sets.push(name.to_owned());
+            }
+        }
         let outbounds_count = config
             .get("outbounds")
             .and_then(Value::as_array)
@@ -660,6 +667,7 @@ impl PolicyManifest {
         }
 
         validate_scope_routing(&graph.base_routing, self, &declared_balancers)?;
+        let mut validated_names: BTreeSet<&str> = BTreeSet::new();
         if !self.required_rule_sets.is_empty() {
             let mut by_name: BTreeMap<&str, Vec<&CompiledRuleSet>> = BTreeMap::new();
             for rs in &graph.rule_sets {
@@ -675,7 +683,17 @@ impl PolicyManifest {
                     return Err(PolicyManifestError::InvalidRequiredRuleSet);
                 }
                 validate_scope_routing(&entries[0].routing, self, &declared_balancers)?;
+                validated_names.insert(req.as_str());
             }
+        }
+        // Mirror Go `installPolicyManifest` (`policy.go:1612–1620`): every rule set in
+        // `elarniRuleSets` must also satisfy scope routing so no backup scope can omit a
+        // declared policy balancer or protected rule.
+        for rs in &graph.rule_sets {
+            if !rs.name.is_empty() && validated_names.contains(rs.name.as_str()) {
+                continue;
+            }
+            validate_scope_routing(&rs.routing, self, &declared_balancers)?;
         }
 
         Ok(())
@@ -1095,6 +1113,33 @@ fn validate_scope_routing(
         }
     }
     Ok(())
+}
+
+/// Checks whether a single JSON balancer object is a valid fail-closed managed policy balancer
+/// with exact initial selector `["elarni-exact:<block_tag>"]` and no `fallbackTag` or custom
+/// `strategy` (mirroring Go `validateManagedBalancer`).
+pub(crate) fn is_valid_managed_balancer_object(balancer: &Value, block_tag: &str) -> bool {
+    let Some(obj) = balancer.as_object() else {
+        return false;
+    };
+    let parsed = parse_compiled_routing(&serde_json::Map::from_iter([(
+        "balancers".to_owned(),
+        Value::Array(vec![Value::Object(obj.clone())]),
+    )]));
+    let tag = folded_string(obj, "tag");
+    if tag.is_empty() || parsed.dup_balancer {
+        return false;
+    }
+    let Some(bal) = parsed.balancers.get(&tag) else {
+        return false;
+    };
+    let want_selector = format!("{EXACT_SELECTOR_PREFIX}{block_tag}");
+    !bal.selector_invalid
+        && bal.selector_is_array
+        && bal.selectors.len() == 1
+        && bal.selectors[0] == want_selector
+        && bal.fallback_tag.is_empty()
+        && !bal.has_explicit_strategy
 }
 
 fn xray_selector_matches(tag: &str, selector: &str) -> bool {

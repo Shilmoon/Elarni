@@ -432,6 +432,9 @@ pub struct FailoverCandidate {
     pub server: serde_json::Value,
     #[serde(default)]
     pub routes: Option<RouteModel>,
+    /// Optional v2 effective route model for a distinct backup profile (`sameRoutes: false`).
+    #[serde(default)]
+    pub routes_v2: Option<RouteModelV2>,
     /// When true, the candidate compiles with the tunnel's own `routes` (and `preferred_ip` if
     /// unset), without duplicating a large route model in the request payload.
     #[serde(default)]
@@ -1404,6 +1407,8 @@ struct RawStrictFailoverCandidate {
     server: serde_json::Value,
     #[serde(default, deserialize_with = "some_non_null")]
     routes: Option<StrictRouteModel>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    routes_v2: Option<RouteModelV2>,
     #[serde(default)]
     same_routes: bool,
     #[serde(default, deserialize_with = "some_string_enum")]
@@ -1420,6 +1425,7 @@ impl<'de> Deserialize<'de> for StrictFailoverCandidate {
         Ok(Self(FailoverCandidate {
             server: raw.server,
             routes: raw.routes.map(|r| r.0),
+            routes_v2: raw.routes_v2,
             same_routes: raw.same_routes,
             preferred_ip: raw.preferred_ip,
             same_geofiles: raw.same_geofiles,

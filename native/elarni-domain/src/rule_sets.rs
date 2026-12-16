@@ -20,22 +20,27 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::compiler::CompileError;
-use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel};
+use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel, RouteModelV2};
 use crate::outbound_registry::{
-    EffectiveOutboundConfig, LogicalOwner, OutboundRegistry, OutboundRegistryError,
-    OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason, RetainedOutbound,
-    RuleReferenceOwnership, classify_rule_object_ownership, placed_endpoints_for_outbound,
-    sanitized_outbound_hash,
+    EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
+    OutboundRegistryError, OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason,
+    RetainedOutbound, RuleReferenceOwnership, classify_rule_object_ownership,
+    placed_endpoints_for_outbound, sanitized_outbound_hash,
 };
 use crate::policy_budget::{
     BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
 };
+use crate::policy_manifest::{
+    EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifestDraft, has_policy_prefix_fold,
+    is_valid_managed_balancer_object,
+};
 use crate::profile::{
-    DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, ProfileEndpoint,
-    ProfileFailover, ProfileFailoverMember, ServerIdentity, Tunnel, apply_group_selections,
-    chooses_among_servers, host_key, lead_to_balancer, outbound_dependencies,
-    outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules, profile_endpoints,
-    server_profile, standing_outbound, uses_fake_dns,
+    DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, POLICY_HOSTS_KEY,
+    POLICY_STRATEGIES_KEY, ProfileEndpoint, ProfileFailover, ProfileFailoverMember, ServerIdentity,
+    Tunnel, apply_group_selections, chooses_among_servers, host_key, lead_to_balancer,
+    outbound_dependencies, outbound_dependency_paths, outbound_dns_view, own_hosts, own_rules,
+    profile_endpoints, resolve_dns_host_addresses, server_profile, standing_outbound,
+    uses_fake_dns,
 };
 
 /// The key of the rule sets in a config, as libXray's rule_sets.go reads it.
@@ -57,8 +62,9 @@ pub(crate) const RULE_SETS_KEY: &str = "elarniRuleSets";
 /// - `dnsOutbound`: its DNS outbound is not the tunnel's with other settings;
 /// - `endpoint`: its rules lead to an address of their own that the tunnel would dial;
 /// - `budget`: the tunnel would grow past `RuntimeOptions::failover_budget` or device-class limits;
-/// - `policy`: candidate cannot preserve active policy routing rules (e.g. `sameRoutes: false`
-///   before Recovery policy rule-set composition).
+/// - `policy`: candidate cannot preserve the primary tunnel's declared policy groups/rules,
+///   conflicts with a group member's effective configuration, or attempts to introduce an
+///   undeclared policy group.
 #[derive(Clone, Debug, Serialize)]
 pub struct FailoverLeftOut {
     pub candidate: usize,
@@ -69,11 +75,12 @@ pub struct FailoverLeftOut {
 const BUDGET: FailoverBudget = FailoverBudget::common_ceiling();
 
 /// What the candidates are compared with: the tunnel before any of them joined.
-struct Own {
+struct Own<'a> {
     first: String,
     prefix: String,
     rules: OwnRules,
     preferred_ip: Option<PreferredIp>,
+    policy_draft: Option<&'a PolicyManifestDraft>,
 }
 
 /// The tunnel with the candidates taken so far.
@@ -98,11 +105,13 @@ struct Combined {
 /// failover is started with, the candidates left out, the finalized outbound registry, and the
 /// F4 reconciliation report. `alone` compiles a candidate's own tunnel: its server, its routing
 /// profile (or the tunnel's own when `same_routes`), and its IP preference.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stand_in<F>(
     tunnel: Tunnel,
     candidates: &[FailoverCandidate],
     budget: Option<FailoverBudget>,
     policy_limits: Option<crate::policy_budget::PolicyBudgetLimits>,
+    policy_draft: Option<&PolicyManifestDraft>,
     retained: &[RetainedOutbound],
     initial_restart_reasons: Vec<RestartReason>,
     alone: F,
@@ -114,7 +123,13 @@ pub(crate) fn stand_in<F>(
     ReconciliationReport,
 )
 where
-    F: Fn(Value, Option<&RouteModel>, bool, Option<PreferredIp>) -> Result<Tunnel, CompileError>,
+    F: Fn(
+        Value,
+        Option<&RouteModel>,
+        Option<&RouteModelV2>,
+        bool,
+        Option<PreferredIp>,
+    ) -> Result<Tunnel, CompileError>,
 {
     let left = |candidate, reason| FailoverLeftOut { candidate, reason };
     if !tunnel.led {
@@ -137,6 +152,7 @@ where
         prefix: tunnel.prefix,
         rules: tunnel.own_rules,
         preferred_ip: tunnel.preferred_ip,
+        policy_draft,
     };
     let budget = budget.map_or(BUDGET, FailoverBudget::clamped_to_common_ceiling);
     let mut combined = Combined {
@@ -180,7 +196,7 @@ impl Combined {
     #[allow(clippy::too_many_arguments)]
     fn with<F>(
         &self,
-        own: &Own,
+        own: &Own<'_>,
         place: usize,
         candidate: &FailoverCandidate,
         budget: &FailoverBudget,
@@ -192,6 +208,7 @@ impl Combined {
         F: Fn(
             Value,
             Option<&RouteModel>,
+            Option<&RouteModelV2>,
             bool,
             Option<PreferredIp>,
         ) -> Result<Tunnel, CompileError>,
@@ -201,11 +218,17 @@ impl Combined {
                 self.input_bytes,
                 &candidate.server,
                 candidate.routes.as_ref(),
+                candidate.routes_v2.as_ref(),
                 &limits,
             )
             .map_err(|_| "budget")?,
             None => self.input_bytes,
         };
+        if (candidate.routes.is_some() && candidate.routes_v2.is_some())
+            || (candidate.same_routes && candidate.routes_v2.is_some())
+        {
+            return Err("invalid");
+        }
         let profile = server_profile(&candidate.server);
         let mut chosen = profile.clone();
         if crate::compiler::reject_ambiguous_keys(&chosen).is_err()
@@ -234,15 +257,24 @@ impl Combined {
         let its = alone(
             profile,
             candidate.routes.as_ref(),
+            candidate.routes_v2.as_ref(),
             candidate.same_routes,
             candidate.preferred_ip,
         )
         .map_err(|err| match err {
-            CompileError::UnsupportedPolicyTarget | CompileError::PolicyGroupUnsupported => {
-                "policy"
-            }
             CompileError::PolicyBudgetExceeded { .. }
             | CompileError::PolicyLimitExceeded { .. } => "budget",
+            CompileError::UnsupportedPolicyTarget
+            | CompileError::UnsupportedPolicyVersion(_)
+            | CompileError::PolicyTargetChained
+            | CompileError::PolicyTargetAmbiguous
+            | CompileError::PolicyTargetMissingClient
+            | CompileError::PolicyTargetUnsupportedProtocol
+            | CompileError::PolicyTargetMalformed
+            | CompileError::PolicyReferenceMissing
+            | CompileError::PolicyGroupUnsupported
+            | CompileError::PolicyGroupCycle
+            | CompileError::InvalidPolicy(_) => "policy",
             _ => "invalid",
         })?;
         let own_endpoints = profile_endpoints(&self.config).map_err(|_| "invalid")?;
@@ -264,6 +296,8 @@ impl Combined {
         {
             return Err("geofiles");
         }
+        let policy_balancer_map =
+            validate_candidate_policy_compatibility(own.policy_draft, &self.registry, &its)?;
 
         let mut next = self.clone();
         next.input_bytes = staged_input_bytes;
@@ -279,10 +313,19 @@ impl Combined {
             its_endpoints: &its_endpoints,
             own_dns_index: &own_dns_index,
             its_dns_index: &its_dns_index,
+            own_dns_hosts: &self.config["dns"]["hosts"],
+            its_policy_hosts: its.config.get(POLICY_HOSTS_KEY).and_then(Value::as_object),
+            its_policy_strategies: its
+                .config
+                .get(POLICY_STRATEGIES_KEY)
+                .and_then(Value::as_object),
+            primary_block_tag: own.policy_draft.map(|draft| draft.block_tag.as_str()),
             retained,
             restart_reasons: &mut next.restart_reasons,
             renamed: BTreeMap::new(),
             dns_outbounds: Map::new(),
+            policy_hosts: Map::new(),
+            policy_strategies: Map::new(),
             copies: BTreeSet::new(),
         };
         let mut rules = its.config["routing"]["rules"]
@@ -291,8 +334,28 @@ impl Combined {
             .ok_or("invalid")?;
         for rule in &mut rules {
             let rule = rule.as_object_mut().ok_or("invalid")?;
-            // Its tunnel was compiled without servers behind it, and its profile's rules
-            // lead to no balancer (`chooses_among_servers`).
+            // Only admit declared managed policy group balancers; untrusted provider balancers
+            // stay refused (`chooses_among_servers`), and undeclared balancers are rejected.
+            if let Some(balancer_tag) = rule.get("balancerTag").and_then(Value::as_str) {
+                if rule
+                    .get("outboundTag")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tag| !tag.is_empty())
+                {
+                    return Err("invalid");
+                }
+                let ownership = classify_rule_object_ownership(rule, Some(&its.registry));
+                if ownership != RuleReferenceOwnership::PolicyGroup {
+                    return Err("invalid");
+                }
+                let Some(mapped_balancer) = policy_balancer_map.get(balancer_tag) else {
+                    return Err("policy");
+                };
+                if mapped_balancer != balancer_tag {
+                    rule.insert("balancerTag".into(), json!(mapped_balancer));
+                }
+                continue;
+            }
             if rule.contains_key("balancerTag") {
                 return Err("invalid");
             }
@@ -382,18 +445,55 @@ impl Combined {
         placed.outbounds.push(member);
         let Placed {
             dns_outbounds,
+            policy_hosts,
+            policy_strategies,
             copies,
             ..
         } = placed;
 
+        if !policy_hosts.is_empty() {
+            let root = next.config.as_object_mut().ok_or("invalid")?;
+            let entry = root
+                .entry(POLICY_HOSTS_KEY)
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("invalid")?;
+            for (k, v) in policy_hosts {
+                entry.entry(k).or_insert(v);
+            }
+        }
+        if !policy_strategies.is_empty() {
+            let root = next.config.as_object_mut().ok_or("invalid")?;
+            let entry = root
+                .entry(POLICY_STRATEGIES_KEY)
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("invalid")?;
+            for (k, v) in policy_strategies {
+                entry.entry(k).or_insert(v);
+            }
+        }
+
         let mut routing = its.config["routing"].clone();
         let section = routing.as_object_mut().ok_or("invalid")?;
         section.insert("rules".into(), json!(rules));
-        // A rule set's balancer holds its first server; the core's failover names the one in use.
-        section.insert(
-            "balancers".into(),
-            json!([{"tag": balancer, "selector": [format!("elarni-exact:{tag}")]}]),
-        );
+        // A rule set's Recovery balancer holds its first server; carry every declared managed
+        // policy balancer alongside it with exact fail-closed blackhole selectors (never copying
+        // untrusted provider balancers).
+        let mut rule_set_balancers = vec![json!({
+            "tag": balancer,
+            "selector": [format!("{EXACT_SELECTOR_PREFIX}{tag}")]
+        })];
+        if let Some(draft) = own.policy_draft {
+            let exact_block = format!("{EXACT_SELECTOR_PREFIX}{}", draft.block_tag);
+            for group in &draft.groups {
+                rule_set_balancers.push(json!({
+                    "tag": group.balancer,
+                    "selector": [exact_block],
+                }));
+            }
+        }
+        section.insert("balancers".into(), Value::Array(rule_set_balancers));
         let dns = &its.config["dns"];
         // A `same_routes` candidate whose own rules match the tunnel's (differing only in its own
         // server's `dns.hosts`, and whose bootstrap addresses are not overridden by the tunnel's
@@ -486,6 +586,7 @@ impl Combined {
             sets["sets"].as_array_mut().ok_or("invalid")?.push(new_set);
             Some(name)
         };
+        next.registry.set_recovery_rule_set(&tag, set.clone());
         let after = profile_endpoints(&next.config).map_err(|_| "invalid")?;
         next.failover
             .as_mut()
@@ -500,7 +601,8 @@ impl Combined {
         next.servers.push(identity);
 
         // The apps resolve and route around the tunnel's physical endpoints before they
-        // start it; only a server is one that a candidate adds.
+        // start it; only a server is one that a candidate adds (declared PolicyFixed targets
+        // placed from `policy_routing` are accounted against policy budgets below).
         let outbounds = next.config["outbounds"].as_array().ok_or("invalid")?;
         let dials_its_own = after
             .iter()
@@ -524,6 +626,14 @@ impl Combined {
         check_failover_config_budget(&next.config, outbounds.len(), budget)
             .map_err(|_| "budget")?;
         if let Some(limits) = policy_limits {
+            let summary = next.registry.budget_summary().map_err(|_| "budget")?;
+            let policy_servers = summary
+                .policy_fixed_outbounds
+                .checked_add(summary.policy_group_outbounds)
+                .ok_or("budget")?;
+            if policy_servers > limits.additional_unique_policy_servers {
+                return Err("budget");
+            }
             next.registry
                 .check_final_config_budget(&next.config, &limits)
                 .map_err(|_| "budget")?;
@@ -533,7 +643,7 @@ impl Combined {
 
     /// The failover balancer of the tunnel's own rules, made when no server stood in yet.
     /// Scopes rewrites strictly to default-owned rules via `self.registry` (F1).
-    fn lead(&mut self, own: &Own) -> Result<String, &'static str> {
+    fn lead(&mut self, own: &Own<'_>) -> Result<String, &'static str> {
         if let Some(failover) = &self.failover {
             return Ok(failover.balancer.clone());
         }
@@ -563,6 +673,167 @@ impl Combined {
     }
 }
 
+/// Validates that a compiled candidate tunnel `its` satisfies the primary tunnel's policy
+/// manifest scope requirements (mirroring Go `validatePolicyGraph` / `installPolicyManifest`
+/// `validateScopeRouting`):
+/// - A v1 primary (`None`) never admits a candidate carrying policy drafts/metadata.
+/// - A v2 primary without groups (`groups.is_empty()`) rejects any candidate that introduces
+///   undeclared policy groups or `elarni-policy-*` balancers.
+/// - A v2 primary with declared groups requires every declared group (`slot`, `strategy`,
+///   `selected`, member effective configs, valid managed balancer) and every declared protected
+///   rule tag targeting its exact group balancer, with no undeclared `elarni-policy-*` balancer.
+///
+/// Returns the `its_balancer_tag -> primary_balancer_tag` map for declared managed policy balancers.
+fn validate_candidate_policy_compatibility(
+    primary_draft: Option<&PolicyManifestDraft>,
+    primary_registry: &OutboundRegistry,
+    its: &Tunnel,
+) -> Result<BTreeMap<String, String>, &'static str> {
+    let has_any_policy_balancer = |config: &Value| -> bool {
+        config
+            .pointer("/routing/balancers")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("tag")
+                        .and_then(Value::as_str)
+                        .is_some_and(has_policy_prefix_fold)
+                })
+            })
+    };
+
+    let Some(primary) = primary_draft else {
+        if its.policy_draft.is_some()
+            || its.config.get(POLICY_MARKER_KEY).is_some()
+            || its.config.get(POLICY_HOSTS_KEY).is_some()
+            || its.config.get(POLICY_STRATEGIES_KEY).is_some()
+            || has_any_policy_balancer(&its.config)
+        {
+            return Err("policy");
+        }
+        return Ok(BTreeMap::new());
+    };
+
+    if primary.groups.is_empty() {
+        if let Some(its_draft) = &its.policy_draft
+            && (!its_draft.groups.is_empty() || !its_draft.rules.is_empty())
+        {
+            return Err("policy");
+        }
+        if has_any_policy_balancer(&its.config) {
+            return Err("policy");
+        }
+        return Ok(BTreeMap::new());
+    }
+
+    let Some(its_draft) = &its.policy_draft else {
+        return Err("policy");
+    };
+    if its_draft.groups.len() != primary.groups.len() {
+        return Err("policy");
+    }
+
+    let its_balancers = its
+        .config
+        .pointer("/routing/balancers")
+        .and_then(Value::as_array)
+        .ok_or("policy")?;
+    let mut its_balancers_by_tag: BTreeMap<&str, &Value> = BTreeMap::new();
+    for bal in its_balancers {
+        let Some(tag) = bal
+            .get("tag")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        if its_balancers_by_tag.insert(tag, bal).is_some() {
+            return Err("policy");
+        }
+    }
+
+    let mut balancer_map = BTreeMap::new();
+    for (primary_group, its_group) in primary.groups.iter().zip(its_draft.groups.iter()) {
+        if primary_group.slot != its_group.slot
+            || primary_group.strategy != its_group.strategy
+            || primary_group.selected != its_group.selected
+            || primary_group.members.len() != its_group.members.len()
+        {
+            return Err("policy");
+        }
+        for (p_mem, i_mem) in primary_group.members.iter().zip(its_group.members.iter()) {
+            if p_mem.slot != i_mem.slot || p_mem.prepared != i_mem.prepared {
+                return Err("policy");
+            }
+            let Some(p_entry) = primary_registry.entry(&p_mem.tag) else {
+                return Err("policy");
+            };
+            let Some(i_entry) = its.registry.entry(&i_mem.tag) else {
+                return Err("policy");
+            };
+            if p_entry.domain != OwnershipDomain::PolicyGroup
+                || i_entry.domain != OwnershipDomain::PolicyGroup
+                || p_entry.effective != i_entry.effective
+            {
+                return Err("policy");
+            }
+        }
+        let Some(bal) = its_balancers_by_tag.get(its_group.balancer.as_str()) else {
+            return Err("policy");
+        };
+        if !is_valid_managed_balancer_object(bal, &its_draft.block_tag) {
+            return Err("policy");
+        }
+        balancer_map.insert(its_group.balancer.clone(), primary_group.balancer.clone());
+    }
+
+    for &btag in its_balancers_by_tag.keys() {
+        if has_policy_prefix_fold(btag) && !balancer_map.contains_key(btag) {
+            return Err("policy");
+        }
+    }
+
+    let its_rules = its
+        .config
+        .pointer("/routing/rules")
+        .and_then(Value::as_array)
+        .ok_or("policy")?;
+    let mut rule_targets: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for rule in its_rules {
+        if let Some(obj) = rule.as_object()
+            && let Some(rt) = obj.get("ruleTag").and_then(Value::as_str)
+            && !rt.is_empty()
+        {
+            let bt = obj.get("balancerTag").and_then(Value::as_str).unwrap_or("");
+            let ot = obj.get("outboundTag").and_then(Value::as_str).unwrap_or("");
+            rule_targets.entry(rt).or_default().push((bt, ot));
+        }
+    }
+    for pr in &primary.rules {
+        let Some(primary_group) = primary.groups.get(pr.group as usize) else {
+            return Err("policy");
+        };
+        for tag in &pr.tags {
+            let Some(matched) = rule_targets.get(tag.as_str()) else {
+                return Err("policy");
+            };
+            for &(bt, ot) in matched {
+                if !ot.is_empty() {
+                    return Err("policy");
+                }
+                let Some(mapped) = balancer_map.get(bt) else {
+                    return Err("policy");
+                };
+                if mapped != &primary_group.balancer {
+                    return Err("policy");
+                }
+            }
+        }
+    }
+
+    Ok(balancer_map)
+}
+
 fn registry_error_to_reason(err: OutboundRegistryError) -> &'static str {
     match err {
         OutboundRegistryError::BudgetExceeded(_) => "budget",
@@ -584,13 +855,21 @@ struct Placed<'a> {
     its_endpoints: &'a [ProfileEndpoint],
     own_dns_index: &'a DnsHostViewIndex,
     its_dns_index: &'a DnsHostViewIndex,
+    own_dns_hosts: &'a Value,
+    its_policy_hosts: Option<&'a Map<String, Value>>,
+    its_policy_strategies: Option<&'a Map<String, Value>>,
+    primary_block_tag: Option<&'a str>,
     retained: &'a [RetainedOutbound],
     restart_reasons: &'a mut Vec<RestartReason>,
     /// The tag each of its outbounds has in the running tunnel.
     renamed: BTreeMap<String, String>,
     /// The settings of its DNS outbounds that differ from the tunnel's, by their tags.
     dns_outbounds: Map<String, Value>,
-    /// The tags of the outbounds it added.
+    /// Scoped policy hosts to merge into `elarniPolicyHosts` for candidate-placed PolicyFixed outbounds.
+    policy_hosts: Map<String, Value>,
+    /// Scoped policy strategies to merge into `elarniPolicyStrategies` for candidate-placed PolicyFixed outbounds.
+    policy_strategies: Map<String, Value>,
+    /// The tags of non-policy helper outbounds it added (checked against `dials_its_own`).
     copies: BTreeSet<String>,
 }
 
@@ -672,8 +951,10 @@ impl Placed<'_> {
             Some(domain) => domain,
             None => OwnershipDomain::Helper,
         };
-        let its_effective = if source_domain == OwnershipDomain::PolicyFixed
-            && let Some(its_entry) = self.its_registry.entry(tag)
+        let its_effective = if matches!(
+            source_domain,
+            OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+        ) && let Some(its_entry) = self.its_registry.entry(tag)
         {
             its_entry.effective.clone()
         } else {
@@ -686,6 +967,30 @@ impl Placed<'_> {
             EffectiveOutboundConfig::new(outbound.clone(), eff_ip, its_dns_view, BTreeMap::new())
                 .map_err(|_| "invalid")?
         };
+
+        // Reuse the primary manifest's dedicated fail-closed PolicyBlock blackhole helper even if
+        // the candidate's provider namespace forced a suffixed block tag in `its`.
+        let is_policy_block = self
+            .its_registry
+            .owners_of(tag)
+            .contains(&LogicalOwner::Helper {
+                kind: HelperOwnerKind::PolicyBlock,
+            });
+        if is_policy_block
+            && let Some(primary_block) = self.primary_block_tag
+            && self
+                .registry
+                .find_reusable_by_tag(primary_block, OwnershipDomain::Helper, &its_effective)
+                .is_some()
+            && self
+                .outbounds
+                .iter()
+                .any(|held| held["tag"].as_str() == Some(primary_block))
+        {
+            self.renamed
+                .insert(tag.to_owned(), primary_block.to_owned());
+            return Ok(primary_block.to_owned());
+        }
 
         if let Some((held_index, held)) = self
             .outbounds
@@ -716,9 +1021,18 @@ impl Placed<'_> {
                 .find_reusable_by_tag(tag, source_domain, &its_effective)
                 .is_some()
                 && *held == outbound
-                && (source_domain == OwnershipDomain::PolicyFixed
-                    || self.same_helper_endpoints(held_index, its_index))
+                && (matches!(
+                    source_domain,
+                    OwnershipDomain::PolicyFixed | OwnershipDomain::PolicyGroup
+                ) || self.same_helper_endpoints(held_index, its_index))
             {
+                if source_domain == OwnershipDomain::PolicyFixed {
+                    for owner in self.its_registry.owners_of(tag) {
+                        if owner.domain() == OwnershipDomain::PolicyFixed {
+                            self.registry.attach_owner(tag, owner.clone());
+                        }
+                    }
+                }
                 self.renamed.insert(tag.to_owned(), tag.to_owned());
                 return Ok(tag.to_owned());
             }
@@ -750,17 +1064,32 @@ impl Placed<'_> {
                     .ok_or("invalid")?
             }
             OwnershipDomain::PolicyFixed => {
-                let req = PlacementRequest::new(
-                    OwnershipDomain::PolicyFixed,
-                    its_effective,
-                    LogicalOwner::PolicyFixed {
+                let mut fixed_owners: Vec<LogicalOwner> = self
+                    .its_registry
+                    .owners_of(tag)
+                    .iter()
+                    .filter(|owner| owner.domain() == OwnershipDomain::PolicyFixed)
+                    .cloned()
+                    .collect();
+                if fixed_owners.is_empty() {
+                    fixed_owners.push(LogicalOwner::PolicyFixed {
                         rule_id: format!("rule-set:{tag}"),
                         server_slot: 0,
-                    },
-                    placed_eps,
-                );
+                    });
+                }
+                let requests: Vec<PlacementRequest> = fixed_owners
+                    .into_iter()
+                    .map(|owner| {
+                        PlacementRequest::new(
+                            OwnershipDomain::PolicyFixed,
+                            its_effective.clone(),
+                            owner,
+                            placed_eps.clone(),
+                        )
+                    })
+                    .collect();
                 self.registry
-                    .reconcile_retained_step(&[req], self.retained, self.restart_reasons)
+                    .reconcile_retained_step(&requests, self.retained, self.restart_reasons)
                     .map_err(registry_error_to_reason)?
                     .into_iter()
                     .next()
@@ -799,7 +1128,47 @@ impl Placed<'_> {
         if !already_materialized {
             outbound["tag"] = json!(name);
             self.outbounds.push(outbound);
-            self.copies.insert(name.clone());
+            if source_domain == OwnershipDomain::PolicyFixed {
+                let mut merged_hosts = self
+                    .its_policy_hosts
+                    .and_then(|map| map.get(tag))
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut overlay_dns = self.own_dns_hosts.as_object().cloned().unwrap_or_default();
+                for (host, val) in &merged_hosts {
+                    let needle = host_key(host);
+                    overlay_dns.retain(|existing, _| host_key(existing) != needle);
+                    overlay_dns.insert(host.clone(), val.clone());
+                }
+                let overlay_dns_val = Value::Object(overlay_dns);
+                let base = format!("/outbounds/{its_index}/");
+                for ep in self
+                    .its_endpoints
+                    .iter()
+                    .filter(|ep| ep.physical && ep.address_path.starts_with(&base))
+                {
+                    if ep.host.parse::<std::net::IpAddr>().is_ok() {
+                        continue;
+                    }
+                    let resolved = resolve_dns_host_addresses(&overlay_dns_val, &ep.host);
+                    if resolved != ep.addresses {
+                        let lower = ep.host.to_ascii_lowercase();
+                        merged_hosts.retain(|existing, _| host_key(existing) != lower);
+                        merged_hosts.insert(lower, json!(ep.addresses));
+                    }
+                }
+                if !merged_hosts.is_empty() {
+                    self.policy_hosts
+                        .insert(name.clone(), Value::Object(merged_hosts));
+                }
+                if let Some(strategy) = self.its_policy_strategies.and_then(|map| map.get(tag)) {
+                    self.policy_strategies
+                        .insert(name.clone(), strategy.clone());
+                }
+            } else {
+                self.copies.insert(name.clone());
+            }
         }
         self.renamed.insert(tag.to_owned(), name.clone());
         Ok(name)
@@ -843,6 +1212,9 @@ fn one_per_core(tunnel: &Value, its: &Value) -> Option<&'static str> {
         "fakeDns",
         RULE_SETS_KEY,
         FAILOVER_HOSTS_KEY,
+        POLICY_HOSTS_KEY,
+        POLICY_STRATEGIES_KEY,
+        POLICY_MARKER_KEY,
     ];
     let keys: BTreeSet<&String> = [tunnel, its]
         .iter()
@@ -880,13 +1252,26 @@ fn reads_geodata(section: &Value) -> bool {
     }
 }
 
-/// Whether two routing sections route alike: the same rules, led to the same outbounds, and the
-/// same settings beside them. Each has its own balancers.
+/// Whether two routing sections route alike: the same rules, led to the same outbounds, the same
+/// declared managed policy balancers, and the same settings beside them. Each has its own Recovery
+/// balancer.
 fn same_rules(one: &Value, other: &Value) -> bool {
-    let rest = |routing: &Value| {
+    let normalize = |routing: &Value| {
         let mut rest = routing.as_object().cloned().unwrap_or_default();
-        rest.remove("balancers");
-        rest
+        let policy_balancers: BTreeMap<String, Value> = rest
+            .remove("balancers")
+            .and_then(|value| match value {
+                Value::Array(items) => Some(items),
+                _ => None,
+            })
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let tag = item.get("tag").and_then(Value::as_str)?.to_owned();
+                has_policy_prefix_fold(&tag).then_some((tag, item))
+            })
+            .collect();
+        (rest, policy_balancers)
     };
-    rest(one) == rest(other)
+    normalize(one) == normalize(other)
 }

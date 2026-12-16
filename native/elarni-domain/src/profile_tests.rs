@@ -9411,6 +9411,7 @@ mod policy_fixed_server_tests {
         let cand_diff_routes = crate::model::FailoverCandidate {
             server: json!({"outbounds": [vless_node("b1", "b1.rec.test", "00000000-0000-4000-8000-000000000002", None)]}),
             routes: Some(direct_fallback_v1),
+            routes_v2: None,
             same_routes: false,
             preferred_ip: None,
             same_geofiles: true,
@@ -9418,6 +9419,7 @@ mod policy_fixed_server_tests {
         let cand_same_routes = crate::model::FailoverCandidate {
             server: json!({"outbounds": [vless_node("b2", "b2.rec.test", "00000000-0000-4000-8000-000000000003", None)]}),
             routes: None,
+            routes_v2: None,
             same_routes: true,
             preferred_ip: None,
             same_geofiles: true,
@@ -9443,20 +9445,26 @@ mod policy_fixed_server_tests {
             None,
         )
         .unwrap();
-        // Candidate 0 (`sameRoutes: false` Direct-fallback) MUST be excluded via failoverLeftOut.
-        assert_eq!(compiled.left_out.len(), 1, "{:?}", compiled.left_out);
-        assert_eq!(compiled.left_out[0].candidate, 0);
-        assert_eq!(compiled.left_out[0].reason, "policy");
-        // Candidate 1 (`sameRoutes: true`) IS admitted and shares the tunnel's mandatory policy rules.
+        // Fixed-only primary (no policy groups): `sameRoutes: false` distinct backup profile
+        // composes into its own rule set, while `sameRoutes: true` shares the tunnel's mandatory
+        // HTTP-UDP-drop and unavailable rules.
+        assert!(compiled.left_out.is_empty(), "{:?}", compiled.left_out);
         let failover = compiled
             .failover
             .as_ref()
-            .expect("failover with candidate 1");
-        assert_eq!(failover.members.len(), 2);
-        assert_eq!(failover.members[1].candidate, Some(1));
-        assert_eq!(failover.members[1].set, None);
+            .expect("failover with both candidates");
+        assert_eq!(failover.members.len(), 3);
+        assert_eq!(failover.members[1].candidate, Some(0));
+        assert_eq!(failover.members[1].set.as_deref(), Some("elarni-rules-1"));
+        assert_eq!(failover.members[2].candidate, Some(1));
+        assert_eq!(failover.members[2].set, None);
+        let manifest = compiled.policy_manifest.as_ref().expect("manifest emitted");
+        assert_eq!(manifest.required_rule_sets, vec!["elarni-rules-1"]);
+        manifest
+            .validate_against_config(&compiled.config)
+            .expect("valid manifest with composed rule set");
         let cfg: Value = serde_json::from_slice(&compiled.config).unwrap();
-        assert!(cfg.get("elarniRuleSets").is_none());
+        assert_eq!(cfg["elarniRuleSets"]["sets"].as_array().unwrap().len(), 1);
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         assert!(rules.iter().any(|r| {
             r["ruleTag"] == "elarni-policy-fixed-rule-0-domain-udp-drop"
@@ -9680,6 +9688,7 @@ mod policy_fixed_server_tests {
                 None
             )]}),
             routes: None,
+            routes_v2: None,
             same_routes: true,
             preferred_ip: None,
             same_geofiles: true,
@@ -9789,6 +9798,7 @@ mod policy_fixed_server_tests {
                 crate::model::FailoverCandidate {
                     server: json!({"outbounds": [srv]}),
                     routes: None,
+                    routes_v2: None,
                     same_routes,
                     preferred_ip: None,
                     same_geofiles: true,
@@ -9873,16 +9883,24 @@ mod policy_fixed_server_tests {
         assert_eq!(failover_3.members[1].candidate, Some(0));
         assert_eq!(failover_3.members[2].candidate, Some(2));
 
-        // 4) A 400,000-byte rejected candidate (`sameRoutes: false` -> "policy") must NOT commit
-        // its input bytes, leaving room for a subsequent 400,000-byte valid candidate.
+        // 4) A 400,000-byte rejected candidate (introducing an undeclared policy group -> "policy")
+        // must NOT commit its input bytes, leaving room for a subsequent 400,000-byte valid candidate.
         let mut rt_rollback = policy_runtime(
             DeviceClass::Ios,
             vec![server_target(0, fixed_srv, None, BTreeMap::new())],
         );
-        rt_rollback.failover_candidates = vec![
-            make_ws_cand(30, 400_000, false),
-            make_ws_cand(31, 400_000, true),
-        ];
+        let mut rejected_cand = make_ws_cand(30, 400_000, false);
+        rejected_cand.routes_v2 = Some(v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["full:undeclared-group.tx.test"],
+                &[],
+            )],
+            Some(RouteAction::Proxy),
+            None,
+        ));
+        rt_rollback.failover_candidates = vec![rejected_cand, make_ws_cand(31, 400_000, true)];
         let compiled_4 = compile_profile_v2(
             primary,
             &routes_v2,
@@ -10010,6 +10028,7 @@ mod policy_fixed_server_tests {
         rt_stale.failover_candidates = vec![crate::model::FailoverCandidate {
             server: json!({"outbounds": [small_same_srv]}),
             routes: None,
+            routes_v2: None,
             same_routes: true,
             preferred_ip: None,
             same_geofiles: true,
@@ -11026,8 +11045,10 @@ mod policy_group_manifest_tests {
             vec!["elarni-policy-group-rule-1-domain"]
         );
 
-        // Recovery candidates (both sameRoutes: true and false) fail closed with "policy" while
-        // groups are active, and prepare_config preserves elarniPolicy and managed balancers.
+        // Recovery composition with active policy groups: `sameRoutes: true` with different IP
+        // preference is admitted with a dedicated rule set carrying both managed policy balancers
+        // and HTTP UDP-drop rules, while `sameRoutes: false` omitting required groups fails closed
+        // with "policy"; prepare_config preserves elarniPolicy and managed balancers.
         let mut with_cands = http_rt;
         let cand_srv = vless(
             "cand",
@@ -11038,6 +11059,7 @@ mod policy_group_manifest_tests {
             FailoverCandidate {
                 server: cand_srv.clone(),
                 routes: None,
+                routes_v2: None,
                 same_routes: true,
                 preferred_ip: Some(PreferredIp::Ipv6),
                 same_geofiles: true,
@@ -11045,6 +11067,7 @@ mod policy_group_manifest_tests {
             FailoverCandidate {
                 server: cand_srv,
                 routes: None,
+                routes_v2: None,
                 same_routes: false,
                 preferred_ip: None,
                 same_geofiles: true,
@@ -11059,16 +11082,22 @@ mod policy_group_manifest_tests {
             &with_cands,
             None,
         )
-        .expect("compile with excluded failover candidates");
-        assert_eq!(compiled_cands.left_out.len(), 2);
+        .expect("compile with composed + excluded failover candidates");
+        assert_eq!(compiled_cands.left_out.len(), 1);
+        assert_eq!(compiled_cands.left_out[0].candidate, 1);
         assert_eq!(compiled_cands.left_out[0].reason, "policy");
-        assert_eq!(compiled_cands.left_out[1].reason, "policy");
-        compiled_cands
-            .policy_manifest
-            .as_ref()
-            .unwrap()
+        let failover_cands = compiled_cands.failover.as_ref().expect("failover active");
+        assert_eq!(failover_cands.members.len(), 2);
+        assert_eq!(failover_cands.members[1].candidate, Some(0));
+        assert_eq!(
+            failover_cands.members[1].set.as_deref(),
+            Some("elarni-rules-1")
+        );
+        let cand_manifest = compiled_cands.policy_manifest.as_ref().unwrap();
+        assert_eq!(cand_manifest.required_rule_sets, vec!["elarni-rules-1"]);
+        cand_manifest
             .validate_against_config(&compiled_cands.config)
-            .expect("valid manifest with excluded candidates");
+            .expect("valid manifest with composed rule set and excluded candidate");
 
         let prepared = prepare_config(
             cfg,

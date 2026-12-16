@@ -983,7 +983,18 @@ fn payload_requests_policy_compilation(payload: &Value) -> bool {
         || obj
             .get("runtime")
             .and_then(Value::as_object)
-            .is_some_and(|rt| rt.contains_key("policyRouting"))
+            .is_some_and(|rt| {
+                rt.contains_key("policyRouting")
+                    || rt
+                        .get("failoverCandidates")
+                        .and_then(Value::as_array)
+                        .is_some_and(|cands| {
+                            cands.iter().any(|cand| {
+                                cand.as_object()
+                                    .is_some_and(|map| map.contains_key("routesV2"))
+                            })
+                        })
+            })
 }
 
 fn policy_invalid_response(message: &str) -> (ElarniStatus, Value) {
@@ -1118,6 +1129,26 @@ fn probe_policy_compile_request(request: &[u8]) -> Result<(), (ElarniStatus, Val
             "routesV2.version",
             r2_ver,
         ));
+    }
+    if let Some(cands) = map
+        .get("runtime")
+        .and_then(|rt| rt.get("failoverCandidates"))
+        .and_then(Value::as_array)
+    {
+        for cand in cands {
+            if let Some(r2_ver) = cand
+                .get("routesV2")
+                .and_then(|r| r.get("version"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                && r2_ver != crate::model::ROUTE_MODEL_V2_VERSION
+            {
+                return Err(policy_unsupported_version_response(
+                    "routesV2.version",
+                    r2_ver,
+                ));
+            }
+        }
     }
     Ok(())
 }

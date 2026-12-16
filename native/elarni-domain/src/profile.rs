@@ -922,144 +922,146 @@ fn compile_profile_internal(
     let prefix;
     let policy_draft;
     let policy_servers;
-    let (config, failover, left_out, next_retained, reconciliation) =
-        if runtime.failover_candidates.is_empty() {
-            let (tunnel, restart_reasons) = compile_tunnel_internal(
-                profile,
-                routes,
-                routes_v2,
-                socks_port,
-                backend,
-                mtu,
-                runtime,
-                preferred_ip,
-                retained,
-            )?;
-            let reconciliation = tunnel
-                .registry
-                .finalize_reconciliation(retained, &restart_reasons);
-            let next_retained = tunnel.retained_outbounds();
-            let summary = tunnel
-                .registry
-                .budget_summary()
-                .map_err(crate::compiler::budget_error_to_compile)?;
-            policy_servers = summary
-                .policy_fixed_outbounds
-                .saturating_add(summary.policy_group_outbounds);
-            policy_draft = tunnel.policy_draft;
-            prefix = tunnel.prefix;
-            (
-                tunnel.config,
-                tunnel.failover,
-                Vec::new(),
-                next_retained,
-                reconciliation,
-            )
-        } else {
-            // A candidate's own tunnel is compiled as the tunnel is, by itself: the request its
-            // server would be started with has no servers behind it.
-            let mut own = runtime.clone();
-            let candidates = std::mem::take(&mut own.failover_candidates);
-            let requested_budget = own.failover_budget.take();
-            let budget = match (requested_budget, own.policy_routing.as_ref()) {
-                (Some(req), Some(pr)) => Some(req.intersect(
-                    crate::model::FailoverBudget::for_device_class(pr.budget_class, true),
-                )),
-                (None, Some(pr)) => Some(crate::model::FailoverBudget::for_device_class(
-                    pr.budget_class,
-                    true,
-                )),
-                (req, None) => req,
-            };
-            let policy_limits = own.policy_routing.as_ref().map(|pr| {
-                crate::policy_budget::PolicyBudgetLimits::for_device_class(pr.budget_class, true)
-            });
-            let policy_active = own.policy_routing.is_some()
-                || routes_v2.is_some_and(|v2| {
-                    v2.rules.iter().any(|rule| {
-                        matches!(
-                            rule.target,
-                            crate::model::EffectiveTarget::Server { .. }
-                                | crate::model::EffectiveTarget::Group { .. }
-                                | crate::model::EffectiveTarget::Unavailable { .. }
-                        )
-                    })
-                });
-            let (mut tunnel, restart_reasons) = compile_tunnel_internal(
-                profile,
-                routes,
-                routes_v2,
-                socks_port,
-                backend,
-                mtu,
-                &own,
-                preferred_ip,
-                retained,
-            )?;
-            policy_draft = tunnel.policy_draft.take();
-            let has_policy_groups = policy_draft
-                .as_ref()
-                .is_some_and(|draft| !draft.groups.is_empty());
-            prefix = tunnel.prefix.clone();
-            own.failover_servers.clear();
-            let mut v1_candidate_own = own.clone();
-            v1_candidate_own.policy_routing = None;
-            let (config, failover, left_out, registry, reconciliation) = crate::rule_sets::stand_in(
-                tunnel,
-                &candidates,
-                budget,
-                policy_limits,
-                retained,
-                restart_reasons,
-                |server, candidate_routes, same_routes, candidate_preferred_ip| {
-                    let eff_ip = if same_routes && candidate_preferred_ip.is_none() {
-                        preferred_ip
-                    } else {
-                        candidate_preferred_ip
-                    };
-                    if same_routes {
-                        if has_policy_groups {
-                            // Until PR 10 composes Recovery rule sets with managed policy
-                            // balancers, exclude `sameRoutes: true` Recovery candidates when
-                            // policy groups are active so no backup rule set can bypass or omit
-                            // managed policy balancers.
-                            Err(CompileError::UnsupportedPolicyTarget)
-                        } else {
-                            compile_tunnel_internal(
-                                server, routes, routes_v2, socks_port, backend, mtu, &own, eff_ip,
-                                retained,
-                            )
-                        }
-                    } else if policy_active {
-                        // Until PR 10 composes Recovery rule sets with policy rules, exclude
-                        // `sameRoutes: false` candidates rather than admitting a rule set that
-                        // drops mandatory fixed, HTTP-UDP-block, or unavailable rules.
+    let (config, failover, left_out, next_retained, reconciliation) = if runtime
+        .failover_candidates
+        .is_empty()
+    {
+        let (tunnel, restart_reasons) = compile_tunnel_internal(
+            profile,
+            routes,
+            routes_v2,
+            socks_port,
+            backend,
+            mtu,
+            runtime,
+            preferred_ip,
+            retained,
+        )?;
+        let reconciliation = tunnel
+            .registry
+            .finalize_reconciliation(retained, &restart_reasons);
+        let next_retained = tunnel.retained_outbounds();
+        let summary = tunnel
+            .registry
+            .budget_summary()
+            .map_err(crate::compiler::budget_error_to_compile)?;
+        policy_servers = summary
+            .policy_fixed_outbounds
+            .saturating_add(summary.policy_group_outbounds);
+        policy_draft = tunnel.policy_draft;
+        prefix = tunnel.prefix;
+        (
+            tunnel.config,
+            tunnel.failover,
+            Vec::new(),
+            next_retained,
+            reconciliation,
+        )
+    } else {
+        // A candidate's own tunnel is compiled as the tunnel is, by itself: the request its
+        // server would be started with has no servers behind it.
+        let mut own = runtime.clone();
+        let candidates = std::mem::take(&mut own.failover_candidates);
+        let requested_budget = own.failover_budget.take();
+        let budget = match (requested_budget, own.policy_routing.as_ref()) {
+            (Some(req), Some(pr)) => Some(req.intersect(
+                crate::model::FailoverBudget::for_device_class(pr.budget_class, true),
+            )),
+            (None, Some(pr)) => Some(crate::model::FailoverBudget::for_device_class(
+                pr.budget_class,
+                true,
+            )),
+            (req, None) => req,
+        };
+        let policy_limits = own.policy_routing.as_ref().map(|pr| {
+            crate::policy_budget::PolicyBudgetLimits::for_device_class(pr.budget_class, true)
+        });
+        let (mut tunnel, restart_reasons) = compile_tunnel_internal(
+            profile,
+            routes,
+            routes_v2,
+            socks_port,
+            backend,
+            mtu,
+            &own,
+            preferred_ip,
+            retained,
+        )?;
+        policy_draft = tunnel.policy_draft.take();
+        let has_policy_groups = policy_draft
+            .as_ref()
+            .is_some_and(|draft| !draft.groups.is_empty());
+        prefix = tunnel.prefix.clone();
+        own.failover_servers.clear();
+        let mut v1_candidate_own = own.clone();
+        v1_candidate_own.policy_routing = None;
+        let (config, failover, left_out, registry, reconciliation) = crate::rule_sets::stand_in(
+            tunnel,
+            &candidates,
+            budget,
+            policy_limits,
+            policy_draft.as_ref(),
+            retained,
+            restart_reasons,
+            |server, candidate_routes, candidate_routes_v2, same_routes, candidate_preferred_ip| {
+                if candidate_routes.is_some() && candidate_routes_v2.is_some() {
+                    return Err(CompileError::InvalidRoute);
+                }
+                if same_routes && candidate_routes_v2.is_some() {
+                    return Err(CompileError::InvalidRoute);
+                }
+                let eff_ip = if same_routes && candidate_preferred_ip.is_none() {
+                    preferred_ip
+                } else {
+                    candidate_preferred_ip
+                };
+                if same_routes {
+                    compile_tunnel_internal(
+                        server, routes, routes_v2, socks_port, backend, mtu, &own, eff_ip, retained,
+                    )
+                } else if candidate_routes_v2.is_some() {
+                    if routes_v2.is_none() {
                         Err(CompileError::UnsupportedPolicyTarget)
                     } else {
                         compile_tunnel_internal(
                             server,
-                            candidate_routes,
                             None,
+                            candidate_routes_v2,
                             socks_port,
                             backend,
                             mtu,
-                            &v1_candidate_own,
+                            &own,
                             eff_ip,
                             retained,
                         )
                     }
-                    .map(|(candidate_tunnel, _)| candidate_tunnel)
-                },
-            );
-            let summary = registry
-                .budget_summary()
-                .map_err(crate::compiler::budget_error_to_compile)?;
-            policy_servers = summary
-                .policy_fixed_outbounds
-                .saturating_add(summary.policy_group_outbounds);
-            let next_retained = registry.retained_snapshot();
-            (config, failover, left_out, next_retained, reconciliation)
-        };
+                } else if has_policy_groups {
+                    Err(CompileError::UnsupportedPolicyTarget)
+                } else {
+                    compile_tunnel_internal(
+                        server,
+                        candidate_routes,
+                        None,
+                        socks_port,
+                        backend,
+                        mtu,
+                        &v1_candidate_own,
+                        eff_ip,
+                        retained,
+                    )
+                }
+                .map(|(candidate_tunnel, _)| candidate_tunnel)
+            },
+        );
+        let summary = registry
+            .budget_summary()
+            .map_err(crate::compiler::budget_error_to_compile)?;
+        policy_servers = summary
+            .policy_fixed_outbounds
+            .saturating_add(summary.policy_group_outbounds);
+        let next_retained = registry.retained_snapshot();
+        (config, failover, left_out, next_retained, reconciliation)
+    };
     let endpoints = profile_endpoints(&config)?;
     let config_bytes = serde_json::to_vec(&config).map_err(|_| CompileError::InvalidOutbound)?;
     let (policy_manifest, budget) = match policy_draft {
@@ -1432,6 +1434,7 @@ fn compile_tunnel_internal(
                 Some(limits) => match crate::compiler::stage_optional_policy_input_bytes(
                     required_input_bytes,
                     &server.0,
+                    None,
                     None,
                     &limits,
                 ) {
@@ -3098,6 +3101,16 @@ fn endpoint_strategy<'a>(outbound: &'a Value, stream: Option<&'a Value>) -> Opti
 
 /// Hints kept per endpoint; each endpoint carries its own copy.
 const MAX_BOOTSTRAP_ADDRESSES: usize = 64;
+
+/// Resolves static bootstrap IP addresses for `host` using `dns_hosts` with the exact same
+/// first-matching-key and alias-chain semantics as [`profile_endpoints`].
+pub(crate) fn resolve_dns_host_addresses(dns_hosts: &Value, host: &str) -> Vec<String> {
+    let mut hosts = BTreeMap::new();
+    for (key, value) in dns_hosts.as_object().into_iter().flatten() {
+        hosts.entry(host_key(key)).or_insert(value);
+    }
+    bootstrap_addresses(&hosts, host, &mut BTreeSet::new())
+}
 
 fn bootstrap_addresses(
     hosts: &BTreeMap<String, &Value>,
