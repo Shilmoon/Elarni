@@ -315,6 +315,16 @@ final class TunnelMethodChannel {
             }
             let store = try self.subscriptionStore()
             let input = try store.normalizeClientInput(content)
+            if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(content) ||
+               RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(input.text) {
+              throw SubscriptionError.incompatibleProfile(
+                "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
+              )
+            }
+            if RoutingDomainDecoder.isRoutingLink(input.text),
+               RoutingDomainDecoder.containsForbiddenRoutingPolicyKeys(input.text) {
+              throw RoutingStoreError.invalidImport
+            }
             if RoutingDomainDecoder.isRoutingInput(input.text) {
               try await self.commands.perform { _ = try await self.importRoutingContent(input.text) }
               result(SubscriptionOperationResult(snapshot: store.snapshot(), removedSelection: false, warning: nil).channelMap)
@@ -471,13 +481,13 @@ final class TunnelMethodChannel {
             case "deleteNode":
               let arguments = try Self.arguments(call)
               guard let id = arguments["nodeId"] as? String else { throw SubscriptionError.invalidState }
-              let expectedRev = (arguments["expectedRevision"] as? NSNumber)?.uint64Value
+              let expectedRev = Self.strictUInt64(arguments["expectedRevision"])
               let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               result(try await self.deleteNodesAndCleanup(ids: [id], expectedRevision: expectedRev, approvedImpact: approvedImpact))
             case "deleteNodes":
               let arguments = try Self.arguments(call)
               guard let ids = arguments["nodeIds"] as? [String] else { throw SubscriptionError.invalidState }
-              let expectedRev = (arguments["expectedRevision"] as? NSNumber)?.uint64Value
+              let expectedRev = Self.strictUInt64(arguments["expectedRevision"])
               let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               result(try await self.deleteNodesAndCleanup(ids: ids, expectedRevision: expectedRev, approvedImpact: approvedImpact))
             case "showNode":
@@ -531,28 +541,40 @@ final class TunnelMethodChannel {
               result([
                 "revision": store.coordinatedRevision,
                 "policyGroups": try RoutingDomainDecoder.encodeJSONArray(store.routing.policyGroupsSnapshot()),
+                "pendingIdentityChangeDetails": store.routing.pendingIdentityChangeDetails(),
               ])
             case "createPolicyGroup", "updatePolicyGroup":
+              let store = try self.subscriptionStore()
+              guard store.trustedPolicyGroupsEnabled else {
+                throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
+              }
               let arguments = try Self.arguments(call)
               guard let rawGroup = arguments["group"],
-                    let expected = (arguments["expectedRevision"] as? NSNumber)?.uint64Value else {
+                    let expected = Self.strictUInt64(arguments["expectedRevision"]) else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
               let group = try RoutingDomainDecoder.decodeJSONObject(PolicyGroup.self, from: rawGroup)
-              let store = try self.subscriptionStore()
               result(try store.savePolicyGroup(group, expectedRevision: expected))
             case "deletePolicyGroup":
+              let store = try self.subscriptionStore()
+              guard store.trustedPolicyGroupsEnabled else {
+                throw RoutingStoreError.policy(PolicyDomainError(code: "policy_runtime_unsupported", reason: "policyGroupsDisabled"))
+              }
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String,
-                    let expected = (arguments["expectedRevision"] as? NSNumber)?.uint64Value else {
+                    let expected = Self.strictUInt64(arguments["expectedRevision"]) else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
-              result(try self.subscriptionStore().deletePolicyGroup(id: id, expectedRevision: expected))
+              result(try store.deletePolicyGroup(id: id, expectedRevision: expected))
             case "routingPolicy":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String else { throw RoutingStoreError.notFound }
               let store = try self.subscriptionStore()
-              var response: [String: Any] = ["id": id, "revision": store.coordinatedRevision]
+              var response: [String: Any] = [
+                "id": id,
+                "revision": store.coordinatedRevision,
+                "pendingIdentityChangeDetails": store.routing.pendingIdentityChangeDetails(forProfileID: id),
+              ]
               if let policy = store.routing.profilePolicy(id: id) {
                 response["policy"] = try RoutingDomainDecoder.encodeJSONObject(policy)
               } else {
@@ -562,7 +584,7 @@ final class TunnelMethodChannel {
             case "updateRoutingPolicy":
               let arguments = try Self.arguments(call)
               guard let id = arguments["id"] as? String,
-                    let expected = (arguments["expectedRevision"] as? NSNumber)?.uint64Value else {
+                    let expected = Self.strictUInt64(arguments["expectedRevision"]) else {
                 throw RoutingStoreError.policy(PolicyDomainError(code: "policy_invalid"))
               }
               let policy: RoutingPolicyDocument?
@@ -582,7 +604,8 @@ final class TunnelMethodChannel {
               let confirmation = try RoutingDomainDecoder.decodeJSONObject(PolicyIdentityConfirmation.self, from: arguments["confirmation"] ?? arguments)
               result(try self.subscriptionStore().confirmRoutingTarget(confirmation))
             case "routingPolicyBudget":
-              let arguments = try Self.arguments(call)
+              var arguments = try Self.arguments(call)
+              arguments["deviceClass"] = SubscriptionStore.hostDeviceClass
               result(try self.subscriptionStore().evaluatePolicyBudget(arguments))
             case "exportRoutingProfile":
               let arguments = try Self.arguments(call)
@@ -686,14 +709,20 @@ final class TunnelMethodChannel {
                       content.utf8.count <= 12 * 1024 * 1024 else { throw SubscriptionError.invalidFeed }
                 text = content
               } else { text = try CatalogBackupFile.open() }
+              let envelopeVersion = try CatalogBackupEnvelope.envelopeVersion(text)
               let payload: [String: Any]
-              if let env = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-                 (env["version"] as? Int) == 2 {
-                payload = try SubscriptionStore.openBackup(text: text, password: password).catalog
+              if envelopeVersion == 2 {
+                let opened = try SubscriptionStore.openBackup(text: text, password: password)
+                guard opened.version == 2 else { throw SubscriptionError.invalidFeed }
+                payload = opened.catalog
               } else {
                 let opened = try await Self.invokeCore(method: "openCatalogBackup",
                   payload: ["text": text, "password": password], timeout: 60)
-                guard let v1 = opened["catalog"] as? [String: Any] else { throw SubscriptionError.invalidFeed }
+                guard let v1 = opened["catalog"] as? [String: Any],
+                      let verNum = v1["version"] as? NSNumber,
+                      CFGetTypeID(verNum) != CFBooleanGetTypeID(),
+                      verNum.doubleValue == Double(verNum.intValue),
+                      verNum.intValue == 1 else { throw SubscriptionError.invalidFeed }
                 payload = v1
               }
               let disabled = AutomationConfiguration()
@@ -703,7 +732,7 @@ final class TunnelMethodChannel {
                 $0.hasPrefix("node:") ? String($0.dropFirst(5)) : nil
               })
               do {
-                _ = try await store.beginBackupRestore(payload, perAppServerIDs: perAppServerIDs)
+                _ = try await store.beginBackupRestore(payload, expectedVersion: envelopeVersion, perAppServerIDs: perAppServerIDs)
                 try await self.removeSavedPlan()
                 try Task.checkCancellation()
                 try store.finishBackupRestore()
@@ -818,7 +847,7 @@ final class TunnelMethodChannel {
                 affectedTargets, deletedNodeIDs: deletedNodes, subscriptionID: id, store: store)
               let previousCorePlanStale = self.corePlanStale
               var synchronized = false, stopped = false, savedSettings = false
-              let expectedRev = (arguments["expectedRevision"] as? NSNumber)?.uint64Value
+              let expectedRev = Self.strictUInt64(arguments["expectedRevision"])
               let approvedImpact = arguments["approvedImpact"] as? Bool ?? false
               let deleted: (snapshot: [String: Any], removedSelection: Bool)
               do {
@@ -1142,7 +1171,16 @@ final class TunnelMethodChannel {
         if explicitStopGeneration != stopGeneration { throw CancellationError() }
         let store = try subscriptionStore()
         let input = try store.normalizeClientInput(value)
+        if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(value) ||
+           RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(input.text) {
+          throw SubscriptionError.incompatibleProfile(
+            "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
+          )
+        }
         let routing = RoutingDomainDecoder.isRoutingLink(input.text)
+        if routing && RoutingDomainDecoder.containsForbiddenRoutingPolicyKeys(input.text) {
+          throw RoutingStoreError.invalidImport
+        }
         guard await confirmLink(routing ? String(localized: "A link wants to import a routing profile.") : String(localized: "A link wants to import a client profile."),
                                 action: String(localized: "Import")) else { continue }
         if routing {
@@ -1495,6 +1533,8 @@ final class TunnelMethodChannel {
       if journaled {
         try store.finishRoutingPublication()
         journaled = false
+      } else if !store.publicationInProgress {
+        try store.commitRoutingRevision()
       }
       await reclaimRoutingFiles()
       return store.routing.snapshot()
@@ -2459,6 +2499,15 @@ final class TunnelMethodChannel {
       throw RunnerTunnelError.evidenceFailure
     }
     return ["table": text, "timestamp": Date().timeIntervalSince1970]
+  }
+
+  nonisolated private static func strictUInt64(_ raw: Any?) -> UInt64? {
+    guard let num = raw as? NSNumber,
+          CFGetTypeID(num) != CFBooleanGetTypeID(),
+          num.doubleValue >= 0,
+          num.doubleValue.isFinite,
+          num.doubleValue == Double(num.uint64Value) else { return nil }
+    return num.uint64Value
   }
 
   nonisolated private static func arguments(_ call: FlutterMethodCall) throws -> [String: Any] {

@@ -6673,7 +6673,7 @@ final class ElarniTests: XCTestCase {
 
   func testPR29CoordinatedCatalogV2EditedRefreshCrossSourceAndKeychain() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }
-    let store = try fixture.store()
+    let store = try fixture.store(policyGroupsEnabled: true)
     XCTAssertEqual(store.routing.catalogSchemaVersion, 1)
 
     // Future schemaVersion: 3 must classify as non-resettable storage_unsupported_version on iOS.
@@ -6806,7 +6806,7 @@ final class ElarniTests: XCTestCase {
 
   func testPR29EncryptedBackupV1V2HideURLGoInteropAndPortableExport() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }
-    let store = try fixture.store()
+    let store = try fixture.store(policyGroupsEnabled: true)
     let vlessPub = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=pub.example.invalid&type=tcp#Pub"
     let vlessHid = "vless://99999999-9999-4000-8000-000000000009@198.51.100.99:443?encryption=none&security=tls&sni=ios-hidden-sentinel.invalid&type=tcp#Hidden"
     let routeJSON = #"{"Name":"Exportable","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":["geosite:category-ads-all"],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
@@ -6875,7 +6875,7 @@ final class ElarniTests: XCTestCase {
     // Disconnected v2 restore allocates fresh IDs and keeps repair summary.
     let restoreFixture = try CatalogFixture(); defer { restoreFixture.remove() }
     let restored = try restoreFixture.store()
-    _ = try await restored.beginBackupRestore(goPayload)
+    _ = try await restored.beginBackupRestore(goPayload, expectedVersion: 2)
     try restored.finishBackupRestore()
     XCTAssertEqual(restored.routing.catalogSchemaVersion, 2)
     XCTAssertEqual(restored.routing.policyGroupsSnapshot().count, 1)
@@ -6885,7 +6885,7 @@ final class ElarniTests: XCTestCase {
 
   func testPR29CrashBetweenWritesAckAndStaleJournalRecovery() async throws {
     let fixture = try CatalogFixture(); defer { fixture.remove() }
-    let store = try fixture.store()
+    let store = try fixture.store(policyGroupsEnabled: true)
     let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=j1.example.invalid&type=tcp#J1"
     let vlessB = "vless://22222222-2222-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=j2.example.invalid&type=tcp#J2"
     let sub = try await store.registerProfiles(vlessA + "\n" + vlessB)
@@ -6903,7 +6903,7 @@ final class ElarniTests: XCTestCase {
     // Crash between writes -> rollback both stores
     store.onTransactionPhase = { if $0 == "afterRoutingWrite" { throw SimulatedCrashError(phase: $0) } }
     XCTAssertThrowsError(try store.savePolicyGroup(g2, expectedRevision: baseRev))
-    let rolledBack = try fixture.store()
+    let rolledBack = try fixture.store(policyGroupsEnabled: true)
     XCTAssertEqual(rolledBack.coordinatedRevision, baseRev)
     XCTAssertEqual(rolledBack.routing.policyGroupsSnapshot().map(\.id), ["g1"])
     XCTAssertTrue(rolledBack.runtimeReconciliationRequired)
@@ -6912,29 +6912,35 @@ final class ElarniTests: XCTestCase {
     // Crash after ack -> completes cleanly
     rolledBack.onTransactionPhase = { if $0 == "afterAcknowledge" { throw SimulatedCrashError(phase: $0) } }
     XCTAssertThrowsError(try rolledBack.savePolicyGroup(g2, expectedRevision: baseRev))
-    let completed = try fixture.store()
+    let completed = try fixture.store(policyGroupsEnabled: true)
     XCTAssertEqual(completed.coordinatedRevision, baseRev + 1)
     XCTAssertEqual(completed.routing.policyGroupsSnapshot().map(\.id), ["g1", "g2"])
     XCTAssertFalse(completed.runtimeReconciliationRequired)
 
-    // Stale journal -> discarded without rollback
+    // Stale journal -> discarded without rollback even when subscription-only writes advanced rev ahead of routing rev (Finding 5)
+    let oldSubData = try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json"))
+    let oldRoutingData = try completed.routing.checkpoint()
+    _ = try completed.rename(id: sub, name: "IOSNewerSubName")
+    let newerRev = completed.coordinatedRevision
+    XCTAssertEqual(newerRev, baseRev + 2)
     let staleJournal: [String: Any] = [
       "schemaVersion": 2,
-      "subscriptions": try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json")).base64EncodedString(),
-      "routing": try completed.routing.checkpoint().base64EncodedString(),
+      "subscriptions": oldSubData.base64EncodedString(),
+      "routing": oldRoutingData.base64EncodedString(),
       "subscriptionID": "",
       "approvedChain": [String](),
       "candidateSecretRefs": ["subscription.stale.node.1"],
-      "baseRevision": 0,
-      "targetRevision": baseRev,
+      "baseRevision": baseRev,
+      "targetRevision": baseRev + 1,
       "phase": "prepared",
       "touchesApprovalChain": false,
     ]
     fixture.secrets["subscription.stale.node.1"] = Data("{}".utf8)
     try JSONSerialization.data(withJSONObject: staleJournal)
       .write(to: fixture.directory.appendingPathComponent("refresh-transaction-v1.json"), options: [.atomic])
-    let afterStale = try fixture.store()
-    XCTAssertEqual(afterStale.coordinatedRevision, baseRev + 1)
+    let afterStale = try fixture.store(policyGroupsEnabled: true)
+    XCTAssertEqual(afterStale.coordinatedRevision, newerRev)
+    XCTAssertEqual(((afterStale.snapshot()["subscriptions"] as? [[String: Any]])?.first?["name"] as? String), "IOSNewerSubName")
     XCTAssertEqual(afterStale.routing.policyGroupsSnapshot().map(\.id), ["g1", "g2"])
     try afterStale.reclaimRetiredSecrets()
     XCTAssertNil(fixture.secrets["subscription.stale.node.1"])
@@ -6988,12 +6994,234 @@ final class ElarniTests: XCTestCase {
     let beforeRemoteNodes = (((store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == remoteSub }?["nodes"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
     XCTAssertEqual(beforeRemoteNodes.count, 1)
     body = autoYAML
+    let subFileBefore = try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json"))
+    let routingFileBefore = try Data(contentsOf: fixture.directory.appendingPathComponent("Routing/routing-v1.json"))
+    let revBefore = store.coordinatedRevision
     do {
       _ = try await store.refresh(id: remoteSub)
       XCTFail("remote auto-group feed should fail while disabled")
     } catch {}
     let afterRemoteNodes = (((store.snapshot()["subscriptions"] as? [[String: Any]])?.first { $0["id"] as? String == remoteSub }?["nodes"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
     XCTAssertEqual(afterRemoteNodes, beforeRemoteNodes)
+    // Finding 13: F7 refusal performs ZERO store writes on iOS.
+    XCTAssertEqual(try Data(contentsOf: fixture.directory.appendingPathComponent("subscriptions-v1.json")), subFileBefore)
+    XCTAssertEqual(try Data(contentsOf: fixture.directory.appendingPathComponent("Routing/routing-v1.json")), routingFileBefore)
+    XCTAssertEqual(store.coordinatedRevision, revBefore)
+  }
+
+  func testPR29Round1HardeningOnIOSModelAndCatalog() async throws {
+    // Findings 9, 10, 14 (a & b) through real IOSAppModel!
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ios-r1-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let defaults = UserDefaults(suiteName: "elarni.ios.r1.\(UUID().uuidString)")!
+    let model = IOSAppModel(storageDirectory: dir, userDefaults: defaults, watchesNetworkPath: false)
+    await model.start()
+    XCTAssertTrue(model.loaded)
+
+    let vlessA = "vless://11111111-1111-4000-8000-000000000001@198.51.100.11:443?encryption=none&security=tls&sni=ios-a.example.invalid&type=tcp#IOSA"
+    let vlessB = "vless://22222222-2222-4000-8000-000000000002@198.51.100.12:443?encryption=none&security=tls&sni=ios-b.example.invalid&type=tcp#IOSB"
+    let vlessC = "vless://33333333-3333-4000-8000-000000000003@198.51.100.13:443?encryption=none&security=tls&sni=ios-c.example.invalid&type=tcp#IOSC"
+    let routeJSON = #"{"Name":"IOSHardening","GlobalProxy":"true","RouteOrder":"block-proxy-direct","BlockSites":[],"DirectSites":[],"ProxySites":[],"BlockIp":[],"DirectIp":[],"ProxyIp":[]}"#
+    let feedB = try IOSAssetFixtureServer { _ in .data(Data((vlessB + "\n" + vlessC).utf8)) }
+    defer { feedB.stop() }
+    try await model.importInput(vlessA)
+    let subBID = try model.addSubscription("http://127.0.0.1:\(feedB.port)/b")
+    try await model.refresh(subBID, explicitImport: true)
+    while let challenge = model.approval?.challenge {
+      try await model.refresh(subBID, challenge: challenge, explicitImport: true)
+    }
+    model.reload()
+    let subB = try XCTUnwrap(model.subscriptions.first { $0.id == subBID })
+    XCTAssertEqual(subB.nodes.count, 2)
+    let nodeB1 = subB.nodes[0], nodeB2 = subB.nodes[1]
+
+    // Finding 10: Default IOSAppModel disables local policy group creation/mutation (policy_runtime_unsupported)
+    let blockedGroup = PolicyGroup(
+      id: "g-blocked", name: "Blocked", strategy: .select,
+      members: [PolicyGroupMember(id: "m1", server: PolicyServerRef(subscriptionId: subBID, nodeId: nodeB1.id))],
+      selectedMemberId: "m1", blockedReason: nil
+    )
+    do {
+      try model.savePolicyGroup(blockedGroup, expectedRevision: model.coordinatedRevision)
+      XCTFail("default IOSAppModel allowed creating local policy group")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_runtime_unsupported") }
+
+    // Finding 9: Mixed Happ + automatic elarniGroups / forged policyGroupImportVersion rejected by IOSAppModel.importInput with ZERO writes
+    let subBytesBefore = try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json"))
+    let routeBytesBefore = try Data(contentsOf: dir.appendingPathComponent("Routing/routing-v1.json"))
+    let mixedAuto = #"{"Name":"MixedIOS","GlobalProxy":"true","RouteOrder":"block-proxy-direct","outbounds":[{"tag":"a","protocol":"vless","settings":{"vnext":[{"address":"198.51.100.21","port":443,"users":[{"id":"11111111-1111-4000-8000-000000000011","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"s1.example.invalid"}}},{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["a"],"intervalSeconds":300,"toleranceMs":50}]}"#
+    let mixedForged = #"{"Name":"ForgedIOS","GlobalProxy":"true","RouteOrder":"block-proxy-direct","policyGroupImportVersion":1}"#
+    for bad in [mixedAuto, mixedForged] {
+      do {
+        try await model.importInput(bad)
+        XCTFail("IOSAppModel.importInput accepted mixed/forged F7 payload")
+      } catch {}
+    }
+    XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("subscriptions-v1.json")), subBytesBefore)
+    XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("Routing/routing-v1.json")), routeBytesBefore)
+
+    // Create routing profile via IOSAppModel & bind direct server rules to nodeB1 and nodeB2
+    try await model.importInput(routeJSON)
+    let profID = try XCTUnwrap(model.routingProfiles.first?.id)
+    let subAID = try XCTUnwrap(model.subscriptions.first { $0.id != subBID }?.id)
+    let revBeforeAssign = model.coordinatedRevision
+    try await model.editRouting { _ = try $0.assign(subscriptionID: subAID, profileID: profID) }
+    // Finding 6: IOSAppModel.editRouting advances coordinatedRevision
+    XCTAssertGreaterThan(model.coordinatedRevision, revBeforeAssign)
+    try model.updateRoutingPolicy(
+      profileID: profID,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-b1", domains: ["domain:b1.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: subBID, nodeId: nodeB1.id))),
+        .custom(id: "r-b2", domains: ["domain:b2.example.invalid"], ips: [], target: .server(PolicyServerRef(subscriptionId: subBID, nodeId: nodeB2.id))),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: model.coordinatedRevision
+    )
+
+    // Finding 14a: End-to-end pending identity confirmation via IOSAppModel.pendingIdentityChangeDetails()
+    let editedB1JSON = #"{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"203.0.113.91","port":443,"users":[{"id":"91919191-1111-4000-8000-000000000091","encryption":"none"}]}]},"streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"ios-confirm.example.invalid"}}}]}"#
+    try await model.replaceNodeConfig(nodeB1, text: editedB1JSON)
+    model.reload()
+    let iosPendingDetails = model.pendingIdentityChangeDetails(forProfileID: profID)
+    let firstPending = try XCTUnwrap(iosPendingDetails.first)
+    let iosConfirm = PolicyIdentityConfirmation(
+      locator: try RoutingDomainDecoder.decodeJSONObject(PolicyBindingLocator.self, from: try XCTUnwrap(firstPending["locator"])),
+      expectedRevision: try XCTUnwrap((firstPending["expectedRevision"] as? NSNumber)?.uint64Value),
+      candidateServer: try RoutingDomainDecoder.decodeJSONObject(PolicyServerRef.self, from: try XCTUnwrap(firstPending["candidateServer"])),
+      candidateIdentityDigest: try XCTUnwrap(firstPending["candidateIdentityDigest"] as? String),
+      decision: .acceptCandidate
+    )
+    _ = try model.confirmRoutingTarget(iosConfirm)
+    if case .custom("r-b1", _, _, .server(let restoredRef)) = model.routingPolicy(profileID: profID)?.rules[1] {
+      XCTAssertEqual(restoredRef, PolicyServerRef(subscriptionId: subBID, nodeId: nodeB1.id))
+    } else { XCTFail("IOSAppModel pendingIdentityChangeDetails confirmation did not restore server target") }
+
+    // Finding 14b: Impacted deleteNode & delete(subscription) on IOSAppModel require & forward revision-bound approval
+    do {
+      try model.deleteNode(nodeB1)
+      XCTFail("unapproved impacted IOSAppModel.deleteNode succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+    try model.deleteNode(nodeB1, expectedRevision: model.coordinatedRevision, approvedImpact: true)
+    model.reload()
+    if case .custom("r-b1", _, _, .unavailable(.missing)) = model.routingPolicy(profileID: profID)?.rules[1] {} else {
+      XCTFail("approved IOSAppModel.deleteNode did not reconcile policy rule to unavailable(missing)")
+    }
+    do {
+      try await model.delete(subB)
+      XCTFail("unapproved impacted IOSAppModel.delete(subscription) succeeded")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "policy_revision_conflict") }
+    try await model.delete(subB, expectedRevision: model.coordinatedRevision, approvedImpact: true)
+    model.reload()
+    XCTAssertNil(model.subscriptions.first { $0.id == subBID })
+
+    // Findings 1, 2, 3, 4, 7, 8, 11, 12 on iOS CatalogFixture!
+    let fixture = try CatalogFixture(); defer { fixture.remove() }
+    let store = try fixture.store(policyGroupsEnabled: true)
+    let restrictedFeed = "#hide-url: yes\nelarni://routing/add/\(Data(routeJSON.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: ""))\n\(vlessA)\n"
+    let hidServer = try IOSAssetFixtureServer { _ in .data(Data(restrictedFeed.utf8)) }
+    defer { hidServer.stop() }
+    let subPub = try await store.registerProfiles(vlessB)
+    _ = try await store.refresh(id: subPub)
+    let subHid = try store.register(urlText: "http://127.0.0.1:\(hidServer.port)/hid?token=secret-ios-token")
+    var op = try await store.refresh(id: subHid)
+    for _ in 0..<6 { guard let c = op.warning?.challenge else { break }; op = try await store.refresh(id: subHid, challenge: c) }
+    let hidProvID = try XCTUnwrap((store.routing.snapshot()["profiles"] as? [[String: Any]])?.first { $0["providerSubscriptionId"] as? String == subHid }?["id"] as? String)
+    let d1 = try XCTUnwrap(try store.routing.duplicate(id: hidProvID)["duplicatedId"] as? String)
+    let d2 = try XCTUnwrap(try store.routing.duplicate(id: d1)["duplicatedId"] as? String)
+    // Finding 1: v1 backup excludes direct & chained duplicates
+    let v1Routes = Set((try store.backupCatalog().document["routes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
+    XCTAssertFalse(v1Routes.contains(d1) || v1Routes.contains(d2))
+    // Finding 3: locked Keychain fails portable export closed
+    let cleanID = try store.routing.create(routeJSON)
+    fixture.locked = true
+    do {
+      _ = try store.exportRoutingProfile(profileID: cleanID, mode: "export", acceptLoss: true)
+      XCTFail("locked Keychain allowed portable export on iOS")
+    } catch SubscriptionError.keychainFailure {}
+    fixture.locked = false
+    // Finding 2: deleting restricted owner preserves derivative protection & allows clean v2 backup
+    _ = try await store.delete(id: subHid)
+    XCTAssertTrue(store.routing.isProfileRestrictedLineage(id: d1) && store.routing.isProfileRestrictedLineage(id: d2))
+    do {
+      _ = try store.exportRoutingProfile(profileID: d2, mode: "export", acceptLoss: true)
+      XCTFail("export succeeded on restricted derivative after owner deletion")
+    } catch RoutingStoreError.policy(let err) { XCTAssertEqual(err.code, "routing_export_not_representable") }
+    let v2AfterDel = try store.backupCatalogV2()
+    XCTAssertEqual(v2AfterDel.counts["excludedRoutes"] as? Int, 2)
+
+    // Finding 11: Real iOS hostDeviceClass ("ios", cap 4 members/group) refuses restoring a 5-member desktop backup!
+    let deskFix = try CatalogFixture(); defer { deskFix.remove() }
+    let deskStore = try deskFix.store(policyGroupsEnabled: true)
+    deskStore.budgetDeviceClass = "desktop"
+    let fiveNodesText = (1...5).map { i in
+      "vless://11111111-1111-4000-8000-00000000000\(i)@198.51.100.\(30 + i):443?encryption=none&security=tls&sni=d\(i).example.invalid&type=tcp#D\(i)"
+    }.joined(separator: "\n")
+    let deskSub = try await deskStore.registerProfiles(fiveNodesText)
+    _ = try await deskStore.refresh(id: deskSub)
+    let deskNodeIDs = ((deskStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let deskProf = try deskStore.routing.create(routeJSON)
+    _ = try deskStore.routing.assign(subscriptionID: deskSub, profileID: deskProf)
+    _ = try deskStore.savePolicyGroup(PolicyGroup(
+      id: "g-5", name: "Five", strategy: .select,
+      members: deskNodeIDs.enumerated().map { PolicyGroupMember(id: "m\($0.offset + 1)", server: PolicyServerRef(subscriptionId: deskSub, nodeId: $0.element)) },
+      selectedMemberId: "m1", blockedReason: nil
+    ), expectedRevision: deskStore.coordinatedRevision)
+    _ = try deskStore.updateRoutingPolicy(
+      profileID: deskProf,
+      policy: RoutingPolicyDocument(rules: [
+        .builtin(action: "block"),
+        .custom(id: "r-5", domains: ["domain:five-ios.example.invalid"], ips: [], target: .group("g-5")),
+        .builtin(action: "proxy"),
+        .builtin(action: "direct"),
+      ]),
+      expectedRevision: deskStore.coordinatedRevision
+    )
+    let overBudgetV2 = try deskStore.backupCatalogV2().document
+    let iosRestoreFix = try CatalogFixture(); defer { iosRestoreFix.remove() }
+    let iosRestoreStore = try iosRestoreFix.store()
+    XCTAssertEqual(iosRestoreStore.budgetDeviceClass, "ios")
+    do {
+      _ = try await iosRestoreStore.beginBackupRestore(overBudgetV2, expectedVersion: 2)
+      XCTFail("iOS restore accepted over-budget 5-member desktop policy")
+    } catch RoutingStoreError.policy(let err) {
+      XCTAssertEqual(err.code, "policy_budget_exceeded")
+      XCTAssertEqual(err.dimension, "membersPerReachableGroup")
+      XCTAssertEqual(err.allowed, 4)
+    }
+    XCTAssertTrue(iosRestoreFix.secrets.isEmpty)
+
+    // Finding 12: envelope/catalog version mismatch rejected on iOS
+    do {
+      _ = try await iosRestoreStore.beginBackupRestore(overBudgetV2, expectedVersion: 1)
+      XCTFail("expectedVersion mismatch succeeded")
+    } catch SubscriptionError.invalidFeed {}
+
+    // Finding 4: finishBackupRestore preserves pinned credentials and records failed Keychain deletes before clearing journal
+    let pinFix = try CatalogFixture(); defer { pinFix.remove() }
+    let pinStore = try pinFix.store()
+    let pinSub = try await pinStore.registerProfiles(vlessA + "\n" + vlessB)
+    _ = try await pinStore.refresh(id: pinSub)
+    let pinNodes = ((pinStore.snapshot()["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    let pinnedRef = try pinStore.outboundRef(nodeID: pinNodes[0])
+    let unpinnedRef = try pinStore.outboundRef(nodeID: pinNodes[1])
+    let v1Backup = try pinStore.backupCatalog().document
+    _ = try await pinStore.beginBackupRestore(v1Backup, expectedVersion: 1)
+    pinStore.pinActiveSnapshot(id: "ios-pin", secretRefs: [pinnedRef])
+    pinFix.locked = true
+    try pinStore.finishBackupRestore()
+    pinFix.locked = false
+    XCTAssertNotNil(pinFix.secrets[pinnedRef])
+    XCTAssertNotNil(pinFix.secrets[unpinnedRef])
+    let pinReopened = try pinFix.store()
+    pinReopened.pinActiveSnapshot(id: "ios-pin", secretRefs: [pinnedRef])
+    try pinReopened.reclaimRetiredSecrets()
+    XCTAssertNil(pinFix.secrets[unpinnedRef])
+    XCTAssertNotNil(pinFix.secrets[pinnedRef])
+    pinReopened.releaseActiveSnapshot(id: "ios-pin")
+    try pinReopened.reclaimRetiredSecrets()
+    XCTAssertNil(pinFix.secrets[pinnedRef])
   }
 }
 
@@ -7243,7 +7471,7 @@ private final class CatalogFixture {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
   }
   func remove() { try? FileManager.default.removeItem(at: directory) }
-  func store() throws -> SubscriptionStore {
+  func store(policyGroupsEnabled: Bool = false) throws -> SubscriptionStore {
     func account(_ query: CFDictionary) -> String { (query as NSDictionary)[kSecAttrAccount] as? String ?? "" }
     let access = SubscriptionSecretAccess(
       add: { [self] query, _ in
@@ -7268,7 +7496,7 @@ private final class CatalogFixture {
         return secrets.removeValue(forKey: account(query)) == nil ? errSecItemNotFound : errSecSuccess
       }, accessGroup: { "fixture.ios.shared" })
     let routing = try RoutingStore(directory: directory.appendingPathComponent("Routing"))
-    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access)
+    let store = try SubscriptionStore(directory: directory, routing: routing, secretAccess: access, policyGroupsEnabled: policyGroupsEnabled)
     store.publishRefresh = { [weak store] candidate in
       guard let store else { throw SubscriptionError.invalidState }
       _ = try store.beginPublication(candidate)

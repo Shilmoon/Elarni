@@ -243,9 +243,13 @@ final class IOSAppModel {
   var selected: ServerNode? { nodes.first { $0.id == selectedID } }
   var selectedSubscription: ServerSubscription? { subscriptions.first { $0.id == selected?.subscriptionID } }
 
+  @ObservationIgnored private let policyGroupsEnabled: Bool
+
   /// `watchesNetworkPath: false` leaves the system path monitors off, so a test feeds `applyPhysicalPath` alone.
-  init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true) {
+  init(storageDirectory: URL? = nil, userDefaults: UserDefaults? = nil, watchesNetworkPath: Bool = true,
+       policyGroupsEnabled: Bool = ApplePolicyCapabilities.releasePolicyGroupsEnabled) {
     self.storageDirectory = storageDirectory
+    self.policyGroupsEnabled = policyGroupsEnabled
     pathMonitorStarted = !watchesNetworkPath
 #if DEBUG
     let args = ProcessInfo.processInfo.arguments
@@ -344,7 +348,12 @@ final class IOSAppModel {
         defaults.set(true, forKey: "ElarniSessionLimitsMigrated")
       }
       let routing = try RoutingStore(directory: root.appendingPathComponent("Routing", isDirectory: true))
-      let catalog = try SubscriptionStore(directory: root, routing: routing, secretAccess: Self.defaultSecretAccess())
+      let catalog = try SubscriptionStore(
+        directory: root,
+        routing: routing,
+        secretAccess: Self.defaultSecretAccess(),
+        policyGroupsEnabled: policyGroupsEnabled
+      )
       store = catalog
       storageOpened = true
       storageFailure = nil
@@ -369,10 +378,13 @@ final class IOSAppModel {
         }
       }
       catalog.activeSnapshotSecretRefs = { [weak self] in self?.activePlanSecretRefs() ?? [] }
-      catalog.policyCapabilitiesProvider = {
+      catalog.policyCapabilitiesProvider = { [weak self] in
         let coreCap = (SubscriptionFeedFetcher.corePolicyCapabilities()?["policyGroupImportVersion"] as? Int) ?? 0
         let effective = ApplePolicyCapabilities.intersect(host: 1, domain: 1, core: coreCap)
-        return ApplePolicyCapabilities(policyGroupImportVersion: effective)
+        return ApplePolicyCapabilities(
+          policyGroupImportVersion: effective,
+          policyGroupsEnabled: self?.policyGroupsEnabled ?? false
+        )
       }
       catalog.autoUpdateInterval = { [weak self] in Double(self?.preferences.autoUpdateHours ?? 4) * 3600 }
       catalog.recovery = { [weak self] in
@@ -762,6 +774,15 @@ final class IOSAppModel {
   func importInput(_ content: String) async throws {
     let store = try catalog()
     guard content.utf8.count <= 4 * 1024 * 1024 else { throw IOSAppError.invalidFile }
+    if RoutingDomainDecoder.containsForgedPolicyGroupImportVersion(content) {
+      throw SubscriptionError.incompatibleProfile(
+        "This Clash profile contains invalid or unsupported options. Use the provider’s Xray JSON format for advanced groups, rules, or DNS."
+      )
+    }
+    if RoutingDomainDecoder.isRoutingLink(content.trimmingCharacters(in: .whitespacesAndNewlines)),
+       RoutingDomainDecoder.containsForbiddenRoutingPolicyKeys(content) {
+      throw RoutingStoreError.invalidImport
+    }
     if RoutingDomainDecoder.isRoutingInput(content) {
       let known = Set((store.routing.snapshot()["profiles"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String })
       try await editRouting { _ = try $0.importContent(content, selectedSubscriptionID: store.selectedSubscriptionID()) }
@@ -846,7 +867,7 @@ final class IOSAppModel {
   }
 
   func rename(_ group: ServerSubscription, name: String) throws { _ = try catalog().rename(id: group.id, name: name) }
-  func delete(_ group: ServerSubscription) async throws {
+  func delete(_ group: ServerSubscription, expectedRevision: UInt64? = nil, approvedImpact: Bool = false) async throws {
     let store = try catalog()
     let removesSelection = store.removesSelection(subscriptionID: group.id)
     // A provider's routing profile goes with it, also where the selected server's
@@ -860,7 +881,7 @@ final class IOSAppModel {
       var synchronized = false, stopped = false, mutated = false
       var attemptedPlan: Data?
       do {
-        _ = try await store.delete(id: group.id) {
+        _ = try await store.delete(id: group.id, expectedRevision: expectedRevision, approvedImpact: approvedImpact) {
           // The store has journaled and saved the deletion by now. One that fails earlier leaves the
           // subscription, so the tunnel, its saved plan and the intent stay as they were (as on macOS).
           if removesSelection {
@@ -922,11 +943,13 @@ final class IOSAppModel {
     return page.info
   }
   func resetDeviceID(subscriptionID: String) throws { _ = try catalog().resetDeviceID(subscriptionID: subscriptionID); deviceIDVersions[subscriptionID, default: 0] += 1 }
-  func deleteNode(_ node: ServerNode) throws { try deleteNodes([node]) }
+  func deleteNode(_ node: ServerNode, expectedRevision: UInt64? = nil, approvedImpact: Bool = false) throws {
+    try deleteNodes([node], expectedRevision: expectedRevision, approvedImpact: approvedImpact)
+  }
   /// Hides provider servers and deletes local ones, all or none.
-  func deleteNodes(_ values: [ServerNode]) throws {
+  func deleteNodes(_ values: [ServerNode], expectedRevision: UInt64? = nil, approvedImpact: Bool = false) throws {
     let ids = values.map(\.id)
-    _ = try catalog().deleteNodes(ids: ids)
+    _ = try catalog().deleteNodes(ids: ids, expectedRevision: expectedRevision, approvedImpact: approvedImpact)
     // One of them may be a server the tunnel's core moves to by itself (applyRecoveryPlan).
     recoveryPlanChanged()
     // Recovery requires every listed server, so it keeps the rest; one left is fixed recovery.
@@ -1281,6 +1304,8 @@ final class IOSAppModel {
         if journaled {
           try store.finishRoutingPublication()
           journaled = false
+        } else if !store.publicationInProgress {
+          try store.commitRoutingRevision()
         }
       } catch {
         if journaled {
@@ -1799,21 +1824,40 @@ final class IOSAppModel {
   func restoreBackup(text: String, password: String) async throws {
     guard !vpn.active, text.utf8.count <= 12 * 1024 * 1024 else { throw IOSAppError.busy }
     let store = try catalog()
+    let envelopeVersion = try CatalogBackupEnvelope.envelopeVersion(text)
     // Open v1 or v2 without remapIds (v1 rejects remapIds: true); beginBackupRestore validates & remaps fresh IDs.
     let result = try await NativeAPI.perform("openCatalogBackupV2", [
       "text": text,
       "password": password,
       "policyGroupImportVersion": store.trustedPolicyGroupImportVersion,
     ])
-    guard let payload = result["catalog"] as? [String: Any] else { throw IOSAppError.nativeFailure }
+    guard let payload = result["catalog"] as? [String: Any],
+          let reportedVer = result["version"] as? NSNumber,
+          CFGetTypeID(reportedVer) != CFBooleanGetTypeID(),
+          reportedVer.doubleValue == Double(reportedVer.intValue),
+          reportedVer.intValue == envelopeVersion else { throw SubscriptionError.invalidFeed }
     do {
-      _ = try await store.beginBackupRestore(payload)
+      _ = try await store.beginBackupRestore(payload, expectedVersion: envelopeVersion)
       try await vpn.clearSavedPlan()
       var next = preferences; next.automation = AutomationConfiguration(); try savePreferences(next)
       try commands.persist(.disconnected); recovery.stop(); try saveEpisode()
       try store.finishBackupRestore()
       reload()
     } catch { try store.rollbackPublication(); throw error }
+  }
+
+  var coordinatedRevision: UInt64 { store?.coordinatedRevision ?? 0 }
+
+  func pendingIdentityChangeDetails(forProfileID profileID: String? = nil) -> [[String: Any]] {
+    store?.routing.pendingIdentityChangeDetails(forProfileID: profileID) ?? []
+  }
+
+  func policyGroups() -> [PolicyGroup] {
+    store?.routing.policyGroupsSnapshot() ?? []
+  }
+
+  func routingPolicy(profileID: String) -> RoutingPolicyDocument? {
+    store?.routing.profilePolicy(id: profileID)
   }
 
   func savePolicyGroup(_ group: PolicyGroup, expectedRevision: UInt64) throws {
