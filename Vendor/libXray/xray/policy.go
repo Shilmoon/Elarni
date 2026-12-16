@@ -206,8 +206,8 @@ type PolicyOwner struct {
 }
 
 // PolicySession holds the installed policy manifest state for one running core session.
-// All manifest/index fields are immutable after creation; replay is exclusively accessed
-// while holding coreServerMu and is released automatically when StopXray clears corePolicy.
+// All manifest/index fields are immutable after creation; replay and manualChoices are exclusively
+// accessed while holding coreServerMu and are released automatically when StopXray clears corePolicy.
 type PolicySession struct {
 	sessionID        string
 	manifest         PolicyManifest
@@ -216,6 +216,7 @@ type PolicySession struct {
 	ruleSlotByTag    map[string]int
 	ownersByTag      map[string][]PolicyOwner
 	replay           *policyReplayCache
+	manualChoices    map[string]string
 }
 
 // corePolicy holds the running core's installed PolicySession under coreServerMu.
@@ -449,13 +450,22 @@ func (m PolicyManifest) clone() PolicyManifest {
 func newPolicySession(manifest *PolicyManifest) *PolicySession {
 	id := make([]byte, 8)
 	_, _ = rand.Read(id)
-	return newPolicySessionWithID(hex.EncodeToString(id), manifest, newPolicyReplayCache(maxPolicyReplayEntries))
+	manualChoices := make(map[string]string, len(manifest.Groups))
+	for _, g := range manifest.Groups {
+		if g.Strategy == PolicyStrategySelect && g.Selected != nil && *g.Selected >= 0 && *g.Selected < len(g.Members) {
+			manualChoices[g.Balancer] = g.Members[*g.Selected].Tag
+		}
+	}
+	return newPolicySessionWithID(hex.EncodeToString(id), manifest, newPolicyReplayCache(maxPolicyReplayEntries), manualChoices)
 }
 
-func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *policyReplayCache) *PolicySession {
+func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *policyReplayCache, manualChoices map[string]string) *PolicySession {
 	cloned := manifest.clone()
 	if replay == nil {
 		replay = newPolicyReplayCache(maxPolicyReplayEntries)
+	}
+	if manualChoices == nil {
+		manualChoices = make(map[string]string, len(cloned.Groups))
 	}
 	groupsByBalancer := make(map[string]int, len(cloned.Groups))
 	memberTags := make(map[string]struct{})
@@ -479,7 +489,7 @@ func newPolicySessionWithID(sessionID string, manifest *PolicyManifest, replay *
 		sessionID: sessionID, manifest: cloned,
 		groupsByBalancer: groupsByBalancer, memberTags: memberTags,
 		ruleSlotByTag: ruleSlotByTag, ownersByTag: ownersByTag,
-		replay: replay,
+		replay: replay, manualChoices: manualChoices,
 	}
 }
 
@@ -1508,6 +1518,12 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 	if err := validatePolicySelectRequest(req); err != nil {
 		return PolicyGroupsSnapshot{}, err
 	}
+	notify := false
+	defer func() {
+		if notify {
+			policyChanged()
+		}
+	}()
 	coreServerMu.Lock()
 	defer coreServerMu.Unlock()
 	if coreServer == nil || !coreServer.IsHealthy() || corePolicy == nil || corePolicy.sessionID != req.Session {
@@ -1566,6 +1582,10 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 		}
 		return PolicyGroupsSnapshot{}, fmt.Errorf("%w: group %d selection failed", ErrPolicyInvalid, req.Group)
 	}
+	if corePolicy.manualChoices == nil {
+		corePolicy.manualChoices = make(map[string]string, len(corePolicy.manifest.Groups))
+	}
+	corePolicy.manualChoices[group.Balancer] = member.Tag
 	snapshot, err := buildPolicyGroupsSnapshotFromRouter(corePolicy, routerSnap, manager)
 	if err != nil {
 		return PolicyGroupsSnapshot{}, err
@@ -1574,9 +1594,7 @@ func SelectPolicyMember(req PolicySelectRequest) (PolicyGroupsSnapshot, error) {
 		corePolicy.replay = newPolicyReplayCache(maxPolicyReplayEntries)
 	}
 	corePolicy.replay.record(req.RequestID, key, snapshot)
-	if routerSnap.PolicySequence() != beforeSeq {
-		policyChanged()
-	}
+	notify = routerSnap.PolicySequence() != beforeSeq
 	return snapshot, nil
 }
 
@@ -1628,7 +1646,7 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 			switch {
 			case len(g.Members) == 0:
 				reason = "empty_group"
-			case hasChoice && choice.Member != "":
+			case (hasChoice && choice.Member != "") || (g.Strategy == PolicyStrategySelect && session.manualChoices[g.Balancer] != ""):
 				reason = "member_unavailable"
 			case !anyLive:
 				reason = "no_available_members"
@@ -1652,6 +1670,88 @@ func buildPolicyGroupsSnapshotFromRouter(session *PolicySession, snap routing.Po
 		PolicySequence: snap.PolicySequence(),
 		Groups:         groups,
 	}, nil
+}
+
+// policyManifestsEqual reports whether a and b describe the exact same PolicyManifest.
+func policyManifestsEqual(a, b *PolicyManifest) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Version != b.Version ||
+		a.Revision != b.Revision ||
+		subtle.ConstantTimeCompare([]byte(a.ConfigDigest), []byte(b.ConfigDigest)) != 1 ||
+		a.BlockTag != b.BlockTag ||
+		a.RequiresDefaultProxy != b.RequiresDefaultProxy ||
+		!slices.Equal(a.RequiredRuleSets, b.RequiredRuleSets) ||
+		len(a.Groups) != len(b.Groups) ||
+		len(a.Rules) != len(b.Rules) ||
+		!slices.Equal(a.Owners, b.Owners) {
+		return false
+	}
+	for i, ag := range a.Groups {
+		bg := b.Groups[i]
+		if ag.Slot != bg.Slot || ag.Balancer != bg.Balancer || ag.Strategy != bg.Strategy || !slices.Equal(ag.Members, bg.Members) {
+			return false
+		}
+		if (ag.Selected == nil) != (bg.Selected == nil) || (ag.Selected != nil && *ag.Selected != *bg.Selected) {
+			return false
+		}
+	}
+	for i, ar := range a.Rules {
+		br := b.Rules[i]
+		if ar.Slot != br.Slot || ar.Group != br.Group || !slices.Equal(ar.Tags, br.Tags) {
+			return false
+		}
+	}
+	return true
+}
+
+// checkStagedOutboundsBalancerIsolation rejects any live outbound addition whose tag matches an
+// existing non-policy balancer selector (or fallbackTag) across primary routing or any installed
+// rule set, preventing live traffic from observing staged handlers before router commit.
+func checkStagedOutboundsBalancerIsolation(running string, held *ruleSets, pol *PolicySession, added []string) error {
+	if len(added) == 0 {
+		return nil
+	}
+	runningGraph, err := parseCompiledPolicyGraph(running)
+	if err != nil {
+		return ErrRestartNeeded
+	}
+	checkScope := func(rt compiledRouting) error {
+		for btag, bal := range rt.balancers {
+			if pol != nil && pol.OwnsBalancer(btag) {
+				continue
+			}
+			if bal.selectorInvalid {
+				return ErrRestartNeeded
+			}
+			for _, sel := range bal.selectors {
+				for _, tag := range added {
+					if xraySelectorMatches(tag, sel) {
+						return ErrRestartNeeded
+					}
+				}
+			}
+			if bal.fallbackTag != "" && slices.Contains(added, bal.fallbackTag) {
+				return ErrRestartNeeded
+			}
+		}
+		return nil
+	}
+	if err := checkScope(runningGraph.baseRouting); err != nil {
+		return err
+	}
+	if held != nil {
+		for _, place := range held.places {
+			if place < 0 || place >= len(runningGraph.ruleSets) {
+				return ErrRestartNeeded
+			}
+			if err := checkScope(runningGraph.ruleSets[place].routing); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // checkPolicyManifestReloadCompatible ensures a live reload does not alter declared policy

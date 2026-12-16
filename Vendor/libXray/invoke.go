@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/xtls/libxray/geo"
 	"github.com/xtls/libxray/nodep"
@@ -60,6 +61,17 @@ func Invoke(requestJSON string) (response string) {
 	if len(requestJSON) > maxInvokeJSONBytes {
 		return encodeInvokeResponse(nil, errors.New(invokeJSONSizeLimitMessage("request")))
 	}
+	if len(requestJSON) > 0 {
+		// Read-only zero-copy byte view of requestJSON so policy requests enforce strict closed
+		// outer envelopes and MaxPolicyManifestBytes before copying or materializing payload bytes.
+		src := unsafe.Slice(unsafe.StringData(requestJSON), len(requestJSON))
+		if req, handled, err := scanPolicyInvokeEnvelope(src); handled {
+			if err != nil {
+				return encodeInvokeResponse(nil, err)
+			}
+			return InvokeRequest(req)
+		}
+	}
 	var request LibXrayInvokeRequest
 	if err := json.Unmarshal([]byte(requestJSON), &request); err != nil {
 		return encodeInvokeResponse(nil, err)
@@ -79,7 +91,11 @@ func InvokeRequest(request LibXrayInvokeRequest) (response string) {
 }
 
 func invokeRequest(request LibXrayInvokeRequest) string {
-	if err := validateAPIVersion(request.APIVersion); err != nil {
+	if isStrictPolicyMethod(request.Method) {
+		if request.APIVersion != 1 {
+			return encodeInvokeResponse(nil, fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid))
+		}
+	} else if err := validateAPIVersion(request.APIVersion); err != nil {
 		return encodeInvokeResponse(nil, err)
 	}
 
@@ -246,7 +262,7 @@ func invokeRequest(request LibXrayInvokeRequest) string {
 		catalog, err := share.ValidateCatalogBackup(payload.Catalog)
 		return encodeInvokeResponse(map[string]any{"catalog": catalog}, err)
 	case LibXrayMethodRunXrayFromJson:
-		return invokeRunXrayFromJSON(request.Payload)
+		return invokeRunXrayFromJSON(request.APIVersion, request.Payload)
 	case LibXrayMethodStopXray:
 		return encodeInvokeNoDataResponse(xray.StopXray())
 	case LibXrayMethodXrayVersion:
@@ -634,10 +650,13 @@ func packetProbeFailure(err error) (string, string) {
 	return "target_request", probe.Code(err)
 }
 
-func invokeRunXrayFromJSON(payload json.RawMessage) string {
+func invokeRunXrayFromJSON(apiVersion int, payload json.RawMessage) string {
 	request, hasPolicyManifest, err := decodeRunXrayFromJSONPayload(payload)
 	if err != nil {
 		return encodeInvokeNoDataResponse(err)
+	}
+	if hasPolicyManifest && apiVersion != 1 {
+		return encodeInvokeNoDataResponse(fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid))
 	}
 	if hasPolicyManifest {
 		err = xray.RunXrayFromJSONWithPolicy(request.ConfigJSON, request.PolicyManifest)
@@ -660,9 +679,284 @@ const maxRunXrayJSONDepth = 128
 var (
 	errInvalidRunXrayPayload       = errors.New("invalid runXrayFromJson payload")
 	errTrailingRunXrayPayload      = errors.New("unexpected trailing token in runXrayFromJson payload")
+	errInvalidPolicyEnvelope       = fmt.Errorf("%w: invalid invoke envelope", xray.ErrPolicyInvalid)
+	errTrailingPolicyEnvelope      = fmt.Errorf("%w: unexpected trailing token in invoke envelope", xray.ErrPolicyInvalid)
+	errUnsupportedPolicyAPIVersion = fmt.Errorf("%w: unsupported apiVersion", xray.ErrPolicyInvalid)
 	errInvalidReloadPolicyPayload  = fmt.Errorf("%w: invalid reloadRoutingWithPolicy payload", xray.ErrPolicyInvalid)
 	errTrailingReloadPolicyPayload = fmt.Errorf("%w: unexpected trailing token in reloadRoutingWithPolicy payload", xray.ErrPolicyInvalid)
 )
+
+func isStrictPolicyMethod(method LibXrayMethod) bool {
+	switch method {
+	case LibXrayMethodPolicyCapabilities,
+		LibXrayMethodReadPolicyGroups,
+		LibXrayMethodSelectPolicyMember,
+		LibXrayMethodReloadRoutingWithPolicy:
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeInvokeMethodSpan(valSlice []byte) (LibXrayMethod, bool) {
+	if len(valSlice) < 2 || valSlice[0] != '"' || valSlice[len(valSlice)-1] != '"' {
+		return "", false
+	}
+	switch {
+	case bytes.Equal(valSlice, []byte(`"policyCapabilities"`)):
+		return LibXrayMethodPolicyCapabilities, true
+	case bytes.Equal(valSlice, []byte(`"readPolicyGroups"`)):
+		return LibXrayMethodReadPolicyGroups, true
+	case bytes.Equal(valSlice, []byte(`"selectPolicyMember"`)):
+		return LibXrayMethodSelectPolicyMember, true
+	case bytes.Equal(valSlice, []byte(`"reloadRoutingWithPolicy"`)):
+		return LibXrayMethodReloadRoutingWithPolicy, true
+	case bytes.Equal(valSlice, []byte(`"runXrayFromJson"`)):
+		return LibXrayMethodRunXrayFromJson, true
+	case bytes.IndexByte(valSlice, '\\') >= 0:
+		var s string
+		if err := json.Unmarshal(valSlice, &s); err != nil {
+			return "", false
+		}
+		return LibXrayMethod(s), true
+	default:
+		return "", true
+	}
+}
+
+// payloadHasPolicyManifestKey scans a JSON object zero-copy to detect whether any top-level key
+// matches or folds to "policymanifest" without scanning or copying its value bytes.
+func payloadHasPolicyManifestKey(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	pos := skipJSONWS(trimmed, 1)
+	if pos >= len(trimmed) || trimmed[pos] == '}' {
+		return false
+	}
+	for {
+		if pos >= len(trimmed) || trimmed[pos] != '"' {
+			return false
+		}
+		keyStart := pos
+		keyEnd, _, err := scanJSONString(trimmed, pos)
+		if err != nil {
+			return false
+		}
+		keyRaw := trimmed[keyStart:keyEnd]
+		if bytes.Equal(keyRaw, []byte(`"policyManifest"`)) {
+			return true
+		}
+		needsFoldCheck := bytes.IndexByte(keyRaw, '\\') >= 0 || len(keyRaw) == len(`"policyManifest"`)
+		if !needsFoldCheck {
+			for i := 1; i < len(keyRaw)-1; i++ {
+				if keyRaw[i] >= 0x80 {
+					needsFoldCheck = true
+					break
+				}
+			}
+		}
+		if needsFoldCheck {
+			var key string
+			if json.Unmarshal(keyRaw, &key) == nil {
+				if folded, _ := share.FoldJSONKey(key); folded == "policymanifest" {
+					return true
+				}
+			}
+		}
+		pos = skipJSONWS(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return false
+		}
+		pos = skipJSONWS(trimmed, pos+1)
+		_, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+		if err != nil {
+			return false
+		}
+		pos = skipJSONWS(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			return false
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONWS(trimmed, pos+1)
+			continue
+		}
+		return false
+	}
+}
+
+// scanPolicyInvokeEnvelope performs a zero-copy scan of Invoke's outer JSON envelope.
+// When the request targets a policy method (or runXrayFromJson carrying policyManifest), it
+// enforces closed outer keys (no duplicate, case/Unicode-folded, or unknown keys), explicit
+// apiVersion == 1, and returns a zero-copy Payload slice so downstream policy decoders enforce
+// MaxPolicyManifestBytes before any payload copy. Unrelated legacy requests return handled=false.
+func scanPolicyInvokeEnvelope(src []byte) (LibXrayInvokeRequest, bool, error) {
+	trimmed := bytes.TrimSpace(src)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	pos := skipJSONWS(trimmed, 1)
+	if pos >= len(trimmed) || trimmed[pos] == '}' {
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	var (
+		seenAPIVersion, seenMethod, seenPayload bool
+		hasExactAPIVersion, apiVersionIsOne     bool
+		hasExactMethod                          bool
+		method                                  LibXrayMethod
+		payloadSlice                            json.RawMessage
+		sawPolicyMethod                         bool
+		sawRunXray                              bool
+		sawPolicyManifest                       bool
+		strictErr                               error
+	)
+	recordStrict := func(err error) {
+		if strictErr == nil {
+			strictErr = err
+		}
+	}
+	syntaxFail := func() (LibXrayInvokeRequest, bool, error) {
+		if sawPolicyMethod || (sawRunXray && sawPolicyManifest) {
+			return LibXrayInvokeRequest{}, true, errInvalidPolicyEnvelope
+		}
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	for {
+		if pos >= len(trimmed) || trimmed[pos] != '"' {
+			return syntaxFail()
+		}
+		keyStart := pos
+		keyEnd, _, err := scanJSONString(trimmed, pos)
+		if err != nil {
+			return syntaxFail()
+		}
+		keyRaw := trimmed[keyStart:keyEnd]
+		var (
+			key       string
+			folded    string
+			ambiguous bool
+		)
+		switch {
+		case bytes.Equal(keyRaw, []byte(`"apiVersion"`)):
+			key, folded = "apiVersion", "apiversion"
+		case bytes.Equal(keyRaw, []byte(`"method"`)):
+			key, folded = "method", "method"
+		case bytes.Equal(keyRaw, []byte(`"payload"`)):
+			key, folded = "payload", "payload"
+		default:
+			if err := json.Unmarshal(keyRaw, &key); err != nil {
+				return syntaxFail()
+			}
+			folded, ambiguous = share.FoldJSONKey(key)
+		}
+		if ambiguous {
+			recordStrict(fmt.Errorf("%w: ambiguous invoke envelope field %q", xray.ErrPolicyInvalid, key))
+		}
+		switch folded {
+		case "apiversion":
+			if seenAPIVersion {
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			}
+			seenAPIVersion = true
+			if key != "apiVersion" {
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			}
+		case "method":
+			if seenMethod {
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			}
+			seenMethod = true
+			if key != "method" {
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			}
+		case "payload":
+			if seenPayload {
+				recordStrict(fmt.Errorf("%w: duplicate invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			}
+			seenPayload = true
+			if key != "payload" {
+				recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+			}
+		default:
+			recordStrict(fmt.Errorf("%w: unknown invoke envelope field %q", xray.ErrPolicyInvalid, key))
+		}
+
+		pos = skipJSONWS(trimmed, keyEnd)
+		if pos >= len(trimmed) || trimmed[pos] != ':' {
+			return syntaxFail()
+		}
+		pos = skipJSONWS(trimmed, pos+1)
+		if pos >= len(trimmed) {
+			return syntaxFail()
+		}
+		valStart, valEnd, _, err := scanJSONValueSpan(trimmed, pos, 0)
+		if err != nil {
+			return syntaxFail()
+		}
+		valSlice := trimmed[valStart:valEnd]
+		switch folded {
+		case "apiversion":
+			if key == "apiVersion" {
+				hasExactAPIVersion = true
+				apiVersionIsOne = bytes.Equal(valSlice, []byte("1"))
+			}
+		case "method":
+			if m, ok := decodeInvokeMethodSpan(valSlice); ok {
+				if isStrictPolicyMethod(m) {
+					sawPolicyMethod = true
+				} else if m == LibXrayMethodRunXrayFromJson {
+					sawRunXray = true
+				}
+				if key == "method" {
+					hasExactMethod = true
+					method = m
+				}
+			}
+		case "payload":
+			if payloadHasPolicyManifestKey(valSlice) {
+				sawPolicyManifest = true
+			}
+			if key == "payload" {
+				payloadSlice = valSlice
+			}
+		}
+
+		pos = skipJSONWS(trimmed, valEnd)
+		if pos >= len(trimmed) {
+			return syntaxFail()
+		}
+		if trimmed[pos] == ',' {
+			pos = skipJSONWS(trimmed, pos+1)
+			continue
+		}
+		if trimmed[pos] == '}' {
+			if skipJSONWS(trimmed, pos+1) != len(trimmed) {
+				recordStrict(errTrailingPolicyEnvelope)
+			}
+			break
+		}
+		return syntaxFail()
+	}
+
+	if !sawPolicyMethod && !(sawRunXray && sawPolicyManifest) {
+		return LibXrayInvokeRequest{}, false, nil
+	}
+	if strictErr != nil {
+		return LibXrayInvokeRequest{}, true, strictErr
+	}
+	if !hasExactAPIVersion || !apiVersionIsOne {
+		return LibXrayInvokeRequest{}, true, errUnsupportedPolicyAPIVersion
+	}
+	if !hasExactMethod {
+		return LibXrayInvokeRequest{}, true, errInvalidPolicyEnvelope
+	}
+	return LibXrayInvokeRequest{
+		APIVersion: 1,
+		Method:     method,
+		Payload:    payloadSlice,
+	}, true, nil
+}
 
 // scanStrictJSONObject walks a closed top-level JSON object zero-copy, rejecting duplicate,
 // case-folded, or Unicode-folded keys and trailing tokens while delegating each value span to onField.

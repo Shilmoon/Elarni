@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -397,5 +398,127 @@ func TestInvokeReloadRoutingWithPolicyManifestSizeBoundary(t *testing.T) {
 		_, _ = decodeReloadRoutingWithPolicyPayload(multiMiBLast)
 	}); allocs > 32 {
 		t.Fatalf("multi-MiB oversized manifest (last) triggered %v allocations (expected <= 32)", allocs)
+	}
+}
+
+// Finding 5 regression: public Invoke(...) enforces strict closed outer envelopes, explicit
+// apiVersion == 1, and zero-copy MaxPolicyManifestBytes rejection before materializing Payload.
+func TestInvokePublicBoundaryZeroCopyOversizedManifestAndStrictOuterEnvelope(t *testing.T) {
+	t.Cleanup(func() { _ = xray.StopXray() })
+
+	cfg10, manifest10 := makeInvokePolicyFixture(10, nil, nil)
+	if resp, _ := invokePolicyCall(t, "runXrayFromJson", map[string]any{
+		"configJSON": cfg10, "policyManifest": json.RawMessage(manifest10),
+	}); !resp.Success {
+		t.Fatalf("startup failed: %+v", resp)
+	}
+	sess := xray.ActivePolicySession()
+	if sess == nil {
+		t.Fatal("expected active session")
+	}
+
+	// 1. Public Invoke(...) rejects 4 MiB oversized manifests for both reloadRoutingWithPolicy and
+	// runXrayFromJson (with payload after or before method) with constant bounded allocations and
+	// without copying the 4 MiB manifest bytes.
+	pad4MiB := strings.Repeat("a", 4*1024*1024)
+	oversizedEnvelopes := map[string]string{
+		"reload payload after method":  `{"apiVersion":1,"method":"reloadRoutingWithPolicy","payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10}}`,
+		"reload payload before method": `{"payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}","session":"s","expectedRevision":10},"method":"reloadRoutingWithPolicy","apiVersion":1}`,
+		"runXray payload after method": `{"apiVersion":1,"method":"runXrayFromJson","payload":{"policyManifest":{"version":1,"pad":"` + pad4MiB + `"},"configJSON":"{}"}}`,
+	}
+	for name, env := range oversizedEnvelopes {
+		t.Run("oversized_"+name, func(t *testing.T) {
+			resp, _ := invokePolicyCallRaw(t, env)
+			if resp.Success || !strings.Contains(resp.Err, "policy_manifest_oversized") {
+				t.Fatalf("%s: got %+v, want policy_manifest_oversized", name, resp)
+			}
+			// Warm up once, then measure both allocation count and total bytes allocated.
+			_ = Invoke(env)
+			allocs := testing.AllocsPerRun(5, func() {
+				_ = Invoke(env)
+			})
+			if allocs > 48 {
+				t.Fatalf("%s: Invoke triggered %v allocations (expected <= 48)", name, allocs)
+			}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			for range 5 {
+				_ = Invoke(env)
+			}
+			runtime.ReadMemStats(&after)
+			bytesPerCall := (after.TotalAlloc - before.TotalAlloc) / 5
+			if bytesPerCall >= 64*1024 {
+				t.Fatalf("%s: Invoke allocated %d bytes/call (expected < 64 KiB; 4 MiB manifest was copied)", name, bytesPerCall)
+			}
+		})
+	}
+
+	// 2. Strict closed outer envelope and explicit apiVersion == 1 across all policy methods.
+	cfgQuoted, _ := json.Marshal(cfg10)
+	selectPayload := fmt.Sprintf(`{"session":%q,"revision":10,"expectedGroupGeneration":1,"requestId":"outer-1","group":0,"member":1}`, sess.SessionID())
+	reloadPayload := fmt.Sprintf(`{"configJSON":%s,"policyManifest":%s,"session":%q,"expectedRevision":10}`, cfgQuoted, manifest10, sess.SessionID())
+	runPolicyPayload := fmt.Sprintf(`{"configJSON":%s,"policyManifest":%s}`, cfgQuoted, manifest10)
+
+	badOuter := map[string]string{
+		"policyCapabilities omitted apiVersion": `{"method":"policyCapabilities"}`,
+		"policyCapabilities zero apiVersion":    `{"apiVersion":0,"method":"policyCapabilities"}`,
+		"policyCapabilities float apiVersion":   `{"apiVersion":1.0,"method":"policyCapabilities"}`,
+		"policyCapabilities string apiVersion":  `{"apiVersion":"1","method":"policyCapabilities"}`,
+		"policyCapabilities duplicate apiVer":   `{"apiVersion":1,"apiVersion":1,"method":"policyCapabilities"}`,
+		"policyCapabilities duplicate method":   `{"apiVersion":1,"method":"policyCapabilities","method":"policyCapabilities"}`,
+		"policyCapabilities folded Method":      `{"apiVersion":1,"Method":"policyCapabilities"}`,
+		"policyCapabilities escaped method":     `{"apiVersion":0,"method":"\u0070olicyCapabilities"}`,
+		"policyCapabilities unknown outer key":  `{"apiVersion":1,"method":"policyCapabilities","extra":1}`,
+		"policyCapabilities trailing token":     `{"apiVersion":1,"method":"policyCapabilities"}{}`,
+		"readPolicyGroups omitted apiVersion":   `{"method":"readPolicyGroups"}`,
+		"readPolicyGroups zero apiVersion":      `{"apiVersion":0,"method":"readPolicyGroups"}`,
+		"readPolicyGroups unknown outer key":    `{"apiVersion":1,"method":"readPolicyGroups","extra":true}`,
+		"selectPolicyMember omitted apiVersion": `{"method":"selectPolicyMember","payload":` + selectPayload + `}`,
+		"selectPolicyMember zero apiVersion":    `{"apiVersion":0,"method":"selectPolicyMember","payload":` + selectPayload + `}`,
+		"selectPolicyMember duplicate payload":  `{"apiVersion":1,"method":"selectPolicyMember","payload":{},"payload":` + selectPayload + `}`,
+		"selectPolicyMember folded Payload":     `{"apiVersion":1,"method":"selectPolicyMember","Payload":` + selectPayload + `}`,
+		"reloadPolicy omitted apiVersion":       `{"method":"reloadRoutingWithPolicy","payload":` + reloadPayload + `}`,
+		"reloadPolicy zero apiVersion":          `{"apiVersion":0,"method":"reloadRoutingWithPolicy","payload":` + reloadPayload + `}`,
+		"reloadPolicy unknown outer key":        `{"apiVersion":1,"method":"reloadRoutingWithPolicy","extra":1,"payload":` + reloadPayload + `}`,
+		"runXray policy omitted apiVersion":     `{"method":"runXrayFromJson","payload":` + runPolicyPayload + `}`,
+		"runXray policy zero apiVersion":        `{"apiVersion":0,"method":"runXrayFromJson","payload":` + runPolicyPayload + `}`,
+		"runXray policy unknown outer key":      `{"apiVersion":1,"method":"runXrayFromJson","extra":1,"payload":` + runPolicyPayload + `}`,
+		"runXray policy duplicate payload":      `{"apiVersion":1,"method":"runXrayFromJson","payload":{},"payload":` + runPolicyPayload + `}`,
+	}
+	for name, raw := range badOuter {
+		t.Run("outer_"+name, func(t *testing.T) {
+			resp, _ := invokePolicyCallRaw(t, raw)
+			if resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+				t.Fatalf("%s: got %+v, want policy_invalid failure", name, resp)
+			}
+		})
+	}
+
+	// Direct InvokeRequest callers must also provide apiVersion == 1 for policy methods.
+	for _, method := range []LibXrayMethod{
+		LibXrayMethodPolicyCapabilities,
+		LibXrayMethodReadPolicyGroups,
+		LibXrayMethodSelectPolicyMember,
+		LibXrayMethodReloadRoutingWithPolicy,
+	} {
+		var resp invokeResponse
+		if err := json.Unmarshal([]byte(InvokeRequest(LibXrayInvokeRequest{APIVersion: 0, Method: method})), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Success || !strings.Contains(resp.Err, "policy_invalid") {
+			t.Fatalf("InvokeRequest(%s, apiVersion=0) = %+v, want policy_invalid", method, resp)
+		}
+	}
+
+	// 3. Legacy unrelated methods and legacy runXrayFromJson (without policyManifest) keep full
+	// backward compatibility (including omitted/zero apiVersion).
+	if resp, _ := invokePolicyCallRaw(t, `{"method":"xrayVersion"}`); !resp.Success {
+		t.Fatalf("legacy xrayVersion with omitted apiVersion failed: %+v", resp)
+	}
+	if err := xray.StopXray(); err != nil {
+		t.Fatal(err)
+	}
+	if resp, _ := invokePolicyCallRaw(t, `{"method":"runXrayFromJson","payload":{"configJSON":"{\"log\":{\"loglevel\":\"none\"},\"outbounds\":[{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}"}}`); !resp.Success {
+		t.Fatalf("legacy runXrayFromJson with omitted apiVersion failed: %+v", resp)
 	}
 }
