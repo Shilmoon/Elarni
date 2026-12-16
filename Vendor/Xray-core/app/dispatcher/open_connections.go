@@ -404,7 +404,9 @@ func (d *DefaultDispatcher) resetRevocations() {
 	d.rerouting.Lock()
 	defer d.rerouting.Unlock()
 	d.revocations = nil
-	d.hasRevocations.Store(false)
+	d.inFlightMu.Lock()
+	d.hasRevocations = false
+	d.inFlightMu.Unlock()
 }
 
 // beginInFlightDispatch registers an active pre-registration dispatch under inFlightMu so
@@ -431,17 +433,19 @@ func (d *DefaultDispatcher) endInFlightDispatch(seq uint64) {
 	} else {
 		d.inFlight[seq] = n - 1
 	}
+	// Reading hasRevocations under the same inFlightMu critical section as the bucket removal
+	// serializes against recordRevocationLocked/pruneRevocationsLocked so a concurrent reap
+	// cannot leave a stale revocation behind after the last active dispatch finishes.
+	needPrune := removedBucket && d.hasRevocations
 	d.inFlightMu.Unlock()
-	if removedBucket && d.hasRevocations.Load() {
+	if needPrune {
 		d.rerouting.Lock()
 		d.pruneRevocationsLocked()
 		d.rerouting.Unlock()
 	}
 }
 
-func (d *DefaultDispatcher) inFlightBounds() (oldest uint64, anyActive bool) {
-	d.inFlightMu.Lock()
-	defer d.inFlightMu.Unlock()
+func (d *DefaultDispatcher) inFlightBoundsLocked() (oldest uint64, anyActive bool) {
 	for seq, count := range d.inFlight {
 		if count <= 0 {
 			continue
@@ -454,28 +458,19 @@ func (d *DefaultDispatcher) inFlightBounds() (oldest uint64, anyActive bool) {
 	return oldest, anyActive
 }
 
-func (d *DefaultDispatcher) hasInFlightAtOrAfter(minSeq uint64) bool {
-	d.inFlightMu.Lock()
-	defer d.inFlightMu.Unlock()
-	for seq, count := range d.inFlight {
-		if count > 0 && seq >= minSeq {
-			return true
-		}
-	}
-	return false
-}
-
 // pruneRevocationsLocked drops revocations strictly no longer needed by any active in-flight
 // dispatch (clearing all revocations when no dispatch is currently in-flight). Hold d.rerouting.
 func (d *DefaultDispatcher) pruneRevocationsLocked() {
+	d.inFlightMu.Lock()
+	defer d.inFlightMu.Unlock()
 	if len(d.revocations) == 0 {
-		d.hasRevocations.Store(false)
+		d.hasRevocations = false
 		return
 	}
-	oldest, anyActive := d.inFlightBounds()
+	oldest, anyActive := d.inFlightBoundsLocked()
 	if !anyActive {
 		d.revocations = nil
-		d.hasRevocations.Store(false)
+		d.hasRevocations = false
 		return
 	}
 	kept := d.revocations[:0]
@@ -486,11 +481,11 @@ func (d *DefaultDispatcher) pruneRevocationsLocked() {
 	}
 	if len(kept) == 0 {
 		d.revocations = nil
-		d.hasRevocations.Store(false)
+		d.hasRevocations = false
 		return
 	}
 	d.revocations = kept
-	d.hasRevocations.Store(true)
+	d.hasRevocations = true
 }
 
 func sameRevocationScope(a, b routing.FlowOwnerFilter) bool {
@@ -510,73 +505,34 @@ func dominatesGenerationCap(capA, capB uint64) bool {
 	return capA == 0 || (capB != 0 && capA >= capB)
 }
 
-func combineGenerationCap(capA, capB uint64) uint64 {
-	if capA == 0 || capB == 0 {
-		return 0
-	}
-	if capA >= capB {
-		return capA
-	}
-	return capB
-}
-
 // recordRevocationLocked records a reaping barrier and advances d.reapSeq BEFORE d.open.list() is
 // scanned so any dispatch that pinned before this reap is guaranteed to see d.reapSeq != reapSeq.
-// Revocations are pruned against active in-flight dispatches and coalesced by scope; unrelated
-// owners are never collapsed into a global revocation.
+// Older revocations are dropped only when strictly subsumed by the newer barrier (identical scope
+// and dominating caps on every axis) or pruned against active in-flight dispatches; incomparable
+// filters and unrelated owners are never merged.
 func (d *DefaultDispatcher) recordRevocationLocked(rev ownerRevocation) {
 	seq := d.reapSeq.Add(1)
 	rev.seq = seq
-	oldest, anyActive := d.inFlightBounds()
-	if !anyActive {
-		d.revocations = nil
-		d.hasRevocations.Store(false)
-		return
-	}
-	// Prune revocations already superseded by the oldest active in-flight dispatch.
-	kept := d.revocations[:0]
-	for _, existing := range d.revocations {
-		if existing.seq > oldest {
-			kept = append(kept, existing)
-		}
-	}
-	d.revocations = kept
 
 	if rev.all {
 		d.revocations = []ownerRevocation{rev}
-		d.hasRevocations.Store(true)
-		return
-	}
-	for i := range d.revocations {
-		existing := &d.revocations[i]
-		if existing.all {
-			existing.seq = rev.seq
-			return
-		}
-		if rev.hasTag && existing.hasTag && existing.tag == rev.tag {
-			existing.seq = rev.seq
-			return
-		}
-		if !rev.filter.IsZero() && !existing.filter.IsZero() && sameRevocationScope(existing.filter, rev.filter) {
-			if dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) &&
+	} else {
+		kept := d.revocations[:0]
+		for _, existing := range d.revocations {
+			if rev.hasTag && existing.hasTag && existing.tag == rev.tag {
+				continue
+			}
+			if !rev.filter.IsZero() && !existing.filter.IsZero() &&
+				sameRevocationScope(existing.filter, rev.filter) &&
+				dominatesGenerationCap(rev.filter.MaxGroupGeneration, existing.filter.MaxGroupGeneration) &&
 				dominatesGenerationCap(rev.filter.MaxRouteGeneration, existing.filter.MaxRouteGeneration) {
-				existing.seq = rev.seq
-				existing.filter.MaxGroupGeneration = rev.filter.MaxGroupGeneration
-				existing.filter.MaxRouteGeneration = rev.filter.MaxRouteGeneration
-				return
+				continue
 			}
-			// If no active dispatch pinned at or after existing.seq, combining caps into a single
-			// entry preserves exact per-dispatch matching semantics for every in-flight flow.
-			if !d.hasInFlightAtOrAfter(existing.seq) {
-				existing.seq = rev.seq
-				existing.filter.MaxGroupGeneration = combineGenerationCap(existing.filter.MaxGroupGeneration, rev.filter.MaxGroupGeneration)
-				existing.filter.MaxRouteGeneration = combineGenerationCap(existing.filter.MaxRouteGeneration, rev.filter.MaxRouteGeneration)
-				return
-			}
+			kept = append(kept, existing)
 		}
+		d.revocations = append(kept, rev)
 	}
-	d.revocations = append(d.revocations, rev)
-	d.hasRevocations.Store(true)
+	d.pruneRevocationsLocked()
 }
 
 func (d *DefaultDispatcher) matchesRevocationLocked(ownership routing.FlowOwnership, sinceSeq uint64) bool {

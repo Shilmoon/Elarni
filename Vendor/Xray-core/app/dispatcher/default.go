@@ -220,9 +220,9 @@ type DefaultDispatcher struct {
 	rerouting      sync.Mutex
 	generation     atomic.Uint64
 	reapSeq        atomic.Uint64
-	hasRevocations atomic.Bool
 	revocations    []ownerRevocation // under rerouting
 	inFlightMu     sync.Mutex        // leaf lock: never acquire another lock under inFlightMu
+	hasRevocations bool              // under inFlightMu (updated under rerouting -> inFlightMu)
 	inFlight       map[uint64]int    // pinned reapSeq -> count of active pre-registration/loopback dispatches
 }
 
