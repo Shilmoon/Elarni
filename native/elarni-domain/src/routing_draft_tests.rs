@@ -476,11 +476,48 @@ fn fixture_cases() -> Vec<(&'static str, Value)> {
             }),
         ),
         (
+            "describe: explicit null DnsLookups groups legacy DNS edits into dnsLookups",
+            json!({
+                "op": "describe",
+                "before": {
+                    "Name": "NullLookups",
+                    "DnsLookups": null,
+                    "RemoteDNSIP": "1.1.1.1",
+                    "DomesticDNSIP": "77.88.8.8",
+                },
+                "after": {
+                    "Name": "NullLookups",
+                    "DnsLookups": null,
+                    "RemoteDNSIP": "8.8.8.8",
+                    "DomesticDNSIP": "9.9.9.9",
+                },
+            }),
+        ),
+        (
             "undo: DnsLookups change resets all eight DNS keys leaving other settings",
             json!({
                 "op": "undo",
                 "before": base,
                 "after": dns_lookups_after,
+                "changeId": "setting:dnsLookups"
+            }),
+        ),
+        (
+            "undo: explicit null DnsLookups resets all eight DNS keys",
+            json!({
+                "op": "undo",
+                "before": {
+                    "Name": "NullLookups",
+                    "DnsLookups": null,
+                    "RemoteDNSIP": "1.1.1.1",
+                    "DomesticDNSIP": "77.88.8.8",
+                },
+                "after": {
+                    "Name": "NullLookups",
+                    "DnsLookups": null,
+                    "RemoteDNSIP": "8.8.8.8",
+                    "DomesticDNSIP": "9.9.9.9",
+                },
                 "changeId": "setting:dnsLookups"
             }),
         ),
@@ -954,4 +991,294 @@ fn ffi_rejects_malformed_shapes_positional_arrays_externally_tagged_enums_and_un
     }));
     assert_eq!(status, ELARNI_STATUS_INVALID_ARGUMENT);
     assert_eq!(response["code"], "unknownChangeId");
+}
+
+#[test]
+fn regression_dns_source_undo_provider_collisions_source_order_and_edge_cases() {
+    let handle = Handle::new();
+    let assert_valid_profile = |profile: &Value, label: &str| {
+        let content = serde_json::to_string(profile).unwrap();
+        let req = serde_json::to_vec(&json!({
+            "schemaVersion": 1,
+            "operation": "decodeRouting",
+            "payload": {"content": content}
+        }))
+        .unwrap();
+        let mut out = ElarniBuffer {
+            data: std::ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        };
+        let status = unsafe { elarni_request(handle.0, req.as_ptr(), req.len(), &mut out) };
+        let body = if !out.data.is_null() && out.len > 0 {
+            let text = String::from_utf8(
+                unsafe { std::slice::from_raw_parts(out.data, out.len) }.to_vec(),
+            )
+            .unwrap();
+            unsafe { elarni_buffer_free(out) };
+            text
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            status, ELARNI_STATUS_OK,
+            "{label}: decodeRouting failed ({status}): {body}"
+        );
+    };
+
+    // 1a. Undoing an added DNS managed source removes its stale Lists reference and keeps other lists intact.
+    let dns_base = json!({
+        "Name": "ThreeResolvers",
+        "RouteOrder": "block-direct-proxy",
+        "GlobalProxy": "true",
+        "ManagedSources": [
+            {"id": "m0", "url": "https://lists.example/m0.txt", "destination": "dns", "matchMode": "subdomains"}
+        ],
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+                {"Type": "DoU", "IP": "77.88.8.8", "Domains": ["domain:ru.example"], "Lists": ["m0"]},
+                {"Type": "DoU", "IP": "9.9.9.9", "Domains": ["domain:extra.example"]}
+            ]
+        }
+    });
+    let dns_added = json!({
+        "Name": "ThreeResolvers",
+        "RouteOrder": "block-direct-proxy",
+        "GlobalProxy": "true",
+        "ManagedSources": [
+            {"id": "m0", "url": "https://lists.example/m0.txt", "destination": "dns", "matchMode": "subdomains"},
+            {"id": "m1", "url": "https://lists.example/m1.txt", "destination": "dns", "matchMode": "subdomains"}
+        ],
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+                {"Type": "DoU", "IP": "77.88.8.8", "Domains": ["domain:ru.example"], "Lists": ["m0"]},
+                {"Type": "DoU", "IP": "9.9.9.9", "Domains": ["domain:extra.example"], "Lists": ["m1"]}
+            ]
+        }
+    });
+    assert_valid_profile(&dns_base, "dns_base");
+    assert_valid_profile(&dns_added, "dns_added");
+    let (status, undo_add) = handle.call(json!({
+        "op": "undo",
+        "before": dns_base,
+        "after": dns_added,
+        "changeId": "source:add:m1"
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_valid_profile(&undo_add["profile"], "undo source:add:m1");
+    assert_eq!(
+        undo_add["profile"]["DnsLookups"]["Resolvers"][1]["Lists"],
+        json!(["m0"])
+    );
+    assert!(
+        undo_add["profile"]["DnsLookups"]["Resolvers"][2]
+            .as_object()
+            .unwrap()
+            .get("Lists")
+            .is_none()
+    );
+
+    // 1b. Undoing a move from block -> dns also removes the stale Lists reference.
+    let block_before = json!({
+        "Name": "MoveToDns",
+        "RouteOrder": "block-direct-proxy",
+        "GlobalProxy": "true",
+        "ManagedSources": [
+            {"id": "m1", "url": "https://lists.example/m1.txt", "destination": "block", "matchMode": "subdomains"}
+        ],
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+                {"Type": "DoU", "IP": "77.88.8.8", "Domains": ["domain:ru.example"]}
+            ]
+        }
+    });
+    let moved_to_dns = json!({
+        "Name": "MoveToDns",
+        "RouteOrder": "block-direct-proxy",
+        "GlobalProxy": "true",
+        "ManagedSources": [
+            {"id": "m1", "url": "https://lists.example/m1.txt", "destination": "dns", "matchMode": "subdomains"}
+        ],
+        "DnsLookups": {
+            "Version": 1,
+            "Resolvers": [
+                {"Type": "DoU", "IP": "1.1.1.1"},
+                {"Type": "DoU", "IP": "77.88.8.8", "Domains": ["domain:ru.example"], "Lists": ["m1"]}
+            ]
+        }
+    });
+    assert_valid_profile(&block_before, "block_before");
+    assert_valid_profile(&moved_to_dns, "moved_to_dns");
+    let (status, undo_move) = handle.call(json!({
+        "op": "undo",
+        "before": block_before,
+        "after": moved_to_dns,
+        "changeId": "source:move:m1"
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_valid_profile(&undo_move["profile"], "undo source:move:m1");
+    assert_eq!(
+        undo_move["profile"]["ManagedSources"][0]["destination"],
+        json!("block")
+    );
+    assert!(
+        undo_move["profile"]["DnsLookups"]["Resolvers"][1]
+            .as_object()
+            .unwrap()
+            .get("Lists")
+            .is_none()
+    );
+
+    // 2. Provider keys colliding with built-in setting IDs stay distinct and undo independently.
+    let collide_before = json!({
+        "Name": "A",
+        "profileName": "rawA",
+        "raw:profileName": "escapedA",
+        "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1"}]},
+        "dnsLookups": 1
+    });
+    let collide_after = json!({
+        "Name": "B",
+        "profileName": "rawB",
+        "raw:profileName": "escapedB",
+        "DnsLookups": {"Version": 1, "Resolvers": [{"Type": "DoU", "IP": "1.1.1.1"}]},
+        "dnsLookups": 2
+    });
+    let (status, desc) = handle.call(json!({
+        "op": "describe",
+        "before": collide_before,
+        "after": collide_after
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    let ids: Vec<&str> = desc["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "setting:profileName",
+            "setting:raw:dnsLookups",
+            "setting:raw:profileName",
+            "setting:raw:raw:profileName",
+        ]
+    );
+    let (status, undone_dns_raw) = handle.call(json!({
+        "op": "undo",
+        "before": collide_before,
+        "after": collide_after,
+        "changeId": "setting:raw:dnsLookups"
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(undone_dns_raw["profile"]["dnsLookups"], json!(1));
+    assert_eq!(undone_dns_raw["profile"]["Name"], json!("B"));
+    assert_eq!(undone_dns_raw["profile"]["profileName"], json!("rawB"));
+    let (status, undone_name) = handle.call(json!({
+        "op": "undo",
+        "before": collide_before,
+        "after": collide_after,
+        "changeId": "setting:profileName"
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(undone_name["profile"]["Name"], json!("A"));
+    assert_eq!(undone_name["profile"]["profileName"], json!("rawB"));
+    let (status, undone_raw_name) = handle.call(json!({
+        "op": "undo",
+        "before": collide_before,
+        "after": collide_after,
+        "changeId": "setting:raw:profileName"
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(undone_raw_name["profile"]["Name"], json!("B"));
+    assert_eq!(undone_raw_name["profile"]["profileName"], json!("rawA"));
+
+    // 3. Restoring one of multiple removed sources positions it relative to surviving neighbors
+    // without introducing a phantom source:order change.
+    let three_before = json!({
+        "ManagedSources": [
+            {"id": "a", "url": "https://a.example/a.txt", "destination": "block", "matchMode": "subdomains"},
+            {"id": "b", "url": "https://b.example/b.txt", "destination": "direct", "matchMode": "subdomains"},
+            {"id": "c", "url": "https://c.example/c.txt", "destination": "proxy", "matchMode": "subdomains"}
+        ]
+    });
+    let one_after = json!({
+        "ManagedSources": [
+            {"id": "c", "url": "https://c.example/c.txt", "destination": "proxy", "matchMode": "subdomains"}
+        ]
+    });
+    let (status, restored_b) = handle.call(json!({
+        "op": "undo",
+        "before": three_before,
+        "after": one_after,
+        "changeId": "source:remove:b"
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    let restored_ids: Vec<&str> = restored_b["profile"]["ManagedSources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(restored_ids, vec!["b", "c"]);
+    let (status, remaining_desc) = handle.call(json!({
+        "op": "describe",
+        "before": three_before,
+        "after": restored_b["profile"]
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    let remaining_ids: Vec<&str> = remaining_desc["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining_ids, vec!["source:remove:a"]);
+
+    // 4. RouteOrder underscore normalization matches decoder (`DIRECT_BLOCK_PROXY` == `direct-block-proxy`).
+    let (status, order_same) = handle.call(json!({
+        "op": "describe",
+        "before": {"RouteOrder": "direct-block-proxy"},
+        "after": {"RouteOrder": "DIRECT_BLOCK_PROXY"}
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(order_same["changes"], json!([]));
+    let (status, order_diff) = handle.call(json!({
+        "op": "describe",
+        "before": {"RouteOrder": "block-proxy-direct"},
+        "after": {"RouteOrder": "DIRECT_BLOCK_PROXY"}
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(order_diff["changes"][0]["id"], json!("order"));
+    assert_eq!(
+        order_diff["changes"][0]["order"],
+        json!(["direct", "block", "proxy"])
+    );
+
+    // 5. Mixed integer vs float comparison preserves precision beyond 2^53.
+    let (status, precise_diff) = handle.call(json!({
+        "op": "describe",
+        "before": {"BigCounter": 9007199254740993_i64},
+        "after": {"BigCounter": 9007199254740992.0_f64}
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(precise_diff["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        precise_diff["changes"][0]["id"],
+        json!("setting:BigCounter")
+    );
+    let (status, exact_equal) = handle.call(json!({
+        "op": "describe",
+        "before": {"BigCounter": 9007199254740992_i64},
+        "after": {"BigCounter": 9007199254740992.0_f64}
+    }));
+    assert_eq!(status, ELARNI_STATUS_OK);
+    assert_eq!(exact_equal["changes"], json!([]));
 }

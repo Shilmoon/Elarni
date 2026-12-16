@@ -152,6 +152,8 @@ pub enum ChangeDetail {
     #[serde(rename_all = "camelCase")]
     Setting {
         setting_id: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        raw_key: bool,
     },
 }
 
@@ -387,7 +389,7 @@ pub fn resolve_route_order(profile: &Map<String, Value>) -> [&'static str; 3] {
     let Some(raw) = profile.get("RouteOrder").and_then(Value::as_str) else {
         return DEFAULT_ROUTE_ORDER;
     };
-    let lower = raw.to_ascii_lowercase();
+    let lower = raw.to_ascii_lowercase().replace('_', "-");
     let parts: Vec<&str> = lower.split('-').collect();
     if parts.len() != 3 {
         return DEFAULT_ROUTE_ORDER;
@@ -712,14 +714,15 @@ fn describe_with_plans(
     }
 
     // 5. Grouped settings (including unknown/provider keys).
-    let has_lookups =
-        has_non_null_key(before, "DnsLookups") || has_non_null_key(after, "DnsLookups");
+    // Match Dart/Kotlin/Swift: group all 8 DNS keys whenever "DnsLookups" is present on either
+    // profile, including an explicit `null`.
+    let has_lookups = before.contains_key("DnsLookups") || after.contains_key("DnsLookups");
     let all_keys: BTreeSet<&str> = before
         .keys()
         .chain(after.keys())
         .map(String::as_str)
         .collect();
-    let mut settings: Vec<(String, Vec<String>)> = Vec::new();
+    let mut settings: Vec<(SettingGroup, Vec<String>)> = Vec::new();
     for key in all_keys {
         if RULE_KEYS.contains(&key) {
             continue;
@@ -727,28 +730,43 @@ fn describe_with_plans(
         if setting_values_equal(key, before.get(key), after.get(key)) {
             continue;
         }
-        let sid = if has_lookups && DNS_KEYS.contains(&key) {
-            "dnsLookups"
+        let group = if has_lookups && DNS_KEYS.contains(&key) {
+            SettingGroup::BuiltIn("dnsLookups")
         } else {
-            setting_id(key)
+            setting_group(key)
         };
-        if let Some((_, keys)) = settings.iter_mut().find(|(id, _)| id == sid) {
+        if let Some((_, keys)) = settings.iter_mut().find(|(existing, _)| *existing == group) {
             keys.push(key.to_owned());
         } else {
-            settings.push((sid.to_owned(), vec![key.to_owned()]));
+            settings.push((group, vec![key.to_owned()]));
         }
     }
-    for (sid, keys) in settings {
-        let reset_keys = if has_lookups && sid == "dnsLookups" {
+    for (group, keys) in settings {
+        let reset_keys = if has_lookups && matches!(group, SettingGroup::BuiltIn("dnsLookups")) {
             DNS_KEYS.iter().map(|&k| k.to_owned()).collect()
         } else {
             keys
         };
+        let (id, setting_id, raw_key) = match group {
+            SettingGroup::BuiltIn(sid) => (format!("setting:{sid}"), sid.to_owned(), false),
+            SettingGroup::RawKey(raw) => {
+                let change_id =
+                    if BUILT_IN_SETTING_IDS.contains(&raw.as_str()) || raw.starts_with("raw:") {
+                        format!("setting:raw:{raw}")
+                    } else {
+                        format!("setting:{raw}")
+                    };
+                (change_id, raw, true)
+            }
+        };
         lines.push((
             RoutingChange {
-                id: format!("setting:{sid}"),
+                id,
                 sign: "~",
-                detail: ChangeDetail::Setting { setting_id: sid },
+                detail: ChangeDetail::Setting {
+                    setting_id,
+                    raw_key,
+                },
             },
             UndoAction::ResetKeys { keys: reset_keys },
         ));
@@ -757,20 +775,42 @@ fn describe_with_plans(
     lines
 }
 
-fn setting_id(key: &str) -> &str {
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SettingGroup {
+    BuiltIn(&'static str),
+    RawKey(String),
+}
+
+const BUILT_IN_SETTING_IDS: &[&str] = &[
+    "profileName",
+    "remoteDns",
+    "directDns",
+    "domainsUsingDirectDns",
+    "dnsLookups",
+    "keepDomainIdentity",
+    "staticDnsHosts",
+    "resolveDomainsForRouting",
+    "reduceRoutingDataSize",
+    "geoipUrl",
+    "geositeUrl",
+];
+
+fn setting_group(key: &str) -> SettingGroup {
     match key {
-        "Name" => "profileName",
-        "RemoteDNSType" | "RemoteDNSIP" | "RemoteDNSDomain" => "remoteDns",
-        "DomesticDNSType" | "DomesticDNSIP" | "DomesticDNSDomain" => "directDns",
-        "DomesticDNSDomains" => "domainsUsingDirectDns",
-        "DnsLookups" => "dnsLookups",
-        "FakeDNS" | "FakeDns" => "keepDomainIdentity",
-        "DnsHosts" => "staticDnsHosts",
-        "DomainStrategy" => "resolveDomainsForRouting",
-        "UseChunkFiles" => "reduceRoutingDataSize",
-        "Geoipurl" | "GeoipUrl" => "geoipUrl",
-        "Geositeurl" | "GeositeUrl" => "geositeUrl",
-        other => other,
+        "Name" => SettingGroup::BuiltIn("profileName"),
+        "RemoteDNSType" | "RemoteDNSIP" | "RemoteDNSDomain" => SettingGroup::BuiltIn("remoteDns"),
+        "DomesticDNSType" | "DomesticDNSIP" | "DomesticDNSDomain" => {
+            SettingGroup::BuiltIn("directDns")
+        }
+        "DomesticDNSDomains" => SettingGroup::BuiltIn("domainsUsingDirectDns"),
+        "DnsLookups" => SettingGroup::BuiltIn("dnsLookups"),
+        "FakeDNS" | "FakeDns" => SettingGroup::BuiltIn("keepDomainIdentity"),
+        "DnsHosts" => SettingGroup::BuiltIn("staticDnsHosts"),
+        "DomainStrategy" => SettingGroup::BuiltIn("resolveDomainsForRouting"),
+        "UseChunkFiles" => SettingGroup::BuiltIn("reduceRoutingDataSize"),
+        "Geoipurl" | "GeoipUrl" => SettingGroup::BuiltIn("geoipUrl"),
+        "Geositeurl" | "GeositeUrl" => SettingGroup::BuiltIn("geositeUrl"),
+        other => SettingGroup::RawKey(other.to_owned()),
     }
 }
 
@@ -842,14 +882,34 @@ fn numbers_equal(a: &Number, b: &Number) -> bool {
     if let (Some(x), Some(y)) = (a.as_u64(), b.as_u64()) {
         return x == y;
     }
+    // Compare integer and floating-point JSON numbers without rounding the integer to f64
+    // (e.g. 9007199254740993 vs 9007199254740992.0 remain distinct).
+    fn int_eq_f64(int_value: i128, float_value: f64) -> bool {
+        const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+        float_value.is_finite()
+            && float_value.fract() == 0.0
+            && float_value >= (i64::MIN as f64)
+            && float_value < TWO_POW_64
+            && (float_value as i128) == int_value
+    }
+    if let Some(x) = a
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| a.as_u64().map(i128::from))
+    {
+        return b.as_f64().is_some_and(|y| int_eq_f64(x, y));
+    }
+    if let Some(y) = b
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| b.as_u64().map(i128::from))
+    {
+        return a.as_f64().is_some_and(|x| int_eq_f64(y, x));
+    }
     if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
         return x == y;
     }
     false
-}
-
-fn has_non_null_key(profile: &Map<String, Value>, key: &str) -> bool {
-    profile.get(key).is_some_and(|value| !value.is_null())
 }
 
 fn source_id(source: &Map<String, Value>) -> String {
@@ -971,7 +1031,16 @@ fn put_back_source(profile: &mut Map<String, Value>, before: &Map<String, Value>
             current.retain(|item| source_id(item) != id);
         }
         (Some(old_idx), None) => {
-            let insert_at = old_idx.min(current.len());
+            // Place the restored source before the earliest surviving neighbor that followed it
+            // in `before`, so restoring one of several removed sources never introduces a reorder.
+            let insert_at = before_sources[old_idx + 1..]
+                .iter()
+                .filter_map(|after_item| {
+                    let after_id = source_id(after_item);
+                    current.iter().position(|cur| source_id(cur) == after_id)
+                })
+                .min()
+                .unwrap_or(current.len());
             current.insert(insert_at, before_sources[old_idx].clone());
         }
     }
@@ -985,7 +1054,40 @@ fn put_back_source(profile: &mut Map<String, Value>, before: &Map<String, Value>
         );
     }
 
-    restore_dns_list_owner(profile, before, id);
+    let before_is_dns = at.is_some_and(|old_idx| {
+        before_sources[old_idx]
+            .get("destination")
+            .and_then(Value::as_str)
+            == Some("dns")
+    });
+    if before_is_dns {
+        restore_dns_list_owner(profile, before, id);
+    } else {
+        remove_dns_list_owner(profile, id);
+    }
+}
+
+fn remove_dns_list_owner(profile: &mut Map<String, Value>, id: &str) {
+    let Some(rows) = profile
+        .get_mut("DnsLookups")
+        .and_then(Value::as_object_mut)
+        .and_then(|lookups| lookups.get_mut("Resolvers"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for row in rows.iter_mut() {
+        let Some(map) = row.as_object_mut() else {
+            continue;
+        };
+        let Some(lists) = map.get_mut("Lists").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        lists.retain(|entry| entry.as_str() != Some(id));
+        if lists.is_empty() {
+            map.remove("Lists");
+        }
+    }
 }
 
 fn restore_dns_list_owner(profile: &mut Map<String, Value>, before: &Map<String, Value>, id: &str) {

@@ -86,7 +86,9 @@ String _formatExpectedChange(
       (change['proxy']! as bool) ? l10n.useProxy : l10n.connectDirectly,
     ),
     'setting' => l10n.changeSetting(
-      _settingLabelForId(change['settingId']! as String),
+      change['rawKey'] == true
+          ? change['settingId']! as String
+          : _settingLabelForId(change['settingId']! as String),
     ),
     final other => throw StateError('Unexpected change kind: $other'),
   };

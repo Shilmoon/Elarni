@@ -89,7 +89,8 @@ final class RoutingChangesContractTests: XCTestCase {
       text = String(localized: "Everything else: \(proxy ? String(localized: "Use proxy") : String(localized: "Connect directly"))")
     case "setting":
       let sid = try XCTUnwrap(change["settingId"] as? String)
-      text = String(localized: "\(settingLabel(sid)) changed")
+      let label = (change["rawKey"] as? Bool == true) ? sid : settingLabel(sid)
+      text = String(localized: "\(label) changed")
     default:
       XCTFail("Unexpected change kind: \(kind)")
       text = ""
@@ -118,8 +119,12 @@ final class RoutingChangesContractTests: XCTestCase {
     //   instead of omitting the fallback change.
     let preCutoverDiffs: [String: [String]] = [
       "describe: non-flag unknown key bool vs string is a change": [],
-      "describe: legacy FakeDns value change maps to keepDomainIdentity": ["~ FakeDns changed"],
-      "describe: invalid GlobalProxy omits fallback change": ["~ Everything else: Use proxy"],
+      "describe: legacy FakeDns value change maps to keepDomainIdentity": [
+        "~ \(String(localized: "\("FakeDns") changed"))",
+      ],
+      "describe: invalid GlobalProxy omits fallback change": [
+        "~ \(String(localized: "Everything else: \(String(localized: "Use proxy"))"))",
+      ],
     ]
 
     for entry in cases {
