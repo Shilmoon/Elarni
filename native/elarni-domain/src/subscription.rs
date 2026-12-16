@@ -958,8 +958,24 @@ fn require_object_array<'a>(
     }
 }
 
+fn require_restore_node_array<'a>(
+    object: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<&'a [Value], SubscriptionError> {
+    let items = require_object_array(object, key)?;
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err(SubscriptionError::Invalid("payload"));
+        };
+        if !obj.get("format").is_some_and(Value::is_string) {
+            return Err(SubscriptionError::Invalid("payload"));
+        }
+    }
+    Ok(items)
+}
+
 /// Validates and dispatches the v1 `catalogBackup` FFI operation (`exportPlan` or `restorePlan`).
-/// Rejects positional arrays and non-object nested structures before serde deserialization.
+/// Rejects positional arrays, non-object nested structures, and non-string enum formats before serde deserialization.
 pub fn catalog_backup(payload: Value) -> Result<Value, SubscriptionError> {
     let root = payload
         .as_object()
@@ -985,11 +1001,11 @@ pub fn catalog_backup(payload: Value) -> Result<Value, SubscriptionError> {
                 let obj = sub
                     .as_object()
                     .ok_or(SubscriptionError::Invalid("payload"))?;
-                require_object_array(obj, "nodes")?;
-                require_object_array(obj, "hiddenNodes")?;
+                require_restore_node_array(obj, "nodes")?;
+                require_restore_node_array(obj, "hiddenNodes")?;
             }
             require_object_array(root, "routes")?;
-            require_object_array(root, "previousNodes")?;
+            require_restore_node_array(root, "previousNodes")?;
             let valid_opt = |key: &str, check: fn(&Value) -> bool| {
                 root.get(key)
                     .is_none_or(|value| value.is_null() || check(value))
@@ -1093,8 +1109,7 @@ fn invalid_backup_reply() -> Value {
     })
 }
 
-fn valid_host_ids(ids: &[String], expected: usize) -> bool {
-    let mut seen = HashSet::with_capacity(ids.len());
+fn valid_host_ids<'a>(ids: &'a [String], expected: usize, seen: &mut HashSet<&'a str>) -> bool {
     ids.len() == expected
         && ids
             .iter()
@@ -1110,13 +1125,21 @@ fn restore_plan(request: BackupRestoreRequest) -> Result<Value, SubscriptionErro
     if request.subscriptions.len() > MAX_NODES
         || request.routes.len() > MAX_NODES
         || total_nodes > MAX_NODES
-        || request.previous_nodes.len() > MAX_NODES
     {
         return Err(SubscriptionError::Invalid("too many items"));
     }
-    if !valid_host_ids(&request.host_ids.source_ids, request.subscriptions.len())
-        || !valid_host_ids(&request.host_ids.node_ids, total_nodes)
-        || !valid_host_ids(&request.host_ids.route_ids, request.routes.len())
+    let mut seen_host_ids =
+        HashSet::with_capacity(request.subscriptions.len() + total_nodes + request.routes.len());
+    if !valid_host_ids(
+        &request.host_ids.source_ids,
+        request.subscriptions.len(),
+        &mut seen_host_ids,
+    ) || !valid_host_ids(&request.host_ids.node_ids, total_nodes, &mut seen_host_ids)
+        || !valid_host_ids(
+            &request.host_ids.route_ids,
+            request.routes.len(),
+            &mut seen_host_ids,
+        )
     {
         return Ok(invalid_backup_reply());
     }

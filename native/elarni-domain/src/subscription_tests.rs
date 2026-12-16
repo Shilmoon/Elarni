@@ -595,9 +595,15 @@ fn catalog_backup_malformed_requests_are_refused() {
         json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [], "extra": 1}),
         json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": [], "extra": []}, "previousNodes": []}),
         json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": "xrayProfile", "extra": 1}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
-        // Invalid enum / field types.
+        // Invalid enum / field types (including serde unit-enum object shapes).
         json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": "xrayOutbound"}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": {"xrayProfile": null}}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [{"id": "n1", "format": {"telegram": null}}], "hiddenNodes": []}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [], "hiddenNodes": [{"id": "h1", "format": {"xrayProfile": null}}]}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
+        json!({"op": "restorePlan", "subscriptions": [{"id": "s1", "isLocal": true, "manualRouting": false, "nodes": [], "hiddenNodes": [{"id": "h1", "format": {"telegram": null}}]}], "routes": [], "assignments": {}, "hostIds": {"sourceIds": ["a"], "nodeIds": ["b"], "routeIds": []}, "previousNodes": []}),
         json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [{"id": "p1", "format": "bogus"}]}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [{"id": "p1", "format": {"xrayProfile": null}}]}),
+        json!({"op": "restorePlan", "subscriptions": [], "routes": [], "assignments": {}, "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []}, "previousNodes": [{"id": "p1", "format": {"telegram": null}}]}),
         json!({"op": "exportPlan", "subscriptions": [{"id": "s1", "name": "S1", "isLocal": true, "hideUrl": "yes", "hasHiddenLocalNode": false, "shownNodeIds": []}], "routes": [], "assignments": {}}),
         json!({"op": "exportPlan", "subscriptions": [], "routes": [], "assignments": {}, "selectedNodeId": 123}),
     ] {
@@ -608,4 +614,56 @@ fn catalog_backup_malformed_requests_are_refused() {
     // Sanity check valid baselines succeed.
     assert_eq!(call("catalogBackup", valid_export).0, ELARNI_STATUS_OK);
     assert_eq!(call("catalogBackup", valid_restore).0, ELARNI_STATUS_OK);
+}
+
+#[test]
+fn catalog_backup_restore_handles_16385_previous_nodes_without_targets() {
+    let previous_nodes: Vec<Value> = (0..16_385)
+        .map(|i| json!({"id": format!("prev-{i}"), "format": "telegram", "identity": null}))
+        .collect();
+    let (status, reply) = call(
+        "catalogBackup",
+        json!({
+            "op": "restorePlan",
+            "subscriptions": [],
+            "routes": [],
+            "assignments": {},
+            "selectedNodeId": null,
+            "hostIds": {"sourceIds": [], "nodeIds": [], "routeIds": []},
+            "previousNodes": previous_nodes,
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{reply}");
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+}
+
+#[test]
+fn catalog_backup_cross_writer_profile_compiles_with_select_group() {
+    let profile = json!({
+        "outbounds": [
+            {"tag": "one", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1081}]}},
+            {"tag": "two", "protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1082}]}},
+            {"tag": "PROXY", "protocol": "blackhole"}
+        ],
+        "elarniGroups": [
+            {"name": "PROXY", "type": "select", "options": ["one", "two"], "selected": "two"}
+        ],
+        "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "PROXY"}]}
+    });
+    let (status, compiled) = call(
+        "compileProfile",
+        json!({
+            "profile": profile,
+            "socksPort": 10808
+        }),
+    );
+    assert_eq!(status, ELARNI_STATUS_OK, "{compiled}");
+    let cfg: Value = serde_json::from_str(compiled["configUtf8"].as_str().unwrap()).unwrap();
+    let proxy = cfg["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["tag"] == "PROXY")
+        .unwrap();
+    assert_eq!(proxy["settings"]["servers"][0]["port"], json!(1082));
 }

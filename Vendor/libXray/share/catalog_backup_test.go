@@ -187,9 +187,9 @@ func TestCatalogBackupKeepsRenamesFavoritesAndHiddenServers(t *testing.T) {
 // null/empty optional fields) must all validate, seal, open, and round-trip identically.
 func TestCatalogBackupCrossWriterRoundTripAndInvalidPassword(t *testing.T) {
 	const password = "cross-writer-backup-password"
-	const xrayConfig = `{"outbounds":[{"protocol":"freedom","tag":"proxy"}],"elarniGroups":[{"name":"PROXY","options":["one","two"],"selected":"two"}]}`
+	const xrayConfig = `{"outbounds":[{"tag":"one","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1081}]}},{"tag":"two","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1082}]}},{"tag":"PROXY","protocol":"blackhole"}],"elarniGroups":[{"name":"PROXY","type":"select","options":["one","two"],"selected":"one"}],"routing":{"rules":[{"type":"field","network":"tcp,udp","outboundTag":"PROXY"}]}}`
 	const tgConfig = `{"url":"tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"}`
-	const routeProfile = `{"Name":"Shared Rules","GlobalProxy":true,"BlockSites":["example.invalid"]}`
+	const routeProfile = `{"Name":"Shared Rules","GlobalProxy":true,"BlockSites":["example.invalid"],"RemoteDNSType":"DoU","DomesticDNSType":"DoU","RemoteDNSIP":"1.1.1.1","DomesticDNSIP":"1.1.1.1"}`
 
 	writers := map[string]string{
 		// Desktop Dart emits hiddenNodes: [] on local groups and omits null optional fields.

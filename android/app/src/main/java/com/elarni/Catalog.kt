@@ -908,7 +908,10 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
             "hostIds" to obj("sourceIds" to JSONArray(rawSources.map { generateId() }),
                 "nodeIds" to JSONArray(rawSources.flatMap { it.objects("nodes") + it.objects("hiddenNodes") }.map { generateId() }),
                 "routeIds" to JSONArray(rawRoutes.map { generateId() })),
-            "previousNodes" to JSONArray(previous.filter { it.string("format") in listOf("xrayProfile", "telegram") }.map { n ->
+            "previousNodes" to JSONArray(previous.filter {
+                val id = it.string("id")
+                id in unresolved && it.string("format") in listOf("xrayProfile", "telegram")
+            }.map { n ->
                 val id = n.string("id"); obj("id" to id, "format" to n.string("format"), "identity" to prevIdentities[id])
             }),
         ).apply {

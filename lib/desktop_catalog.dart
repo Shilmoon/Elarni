@@ -406,7 +406,9 @@ final class DesktopCatalog {
       },
       'previousNodes': [
         for (final n in previous)
-          if (n['id'] is String && const {'xrayProfile', 'telegram'}.contains(n['format']))
+          if (n['id'] is String &&
+              unresolved.contains(n['id']) &&
+              const {'xrayProfile', 'telegram'}.contains(n['format']))
             {'id': n['id']! as String, 'format': n['format']! as String, 'identity': prevIdentities[n['id']! as String]},
       ],
       if (rawTargets != null) 'perAppTargets': rawTargets,

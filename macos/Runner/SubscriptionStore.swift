@@ -1743,7 +1743,7 @@ final class SubscriptionStore {
         "nodeIds": preparedSources.flatMap { $0.shown + $0.hidden }.map { _ in UUID().uuidString.lowercased() },
         "routeIds": routes.map { _ in UUID().uuidString.lowercased() },
       ],
-      "previousNodes": previous.subscriptions.flatMap(\.allNodes).map { node -> [String: Any] in
+      "previousNodes": previous.subscriptions.flatMap(\.allNodes).filter { unresolved.contains($0.id) }.map { node -> [String: Any] in
         ["id": node.id, "format": node.format == "telegram" ? "telegram" : "xrayProfile", "identity": previousIdentities[node.id] ?? NSNull()]
       },
     ]

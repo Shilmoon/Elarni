@@ -4265,16 +4265,28 @@ struct NativeControlChecks {
   /// Shared Rust `catalogBackup` golden fixtures over live FFI, strict `schemaVersion == 1` validation
   /// (including CFBoolean `true`), the hidden-direct-ID -> shown-identity fallback regression, and cross-writer restore.
   static func catalogBackupContractCheck(defaults: UserDefaults) async throws {
-    for bad: Any in [NSNull(), 0, 2, "1", true, 1.5] {
-      let m: [String: Any] = ["schemaVersion": bad, "ok": true]
-      do { _ = try RoutingDomainDecoder.decodeCatalogBackupExportPlan(m); throw Failure(message: "export accepted \(bad)") } catch is RoutingStoreError {}
-      do { _ = try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(m); throw Failure(message: "restore accepted \(bad)") } catch is RoutingStoreError {}
-    }
     let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
       .deletingLastPathComponent().appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_backup.json")
     guard let fixture = try JSONSerialization.jsonObject(with: try Data(contentsOf: fixtureURL)) as? [String: Any],
           fixture["schemaVersion"] as? Int == 1, let cases = fixture["cases"] as? [[String: Any]], cases.count >= 30 else {
       throw Failure(message: "invalid catalog_backup.json fixture")
+    }
+    guard let validExport = cases.first(where: { ($0["payload"] as? [String: Any])?["op"] as? String == "exportPlan" && ($0["response"] as? [String: Any])?["ok"] as? Bool == true })?["response"] as? [String: Any],
+          let validRestore = cases.first(where: { ($0["payload"] as? [String: Any])?["op"] as? String == "restorePlan" && ($0["response"] as? [String: Any])?["ok"] as? Bool == true })?["response"] as? [String: Any] else {
+      throw Failure(message: "missing valid golden export/restore cases in catalog_backup.json")
+    }
+    for bad: Any? in [nil, NSNull(), 0, 2, "1", true, 1.5] {
+      var badExport = validExport
+      var badRestore = validRestore
+      if let value = bad {
+        badExport["schemaVersion"] = value
+        badRestore["schemaVersion"] = value
+      } else {
+        badExport.removeValue(forKey: "schemaVersion")
+        badRestore.removeValue(forKey: "schemaVersion")
+      }
+      do { _ = try RoutingDomainDecoder.decodeCatalogBackupExportPlan(badExport); throw Failure(message: "export accepted \(String(describing: bad))") } catch is RoutingStoreError {}
+      do { _ = try RoutingDomainDecoder.decodeCatalogBackupRestorePlan(badRestore); throw Failure(message: "restore accepted \(String(describing: bad))") } catch is RoutingStoreError {}
     }
     for entry in cases {
       guard let name = entry["name"] as? String, let payload = entry["payload"] as? [String: Any],
@@ -4307,9 +4319,19 @@ struct NativeControlChecks {
     _ = try await messenger.call("updateTunnelSettings", arguments: ["xrayTunEnabled": true, "includeAllNetworks": false,
       "perAppMode": "bypass", "perAppProcesses": [app], "perAppTargets": [app: "node:\(selected.node)"]])
     let diffCfg: [String: Any] = ["outbounds": [["protocol": "socks", "tag": "proxy", "settings": ["servers": [["address": "127.0.0.1", "port": 1086]]]]]]
-    let routeProfile: [String: Any] = ["Name": "Cross Writer Rules", "GlobalProxy": true, "BlockSites": ["example.invalid"],
+    let groupCfg: [String: Any] = [
+      "outbounds": [
+        ["tag": "one", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1081]]]],
+        ["tag": "two", "protocol": "socks", "settings": ["servers": [["address": "127.0.0.1", "port": 1082]]]],
+        ["tag": "PROXY", "protocol": "blackhole"],
+      ],
+      "elarniGroups": [["name": "PROXY", "type": "select", "options": ["one", "two"], "selected": "one"]],
+      "routing": ["rules": [["type": "field", "network": "tcp,udp", "outboundTag": "PROXY"]]],
+    ]
+    let tgCfg: [String: Any] = ["url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"]
+    let routeProfile: [String: Any] = ["Name": "Shared Rules", "GlobalProxy": true, "BlockSites": ["example.invalid"],
       "RemoteDNSType": "DoU", "DomesticDNSType": "DoU", "RemoteDNSIP": "1.1.1.1", "DomesticDNSIP": "1.1.1.1"]
-    let doc: [String: Any] = [
+    let hiddenDoc: [String: Any] = [
       "version": 1, "selectedNodeId": "shown-match",
       "subscriptions": [
         ["id": "sub-1", "name": "Local One", "nodes": [["id": "other-shown", "name": "Other", "format": "xrayProfile", "config": diffCfg]],
@@ -4318,8 +4340,7 @@ struct NativeControlChecks {
          "nodes": [
            ["id": "shown-match", "name": "My Renamed Server", "providerName": "Provider Server",
             "format": "xrayProfile", "config": selectedConfig, "favorite": true, "ipPreference": "ipv6"],
-           ["id": "tg-1", "name": "TG", "format": "telegram",
-            "config": ["url": "tg://proxy?server=proxy.example&port=443&secret=000102030405060708090a0b0c0d0e0f"]],
+           ["id": "tg-1", "name": "TG", "format": "telegram", "config": tgCfg],
          ],
          "hiddenNodes": [["id": "hid-2", "name": "Hidden Two", "format": "xrayProfile", "config": diffCfg]]],
       ],
@@ -4328,7 +4349,7 @@ struct NativeControlChecks {
       "assignments": ["sub-2": "r-prov"],
     ]
     let password = "cross-writer-backup-password"
-    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": doc, "password": password])["text"] as! String
+    let sealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": hiddenDoc, "password": password])["text"] as! String
     let beforeSnapshot = store.snapshot() as NSDictionary
     do {
       _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": "wrong-backup-password", "headless": true, "content": sealed])
@@ -4346,13 +4367,89 @@ struct NativeControlChecks {
           sub2Nodes[0]["name"] as? String == "My Renamed Server", sub2Nodes[0]["favorite"] as? Bool == true,
           sub2Nodes[0]["ipPreference"] as? String == "ipv6", (subs[1]["hiddenNodes"] as? [Any])?.count == 1,
           store.routing.isManual(subscriptionID: sub2ID), store.selectedNodeID() == shownMatchID else {
-      throw Failure(message: "cross-writer backup restore lost expected fields: \(subs)")
+      throw Failure(message: "hidden fallback backup restore lost expected fields: \(subs)")
     }
     let targetsAfter = try await messenger.call("tunnelSettings")["perAppTargets"] as? [String: String]
     guard targetsAfter == [app: "node:\(shownMatchID)"] else {
       throw Failure(message: "hidden direct ID regression failed: expected node:\(shownMatchID), got \(String(describing: targetsAfter))")
     }
-    print("PASS catalogBackup contract fixtures, schemaVersion==1 guard, hidden-ID shown-identity fallback, and cross-writer restore")
+
+    // Cross-writer round-trip: seal and restore Desktop, Android, and Apple writer documents through the real Go core & Rust compiler.
+    let writerCases: [(name: String, doc: [String: Any], wantName: String, wantSelected: Bool, wantIP: String?, wantNodes: Int, wantRoutes: Int)] = [
+      ("desktop", [
+        "version": 1, "selectedNodeId": "desk-n1",
+        "subscriptions": [[
+          "id": "desk-local", "name": "My servers", "manualRouting": true,
+          "nodes": [
+            ["id": "desk-n1", "name": "Custom NL", "providerName": "NL-1", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv6", "favorite": true],
+            ["id": "desk-tg", "name": "TG", "format": "telegram", "config": tgCfg],
+          ],
+          "hiddenNodes": [["id": "desk-h1", "name": "Hidden NL", "format": "xrayProfile", "config": groupCfg]],
+        ]],
+        "routes": [["id": "desk-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "desk-local", "enabled": true, "edited": true]],
+        "assignments": ["desk-local": "desk-r1"],
+      ], "Custom NL", true, "ipv6", 2, 1),
+      ("android", [
+        "version": 1, "selectedNodeId": NSNull(),
+        "subscriptions": [[
+          "id": "and-remote", "name": "Provider", "url": "https://provider.invalid/sub", "shareLink": "https://provider.invalid/sub",
+          "fallbackHosts": ["fallback.invalid"], "fetchOptions": ["userAgent": "Elarni/1.0", "refreshHours": "12"], "manualRouting": true,
+          "nodes": [
+            ["id": "and-n1", "name": "Renamed", "providerName": "Orig", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": "ipv4", "favorite": true],
+          ],
+          "hiddenNodes": [["id": "and-h1", "name": "Hidden", "format": "xrayProfile", "config": groupCfg]],
+        ]],
+        "routes": [
+          ["id": "and-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "and-remote", "enabled": true, "edited": false],
+          ["id": "and-r2", "profile": routeProfile, "enabled": false, "edited": true],
+        ],
+        "assignments": ["and-remote": "and-r1"],
+      ], "Renamed", false, "ipv4", 1, 2),
+      ("apple", [
+        "version": 1, "selectedNodeId": "app-n1",
+        "subscriptions": [[
+          "id": "app-sub", "name": "Apple Sub", "url": "https://provider.invalid/feed", "fallbackHosts": [String](), "fetchOptions": [String: String](), "manualRouting": true,
+          "nodes": [
+            ["id": "app-n1", "name": "My Apple Node", "providerName": "NL-Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": ["PROXY": "two"], "ipPreference": NSNull(), "favorite": true],
+            ["id": "app-tg", "name": "TG", "format": "telegram", "config": tgCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()],
+          ],
+          "hiddenNodes": [["id": "app-h1", "name": "Hidden Apple", "format": "xrayProfile", "config": groupCfg, "groupOverrides": [String: String](), "ipPreference": NSNull()]],
+        ]],
+        "routes": [["id": "app-r1", "profile": routeProfile, "providerProfile": routeProfile, "providerSubscriptionId": "app-sub", "enabled": true, "edited": true]],
+        "assignments": ["app-sub": "app-r1"],
+      ], "My Apple Node", true, nil, 2, 1),
+    ]
+    for w in writerCases {
+      let writerSealed = try await TunnelMethodChannel.invokeCore(method: "sealCatalogBackup", payload: ["catalog": w.doc, "password": password])["text"] as! String
+      _ = try await messenger.call("restoreCatalogBackup", arguments: ["password": password, "headless": true, "content": writerSealed])
+      let wSubs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+      guard wSubs.count == 1, let subID = wSubs[0]["id"] as? String,
+            let wNodes = wSubs[0]["nodes"] as? [[String: Any]], wNodes.count == w.wantNodes,
+            let nodeID = wNodes[0]["id"] as? String,
+            wNodes[0]["name"] as? String == w.wantName,
+            wNodes[0]["favorite"] as? Bool == true,
+            (wNodes[0]["ipPreference"] as? String) == w.wantIP,
+            let groups = wNodes[0]["groups"] as? [[String: Any]],
+            groups.first?["selected"] as? String == "two",
+            (wSubs[0]["hiddenNodes"] as? [Any])?.count == 1,
+            store.routing.isManual(subscriptionID: subID),
+            (store.selectedNodeID() == (w.wantSelected ? nodeID : nil)),
+            let rSnap = store.routing.snapshot()["profiles"] as? [[String: Any]], rSnap.count == w.wantRoutes,
+            let rBackup = (try store.routing.backupCatalog()["routes"] as? [[String: Any]]), rBackup.count == w.wantRoutes,
+            rBackup[0]["providerProfile"] != nil, rBackup[0]["providerSubscriptionId"] as? String == subID,
+            let assigns = store.routing.snapshot()["assignments"] as? [String: String], assigns[subID] == rBackup[0]["id"] as? String else {
+        throw Failure(message: "macOS cross-writer \(w.name) restore mismatch: \(wSubs)")
+      }
+      if w.name == "desktop" {
+        let reExport = try store.backupCatalog()
+        let reNode = (((reExport.document["subscriptions"] as? [[String: Any]])?.first?["nodes"] as? [[String: Any]])?.first)
+        guard reNode?["name"] as? String == "Custom NL", reNode?["providerName"] as? String == "NL-1" else {
+          throw Failure(message: "macOS cross-writer desktop rename/providerName did not survive re-export")
+        }
+      }
+      _ = try controller.makePlan(secretRef: try store.outboundRef(nodeID: nodeID))
+    }
+    print("PASS catalogBackup contract fixtures, schemaVersion==1 guard, hidden-ID shown-identity fallback, and Desktop/Android/Apple cross-writer compile & restore")
   }
 
   // While connected, an update that drops the server an app is routed through still publishes, as
