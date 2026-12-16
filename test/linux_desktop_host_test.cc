@@ -498,6 +498,17 @@ int main(int argc, char** argv) {
     g_object_unref(messenger);
   }
 
+  // Native openURL guard enforces lowercase https://, http://, or tg://proxy? and rejects control chars.
+  assert(desktop_host_valid_open_url("https://mirror.example/feed.json"));
+  assert(desktop_host_valid_open_url("http://mirror.example/support"));
+  assert(desktop_host_valid_open_url("tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000"));
+  assert(!desktop_host_valid_open_url("HTTPS://mirror.example/feed.json"));
+  assert(!desktop_host_valid_open_url("tg://resolve?domain=elarni"));
+  assert(!desktop_host_valid_open_url("javascript:alert(1)"));
+  assert(!desktop_host_valid_open_url("file:///etc/passwd"));
+  assert(!desktop_host_valid_open_url("https://mirror.example/a\nb"));
+  assert(!desktop_host_valid_open_url("https://mirror.example/a\tb"));
+
   // The camera is a module the runner opens at the first camera call. Where it does not load, as
   // without GStreamer, the camera answers as on a system without a camera: here no module lies
   // beside the test binary. The bundle's module loads where GStreamer is installed.

@@ -1380,6 +1380,7 @@ void main() {
     );
     test('isHttpsURL rejects userinfo, whitespace, control characters, and quotes', () {
       expect(isHttpsURL('https://example.com/release.json'), isTrue);
+      expect(isHttpsURL('https://mirror.example:000443/feed.json'), isTrue);
       for (final bad in [
         'https://user:pass@example.com/release.json',
         'https://user@example.com/release.json',
@@ -1391,6 +1392,10 @@ void main() {
         "https://example.com/a'b",
         'https://example.com/a\x00b',
         'http://example.com/release.json',
+        r'https:/\mirror.example:65536/feed?next=https://host/',
+        r'https:/\mirror.example:+80/feed?next=https://host/',
+        r'https:/\mirror.example:0x50/feed?next=https://host/',
+        r'https://mirror.example\evil:443/feed.json',
       ]) {
         expect(isHttpsURL(bad), isFalse, reason: bad);
       }

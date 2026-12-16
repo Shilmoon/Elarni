@@ -1,5 +1,6 @@
 #include "desktop_host.h"
 #include "elarni_camera.h"
+#include "open_url_guard.h"
 
 #include <libayatana-appindicator/app-indicator.h>
 #include <gmodule.h>
@@ -971,7 +972,7 @@ void platform_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     g_autoptr(FlValue) info = system_info(); success(call, info);
   } else if (method == "openURL") {
     const char* url = text_field(args, "url", 16384);
-    if (!url || strpbrk(url, "\r\n\t") || !(g_str_has_prefix(url, "http://") || g_str_has_prefix(url, "https://") || g_str_has_prefix(url, "tg://proxy?"))) { fail(call, "invalid_url"); return; }
+    if (!url || !desktop_host_valid_open_url(url)) { fail(call, "invalid_url"); return; }
     if (!gtk_show_uri_on_window(host->window, url, GDK_CURRENT_TIME, nullptr)) fail(call, "open_failed");
     else { g_autoptr(FlValue) result = fl_value_new_map(); success(call, result); }
   } else if (method == "routeTable") {

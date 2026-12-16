@@ -126,17 +126,6 @@ void main() {
             expect(opened, isEmpty, reason: 'openUpdateLink did not open [$name]');
           }
 
-          if (tc.containsKey('browserOpenUpdateNative')) {
-            // Native Windows (flutter_window.cpp) and Linux (desktop_host.cc) openURL
-            // require lowercase https:// prefix even when Dart openUpdateLink forwards uppercase HTTPS://.
-            final nativeAccepts = wantOpenUpdate && url.startsWith('https://');
-            expect(
-              nativeAccepts,
-              tc['browserOpenUpdateNative'],
-              reason: 'browserOpenUpdateNative [$name]',
-            );
-          }
-
           if (tc.containsKey('browserOpenProvider')) {
             expect(
               DesktopCatalog.safeURL(url, display: true) != null,
@@ -219,6 +208,95 @@ void main() {
             );
             expect(openedTg, isEmpty, reason: 'openTelegramProxy did not open [$name]');
           }
+        }
+      },
+    );
+
+    test(
+      'native Windows and Linux C++ openURL guards match shared fixture browserOpenUpdateNative',
+      () async {
+        final compiler = Platform.isMacOS ? 'clang++' : 'g++';
+        final cases =
+            (fixture['urlCases']! as List).cast<Map<String, Object?>>();
+        final nativeCases = cases
+            .where((tc) => tc.containsKey('browserOpenUpdateNative'))
+            .toList();
+        expect(nativeCases, isNotEmpty);
+
+        final tmp = Directory.systemTemp.createTempSync('elarni-open-url-guard-');
+        addTearDown(() => tmp.deleteSync(recursive: true));
+        final harness = File('${tmp.path}/check_guards.cc');
+        final binary = '${tmp.path}/check_guards';
+        harness.writeAsStringSync('''
+#include <iostream>
+#include <string>
+#include "${Directory.current.path}/windows/runner/open_url_guard.h"
+#include "${Directory.current.path}/linux/runner/open_url_guard.h"
+
+int main() {
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    std::cout << (elarni::IsValidWindowsOpenURL(line) ? '1' : '0')
+              << (desktop_host_valid_open_url(line) ? '1' : '0') << '\\n';
+  }
+  return 0;
+}
+''');
+        final build = await Process.run(compiler, [
+          '-std=c++17',
+          '-Wall',
+          '-Wextra',
+          harness.path,
+          '-o',
+          binary,
+        ]);
+        expect(build.exitCode, 0, reason: 'compile failed: ${build.stderr}');
+
+        final probeUrls = <(String, String, bool, bool)>[
+          for (final tc in nativeCases)
+            (
+              tc['name']! as String,
+              _resolveCaseUrl(tc),
+              tc['browserOpenUpdateNative']! as bool,
+              tc['browserOpenUpdateNative']! as bool,
+            ),
+          (
+            'lowercase https accepted by both native guards',
+            'https://mirror.example/feed.json',
+            true,
+            true,
+          ),
+          (
+            'telegram proxy accepted by both native guards',
+            'tg://proxy?server=198.51.100.1&port=443&secret=dd00000000000000000000000000000000',
+            true,
+            true,
+          ),
+          (
+            'non-proxy telegram rejected by both native guards',
+            'tg://resolve?domain=elarni',
+            false,
+            false,
+          ),
+        ];
+
+        final proc = await Process.start(binary, const []);
+        for (final (_, url, _, _) in probeUrls) {
+          proc.stdin.writeln(url);
+        }
+        await proc.stdin.close();
+        final out = (await proc.stdout.transform(utf8.decoder).join())
+            .trim()
+            .split('\n');
+        expect(await proc.exitCode, 0);
+        expect(out.length, probeUrls.length);
+        for (var i = 0; i < probeUrls.length; i++) {
+          final (name, _, wantWin, wantLinux) = probeUrls[i];
+          expect(
+            out[i],
+            '${wantWin ? '1' : '0'}${wantLinux ? '1' : '0'}',
+            reason: 'Windows/Linux native openURL guard mismatch [$name]',
+          );
         }
       },
     );

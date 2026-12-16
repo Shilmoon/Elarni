@@ -14,6 +14,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include "open_url_guard.h"
 #include "utils.h"
 #include "resource.h"
 
@@ -510,8 +511,7 @@ bool FlutterWindow::OnCreate() {
     if (call.method_name() == "openURL") {
       const auto entry = args->find(EncodableValue("url"));
       const auto* url = entry == args->end() ? nullptr : std::get_if<std::string>(&entry->second);
-      if (!url || url->size() > 16384 || (url->rfind("https://", 0) != 0 && url->rfind("http://", 0) != 0 && url->rfind("tg://proxy?", 0) != 0) ||
-          url->find_first_of("\r\n\t\0", 0, 4) != std::string::npos) {
+      if (!url || !elarni::IsValidWindowsOpenURL(*url)) {
         result->Error("invalid_url", "Invalid provider link."); return;
       }
       const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, url->c_str(), -1, nullptr, 0);

@@ -61,14 +61,14 @@ final class TunnelMethodChannel {
           !text.unicodeScalars.contains(where: {
             $0.value <= 0x20 || $0.value == 0x7f || $0 == "\"" || $0 == "'"
           }),
-          let schemeEnd = text.range(of: "://"),
-          text[..<schemeEnd.lowerBound].lowercased() == "https" else {
+          text.count > 8,
+          text.prefix(8).lowercased() == "https://" else {
       return nil
     }
-    let afterScheme = text[schemeEnd.upperBound...]
+    let afterScheme = text.dropFirst(8)
     let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
     let authority = afterScheme[..<authorityEnd]
-    guard !authority.isEmpty, !authority.contains("@") else { return nil }
+    guard !authority.isEmpty, !authority.contains("@"), !authority.contains("\\") else { return nil }
     let portText: Substring?
     if authority.hasPrefix("[") {
       guard let close = authority.firstIndex(of: "]") else { return nil }
@@ -87,11 +87,14 @@ final class TunnelMethodChannel {
       portText = nil
     }
     if let portText {
-      guard !portText.isEmpty,
-            portText.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
-            let port = Int(portText), (1...65535).contains(port) else {
-        return nil
+      guard !portText.isEmpty else { return nil }
+      var port = 0
+      for byte in portText.utf8 {
+        guard byte >= 0x30 && byte <= 0x39 else { return nil }
+        port = port * 10 + Int(byte - 0x30)
+        if port > 65535 { return nil }
       }
+      guard port >= 1 else { return nil }
     }
     guard let url = URL(string: text), url.scheme?.lowercased() == "https",
           url.host?.isEmpty == false, url.user == nil, url.password == nil,

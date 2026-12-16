@@ -64,14 +64,19 @@ bool isHttpsURL(String value) {
       uri.userInfo.isNotEmpty) {
     return false;
   }
-  // Reject bare empty userinfo (e.g. "https://@host/") that Uri.tryParse drops.
-  final schemeEnd = value.indexOf('://');
-  if (schemeEnd < 0) return false;
-  final authorityEnd = value.indexOf(RegExp(r'[/?#]'), schemeEnd + 3);
+  // Require literal "://" right after the https scheme (rejecting backslash
+  // authority forms like "https:/\\host:65536/?next=https://x/") and reject
+  // bare empty userinfo (e.g. "https://@host/") that Uri.tryParse drops.
+  if (value.length <= 8 || value.substring(0, 8).toLowerCase() != 'https://') {
+    return false;
+  }
+  final authorityEnd = value.indexOf(RegExp(r'[/?#]'), 8);
   final authority = authorityEnd < 0
-      ? value.substring(schemeEnd + 3)
-      : value.substring(schemeEnd + 3, authorityEnd);
-  if (authority.contains('@')) return false;
+      ? value.substring(8)
+      : value.substring(8, authorityEnd);
+  if (authority.isEmpty || authority.contains('@') || authority.contains('\\')) {
+    return false;
+  }
   // Parse explicit port strictly as ASCII decimal digits without calling uri.port
   // (which throws FormatException on huge integers and accepts 0x/+ prefixes).
   final String? rawPort;
@@ -97,14 +102,15 @@ bool isHttpsURL(String value) {
     }
   }
   if (rawPort != null) {
-    if (rawPort.isEmpty || rawPort.length > 5) return false;
+    if (rawPort.isEmpty) return false;
     var port = 0;
     for (var i = 0; i < rawPort.length; i++) {
       final digit = rawPort.codeUnitAt(i) - 0x30;
       if (digit < 0 || digit > 9) return false;
       port = port * 10 + digit;
+      if (port > 65535) return false;
     }
-    if (port < 1 || port > 65535) return false;
+    if (port < 1) return false;
   }
   return true;
 }
