@@ -814,6 +814,7 @@ extension _ProxyCommands on DesktopProxy {
           explicit = explicit || challenge.explicitImport;
         }
         final beforeRefresh = copyCatalog(candidate.data);
+        final startGeneration = _generation;
         selectedBeforeRefresh = candidate.selected;
         try {
           final fetched = await candidate.fetchFeed(
@@ -821,12 +822,22 @@ extension _ProxyCommands on DesktopProxy {
             approval: approval,
             format: format,
           );
+          if (_disposed || _generation != startGeneration) {
+            final guard = candidate.planRefreshOutcome(
+              'cancelled',
+              expectedRevision: startGeneration,
+              currentRevision: _generation,
+            );
+            if (guard['apply'] != true) throw desktopError('cancelled');
+          }
           warning = fetched['warning'] as CatalogMap?;
           if (warning == null) {
             var ended = candidate.applyFeed(
               id,
               fetched,
               explicitImport: explicit,
+              expectedRevision: startGeneration,
+              currentRevision: _generation,
             );
             // Servers the compiler refuses fail this refresh, which records
             // it, rather than the publication, which would record nothing.
@@ -884,6 +895,8 @@ extension _ProxyCommands on DesktopProxy {
                     if (refused.contains(node['id'])) node['feedIndex']! as int,
                 },
                 explicitImport: explicit,
+                expectedRevision: startGeneration,
+                currentRevision: _generation,
               );
               await _semantics(candidate);
             }
@@ -909,6 +922,16 @@ extension _ProxyCommands on DesktopProxy {
           candidate.data
             ..clear()
             ..addAll(beforeRefresh);
+          if (error.code == 'cancelled' ||
+              _disposed ||
+              _generation != startGeneration) {
+            final guard = candidate.planRefreshOutcome(
+              'cancelled',
+              expectedRevision: startGeneration,
+              currentRevision: _generation,
+            );
+            if (guard['apply'] != true) throw desktopError('cancelled');
+          }
           candidate.refreshFailed(id, error.code, manual: !automatic);
           refreshError = error;
         }
@@ -1062,8 +1085,9 @@ extension _ProxyCommands on DesktopProxy {
           candidate.deleteNode(args['nodeId']! as String);
         case 'deleteNodes':
           // One save for a whole selection; any refusal keeps every server.
-          for (final id in args['nodeIds']! as List)
-            candidate.deleteNode(id as String);
+          candidate.deleteNodes([
+            for (final id in args['nodeIds']! as List) id as String,
+          ]);
         case 'showNode':
           candidate.showNode(args['nodeId']! as String);
         case 'updateNodeConfig':
@@ -1150,17 +1174,14 @@ extension _ProxyCommands on DesktopProxy {
           });
         case 'deleteSubscription':
           final source = candidate.source(args['id']! as String);
-          final id = source['id'];
-          candidate.routePerAppTargetsInstead([
-            for (final node in catalogList(source['nodes']))
-              node['id']! as String,
-            for (final node in catalogList(source['hiddenNodes']))
-              node['id']! as String,
-          ]);
+          final id = source['id']! as String;
+          candidate.reconcileSelection(
+            removedSourceId: id,
+            rewritePerAppTargets: true,
+          );
           candidate.data['subscriptions'] = candidate.sources
               .where((item) => item['id'] != id)
               .toList();
-          candidate.data['assignments'] = candidate.assignments..remove(id);
           candidate.data['profiles'] = candidate.routes
               .where((item) => item['providerSubscriptionId'] != id)
               .toList();
@@ -1169,7 +1190,6 @@ extension _ProxyCommands on DesktopProxy {
               .toSet();
           candidate.data['assignments'] = candidate.assignments
             ..removeWhere((_, value) => !validRoutes.contains(value));
-          candidate.reconcileSelection();
           // Recovery starts from the selected server, so it turns off with it.
           if (candidate.selected == null &&
               _automationConfig['enabled'] == true)

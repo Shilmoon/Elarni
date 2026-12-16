@@ -352,6 +352,25 @@ class Repository(private val app: ElarniApplication) {
         /** Strips line breaks from single-line name inputs (such as pasted multiline text). */
         internal fun singleLineName(text: String): String = text.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
 
+        /** Delegates cancelled/stale-revision refresh guards to Rust `catalogMutation` (`refreshPlan`) so a cancelled
+         *  or stale refresh never replaces a newer catalog or discards the last usable server. */
+        internal fun checkRefreshGuard(
+            expectedGeneration: Long,
+            currentGeneration: Long,
+            expectedRevision: Long,
+            currentRevision: Long,
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
+        ) {
+            if (expectedGeneration != currentGeneration) {
+                val plan = CatalogMutation.refreshOutcome("cancelled", expectedRevision, currentRevision, domain = domain)
+                if (!plan.apply) throw AppFailure("cancelled")
+            }
+            if (expectedRevision != currentRevision) {
+                val plan = CatalogMutation.refreshOutcome("staleRevision", expectedRevision, currentRevision, domain = domain)
+                if (!plan.apply) throw AppFailure("cancelled")
+            }
+        }
+
         /** Validation problem code for a server or subscription name, or null when valid (matching [name]). */
         internal fun nameProblem(text: String): String? {
             val trimmed = text.trim()
@@ -1267,31 +1286,25 @@ class Repository(private val app: ElarniApplication) {
             // after a device reply the provider may take it.
             "resetDeviceID" -> candidate.source(id).also { if (!it.has("url")) throw AppFailure("invalid_input") }.put("deviceSalt", newId())
                 .put("nextRefreshAt", now())
-            "deleteNode", "deleteNodes" -> {
-                val ids = if (command == "deleteNode") listOf(id) else {
-                    val requested = args.optJSONArray("ids") ?: throw AppFailure("invalid_input")
-                    if ((0 until requested.length()).any { requested.get(it) !is String }) throw AppFailure("invalid_input")
-                    // As on the desktop: all or none, and the selected server stays.
-                    args.strings("ids").also { if (it.isEmpty() || it.size != it.distinct().size || candidate.selected in it) throw AppFailure("invalid_input") }
-                }
-                ids.forEach { nodeID ->
-                    val source = candidate.sourceFor(nodeID)
-                    // A provider's server is hidden instead, so that its refresh keeps it out.
-                    if (source.has("url")) source.put("hiddenNodes", JSONArray(source.objects("hiddenNodes") + candidate.node(nodeID)))
-                    source.put("nodes", JSONArray(source.objects("nodes").filter { it.string("id") != nodeID }))
-                }
-                // Hidden or deleted, the server carries no app: an app routed through it follows the routing rules, in this same change.
-                candidate.routeInstead(ids); targetsMoved = true
+            "deleteNode" -> {
+                candidate.deleteNodes(listOf(id))
+                targetsMoved = true
             }
-            "showNode" -> {
-                val source = candidate.sources.firstOrNull { it.objects("hiddenNodes").any { node -> node.string("id") == id } } ?: throw AppFailure("not_found")
-                val (shown, hidden) = source.objects("hiddenNodes").partition { it.string("id") == id }
-                source.put("hiddenNodes", JSONArray(hidden)).put("nodes", JSONArray(source.objects("nodes") + shown))
+            "deleteNodes" -> {
+                val requested = args.optJSONArray("ids") ?: throw AppFailure("invalid_input")
+                if ((0 until requested.length()).any { requested.get(it) !is String }) throw AppFailure("invalid_input")
+                // As on the desktop: all or none, and the selected server stays.
+                val ids = args.strings("ids")
+                if (ids.size != ids.distinct().size) throw AppFailure("invalid_input")
+                candidate.deleteNodes(ids)
+                targetsMoved = true
             }
+            "showNode" -> candidate.showNode(id)
             "deleteSource" -> {
-                candidate.routeInstead(candidate.source(id).objects("nodes").map { it.string("id") }); targetsMoved = true
+                candidate.source(id)
+                candidate.reconcileSelection(removedSourceId = id, applyPerAppTargets = true)
+                targetsMoved = true
                 candidate.data.put("subscriptions", JSONArray(candidate.sources.filter { it.string("id") != id }))
-                candidate.assignments.remove(id)
                 val removed = candidate.routes.filter { it.string("providerSubscriptionId") == id }.map { it.string("id") }.toSet()
                 candidate.data.put("profiles", JSONArray(candidate.routes.filter { it.string("id") !in removed }))
                 candidate.assignments.keys().asSequence().toList().filter { candidate.assignments.string(it) in removed }.forEach(candidate.assignments::remove)
@@ -1388,8 +1401,12 @@ class Repository(private val app: ElarniApplication) {
      *  user's approval ([awaitApproval], [challenge]); [explicitImport] goes with that review. A failure, applying included,
      *  is recorded ([recordingFailure]); [added] is the subscription an import is adding, as it added it. */
     private fun publishRefresh(id: String, candidate: Catalog, generation: Long, manual: Boolean, explicitImport: Boolean = false, added: JSONObject? = null, refresh: () -> JSONObject?): JSONObject {
+        val baseRevision = revision
         val warning = recordingFailure(id, generation, manual, added) {
-            refresh() ?: run { check(generation); return replacing { apply(candidate, generation, refresh = true) } }
+            refresh() ?: run {
+                checkRefreshGuard(generation, epoch.get(), baseRevision, revision, domain = candidate.domain)
+                return replacing { apply(candidate, generation, refresh = true) }
+            }
         }
         awaitApproval(id, warning, generation)
         check(generation)

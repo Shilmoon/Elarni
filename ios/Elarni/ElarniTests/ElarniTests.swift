@@ -6695,6 +6695,95 @@ final class ElarniTests: XCTestCase {
       if let s = model.subscriptions.first(where: { $0.id == id }) { try await model.delete(s) }
     } catch { if let s = model.subscriptions.first(where: { $0.id == id }) { try? await model.delete(s) }; throw error }
   }
+
+  func testCatalogMutationContractAndCancellationSafety() async throws {
+    var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    var fixtureURL: URL?
+    while dir.path != "/" {
+      let candidate = dir.appendingPathComponent("native/elarni-domain/tests/fixtures/catalog_mutations.json")
+      if FileManager.default.fileExists(atPath: candidate.path) { fixtureURL = candidate; break }
+      dir.deleteLastPathComponent()
+    }
+    let url = try XCTUnwrap(fixtureURL, "catalog_mutations.json fixture not found from \(#filePath)")
+    let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+    try SubscriptionStore.validateCatalogMutationSchemaVersion(fixture)
+    let cases = try XCTUnwrap(fixture["cases"] as? [[String: Any]])
+    XCTAssertGreaterThanOrEqual(cases.count, 40)
+
+    var ops = Set<String>()
+    for entry in cases {
+      let name = try XCTUnwrap(entry["name"] as? String)
+      let payload = try XCTUnwrap(entry["payload"] as? [String: Any])
+      let expected = try XCTUnwrap(entry["response"] as? [String: Any])
+      let op = try XCTUnwrap(payload["op"] as? String)
+      ops.insert(op)
+      let actual = try SubscriptionStore.catalogMutation(payload)
+      let actualData = try JSONSerialization.data(withJSONObject: actual, options: [.sortedKeys])
+      let expectedData = try JSONSerialization.data(withJSONObject: expected, options: [.sortedKeys])
+      XCTAssertEqual(actualData, expectedData, "catalogMutation mismatch for \(name)")
+    }
+    XCTAssertEqual(ops, Set(["refreshPlan", "deleteNodes", "showNode", "reconcileCatalog"]))
+
+    let invalidVersions: [Any?] = [nil, NSNull(), 0, 2, "1", true, false, 1.0, 1.5]
+    for bad in invalidVersions {
+      var reply: [String: Any] = ["action": "discardCancelled", "apply": false]
+      if let bad { reply["schemaVersion"] = bad }
+      XCTAssertThrowsError(try SubscriptionStore.validateCatalogMutationSchemaVersion(reply)) { error in
+        XCTAssertEqual(error as? SubscriptionError, .invalidFeed)
+      }
+    }
+
+    // Cancelled refresh protection on SubscriptionStore: never replaces newer catalog or discards last usable server.
+    let catalogFixture = try CatalogFixture()
+    defer { catalogFixture.remove() }
+    let store = try catalogFixture.store()
+    let subID = try await store.registerProfiles("socks://127.0.0.1:1080#Last%20Usable")
+    _ = try await store.refresh(id: subID, explicitImport: true)
+    let usableID = try XCTUnwrap(store.selectedNodeID())
+    XCTAssertThrowsError(try store.deleteNode(id: usableID)) { error in
+      XCTAssertEqual(error as? SubscriptionError, .invalidState)
+    }
+    XCTAssertThrowsError(try store.deleteNode(id: "missing-node")) { error in
+      XCTAssertEqual(error as? SubscriptionError, .notFound)
+    }
+    // A durable catalog mutation while a candidate awaits publication must discard the stale candidate
+    // via Rust `refreshPlan(outcome: "staleRevision")` even without `cancelRefreshes()`.
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      _ = try store.renameNode(id: usableID, name: "Newer Name")
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    do {
+      _ = try await store.refresh(id: subID)
+      XCTFail("stale refresh must throw CancellationError without cancelRefreshes()")
+    } catch is CancellationError {}
+    var subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    var nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    XCTAssertEqual(store.selectedNodeID(), usableID)
+    XCTAssertEqual(subs.first?["status"] as? String, "ready")
+    XCTAssertEqual(nodes.count, 1)
+    XCTAssertEqual(nodes.first?["id"] as? String, usableID)
+    XCTAssertEqual(nodes.first?["name"] as? String, "Newer Name")
+
+    store.publishRefresh = { [weak store] candidate in
+      guard let store else { throw SubscriptionError.invalidState }
+      store.cancelRefreshes()
+      _ = try store.beginPublication(candidate)
+      try store.finishPublication(candidate)
+    }
+    do {
+      _ = try await store.refresh(id: subID)
+      XCTFail("cancelled refresh must throw CancellationError")
+    } catch is CancellationError {}
+    subs = store.snapshot()["subscriptions"] as? [[String: Any]] ?? []
+    nodes = subs.first?["nodes"] as? [[String: Any]] ?? []
+    XCTAssertEqual(store.selectedNodeID(), usableID)
+    XCTAssertEqual(subs.first?["status"] as? String, "ready")
+    XCTAssertEqual(nodes.count, 1)
+    XCTAssertEqual(nodes.first?["id"] as? String, usableID)
+    XCTAssertEqual(nodes.first?["name"] as? String, "Newer Name")
+  }
 }
 
 // A geosite.dat holding one category of domain rules.

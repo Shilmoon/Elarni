@@ -1668,7 +1668,9 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
     if (node == null) { EmptyDetail(); return }
     val telegram = node.string("format") == "telegram"
     // A provider's server is hidden, so that its refresh keeps it out.
-    val remote = catalog.sourceFor(id).has("url")
+    val source = catalog.sourceFor(id)
+    val remote = source.has("url")
+    val canDelete = catalog.selected != id && source.objects("nodes").size > 1
     SettingsColumn {
         SettingsGroup {
             SettingsText(tr(R.string.name), node.string("name"), enabled = !state.busy, label = tr(R.string.name), dialogTitle = tr(R.string.rename_server), confirm = tr(R.string.save),
@@ -1699,7 +1701,7 @@ internal fun shareServersNotice(source: JSONObject, linkableIds: Set<String>): I
             if (refusal == null || refusal == "sharing_refresh_required") SettingsTile(tr(R.string.configuration), enabled = !state.busy) {
                 if (refusal == null) navigate("nodeConfig", id) else activity.repository.report(AppFailure(refusal))
             }
-            ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
+            if (canDelete) ActionTile(if (remote) tr(R.string.hide_server_2) else tr(R.string.delete_server_2), if (remote) "hide" else "trash", enabled = !state.busy, destructive = true) {
                 if (remote) confirm(tr(R.string.hide_server), routedApps(tr(R.string.stays_hidden_after_refreshes_show_it, node.string("name")), catalog, listOf(id)), tr(R.string.hide_2), false) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
                 else confirm(tr(R.string.delete_server), routedApps(tr(R.string.delete_2, node.string("name")), catalog, listOf(id)), tr(R.string.delete), true) { activity.run("deleteNode", obj("id" to id)) { navigate("", "") } }
             }
