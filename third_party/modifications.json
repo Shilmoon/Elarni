@@ -229,6 +229,7 @@
         "Vendor/Xray-core/proxy/dns/rule_sets_test.go",
         "Vendor/Xray-core/proxy/dns/system_dns_test.go",
         "Vendor/Xray-core/proxy/freedom/freedom.go",
+        "Vendor/Xray-core/proxy/freedom/freedom_regression_test.go",
         "Vendor/Xray-core/proxy/freedom/freedom_test.go",
         "Vendor/Xray-core/proxy/freedom/udp_read_test.go",
         "Vendor/Xray-core/proxy/http/client.go",

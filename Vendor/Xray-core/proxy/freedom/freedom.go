@@ -414,6 +414,8 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 					destination.Address = net.IPAddress(ips[dice.Roll(len(ips))])
 					errors.LogInfo(ctx, "IPv6 dial failed, retrying ", ob.RouteTarget.Address, " at ", destination.Address)
 					return retry.Again(err) // even a timed-out or refused IPv6 dial
+				} else if dns.IsTerminalContextError(lookupErr) {
+					return lookupErr
 				}
 			}
 			return err
