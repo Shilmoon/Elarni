@@ -780,7 +780,7 @@ pub(crate) fn fold_key(key: &str) -> String {
     out
 }
 
-fn has_duplicate_folded_keys(value: &Value) -> bool {
+pub(crate) fn has_duplicate_folded_keys(value: &Value) -> bool {
     let mut stack = vec![value];
     while let Some(node) = stack.pop() {
         match node {
@@ -1090,25 +1090,24 @@ fn validate_scope_routing(
             return Err(PolicyManifestError::UndeclaredPolicyBalancer);
         }
     }
-    let mut rule_targets: BTreeMap<&str, Vec<&CompiledRule>> = BTreeMap::new();
+    // Reject duplicate non-empty ruleTags within a single routing scope (matching Xray's
+    // `app/router/router.go:241`, which rejects duplicate ruleTags and would cause
+    // `installRuleSets` to omit a required rule set and fail startup).
+    let mut rule_targets: BTreeMap<&str, &CompiledRule> = BTreeMap::new();
     for rule in &rt.rules {
-        if !rule.rule_tag.is_empty() {
-            rule_targets
-                .entry(rule.rule_tag.as_str())
-                .or_default()
-                .push(rule);
+        if !rule.rule_tag.is_empty() && rule_targets.insert(rule.rule_tag.as_str(), rule).is_some()
+        {
+            return Err(PolicyManifestError::RuleTargetMismatch);
         }
     }
     for pr in &manifest.rules {
         let want_balancer = &manifest.groups[pr.group as usize].balancer;
         for tag in &pr.tags {
-            let Some(matched) = rule_targets.get(tag.as_str()) else {
+            let Some(cr) = rule_targets.get(tag.as_str()) else {
                 return Err(PolicyManifestError::RuleTargetMismatch);
             };
-            for cr in matched {
-                if !cr.outbound_tag.is_empty() || cr.balancer_tag != *want_balancer {
-                    return Err(PolicyManifestError::RuleTargetMismatch);
-                }
+            if !cr.outbound_tag.is_empty() || cr.balancer_tag != *want_balancer {
+                return Err(PolicyManifestError::RuleTargetMismatch);
             }
         }
     }

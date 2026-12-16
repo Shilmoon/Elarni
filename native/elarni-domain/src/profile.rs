@@ -306,8 +306,9 @@ pub(crate) struct Tunnel {
     /// Compile-scoped outbound ownership registry tracking permanently reserved primary/Recovery
     /// tags, placed outbounds, full effective configurations, endpoints, and logical owners.
     pub(crate) registry: crate::outbound_registry::OutboundRegistry,
-    /// Committed combined input bytes accounted against the active device-class input budget.
-    pub(crate) input_bytes: usize,
+    /// Committed combined input bytes and charged policy server/group slots accounted against
+    /// the active device-class input budget.
+    pub(crate) charged_inputs: crate::compiler::ChargedPolicyInputs,
     /// Un-digested policy manifest draft carried from v2 compilation until final JSON bytes exist.
     pub(crate) policy_draft: Option<crate::policy_manifest::PolicyManifestDraft>,
 }
@@ -1000,6 +1001,7 @@ fn compile_profile_internal(
             &candidates,
             budget,
             policy_limits,
+            own.policy_routing.as_ref(),
             policy_draft.as_ref(),
             retained,
             restart_reasons,
@@ -1150,12 +1152,12 @@ fn compile_tunnel_internal(
     preferred_ip: Option<PreferredIp>,
     retained: &[crate::outbound_registry::RetainedOutbound],
 ) -> Result<(Tunnel, Vec<crate::outbound_registry::RestartReason>), CompileError> {
-    let mut used_input_bytes = 0usize;
+    let mut charged_inputs = crate::compiler::ChargedPolicyInputs::default();
     let policy_limits = if let Some(v2) = routes_v2 {
         crate::policy::validate_policy_routing(v2, runtime.policy_routing.as_ref())
             .map_err(crate::compiler::policy_error_to_compile)?;
         if let Some(pr) = &runtime.policy_routing {
-            used_input_bytes =
+            charged_inputs =
                 crate::compiler::check_policy_input_budget(&profile, v2, runtime, pr.budget_class)?;
             Some(crate::policy_budget::PolicyBudgetLimits::for_device_class(
                 pr.budget_class,
@@ -1355,7 +1357,7 @@ fn compile_tunnel_internal(
         server_index: usize,
         hosts: Vec<(String, Vec<String>)>,
     }
-    let required_input_bytes = used_input_bytes;
+    let required_inputs = charged_inputs.clone();
     let max_input_bytes = policy_limits
         .and_then(|limits| limits.input_bytes)
         .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
@@ -1432,13 +1434,14 @@ fn compile_tunnel_internal(
             }
             let server_input_bytes = match policy_limits {
                 Some(limits) => match crate::compiler::stage_optional_policy_input_bytes(
-                    required_input_bytes,
+                    &required_inputs,
                     &server.0,
+                    None,
                     None,
                     None,
                     &limits,
                 ) {
-                    Ok(staged) => staged.saturating_sub(required_input_bytes),
+                    Ok(staged) => staged.bytes.saturating_sub(required_inputs.bytes),
                     Err(_) => continue,
                 },
                 None => 0,
@@ -1493,13 +1496,14 @@ fn compile_tunnel_internal(
                 continue;
             }
             if let Some(limit) = max_input_bytes {
-                let Some(next_used) = used_input_bytes
+                let Some(next_used) = charged_inputs
+                    .bytes
                     .checked_add(server_input_bytes)
                     .filter(|&total| total <= limit)
                 else {
                     continue;
                 };
-                used_input_bytes = next_used;
+                charged_inputs.bytes = next_used;
             }
             known.push(identity);
             outbounds.push(transformed);
@@ -2198,7 +2202,7 @@ fn compile_tunnel_internal(
             own_rules: profile_own_rules,
             preferred_ip,
             registry,
-            input_bytes: used_input_bytes,
+            charged_inputs,
             policy_draft,
         },
         restart_reasons,

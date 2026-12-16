@@ -2066,6 +2066,49 @@ fn r2_2_3_and_r2_2_15_ech_sockopt_rename_and_prepare_config_cleans_rule_sets() {
     );
 }
 
+// Round 1 Finding 5 (P2): Legacy v1 compilation without policy routing admits candidates whose
+// profile has an unused provider balancer named `elarni-policy-*` (discarding the unused balancer),
+// while continuing to reject candidates whose routing rules actually reference it.
+#[test]
+fn legacy_v1_candidate_admits_unused_policy_prefixed_provider_balancer() {
+    let primary = json!({"outbounds": [node("proxy", "a.example.com")]});
+    let unused_policy_balancer_candidate = json!({
+        "outbounds": [node("b0", "b0.example.com")],
+        "routing": {
+            "balancers": [{"tag": "elarni-policy-legacy", "selector": ["b0"]}],
+            "rules": [{"type": "field", "domain": ["full:alt.example"], "outboundTag": "b0"}]
+        }
+    });
+    let used_policy_balancer_candidate = json!({
+        "outbounds": [node("b1", "b1.example.com")],
+        "routing": {
+            "balancers": [{"tag": "elarni-policy-legacy", "selector": ["b1"]}],
+            "rules": [{"type": "field", "domain": ["full:alt.example"], "balancerTag": "elarni-policy-legacy"}]
+        }
+    });
+    let compiled = compile_with(
+        primary,
+        None,
+        json!({"failoverCandidates": [
+            {"server": unused_policy_balancer_candidate},
+            {"server": used_policy_balancer_candidate}
+        ]}),
+        None,
+    );
+    assert_eq!(
+        compiled.reasons(),
+        BTreeMap::from([(1, "choosesAmongServers".to_owned())])
+    );
+    assert_eq!(compiled.members().len(), 1);
+    assert_eq!(compiled.members()[0]["candidate"], 0);
+    // Unused provider balancer is never carried into compiled balancers.
+    let serialized = serde_json::to_string(&compiled.config).unwrap();
+    assert!(
+        !serialized.contains("elarni-policy-legacy"),
+        "unused legacy provider balancer must be discarded"
+    );
+}
+
 mod policy_composition_tests {
     use super::*;
     use crate::model::{
@@ -3433,6 +3476,550 @@ mod policy_composition_tests {
         assert_eq!(
             tampered_manifest.validate_against_config(&tampered_bytes),
             Err(PolicyManifestError::InvalidManagedBalancer)
+        );
+    }
+
+    // Round 1 Finding 1 (P1): Under `sameRoutes: true`, backup DNS must never silently redirect an
+    // explicit `PolicyFixed` rule to a second outbound / different IP (tested both fixed-only and
+    // with an active managed policy group).
+    #[test]
+    fn same_routes_backup_dns_cannot_alter_fixed_rule_destination() {
+        let fixed_a = vless("fixed-a", "a.test", "00000000-0000-4000-8000-000000000001");
+        let primary = json!({
+            "outbounds": [fixed_a.clone()],
+            "dns": {"hosts": {"a.test": "127.0.0.1"}}
+        });
+        let backup_conflicting_dns = json!({
+            "outbounds": [vless("b", "b.test", "00000000-0000-4000-8000-000000000002")],
+            "dns": {"hosts": {"a.test": "127.0.0.2"}}
+        });
+        let backup_matching_dns = json!({
+            "outbounds": [vless("c", "c.test", "00000000-0000-4000-8000-000000000003")],
+            "dns": {
+                "servers": ["9.9.9.9"],
+                "hosts": {"a.test": "127.0.0.1"}
+            }
+        });
+        let m0 = vless("m0", "m0.test", "00000000-0000-4000-8000-000000000010");
+
+        // Case 1: Fixed-only primary (no active managed group).
+        let fixed_only_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:pin.test"],
+                &[],
+            )],
+            &["1.1.1.1"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let rt_fixed = policy_runtime(
+            DeviceClass::Desktop,
+            vec![server_target(0, fixed_a.clone(), None, BTreeMap::new())],
+            vec![],
+            vec![
+                cand(backup_conflicting_dns.clone(), true, None, None, true),
+                cand(backup_matching_dns.clone(), true, None, None, true),
+            ],
+        );
+        let (comp_fixed, cfg_fixed, manifest_fixed) =
+            compile_v2(primary.clone(), &fixed_only_routes, &rt_fixed, None);
+        assert_eq!(left_out_map(&comp_fixed), BTreeMap::from([(0, "policy")]));
+        assert_eq!(comp_fixed.failover.as_ref().unwrap().members.len(), 2);
+        assert_eq!(
+            comp_fixed.failover.as_ref().unwrap().members[1].candidate,
+            Some(1)
+        );
+        assert_eq!(manifest_fixed.required_rule_sets, vec!["elarni-rules-1"]);
+        assert_eq!(comp_fixed.budget.unwrap().policy_servers, 1);
+
+        let fixed_outbounds: Vec<&str> = cfg_fixed["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ob| ob["tag"].as_str())
+            .filter(|tag| tag.starts_with("elarni-policy-fixed-"))
+            .collect();
+        assert_eq!(
+            fixed_outbounds.len(),
+            1,
+            "must not emit a second PolicyFixed outbound: {fixed_outbounds:?}"
+        );
+        let primary_fixed_tag = cfg_fixed["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["domain"] == json!(["full:pin.test"]))
+            .unwrap()["outboundTag"]
+            .as_str()
+            .unwrap();
+        let set_fixed_tag = cfg_fixed["elarniRuleSets"]["sets"][0]["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["domain"] == json!(["full:pin.test"]))
+            .unwrap()["outboundTag"]
+            .as_str()
+            .unwrap();
+        assert_eq!(primary_fixed_tag, fixed_outbounds[0]);
+        assert_eq!(set_fixed_tag, primary_fixed_tag);
+        assert_eq!(
+            cfg_fixed["elarniRuleSets"]["sets"][0]["dns"]["hosts"]["a.test"],
+            json!("127.0.0.1")
+        );
+
+        // Case 2: Primary with BOTH an active managed group AND the fixed A rule.
+        let group_and_fixed_routes = v2_routes(
+            vec![
+                custom_rule(
+                    0,
+                    EffectiveTarget::Server { slot: 0 },
+                    &["full:pin.test"],
+                    &[],
+                ),
+                custom_rule(
+                    1,
+                    EffectiveTarget::Group { slot: 0 },
+                    &["domain:grp.test"],
+                    &[],
+                ),
+            ],
+            &["1.1.1.1"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let rt_group = policy_runtime(
+            DeviceClass::Desktop,
+            vec![
+                server_target(0, fixed_a, None, BTreeMap::new()),
+                server_target(1, m0, None, BTreeMap::new()),
+            ],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![1],
+                selected: Some(0),
+            }],
+            vec![
+                cand(backup_conflicting_dns, true, None, None, true),
+                cand(backup_matching_dns, true, None, None, true),
+            ],
+        );
+        let (comp_grp, cfg_grp, manifest_grp) =
+            compile_v2(primary, &group_and_fixed_routes, &rt_group, None);
+        assert_eq!(left_out_map(&comp_grp), BTreeMap::from([(0, "policy")]));
+        assert_eq!(comp_grp.failover.as_ref().unwrap().members.len(), 2);
+        assert_eq!(
+            comp_grp.failover.as_ref().unwrap().members[1].candidate,
+            Some(1)
+        );
+        assert_eq!(manifest_grp.required_rule_sets, vec!["elarni-rules-1"]);
+        let grp_fixed_outbounds: Vec<&str> = cfg_grp["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|ob| ob["tag"].as_str())
+            .filter(|tag| tag.starts_with("elarni-policy-fixed-"))
+            .collect();
+        assert_eq!(grp_fixed_outbounds.len(), 1);
+        let set_fixed_tag_grp = cfg_grp["elarniRuleSets"]["sets"][0]["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["domain"] == json!(["full:pin.test"]))
+            .unwrap()["outboundTag"]
+            .as_str()
+            .unwrap();
+        assert_eq!(set_fixed_tag_grp, grp_fixed_outbounds[0]);
+    }
+
+    // Round 1 Finding 2 (P1): A backup DNS case-folded key collision (`routesV2.staticHosts["bar.test"]`
+    // colliding with provider `dns.hosts["BAR.test"]`) must exclude ONLY that backup candidate and
+    // never abort the primary compile or drop subsequent valid backups.
+    #[test]
+    fn backup_dns_folded_key_collision_excludes_only_bad_candidate() {
+        let primary = json!({"outbounds": [vless("proxy", "a.dns.test", "00000000-0000-4000-8000-000000000001")]});
+        let m0 = vless("m0", "m0.dns.test", "00000000-0000-4000-8000-000000000010");
+        let primary_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["domain:app.dns.test"],
+                &[],
+            )],
+            &["1.1.1.1"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let mut colliding_backup_routes = primary_routes.clone();
+        colliding_backup_routes
+            .static_hosts
+            .insert("bar.test".into(), vec!["198.51.100.1".into()]);
+        let colliding_backup_server = json!({
+            "outbounds": [vless("b0", "b0.dns.test", "00000000-0000-4000-8000-000000000002")],
+            "dns": {"hosts": {"BAR.test": "198.51.100.2"}}
+        });
+        let valid_backup_server = json!({
+            "outbounds": [vless("b1", "b1.dns.test", "00000000-0000-4000-8000-000000000003")]
+        });
+        let rt = policy_runtime(
+            DeviceClass::Desktop,
+            vec![server_target(0, m0, None, BTreeMap::new())],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![0],
+                selected: Some(0),
+            }],
+            vec![
+                cand(
+                    colliding_backup_server,
+                    false,
+                    Some(colliding_backup_routes),
+                    None,
+                    true,
+                ),
+                cand(valid_backup_server, true, None, None, true),
+            ],
+        );
+
+        let (compiled, _cfg, _manifest) = compile_v2(primary, &primary_routes, &rt, None);
+        assert_eq!(left_out_map(&compiled), BTreeMap::from([(0, "invalid")]));
+        let failover = compiled.failover.as_ref().expect("valid backup admitted");
+        assert_eq!(failover.members.len(), 2);
+        assert_eq!(failover.members[1].candidate, Some(1));
+    }
+
+    // Round 1 Finding 3 (P1): Duplicate provider `ruleTag`s in a backup rule set are rejected
+    // before admission AND rejected by `PolicyManifest::validate_against_config` so Xray's router
+    // can never omit a required rule set at core startup.
+    #[test]
+    fn duplicate_provider_rule_tag_in_backup_rejected_before_admission_and_in_manifest() {
+        let primary = json!({"outbounds": [vless("proxy", "a.dup.test", "00000000-0000-4000-8000-000000000001")]});
+        let m0 = vless("m0", "m0.dup.test", "00000000-0000-4000-8000-000000000010");
+        let routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Group { slot: 0 },
+                &["domain:app.dup.test"],
+                &[],
+            )],
+            &["1.1.1.1"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let dup_backup = json!({
+            "outbounds": [vless("b0", "b0.dup.test", "00000000-0000-4000-8000-000000000002")],
+            "routing": {
+                "rules": [
+                    {"type": "field", "domain": ["full:d1.dup.test"], "outboundTag": "b0", "ruleTag": "dup"},
+                    {"type": "field", "domain": ["full:d2.dup.test"], "outboundTag": "b0", "ruleTag": "dup"}
+                ]
+            }
+        });
+        let mixed_case_dup_backup = json!({
+            "outbounds": [vless("b0b", "b0b.dup.test", "00000000-0000-4000-8000-000000000004")],
+            "routing": {
+                "rules": [
+                    {"type": "field", "domain": ["full:m1.dup.test"], "outboundTag": "b0b", "ruleTag": "dup2"},
+                    {"type": "field", "domain": ["full:m2.dup.test"], "outboundTag": "b0b", "RuleTag": "dup2"}
+                ]
+            }
+        });
+        let valid_backup = json!({
+            "outbounds": [vless("b1", "b1.dup.test", "00000000-0000-4000-8000-000000000003")]
+        });
+        let rt = policy_runtime(
+            DeviceClass::Desktop,
+            vec![server_target(0, m0, None, BTreeMap::new())],
+            vec![PolicyGroupRuntime {
+                slot: 0,
+                strategy: PolicyGroupStrategy::Select,
+                members: vec![0],
+                selected: Some(0),
+            }],
+            vec![
+                cand(dup_backup, true, None, None, true),
+                cand(mixed_case_dup_backup, true, None, None, true),
+                cand(valid_backup, true, None, Some(PreferredIp::Ipv6), true),
+            ],
+        );
+
+        let (compiled, cfg, manifest) = compile_v2(primary, &routes, &rt, None);
+        assert_eq!(
+            left_out_map(&compiled),
+            BTreeMap::from([(0, "invalid"), (1, "invalid")])
+        );
+        let failover = compiled.failover.as_ref().expect("valid backup admitted");
+        assert_eq!(failover.members.len(), 2);
+        assert_eq!(failover.members[1].candidate, Some(2));
+        assert_eq!(manifest.required_rule_sets, vec!["elarni-rules-1"]);
+
+        // Direct manifest validator guard: tampering a required rule set with duplicate `ruleTag`s
+        // must fail validation.
+        let mut tampered = cfg;
+        let set_rules = tampered["elarniRuleSets"]["sets"][0]["routing"]["rules"]
+            .as_array_mut()
+            .unwrap();
+        set_rules.push(json!({
+            "type": "field",
+            "domain": ["full:x1.dup.test"],
+            "outboundTag": "direct",
+            "ruleTag": "dup"
+        }));
+        set_rules.push(json!({
+            "type": "field",
+            "domain": ["full:x2.dup.test"],
+            "outboundTag": "direct",
+            "ruleTag": "dup"
+        }));
+        let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
+        let mut tampered_manifest = manifest;
+        tampered_manifest.config_digest = crate::catalog::sha256_hex(&tampered_bytes);
+        assert_eq!(
+            tampered_manifest.validate_against_config(&tampered_bytes),
+            Err(PolicyManifestError::RuleTargetMismatch)
+        );
+    }
+
+    // Round 1 Finding 4 (P1): Optional-only policy server targets referenced only by distinct
+    // backups must NOT fail primary compilation when oversized or incompatible/ambiguous, must be
+    // charged only once across multiple backups sharing the same slot, and must roll back cleanly
+    // when a candidate referencing them is rejected.
+    #[test]
+    fn optional_only_policy_targets_do_not_break_primary_and_charge_shared_slot_once() {
+        let primary = json!({"outbounds": [vless("proxy", "a.opt.test", "00000000-0000-4000-8000-000000000001")]});
+        let s0 = vless("s0", "s0.opt.test", "00000000-0000-4000-8000-000000000010");
+        let primary_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 0 },
+                &["full:zero.opt.test"],
+                &[],
+            )],
+            &["1.1.1.1"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let slot1_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 1 },
+                &["full:one.opt.test"],
+                &[],
+            )],
+            &["8.8.8.8"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let slot2_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 2 },
+                &["full:two.opt.test"],
+                &[],
+            )],
+            &["9.9.9.9"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+
+        let padded_vless = |tag: &str, host: &str, uuid: &str, pad_len: usize| {
+            let mut ob = vless(tag, host, uuid);
+            ob["streamSettings"]["network"] = json!("ws");
+            ob["streamSettings"]["wsSettings"] =
+                json!({"path": format!("/{}", "a".repeat(pad_len))});
+            ob
+        };
+
+        // (a) Primary uses slot 0; distinct backup 0 uses oversized slot 1 (> 768 KiB on iOS) ->
+        //     primary succeeds, backup 0 excluded with "budget", backup 1 admitted.
+        let oversized_s1 = padded_vless(
+            "s1-huge",
+            "s1.opt.test",
+            "00000000-0000-4000-8000-000000000011",
+            800_000,
+        );
+        let rt_oversized = policy_runtime(
+            DeviceClass::Ios,
+            vec![
+                server_target(0, s0.clone(), None, BTreeMap::new()),
+                server_target(1, oversized_s1, None, BTreeMap::new()),
+            ],
+            vec![],
+            vec![
+                cand(
+                    json!({"outbounds": [vless("b0", "b0.opt.test", "00000000-0000-4000-8000-000000000020")]}),
+                    false,
+                    Some(slot1_routes.clone()),
+                    None,
+                    true,
+                ),
+                cand(
+                    json!({"outbounds": [vless("b1", "b1.opt.test", "00000000-0000-4000-8000-000000000021")]}),
+                    true,
+                    None,
+                    None,
+                    true,
+                ),
+            ],
+        );
+        let (comp_over, _, _) = compile_v2(primary.clone(), &primary_routes, &rt_oversized, None);
+        assert_eq!(left_out_map(&comp_over), BTreeMap::from([(0, "budget")]));
+        assert_eq!(comp_over.failover.as_ref().unwrap().members.len(), 2);
+        assert_eq!(
+            comp_over.failover.as_ref().unwrap().members[1].candidate,
+            Some(1)
+        );
+
+        // (b) Primary uses slot 0; distinct backups use ambiguous/non-client slots 1 & 2 ->
+        //     primary succeeds, backups 0 & 1 excluded with "policy", backup 2 admitted.
+        let ambiguous_s1 = json!({
+            "outbounds": [
+                vless("x1", "x1.opt.test", "00000000-0000-4000-8000-000000000012"),
+                vless("x2", "x2.opt.test", "00000000-0000-4000-8000-000000000013")
+            ],
+            "routing": {
+                "balancers": [{"tag": "pick", "selector": ["x"]}],
+                "rules": [{"type": "field", "domain": ["full:pick.opt.test"], "balancerTag": "pick"}]
+            }
+        });
+        let non_client_s2 = json!({"tag": "direct", "protocol": "freedom", "settings": {}});
+        let rt_bad_targets = policy_runtime(
+            DeviceClass::Desktop,
+            vec![
+                server_target(0, s0.clone(), None, BTreeMap::new()),
+                server_target(1, ambiguous_s1, None, BTreeMap::new()),
+                server_target(2, non_client_s2, None, BTreeMap::new()),
+            ],
+            vec![],
+            vec![
+                cand(
+                    json!({"outbounds": [vless("b0", "b0.opt.test", "00000000-0000-4000-8000-000000000022")]}),
+                    false,
+                    Some(slot1_routes.clone()),
+                    None,
+                    true,
+                ),
+                cand(
+                    json!({"outbounds": [vless("b1", "b1.opt.test", "00000000-0000-4000-8000-000000000023")]}),
+                    false,
+                    Some(slot2_routes.clone()),
+                    None,
+                    true,
+                ),
+                cand(
+                    json!({"outbounds": [vless("b2", "b2.opt.test", "00000000-0000-4000-8000-000000000024")]}),
+                    true,
+                    None,
+                    None,
+                    true,
+                ),
+            ],
+        );
+        let (comp_bad, _, _) = compile_v2(primary.clone(), &primary_routes, &rt_bad_targets, None);
+        assert_eq!(
+            left_out_map(&comp_bad),
+            BTreeMap::from([(0, "policy"), (1, "policy")])
+        );
+        assert_eq!(comp_bad.failover.as_ref().unwrap().members.len(), 2);
+        assert_eq!(
+            comp_bad.failover.as_ref().unwrap().members[1].candidate,
+            Some(2)
+        );
+
+        // (c) Two distinct backups sharing a ~450 KiB slot 1 on iOS (768 KiB input cap) charge
+        //     slot 1 ONLY ONCE so BOTH backups fit and are admitted.
+        let medium_s1 = padded_vless(
+            "s1-med",
+            "s1m.opt.test",
+            "00000000-0000-4000-8000-000000000014",
+            450_000,
+        );
+        let rt_shared_once = policy_runtime(
+            DeviceClass::Ios,
+            vec![
+                server_target(0, s0.clone(), None, BTreeMap::new()),
+                server_target(1, medium_s1.clone(), None, BTreeMap::new()),
+            ],
+            vec![],
+            vec![
+                cand(
+                    json!({"outbounds": [vless("b0", "b0.opt.test", "00000000-0000-4000-8000-000000000025")]}),
+                    false,
+                    Some(slot1_routes.clone()),
+                    None,
+                    true,
+                ),
+                cand(
+                    json!({"outbounds": [vless("b1", "b1.opt.test", "00000000-0000-4000-8000-000000000026")]}),
+                    false,
+                    Some(slot1_routes),
+                    None,
+                    true,
+                ),
+            ],
+        );
+        let (comp_shared, _, _) =
+            compile_v2(primary.clone(), &primary_routes, &rt_shared_once, None);
+        assert!(
+            comp_shared.left_out.is_empty(),
+            "{:?}",
+            comp_shared.left_out
+        );
+        assert_eq!(comp_shared.failover.as_ref().unwrap().members.len(), 3);
+
+        // And when backup 0 referencing ~450 KiB slot 1 is rejected (e.g. "geofiles"), slot 1 is
+        // rolled back so backup 1 referencing ~400 KiB slot 2 still fits inside the 768 KiB cap.
+        let geo_slot1_routes = v2_routes(
+            vec![custom_rule(
+                0,
+                EffectiveTarget::Server { slot: 1 },
+                &["geosite:youtube"],
+                &[],
+            )],
+            &["8.8.8.8"],
+            Some(RouteAction::Proxy),
+            false,
+        );
+        let medium_s2 = padded_vless(
+            "s2-med",
+            "s2m.opt.test",
+            "00000000-0000-4000-8000-000000000015",
+            400_000,
+        );
+        let rt_rollback = policy_runtime(
+            DeviceClass::Ios,
+            vec![
+                server_target(0, s0, None, BTreeMap::new()),
+                server_target(1, medium_s1, None, BTreeMap::new()),
+                server_target(2, medium_s2, None, BTreeMap::new()),
+            ],
+            vec![],
+            vec![
+                cand(
+                    json!({"outbounds": [vless("b0", "b0.opt.test", "00000000-0000-4000-8000-000000000027")]}),
+                    false,
+                    Some(geo_slot1_routes),
+                    None,
+                    false,
+                ),
+                cand(
+                    json!({"outbounds": [vless("b1", "b1.opt.test", "00000000-0000-4000-8000-000000000028")]}),
+                    false,
+                    Some(slot2_routes),
+                    None,
+                    true,
+                ),
+            ],
+        );
+        let (comp_rb, _, _) = compile_v2(primary, &primary_routes, &rt_rollback, None);
+        assert_eq!(left_out_map(&comp_rb), BTreeMap::from([(0, "geofiles")]));
+        assert_eq!(comp_rb.failover.as_ref().unwrap().members.len(), 2);
+        assert_eq!(
+            comp_rb.failover.as_ref().unwrap().members[1].candidate,
+            Some(1)
         );
     }
 }

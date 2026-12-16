@@ -19,8 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::compiler::CompileError;
-use crate::model::{FailoverBudget, FailoverCandidate, PreferredIp, RouteModel, RouteModelV2};
+use crate::compiler::{ChargedPolicyInputs, CompileError};
+use crate::model::{
+    FailoverBudget, FailoverCandidate, PolicyRoutingRuntime, PreferredIp, RouteModel, RouteModelV2,
+};
 use crate::outbound_registry::{
     EffectiveOutboundConfig, HelperOwnerKind, LogicalOwner, OutboundRegistry,
     OutboundRegistryError, OwnershipDomain, PlacementRequest, ReconciliationReport, RestartReason,
@@ -31,8 +33,8 @@ use crate::policy_budget::{
     BudgetDimension, check_failover_config_budget, checked_add_serialized_json_bytes,
 };
 use crate::policy_manifest::{
-    EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifestDraft, has_policy_prefix_fold,
-    is_valid_managed_balancer_object,
+    EXACT_SELECTOR_PREFIX, POLICY_MARKER_KEY, PolicyManifestDraft, PolicyManifestError, fold_key,
+    has_duplicate_folded_keys, has_policy_prefix_fold, is_valid_managed_balancer_object,
 };
 use crate::profile::{
     DnsHostViewIndex, FAILOVER_HOSTS_KEY, FAILOVER_SERVERS, OwnRules, POLICY_HOSTS_KEY,
@@ -80,6 +82,7 @@ struct Own<'a> {
     prefix: String,
     rules: OwnRules,
     preferred_ip: Option<PreferredIp>,
+    policy_routing: Option<&'a PolicyRoutingRuntime>,
     policy_draft: Option<&'a PolicyManifestDraft>,
 }
 
@@ -92,8 +95,9 @@ struct Combined {
     servers: Vec<ServerIdentity>,
     /// Total serialized bytes of newly materialized rule sets so far.
     rule_set_bytes: usize,
-    /// Committed combined input bytes accounted against the active device-class input budget.
-    input_bytes: usize,
+    /// Committed combined input bytes and charged policy slots accounted against the active
+    /// device-class input budget.
+    charged_inputs: ChargedPolicyInputs,
     /// Compile-scoped outbound ownership registry carried across primary + backup rule sets
     /// (F1: permanently reserves primary and Recovery tags; F4: full effective-config dedup).
     registry: OutboundRegistry,
@@ -111,6 +115,7 @@ pub(crate) fn stand_in<F>(
     candidates: &[FailoverCandidate],
     budget: Option<FailoverBudget>,
     policy_limits: Option<crate::policy_budget::PolicyBudgetLimits>,
+    policy_routing: Option<&PolicyRoutingRuntime>,
     policy_draft: Option<&PolicyManifestDraft>,
     retained: &[RetainedOutbound],
     initial_restart_reasons: Vec<RestartReason>,
@@ -152,6 +157,7 @@ where
         prefix: tunnel.prefix,
         rules: tunnel.own_rules,
         preferred_ip: tunnel.preferred_ip,
+        policy_routing,
         policy_draft,
     };
     let budget = budget.map_or(BUDGET, FailoverBudget::clamped_to_common_ceiling);
@@ -160,7 +166,7 @@ where
         failover: tunnel.failover,
         servers: tunnel.servers,
         rule_set_bytes: 0,
-        input_bytes: tunnel.input_bytes,
+        charged_inputs: tunnel.charged_inputs,
         registry: tunnel.registry,
         restart_reasons: initial_restart_reasons,
     };
@@ -213,16 +219,17 @@ impl Combined {
             Option<PreferredIp>,
         ) -> Result<Tunnel, CompileError>,
     {
-        let staged_input_bytes = match policy_limits {
+        let staged_inputs = match policy_limits {
             Some(limits) => crate::compiler::stage_optional_policy_input_bytes(
-                self.input_bytes,
+                &self.charged_inputs,
                 &candidate.server,
                 candidate.routes.as_ref(),
                 candidate.routes_v2.as_ref(),
+                own.policy_routing,
                 &limits,
             )
             .map_err(|_| "budget")?,
-            None => self.input_bytes,
+            None => self.charged_inputs.clone(),
         };
         if (candidate.routes.is_some() && candidate.routes_v2.is_some())
             || (candidate.same_routes && candidate.routes_v2.is_some())
@@ -296,11 +303,22 @@ impl Combined {
         {
             return Err("geofiles");
         }
-        let policy_balancer_map =
-            validate_candidate_policy_compatibility(own.policy_draft, &self.registry, &its)?;
+        if own.policy_draft.is_some()
+            && (has_duplicate_folded_keys(&its.config)
+                || crate::compiler::reject_ambiguous_keys(&its.config).is_err())
+        {
+            return Err("invalid");
+        }
+        let policy_balancer_map = validate_candidate_policy_compatibility(
+            own.policy_draft,
+            &self.config,
+            &self.registry,
+            &its,
+            candidate.same_routes,
+        )?;
 
         let mut next = self.clone();
-        next.input_bytes = staged_input_bytes;
+        next.charged_inputs = staged_inputs;
         let balancer = next.lead(own)?;
         let its_preferred_ip = its.preferred_ip.unwrap_or(PreferredIp::Automatic);
         // The outbounds its rules lead to, and those its server dials through.
@@ -332,8 +350,26 @@ impl Combined {
             .as_array()
             .cloned()
             .ok_or("invalid")?;
+        let mut seen_rule_tags: BTreeSet<String> = BTreeSet::new();
         for rule in &mut rules {
             let rule = rule.as_object_mut().ok_or("invalid")?;
+            // Xray's router (`app/router/router.go:241`) rejects duplicate non-empty ruleTags;
+            // reject offending backup candidates here so a required rule set can never fail to
+            // install at core startup.
+            let mut rule_tag_keys = 0usize;
+            for (key, val) in rule.iter() {
+                if fold_key(key) == "ruletag" {
+                    rule_tag_keys += 1;
+                    if rule_tag_keys > 1 {
+                        return Err("invalid");
+                    }
+                    if let Some(rule_tag) = val.as_str().filter(|tag| !tag.is_empty())
+                        && !seen_rule_tags.insert(rule_tag.to_owned())
+                    {
+                        return Err("invalid");
+                    }
+                }
+            }
             // Only admit declared managed policy group balancers; untrusted provider balancers
             // stay refused (`chooses_among_servers`), and undeclared balancers are rejected.
             if let Some(balancer_tag) = rule.get("balancerTag").and_then(Value::as_str) {
@@ -638,6 +674,27 @@ impl Combined {
                 .check_final_config_budget(&next.config, &limits)
                 .map_err(|_| "budget")?;
         }
+        // Validate strict folded-key uniqueness and the staged policy manifest BEFORE admitting
+        // this optional candidate so no optional backup can ever abort primary finalization.
+        if let Some(draft) = own.policy_draft {
+            if has_duplicate_folded_keys(&next.config)
+                || crate::compiler::reject_ambiguous_keys(&next.config).is_err()
+            {
+                return Err("invalid");
+            }
+            let summary = next.registry.budget_summary().map_err(|_| "budget")?;
+            let staged_policy_servers = summary
+                .policy_fixed_outbounds
+                .saturating_add(summary.policy_group_outbounds);
+            let staged_bytes = serde_json::to_vec(&next.config).map_err(|_| "invalid")?;
+            draft
+                .clone()
+                .finalize(&staged_bytes, &next.config, staged_policy_servers)
+                .map_err(|err| match err {
+                    PolicyManifestError::InvalidJson => "invalid",
+                    _ => "policy",
+                })?;
+        }
         Ok(next)
     }
 
@@ -686,8 +743,10 @@ impl Combined {
 /// Returns the `its_balancer_tag -> primary_balancer_tag` map for declared managed policy balancers.
 fn validate_candidate_policy_compatibility(
     primary_draft: Option<&PolicyManifestDraft>,
+    primary_config: &Value,
     primary_registry: &OutboundRegistry,
     its: &Tunnel,
+    same_routes: bool,
 ) -> Result<BTreeMap<String, String>, &'static str> {
     let has_any_policy_balancer = |config: &Value| -> bool {
         config
@@ -703,16 +762,86 @@ fn validate_candidate_policy_compatibility(
     };
 
     let Some(primary) = primary_draft else {
+        // Legacy v1 primary without policy routing: reject actual v2 policy compilation
+        // artifacts, while allowing legacy candidates with unused provider balancers (which are
+        // discarded when constructing the rule set; referenced provider balancers remain refused
+        // by `chooses_among_servers` and the rule `balancerTag` check).
         if its.policy_draft.is_some()
             || its.config.get(POLICY_MARKER_KEY).is_some()
             || its.config.get(POLICY_HOSTS_KEY).is_some()
             || its.config.get(POLICY_STRATEGIES_KEY).is_some()
-            || has_any_policy_balancer(&its.config)
         {
             return Err("policy");
         }
         return Ok(BTreeMap::new());
     };
+
+    // Under `sameRoutes: true`, moving default A -> B MUST keep every explicit PolicyFixed rule
+    // on primary's exact effective fixed target (same effective outbound config & DNS host view).
+    // Reject any backup whose own DNS alters a fixed rule's effective target instead of emitting a
+    // second PolicyFixed outbound resolving to a different destination.
+    if same_routes {
+        let collect_fixed_rules = |config: &Value,
+                                   registry: &OutboundRegistry|
+         -> Result<BTreeMap<String, String>, &'static str> {
+            let rules = config
+                .pointer("/routing/rules")
+                .and_then(Value::as_array)
+                .ok_or("policy")?;
+            let mut fixed = BTreeMap::new();
+            for rule in rules {
+                let Some(obj) = rule.as_object() else {
+                    continue;
+                };
+                let Some(out_tag) = obj
+                    .get("outboundTag")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                else {
+                    continue;
+                };
+                if registry
+                    .entry(out_tag)
+                    .is_some_and(|e| e.domain == OwnershipDomain::PolicyFixed)
+                {
+                    let rule_tag = obj
+                        .get("ruleTag")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty())
+                        .ok_or("policy")?;
+                    if fixed
+                        .insert(rule_tag.to_owned(), out_tag.to_owned())
+                        .is_some()
+                    {
+                        return Err("invalid");
+                    }
+                }
+            }
+            Ok(fixed)
+        };
+        let primary_fixed = collect_fixed_rules(primary_config, primary_registry)?;
+        let its_fixed = collect_fixed_rules(&its.config, &its.registry)?;
+        if primary_fixed.len() != its_fixed.len() {
+            return Err("policy");
+        }
+        for (rule_tag, primary_tag) in &primary_fixed {
+            let Some(its_tag) = its_fixed.get(rule_tag) else {
+                return Err("policy");
+            };
+            let Some(p_entry) = primary_registry.entry(primary_tag) else {
+                return Err("policy");
+            };
+            let Some(i_entry) = its.registry.entry(its_tag) else {
+                return Err("policy");
+            };
+            if p_entry.domain != OwnershipDomain::PolicyFixed
+                || i_entry.domain != OwnershipDomain::PolicyFixed
+                || p_entry.effective != i_entry.effective
+            {
+                return Err("policy");
+            }
+        }
+    }
 
     if primary.groups.is_empty() {
         if let Some(its_draft) = &its.policy_draft

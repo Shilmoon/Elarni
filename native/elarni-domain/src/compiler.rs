@@ -3546,10 +3546,14 @@ pub(crate) fn compile_policy_layer(
     crate::policy::validate_policy_routing(routes_v2, policy_routing)
         .map_err(policy_error_to_compile)?;
 
+    let (reachable_server_slots, _) = reachable_policy_slots(routes_v2, policy_routing);
     let mut extracted_by_slot: BTreeMap<u32, ExtractedPolicyServer> = BTreeMap::new();
     let mut groups_by_slot: BTreeMap<u32, &crate::model::PolicyGroupRuntime> = BTreeMap::new();
     if let Some(pr) = policy_routing {
         for server_target in &pr.servers {
+            if !reachable_server_slots.contains(&server_target.slot) {
+                continue;
+            }
             let extracted = extract_policy_server_target(server_target, tunnel_dns_hosts, runtime)?;
             extracted_by_slot.insert(server_target.slot, extracted);
         }
@@ -3887,17 +3891,60 @@ pub(crate) fn compile_policy_layer(
     })
 }
 
+/// Returns the `(server_slots, group_slots)` reachable from `routes_v2` (direct fixed server
+/// rules plus members of referenced policy groups). Unreachable optional-only policy targets are
+/// excluded so they are neither extracted nor charged as mandatory primary inputs.
+pub(crate) fn reachable_policy_slots(
+    routes_v2: &RouteModelV2,
+    policy_routing: Option<&PolicyRoutingRuntime>,
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let mut server_slots = BTreeSet::new();
+    let mut group_slots = BTreeSet::new();
+    for rule in &routes_v2.rules {
+        match rule.target {
+            EffectiveTarget::Server { slot } => {
+                server_slots.insert(slot);
+            }
+            EffectiveTarget::Group { slot } => {
+                group_slots.insert(slot);
+            }
+            EffectiveTarget::Block
+            | EffectiveTarget::Direct
+            | EffectiveTarget::Proxy
+            | EffectiveTarget::Unavailable { .. } => {}
+        }
+    }
+    if let Some(pr) = policy_routing {
+        for group in &pr.groups {
+            if group_slots.contains(&group.slot) {
+                server_slots.extend(group.members.iter().copied());
+            }
+        }
+    }
+    (server_slots, group_slots)
+}
+
+/// Tracks committed serialized input bytes and already-charged `policyRouting` server/group slots
+/// so shared policy targets are charged once and optional-only targets commit transactionally.
+#[derive(Clone, Default)]
+pub(crate) struct ChargedPolicyInputs {
+    pub(crate) bytes: usize,
+    pub(crate) server_slots: BTreeSet<u32>,
+    pub(crate) group_slots: BTreeSet<u32>,
+}
+
 /// Enforces the device-class combined serialized input byte budget (e.g. 768 KiB on iOS)
-/// for required inputs before profile/target extraction or expansion (Plan §2.2).
+/// for required primary-reachable inputs before profile/target extraction or expansion (Plan §2.2).
 ///
-/// Optional Recovery inputs (`failoverServers` and `failoverCandidates`) are staged individually
+/// Optional Recovery inputs (`failoverServers`, `failoverCandidates`, and optional-only
+/// `policyRouting` targets referenced only by distinct backup candidates) are staged individually
 /// via [`stage_optional_policy_input_bytes`] and committed only after successful admission.
 pub(crate) fn check_policy_input_budget(
     primary_input: &Value,
     routes_v2: &RouteModelV2,
     runtime: &RuntimeOptions,
     budget_class: DeviceClass,
-) -> Result<usize, CompileError> {
+) -> Result<ChargedPolicyInputs, CompileError> {
     fn charge<T: serde::Serialize>(
         total: &mut usize,
         value: &T,
@@ -3913,9 +3960,15 @@ pub(crate) fn check_policy_input_budget(
         Ok(())
     }
 
+    let (reachable_servers, reachable_groups) =
+        reachable_policy_slots(routes_v2, runtime.policy_routing.as_ref());
     let limits = crate::policy_budget::PolicyBudgetLimits::for_device_class(budget_class, true);
     let Some(max_input_bytes) = limits.input_bytes else {
-        return Ok(0);
+        return Ok(ChargedPolicyInputs {
+            bytes: 0,
+            server_slots: reachable_servers,
+            group_slots: reachable_groups,
+        });
     };
     let max_input_bytes = usize::try_from(max_input_bytes).unwrap_or(usize::MAX);
     let mut total = 0usize;
@@ -3923,13 +3976,18 @@ pub(crate) fn check_policy_input_budget(
     charge(&mut total, routes_v2, max_input_bytes)?;
     if let Some(pr) = &runtime.policy_routing {
         for target in &pr.servers {
+            if !reachable_servers.contains(&target.slot) {
+                continue;
+            }
             charge(&mut total, &target.server, max_input_bytes)?;
             if !target.dns_hosts.is_empty() {
                 charge(&mut total, &target.dns_hosts, max_input_bytes)?;
             }
         }
-        if !pr.groups.is_empty() {
-            charge(&mut total, &pr.groups, max_input_bytes)?;
+        for group in &pr.groups {
+            if reachable_groups.contains(&group.slot) {
+                charge(&mut total, group, max_input_bytes)?;
+            }
         }
     }
     for per_app in &runtime.per_app_targets {
@@ -3940,32 +3998,40 @@ pub(crate) fn check_policy_input_budget(
     if let Some(custom_dns) = &runtime.custom_dns {
         charge(&mut total, custom_dns, max_input_bytes)?;
     }
-    Ok(total)
+    Ok(ChargedPolicyInputs {
+        bytes: total,
+        server_slots: reachable_servers,
+        group_slots: reachable_groups,
+    })
 }
 
-/// Stages one optional Recovery candidate's serialized input bytes against `limits.input_bytes`
-/// without mutating `used`, returning the new total to commit only on successful admission.
+/// Stages one optional Recovery candidate's serialized input bytes — including any newly reachable
+/// `policyRouting` server/group slots not yet charged by primary or previously admitted candidates
+/// — against `limits.input_bytes` without mutating `charged`, returning the updated snapshot to
+/// commit only on successful admission.
 pub(crate) fn stage_optional_policy_input_bytes(
-    used: usize,
+    charged: &ChargedPolicyInputs,
     server: &Value,
     routes: Option<&RouteModel>,
     routes_v2: Option<&RouteModelV2>,
+    policy_routing: Option<&PolicyRoutingRuntime>,
     limits: &crate::policy_budget::PolicyBudgetLimits,
-) -> Result<usize, CompileError> {
+) -> Result<ChargedPolicyInputs, CompileError> {
+    let mut next = charged.clone();
     let Some(max_input_bytes) = limits.input_bytes else {
-        return Ok(used);
+        return Ok(next);
     };
     let max_input_bytes = usize::try_from(max_input_bytes).unwrap_or(usize::MAX);
-    let mut staged = crate::policy_budget::checked_add_serialized_json_bytes(
-        used,
+    next.bytes = crate::policy_budget::checked_add_serialized_json_bytes(
+        next.bytes,
         server,
         max_input_bytes,
         crate::policy_budget::BudgetDimension::InputBytes,
     )
     .map_err(budget_error_to_compile)?;
     if let Some(cand_routes) = routes {
-        staged = crate::policy_budget::checked_add_serialized_json_bytes(
-            staged,
+        next.bytes = crate::policy_budget::checked_add_serialized_json_bytes(
+            next.bytes,
             cand_routes,
             max_input_bytes,
             crate::policy_budget::BudgetDimension::InputBytes,
@@ -3973,15 +4039,49 @@ pub(crate) fn stage_optional_policy_input_bytes(
         .map_err(budget_error_to_compile)?;
     }
     if let Some(cand_routes_v2) = routes_v2 {
-        staged = crate::policy_budget::checked_add_serialized_json_bytes(
-            staged,
+        next.bytes = crate::policy_budget::checked_add_serialized_json_bytes(
+            next.bytes,
             cand_routes_v2,
             max_input_bytes,
             crate::policy_budget::BudgetDimension::InputBytes,
         )
         .map_err(budget_error_to_compile)?;
+        if let Some(pr) = policy_routing {
+            let (cand_servers, cand_groups) = reachable_policy_slots(cand_routes_v2, Some(pr));
+            for target in &pr.servers {
+                if cand_servers.contains(&target.slot) && next.server_slots.insert(target.slot) {
+                    next.bytes = crate::policy_budget::checked_add_serialized_json_bytes(
+                        next.bytes,
+                        &target.server,
+                        max_input_bytes,
+                        crate::policy_budget::BudgetDimension::InputBytes,
+                    )
+                    .map_err(budget_error_to_compile)?;
+                    if !target.dns_hosts.is_empty() {
+                        next.bytes = crate::policy_budget::checked_add_serialized_json_bytes(
+                            next.bytes,
+                            &target.dns_hosts,
+                            max_input_bytes,
+                            crate::policy_budget::BudgetDimension::InputBytes,
+                        )
+                        .map_err(budget_error_to_compile)?;
+                    }
+                }
+            }
+            for group in &pr.groups {
+                if cand_groups.contains(&group.slot) && next.group_slots.insert(group.slot) {
+                    next.bytes = crate::policy_budget::checked_add_serialized_json_bytes(
+                        next.bytes,
+                        group,
+                        max_input_bytes,
+                        crate::policy_budget::BudgetDimension::InputBytes,
+                    )
+                    .map_err(budget_error_to_compile)?;
+                }
+            }
+        }
     }
-    Ok(staged)
+    Ok(next)
 }
 
 pub(crate) fn enforce_policy_compile_budget(
