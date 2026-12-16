@@ -110,6 +110,21 @@ class CheckChangedSelection(unittest.TestCase):
             self.assertEqual(self.selection()[0], sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'], path)
             (self.root / path).unlink()
 
+    def test_shared_go_and_rust_policy_and_input_fixtures_run_both_suites(self):
+        for path in (
+            'Vendor/libXray/share/testdata/client_input_cases.json',
+            'Vendor/libXray/share/provider_policy_lists.json',
+            'Vendor/libXray/share/testdata/provider_policy_cases.json',
+        ):
+            with self.subTest(path=path):
+                self.write(path)
+                self.assertEqual(
+                    self.selection()[0],
+                    sorted(['go', 'rust', 'windows'] + LINT) if DESKTOP else ['go', 'ios', 'rust', 'swift'],
+                    path,
+                )
+                (self.root / path).unlink()
+
     def test_cmakelists_packaged_notices_and_native_tests_are_unmapped_not_quiet(self):
         for path in ('windows/CMakeLists.txt', 'linux/runner/CMakeLists.txt',
                      'test/linux_desktop_host_test.cc',

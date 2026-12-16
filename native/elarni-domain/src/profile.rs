@@ -1,6 +1,7 @@
 //! Provider configurations retain their routing graph; Elarni owns local resources.
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -2646,43 +2647,37 @@ fn external_geodata(text: &str) -> bool {
     false
 }
 
-fn is_env_field(folded: &str) -> bool {
-    matches!(
-        folded,
-        "address"
-            | "port"
-            | "listen"
-            | "rewriteaddress"
-            | "clientip"
-            | "ip"
-            | "sourceport"
-            | "localport"
-            | "vlessroute"
-            | "remoteports"
-            | "qtype"
-            | "servers"
-            | "hosts"
-    )
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ProviderPolicyLists {
+    pub(crate) safe_tcp_final_masks: BTreeSet<String>,
+    pub(crate) safe_udp_final_masks: BTreeSet<String>,
+    pub(crate) allowed_client_transports: BTreeSet<String>,
+    pub(crate) client_proxy_protocols: BTreeSet<String>,
+    pub(crate) env_fields: BTreeSet<String>,
 }
 
-fn is_allowed_client_transport(network: &str) -> bool {
-    matches!(
-        network.to_ascii_lowercase().as_str(),
-        "" | "raw"
-            | "tcp"
-            | "xhttp"
-            | "splithttp"
-            | "kcp"
-            | "mkcp"
-            | "grpc"
-            | "ws"
-            | "websocket"
-            | "httpupgrade"
-            | "hysteria"
-    )
+pub(crate) fn provider_policy_lists() -> &'static ProviderPolicyLists {
+    static LISTS: OnceLock<ProviderPolicyLists> = OnceLock::new();
+    LISTS.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../Vendor/libXray/share/provider_policy_lists.json"
+        ))
+        .expect("embedded provider_policy_lists.json must be valid")
+    })
 }
 
-fn validate_static_ech_config_list(text: &str) -> Result<(), CompileError> {
+pub(crate) fn is_env_field(folded: &str) -> bool {
+    provider_policy_lists().env_fields.contains(folded)
+}
+
+pub(crate) fn is_allowed_client_transport(network: &str) -> bool {
+    provider_policy_lists()
+        .allowed_client_transports
+        .contains(&network.to_ascii_lowercase())
+}
+
+pub(crate) fn validate_static_ech_config_list(text: &str) -> Result<(), CompileError> {
     if text.is_empty() {
         return Ok(());
     }
@@ -2779,10 +2774,10 @@ fn validate_finalmask(mask: &serde_json::Map<String, Value>) -> Result<(), Compi
                         .find(|(k, _)| fold_key(k) == "type")
                         .and_then(|(_, v)| v.as_str())
                         .ok_or(CompileError::InvalidOutbound)?;
-                    if !matches!(
-                        kind.to_ascii_lowercase().as_str(),
-                        "filter" | "fragment" | "header-custom" | "sudoku" | "xmc"
-                    ) {
+                    if !provider_policy_lists()
+                        .safe_tcp_final_masks
+                        .contains(&kind.to_ascii_lowercase())
+                    {
                         return Err(CompileError::InvalidOutbound);
                     }
                 }
@@ -2800,10 +2795,10 @@ fn validate_finalmask(mask: &serde_json::Map<String, Value>) -> Result<(), Compi
                         .and_then(|(_, v)| v.as_str())
                         .ok_or(CompileError::InvalidOutbound)?;
                     let lower = kind.to_ascii_lowercase();
-                    if !matches!(
-                        lower.as_str(),
-                        "filter" | "mkcp-legacy" | "noise" | "salamander" | "sudoku" | "udphop"
-                    ) {
+                    if !provider_policy_lists()
+                        .safe_udp_final_masks
+                        .contains(&lower)
+                    {
                         return Err(CompileError::InvalidOutbound);
                     }
                     if lower == "noise"
@@ -2995,7 +2990,7 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn validate_public_observatory_url(raw: &str) -> Result<(), CompileError> {
+pub(crate) fn validate_public_observatory_url(raw: &str) -> Result<(), CompileError> {
     if raw.is_empty() {
         return Ok(());
     }
@@ -3089,12 +3084,13 @@ fn parse_go_duration_ns(input: &str) -> Option<i64> {
     i64::try_from(total).ok()
 }
 
-fn validate_and_rewrite_observatory(
+pub(crate) fn validate_and_rewrite_observatory(
     owned: &mut Value,
     tags: &BTreeSet<String>,
 ) -> Result<(), CompileError> {
     const MIN_INTERVAL_NS: i64 = 10 * 1_000_000_000;
     const MAX_INTERVAL_NS: i64 = 24 * 3600 * 1_000_000_000;
+    const MIN_TIMEOUT_NS: i64 = 1_000_000;
     const MAX_TIMEOUT_NS: i64 = 60 * 1_000_000_000;
 
     let mut protocol_by_tag: BTreeMap<String, String> = BTreeMap::new();
@@ -3168,7 +3164,7 @@ fn validate_and_rewrite_observatory(
                 let text = timeout.as_str().ok_or(CompileError::InvalidRoute)?;
                 if !text.is_empty() {
                     let ns = parse_go_duration_ns(text).ok_or(CompileError::InvalidRoute)?;
-                    if !(0..=MAX_TIMEOUT_NS).contains(&ns) {
+                    if ns != 0 && !(MIN_TIMEOUT_NS..=MAX_TIMEOUT_NS).contains(&ns) {
                         return Err(CompileError::InvalidRoute);
                     }
                 }

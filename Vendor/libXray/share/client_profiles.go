@@ -639,13 +639,6 @@ func validateImportClientPolicy(raw []byte) error {
 	})
 }
 
-// envFields are the JSON fields (lowercase) whose Xray types (Address, PortList, PortRange) read
-// a value written as env:NAME from the core's environment; DNS "servers" strings and "hosts"
-// values are addresses too.
-var envFields = map[string]bool{"address": true, "port": true, "listen": true, "rewriteaddress": true,
-	"clientip": true, "ip": true, "sourceport": true, "localport": true, "vlessroute": true,
-	"remoteports": true, "qtype": true, "servers": true, "hosts": true}
-
 // envField returns the envFields name key decodes into, or "". Xray's JSON decoder
 // matches names by Unicode case folding, so "addreſs" fills Address too.
 func envField(key string) string {

@@ -1,0 +1,7 @@
+{
+  "safeTcpFinalMasks": ["filter", "fragment", "header-custom", "sudoku", "xmc"],
+  "safeUdpFinalMasks": ["filter", "mkcp-legacy", "noise", "salamander", "sudoku", "udphop"],
+  "allowedClientTransports": ["", "raw", "tcp", "xhttp", "splithttp", "kcp", "mkcp", "grpc", "ws", "websocket", "httpupgrade", "hysteria"],
+  "clientProxyProtocols": ["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "tuic", "shadowquic", "wireguard", "amneziawg"],
+  "envFields": ["address", "port", "listen", "rewriteaddress", "clientip", "ip", "sourceport", "localport", "vlessroute", "remoteports", "qtype", "servers", "hosts"]
+}

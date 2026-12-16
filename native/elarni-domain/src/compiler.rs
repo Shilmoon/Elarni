@@ -302,20 +302,9 @@ pub(crate) fn normalize_legacy_reality_names(value: &mut Value) -> Result<(), Co
 }
 
 pub(crate) fn is_client_protocol(protocol: &str) -> bool {
-    matches!(
-        protocol,
-        "vless"
-            | "vmess"
-            | "trojan"
-            | "shadowsocks"
-            | "socks"
-            | "http"
-            | "hysteria"
-            | "tuic"
-            | "shadowquic"
-            | "wireguard"
-            | "amneziawg"
-    )
+    crate::profile::provider_policy_lists()
+        .client_proxy_protocols
+        .contains(protocol)
 }
 
 pub(crate) fn outbound_host(settings: &serde_json::Map<String, Value>) -> Option<String> {
