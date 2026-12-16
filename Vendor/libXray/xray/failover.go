@@ -291,7 +291,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 	if sched == nil {
 		if coreProbeScheduler != nil && timings.spacing == coreProbeScheduler.MinKeySpacing() {
 			if runningConfig != "" {
-				coreProbeScheduler.UpdateConfigDescriptors(runningConfig)
+				coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 			}
 			sched = coreProbeScheduler
 		} else {
@@ -306,7 +306,7 @@ func startFailover(spec FailoverSpec, timings failoverTimings) error {
 			}
 			sched = NewProbeScheduler(opts)
 			if runningConfig != "" {
-				sched.UpdateConfigDescriptors(runningConfig)
+				sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 			}
 			ownsScheduler = true
 		}

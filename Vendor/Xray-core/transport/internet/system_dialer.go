@@ -3,8 +3,10 @@ package internet
 import (
 	"context"
 	goerrors "errors"
+	gonet "net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,6 +24,9 @@ var (
 	Controllers           []func(network, address string, c syscall.RawConn) error
 	ControllersLock       sync.Mutex
 	effectiveSystemDialer SystemDialer = &DefaultSystemDialer{}
+	// systemDialResolver is nil in production (using net.DefaultResolver); tests may install
+	// a deterministic resolver to exercise multi-IP hostname dialing without external DNS.
+	systemDialResolver *gonet.Resolver
 )
 
 // RequiredSocketController is an embedding hook set before starting the core.
@@ -227,17 +232,23 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		LocalAddr:       resolveSrcAddr(dest.Network, src),
 		KeepAlive:       keepAlive,
 		KeepAliveConfig: keepAliveConfig,
+		Resolver:        systemDialResolver,
 	}
-	if isScheduledProbe(ctx) {
+	scheduledProbe := isScheduledProbe(ctx)
+	if scheduledProbe {
 		dialer.FallbackDelay = -1
 	}
 
 	probeDialObserver := session.ProbeDialObserverFromContext(ctx)
-	if sockopt != nil || len(Controllers) > 0 || RequiredSocketController != nil || probeDialObserver != nil {
+	if sockopt != nil || len(Controllers) > 0 || RequiredSocketController != nil || probeDialObserver != nil || scheduledProbe {
 		if sockopt != nil && sockopt.TcpMptcp {
 			dialer.SetMultipathTCP(true)
 		}
+		var probeAttempted atomic.Bool
 		dialer.Control = func(network, address string, c syscall.RawConn) error {
+			if scheduledProbe && !probeAttempted.CompareAndSwap(false, true) {
+				return errors.New("scheduled probe single physical dial attempt exhausted")
+			}
 			if probeDialObserver != nil {
 				if err := probeDialObserver(ctx, network, address); err != nil {
 					return err
@@ -296,6 +307,15 @@ func WithAdapter(dialer SystemDialerAdapter) SystemDialer {
 }
 
 func (v *SimpleSystemDialer) Dial(ctx context.Context, src net.Address, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	if isScheduledProbe(ctx) && dest.Address.Family().IsDomain() {
+		resolver := systemDialResolver
+		if resolver == nil {
+			resolver = gonet.DefaultResolver
+		}
+		if ips, err := resolver.LookupIPAddr(ctx, dest.Address.Domain()); err == nil && len(ips) > 0 {
+			dest.Address = net.IPAddress(ips[0].IP)
+		}
+	}
 	if obs := session.ProbeDialObserverFromContext(ctx); obs != nil {
 		if err := obs(ctx, dest.Network.SystemString(), dest.NetAddr()); err != nil {
 			return nil, err

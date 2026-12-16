@@ -484,6 +484,7 @@ type activeProbeSlot struct {
 	keySet         map[string]struct{}
 	pendingDial    bool
 	dialCount      int
+	waitingDynamic int
 	released       bool
 	waitAbortErr   error
 }
@@ -527,6 +528,7 @@ type probeWaiter struct {
 }
 
 type flightSubscriber struct {
+	parentCtx     context.Context
 	enqueuedAt    time.Time
 	queueDeadline time.Time
 	onAdmitted    func(ProbeAdmission)
@@ -537,6 +539,11 @@ type flightSubscriber struct {
 	terminal bool
 	result   ProbeResult
 	notifyCh chan struct{}
+}
+
+type flightAdmittedCallback struct {
+	sub *flightSubscriber
+	cb  func(ProbeAdmission)
 }
 
 type inFlightProbe struct {
@@ -614,6 +621,7 @@ type ProbeScheduler struct {
 	wg         sync.WaitGroup
 
 	descMu      sync.RWMutex
+	descVersion uint64
 	descConfig  string
 	primaryTag  string
 	descriptors map[string]OutboundProbeDescriptor
@@ -869,6 +877,14 @@ func (s *ProbeScheduler) failQueuedFlightLocked(f *inFlightProbe, err error) {
 
 func (s *ProbeScheduler) failAllDynamicWaitersLocked(err error) {
 	for i, dw := range s.dynamicWaiters {
+		if dw.slot != nil {
+			if dw.slot.waitingDynamic > 0 {
+				dw.slot.waitingDynamic--
+			}
+			if dw.slot.waitAbortErr == nil {
+				dw.slot.waitAbortErr = err
+			}
+		}
 		trySendErr(dw.resCh, err)
 		s.dynamicWaiters[i] = nil
 	}
@@ -977,6 +993,7 @@ func (s *ProbeScheduler) Run(parent context.Context, req ProbeRequest, fn func(c
 				return ProbeResult{Outcome: ProbeOutcomeRateLimited, Err: ErrProbeRateLimited}
 			}
 			sub := &flightSubscriber{
+				parentCtx:  parent,
 				enqueuedAt: now,
 				onAdmitted: req.OnAdmitted,
 				isLeader:   false,
@@ -1021,6 +1038,7 @@ func (s *ProbeScheduler) Run(parent context.Context, req ProbeRequest, fn func(c
 		}
 
 		sub := &flightSubscriber{
+			parentCtx:  parent,
 			enqueuedAt: now,
 			onAdmitted: req.OnAdmitted,
 			isLeader:   true,
@@ -1281,7 +1299,7 @@ func (s *ProbeScheduler) cancelFlightSubscriber(f *inFlightProbe, sub *flightSub
 	return cancelRes
 }
 
-func (s *ProbeScheduler) executeFlight(f *inFlightProbe, onAdmitted []func(ProbeAdmission)) {
+func (s *ProbeScheduler) executeFlight(f *inFlightProbe, onAdmitted []flightAdmittedCallback) {
 	defer s.wg.Done()
 	defer f.cancelFn(nil)
 
@@ -1292,20 +1310,21 @@ func (s *ProbeScheduler) executeFlight(f *inFlightProbe, onAdmitted []func(Probe
 		scheduler:         s,
 		slot:              f.slot,
 	}
-	for _, cb := range onAdmitted {
-		cb(adm)
+	for _, item := range onAdmitted {
+		s.mu.Lock()
+		cancelled := item.sub.terminal || (item.sub.parentCtx != nil && item.sub.parentCtx.Err() != nil)
+		s.mu.Unlock()
+		if cancelled {
+			continue
+		}
+		item.cb(adm)
 	}
 	probeCtx, cancelTimeout := withClockTimeout(f.cancelCtx, s.clock, f.networkTimeout, errProbeNetworkTimeout)
 	runRes := f.fn(probeCtx, adm)
+	waitAbortErr := s.captureWaitAbort(f.slot, f.cancelCtx, probeCtx)
 	cancelTimeout()
 
 	completedAt := s.clock.Now()
-	var waitAbortErr error
-	if f.slot != nil {
-		s.mu.Lock()
-		waitAbortErr = f.slot.waitAbortErr
-		s.mu.Unlock()
-	}
 	res := buildProbeResult(f.cancelCtx, probeCtx, adm, completedAt, runRes, waitAbortErr)
 
 	s.mu.Lock()
@@ -1349,16 +1368,35 @@ func (s *ProbeScheduler) executeInline(
 
 	probeCtx, cancelTimeout := withClockTimeout(baseCtx, s.clock, networkTimeout, errProbeNetworkTimeout)
 	runRes := fn(probeCtx, adm)
+	waitAbortErr := s.captureWaitAbort(adm.slot, baseCtx, probeCtx)
 	cancelTimeout()
 
 	completedAt := s.clock.Now()
-	var waitAbortErr error
-	if adm.slot != nil {
-		s.mu.Lock()
-		waitAbortErr = adm.slot.waitAbortErr
-		s.mu.Unlock()
-	}
 	return buildProbeResult(baseCtx, probeCtx, adm, completedAt, runRes, waitAbortErr)
+}
+
+func (s *ProbeScheduler) captureWaitAbort(slot *activeProbeSlot, baseCtx, probeCtx context.Context) error {
+	if slot == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot.waitAbortErr != nil {
+		return slot.waitAbortErr
+	}
+	if slot.waitingDynamic > 0 {
+		var abortErr error
+		if baseCtx != nil && baseCtx.Err() != nil {
+			abortErr = classifyDialWaitContextError(baseCtx)
+		} else if probeCtx != nil && probeCtx.Err() != nil {
+			abortErr = classifyDialWaitContextError(probeCtx)
+		} else {
+			abortErr = ErrProbeQueueTimeout
+		}
+		slot.waitAbortErr = abortErr
+		return abortErr
+	}
+	return nil
 }
 
 func buildProbeResult(baseCtx, probeCtx context.Context, adm ProbeAdmission, completedAt time.Time, runRes ProbeRunResult, waitAbortErr error) ProbeResult {
@@ -1665,10 +1703,11 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 	}
 
 	// Break circular hold-and-wait before checking dynamic IP readiness: drop pendingDialByKey
-	// and release any stale previously-learned speculative IP keys that do not match ipKey,
-	// then immediately dispatch any dynamic waiter unblocked by those releases.
-	s.releasePendingAndStaleSpeculativeLocked(slot, ipKey)
-	s.dispatchDynamicWaitersLocked(now)
+	// and release any stale previously-learned speculative IP keys that do not match ipKey.
+	// Defer waking other dynamic waiters until AFTER this slot either completes its own dial
+	// start (stamping lastStart on any confirmed speculative key) or queues into dynamicWaiters,
+	// so another probe waiting on the same confirmed key cannot start at the exact same timestamp.
+	confirmedSpecKey := s.releasePendingAndStaleSpeculativeLocked(slot, ipKey)
 
 	newKey := ""
 	if ipKey != "" {
@@ -1688,6 +1727,8 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 		}
 	} else if newKey != "" {
 		spacingKeys = []string{newKey}
+	} else if confirmedSpecKey != "" {
+		spacingKeys = []string{confirmedSpecKey}
 	}
 
 	if s.canStartDialLocked(newKey, spacingKeys, now) {
@@ -1703,8 +1744,9 @@ func (s *ProbeScheduler) markDialStart(ctx context.Context, slot *activeProbeSlo
 		slot:        slot,
 		resCh:       make(chan error, 1),
 	}
+	slot.waitingDynamic++
 	s.dynamicWaiters = append(s.dynamicWaiters, dw)
-	s.rearmTimerLocked(now)
+	s.processLocked(now)
 	s.mu.Unlock()
 
 	select {
@@ -1746,7 +1788,7 @@ func classifyDialWaitContextError(ctx context.Context) error {
 	return ErrProbeCancelled
 }
 
-func (s *ProbeScheduler) releasePendingAndStaleSpeculativeLocked(slot *activeProbeSlot, actualIPKey string) {
+func (s *ProbeScheduler) releasePendingAndStaleSpeculativeLocked(slot *activeProbeSlot, actualIPKey string) string {
 	if slot.pendingDial {
 		slot.pendingDial = false
 		for _, k := range slot.baseKeys {
@@ -1758,7 +1800,13 @@ func (s *ProbeScheduler) releasePendingAndStaleSpeculativeLocked(slot *activePro
 		}
 	}
 	if len(slot.speculativeSet) == 0 {
-		return
+		return ""
+	}
+	confirmedSpecKey := ""
+	if actualIPKey != "" {
+		if _, wasSpec := slot.speculativeSet[actualIPKey]; wasSpec {
+			confirmedSpecKey = actualIPKey
+		}
 	}
 	kept := slot.allKeys[:0]
 	for _, k := range slot.allKeys {
@@ -1783,6 +1831,7 @@ func (s *ProbeScheduler) releasePendingAndStaleSpeculativeLocked(slot *activePro
 	if actualIPKey != "" {
 		delete(slot.speculativeSet, actualIPKey)
 	}
+	return confirmedSpecKey
 }
 
 func (s *ProbeScheduler) canStartDialLocked(newKey string, spacingKeys []string, now time.Time) bool {
@@ -1838,14 +1887,29 @@ func (s *ProbeScheduler) dispatchDynamicWaitersLocked(now time.Time) {
 	kept := s.dynamicWaiters[:0]
 	for _, dw := range s.dynamicWaiters {
 		if dw.slot.released {
+			if dw.slot.waitingDynamic > 0 {
+				dw.slot.waitingDynamic--
+			}
+			if dw.slot.waitAbortErr == nil {
+				dw.slot.waitAbortErr = ErrProbeCancelled
+			}
 			trySendErr(dw.resCh, ErrProbeCancelled)
 			continue
 		}
 		if dw.slot.netGen != s.netGen {
+			if dw.slot.waitingDynamic > 0 {
+				dw.slot.waitingDynamic--
+			}
+			if dw.slot.waitAbortErr == nil {
+				dw.slot.waitAbortErr = ErrProbeNetworkChanged
+			}
 			trySendErr(dw.resCh, ErrProbeNetworkChanged)
 			continue
 		}
 		if s.canStartDialLocked(dw.newKey, dw.spacingKeys, now) {
+			if dw.slot.waitingDynamic > 0 {
+				dw.slot.waitingDynamic--
+			}
 			s.completeSlotDialStartLocked(dw.slot, dw.newKey, now)
 			trySendErr(dw.resCh, nil)
 			continue
@@ -1861,6 +1925,9 @@ func (s *ProbeScheduler) dispatchDynamicWaitersLocked(now time.Time) {
 func (s *ProbeScheduler) removeDynamicWaiterLocked(target *dynamicKeyWaiter) {
 	for i, dw := range s.dynamicWaiters {
 		if dw == target {
+			if dw.slot != nil && dw.slot.waitingDynamic > 0 {
+				dw.slot.waitingDynamic--
+			}
 			copy(s.dynamicWaiters[i:], s.dynamicWaiters[i+1:])
 			s.dynamicWaiters[len(s.dynamicWaiters)-1] = nil
 			s.dynamicWaiters = s.dynamicWaiters[:len(s.dynamicWaiters)-1]
@@ -2193,12 +2260,12 @@ func (s *ProbeScheduler) admitWaiterLocked(w *probeWaiter, now time.Time) {
 		f.admitted = true
 		f.admittedAt = now
 		f.queueWait = queueWait
-		var callbacks []func(ProbeAdmission)
+		var callbacks []flightAdmittedCallback
 		for _, sub := range f.subscribers {
 			if !sub.terminal {
 				sub.admitted = true
 				if sub.onAdmitted != nil {
-					callbacks = append(callbacks, sub.onAdmitted)
+					callbacks = append(callbacks, flightAdmittedCallback{sub: sub, cb: sub.onAdmitted})
 				}
 			}
 		}
@@ -2769,13 +2836,12 @@ func ReserveProbeStart(ctx context.Context, req ProbeReserveRequest) (ProbeReser
 		resolvedTag = tag
 		expectedHandler = h
 	}
+	if cfg != "" {
+		sched.UpdateConfigDescriptorsVersioned(cfg, coreConfigSeq)
+	}
+	staticBefore, desc, ok := sched.OutboundDescriptorSnapshot(resolvedTag)
 	coreServerMu.Unlock()
 
-	if cfg != "" {
-		sched.UpdateConfigDescriptors(cfg)
-	}
-	staticBefore := sched.staticDescriptorKeys(resolvedTag)
-	desc, ok := sched.OutboundDescriptor(resolvedTag)
 	if !ok && req.Target.Group == nil {
 		return ProbeReserveResponse{}, fmt.Errorf("%w: target outbound is not installed", ErrPolicyInvalid)
 	}
@@ -2844,13 +2910,12 @@ func revalidateExternalPermitTarget(
 			return fmt.Errorf("%w: target outbound changed or removed while reservation was queued", ErrPolicySessionChanged)
 		}
 	}
-	cfg := runningConfig
-	coreServerMu.Unlock()
-
-	if cfg != "" {
-		sched.UpdateConfigDescriptors(cfg)
+	if runningConfig != "" {
+		sched.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 	}
 	staticAfter := sched.staticDescriptorKeys(resolvedTag)
+	coreServerMu.Unlock()
+
 	if !slices.Equal(expectedStaticKeys, staticAfter) {
 		return fmt.Errorf("%w: target descriptor changed while reservation was queued", ErrPolicySessionChanged)
 	}
@@ -2877,19 +2942,45 @@ func ReleaseProbeStart(req ProbeReleaseRequest) (ProbeReleaseResponse, error) {
 }
 
 // UpdateConfigDescriptors refreshes the scheduler's in-memory outbound probe descriptors
-// whenever the compiled Xray config changes (startup or live reload).
+// for standalone schedulers. Once a versioned core config has been published via
+// UpdateConfigDescriptorsVersioned, unversioned calls cannot downgrade it.
 func (s *ProbeScheduler) UpdateConfigDescriptors(configJSON string) {
+	s.UpdateConfigDescriptorsVersioned(configJSON, 0)
+}
+
+// UpdateConfigDescriptorsVersioned refreshes the scheduler's in-memory outbound probe descriptors
+// with a monotonic version guard so delayed callers carrying older configs can never overwrite
+// newer descriptors.
+func (s *ProbeScheduler) UpdateConfigDescriptorsVersioned(configJSON string, version uint64) {
 	if s == nil {
 		return
 	}
 	s.descMu.RLock()
-	unchanged := s.descConfig == configJSON
+	if version > 0 && version < s.descVersion {
+		s.descMu.RUnlock()
+		return
+	}
+	if version == 0 && s.descVersion > 0 {
+		s.descMu.RUnlock()
+		return
+	}
+	unchanged := s.descConfig == configJSON && (version == 0 || version <= s.descVersion)
 	s.descMu.RUnlock()
 	if unchanged {
 		return
 	}
 	descs, primary := extractOutboundProbeDescriptors(configJSON)
 	s.descMu.Lock()
+	if version > 0 {
+		if version < s.descVersion {
+			s.descMu.Unlock()
+			return
+		}
+		s.descVersion = version
+	} else if s.descVersion > 0 {
+		s.descMu.Unlock()
+		return
+	}
 	s.descConfig = configJSON
 	s.primaryTag = primary
 	s.descriptors = descs
@@ -2941,24 +3032,32 @@ func (s *ProbeScheduler) staticDescriptorKeys(tag string) []string {
 	return slices.Clone(desc.Keys)
 }
 
-// OutboundDescriptor returns the in-memory probe descriptor for outbound tag, enriched with any
-// dynamically resolved IP addresses observed for that outbound in the current network generation.
-func (s *ProbeScheduler) OutboundDescriptor(tag string) (OutboundProbeDescriptor, bool) {
+// OutboundDescriptorSnapshot returns both the static config descriptor keys and the
+// dynamically enriched OutboundProbeDescriptor from one consistent descriptor read.
+func (s *ProbeScheduler) OutboundDescriptorSnapshot(tag string) ([]string, OutboundProbeDescriptor, bool) {
 	if s == nil || tag == "" {
-		return OutboundProbeDescriptor{}, false
+		return nil, OutboundProbeDescriptor{}, false
 	}
 	s.descMu.RLock()
 	desc, ok := s.descriptors[tag]
 	s.descMu.RUnlock()
 	if !ok {
-		return OutboundProbeDescriptor{}, false
+		return nil, OutboundProbeDescriptor{}, false
 	}
+	staticKeys := slices.Clone(desc.Keys)
 	keys := slices.Clone(desc.Keys)
 	s.mu.Lock()
 	keys, _ = s.enrichKeysWithDynamicIPsLocked(tag, keys, nil)
 	s.mu.Unlock()
 	desc.Keys = keys
-	return desc, true
+	return staticKeys, desc, true
+}
+
+// OutboundDescriptor returns the in-memory probe descriptor for outbound tag, enriched with any
+// dynamically resolved IP addresses observed for that outbound in the current network generation.
+func (s *ProbeScheduler) OutboundDescriptor(tag string) (OutboundProbeDescriptor, bool) {
+	_, desc, ok := s.OutboundDescriptorSnapshot(tag)
+	return desc, ok
 }
 
 func extractOutboundProbeDescriptors(configJSON string) (map[string]OutboundProbeDescriptor, string) {

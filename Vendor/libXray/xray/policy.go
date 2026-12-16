@@ -2328,12 +2328,12 @@ func ProbePolicyMember(ctx context.Context, req PolicyMemberProbeRequest) (Probe
 	expectedBalancer := group.Balancer
 	expectedTag := member.Tag
 	authoritativeDNSView := activePolicyDNSViewLocked(server, pol, req.DNSView)
+	if cfg != "" {
+		sched.UpdateConfigDescriptorsVersioned(cfg, coreConfigSeq)
+	}
+	_, desc, _ := sched.OutboundDescriptorSnapshot(expectedTag)
 	coreServerMu.Unlock()
 
-	if cfg != "" {
-		sched.UpdateConfigDescriptors(cfg)
-	}
-	desc, _ := sched.OutboundDescriptor(expectedTag)
 	keys := desc.Keys
 	if len(keys) == 0 {
 		keys = []string{"outbound:" + strings.ToLower(expectedTag)}

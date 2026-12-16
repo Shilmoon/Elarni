@@ -220,7 +220,6 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 		sessionID = newRandomSessionID()
 	}
 	scheduler := NewProbeScheduler(DefaultProbeSchedulerOptions(sessionID, internet.PathGeneration()))
-	scheduler.UpdateConfigDescriptors(configJSON)
 	if policy != nil {
 		policy.scheduler = scheduler
 	}
@@ -230,6 +229,8 @@ func runXrayFromJSON(configJSON string, manifestRaw json.RawMessage, hasManifest
 	rules, rest := perAppGate(configJSON)
 
 	coreServerMu.Lock()
+	coreConfigSeq++
+	scheduler.UpdateConfigDescriptorsVersioned(configJSON, coreConfigSeq)
 	coreServer, coreRuleSets, corePolicy = server, sets, policy
 	coreSessionID, coreProbeScheduler, coreProbePathUnsub = sessionID, scheduler, pathUnsub
 	// A tun that is gone ends the core for the apps: they are told rather than left to ask.
@@ -261,7 +262,7 @@ func ActiveProbeScheduler() *ProbeScheduler {
 		return nil
 	}
 	if coreProbeScheduler != nil && runningConfig != "" {
-		coreProbeScheduler.UpdateConfigDescriptors(runningConfig)
+		coreProbeScheduler.UpdateConfigDescriptorsVersioned(runningConfig, coreConfigSeq)
 	}
 	return coreProbeScheduler
 }

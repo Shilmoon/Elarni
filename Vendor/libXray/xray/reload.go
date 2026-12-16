@@ -29,7 +29,12 @@ import (
 var ErrRestartNeeded = errors.New("restart_needed")
 
 // runningConfig is the configuration the running core was started with, or last reloaded to.
-var runningConfig string
+// coreConfigSeq is a monotonically increasing version incremented under coreServerMu whenever
+// runningConfig changes so delayed readers can never overwrite newer scheduler descriptors.
+var (
+	runningConfig string
+	coreConfigSeq uint64
+)
 
 // routingChange is what a configuration changes against the running one, when the running core
 // can take it: the outbounds to add and the tags to remove. The rules are replaced as a whole.
@@ -476,9 +481,10 @@ func ReloadRouting(configJSON string) error {
 	for _, tag := range change.removed {
 		removeOutboundHandler(manager, tag)
 	}
+	coreConfigSeq++
 	runningConfig = configJSON
 	if coreProbeScheduler != nil {
-		coreProbeScheduler.UpdateConfigDescriptors(configJSON)
+		coreProbeScheduler.UpdateConfigDescriptorsVersioned(configJSON, coreConfigSeq)
 	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)
@@ -704,9 +710,10 @@ func ReloadRoutingWithPolicy(configJSON string, manifestRaw json.RawMessage, exp
 	nextSession.manualChoices = corePolicy.manualChoices
 	nextSession.scheduler = corePolicy.scheduler
 	corePolicy = nextSession
+	coreConfigSeq++
 	runningConfig = configJSON
 	if coreProbeScheduler != nil {
-		coreProbeScheduler.UpdateConfigDescriptors(configJSON)
+		coreProbeScheduler.UpdateConfigDescriptorsVersioned(configJSON, coreConfigSeq)
 	}
 	replacedGate = &PerAppGate{rules: tunnelRules, rest: tunnelRest}
 	tunnelRules, tunnelRest = perAppGate(configJSON)

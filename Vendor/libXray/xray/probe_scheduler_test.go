@@ -3054,3 +3054,624 @@ func TestProbeSchedulerCancelledCoalescedFollowerInOnAdmittedNeverReceivesFailur
 	sched.Stop()
 	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
 }
+
+// Regression for Verify Edge Case #1 (Item 2): if routing/balancer selection switches from
+// outbound A to outbound B while PingRunningCore is queued, the admitted callback MUST abort
+// without dialing A and re-queue against B's hostname/SNI keys so B is properly paced and capped.
+func TestPingRunningCoreRouteSwitchWhileQueuedRequeuesAndPacesNewOutbound(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendSrv := &http.Server{Handler: mux}
+	go backendSrv.Serve(backendLn)
+	t.Cleanup(func() { _ = backendSrv.Close() })
+	backendAddr := backendLn.Addr().String()
+
+	startConnectProxy := func(hits *atomic.Int32) int {
+		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				hits.Add(1)
+				go func(conn net.Conn) {
+					defer conn.Close()
+					buf := make([]byte, 4096)
+					if _, rerr := conn.Read(buf); rerr != nil {
+						return
+					}
+					up, derr := net.Dial("tcp", backendAddr)
+					if derr != nil {
+						return
+					}
+					defer up.Close()
+					_, _ = conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						b := make([]byte, 4096)
+						for {
+							n, rerr := conn.Read(b)
+							if n > 0 {
+								if _, werr := up.Write(b[:n]); werr != nil {
+									return
+								}
+							}
+							if rerr != nil {
+								return
+							}
+						}
+					}()
+					b2 := make([]byte, 32*1024)
+					for {
+						n, rerr := up.Read(b2)
+						if n > 0 {
+							if _, werr := conn.Write(b2[:n]); werr != nil {
+								break
+							}
+						}
+						if rerr != nil {
+							break
+						}
+					}
+					_ = conn.Close()
+					<-done
+				}(c)
+			}
+		}()
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+
+	var hitsA, hitsB atomic.Int32
+	portA := startConnectProxy(&hitsA)
+	portB := startConnectProxy(&hitsB)
+
+	cfgRaw, _ := json.Marshal(map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"dns": map[string]any{
+			"hosts": map[string]any{
+				"proxy-a.local": "198.51.100.1",
+				"proxy-b.local": "127.0.0.1",
+			},
+		},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"balancers": []any{
+				map[string]any{
+					"tag":      "elarni-failover",
+					"selector": []string{"elarni-exact:ob-a", "elarni-exact:ob-b"},
+				},
+			},
+			"rules": []any{
+				map[string]any{
+					"type":        "field",
+					"network":     "tcp,udp",
+					"balancerTag": "elarni-failover",
+				},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{
+				"tag":      "ob-a",
+				"protocol": "http",
+				"settings": map[string]any{"address": "proxy-a.local", "port": portA},
+				"streamSettings": map[string]any{
+					"network":     "tcp",
+					"security":    "none",
+					"tlsSettings": map[string]any{"serverName": "sni-a.example"},
+					"sockopt":     map[string]any{"domainStrategy": "UseIP"},
+				},
+			},
+			map[string]any{
+				"tag":      "ob-b",
+				"protocol": "http",
+				"settings": map[string]any{"address": "proxy-b.local", "port": portB},
+				"streamSettings": map[string]any{
+					"network":     "tcp",
+					"security":    "none",
+					"tlsSettings": map[string]any{"serverName": "sni-b.example"},
+					"sockopt":     map[string]any{"domainStrategy": "UseIP"},
+				},
+			},
+		},
+	})
+	if err := RunXrayFromJSON(string(cfgRaw)); err != nil {
+		t.Fatal(err)
+	}
+
+	coreServerMu.Lock()
+	routes := coreServer.GetFeature(routing.RouterType()).(*router.Router)
+	coreServerMu.Unlock()
+	if _, err := routes.Select("elarni-failover", "ob-a", ""); err != nil {
+		t.Fatalf("Select(ob-a) failed: %v", err)
+	}
+
+	sched := ActiveProbeScheduler()
+	sessID := ActiveCoreSessionID()
+	netGen := sched.NetworkGeneration()
+	ttl := int64(5000)
+
+	// Fill MaxPerKeyConcurrency (2) on ob-a so PingRunningCore queues against ob-a.
+	pA1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-a"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart pA1: %v", err)
+	}
+	pA2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-a"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart pA2: %v", err)
+	}
+
+	pingDone := make(chan error, 1)
+	go func() {
+		_, _, perr := PingRunningCore(context.Background(), 2, "http://route-switch.test/ping", "GET", 0, &nodep.ExpectedResponse{Status: 204})
+		pingDone <- perr
+	}()
+	waitCondition(t, 2*time.Second, "PingRunningCore queued against ob-a", func() bool {
+		return sched.Stats().Queued == 1
+	})
+
+	// While queued against ob-a, switch Recovery selection to ob-b AND hold ob-b's cap busy!
+	if _, err := routes.Select("elarni-failover", "ob-b", ""); err != nil {
+		t.Fatalf("Select(ob-b) failed: %v", err)
+	}
+	pB1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-b"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart pB1: %v", err)
+	}
+	pB2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-b"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart pB2: %v", err)
+	}
+
+	// Release ob-a permits -> PingRunningCore must detect route change, skip dialing ob-a,
+	// and re-queue against ob-b!
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: pA1.PermitID})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: pA2.PermitID})
+
+	waitCondition(t, 2*time.Second, "PingRunningCore re-queued behind ob-b permits", func() bool {
+		st := sched.Stats()
+		return st.ActivePermits == 2 && st.Queued == 1
+	})
+	if hitsA.Load() != 0 || hitsB.Load() != 0 {
+		t.Fatalf("PingRunningCore dialed prematurely while ob-b permits held: hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
+	}
+
+	// Release ob-b permits -> PingRunningCore dials ob-b and succeeds!
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: pB1.PermitID})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: pB2.PermitID})
+
+	if perr := <-pingDone; perr != nil {
+		t.Fatalf("PingRunningCore after route switch to ob-b failed: %v", perr)
+	}
+	if hitsA.Load() != 0 || hitsB.Load() == 0 {
+		t.Fatalf("unexpected proxy hits after route switch: hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
+	}
+
+	// Immediately verify ob-b's hostname & SNI keys are paced (>= 500ms spacing charged)!
+	for _, key := range []string{"sni-b.example", "proxy-b.local"} {
+		resB := sched.Run(context.Background(), ProbeRequest{
+			Keys:           []string{key},
+			MaxQueueWait:   10 * time.Millisecond,
+			BypassCache:    true,
+			BypassCoalesce: true,
+		}, func(context.Context, ProbeAdmission) ProbeRunResult {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+		if resB.Outcome != ProbeOutcomeQueueTimeout {
+			t.Fatalf("new routed outbound key %s was not paced after route switch: %+v", key, resB)
+		}
+	}
+}
+
+// Regression for Verify Edge Case #2b (Item 3): with per-key concurrency 2, when Probe A holds
+// speculative IP X pending its first dial and Probe B waits for X in dynamicWaiters, confirming
+// X on A's first dial MUST record lastStart[X] = now BEFORE waking B so startB - startA >= 500ms.
+func TestProbeSchedulerConfirmedSpeculativeIPSpacesWaitingDynamicProbe500ms(t *testing.T) {
+	beforeGoroutines := baselineGoroutines()
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-confirm-spec",
+		MaxGlobalConcurrency: 4,
+		MaxPerKeyConcurrency: 2,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "tag-a", Keys: []string{"host-a.example"}})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "tag-b", Keys: []string{"host-b.example"}})
+
+	// Warm up tag-a so it learns IP X (198.51.100.55) as a speculative dynamic IP.
+	warm := sched.Run(context.Background(), ProbeRequest{
+		Keys: []string{"host-a.example"}, OutboundTag: "tag-a", TrackDialStart: true, BypassCoalesce: true,
+	}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+		if err := adm.MarkDialStart(ctx, "198.51.100.55:443"); err != nil {
+			return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+		}
+		return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+	})
+	if warm.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("warm tag-a failed: %+v", warm)
+	}
+	clock.Advance(DefaultProbeKeySpacing) // now = +500ms
+
+	aEntered := make(chan struct{})
+	allowADial := make(chan struct{})
+	aDialedAt := make(chan time.Duration, 1)
+	releaseA := make(chan struct{})
+	doneA := make(chan ProbeResult, 1)
+
+	// Probe A is admitted at t=500ms holding speculative IP X with pendingDial=true.
+	go func() {
+		doneA <- sched.Run(context.Background(), ProbeRequest{
+			Keys: []string{"host-a.example"}, OutboundTag: "tag-a", TrackDialStart: true, BypassCoalesce: true,
+		}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+			close(aEntered)
+			<-allowADial
+			if err := adm.MarkDialStart(ctx, "198.51.100.55:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			aDialedAt <- clock.Now().Sub(baseTime)
+			<-releaseA
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	<-aEntered
+
+	// Probe B is admitted on host-b.example at t=500ms and tries to dial X -> blocks behind A's pendingDial!
+	bDialedAt := make(chan time.Duration, 1)
+	doneB := make(chan ProbeResult, 1)
+	go func() {
+		doneB <- sched.Run(context.Background(), ProbeRequest{
+			Keys: []string{"host-b.example"}, OutboundTag: "tag-b", TrackDialStart: true, BypassCoalesce: true,
+		}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+			if err := adm.MarkDialStart(ctx, "198.51.100.55:443"); err != nil {
+				return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+			}
+			bDialedAt <- clock.Now().Sub(baseTime)
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	waitCondition(t, 2*time.Second, "probe B queued in dynamicWaiters behind A's pendingDial", func() bool {
+		sched.mu.Lock()
+		n := len(sched.dynamicWaiters)
+		sched.mu.Unlock()
+		return n == 1
+	})
+
+	// Probe A confirms speculative IP X at t=500ms!
+	close(allowADial)
+	startA := <-aDialedAt
+	if startA != 500*time.Millisecond {
+		t.Fatalf("probe A actual dial start = %v, want 500ms", startA)
+	}
+
+	// Probe B MUST NOT start at t=500ms or t=999ms!
+	select {
+	case startB := <-bDialedAt:
+		t.Fatalf("probe B started simultaneously with A at %v (gap=%v < 500ms)", startB, startB-startA)
+	default:
+	}
+	clock.Advance(499 * time.Millisecond)
+	select {
+	case startB := <-bDialedAt:
+		t.Fatalf("probe B started prematurely at %v (gap=%v < 500ms)", startB, startB-startA)
+	default:
+	}
+
+	// At t=1000ms (exactly 500ms after A's actual dial start), Probe B starts while A is still in flight!
+	clock.Advance(1 * time.Millisecond)
+	startB := <-bDialedAt
+	if gap := startB - startA; gap < DefaultProbeKeySpacing {
+		t.Fatalf("probe B started too soon after A confirmed X: startA=%v startB=%v gap=%v", startA, startB, gap)
+	}
+	close(releaseA)
+	if rA, rB := <-doneA, <-doneB; rA.Outcome != ProbeOutcomeSuccess || rB.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("unexpected outcomes: A=%+v B=%+v", rA, rB)
+	}
+	sched.Stop()
+	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+}
+
+// Regression for Verify Edge Case #3 (Item 4): when an asynchronous dispatcher goroutine is still
+// blocked inside MarkDialStart when probeFn returns on deadline (before the observer goroutine
+// writes slot.waitAbortErr), both inline and coalesced paths MUST classify the outcome as
+// non-failure (ProbeOutcomeQueueTimeout), never server failure evidence.
+func TestProbeSchedulerAsyncDispatcherDynamicWaitAbortNeverBecomesFailureEvidence(t *testing.T) {
+	for _, bypassCoalesce := range []bool{true, false} {
+		name := "coalesced"
+		if bypassCoalesce {
+			name = "inline"
+		}
+		t.Run(name, func(t *testing.T) {
+			beforeGoroutines := baselineGoroutines()
+			baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+			clock := newFakeProbeClock(baseTime)
+			sched := NewProbeScheduler(ProbeSchedulerOptions{
+				SessionID:            "sess-async-dyn-" + name,
+				MaxGlobalConcurrency: 4,
+				MaxPerKeyConcurrency: 1,
+				MinKeySpacing:        DefaultProbeKeySpacing,
+				Clock:                clock,
+			})
+
+			holdStarted := make(chan struct{})
+			releaseHold := make(chan struct{})
+			holdDone := make(chan ProbeResult, 1)
+			go func() {
+				holdDone <- sched.Run(context.Background(), ProbeRequest{
+					Keys: []string{"holder-async.example"}, TrackDialStart: true, BypassCoalesce: true,
+				}, func(ctx context.Context, adm ProbeAdmission) ProbeRunResult {
+					if err := adm.MarkDialStart(ctx, "198.51.100.77:443"); err != nil {
+						return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: err}
+					}
+					close(holdStarted)
+					<-releaseHold
+					return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+				})
+			}()
+			<-holdStarted
+
+			for iter := range 20 {
+				var asyncWG sync.WaitGroup
+				obsEntered := make(chan struct{})
+				resCh := make(chan ProbeResult, 1)
+				go func() {
+					resCh <- sched.Run(context.Background(), ProbeRequest{
+						Keys:           []string{fmt.Sprintf("async-waiter-%d.example", iter)},
+						NetworkTimeout: 300 * time.Millisecond,
+						TrackDialStart: true,
+						BypassCoalesce: bypassCoalesce,
+						Compat: ProbeCompatibility{
+							EffectiveServerIdentity: fmt.Sprintf("id-async-%s-%d", name, iter),
+							DNSView:                 "dns",
+							Transport:               "vless|tcp|tls",
+							ProbeTarget:             "http://probe.test/",
+							ProbeType:               ProbeTypeOrdinary,
+						},
+					}, func(dialCtx context.Context, adm ProbeAdmission) ProbeRunResult {
+						// Simulate asynchronous dispatcher.Dispatch: launch MarkDialStart on another
+						// goroutine using a context that is NOT immediately cancelled by dialCtx so
+						// probeFn deterministically returns BEFORE the observer goroutine writes waitAbortErr.
+						obsCtx, obsCancel := context.WithCancel(context.Background())
+						asyncWG.Add(1)
+						go func() {
+							defer asyncWG.Done()
+							defer obsCancel()
+							close(obsEntered)
+							_ = adm.MarkDialStart(obsCtx, "198.51.100.77:443")
+						}()
+						<-obsEntered
+						<-dialCtx.Done()
+						return ProbeRunResult{Outcome: ProbeOutcomeFailed, Err: errors.New("dispatcher timed out")}
+					})
+				}()
+
+				waitCondition(t, 2*time.Second, "async observer queued in dynamicWaiters", func() bool {
+					sched.mu.Lock()
+					n := len(sched.dynamicWaiters)
+					sched.mu.Unlock()
+					return n == 1
+				})
+
+				clock.Advance(300 * time.Millisecond)
+				res := <-resCh
+				asyncWG.Wait()
+				if res.Outcome != ProbeOutcomeQueueTimeout || res.Outcome.IsFailureEvidence() || !errors.Is(res.Err, ErrProbeQueueTimeout) {
+					t.Fatalf("iter %d async dynamic-wait abort returned %+v (failure=%v), want non-failure ProbeOutcomeQueueTimeout",
+						iter, res, res.Outcome.IsFailureEvidence())
+				}
+			}
+
+			close(releaseHold)
+			<-holdDone
+			sched.Stop()
+			assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+		})
+	}
+}
+
+// Regression for Verify Edge Case #4 (Item 6): versioned descriptor publication strictly under
+// coreServerMu prevents a delayed/stale config from overwriting newer descriptors or letting
+// ReserveProbeStart bypass the installed target's hostname/SNI pacing keys.
+func TestProbeSchedulerVersionedDescriptorsIgnoreStaleConfigAndReserveAtomically(t *testing.T) {
+	t.Cleanup(func() { _ = StopXray() })
+
+	v1CfgObj := map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"rules":          []any{},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "direct", "protocol": "freedom"},
+		},
+	}
+	v1Raw, _ := json.Marshal(v1CfgObj)
+	if err := RunXrayFromJSON(string(v1Raw)); err != nil {
+		t.Fatal(err)
+	}
+
+	v2CfgObj := map[string]any{
+		"log": map[string]any{"loglevel": "none"},
+		"routing": map[string]any{
+			"domainStrategy": "AsIs",
+			"rules": []any{
+				map[string]any{"type": "field", "domain": []string{"full:v2.example"}, "outboundTag": "ob-v2"},
+			},
+		},
+		"outbounds": []any{
+			map[string]any{"tag": "direct", "protocol": "freedom"},
+			map[string]any{
+				"tag":      "ob-v2",
+				"protocol": "http",
+				"settings": map[string]any{"address": "v2-host.local", "port": 18080},
+				"streamSettings": map[string]any{
+					"network":     "tcp",
+					"security":    "none",
+					"tlsSettings": map[string]any{"serverName": "v2-sni.example"},
+				},
+			},
+		},
+	}
+	v2Raw, _ := json.Marshal(v2CfgObj)
+	if err := ReloadRouting(string(v2Raw)); err != nil {
+		t.Fatalf("ReloadRouting to v2 failed: %v", err)
+	}
+
+	sched := ActiveProbeScheduler()
+	sessID := ActiveCoreSessionID()
+	netGen := sched.NetworkGeneration()
+
+	// Simulate delayed callers attempting to republish older v1 config (both unversioned and lower version).
+	sched.UpdateConfigDescriptors(string(v1Raw))
+	sched.UpdateConfigDescriptorsVersioned(string(v1Raw), 1)
+
+	// Descriptor for ob-v2 MUST remain intact with v2-sni.example and v2-host.local!
+	staticKeys, desc, ok := sched.OutboundDescriptorSnapshot("ob-v2")
+	if !ok || !slices.Contains(staticKeys, "v2-sni.example") || !slices.Contains(desc.Keys, "v2-host.local") {
+		t.Fatalf("stale config overwrote newer v2 descriptor: ok=%v static=%v desc=%+v", ok, staticKeys, desc)
+	}
+
+	// ReserveProbeStart on ob-v2 with omitted keys MUST atomically enforce v2-sni.example!
+	ttl := int64(5000)
+	p1, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-v2"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart ob-v2 p1: %v", err)
+	}
+	p2, err := ReserveProbeStart(context.Background(), ProbeReserveRequest{
+		Session: sessID, NetworkGeneration: netGen, Target: &ProbeReserveTarget{OutboundTag: "ob-v2"}, TTLMs: &ttl,
+	})
+	if err != nil {
+		t.Fatalf("ReserveProbeStart ob-v2 p2: %v", err)
+	}
+
+	coreRes := sched.Run(context.Background(), ProbeRequest{
+		Keys:           []string{"v2-sni.example"},
+		MaxQueueWait:   20 * time.Millisecond,
+		BypassCache:    true,
+		BypassCoalesce: true,
+	}, func(context.Context, ProbeAdmission) ProbeRunResult {
+		return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+	})
+	if coreRes.Outcome != ProbeOutcomeQueueTimeout {
+		t.Fatalf("core probe on v2-sni.example bypassed ReserveProbeStart permits: %+v", coreRes)
+	}
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p1.PermitID})
+	_, _ = ReleaseProbeStart(ProbeReleaseRequest{Session: sessID, PermitID: p2.PermitID})
+}
+
+// Regression for Verify Edge Case #5 (Item 7): when multiple queued coalesced subscribers are
+// admitted together and subscriber #2 is cancelled while subscriber #1's OnAdmitted callback is
+// blocking, subscriber #2's OnAdmitted callback MUST NOT execute.
+func TestProbeSchedulerCancelledQueuedFollowerOnAdmittedCallbackNeverRuns(t *testing.T) {
+	beforeGoroutines := baselineGoroutines()
+	baseTime := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	clock := newFakeProbeClock(baseTime)
+	sched := NewProbeScheduler(ProbeSchedulerOptions{
+		SessionID:            "sess-cancel-cb",
+		MaxGlobalConcurrency: 4,
+		MaxPerKeyConcurrency: 1,
+		MinKeySpacing:        DefaultProbeKeySpacing,
+		Clock:                clock,
+	})
+	sched.RegisterTargetDescriptor(OutboundProbeDescriptor{Tag: "cb-ob", Keys: []string{"coal-cb.example"}})
+
+	// Hold coal-cb.example busy so both coalesced subscribers wait in queue together.
+	ttl := int64(500)
+	if _, err := sched.ReserveExternal(context.Background(), ProbeReserveRequest{
+		Session: "sess-cancel-cb", NetworkGeneration: 0, Target: &ProbeReserveTarget{OutboundTag: "cb-ob"}, TTLMs: &ttl,
+	}); err != nil {
+		t.Fatalf("ReserveExternal: %v", err)
+	}
+
+	compat := ProbeCompatibility{
+		EffectiveServerIdentity: "id-cancel-cb",
+		DNSView:                 "dns",
+		Transport:               "vless|tcp|tls",
+		ProbeTarget:             "http://probe.test/",
+		ProbeType:               ProbeTypeOrdinary,
+	}
+
+	f1InOnAdmitted := make(chan struct{})
+	releaseF1OnAdmitted := make(chan struct{})
+	f1Done := make(chan ProbeResult, 1)
+	go func() {
+		f1Done <- sched.Run(context.Background(), ProbeRequest{
+			Keys:   []string{"coal-cb.example"},
+			Compat: compat,
+			OnAdmitted: func(ProbeAdmission) {
+				close(f1InOnAdmitted)
+				<-releaseF1OnAdmitted
+			},
+		}, func(context.Context, ProbeAdmission) ProbeRunResult {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	waitCondition(t, 2*time.Second, "subscriber 1 queued", func() bool { return sched.Stats().Queued == 1 })
+
+	var f2OnAdmittedCalls atomic.Int32
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	f2Done := make(chan ProbeResult, 1)
+	go func() {
+		f2Done <- sched.Run(ctx2, ProbeRequest{
+			Keys:   []string{"coal-cb.example"},
+			Compat: compat,
+			OnAdmitted: func(ProbeAdmission) {
+				f2OnAdmittedCalls.Add(1)
+			},
+		}, func(context.Context, ProbeAdmission) ProbeRunResult {
+			return ProbeRunResult{Outcome: ProbeOutcomeSuccess}
+		})
+	}()
+	waitCondition(t, 2*time.Second, "subscriber 2 coalesced onto queued flight", func() bool {
+		sched.mu.Lock()
+		n := sched.activeSubscribers
+		sched.mu.Unlock()
+		return n == 1
+	})
+
+	// Expire permit -> flight is admitted and executes subscriber #1's OnAdmitted first.
+	clock.Advance(500 * time.Millisecond)
+	<-f1InOnAdmitted
+
+	// Cancel subscriber #2 while subscriber #1's OnAdmitted is still blocking!
+	cancel2()
+	if r2 := <-f2Done; r2.Outcome != ProbeOutcomeCancelled || r2.Outcome.IsFailureEvidence() {
+		t.Fatalf("cancelled subscriber 2 = %+v, want ProbeOutcomeCancelled", r2)
+	}
+
+	// Unblock subscriber #1's OnAdmitted -> executeFlight must skip subscriber #2's callback!
+	close(releaseF1OnAdmitted)
+	if r1 := <-f1Done; r1.Outcome != ProbeOutcomeSuccess {
+		t.Fatalf("subscriber 1 = %+v, want ProbeOutcomeSuccess", r1)
+	}
+	if got := f2OnAdmittedCalls.Load(); got != 0 {
+		t.Fatalf("cancelled subscriber 2 OnAdmitted ran %d times, want 0", got)
+	}
+
+	sched.Stop()
+	assertNoSchedulerGoroutineLeak(t, beforeGoroutines)
+}

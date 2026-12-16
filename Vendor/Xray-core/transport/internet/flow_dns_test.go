@@ -2,8 +2,10 @@ package internet
 
 import (
 	"context"
+	"encoding/binary"
 	gonet "net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -156,6 +158,169 @@ func TestScheduledProbeMultiAddressSinglePhysicalDial(t *testing.T) {
 		}
 		if got := attempts.Load(); got != 1 {
 			t.Fatalf("DialUDPCandidates attempts on scheduled probe = %d, want 1", got)
+		}
+	})
+}
+
+type stubSystemDialerAdapter struct {
+	calls atomic.Int32
+	last  atomic.Value
+}
+
+func (a *stubSystemDialerAdapter) Dial(_, address string) (net.Conn, error) {
+	a.calls.Add(1)
+	a.last.Store(address)
+	return nil, context.DeadlineExceeded
+}
+
+// startMultiIPDNSStub answers every UDP DNS A query with two distinct loopback A records
+// (127.0.0.1 and 127.0.0.2) and AAAA queries with NOERROR/0 answers so Go's net.Dialer
+// exercises multi-IP serial address iteration deterministically without external DNS.
+func startMultiIPDNSStub(t *testing.T) *gonet.Resolver {
+	t.Helper()
+	pc, err := gonet.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, rerr := pc.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			// Find end of QNAME.
+			qEnd := 12
+			for qEnd < n && buf[qEnd] != 0 {
+				qEnd += int(buf[qEnd]) + 1
+			}
+			if qEnd+5 > n {
+				continue
+			}
+			qType := binary.BigEndian.Uint16(buf[qEnd+1 : qEnd+3])
+			questionEnd := qEnd + 5
+
+			resp := make([]byte, 0, questionEnd+32)
+			resp = append(resp, buf[:questionEnd]...)
+			// Standard response, recursion available, NOERROR.
+			resp[2] = 0x81
+			resp[3] = 0x80
+			if qType == 1 { // Type A
+				binary.BigEndian.PutUint16(resp[6:8], 2) // ANCOUNT = 2
+				for _, ip := range [][4]byte{{127, 0, 0, 1}, {127, 0, 0, 2}} {
+					resp = append(resp,
+						0xc0, 0x0c, // pointer to QNAME at offset 12
+						0x00, 0x01, // TYPE A
+						0x00, 0x01, // CLASS IN
+						0x00, 0x00, 0x00, 0x3c, // TTL 60s
+						0x00, 0x04, // RDLENGTH 4
+						ip[0], ip[1], ip[2], ip[3],
+					)
+				}
+			} else {
+				binary.BigEndian.PutUint16(resp[6:8], 0)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	stubAddr := pc.LocalAddr().String()
+	return &gonet.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (gonet.Conn, error) {
+			var d gonet.Dialer
+			return d.DialContext(ctx, "udp", stubAddr)
+		},
+	}
+}
+
+// Regression for PR 17 Verify Edge Case #2a: with nil sockopt, Go's net.Dialer.DialContext
+// iterates multi-IP hostnames serially after failure (dialSerial). DefaultSystemDialer.Dial
+// MUST guard dialer.Control on all scheduled probes (even when sockopt == nil and
+// probeDialObserver == nil) so at most one physical socket connect is attempted per Dial.
+func TestDefaultSystemDialerNilSockoptMultiIPHostnameSingleAttempt(t *testing.T) {
+	resolver := startMultiIPDNSStub(t)
+	prevResolver := systemDialResolver
+	systemDialResolver = resolver
+	t.Cleanup(func() { systemDialResolver = prevResolver })
+
+	ln, err := gonet.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := net.Port(ln.Addr().(*gonet.TCPAddr).Port)
+	_ = ln.Close()
+
+	dest := net.TCPDestination(net.DomainAddress("multi.serial.test"), port)
+	d := &DefaultSystemDialer{}
+
+	t.Run("nil_sockopt_with_observer", func(t *testing.T) {
+		var attempts atomic.Int32
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ctx = session.ContextWithProbeDialObserver(ctx, func(_ context.Context, _, _ string) error {
+			attempts.Add(1)
+			return nil
+		})
+		conn, dialErr := d.Dial(ctx, nil, dest, nil)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if dialErr == nil {
+			t.Fatal("DefaultSystemDialer.Dial unexpectedly succeeded against closed port")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("DefaultSystemDialer.Dial serial multi-IP attempts with observer = %d, want 1", got)
+		}
+	})
+
+	t.Run("nil_sockopt_probe_without_observer", func(t *testing.T) {
+		var ctrlCalls atomic.Int32
+		prevReq := RequiredSocketController
+		RequiredSocketController = func(_, _ string, _ syscall.RawConn) error {
+			ctrlCalls.Add(1)
+			return nil
+		}
+		t.Cleanup(func() { RequiredSocketController = prevReq })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ctx = session.ContextWithProbe(ctx)
+		conn, dialErr := d.Dial(ctx, nil, dest, nil)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if dialErr == nil {
+			t.Fatal("DefaultSystemDialer.Dial unexpectedly succeeded against closed port")
+		}
+		if got := ctrlCalls.Load(); got != 1 {
+			t.Fatalf("DefaultSystemDialer.Dial serial multi-IP socket attempts without observer = %d, want 1", got)
+		}
+	})
+
+	t.Run("simple_system_dialer_narrows_multi_ip_domain", func(t *testing.T) {
+		adapter := &stubSystemDialerAdapter{}
+		sd := WithAdapter(adapter)
+		var obsAddr atomic.Value
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ctx = session.ContextWithProbe(ctx)
+		ctx = session.ContextWithProbeDialObserver(ctx, func(_ context.Context, _, addr string) error {
+			obsAddr.Store(addr)
+			return nil
+		})
+		_, _ = sd.Dial(ctx, nil, dest, nil)
+		if got := adapter.calls.Load(); got != 1 {
+			t.Fatalf("SimpleSystemDialer adapter calls = %d, want 1", got)
+		}
+		gotObs, _ := obsAddr.Load().(string)
+		gotAdapter, _ := adapter.last.Load().(string)
+		host, _, herr := gonet.SplitHostPort(gotAdapter)
+		if herr != nil || gonet.ParseIP(host) == nil {
+			t.Fatalf("SimpleSystemDialer did not narrow domain to numeric IP: obs=%q adapter=%q", gotObs, gotAdapter)
 		}
 	})
 }
