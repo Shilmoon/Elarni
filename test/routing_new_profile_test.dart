@@ -56,60 +56,95 @@ Future<void> save(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+/// New profile's dialog: types [name] when given, then Create.
+Future<void> create(WidgetTester tester, {String? name}) async {
+  if (name != null) {
+    await tester.enterText(
+      find.byKey(const Key('routing-new-profile-name')),
+      name,
+    );
+    await tester.pump();
+  }
+  await tester.tap(find.byKey(const Key('routing-new-profile-create')));
+  await tester.pumpAndSettle();
+}
+
 void main() {
-  testWidgets('a New profile whose save fails stays open to save again', (
+  testWidgets('a New profile whose Create fails stays open to create again', (
     tester,
   ) async {
     final control = await mount(tester);
-    final create = control.onCreateRouting!;
+    final stored = control.onCreateRouting!;
     control.onCreateRouting = (content) async {
-      control.onCreateRouting = create;
+      control.onCreateRouting = stored;
       throw PlatformException(code: 'storage_failed');
     };
     await openRoutingOverview(tester);
     await tester.tap(find.byKey(const Key('routing-new-profile')));
     await tester.pumpAndSettle();
-    await save(tester);
-    // The draft stays with the reason, and nothing is stored.
-    expect(find.byType(RoutingEditor), findsOneWidget);
-    expect(find.textContaining('Routing change failed.'), findsWidgets);
+    await create(tester, name: 'Home lab');
+    // The name stays with the reason, and nothing is stored.
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(find.text('Home lab'), findsOneWidget);
+    expect(find.textContaining('Routing change failed.'), findsOneWidget);
     expect(control.routingSnapshot.profiles, isEmpty);
-    await save(tester);
-    expect(find.byType(RoutingEditor), findsNothing);
+    await create(tester);
+    expect(find.byType(AlertDialog), findsNothing);
     expect(control.routingActions, ['create', 'create']);
-    expect(control.routingSnapshot.profiles, hasLength(1));
+    expect(control.routingSnapshot.profiles.single.name, 'Home lab');
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('New profile on an empty Routing page adds one profile and '
-      'shows it without assigning it', (tester) async {
+  testWidgets('New profile asks only for a name, adds the profile and shows '
+      'it on the Routing page without assigning it', (tester) async {
     final control = await mount(tester);
     await openRoutingOverview(tester);
     expect(find.byKey(const Key('routing-no-profiles')), findsOneWidget);
     // Cancel stores nothing.
     await tester.tap(find.byKey(const Key('routing-new-profile')));
     await tester.pumpAndSettle();
-    expect(find.byType(RoutingEditor), findsOneWidget);
-    await tester.tap(find.text('Cancel').last);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    expect(find.byType(RoutingEditor), findsNothing);
+    expect(find.byType(AlertDialog), findsNothing);
     expect(control.routingActions, isEmpty);
 
     await tester.tap(find.byKey(const Key('routing-new-profile')));
     await tester.pumpAndSettle();
-    await save(tester);
+    // The name is ready to be typed over, and nothing is made without one.
+    final field = tester.widget<TextField>(
+      find.byKey(const Key('routing-new-profile-name')),
+    );
+    expect(field.controller!.text, 'My routing');
+    expect(field.controller!.selection.textInside('My routing'), 'My routing');
+    FilledButton button() => tester.widget<FilledButton>(
+      find.byKey(const Key('routing-new-profile-create')),
+    );
+    await tester.enterText(
+      find.byKey(const Key('routing-new-profile-name')),
+      '  ',
+    );
+    await tester.pump();
+    expect(button().onPressed, isNull);
+    await create(tester, name: ' Home lab ');
     expect(control.routingActions, ['create']);
+    final saved =
+        jsonDecode(control.routingSnapshot.profiles.single.json) as Map;
+    expect(saved['Name'], 'Home lab');
+    expect(saved['GlobalProxy'], 'true');
+    // The Routing page stays, showing the new profile and offering it for
+    // the subscription; its rules are not opened.
+    expect(find.byType(AlertDialog), findsNothing);
     expect(find.byType(RoutingEditor), findsNothing);
-    // The page shows the new profile, offering it for the subscription.
     expect(find.byKey(const Key('routing-no-profiles')), findsNothing);
     expect(find.byKey(const Key('routing-viewing')), findsOneWidget);
-    expect(find.textContaining('My routing'), findsWidgets);
+    expect(find.textContaining('Home lab'), findsWidgets);
     expect(control.routingSnapshot.assignments, isEmpty);
 
     // A second New profile is one more profile, even under the same name.
     await tester.tap(find.byKey(const Key('routing-new-profile')));
     await tester.pumpAndSettle();
-    await save(tester);
+    await create(tester, name: 'Home lab');
     expect(control.routingActions, ['create', 'create']);
     expect(control.routingSnapshot.profiles, hasLength(2));
     expect(
@@ -119,15 +154,78 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
-  testWidgets('Rules opens a new profile while none is shown', (tester) async {
+  testWidgets('a name longer than the domain takes is not typed', (
+    tester,
+  ) async {
     await mount(tester);
+    await openRoutingOverview(tester);
+    await tester.tap(find.byKey(const Key('routing-new-profile')));
+    await tester.pumpAndSettle();
+    final name = find.byKey(const Key('routing-new-profile-name'));
+    // 128 bytes: 64 two-byte letters.
+    await tester.enterText(name, 'я' * 64);
+    await tester.enterText(name, 'я' * 65);
+    expect(tester.widget<TextField>(name).controller!.text, 'я' * 64);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Rules names a new profile while none is shown, then opens '
+      'its rules', (tester) async {
+    final control = await mount(tester);
     await openRoutingOverview(tester);
     await tester.tap(find.byKey(const Key('routing-edit-rules')));
     await tester.pumpAndSettle();
+    expect(find.byType(RoutingEditor), findsNothing);
+    await create(tester, name: 'Home lab');
+    expect(control.routingActions, ['create']);
     expect(
       find.descendant(
         of: find.byType(RoutingEditor),
-        matching: find.text('My routing'),
+        matching: find.text('Home lab'),
+      ),
+      findsOneWidget,
+    );
+    // Cancel there keeps the profile, and makes no second one.
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(control.routingSnapshot.profiles, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Rules opens the profile it made, not one a refresh added '
+      'meanwhile', (tester) async {
+    final control = await mount(tester);
+    final stored = control.onCreateRouting!;
+    control.onCreateRouting = (content) async {
+      // A provider's profile arrives while the dialog is open.
+      control.routingSnapshot = const RoutingSnapshot(
+        profiles: [
+          RoutingProfile(
+            id: 'provider',
+            name: 'Provider rules',
+            source: 'provider',
+            edited: false,
+            enabled: true,
+            geofileStatus: 'ready',
+            json: '{"Name":"Provider rules"}',
+          ),
+        ],
+        assignments: {},
+      );
+      return stored(content);
+    };
+    await openRoutingOverview(tester);
+    await tester.tap(find.byKey(const Key('routing-edit-rules')));
+    await tester.pumpAndSettle();
+    await create(tester, name: 'Home lab');
+    expect(control.routingSnapshot.profiles.map((profile) => profile.id), [
+      'provider',
+      'new-2',
+    ]);
+    expect(
+      find.descendant(
+        of: find.byType(RoutingEditor),
+        matching: find.text('Home lab'),
       ),
       findsOneWidget,
     );
@@ -139,15 +237,17 @@ void main() {
   ) async {
     final control = await mount(tester);
     await openSubscriptions(tester);
-    final create = find.byKey(
-      const ValueKey('subscription-new-routing:group'),
-    );
-    await tester.ensureVisible(create);
-    await tester.tap(create);
+    final offer = find.byKey(const ValueKey('subscription-new-routing:group'));
+    await tester.ensureVisible(offer);
+    await tester.tap(offer);
     await tester.pumpAndSettle();
-    await save(tester);
+    await create(tester);
     expect(control.routingActions, ['create']);
+    expect(control.routingSnapshot.profiles.single.name, 'My routing');
     expect(control.routingSnapshot.assignments, isEmpty);
+    // Subscriptions stays, its picker now offering the profile.
+    expect(find.byType(RoutingEditor), findsNothing);
+    expect(offer, findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 

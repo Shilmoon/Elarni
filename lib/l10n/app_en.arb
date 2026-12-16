@@ -119,6 +119,7 @@
   "savingEllipsis": "Saving…",
   "save": "Save",
   "cancel": "Cancel",
+  "create": "Create",
   "expectedHttpStatus": "Expected HTTP status",
   "checkUrl": "Check URL",
   "recoveryTcpFirstHelp": "When a server on UDP or a port other than 443 stops answering, TCP 443 backups go first. If only Russian-entry servers get through, they go first.",

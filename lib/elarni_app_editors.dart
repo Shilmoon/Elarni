@@ -2333,9 +2333,10 @@ extension _HomeEditors on _ElarniHomeState {
   }
 
   /// Opens [profile]'s editor as a view of the Routing page; Cancel and Save
-  /// go back to the view it was opened from. Without a profile it is New
-  /// profile: a draft with the defaults Android and iOS start from, which
-  /// Save adds as one more profile and Cancel leaves unsaved.
+  /// go back to the view it was opened from. Without a profile it is the new
+  /// one Settings > DNS offers: a draft with the defaults Android and iOS
+  /// start from, which Save adds as one more profile and Cancel leaves
+  /// unsaved.
   Future<void> _editStructuredRouting(
     RoutingProfile? profile, {
     int initialSection = 0,
@@ -2439,19 +2440,110 @@ extension _HomeEditors on _ElarniHomeState {
     'FakeDNS': 'false',
   };
 
-  /// New profile's Save: one more profile, which the Routing page then shows
-  /// with Use for the subscription it shows; nothing is assigned.
-  Future<bool> _createRouting(String content) async {
-    String? created;
+  /// New profile's Create, or Save of the draft Settings > DNS opens: one more
+  /// profile, which the Routing page then shows with Use for the subscription
+  /// it shows; nothing is assigned. [created] gets the profile's ID.
+  Future<bool> _createRouting(
+    String content, {
+    void Function(String id)? created,
+  }) async {
+    String? id;
     final saved = await _runRouting(() async {
       final value = await widget.tunnelControl.createRoutingProfile(content);
-      created = value.createdId;
+      id = value.createdId;
       return value;
     });
-    if (saved && mounted && created != null) {
-      _set(() => _viewedRoutingProfile = created);
+    if (saved && id != null) {
+      created?.call(id!);
+      if (mounted) _set(() => _viewedRoutingProfile = id);
     }
     return saved;
+  }
+
+  /// New profile: asks only for its name. Create adds a profile of the
+  /// defaults under it, which the Routing page then shows; the page it was
+  /// asked on stays. [edit] opens its rules next, for Rules' own Edit.
+  Future<void> _nameNewRoutingProfile({bool edit = false}) async {
+    final initial = _newRoutingProfile['Name']!;
+    final controller = TextEditingController(text: initial)
+      ..selection = TextSelection(baseOffset: 0, extentOffset: initial.length);
+    // The profile this dialog made: a refresh may add others meanwhile.
+    String? made;
+    String? error;
+    await _showEditorDialog<void>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) {
+          Future<void> create() async {
+            final name = controller.text.trim();
+            if (_busy || name.isEmpty) return;
+            if (error != null) update(() => error = null);
+            final saved = await _commitEditor(
+              context,
+              () => _createRouting(
+                jsonEncode({..._newRoutingProfile, 'Name': name}),
+                created: (id) => made = id,
+              ),
+            );
+            if (saved == false && context.mounted) {
+              final failure = _takeDialogError();
+              if (failure != null) update(() => error = failure);
+            }
+          }
+
+          return AlertDialog(
+            title: Text(l10n.newRoutingProfile),
+            content: SizedBox(
+              width: 360,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ElarniField(
+                    label: l10n.profileName,
+                    child: TextField(
+                      key: const Key('routing-new-profile-name'),
+                      controller: controller,
+                      autofocus: true,
+                      // The domain takes a name of at most 128 bytes.
+                      inputFormatters: [
+                        TextInputFormatter.withFunction(
+                          (old, next) =>
+                              utf8.encode(next.text.trim()).length > 128
+                              ? old
+                              : next,
+                        ),
+                      ],
+                      onSubmitted: (_) => unawaited(create()),
+                    ),
+                  ),
+                  if (error != null) _dialogError(context, error!),
+                ],
+              ),
+            ),
+            actions: <Widget>[
+              _EditorCancelButton(saving: _editorSaving),
+              ListenableBuilder(
+                listenable: controller,
+                builder: (context, _) => FilledButton(
+                  key: const Key('routing-new-profile-create'),
+                  onPressed: controller.text.trim().isEmpty
+                      ? null
+                      : () => unawaited(create()),
+                  child: Text(l10n.create),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    controller.dispose();
+    if (!edit || !mounted) return;
+    final created = _routing.profiles
+        .where((profile) => profile.id == made)
+        .firstOrNull;
+    if (created != null) await _editStructuredRouting(created);
   }
 
   /// Shows what the editor [editing] was opened from: a Routing view, or

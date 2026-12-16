@@ -655,7 +655,7 @@ internal fun newServerFields(draft: Map<String, String>): JSONObject {
                             if (state.loading) Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(); Text(tr(R.string.opening_your_catalog), Modifier.padding(16.dp)) }
                             else screenStates.SaveableStateProvider("$page/$detail/$id") { when (detail) {
                                 "scanQR" -> QRImportScreen(activity, state.busy)
-                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
+                                "source" -> SourceScreen(catalog, id, activity, state.busy, state.pings, ::navigate, { routingViewed = it }) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "node" -> NodeScreen(catalog, id, activity, state, ::navigate, ::back) { titleText, text, button, destructive, action -> confirmation = Confirmation(titleText, text, action, button, destructive) }
                                 "nodeConfig" -> NodeConfigEditor(catalog, id, state.busy, activity) { back() }
                                 "route" -> RoutingRulesEditor(catalog, catalog.routes.firstOrNull { it.string("id") == id }, state.busy, activity)
@@ -1375,8 +1375,8 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
     }
 }
 
-@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, title: String = tr(R.string.routing_profile),
-    navigate: ((String, String) -> Unit)? = null) {
+@Composable private fun RoutingAssignment(catalog: Catalog, sourceID: String, busy: Boolean, activity: MainActivity, viewRouting: (String) -> Unit, title: String = tr(R.string.routing_profile)) {
+    var creating by rememberSaveable { mutableStateOf(false) }
     val provided = catalog.routes.any { it.string("id") == catalog.assignments.string(sourceID) && it.string("providerSubscriptionId") == sourceID }
     // Inside the tile: below it, the group's rounded clip cut the note's end.
     SettingsChoice(title, catalog.assignments.string(sourceID), listOf("") + catalog.routes.map { it.string("id") },
@@ -1385,12 +1385,13 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)) }} else null) {
         activity.run("assignRouting", obj("id" to sourceID, "routeId" to it))
     }
-    // Nothing to choose yet: New profile makes the first one, which the choice then offers.
-    if (catalog.routes.isEmpty() && navigate != null) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { navigate("route", "") }
+    // Nothing to choose yet: New profile makes the first one, which the choice then offers and the Routing tab shows.
+    if (catalog.routes.isEmpty()) SettingsTile(tr(R.string.new_profile), icon = "add", enabled = !busy) { creating = true }
+    if (creating) NewRoutingProfileDialog(activity, busy, { creating = false }, viewRouting)
 }
 
 @OptIn(ExperimentalFoundationApi::class)
-@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, navigate: (String, String) -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
+@Composable private fun SourceScreen(catalog: Catalog, id: String, activity: MainActivity, busy: Boolean, pings: Map<String, JSONObject>, navigate: (String, String) -> Unit, viewRouting: (String) -> Unit, confirm: (String, String, String, Boolean, () -> Unit) -> Unit) {
     val source = catalog.sources.firstOrNull { it.string("id") == id }
     if (source == null) { EmptyDetail(); return }
     var selecting by rememberSaveable(id) { mutableStateOf(false) }
@@ -1463,7 +1464,7 @@ private fun quota(metadata: JSONObject): Triple<String, String, Float?> {
         if (links.isNotEmpty()) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             links.forEach { (title, url) -> FilledTonalButton({ activity.openURL(url) }, Modifier.heightIn(min = 48.dp)) { Text(title) } }
         }
-        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity, navigate = navigate) }
+        SettingsGroup(tr(R.string.routing)) { RoutingAssignment(catalog, id, busy, activity, viewRouting) }
         SettingsGroup {
             if (remote) {
                 ActionTile(tr(R.string.refresh_2), "refresh", enabled = !busy) { activity.run("refresh", obj("id" to id)) }

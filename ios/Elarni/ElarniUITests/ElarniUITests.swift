@@ -352,8 +352,8 @@ final class ElarniUITests: XCTestCase {
     XCTAssertTrue(local.firstMatch.waitForExistence(timeout: 5))
   }
 
-  // With no routing profile yet, a subscription's routing choice offers New profile, whose Save adds one profile that
-  // the choice then lists, without assigning it.
+  // With no routing profile yet, a subscription's routing choice offers New profile, which asks only for a name; its
+  // Create adds one profile that the choice then lists, without assigning it.
   @MainActor
   func testEmptyRoutingChoiceOffersNewProfile() throws {
     continueAfterFailure = false
@@ -370,10 +370,10 @@ final class ElarniUITests: XCTestCase {
     let create = app.buttons["subscription.newRoutingProfile"]
     reveal(create, in: app)
     create.tap()
-    let save = app.buttons["Save"]
-    XCTAssertTrue(save.waitForExistence(timeout: 5))
-    save.tap()
-    XCTAssertTrue(create.waitForNonExistence(timeout: 10), "the saved profile did not replace New profile")
+    let confirm = app.alerts["New profile"].buttons["Create"]
+    XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+    confirm.tap()
+    XCTAssertTrue(create.waitForNonExistence(timeout: 10), "the new profile did not replace New profile")
     // The choice now offers it and still says the subscription uses none.
     let choice = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Routing profile'")).firstMatch
     XCTAssertTrue(choice.isEnabled)
@@ -435,14 +435,20 @@ final class ElarniUITests: XCTestCase {
     app.launch()
     app.tabBars.buttons["Routing"].tap()
     app.buttons["New profile"].tap()
-    app.buttons["Advanced"].tap()
-    let name = app.textFields["Profile name"]
+    // New profile asks only for a name; nothing is created without one.
+    let alert = app.alerts["New profile"]
+    let name = alert.textFields["Profile name"]
     XCTAssertTrue(name.waitForExistence(timeout: 5))
-    replace(name, text: "Acceptance rules")
-    app.buttons["Save"].tap()
-    // The page shows the new profile.
+    XCTAssertEqual(name.value as? String, "My routing")
+    name.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+    name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "My routing".count))
+    XCTAssertFalse(alert.buttons["Create"].isEnabled)
+    name.typeText("Acceptance rules")
+    alert.buttons["Create"].tap()
+    // The Routing page stays and shows the new profile; its rules are not opened.
     let picker = app.buttons["routing.picker"]
     XCTAssertTrue(picker.waitForExistence(timeout: 10))
+    XCTAssertFalse(app.buttons["Advanced"].exists)
     XCTAssertTrue(picker.label.contains("Acceptance rules"), picker.label)
     routingAction(app, "Edit JSON")
     let json = app.textViews["Routing JSON"]

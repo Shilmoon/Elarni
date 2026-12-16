@@ -347,6 +347,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get cancel => 'Отмена';
 
   @override
+  String get create => 'Создать';
+
+  @override
   String get expectedHttpStatus => 'Ожидаемый HTTP-статус';
 
   @override

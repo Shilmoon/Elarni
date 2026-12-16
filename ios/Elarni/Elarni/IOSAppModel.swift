@@ -1242,6 +1242,22 @@ final class IOSAppModel {
     }
   }
 
+  /// One more profile from `text`, a new profile as the editor writes it, under a free name when another has its name.
+  /// The Routing tab then shows it; nothing is assigned.
+  func addRoutingProfile(_ text: String) async throws {
+    let known = Set(routingProfiles.map(\.id))
+    try await editRouting { _ = try $0.importContent(text, selectedSubscriptionID: selected?.subscriptionID, asNew: true) }
+    reload()
+    if let id = routingProfiles.map(\.id).first(where: { !known.contains($0) }) { routingViewedID = id }
+  }
+
+  /// New profile's Create: the editor's defaults under `name`, as its Save writes them.
+  func createRoutingProfile(named name: String) async throws {
+    var draft = RoutingDraft(nil)
+    draft["Name"] = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    try await addRoutingProfile(prettyJSON(draft.validated()))
+  }
+
   func editRouting(_ mutation: (RoutingStore) throws -> Void) async throws {
     let store = try catalog()
     let previous = try store.routing.beginStaging()

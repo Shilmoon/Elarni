@@ -151,8 +151,8 @@ class RoutingOverview extends StatefulWidget {
   final VoidCallback onEditNetworkRoutes, onEditApps;
   final void Function(RoutingProfile profile, {int section}) onEditProfile;
 
-  /// New profile: an empty draft whose Save adds one more profile.
-  final VoidCallback? onNewProfile;
+  /// New profile: asks for its name and adds it; `edit` opens its rules next.
+  final void Function({bool edit})? onNewProfile;
 
   /// Opens Settings > DNS's Custom DNS, whose Save chooses it for every server.
   final VoidCallback? onCustomDns;
@@ -465,12 +465,15 @@ class _RoutingOverviewState extends State<RoutingOverview> {
               ? null
               : l10n.routingForSubscription(subscriptionName!),
           // A turned-off profile can still be edited before it is turned on;
-          // with none shown, the rules are a new profile's.
+          // with none shown, the rules are a new profile's, named first.
           onEdit: !enabled
               ? null
               : shown != null
               ? () => widget.onEditProfile(shown)
-              : widget.onNewProfile,
+              : switch (widget.onNewProfile) {
+                  final create? => () => create(edit: true),
+                  null => null,
+                },
           editKey: const Key('routing-edit-rules'),
           showEdit: shown != null || widget.onNewProfile != null,
           children: _rules(
@@ -1092,7 +1095,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
       ),
       if (widget.onNewProfile case final create?) ...[
         const SizedBox(width: 12),
-        _newProfileButton(create),
+        _newProfileButton(() => create()),
       ],
     ],
   );
@@ -1125,7 +1128,7 @@ class _RoutingOverviewState extends State<RoutingOverview> {
         IconButton(
           key: const Key('routing-new-profile'),
           tooltip: l10n.newRoutingProfile,
-          onPressed: enabled ? create : null,
+          onPressed: enabled ? () => create() : null,
           icon: const Icon(CupertinoIcons.add, size: 19),
         ),
     ];
