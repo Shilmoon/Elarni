@@ -8,6 +8,8 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/system_proxy.dart';
 
+import 'support/routing_explain_fixture.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -302,6 +304,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        domainSync: RoutePlanFixture.shared.domain,
       );
       addTearDown(proxy.dispose);
       await proxy.request('state');
@@ -716,6 +719,7 @@ void main() {
           return {'revision': '$revision'};
         },
         platformIO: (_, _) async => {},
+        domainSync: RoutePlanFixture.shared.domain,
         domainIO: (operation, payload) async {
           if (operation == 'compileTunnel' || operation == 'compileProfile') {
             return {'configUtf8': jsonEncode(compiledConfig)};
@@ -866,6 +870,7 @@ void main() {
         return {'revision': '$revision'};
       },
       platformIO: (_, _) async => {},
+      domainSync: RoutePlanFixture.shared.domain,
       domainIO: (op, payload) async => switch (op) {
         'compileTunnel' || 'compileProfile' => {
           'configUtf8': jsonEncode({

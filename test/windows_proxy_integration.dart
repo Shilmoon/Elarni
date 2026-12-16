@@ -13481,11 +13481,22 @@ child.stdin.close(); child.wait(timeout=10)
       const RuleMeaning(form: RuleMeaningForm.extFile, file: 'custom.dat', kind: ListKind.networks),
     );
 
+    final routePlan = await fresh.control.routePlan(
+      platform: 'windows',
+      includedRoutes: const ['10.1.2.3/8'],
+      excludedRoutes: const ['10.1.2.3/16'],
+    );
+    expect(routePlan.ok, isTrue);
+    expect(routePlan.canonicalIncluded, const ['10.0.0.0/8']);
+    expect(routePlan.canonicalExcluded, const ['10.1.0.0/16']);
+    expect(routePlan.preview!.included, const ['10.0.0.0/8', '198.18.0.0/15', '198.51.100.252/30']);
+
     Matcher codeIs(String code) => throwsA(isA<PlatformException>().having((e) => e.code, 'code', code));
     await expectLater(fresh.control.routingOverview(profile: '{bad'), codeIs('invalid_routing'));
     await expectLater(fresh.control.routingCheck(profile: '{bad', target: 'example.com'), codeIs('invalid_routing'));
     await expectLater(fresh.request('routingEntries', {'rule': 'domain:ru'}), codeIs('not_a_list_rule'));
     await expectLater(fresh.request('routingOverview', {'unknownField': 1}), codeIs('native_unavailable'));
+    await expectLater(fresh.request('routePlan', {'unknownField': 1}), codeIs('native_unavailable'));
 
     final missingLib = DesktopProxy(
       corePath: corePath, domainPath: '${temporary.path}/missing-elarni-domain',

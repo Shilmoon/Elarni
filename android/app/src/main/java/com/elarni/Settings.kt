@@ -3,8 +3,6 @@ package com.elarni
 import android.net.InetAddresses
 import org.json.JSONArray
 import org.json.JSONObject
-import java.math.BigInteger
-import java.net.Inet4Address
 import java.net.InetAddress
 
 data class SettingField(val key: String, val title: String, val initial: Any,
@@ -360,7 +358,11 @@ object Settings {
         // The core still reads the flag; [DnsChoice] derives it from profileDNSMode.
         put("useDNSFromJSON", true)
     }
-    fun normalize(raw: JSONObject, credentials: JSONObject?): JSONObject {
+    fun normalize(
+        raw: JSONObject,
+        credentials: JSONObject?,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject {
         val value = defaults().merge(raw)
         if (value.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
         // "Current rules / active tunnel" is no longer a choice; it was a proxy test of the selected server.
@@ -374,7 +376,7 @@ object Settings {
         // Custom DNS is saved only as the tunnel reads it, so a refused draft leaves the working settings as they are.
         when (val custom = value.opt("customDNS")) {
             null, JSONObject.NULL -> value.remove("customDNS")
-            is JSONObject -> value.put("customDNS", runCatching { Native.domain("customDns", obj("customDns" to custom)).getJSONObject("customDns") }
+            is JSONObject -> value.put("customDNS", runCatching { domain("customDns", obj("customDns" to custom)).getJSONObject("customDns") }
                 .getOrElse { throw AppFailure("invalid_settings") })
             else -> throw AppFailure("invalid_settings")
         }
@@ -405,13 +407,9 @@ object Settings {
         val trusted = value.optJSONArray("trustedWiFiNetworks") ?: throw AppFailure("invalid_trusted_wifi")
         if (trusted.length() > 64 || (0 until trusted.length()).any { index -> (trusted.get(index) as? String)
                 ?.let { it.isEmpty() || it.toByteArray().size > 32 || it.any { char -> char.code < 32 || char.code == 127 } } ?: true }) throw AppFailure("invalid_trusted_wifi")
-        for (key in listOf("includedRoutes", "excludedRoutes")) {
-            val input = value.optJSONArray(key) ?: throw AppFailure("invalid_settings")
-            if ((0 until input.length()).any { input.get(it) !is String }) throw AppFailure("invalid_settings")
-            val routes = value.strings(key)
-            if (routes.size > 64 || key == "includedRoutes" && routes.isEmpty()) throw AppFailure("invalid_settings")
-            value.put(key, JSONArray(routes.map { Cidr.parse(it).toString() }.distinct()))
-        }
+        val (included, excluded) = RoutePlan.canonicalize(value, domain = domain)
+        value.put("includedRoutes", JSONArray(included))
+        value.put("excludedRoutes", JSONArray(excluded))
         // The per-app part, with the code that says what is wrong with it.
         PerAppList.refusal(value, ElarniApplication.instance.packageName, ::loopback)?.let { throw AppFailure(it) }
         return value
@@ -443,69 +441,159 @@ object Settings {
     }
 }
 
-/** CIDR subtraction gives API 30 the same excluded-route behavior as API 33+. */
-data class Cidr(val address: BigInteger, val bits: Int, val width: Int) {
-    private val end get() = address + BigInteger.ONE.shiftLeft(width - bits) - BigInteger.ONE
-    fun subtract(other: Cidr): List<Cidr> {
-        if (width != other.width || end < other.address || other.end < address) return listOf(this)
-        if (other.address <= address && other.end >= end) return emptyList()
-        val next = bits + 1
-        return Cidr(address, next, width).subtract(other) +
-            Cidr(address + BigInteger.ONE.shiftLeft(width - next), next, width).subtract(other)
-    }
-    fun inet(): InetAddress {
-        val output = ByteArray(width / 8)
-        val bytes = address.toByteArray()
-        val count = minOf(bytes.size, output.size)
-        bytes.copyInto(output, output.size - count, bytes.size - count)
-        return InetAddress.getByAddress(output)
-    }
-    operator fun contains(other: InetAddress): Boolean {
-        val value = BigInteger(1, other.address)
-        return other.address.size * 8 == width && value >= address && value <= end
-    }
-    override fun toString() = "${inet().hostAddress}/$bits"
-    companion object {
-        /** LAN discovery (multicast, the limited broadcast) reaches no device through the tunnel, so it stays on the physical network. */
-        val discovery = listOf("224.0.0.0/4", "255.255.255.255/32", "ff00::/8")
-        fun parse(text: String, resolve: (String) -> InetAddress = Settings::numericAddress): Cidr {
-            val pair = text.trim().split('/')
-            if (pair.size != 2) throw AppFailure("invalid_settings")
-            val address = resolve(pair[0]).address
-            val width = address.size * 8
-            val bits = pair[1].toIntOrNull() ?: throw AppFailure("invalid_settings")
-            if (bits !in 0..width) throw AppFailure("invalid_settings")
-            val value = BigInteger(1, address).shiftRight(width-bits).shiftLeft(width-bits)
-            return Cidr(value, bits, width)
+/** A canonical IPv4 or IPv6 route prefix returned by Rust `routePlan` (`"addr/bits"`). */
+data class RoutePrefix(val address: InetAddress, val bits: Int) {
+    override fun toString() = "${address.hostAddress}/$bits"
+}
+
+/**
+ * Typed bridge to Rust `elarni-domain`'s `routePlan` v1 operation (`native/elarni-domain/src/cidr.rs`).
+ * Kept apart from [Settings], whose titles need the application, so JVM tests can call it with a
+ * fixture-backed [domain] lambda without loading JNI.
+ */
+object RoutePlan {
+    data class Plan(
+        val ok: Boolean,
+        val error: String?,
+        val canonicalIncluded: List<String>,
+        val canonicalExcluded: List<String>,
+        val hasEffectiveRoutes: Boolean,
+        val routesIpv6: Boolean,
+        val requiredRoutes: List<String>,
+        val preview: JSONObject?,
+        val installed: List<String>,
+    )
+
+    fun request(settings: JSONObject, keepDiscovery: Boolean = false): JSONObject {
+        val included = settings.optJSONArray("includedRoutes") ?: throw AppFailure("invalid_settings")
+        val excluded = settings.optJSONArray("excludedRoutes") ?: JSONArray()
+        if ((0 until included.length()).any { included.get(it) !is String } ||
+            (0 until excluded.length()).any { excluded.get(it) !is String }) {
+            throw AppFailure("invalid_settings")
         }
-        /**
-         * What a custom route list always carries: the tunnel's own DNS addresses and the ranges FakeDNS answers from.
-         * Without them no name resolves, or every name resolves to an address that leaves by the physical network.
-         */
-        val required = listOf("198.51.100.252/30", "198.18.0.0/15", "fdfe:dcba:9876::/126", "fc00::/18")
-        // keepDiscovery: Android's Block connections without VPN (lockdown) keeps everything inside the tunnel.
-        fun routes(settings: JSONObject, keepDiscovery: Boolean = false, resolve: (String) -> InetAddress = Settings::numericAddress): List<Cidr> {
-            val listed = (if (settings.optBoolean("includeAllNetworks")) listOf("0.0.0.0/0", "::/0") else settings.strings("includedRoutes")).map { parse(it, resolve) }
-            val excluded = (settings.strings("excludedRoutes") + if (keepDiscovery) emptyList() else discovery).map { parse(it, resolve) }
-            fun left(from: List<Cidr>): List<Cidr> {
-                var routes = from
-                excluded.forEach { exclude ->
-                    routes = routes.flatMap { it.subtract(exclude) }
-                    if (routes.size > 4096) throw AppFailure("invalid_settings")
-                }
-                // VpnService rejects loopback and IPv4-mapped prefixes, and no traffic reaches the VPN through them.
-                return routes.filterNot { route -> route.inet().let { it.isLoopbackAddress || route.width == 128 && it is Inet4Address } }
-            }
-            val remaining = left(listed)
-            // A list whose every route is excluded is refused: what is added below would start a tunnel that carries none of it.
-            if (remaining.isEmpty()) throw AppFailure("invalid_settings")
-            // Preserve the tunnel's own DNS and FakeDNS ranges after subtracting excludedRoutes so exclusions like
-            // fc00::/7 or 198.18.0.0/15 cannot carve them out; IPv6 ranges join only when IPv6 traffic is routed.
-            val routesIPv6 = remaining.any { it.width == 128 }
-            val needed = required.map { parse(it, resolve) }
-                .filter { it.width == 32 || routesIPv6 }
-                .flatMap { range -> remaining.fold(listOf(range)) { acc, existing -> acc.flatMap { it.subtract(existing) } } }
-            return (remaining + needed).distinct()
+        return obj(
+            "platform" to "android",
+            "includedRoutes" to included,
+            "excludedRoutes" to excluded,
+            "includeAllNetworks" to settings.optBoolean("includeAllNetworks", false),
+            "keepDiscovery" to keepDiscovery,
+        )
+    }
+
+    fun decode(reply: JSONObject): Plan {
+        if (reply.opt("schemaVersion") != 1) throw AppFailure("invalid_settings")
+        val ok = reply.opt("ok") as? Boolean ?: throw AppFailure("invalid_settings")
+        val hasEffective = reply.opt("hasEffectiveRoutes") as? Boolean ?: throw AppFailure("invalid_settings")
+        val routesIpv6 = reply.opt("routesIpv6") as? Boolean ?: throw AppFailure("invalid_settings")
+        val error = if (reply.isNull("error")) null else reply.opt("error") as? String ?: throw AppFailure("invalid_settings")
+        fun stringList(source: JSONObject, key: String): List<String> {
+            val array = source.optJSONArray(key) ?: throw AppFailure("invalid_settings")
+            return (0 until array.length()).map { array.get(it) as? String ?: throw AppFailure("invalid_settings") }
         }
+        val rawPreview = reply.opt("preview")
+        val preview = if (rawPreview == null || rawPreview == JSONObject.NULL) {
+            null
+        } else if (rawPreview is JSONObject) {
+            val includeAll = rawPreview.opt("includeAll") as? Boolean ?: throw AppFailure("invalid_settings")
+            val inc = stringList(rawPreview, "included")
+            val exc = stringList(rawPreview, "excluded")
+            obj("included" to JSONArray(inc), "excluded" to JSONArray(exc), "includeAll" to includeAll)
+        } else {
+            throw AppFailure("invalid_settings")
+        }
+        if (ok && preview == null) throw AppFailure("invalid_settings")
+        return Plan(
+            ok = ok,
+            error = error,
+            canonicalIncluded = stringList(reply, "canonicalIncluded"),
+            canonicalExcluded = stringList(reply, "canonicalExcluded"),
+            hasEffectiveRoutes = hasEffective,
+            routesIpv6 = routesIpv6,
+            requiredRoutes = stringList(reply, "requiredRoutes"),
+            preview = preview,
+            installed = stringList(reply, "installed"),
+        )
+    }
+
+    fun plan(
+        settings: JSONObject,
+        keepDiscovery: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): Plan {
+        val payload = request(settings, keepDiscovery = keepDiscovery)
+        val reply = try {
+            domain("routePlan", payload)
+        } catch (_: Exception) {
+            throw AppFailure("invalid_settings")
+        }
+        return decode(reply)
+    }
+
+    /**
+     * Validates CIDR syntax/counts and canonicalizes [settings]' `includedRoutes` and `excludedRoutes`
+     * via Rust `routePlan`. Preserves the distinction between persistent normalization and tunnel
+     * installation: `noEffectiveRoutes` and `tooManyExpandedRoutes` are enforced at [installedRoutes]
+     * once actual lockdown/VPN state is known, so previously saved catalogs remain openable and editable.
+     */
+    fun canonicalize(
+        settings: JSONObject,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): Pair<List<String>, List<String>> {
+        val included = settings.optJSONArray("includedRoutes") ?: throw AppFailure("invalid_settings")
+        val excluded = settings.optJSONArray("excludedRoutes") ?: throw AppFailure("invalid_settings")
+        if (included.length() !in 1..64 || excluded.length() > 64) throw AppFailure("invalid_settings")
+        val result = plan(settings, keepDiscovery = false, domain = domain)
+        val installationOnlyError = result.error == "noEffectiveRoutes" || result.error == "tooManyExpandedRoutes"
+        if (!result.ok && !installationOnlyError || result.canonicalIncluded.isEmpty()) {
+            throw AppFailure("invalid_settings")
+        }
+        return result.canonicalIncluded to result.canonicalExcluded
+    }
+
+    private fun parseCanonicalPrefix(
+        text: String,
+        resolve: (String) -> InetAddress = Settings::numericAddress,
+    ): RoutePrefix {
+        val slash = text.indexOf('/')
+        if (slash <= 0 || slash != text.lastIndexOf('/') || slash == text.lastIndex) {
+            throw AppFailure("invalid_settings")
+        }
+        val bitsText = text.substring(slash + 1)
+        if (!bitsText.all { it in '0'..'9' } || bitsText.length > 1 && bitsText.startsWith('0')) {
+            throw AppFailure("invalid_settings")
+        }
+        val address = resolve(text.substring(0, slash))
+        val bits = bitsText.toIntOrNull() ?: throw AppFailure("invalid_settings")
+        if (bits !in 0..(address.address.size * 8)) throw AppFailure("invalid_settings")
+        return RoutePrefix(address, bits)
+    }
+
+    /** Subtracted VPN routes to install on Android's `VpnService.Builder.addRoute`. */
+    fun installedRoutes(
+        settings: JSONObject,
+        keepDiscovery: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+        resolve: (String) -> InetAddress = Settings::numericAddress,
+    ): List<RoutePrefix> {
+        val result = plan(settings, keepDiscovery = keepDiscovery, domain = domain)
+        if (!result.ok || !result.hasEffectiveRoutes || result.installed.isEmpty()) {
+            throw AppFailure("invalid_settings")
+        }
+        return result.installed.map { parseCanonicalPrefix(it, resolve) }
+    }
+
+    /** Preview routes for `routingCheck`, or `null` outside System VPN or on invalid routes. */
+    fun checkRoutes(
+        settings: JSONObject,
+        keepDiscovery: Boolean = false,
+        domain: (String, JSONObject) -> JSONObject = Native::domain,
+    ): JSONObject? {
+        if (!settings.optBoolean("xrayTunEnabled", true)) return null
+        val result = try {
+            plan(settings, keepDiscovery = keepDiscovery, domain = domain)
+        } catch (_: AppFailure) {
+            return null
+        }
+        return if (result.ok) result.preview else null
     }
 }

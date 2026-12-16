@@ -991,22 +991,7 @@ extension _ProxyCatalog on DesktopProxy {
         throw desktopError('invalid_settings');
       }
     }
-    final included = _canonicalRoutes(settings.includedRoutes);
-    final excluded = _canonicalRoutes(settings.excludedRoutes);
-    final baseIncluded =
-        settings.includeAllNetworks || settings.blockWithoutVPN
-        ? const ['0.0.0.0/0', '::/0']
-        : included;
-    final effectiveExcluded = [
-      ...excluded,
-      if (settings.xrayTunEnabled && !settings.blockWithoutVPN)
-        ...const ['224.0.0.0/4', '255.255.255.255/32', 'ff00::/8'],
-      if (settings.xrayTunEnabled && settings.hideVPNIcon && !_linux)
-        ...const ['0.0.0.0/8', '::/128'],
-    ];
-    if (!hasEffectiveUserRoutes(baseIncluded, effectiveExcluded)) {
-      throw desktopError('invalid_settings');
-    }
+    _planSettingsRoutes(settings);
     if (settings.perAppError case final error?) {
       if (error.cause == 'ownPort') {
         final seen = <String>{};
@@ -1028,32 +1013,43 @@ extension _ProxyCatalog on DesktopProxy {
     }
   }
 
-  List<String> _canonicalRoutes(List<String> routes) => routes
-      .map((value) {
-        final parts = value.trim().split('/');
-        final ip = parts.length == 2
-            ? InternetAddress.tryParse(parts.first)
-            : null;
-        final bits =
-            parts.length == 2 && RegExp(r'^\d{1,3}$').hasMatch(parts.last)
-            ? int.tryParse(parts.last)
-            : null;
-        if (ip == null ||
-            bits == null ||
-            bits > ip.rawAddress.length * 8 ||
-            (ip.rawAddress.length == 16 &&
-                ip.rawAddress.take(10).every((b) => b == 0) &&
-                ip.rawAddress[10] == 255 &&
-                ip.rawAddress[11] == 255))
-          throw desktopError('invalid_settings');
-        final bytes = Uint8List.fromList(ip.rawAddress);
-        for (var bit = bits; bit < bytes.length * 8; bit++) {
-          bytes[bit ~/ 8] &= ~(1 << (7 - bit % 8));
-        }
-        return '${InternetAddress.fromRawAddress(bytes).address}/$bits';
-      })
-      .toSet()
-      .toList();
+  RoutePlanData _planSettingsRoutes(TunnelSettings settings) {
+    if (settings.includedRoutes.isEmpty ||
+        settings.includedRoutes.length > 64 ||
+        settings.excludedRoutes.length > 64 ||
+        settings.routeEnforcementError != null) {
+      throw desktopError('invalid_settings');
+    }
+    final CatalogMap reply;
+    try {
+      reply = _domainRequest(
+        'routePlan',
+        routePlanPayload(
+          platform: _linux ? 'linux' : 'windows',
+          includedRoutes: settings.includedRoutes,
+          excludedRoutes: settings.excludedRoutes,
+          includeAllNetworks: settings.includeAllNetworks,
+          blockWithoutVpn: settings.blockWithoutVPN,
+          hideVpnIcon: settings.xrayTunEnabled && settings.hideVPNIcon && !_linux,
+          keepDiscovery: !settings.xrayTunEnabled || settings.blockWithoutVPN,
+          enforceRoutes: settings.enforceRoutes,
+        ),
+      );
+    } on PlatformException catch (error) {
+      if (error.code == 'native_unavailable') rethrow;
+      throw desktopError('invalid_settings');
+    }
+    final RoutePlanData plan;
+    try {
+      plan = decodeRoutePlan(reply);
+    } on FormatException {
+      throw desktopError('native_unavailable');
+    }
+    if (!plan.ok || !plan.hasEffectiveRoutes) {
+      throw desktopError('invalid_settings');
+    }
+    return plan;
+  }
 
   CatalogMap _domainRequest(String operation, CatalogMap payload) {
     if (_domainSync case final fn?) return fn(operation, payload);

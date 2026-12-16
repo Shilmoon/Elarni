@@ -396,24 +396,30 @@ class AndroidE2E {
         call("settings", obj("settings" to obj("perAppMode" to "bypass", "xrayTunEnabled" to true)))
         val routes = snapshot().settings.put("includedRoutes", JSONArray(listOf("0.0.0.0/0", "::/0"))).put("excludedRoutes", JSONArray(listOf("10.0.0.0/8", "fc00::/7")))
         call("settings", obj("settings" to routes))
-        assertFalse(Cidr.routes(snapshot().settings).any { it.toString() == "0.0.0.0/0" })
+        assertFalse(RoutePlan.installedRoutes(snapshot().settings).any { it.toString() == "0.0.0.0/0" })
         // LAN discovery stays on the physical network, unless lockdown keeps everything in the tunnel.
+        fun RoutePrefix.coversAddress(target: java.net.InetAddress): Boolean {
+            val a = address.address; val b = target.address
+            if (a.size != b.size) return false
+            val shift = a.size * 8 - bits
+            return java.math.BigInteger(1, a).shiftRight(shift) == java.math.BigInteger(1, b).shiftRight(shift)
+        }
         val discovery = listOf("224.0.0.251", "239.255.255.250", "255.255.255.255", "ff02::fb").map(java.net.InetAddress::getByName)
         val unicast = listOf("8.8.8.8", "203.0.113.9", "255.255.255.254", "2001:db8::1").map(java.net.InetAddress::getByName)
-        val open = Cidr.routes(snapshot().settings)
-        assertTrue(discovery.none { address -> open.any { address in it } } && unicast.all { address -> open.any { address in it } })
-        val locked = Cidr.routes(snapshot().settings, keepDiscovery = true)
-        assertTrue((discovery + unicast).all { address -> locked.any { address in it } })
+        val open = RoutePlan.installedRoutes(snapshot().settings)
+        assertTrue(discovery.none { address -> open.any { it.coversAddress(address) } } && unicast.all { address -> open.any { it.coversAddress(address) } })
+        val locked = RoutePlan.installedRoutes(snapshot().settings, keepDiscovery = true)
+        assertTrue((discovery + unicast).all { address -> locked.any { it.coversAddress(address) } })
         // A custom list always carries the tunnel's DNS address and the FakeDNS range; the IPv6 ones join a list that routes IPv6.
-        val custom = { list: List<String> -> Cidr.routes(snapshot().settings.put("includedRoutes", JSONArray(list)).put("excludedRoutes", JSONArray())) }
-        val has = { list: List<Cidr>, ip: String -> list.any { java.net.InetAddress.getByName(ip) in it } }
+        val custom = { list: List<String> -> RoutePlan.installedRoutes(snapshot().settings.put("includedRoutes", JSONArray(list)).put("excludedRoutes", JSONArray())) }
+        val has = { list: List<RoutePrefix>, ip: String -> list.any { it.coversAddress(java.net.InetAddress.getByName(ip)) } }
         val narrow = custom(listOf("10.0.0.0/8"))
         assertTrue(narrow.size == 3 && has(narrow, "198.51.100.254") && has(narrow, "198.18.9.9") && !has(narrow, "fc00::5"))
         val wide = custom(listOf("198.0.0.0/8", "2001:db8::/32"))
         assertTrue(wide.size == 4 && has(wide, "fdfe:dcba:9876::2") && has(wide, "fc00::5"))
         // A list whose every route is excluded is refused, whatever a custom list always carries.
         assertEquals("invalid_settings", expectFailure {
-            Cidr.routes(snapshot().settings.put("includedRoutes", JSONArray(listOf("10.0.0.0/8"))).put("excludedRoutes", JSONArray(listOf("10.0.0.0/8"))))
+            RoutePlan.installedRoutes(snapshot().settings.put("includedRoutes", JSONArray(listOf("10.0.0.0/8"))).put("excludedRoutes", JSONArray(listOf("10.0.0.0/8"))))
         })
         val diagnostic = call("diagnostics").getString("text")
         assertFalse(diagnostic.contains("127.0.0.1")); assertFalse(diagnostic.contains("00000000-0000-4000-8000-000000000001")); assertFalse(diagnostic.contains(selected))

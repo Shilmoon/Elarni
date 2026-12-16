@@ -213,6 +213,7 @@ struct NativeControlChecks {
       _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
       print("PASS macOS legacy covered routes load intact, refuse connect, and allow route recovery")
     }
+    try routePlanContractChecks()
     do {
       _ = try await messenger.call("importClientProfiles", arguments: ["content": "happ://routing/off"])
       throw Failure(message: "a routing link without a selected server was accepted")
@@ -1032,12 +1033,24 @@ struct NativeControlChecks {
       throw Failure(message: "routingDescribe reply mismatch: \(described)")
     }
 
+    let plan = try await messenger.call("routePlan", arguments: [
+      "platform": "macos",
+      "includedRoutes": ["0.0.0.0/0", "::/0"],
+      "excludedRoutes": [],
+    ])
+    guard plan["schemaVersion"] as? Int == 1,
+          plan["ok"] as? Bool == true,
+          (plan["preview"] as? [String: Any])?["includeAll"] as? Bool == true else {
+      throw Failure(message: "routePlan reply mismatch: \(plan)")
+    }
+
     for (method, args, expectedCode) in [
       ("routingOverview", ["profile": "{bad"] as [String: Any], "invalid_routing"),
       ("routingCheck", ["profile": "{bad", "target": "example.com"] as [String: Any], "invalid_routing"),
       ("routingEntries", ["rule": "domain:ru"] as [String: Any], "not_a_list_rule"),
       ("routingOverview", ["unknownField": 1] as [String: Any], "native_unavailable"),
       ("routingLists", ["unknownField": 1] as [String: Any], "native_unavailable"),
+      ("routePlan", ["unknownField": 1] as [String: Any], "native_unavailable"),
     ] {
       do {
         _ = try await messenger.call(method, arguments: args)
@@ -6609,6 +6622,110 @@ struct NativeControlChecks {
     }
     print("PASS under Standard a stopped core restarts live only on the native backend with recovery off; " +
       "otherwise it stays failed with its routes and Connect rule until the user reconnects")
+  }
+
+  /// Replays `native/elarni-domain/tests/fixtures/route_plans.json` against live Rust FFI
+  /// (`RoutingDomainDecoder.request("routePlan", ...)`) and macOS `AppTunnelSettings`.
+  static func routePlanContractChecks() throws {
+    let url = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent() // Checks
+      .deletingLastPathComponent() // macos
+      .deletingLastPathComponent() // repo root
+      .appendingPathComponent("native/elarni-domain/tests/fixtures/route_plans.json")
+    let data = try Data(contentsOf: url)
+    guard let fixture = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let cidrChecks = fixture["cidrChecks"] as? [[String: Any]],
+          let cases = fixture["cases"] as? [[String: Any]] else {
+      throw Failure(message: "failed to parse route_plans.json fixture")
+    }
+    guard cidrChecks.count >= 20 else {
+      throw Failure(message: "expected >= 20 cidrChecks, saw \(cidrChecks.count)")
+    }
+
+    // Pre-existing macOS AppTunnelSettings.canonicalCIDR divergences vs strict Rust:
+    // - Network.IPv6Address accepts IPv4-mapped IPv6 literals and zone IDs (`%en0`).
+    // - Swift Int(_:) accepts `+8` and leading-zero `08`.
+    let macPermissiveAccepted: [String: String] = [
+      "::ffff:192.0.2.1/128": "::ffff:192.0.2.1/128",
+      "::ffff:0:0/96": "::ffff:0.0.0.0/96",
+      "::ffff:192.0.2.1/24": "::/24",
+      "10.0.0.0/+8": "10.0.0.0/8",
+      "10.0.0.0/08": "10.0.0.0/8",
+      "fe80::1%en0/64": "fe80::/64",
+    ]
+    for item in cidrChecks {
+      guard let input = item["input"] as? String else { throw Failure(message: "missing cidrCheck input") }
+      let expected = item["canonical"] as? String
+      let parsed = try? AppTunnelSettings(arguments: ["excludedRoutes": [input]], base: .defaults).excludedRoutes.first
+      if let permissive = macPermissiveAccepted[input] {
+        guard expected == nil, parsed == permissive else {
+          throw Failure(message: "macOS cidrCheck divergence mismatch for '\(input)': got \(String(describing: parsed)), want \(permissive)")
+        }
+        continue
+      }
+      guard parsed == expected else {
+        throw Failure(message: "macOS AppTunnelSettings cidrCheck '\(input)': got \(String(describing: parsed)), want \(String(describing: expected))")
+      }
+    }
+
+    // Live FFI replay across all 5 platforms + macOS AppTunnelSettings parity.
+    let appleIncludeAllV4OnlyCase = "macos: includeAllNetworks with ipv4-only include captures ipv6"
+    var macCases = 0
+    for entry in cases {
+      guard let name = entry["name"] as? String,
+            let payload = entry["payload"] as? [String: Any],
+            let want = entry["response"] as? [String: Any],
+            let platform = payload["platform"] as? String else {
+        throw Failure(message: "malformed route_plans.json case")
+      }
+      let got = try RoutingDomainDecoder.request("routePlan", payload: payload)
+      let gotData = try JSONSerialization.data(withJSONObject: got, options: [.sortedKeys])
+      let wantData = try JSONSerialization.data(withJSONObject: want, options: [.sortedKeys])
+      guard gotData == wantData else {
+        throw Failure(message: "live FFI routePlan mismatch for \(name)")
+      }
+      guard platform == "macos" else { continue }
+      macCases += 1
+
+      let ok = (want["ok"] as? Bool) ?? false
+      let args: [String: Any] = [
+        "includedRoutes": payload["includedRoutes"] ?? [],
+        "excludedRoutes": payload["excludedRoutes"] ?? [],
+        "includeAllNetworks": (payload["includeAllNetworks"] as? Bool) ?? false,
+        "hideVPNIcon": (payload["hideVpnIcon"] as? Bool) ?? false,
+        "enforceRoutes": (payload["enforceRoutes"] as? Bool) ?? false,
+      ]
+      if !ok {
+        let error = want["error"] as? String
+        do {
+          let settings = try AppTunnelSettings(arguments: args, base: .defaults)
+          try settings.validateRoutePolicy()
+          throw Failure(message: "macOS AppTunnelSettings accepted invalid case \(name)")
+        } catch RunnerTunnelError.invalidRouteEnforcement where error == "invalidRouteEnforcement" {
+        } catch RunnerTunnelError.invalidSettings where error != "invalidRouteEnforcement" {
+        }
+        continue
+      }
+
+      let settings = try AppTunnelSettings(arguments: args, base: .defaults)
+      try settings.validateRoutePolicy()
+      guard settings.includedRoutes == (want["canonicalIncluded"] as? [String]),
+            settings.excludedRoutes == (want["canonicalExcluded"] as? [String]) else {
+        throw Failure(message: "macOS canonical routes mismatch for \(name)")
+      }
+      let wantIPv6 = (want["routesIpv6"] as? Bool) ?? false
+      if name == appleIncludeAllV4OnlyCase {
+        guard wantIPv6 && !settings.routesIPv6 else {
+          throw Failure(message: "expected pre-existing macOS routesIPv6 divergence for \(name)")
+        }
+      } else {
+        guard settings.routesIPv6 == wantIPv6 else {
+          throw Failure(message: "macOS routesIPv6 mismatch for \(name): got \(settings.routesIPv6), want \(wantIPv6)")
+        }
+      }
+    }
+    guard macCases >= 8 else { throw Failure(message: "expected >= 8 macos cases, saw \(macCases)") }
+    print("PASS routePlan v1 FFI (\(cases.count) cases) and macOS AppTunnelSettings parity (\(cidrChecks.count) CIDR checks, \(macCases) macOS cases)")
   }
 }
 

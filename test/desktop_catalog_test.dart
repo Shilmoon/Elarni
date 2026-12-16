@@ -7,6 +7,7 @@ import 'package:elarni/desktop_catalog.dart';
 import 'package:elarni/desktop_proxy.dart';
 import 'package:elarni/tunnel_channel.dart';
 
+import 'support/routing_explain_fixture.dart';
 import 'support/subscription_domain.dart';
 
 void main() {
@@ -2597,6 +2598,7 @@ void main() {
         return {};
       },
       platformIO: (_, _) async => {},
+      domainSync: RoutePlanFixture.shared.domain,
     );
     addTearDown(proxy.dispose);
     final base = await proxy.control.tunnelSettings();
@@ -2634,6 +2636,7 @@ void main() {
           return {};
         },
         platformIO: (_, _) async => {},
+        domainSync: RoutePlanFixture.shared.domain,
       );
       addTearDown(proxy.dispose);
       final base = (await proxy.control.tunnelSettings()).copyWith(xrayTunEnabled: true);
