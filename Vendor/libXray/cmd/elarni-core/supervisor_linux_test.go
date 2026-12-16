@@ -123,13 +123,13 @@ func TestLinuxWorkerFixture(t *testing.T) {
 			}
 		}
 	}
-	if linuxWriteFrame(os.Stdout, linuxReply{Ready: true, Adapter: command.Network.Name}) != nil {
+	if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: command.Network.Name}}) != nil {
 		os.Exit(1)
 	}
 	if mode == "events" {
-		_ = linuxWriteFrame(os.Stdout, linuxReply{Logs: []xray.LogEntry{{Seq: 1, Level: "info", Text: "fixture"}}})
-		_ = linuxWriteFrame(os.Stdout, linuxReply{Failover: &xray.FailoverStatus{Seq: 1, Active: "a"}})
-		_ = linuxWriteFrame(os.Stdout, linuxReply{Lost: true})
+		_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Logs: []xray.LogEntry{{Seq: 1, Level: "info", Text: "fixture"}}}})
+		_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Failover: &xray.FailoverStatus{Seq: 1, Active: "a"}}})
+		_ = linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Lost: true}})
 	}
 	// Until the owner closes the input. A reload is answered as the worker does: still running,
 	// with a code when the tunnel cannot take it (here, a request that asks for 1 MB). A pause is
@@ -140,7 +140,7 @@ func TestLinuxWorkerFixture(t *testing.T) {
 			if path := os.Getenv("ELARNI_LINUX_WORKER_PAUSED"); path != "" && os.WriteFile(path, nil, 0o600) != nil {
 				os.Exit(1)
 			}
-			if linuxWriteFrame(os.Stdout, linuxReply{Ready: true}) != nil {
+			if linuxWriteFrame(os.Stdout, linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}) != nil {
 				os.Exit(1)
 			}
 			continue
@@ -148,13 +148,13 @@ func TestLinuxWorkerFixture(t *testing.T) {
 		if err != nil || next.Action != "reload" {
 			break
 		}
-		reply := linuxReply{Ready: true}
+		reply := linuxReply{vpnReplyBase: vpnReplyBase{Ready: true}}
 		if next.Request.MemoryLimitMB == 1 {
 			reply.Error = "vpn_reload_restart"
 		}
 		// As the supervisor answers when no worker runs.
 		if next.Request.MemoryLimitMB == 2 {
-			reply = linuxReply{Error: "vpn_reload_restart"}
+			reply = linuxReply{vpnReplyBase: vpnReplyBase{Error: "vpn_reload_restart"}}
 		}
 		if linuxWriteFrame(os.Stdout, reply) != nil {
 			os.Exit(1)

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -151,7 +152,7 @@ func TestStopVPNCarriesItsGuardFlags(t *testing.T) {
 		go func() {
 			command, _ := readVPNCommand(read)
 			received <- command
-			replies <- vpnReply{Ready: true}
+			replies <- vpnReply{vpnReplyBase: vpnReplyBase{Ready: true}}
 		}()
 		if _, err := stopVPN(json.RawMessage(test.payload)); err != nil {
 			t.Fatalf("stop %s: %v", test.payload, err)
@@ -214,15 +215,15 @@ func startVPNTestChild(t testing.TB) *vpnTestChild {
 				sent += len(data)
 			}
 			child.received <- sent
-			reply := vpnReply{Ready: true, Adapter: "elarni-test"}
+			reply := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-test"}}
 			select {
 			case <-child.fail:
-				reply = vpnReply{Error: "vpn_core_failed"}
+				reply = vpnReply{vpnReplyBase: vpnReplyBase{Error: "vpn_core_failed"}}
 			default:
 				if command.ReuseAssets && !child.held.holds(command.AssetRevision) {
-					reply = vpnReply{Error: errAssetsReleased.Error()}
+					reply = vpnReply{vpnReplyBase: vpnReplyBase{Error: errAssetsReleased.Error()}}
 				} else if child.held.load(command) != nil {
-					reply = vpnReply{Error: "vpn_assets_failed"}
+					reply = vpnReply{vpnReplyBase: vpnReplyBase{Error: "vpn_assets_failed"}}
 				}
 			}
 			replies <- reply
@@ -525,7 +526,7 @@ func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
 	}
 	status := xray.FailoverStatus{Seq: 2, Active: "b", Since: 2000, Switches: 1,
 		Members: []xray.FailoverMember{{Tag: "a", State: "failed", Reason: "silent", FailedAt: 1900}, {Tag: "b", State: "active"}}}
-	if err := writeFrame(write, vpnReply{Failover: &status}); err != nil {
+	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Failover: &status}}); err != nil {
 		t.Fatal(err)
 	}
 	wait("kept the child's status", func() bool { return relayed() != nil })
@@ -540,7 +541,7 @@ func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
 	default:
 	}
 	// A reply still is one, and says the tunnel is up.
-	if err := writeFrame(write, vpnReply{Ready: true, Adapter: "elarni-test"}); err != nil {
+	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-test"}}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -555,7 +556,7 @@ func TestVPNBrokerRelaysTheChildsFailoverStatus(t *testing.T) {
 		t.Fatal("a reply forgot the status")
 	}
 	// A tunnel that ended by itself took its selector with it.
-	if err := writeFrame(write, vpnReply{Lost: true}); err != nil {
+	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Lost: true}}); err != nil {
 		t.Fatal(err)
 	}
 	wait("forgot the status of a lost tunnel", func() bool { return relayed() == nil })
@@ -615,7 +616,7 @@ func TestVPNBrokerKeepsWhySystemDNSIsUnavailable(t *testing.T) {
 		return known && got == ""
 	})
 	// A reply still is one.
-	if err := writeFrame(write, vpnReply{Ready: true, Adapter: "elarni-test"}); err != nil {
+	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-test"}}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -630,7 +631,7 @@ func TestVPNBrokerKeepsWhySystemDNSIsUnavailable(t *testing.T) {
 		t.Fatal("a reply forgot the System DNS state")
 	}
 	// A tunnel that ended by itself took its resolver with it.
-	if err := writeFrame(write, vpnReply{Lost: true}); err != nil {
+	if err := writeFrame(write, vpnReply{vpnReplyBase: vpnReplyBase{Lost: true}}); err != nil {
 		t.Fatal(err)
 	}
 	wait("forgot the System DNS state of a lost tunnel", func() bool {
@@ -797,4 +798,85 @@ func TestPreStartGuardOrderingAndFailureLifecycle(t *testing.T) {
 			t.Fatalf("abandoned registered hook: err=%v called=%d installed=%v", err, called, pre.guard.installed)
 		}
 	})
+}
+
+func TestWindowsFramingErrorMappingAndReloadStream(t *testing.T) {
+	for _, raw := range []string{`{"ready":true,"extra":true}`, `{"ready":true} {"ready":false}`} {
+		var buf bytes.Buffer
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(raw)))
+		buf.WriteString(raw)
+		var reply vpnReply
+		if err := readFrame(&buf, &reply); err == nil || err.Error() != "invalid_vpn_request" {
+			t.Fatalf("ambiguous frame %q: got %v, want invalid_vpn_request", raw, err)
+		}
+	}
+	for _, length := range []uint32{0, maxMessage + 1, 0xffffffff} {
+		var buf bytes.Buffer
+		_ = binary.Write(&buf, binary.LittleEndian, length)
+		var reply vpnReply
+		if err := readFrame(&buf, &reply); err == nil || err.Error() != "invalid_vpn_request" {
+			t.Fatalf("invalid frame size %#x: got %v, want invalid_vpn_request", length, err)
+		}
+	}
+	for name, data := range map[string][]byte{
+		"eof":              nil,
+		"truncated header": {1, 2},
+		"truncated body":   makeRawFrame(t, 32, []byte(`{"ready":t`)),
+	} {
+		var reply vpnReply
+		if err := readFrame(bytes.NewReader(data), &reply); err == nil || err.Error() != "invalid_vpn_request" {
+			t.Fatalf("%s: got %v, want invalid_vpn_request", name, err)
+		}
+	}
+	var oversizedDst bytes.Buffer
+	if err := writeFrame(&oversizedDst, vpnReply{vpnReplyBase: vpnReplyBase{Adapter: strings.Repeat("a", maxMessage)}}); err == nil || err.Error() != "invalid_vpn_request" || oversizedDst.Len() != 0 {
+		t.Fatalf("oversized write: err=%v written=%d", err, oversizedDst.Len())
+	}
+	// Reload failure reply keeps exact pre-refactor Windows JSON field order and leaves subsequent frames intact.
+	reloadFailureBytes, err := json.Marshal(vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-tun-1", Error: "vpn_reload_restart"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantReloadFailure = `{"ready":true,"adapter":"elarni-tun-1","error":"vpn_reload_restart"}`
+	if string(reloadFailureBytes) != wantReloadFailure {
+		t.Fatalf("windows reload reply bytes = %s, want %s", reloadFailureBytes, wantReloadFailure)
+	}
+	lostFailoverBytes, err := json.Marshal(vpnReply{vpnReplyBase: vpnReplyBase{Lost: true, Failover: &xray.FailoverStatus{Seq: 1, Active: "backup"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Index(lostFailoverBytes, []byte(`"lost":true`)) > bytes.Index(lostFailoverBytes, []byte(`"failover":`)) {
+		t.Fatalf("windows lost/failover field order drifted: %s", lostFailoverBytes)
+	}
+	var stream bytes.Buffer
+	reason := ""
+	failedReload := vpnReply{vpnReplyBase: vpnReplyBase{Ready: false, Error: "vpn_reload_failed"}}
+	followUp := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: "elarni-tun-1"}, SystemDNS: &reason}
+	if err := writeFrame(&stream, failedReload); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFrame(&stream, followUp); err != nil {
+		t.Fatal(err)
+	}
+	var gotReload, gotFollow vpnReply
+	if err := readFrame(&stream, &gotReload); err != nil || gotReload.Ready || gotReload.Error != "vpn_reload_failed" {
+		t.Fatalf("reload failure reply: %+v (%v)", gotReload, err)
+	}
+	if err := readFrame(&stream, &gotFollow); err != nil || !gotFollow.Ready || gotFollow.Adapter != "elarni-tun-1" || gotFollow.SystemDNS == nil || *gotFollow.SystemDNS != "" {
+		t.Fatalf("follow-up reply after reload failure: %+v (%v)", gotFollow, err)
+	}
+	// Absent and explicit-null failover both decode cleanly in readVPNRequest and omit failover on handshake.
+	for name, payload := range map[string]string{
+		"absent": `{"configJSON":` + strconv.Quote(testVPNConfig) + `}`,
+		"null":   `{"configJSON":` + strconv.Quote(testVPNConfig) + `,"failover":null}`,
+	} {
+		req, err := readVPNRequest(json.RawMessage(payload))
+		if err != nil || req.Failover != nil {
+			t.Fatalf("readVPNRequest(%s): req=%+v err=%v", name, req, err)
+		}
+		encoded, err := json.Marshal(req.handshake(""))
+		if err != nil || bytes.Contains(encoded, []byte(`"failover"`)) {
+			t.Fatalf("handshake(%s): %s (%v)", name, encoded, err)
+		}
+	}
 }

@@ -595,6 +595,8 @@
         "Vendor/libXray/cmd/elarni-core/update_other.go",
         "Vendor/libXray/cmd/elarni-core/update_test.go",
         "Vendor/libXray/cmd/elarni-core/update_windows.go",
+        "Vendor/libXray/cmd/elarni-core/vpn_ipc.go",
+        "Vendor/libXray/cmd/elarni-core/vpn_ipc_test.go",
         "Vendor/libXray/cmd/elarni-core/vpn_linux.go",
         "Vendor/libXray/cmd/elarni-core/vpn_windows.go",
         "Vendor/libXray/cmd/elarni-core/vpn_windows_test.go",

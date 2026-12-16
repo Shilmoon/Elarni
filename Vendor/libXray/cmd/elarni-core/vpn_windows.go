@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -52,20 +51,6 @@ var vpnBroker struct {
 	replies   chan vpnReply
 }
 
-type vpnRequest struct {
-	Config            string                    `json:"configJSON"`
-	AssetRevision     string                    `json:"assetRevision"`
-	MemoryLimitMB     int                       `json:"memoryLimitMB"`
-	StreamMetrics     bool                      `json:"streamMetrics"`
-	LogLevel          string                    `json:"logLevel"`
-	ReuseSession      bool                      `json:"reuseSession"`
-	TCPMaxConnections int                       `json:"tcpMaxConnections"`
-	UDPMaxConnections int                       `json:"udpMaxConnections"`
-	RoutePolicy       *share.WindowsRoutePolicy `json:"routePolicy"`
-	RecordDiagnostics bool                      `json:"recordDiagnostics"`
-	// The servers the core changes between by itself (failover.go); none without it.
-	Failover *xray.FailoverSpec `json:"failover"`
-}
 type vpnHandshake struct {
 	Version           int                       `json:"version"`
 	Action            string                    `json:"action,omitempty"`
@@ -86,21 +71,14 @@ type vpnHandshake struct {
 }
 
 type vpnReply struct {
-	Ready   bool                 `json:"ready"`
-	Adapter string               `json:"adapter,omitempty"`
-	Error   string               `json:"error,omitempty"`
-	Metrics *xray.RuntimeMetrics `json:"metrics,omitempty"`
-	Logs    []xray.LogEntry      `json:"logs,omitempty"`
-	// The connections view's entries that changed since the last frame.
-	Connections *xray.ConnectionsResult `json:"connections,omitempty"`
-	Lost        bool                    `json:"lost,omitempty"` // the tunnel ended without a stop; the child waits
-	// The failover's status, when it changed.
-	Failover *xray.FailoverStatus `json:"failover,omitempty"`
-	// The child's path generation (SocketPathChanged calls), sent when it changed and first by each tunnel.
-	PathGeneration *uint64 `json:"pathGeneration,omitempty"`
+	vpnReplyBase
 	// Why System DNS is unavailable on this tunnel ("" when it is available; windows_system_dns.go),
 	// sent when it changed and first by each tunnel.
 	SystemDNS *string `json:"systemDNS,omitempty"`
+}
+
+func (r vpnReply) MarshalJSON() ([]byte, error) {
+	return r.vpnReplyBase.marshalWindows(r.SystemDNS)
 }
 
 // SHELLEXECUTEINFOW is pointer-aligned by Go on the supported Windows x64 build.
@@ -161,28 +139,14 @@ func elevate(pipe string) (windows.Handle, error) {
 }
 
 func writeFrame(writer io.Writer, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil || len(data) > maxMessage {
+	err := writeIPCFrame(writer, value)
+	if errors.Is(err, errInvalidIPCFrame) {
 		return errors.New("invalid_vpn_request")
 	}
-	if err := binary.Write(writer, binary.LittleEndian, uint32(len(data))); err != nil {
-		return err
-	}
-	_, err = io.Copy(writer, bytes.NewReader(data))
 	return err
 }
 func readFrame(reader io.Reader, value any) error {
-	var length uint32
-	if binary.Read(reader, binary.LittleEndian, &length) != nil || length == 0 || length > maxMessage {
-		return errors.New("invalid_vpn_request")
-	}
-	data := make([]byte, length)
-	if _, err := io.ReadFull(reader, data); err != nil {
-		return errors.New("invalid_vpn_request")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(value) != nil {
+	if readIPCFrame(reader, value) != nil {
 		return errors.New("invalid_vpn_request")
 	}
 	return nil
@@ -197,13 +161,9 @@ func runVPN(payload json.RawMessage) (any, error) {
 // readVPNRequest reads a tunnel request for a start or a reload. The elevated process checks it
 // again and ends on one it refuses, so nothing it would refuse is sent to it.
 func readVPNRequest(payload json.RawMessage) (vpnRequest, error) {
-	var request vpnRequest
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil || request.MemoryLimitMB < 0 || request.MemoryLimitMB > 4096 ||
-		request.TCPMaxConnections < 0 || request.TCPMaxConnections > 4096 || request.UDPMaxConnections < 0 || request.UDPMaxConnections > 4096 ||
-		request.LogLevel != "" && xray.SetLogLevel(request.LogLevel) != nil {
-		return request, errors.New("invalid_vpn_request")
+	request, err := decodeVPNRequest(payload)
+	if err != nil {
+		return request, err
 	}
 	// Validate before consent and again inside the elevated process.
 	if _, err := share.WindowsTunnelConfig([]byte(request.Config), "elarni-validation", request.RoutePolicy); err != nil {
@@ -764,17 +724,17 @@ func vpnChild(name string, brokerPID uint32) int {
 		case command := <-commands:
 			// This elevated child outlives a tunnel that failed or ended by itself, so
 			// the broker's next connect needs no new consent.
-			reply, fatal := vpnReply{Ready: true}, false
+			reply, fatal := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true}}, false
 			if command.ReuseAssets && !held.holds(command.AssetRevision) {
 				// Given back after the hold, or never here: the broker sends the files.
-				if writeFrame(pipe, vpnReply{Error: errAssetsReleased.Error()}) != nil {
+				if writeFrame(pipe, vpnReply{vpnReplyBase: vpnReplyBase{Error: errAssetsReleased.Error()}}) != nil {
 					return 1
 				}
 				continue
 			}
 			if command.Action == "reload" {
 				// No tunnel runs here: the app starts one.
-				if writeFrame(pipe, vpnReply{Error: reloadCode(xray.ErrRestartNeeded)}) != nil {
+				if writeFrame(pipe, vpnReply{vpnReplyBase: vpnReplyBase{Error: reloadCode(xray.ErrRestartNeeded)}}) != nil {
 					return 1
 				}
 				continue
@@ -789,7 +749,7 @@ func vpnChild(name string, brokerPID uint32) int {
 				switch {
 				case code == 0: // A requested stop is answered even when this child cannot be reused.
 				case ready && !fatal:
-					reply = vpnReply{Lost: true}
+					reply = vpnReply{vpnReplyBase: vpnReplyBase{Lost: true}}
 				case fatal:
 					return 1
 				default:
@@ -917,8 +877,8 @@ func readVPNCommand(pipe io.Reader) (vpnCommand, error) {
 	request := vpnCommand{assets: map[string][]byte{}}
 	if readFrame(pipe, &request.vpnHandshake) != nil || request.Version != 1 || (request.Action != "" && request.Action != "stop" && request.Action != "reload") ||
 		len(request.Assets) > 2 || request.AssetRevision != "" && !assetRevision.MatchString(request.AssetRevision) ||
-		request.ReuseAssets && (request.AssetRevision == "" || len(request.Assets) > 0) || request.MemoryLimitMB < 0 || request.MemoryLimitMB > 4096 ||
-		request.TCPMaxConnections < 0 || request.TCPMaxConnections > 4096 || request.UDPMaxConnections < 0 || request.UDPMaxConnections > 4096 {
+		request.ReuseAssets && (request.AssetRevision == "" || len(request.Assets) > 0) ||
+		!validVPNConnectionLimits(request.MemoryLimitMB, request.TCPMaxConnections, request.UDPMaxConnections) {
 		return request, errors.New("invalid_vpn_request")
 	}
 	for name, size := range request.Assets {
@@ -1273,7 +1233,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 		case command := <-commands:
 			if command.Action == "reload" {
 				// Answered as a running tunnel either way: a refused reload changed nothing.
-				reply := vpnReply{Ready: true, Adapter: iface.Alias()}
+				reply := vpnReply{vpnReplyBase: vpnReplyBase{Ready: true, Adapter: iface.Alias()}}
 				if err := reloadVPNTunnel(&request, command, adapter); err != nil {
 					reply.Error = reloadCode(err)
 				} else {
@@ -1299,7 +1259,7 @@ func runVPNTunnel(pipe io.Writer, parent windows.Handle, request vpnCommand, com
 			// lines that say why go out first.
 			lastLogs := func() {
 				if logs := xray.ReadLogs(logCursor).Entries; len(logs) > 0 {
-					_ = writeFrame(pipe, vpnReply{Logs: logs})
+					_ = writeFrame(pipe, vpnReply{vpnReplyBase: vpnReplyBase{Logs: logs}})
 				}
 			}
 			if !xray.GetXrayState() {
