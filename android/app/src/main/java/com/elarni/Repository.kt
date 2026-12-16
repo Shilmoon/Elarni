@@ -305,6 +305,222 @@ class Repository(private val app: ElarniApplication) {
                 throw error
             }
         }
+        /**
+         * Production rollback driver used by [Repository.apply]. Restores the previous runtime
+         * whenever either a full core restart (`started`) OR an in-place live routing reload
+         * (`liveReloaded`) already mutated the running core before a subsequent `commit`/`persist`
+         * failure or cancellation.
+         */
+        internal fun rollbackAppliedRuntime(
+            error: Exception,
+            started: Boolean,
+            liveReloaded: Boolean,
+            wasRunning: Boolean,
+            engineRunning: () -> Boolean,
+            isDropped: (Exception) -> Boolean,
+            stopRequested: () -> Boolean,
+            isCurrentGeneration: () -> Boolean,
+            reloadBefore: () -> Unit,
+            stopEngine: () -> Unit,
+            startBefore: () -> Unit,
+            onConnected: () -> Unit,
+            onFailed: () -> Unit,
+        ) {
+            if (!started && !liveReloaded && wasRunning && engineRunning()) {
+                if (!isDropped(error)) onConnected()
+                return
+            }
+            if (liveReloaded && !started && wasRunning && engineRunning()) {
+                if (!stopRequested()) {
+                    if (runCatching { reloadBefore() }.isSuccess) {
+                        onConnected()
+                        return
+                    }
+                }
+                runCatching { stopEngine() }
+                if (!stopRequested() && isCurrentGeneration()) {
+                    try {
+                        startBefore()
+                        onConnected()
+                    } catch (_: Exception) {
+                        onFailed()
+                    }
+                } else if (!stopRequested()) {
+                    onFailed()
+                }
+                return
+            }
+            runCatching { stopEngine() }
+            if (isCurrentGeneration() && wasRunning) {
+                try {
+                    startBefore()
+                    onConnected()
+                } catch (_: Exception) {
+                    onFailed()
+                }
+            } else if (!stopRequested()) {
+                onFailed()
+            }
+        }
+        internal data class LivePolicySelectionOutcome(
+            val response: JSONObject,
+            val nextCatalog: Catalog?,
+            val publishedSnapshot: JSONObject?,
+        )
+        /**
+         * Production live `selectPolicyMember` driver used by [Repository.command].
+         * Distinguishes fresh mutations from idempotent `requestId` replays so replaying an older
+         * acknowledged `requestId` never overwrites a newer persisted choice or live UI snapshot,
+         * and invalidates the `requestId` replay entry when catalog persistence fails and compensates.
+         */
+        internal fun applyLivePolicySelection(
+            currentCatalog: Catalog,
+            groupId: String,
+            memberId: String,
+            requestId: String,
+            expectedSession: String?,
+            expectedRevision: Long?,
+            expectedGroupGeneration: Long?,
+            previousSnapshot: JSONObject?,
+            selectLive: (
+                groupId: String,
+                memberId: String,
+                requestId: String,
+                expectedSession: String?,
+                expectedRevision: Long?,
+                expectedGroupGeneration: Long?,
+            ) -> Engine.PolicySelectionResult,
+            invalidateReplay: (requestId: String, failureCode: String) -> Unit,
+            persistCatalog: (Catalog) -> Unit,
+            validateCatalog: (Catalog) -> Unit = { it.validate() },
+            newCompensationRequestId: () -> String = ::newId,
+        ): LivePolicySelectionOutcome {
+            val existingGroup = currentCatalog.policyGroup(groupId)
+            val previousMemberId = existingGroup.string("selectedMemberId").ifEmpty {
+                previousSnapshot?.objects("groups")?.firstOrNull { it.string("groupId") == groupId }?.string("activeMemberId").orEmpty()
+            }
+            val result = selectLive(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+            if (result.replayed) {
+                return LivePolicySelectionOutcome(
+                    response = obj("snapshot" to result.snapshot, "persisted" to true, "replayed" to true),
+                    nextCatalog = null,
+                    publishedSnapshot = null,
+                )
+            }
+            val snap = result.snapshot
+            val nextCatalog = currentCatalog.copy()
+            nextCatalog.ensureV2()
+            nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
+            nextCatalog.data.put("revision", maxOf(currentCatalog.revision + 1L, nextCatalog.revision))
+            validateCatalog(nextCatalog)
+            try {
+                persistCatalog(nextCatalog)
+            } catch (persistErr: Exception) {
+                val failureCode = (persistErr as? AppFailure)?.code ?: "storage_unavailable"
+                invalidateReplay(requestId, failureCode)
+                if (previousMemberId.isNotEmpty() && previousMemberId != memberId) {
+                    val newGen = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.optLong("generation", -1L)?.takeIf { it >= 0L }
+                    runCatching {
+                        selectLive(groupId, previousMemberId, newCompensationRequestId(), snap.string("session"), snap.optLong("revision"), newGen)
+                    }
+                }
+                throw persistErr
+            }
+            return LivePolicySelectionOutcome(
+                response = obj("snapshot" to snap, "persisted" to true),
+                nextCatalog = nextCatalog,
+                publishedSnapshot = snap.copy(),
+            )
+        }
+        /**
+         * Production F3 endpoint recovery completion driver used by [Repository.triggerEndpointRecovery].
+         * Ensures stale/cancelled/moved attempts always release `inFlight`, checks `networkCurrent`
+         * against `attempt.networkGeneration`, and handles failed `restart_needed` replacements
+         * truthfully (attempting rollback or publishing failed state + recovery retry) instead of
+         * swallowing the error while leaving a dead engine reported as connected.
+         */
+        internal fun handleEndpointRecoveryCompletion(
+            attempt: EndpointRecoveryBackoff.Attempt,
+            isGenerationCurrent: () -> Boolean,
+            stopRequested: () -> Boolean,
+            engineRunning: () -> Boolean,
+            networkCurrent: () -> Boolean,
+            abortAttempt: () -> Unit,
+            finishAttempt: () -> Engine.RecoveryOutcome,
+            onRecovered: () -> Unit,
+            rollbackCore: () -> Boolean,
+            onCoreStoppedFailure: (Exception) -> Unit,
+        ): Engine.RecoveryOutcome {
+            if (!isGenerationCurrent() || stopRequested() || !engineRunning() || !networkCurrent()) {
+                abortAttempt()
+                return Engine.RecoveryOutcome.STALE
+            }
+            val outcome = try {
+                finishAttempt()
+            } catch (error: Exception) {
+                if (!engineRunning()) {
+                    val rolledBack = runCatching { rollbackCore() }.getOrDefault(false)
+                    if (!rolledBack) onCoreStoppedFailure(error)
+                } else if (!networkCurrent() || (error is AppFailure && (error.code == PathDecision.MOVED || error.code == "cancelled"))) {
+                    abortAttempt()
+                }
+                return Engine.RecoveryOutcome.STALE
+            }
+            if (outcome == Engine.RecoveryOutcome.RECOVERED) {
+                onRecovered()
+            }
+            return outcome
+        }
+        /**
+         * Applies one liveness probe [attempt]. Scheduler refusals (`attempt.cut && attempt.value == null`)
+         * are never proxy failure evidence and never trigger a core restart.
+         */
+        internal fun <T> applyLivenessProbeOutcome(
+            attempt: ProbeAttempt<T>,
+            online: Boolean,
+            connectionWanted: Boolean,
+            failoverEnabled: Boolean,
+            onCut: () -> Unit = {},
+            onMeasured: (ok: Boolean) -> Boolean,
+        ): Boolean {
+            if (attempt.cut && attempt.value == null) {
+                onCut()
+                return false
+            }
+            val ok = attempt.value != null
+            return onMeasured(ok) && online && connectionWanted && !failoverEnabled
+        }
+        internal data class HealthProbeOutcome(val healthy: Boolean, val skipped: Boolean)
+        /**
+         * Applies one Recovery health probe [attempt]. When `!stalled` and `attempt.cut && attempt.value == null`,
+         * excludes scheduler refusals from proxy failure counters (`checked`, `automation.observe`,
+         * `automation.failures`) and schedules the next check without triggering Recovery.
+         */
+        internal fun <T> applyHealthProbeOutcome(
+            stalled: Boolean,
+            attempt: ProbeAttempt<T>,
+            engineRunning: Boolean,
+            automation: Automation,
+            selectedId: String,
+            isRussian: Boolean,
+            time: Double,
+            onMeasured: (ok: Boolean) -> Unit,
+        ): HealthProbeOutcome {
+            if (!stalled && attempt.cut && attempt.value == null) {
+                automation.healthAt = time + Automation.healthInterval
+                return HealthProbeOutcome(healthy = engineRunning, skipped = true)
+            }
+            val healthy = !stalled && attempt.value != null
+            if (!stalled) onMeasured(healthy)
+            automation.observe(selectedId, healthy, isRussian)
+            if (healthy) automation.healthy(time)
+            else {
+                automation.failures++
+                automation.healthAt = time + Automation.healthInterval
+            }
+            if (stalled) automation.cooldown[selectedId] = time + 60
+            return HealthProbeOutcome(healthy = healthy, skipped = false)
+        }
         internal fun importSubscription(
             candidate: Catalog,
             text: String,
@@ -805,6 +1021,7 @@ class Repository(private val app: ElarniApplication) {
      *  pass and check result, as the callback does not wait for it. */
     private fun followPath() {
         if (!pathChecks.follow(watch.generation, automation, engine.running, Automation.clock())) return
+        if (engine.running) engine.onEndpointRecoveryNetworkChanged(watch.generation, Automation.clock(), automation.online)
         if (mutable.value.stalled != transfer.confirmed) { mutable.update { it.copy(stalled = transfer.confirmed) }; publish() }
     }
     /** The running core's transfer checks; two stalls in a row show and fail its health check. */
@@ -830,14 +1047,22 @@ class Repository(private val app: ElarniApplication) {
         val targets = configured.ifEmpty { Automation.livenessTargets.let { all -> (0 until all.length()).map(all::getJSONObject) } }
         val begun = watch.generation
         val keys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
-        val ok = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+        val attempt = spacedProbeAttempt(targets, keys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
             engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
-        }.value != null
+        }
         check(generation)
         followPath()
         if (!livenessCheck.counts(begun)) return true
         // The restart goes with the path it was decided on, and a newer one drops it before the core stops.
-        if (checked(ok) && automation.online && connectionWanted() && !catalog.data.mapObject("automation").optBoolean("enabled")) restartInTunnel(generation, PathDecision(watch, begun))
+        val shouldRestart = applyLivenessProbeOutcome(
+            attempt = attempt,
+            online = automation.online,
+            connectionWanted = connectionWanted(),
+            failoverEnabled = catalog.data.mapObject("automation").optBoolean("enabled"),
+            onCut = { if (livenessCheck.at != null) livenessCheck.at = Automation.clock() },
+            onMeasured = ::checked,
+        )
+        if (shouldRestart) restartInTunnel(generation, PathDecision(watch, begun))
         return true
     }
     /** Shows a check of the connected server and says whether its core should restart; the traffic baseline starts after the check's own requests. */
@@ -1157,6 +1382,7 @@ class Repository(private val app: ElarniApplication) {
             coreInputs(before) == coreInputs(candidate) && !coreLeft() && heldAssets(before) == heldAssets(candidate)
         val stageJournal = runtimeChanged || kind != PolicyRouting.TransactionKind.MUTATION || candidate.isV2 || before.isV2
         var started = false
+        var liveReloaded = false
         commitStagedTransaction(
             stageJournal = stageJournal,
             runtimeChanged = runtimeChanged,
@@ -1166,6 +1392,7 @@ class Repository(private val app: ElarniApplication) {
                 else if (canTryLiveReload) {
                     val reloaded = try {
                         engine.reloadRouting(candidate) { check(generation) }
+                        liveReloaded = true
                         true
                     } catch (error: AppFailure) {
                         if (error.code == "restart_needed") false else throw error
@@ -1181,19 +1408,25 @@ class Repository(private val app: ElarniApplication) {
             },
             rollbackRuntime = { error ->
                 // Lists, geofiles and the config are prepared before the engine stops the old core, which then still serves.
-                if (!started && wasRunning && engine.running) { if (!dropped(error)) state("connected") }
-                else {
-                    runCatching { engine.stop(releaseTunnel = !wantsRecovery()) }
-                    if (epoch.get() == generation && wasRunning) {
-                        try { start(before, generation); state("connected") }
-                        catch (_: Exception) {
-                            state("failed")
-                            if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
-                        }
-                    }
-                    // A bare Cancel publishes no state of its own; the tunnel is down.
-                    else if (!stopRequested.get()) state("failed")
-                }
+                // When live reload already mutated the running core, restore `before` before surfacing the commit error.
+                rollbackAppliedRuntime(
+                    error = error,
+                    started = started,
+                    liveReloaded = liveReloaded,
+                    wasRunning = wasRunning,
+                    engineRunning = { engine.running },
+                    isDropped = ::dropped,
+                    stopRequested = { stopRequested.get() },
+                    isCurrentGeneration = { epoch.get() == generation },
+                    reloadBefore = { engine.reloadRouting(before) },
+                    stopEngine = { engine.stop(releaseTunnel = !wantsRecovery()) },
+                    startBefore = { start(before, generation) },
+                    onConnected = { state("connected") },
+                    onFailed = {
+                        state("failed")
+                        if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) engine.service?.finish()
+                    },
+                )
             },
             clearPending = {
                 runCatching { store.clearPending() }.onFailure { storageFailure = "storage_unavailable" }
@@ -1371,41 +1604,43 @@ class Repository(private val app: ElarniApplication) {
                 val existingGroup = catalog.policyGroup(groupId)
                 if (existingGroup.string("strategy") != "select") throw AppFailure(PolicyRouting.ERR_STRATEGY_UNSUPPORTED)
                 if (existingGroup.objects("members").none { it.string("id") == memberId }) throw AppFailure(PolicyRouting.ERR_REFERENCE_MISSING)
-                val previousMemberId = existingGroup.string("selectedMemberId")
                 if (engine.running && engine.isPolicySession) {
                     val requestId = args.string("requestId").ifEmpty { newId() }
                     val expectedSession = args.string("session").takeIf(String::isNotEmpty)
                     val expectedRev = if (args.has("expectedRevision") && !args.isNull("expectedRevision")) args.getLong("expectedRevision") else null
                     val expectedGen = if (args.has("expectedGroupGeneration") && !args.isNull("expectedGroupGeneration")) args.getLong("expectedGroupGeneration") else null
                     // Live selection switches the core's balancer directly without recreating VPN TUN or restarting Xray.
-                    val snap = engine.selectPolicyMember(groupId, memberId, requestId, expectedSession, expectedRev, expectedGen)
-                    val nextCatalog = catalog.copy()
-                    nextCatalog.ensureV2()
-                    nextCatalog.policyGroup(groupId).put("selectedMemberId", memberId).remove("blockedReason")
-                    nextCatalog.data.put("revision", maxOf(catalog.revision + 1L, nextCatalog.revision))
-                    nextCatalog.validate()
-                    try {
-                        persist(nextCatalog)
+                    val outcome = try {
+                        applyLivePolicySelection(
+                            currentCatalog = catalog,
+                            groupId = groupId,
+                            memberId = memberId,
+                            requestId = requestId,
+                            expectedSession = expectedSession,
+                            expectedRevision = expectedRev,
+                            expectedGroupGeneration = expectedGen,
+                            previousSnapshot = engine.policyGroupsSnapshot,
+                            selectLive = engine::selectPolicyMemberWithReplay,
+                            invalidateReplay = engine::invalidatePolicySelectionReplay,
+                            persistCatalog = ::persist,
+                        )
                     } catch (persistErr: Exception) {
-                        // Generation-guarded compensation if catalog persistence fails; never clobbers a newer selection.
-                        if (previousMemberId.isNotEmpty() && previousMemberId != memberId) {
-                            val newGen = snap.objects("groups").firstOrNull { it.string("groupId") == groupId }?.optLong("generation", -1L)?.takeIf { it >= 0L }
-                            runCatching {
-                                engine.selectPolicyMember(groupId, previousMemberId, newId(), snap.string("session"), snap.optLong("revision"), newGen)
-                            }
-                        }
+                        mutable.update { it.copy(policyGroupsSnapshot = engine.policyGroupsSnapshot?.copy()) }
+                        publish()
                         throw persistErr
                     }
-                    catalog = nextCatalog; revision++
-                    val health = PolicyRouting.summarizePolicyHealth(nextCatalog)
-                    mutable.update { it.copy(
-                        policyGroupsSnapshot = snap.copy(),
-                        policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
-                        runningCatalogRevision = nextCatalog.revision,
-                        pendingCatalogRevision = nextCatalog.revision,
-                    ) }
-                    publish()
-                    return obj("snapshot" to snap, "persisted" to true)
+                    outcome.nextCatalog?.let { nextCatalog ->
+                        catalog = nextCatalog; revision++
+                        val health = PolicyRouting.summarizePolicyHealth(nextCatalog)
+                        mutable.update { it.copy(
+                            policyGroupsSnapshot = outcome.publishedSnapshot,
+                            policyRepairSummary = health.takeIf { h -> h.hasIssues }?.toJson(),
+                            runningCatalogRevision = nextCatalog.revision,
+                            pendingCatalogRevision = nextCatalog.revision,
+                        ) }
+                        publish()
+                    }
+                    return outcome.response
                 }
                 val candidate = catalog.copy()
                 candidate.ensureV2()
@@ -2116,19 +2351,58 @@ class Repository(private val app: ElarniApplication) {
     }
     /** Runs one non-blocking F3 background endpoint recovery lookup wave on a stable network (independent of network loss). */
     private fun triggerEndpointRecovery(time: Double, generation: Long) {
+        engine.onEndpointRecoveryNetworkChanged(watch.generation, time, automation.online)
         val attempt = engine.beginEndpointRecovery(time, automation.online) ?: return
         val lookups = engine.lookUp(attempt.hosts)
         scope.launch {
-            val answers = lookups.await()
-            mutex.withLock {
-                if (generation != epoch.get() || stopRequested.get() || !engine.running) return@withLock
-                val outcome = runCatching {
-                    engine.finishEndpointRecovery(attempt, answers, Automation.clock(), automation.online) { check(generation) }
-                }.getOrDefault(Engine.RecoveryOutcome.STALE)
-                if (outcome == Engine.RecoveryOutcome.RECOVERED) {
-                    mutable.update { it.copy(policyGroupsSnapshot = engine.policyGroupsSnapshot?.copy()) }
-                    publish()
+            var handedOff = false
+            try {
+                val answers = lookups.await()
+                mutex.withLock {
+                    handedOff = true
+                    handleEndpointRecoveryCompletion(
+                        attempt = attempt,
+                        isGenerationCurrent = { generation == epoch.get() },
+                        stopRequested = { stopRequested.get() },
+                        engineRunning = { engine.running },
+                        networkCurrent = { watch.generation == attempt.networkGeneration },
+                        abortAttempt = { engine.abortEndpointRecovery(attempt) },
+                        finishAttempt = {
+                            engine.finishEndpointRecovery(
+                                attempt = attempt,
+                                answers = answers,
+                                now = Automation.clock(),
+                                online = automation.online,
+                                networkCurrent = { watch.generation == attempt.networkGeneration },
+                                valid = { check(generation) },
+                            )
+                        },
+                        onRecovered = {
+                            mutable.update { it.copy(policyGroupsSnapshot = engine.policyGroupsSnapshot?.copy()) }
+                            publish()
+                        },
+                        rollbackCore = {
+                            if (generation == epoch.get() && !stopRequested.get()) {
+                                start(catalog, generation, keepTunnel = wantsRecovery())
+                                state("connected")
+                                true
+                            } else false
+                        },
+                        onCoreStoppedFailure = { error ->
+                            if (!stopRequested.get()) {
+                                if (!wantsRecovery() && !engine.running) runCatching { engine.stop(releaseTunnel = true) }
+                                state("failed")
+                                if (code(error) != "cancelled" && !dropped(error)) report(error)
+                                if (wantsRecovery()) automation.schedule(Automation.clock())
+                                if (shouldFinishAfterFailure(wantsRecovery(), engine.running, automation.sleeping)) {
+                                    engine.service?.finish()
+                                }
+                            }
+                        },
+                    )
                 }
+            } finally {
+                if (!handedOff) runCatching { engine.abortEndpointRecovery(attempt) }
             }
         }
     }
@@ -2256,9 +2530,11 @@ class Repository(private val app: ElarniApplication) {
                     // As on desktop and macOS, one passing target keeps the server; route through probeStarts so an
                     // immediately following round probe waits out the 500 ms gap on the selected server's lanes.
                     val selectedKeys = catalog.nodeOrNull(catalog.selected)?.let { Catalog.probeKeys(it) }.orEmpty()
-                    healthy = !stalled && spacedProbeAttempt(targets, selectedKeys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) }) { target ->
+                    val healthAttempt = if (stalled) ProbeAttempt<JSONObject>(null, cut = false) else spacedProbeAttempt(
+                        targets, selectedKeys, probeStarts, { android.os.SystemClock.elapsedRealtime() }, checkActive = { check(generation) },
+                    ) { target ->
                         engine.probe(catalog, catalog.selected, target.copy().put("protocol", "activeProxy").put("method", "GET").put("timeout", 5))
-                    }.value != null
+                    }
                     check(generation)
                     // The core's sockets moved to another path meanwhile: this check of the old one counts for nothing, and the
                     // next tick checks the new one.
@@ -2266,11 +2542,19 @@ class Repository(private val app: ElarniApplication) {
                     if (!livenessCheck.counts(begun)) { healthy = engine.running; automation.healthAt = time; return@health }
                     // A switch this check leads to goes with its path through the candidate round, which can take 60 s.
                     val decision = PathDecision(watch, begun)
-                    if (!stalled) checked(healthy)
                     val russian = config.strings("russianEntryNodeIDs").toSet()
-                    automation.observe(catalog.selected, healthy, catalog.selected in russian)
-                    if (healthy) automation.healthy(time) else { automation.failures++; automation.healthAt = time + Automation.healthInterval }
-                    if (stalled) automation.cooldown[catalog.selected] = time + 60
+                    val healthOutcome = applyHealthProbeOutcome(
+                        stalled = stalled,
+                        attempt = healthAttempt,
+                        engineRunning = engine.running,
+                        automation = automation,
+                        selectedId = catalog.selected,
+                        isRussian = catalog.selected in russian,
+                        time = time,
+                        onMeasured = { ok -> checked(ok) },
+                    )
+                    healthy = healthOutcome.healthy
+                    if (healthOutcome.skipped) return@health
                     val optimize = healthy && config.string("policy") == "lowestLatency" && time - automation.lastOptimization >= 300
                     if (optimize || !healthy && automation.failures >= 3) {
                         val scores = mutableMapOf<String, Double>()

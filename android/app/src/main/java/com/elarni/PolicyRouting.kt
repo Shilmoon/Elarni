@@ -1144,12 +1144,24 @@ object PolicyRouting {
     // Policy resolution (`resolveRoutingPolicy`, Plan §§3.2, 3.5)
     // -----------------------------------------------------------------------
 
+    /** Enforces Android's post-compilation / post-preparation byte and outbound ceilings (Plan §2.5). */
+    internal fun enforceFinalAndroidBudget(configUtf8: String, config: JSONObject? = null) {
+        if (configUtf8.toByteArray(Charsets.UTF_8).size > MAX_FINAL_CONFIG_BYTES) {
+            throw AppFailure(ERR_BUDGET_EXCEEDED)
+        }
+        val parsed = config ?: runCatching { JSONObject(configUtf8) }.getOrNull()
+        if (parsed != null && parsed.objects("outbounds").size > MAX_TOTAL_OUTBOUNDS) {
+            throw AppFailure(ERR_BUDGET_EXCEEDED)
+        }
+    }
+
     data class PolicySlotMap(
         val revision: Long,
         val serverSlots: List<Pair<String, String>>,
         val groupIds: List<String>,
         val groupMemberIds: List<List<String>>,
         val groupMemberServers: List<List<Pair<String, String>>>,
+        val fixedRuleServersByIndex: Map<Int, Pair<String, String>> = emptyMap(),
     ) {
         fun groupSlot(groupId: String): Int = groupIds.indexOf(groupId)
         fun memberSlot(groupSlot: Int, memberId: String): Int =
@@ -1168,8 +1180,13 @@ object PolicyRouting {
         private val serverIndex = LinkedHashMap<Pair<String, String>, Int>()
         val groupSlots = mutableListOf<String>()
         private val groupIndex = LinkedHashMap<String, Int>()
+        private val fixedRuleServersByIndex = LinkedHashMap<Int, Pair<String, String>>()
 
         fun internServer(ref: Pair<String, String>): Int = serverIndex.getOrPut(ref) { serverSlots.size.also { serverSlots.add(ref) } }
+
+        fun recordFixedRuleServer(ruleIndex: Int, ref: Pair<String, String>) {
+            fixedRuleServersByIndex[ruleIndex] = ref
+        }
 
         fun internGroup(gid: String): Int = groupIndex.getOrPut(gid) {
             groupSlots.size.also {
@@ -1193,12 +1210,17 @@ object PolicyRouting {
 
         fun buildPolicyRouting(): Triple<JSONObject, PolicySlotMap, JSONArray> {
             val runtimeServers = JSONArray(); val depEntries = JSONArray()
+            val settings = catalog.data.mapObject("settings")
+            val validPrefs = setOf("automatic", "ipv4", "ipv6")
             serverSlots.forEachIndexed { slot, ref ->
                 val (node, _) = nodesByRef[ref] ?: throw AppFailure(ERR_REFERENCE_MISSING)
-                val pref = node.string("ipPreference").ifEmpty { catalog.data.mapObject("settings").string("profilePreferredIP", "inherit") }
-                runtimeServers.put(obj("slot" to slot, "server" to node.getJSONObject("config")).apply {
-                    if (pref in setOf("automatic", "ipv4", "ipv6")) put("preferredIp", pref)
-                })
+                // Resolve each policy server's own effective IP preference (node -> profilePreferredIP ->
+                // app preferredIP -> automatic) so Rust never inherits the primary server's per-node override.
+                val pref = node.string("ipPreference").takeIf { it in validPrefs }
+                    ?: settings.string("profilePreferredIP", "inherit").takeIf { it in validPrefs }
+                    ?: settings.string("preferredIP", "automatic").takeIf { it in validPrefs }
+                    ?: "automatic"
+                runtimeServers.put(obj("slot" to slot, "server" to node.getJSONObject("config"), "preferredIp" to pref))
                 depEntries.put(obj("sub" to ref.first, "node" to ref.second, "rev" to node.string("configurationRevision", ref.second), "ip" to pref))
             }
             val runtimeGroups = JSONArray()
@@ -1222,7 +1244,14 @@ object PolicyRouting {
                 "version" to ROUTING_POLICY_VERSION, "revision" to revision, "budgetClass" to DEVICE_CLASS,
                 "servers" to runtimeServers, "groups" to runtimeGroups,
             )
-            val slotMap = PolicySlotMap(revision, serverSlots.toList(), groupSlots.toList(), groupMemberIds, groupMemberServers)
+            val slotMap = PolicySlotMap(
+                revision,
+                serverSlots.toList(),
+                groupSlots.toList(),
+                groupMemberIds,
+                groupMemberServers,
+                LinkedHashMap(fixedRuleServersByIndex),
+            )
             return Triple(policyRouting, slotMap, depEntries)
         }
     }
@@ -1242,8 +1271,9 @@ object PolicyRouting {
         route: JSONObject,
         interner: PolicySlotInterner? = null,
         revisionOverride: Long? = null,
+        recordFixedRuleOwners: Boolean = true,
     ): ResolvedPolicyRoute {
-        val profile = route.getJSONObject("profile")
+        val profile = route.optJSONObject("profile") ?: JSONObject()
         val policy = route.optJSONObject("policy") ?: materializeRoutingPolicy(profile)
         validateRoutingPolicy(catalog, profile, policy, ValidationMode.TRUSTED_REPAIR)
         val lists = route.mapObject("lists"); val legacyModel = route.mapObject("routeModel")
@@ -1280,19 +1310,33 @@ object PolicyRouting {
                         ))
                     }
                 }
-                "custom" -> effectiveRules.put(obj(
-                    "id" to rule.getString("id"),
-                    "target" to slots.resolveTarget(rule.getJSONObject("target")),
-                    "domains" to (rule.optJSONArray("domains") ?: JSONArray()),
-                    "ips" to (rule.optJSONArray("ips") ?: JSONArray()),
-                    "origin" to obj("kind" to "custom", "index" to idx),
-                ))
+                "custom" -> {
+                    val rawTarget = rule.getJSONObject("target")
+                    if (recordFixedRuleOwners && rawTarget.string("kind") == "server") {
+                        rawTarget.optJSONObject("server")?.let { s ->
+                            slots.recordFixedRuleServer(idx, s.getString("subscriptionId") to s.getString("nodeId"))
+                        }
+                    }
+                    effectiveRules.put(obj(
+                        "id" to rule.getString("id"),
+                        "target" to slots.resolveTarget(rawTarget),
+                        "domains" to (rule.optJSONArray("domains") ?: JSONArray()),
+                        "ips" to (rule.optJSONArray("ips") ?: JSONArray()),
+                        "origin" to obj("kind" to "custom", "index" to idx),
+                    ))
+                }
                 "managed" -> {
                     val sid = rule.getString("sourceId")
                     if (!lists.has(sid)) {
                         missingManaged.add(sid)
                     } else (lists.optJSONArray(sid) ?: JSONArray()).takeIf { it.length() > 0 }?.let { d ->
-                        val t = slots.resolveTarget(rule.getJSONObject("target"))
+                        val rawTarget = rule.getJSONObject("target")
+                        if (recordFixedRuleOwners && rawTarget.string("kind") == "server") {
+                            rawTarget.optJSONObject("server")?.let { s ->
+                                slots.recordFixedRuleServer(idx, s.getString("subscriptionId") to s.getString("nodeId"))
+                            }
+                        }
+                        val t = slots.resolveTarget(rawTarget)
                         effectiveRules.put(obj(
                             "id" to "managed:$sid",
                             "target" to t,
@@ -1307,8 +1351,12 @@ object PolicyRouting {
         val routeModelV2 = obj(
             "version" to ROUTE_MODEL_V2_VERSION,
             "rules" to effectiveRules,
-            "fallbackAction" to if (profile.string("GlobalProxy", "true") == "false") "direct" else "proxy",
-            "domainStrategy" to profile.string("DomainStrategy", "IPIfNonMatch"),
+            "fallbackAction" to legacyModel.string("fallbackAction").ifEmpty {
+                if (profile.string("GlobalProxy", "true") == "false") "direct" else "proxy"
+            },
+            "domainStrategy" to legacyModel.string("domainStrategy").ifEmpty {
+                profile.string("DomainStrategy", "IPIfNonMatch")
+            },
         ).apply {
             listOf("dnsServers", "dnsPolicy", "staticHosts", "fakeDns").forEach { k ->
                 if (legacyModel.has(k) && !legacyModel.isNull(k)) {

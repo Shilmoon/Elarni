@@ -789,17 +789,19 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         if (policyActive) {
             val interner = PolicyRouting.PolicySlotInterner(this, revisionOverride ?: revision)
             if (route != null) {
-                if (PolicyRouting.isPolicyActive(route)) {
-                    val resolved = PolicyRouting.resolveRoutingPolicy(this, route, interner)
-                    if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
-                    request.put("routesV2", resolved.routeModelV2)
-                } else {
-                    PolicyRouting.stripNullFields(route.getJSONObject("routeModel"))?.let { request.put("routes", it) }
+                val resolved = PolicyRouting.resolveRoutingPolicy(this, route, interner)
+                if (requireManagedLists && PolicyRouting.isPolicyActive(route) && resolved.missingManagedSources.isNotEmpty()) {
+                    throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
                 }
+                request.put("routesV2", resolved.routeModelV2)
+            } else {
+                // Rust requires `routesV2` whenever `runtime.policyRouting` is present (e.g. legacy/unassigned primary
+                // paired with a policy-enabled backup candidate).
+                request.put("routesV2", obj("version" to PolicyRouting.ROUTE_MODEL_V2_VERSION, "rules" to JSONArray()))
             }
             if (backups.isNotEmpty()) {
                 val candidates = Automation.coreCandidates(sources, routes, assignments, setting, node.getString("id"), backups, policyMode = true) { backupRoute ->
-                    val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner)
+                    val resolved = PolicyRouting.resolveRoutingPolicy(this, backupRoute, interner, recordFixedRuleOwners = false)
                     if (requireManagedLists && resolved.missingManagedSources.isNotEmpty()) throw AppFailure(PolicyRouting.ERR_ASSETS_MISSING)
                     resolved.routeModelV2
                 }
@@ -891,12 +893,8 @@ class Catalog(val data: JSONObject, private val snapshot: Boolean = false) {
         return manifest
     }
 
-    private fun enforceFinalAndroidBudget(config: JSONObject, configUtf8: String) {
-        if (configUtf8.toByteArray(Charsets.UTF_8).size > PolicyRouting.MAX_FINAL_CONFIG_BYTES ||
-            config.objects("outbounds").size > PolicyRouting.MAX_TOTAL_OUTBOUNDS) {
-            throw AppFailure(PolicyRouting.ERR_BUDGET_EXCEEDED)
-        }
-    }
+    private fun enforceFinalAndroidBudget(config: JSONObject, configUtf8: String) =
+        PolicyRouting.enforceFinalAndroidBudget(configUtf8, config)
 
     private fun compiled(request: JSONObject, policyActive: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject {
         val reply = domain("compileProfile", request)

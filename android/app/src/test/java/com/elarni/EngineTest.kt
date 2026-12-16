@@ -194,6 +194,7 @@ class EngineTest {
         var stopCount = 0
         var legacyReloadCount = 0
         var policyReloadCount = 0
+        var reloadAttempts = 0
         var checkGroupCalls = mutableListOf<Triple<String, Long, Int>>()
         var lastStartPayload: JSONObject? = null
         var lastReloadConfig: String? = null
@@ -253,6 +254,7 @@ class EngineTest {
         }
 
         override fun reloadRoutingWithPolicy(configUtf8: String, manifest: JSONObject, session: String, expectedRevision: Long): JSONObject {
+            reloadAttempts++
             if (!running || session != sessionId) throw AppFailure("policy_session_changed")
             if (expectedRevision != revision) throw AppFailure("policy_revision_conflict")
             failReloadWith?.let { throw AppFailure(it) }
@@ -785,5 +787,809 @@ class EngineTest {
         assertEquals("policy_manifest_oversized", decodedCode("reloadRoutingWithPolicy", "policy_invalid: policy_manifest_oversized: exceeds 1 MiB"))
         assertEquals("restart_needed", decodedCode("reloadRoutingWithPolicy", "restart_needed: outbound changed"))
         assertEquals("probe_queue_timeout", decodedCode("reserveProbeStart", "probe_queue_timeout: busy"))
+        assertEquals("probe_budget_exhausted", decodedCode("reserveProbeStart", "probe_budget_exhausted: cap"))
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 1 review regression tests (Findings 1–9)
+    // -----------------------------------------------------------------------
+
+    @Test fun finding1_legacyPrimaryWithPolicyBackupEmitsRoutesV2AndValidPolicyRouting() {
+        val primaryNode = obj(
+            "id" to "n-primary",
+            "format" to "xrayProfile",
+            "ipPreference" to "ipv4",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "vless")))),
+        )
+        val backupNode = obj(
+            "id" to "n-backup",
+            "format" to "xrayProfile",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "vless")))),
+        )
+        val fixedNode = obj(
+            "id" to "n-fixed",
+            "format" to "xrayProfile",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "vless")))),
+        )
+        val legacyRoute = obj(
+            "id" to "r-legacy",
+            "enabled" to true,
+            "profile" to obj("RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch"),
+            "routeModel" to obj(
+                "fallbackAction" to "proxy",
+                "domainStrategy" to "IPIfNonMatch",
+                "rules" to JSONArray(listOf(obj("action" to "direct", "domains" to JSONArray(listOf("domain:local.test"))))),
+            ),
+            "lists" to obj(),
+        )
+        val policyBackupRoute = obj(
+            "id" to "r-policy-backup",
+            "enabled" to true,
+            "profile" to obj("RouteOrder" to "block-proxy-direct", "GlobalProxy" to "true", "DomainStrategy" to "IPIfNonMatch"),
+            "routeModel" to obj("rules" to JSONArray()),
+            "lists" to obj(),
+            "policy" to obj(
+                "version" to 1,
+                "rules" to JSONArray(listOf(
+                    obj("kind" to "builtin", "action" to "block"),
+                    obj("kind" to "builtin", "action" to "proxy"),
+                    obj("kind" to "builtin", "action" to "direct"),
+                    obj(
+                        "kind" to "custom",
+                        "id" to "fixed-backup-rule",
+                        "domains" to JSONArray(listOf("domain:fixed.example")),
+                        "target" to obj("kind" to "server", "server" to obj("subscriptionId" to "sub-backup", "nodeId" to "n-fixed")),
+                    ),
+                )),
+            ),
+        )
+        val testSettings = obj(
+            "socksPort" to 10808, "httpInboundEnabled" to false, "httpPort" to 10809, "allowLAN" to false,
+            "fragmentationEnabled" to false, "fragmentPackets" to "tlshello", "fragmentLength" to "100-200",
+            "fragmentInterval" to "10-20", "muxEnabled" to false, "tlsFingerprint" to "chrome",
+            "preferredIP" to "automatic", "profilePreferredIP" to "inherit", "idleTimeoutSeconds" to 300,
+            "sniffingEnabled" to true, "useDNSFromJSON" to false, "profileDNSMode" to "default",
+            "perAppMode" to "off", "perAppProcesses" to JSONArray(), "inboundAuthEnabled" to false, "xrayTunEnabled" to true,
+        )
+
+        fun assertCompileRequest(assignments: JSONObject, expectLegacyDirectRule: Boolean) {
+            val catalog = Catalog(obj(
+                "version" to 2,
+                "installationID" to "a".repeat(64),
+                "revision" to 5L,
+                "selectedNodeId" to "n-primary",
+                "settings" to testSettings,
+                "subscriptions" to JSONArray(listOf(
+                    obj("id" to "sub-primary", "nodes" to JSONArray(listOf(primaryNode))),
+                    obj("id" to "sub-backup", "nodes" to JSONArray(listOf(backupNode, fixedNode))),
+                )),
+                "profiles" to JSONArray(listOf(legacyRoute, policyBackupRoute)),
+                "assignments" to assignments,
+                "policyGroups" to JSONArray(),
+            ))
+            var capturedReq: JSONObject? = null
+            val compiled = catalog.compileTunnelWithPolicy(
+                id = "n-primary",
+                backups = listOf("n-backup"),
+                context = null,
+                settingsOverride = testSettings,
+            ) { op, req ->
+                assertEquals("compileProfile", op)
+                capturedReq = req.copy()
+                val runtime = req.getJSONObject("runtime")
+                // Exact Rust ffi.rs:2054 invariant: policyRouting requires routesV2 and forbids legacy routes.
+                assertTrue("policyRouting present must always provide routesV2", !runtime.has("policyRouting") || req.has("routesV2"))
+                assertFalse("routes and routesV2 are mutually exclusive", req.has("routes") && req.has("routesV2"))
+                val cfg = obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "vless"))))
+                val utf8 = cfg.toString()
+                obj(
+                    "configUtf8" to utf8,
+                    "policyVersion" to 1,
+                    "policyManifest" to obj(
+                        "version" to 1, "revision" to 5L, "blockTag" to "elarni-policy-block",
+                        "configDigest" to PolicyRouting.sha256Hex(utf8.toByteArray(Charsets.UTF_8)),
+                        "groups" to JSONArray(), "rules" to JSONArray(), "owners" to JSONArray(),
+                    ),
+                )
+            }
+            assertNotNull(compiled.policyManifest)
+            val req = capturedReq!!
+            assertEquals(1, req.getInt("policyVersion"))
+            assertTrue(req.has("routesV2"))
+            assertFalse(req.has("routes"))
+            val v2 = req.getJSONObject("routesV2")
+            assertEquals(PolicyRouting.ROUTE_MODEL_V2_VERSION, v2.getInt("version"))
+            if (expectLegacyDirectRule) {
+                assertEquals(1, v2.objects("rules").size)
+                assertEquals("builtin:direct", v2.objects("rules").single().getString("id"))
+            } else {
+                assertEquals(0, v2.objects("rules").size)
+            }
+            val candidates = req.getJSONObject("runtime").objects("failoverCandidates")
+            assertEquals(1, candidates.size)
+            assertTrue(candidates.single().has("routesV2"))
+        }
+
+        // Case A: legacy primary route + policy-enabled backup.
+        assertCompileRequest(
+            obj("sub-primary" to "r-legacy", "sub-backup" to "r-policy-backup"),
+            expectLegacyDirectRule = true,
+        )
+        // Case B: unassigned primary (route == null) + policy-enabled backup.
+        assertCompileRequest(
+            obj("sub-backup" to "r-policy-backup"),
+            expectLegacyDirectRule = false,
+        )
+    }
+
+    @Test fun finding2_liveReloadRollbackRestoresPreviousRuntimeWhenCatalogCommitFails() {
+        // Case A: live reload succeeds, persist(candidate) throws -> rollback restores previous runtime via reloadBefore.
+        var activeConfig = "before"
+        var connectedCount = 0
+        var failedCount = 0
+        var pendingCleared = false
+        var liveReloaded = false
+        expectFailureCode("storage_unavailable") {
+            Repository.commitStagedTransaction(
+                stageJournal = true,
+                runtimeChanged = true,
+                stage = {},
+                applyRuntime = {
+                    activeConfig = "candidate"
+                    liveReloaded = true
+                },
+                commit = { throw AppFailure("storage_unavailable") },
+                rollbackRuntime = { err ->
+                    Repository.rollbackAppliedRuntime(
+                        error = err,
+                        started = false,
+                        liveReloaded = liveReloaded,
+                        wasRunning = true,
+                        engineRunning = { true },
+                        isDropped = { false },
+                        stopRequested = { false },
+                        isCurrentGeneration = { true },
+                        reloadBefore = { activeConfig = "before" },
+                        stopEngine = { activeConfig = "stopped" },
+                        startBefore = { activeConfig = "restarted-before" },
+                        onConnected = { connectedCount++ },
+                        onFailed = { failedCount++ },
+                    )
+                },
+                clearPending = { pendingCleared = true },
+            )
+        }
+        assertEquals("Live reload rollback must restore previous runtime", "before", activeConfig)
+        assertEquals(1, connectedCount)
+        assertEquals(0, failedCount)
+        assertTrue(pendingCleared)
+
+        // Case B: reloadBefore fails -> falls back to stopEngine + startBefore.
+        activeConfig = "before"; connectedCount = 0; failedCount = 0; liveReloaded = false
+        expectFailureCode("storage_unavailable") {
+            Repository.commitStagedTransaction(
+                stageJournal = true,
+                runtimeChanged = true,
+                stage = {},
+                applyRuntime = { activeConfig = "candidate"; liveReloaded = true },
+                commit = { throw AppFailure("storage_unavailable") },
+                rollbackRuntime = { err ->
+                    Repository.rollbackAppliedRuntime(
+                        error = err, started = false, liveReloaded = liveReloaded, wasRunning = true,
+                        engineRunning = { true }, isDropped = { false }, stopRequested = { false }, isCurrentGeneration = { true },
+                        reloadBefore = { throw AppFailure("restart_needed") },
+                        stopEngine = { activeConfig = "stopped" },
+                        startBefore = { activeConfig = "restarted-before" },
+                        onConnected = { connectedCount++ },
+                        onFailed = { failedCount++ },
+                    )
+                },
+                clearPending = {},
+            )
+        }
+        assertEquals("restarted-before", activeConfig)
+        assertEquals(1, connectedCount)
+        assertEquals(0, failedCount)
+
+        // Case C: both reloadBefore and startBefore fail -> publishes failed state (never leaves candidate/dead as connected).
+        activeConfig = "before"; connectedCount = 0; failedCount = 0; liveReloaded = false
+        expectFailureCode("storage_unavailable") {
+            Repository.commitStagedTransaction(
+                stageJournal = true,
+                runtimeChanged = true,
+                stage = {},
+                applyRuntime = { activeConfig = "candidate"; liveReloaded = true },
+                commit = { throw AppFailure("storage_unavailable") },
+                rollbackRuntime = { err ->
+                    Repository.rollbackAppliedRuntime(
+                        error = err, started = false, liveReloaded = liveReloaded, wasRunning = true,
+                        engineRunning = { true }, isDropped = { false }, stopRequested = { false }, isCurrentGeneration = { true },
+                        reloadBefore = { throw AppFailure("xray_reload_failed") },
+                        stopEngine = { activeConfig = "stopped" },
+                        startBefore = { throw AppFailure("connection_failed") },
+                        onConnected = { connectedCount++ },
+                        onFailed = { failedCount++ },
+                    )
+                },
+                clearPending = {},
+            )
+        }
+        assertEquals("stopped", activeConfig)
+        assertEquals(0, connectedCount)
+        assertEquals(1, failedCount)
+    }
+
+    @Test fun finding3_selectPolicyMemberReplayPreservesNewerChoiceAndBlocksCompensatedReplay() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val (cfg, manifest) = sampleCompiledManifest(1L)
+        controller.startCore(cfg, manifest, sampleSlotMap(), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+
+        var catalog = Catalog(obj(
+            "version" to 2,
+            "installationID" to "a".repeat(64),
+            "revision" to 1L,
+            "selectedNodeId" to "n-a",
+            "subscriptions" to JSONArray(listOf(obj(
+                "id" to "sub-1",
+                "nodes" to JSONArray(listOf(
+                    obj("id" to "n-a", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "p", "protocol" to "vless"))))),
+                    obj("id" to "n-b", "format" to "xrayProfile", "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "p", "protocol" to "vless"))))),
+                )),
+            ))),
+            "profiles" to JSONArray(),
+            "assignments" to obj(),
+            "policyGroups" to JSONArray(listOf(obj(
+                "id" to "g-select",
+                "name" to "Select",
+                "strategy" to "select",
+                "selectedMemberId" to "m-a",
+                "members" to JSONArray(listOf(
+                    obj("id" to "m-a", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n-a")),
+                    obj("id" to "m-b", "server" to obj("subscriptionId" to "sub-1", "nodeId" to "n-b")),
+                )),
+            ))),
+        ))
+        var persistedCount = 0
+        var failNextPersist = false
+        var publishedSnapshot = controller.latestSnapshot!!.copy()
+
+        fun runSelect(memberId: String, requestId: String, expectedGen: Long): JSONObject {
+            val outcome = Repository.applyLivePolicySelection(
+                currentCatalog = catalog,
+                groupId = "g-select",
+                memberId = memberId,
+                requestId = requestId,
+                expectedSession = "sess-1",
+                expectedRevision = 1L,
+                expectedGroupGeneration = expectedGen,
+                previousSnapshot = publishedSnapshot,
+                selectLive = controller::selectPolicyMemberWithReplay,
+                invalidateReplay = controller::invalidatePolicySelectionReplay,
+                persistCatalog = { next ->
+                    if (failNextPersist) throw AppFailure("storage_unavailable")
+                    persistedCount++
+                    catalog = next
+                },
+                validateCatalog = { PolicyRouting.validateCatalogV2(it) },
+            )
+            outcome.publishedSnapshot?.let { publishedSnapshot = it }
+            return outcome.response
+        }
+
+        // Step 1: req-1 selects m-b (gen 1 -> 2).
+        val r1 = runSelect("m-b", "req-1", 1L)
+        assertFalse(r1.optBoolean("replayed"))
+        assertEquals("m-b", catalog.policyGroup("g-select").getString("selectedMemberId"))
+        assertEquals("m-b", publishedSnapshot.objects("groups")[0].getString("activeMemberId"))
+        assertEquals(1, persistedCount)
+
+        // Step 2: req-2 selects m-a (gen 2 -> 3).
+        val r2 = runSelect("m-a", "req-2", 2L)
+        assertFalse(r2.optBoolean("replayed"))
+        assertEquals("m-a", catalog.policyGroup("g-select").getString("selectedMemberId"))
+        assertEquals("m-a", publishedSnapshot.objects("groups")[0].getString("activeMemberId"))
+        assertEquals(2, persistedCount)
+
+        // Step 3: replaying req-1 returns the recorded ack WITHOUT overwriting newer catalog/UI/core choice m-a.
+        val replay = runSelect("m-b", "req-1", 1L)
+        assertTrue("Replay must be marked replayed", replay.optBoolean("replayed"))
+        assertEquals("m-b", replay.getJSONObject("snapshot").objects("groups")[0].getString("activeMemberId"))
+        assertEquals(2L, replay.getJSONObject("snapshot").objects("groups")[0].getLong("generation"))
+        assertEquals("Catalog choice must remain m-a on replay", "m-a", catalog.policyGroup("g-select").getString("selectedMemberId"))
+        assertEquals("Published snapshot must remain m-a on replay", "m-a", publishedSnapshot.objects("groups")[0].getString("activeMemberId"))
+        assertEquals("Live core must remain m-a on replay", 0, bridge.activeMemberByGroup[0])
+        assertEquals("Replay must not call persist again", 2, persistedCount)
+
+        // Step 4: failed persist on req-3 -> m-b compensates core back to m-a and blocks req-3 replay.
+        failNextPersist = true
+        expectFailureCode("storage_unavailable") { runSelect("m-b", "req-3", 3L) }
+        assertEquals("Core must be compensated back to m-a", 0, bridge.activeMemberByGroup[0])
+        assertEquals("Catalog must stay m-a", "m-a", catalog.policyGroup("g-select").getString("selectedMemberId"))
+
+        failNextPersist = false
+        expectFailureCode("storage_unavailable") { runSelect("m-b", "req-3", 3L) }
+        assertEquals("Compensated replay must never persist", 2, persistedCount)
+        assertEquals("Compensated replay must never mutate core", 0, bridge.activeMemberByGroup[0])
+        expectFailureCode(PolicyRouting.ERR_POLICY_INVALID) { runSelect("m-a", "req-3", 3L) }
+    }
+
+    @Test fun finding4_f3RecoveryExceptionNeverStallsInFlightAndRetriesAfterBackoff() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val (cfg1, m1) = sampleCompiledManifest(1L)
+        val failed = listOf(EndpointRecoveryBackoff.Target("/outbounds/2/settings/vnext/0/address", "member-b.example", "elarni-pg-0-1", "g:g-select:m-b"))
+        controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, 1L, now = 0.0, online = true, doze = false)
+
+        // Attempt 1 at t=30s throws during reprepare -> must release inFlight and back off to t=90s (30s + 60s).
+        val attempt1 = controller.endpointRecovery.begin(30.0, online = true)!!
+        expectFailureCode("compile_transient") {
+            controller.applyEndpointRecovery(
+                attempt = attempt1,
+                newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+                reprepare = { _, _ -> throw AppFailure("compile_transient") },
+                onRestartNeeded = { _, _ -> fail("Should not restart") },
+                now = 30.0,
+                online = true,
+            )
+        }
+        assertFalse("Must wait for backoff after error", controller.endpointRecovery.due(89.9, online = true))
+        assertTrue("inFlight must be released so backoff retry is due at t=90s", controller.endpointRecovery.due(90.0, online = true))
+
+        // Attempt 2 at t=90s throws during reloadRoutingWithPolicy -> must release inFlight and back off to t=210s (90s + 120s).
+        val attempt2 = controller.endpointRecovery.begin(90.0, online = true)!!
+        bridge.failReloadWith = "xray_reload_failed"
+        expectFailureCode("xray_reload_failed") {
+            controller.applyEndpointRecovery(
+                attempt = attempt2,
+                newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+                reprepare = { nextRev, _ ->
+                    val (c, m) = sampleCompiledManifest(nextRev)
+                    Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                },
+                onRestartNeeded = { _, _ -> fail("Should not restart on xray_reload_failed") },
+                now = 90.0,
+                online = true,
+            )
+        }
+        bridge.failReloadWith = null
+        assertFalse(controller.endpointRecovery.due(209.9, online = true))
+        assertTrue(controller.endpointRecovery.due(210.0, online = true))
+
+        // Attempt 3 at t=210s succeeds cleanly!
+        val attempt3 = controller.endpointRecovery.begin(210.0, online = true)!!
+        val outcome = controller.applyEndpointRecovery(
+            attempt = attempt3,
+            newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+            reprepare = { nextRev, _ ->
+                val (c, m) = sampleCompiledManifest(nextRev)
+                Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+            },
+            onRestartNeeded = { _, _ -> fail("Should reload without restart") },
+            now = 210.0,
+            online = true,
+        )
+        assertEquals(Engine.RecoveryOutcome.RECOVERED, outcome)
+        assertNull(controller.endpointRecovery.nextRetryAt)
+
+        // Sibling case: command-epoch staleness in Repository.handleEndpointRecoveryCompletion aborts inFlight.
+        val backoff = EndpointRecoveryBackoff()
+        backoff.arm("sess-1", 1L, failed, now = 0.0, online = true)
+        val staleEpochAttempt = backoff.begin(30.0, online = true)!!
+        val staleOut = Repository.handleEndpointRecoveryCompletion(
+            attempt = staleEpochAttempt,
+            isGenerationCurrent = { false },
+            stopRequested = { false },
+            engineRunning = { true },
+            networkCurrent = { true },
+            abortAttempt = { backoff.abort(staleEpochAttempt) },
+            finishAttempt = { error("Must not finish stale epoch") },
+            onRecovered = { fail("Must not report recovered") },
+            rollbackCore = { false },
+            onCoreStoppedFailure = { fail("Core still running") },
+        )
+        assertEquals(Engine.RecoveryOutcome.STALE, staleOut)
+        assertTrue("Aborted epoch-stale attempt must release inFlight for next tick", backoff.due(30.0, online = true))
+    }
+
+    @Test fun finding5_f3ObsoleteNetworkGenerationAbortsBeforePublishOrRestart() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val (cfg1, m1) = sampleCompiledManifest(1L)
+        val failed = listOf(EndpointRecoveryBackoff.Target("/outbounds/2/settings/vnext/0/address", "member-b.example", "elarni-pg-0-1", "g:g-select:m-b"))
+        controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, networkGeneration = 1L, now = 0.0, online = true, doze = false)
+
+        // Subcase A: watch.generation moves (1 -> 2) mid-reprepare, before reloadRoutingWithPolicy publication.
+        var watchGen = 1L
+        val attempt1 = controller.endpointRecovery.begin(30.0, online = true)!!
+        val outcome1 = controller.applyEndpointRecovery(
+            attempt = attempt1,
+            newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+            reprepare = { nextRev, _ ->
+                watchGen = 2L // Path moved before observeNetwork() acquired mutex!
+                val (c, m) = sampleCompiledManifest(nextRev)
+                Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+            },
+            onRestartNeeded = { _, _ -> fail("Must not restart on obsolete network") },
+            now = 30.0,
+            online = true,
+            networkCurrent = { watchGen == attempt1.networkGeneration },
+        )
+        assertEquals(Engine.RecoveryOutcome.STALE, outcome1)
+        assertEquals("Obsolete network must not publish reload", 0, bridge.policyReloadCount)
+        assertEquals(1L, controller.activeRevision)
+
+        // Subcase B: watch.generation moves (2 -> 3) after restart_needed, right before onRestartNeeded stops the core.
+        controller.endpointRecovery.onNetworkChanged(2L, now = 31.0, online = true)
+        watchGen = 2L
+        val attempt2 = controller.endpointRecovery.begin(31.0, online = true)!!
+        bridge.failReloadWith = "restart_needed"
+        var restartCalls = 0
+        val outcome2 = controller.applyEndpointRecovery(
+            attempt = attempt2,
+            newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+            reprepare = { nextRev, _ ->
+                val (c, m) = sampleCompiledManifest(nextRev)
+                Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+            },
+            onRestartNeeded = { _, _ ->
+                restartCalls++
+            },
+            now = 31.0,
+            online = true,
+            networkCurrent = {
+                // Simulate move occurring during bridge.reloadRoutingWithPolicy before onRestartNeeded runs.
+                if (bridge.reloadAttempts >= 1) watchGen = 3L
+                watchGen == attempt2.networkGeneration
+            },
+        )
+        assertEquals(Engine.RecoveryOutcome.STALE, outcome2)
+        assertEquals("Obsolete network must never invoke onRestartNeeded/stop core", 0, restartCalls)
+
+        // Subcase C: watch.generation moved BEFORE Repository.handleEndpointRecoveryCompletion runs finishAttempt.
+        controller.endpointRecovery.onNetworkChanged(3L, now = 32.0, online = true)
+        val attempt3 = controller.endpointRecovery.begin(32.0, online = true)!!
+        watchGen = 4L
+        val outcome3 = Repository.handleEndpointRecoveryCompletion(
+            attempt = attempt3,
+            isGenerationCurrent = { true },
+            stopRequested = { false },
+            engineRunning = { true },
+            networkCurrent = { watchGen == attempt3.networkGeneration },
+            abortAttempt = { controller.endpointRecovery.abort(attempt3) },
+            finishAttempt = { error("Must abort before calling finishAttempt on obsolete watch.generation") },
+            onRecovered = { fail("Must not report recovered") },
+            rollbackCore = { false },
+            onCoreStoppedFailure = { fail("Core still running") },
+        )
+        assertEquals(Engine.RecoveryOutcome.STALE, outcome3)
+    }
+
+    @Test fun finding6_f3FailedRestartReplacementRollsBackOrPublishesTruthfulFailedState() {
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val (cfg1, m1) = sampleCompiledManifest(1L)
+        val failed = listOf(EndpointRecoveryBackoff.Target("/outbounds/2/settings/vnext/0/address", "member-b.example", "elarni-pg-0-1", "g:g-select:m-b"))
+        controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, 1L, now = 0.0, online = true, doze = false)
+
+        // Subcase A: restart_needed stops old core and replacement start() fails, rollback succeeds -> engine restored.
+        bridge.failReloadWith = "restart_needed"
+        var engineRunning = true
+        var connectionState = "connected"
+        var rollbackCalls = 0
+        var failureCallbacks = 0
+        val attempt1 = controller.endpointRecovery.begin(30.0, online = true)!!
+        val out1 = Repository.handleEndpointRecoveryCompletion(
+            attempt = attempt1,
+            isGenerationCurrent = { true },
+            stopRequested = { false },
+            engineRunning = { engineRunning },
+            networkCurrent = { true },
+            abortAttempt = { controller.endpointRecovery.abort(attempt1) },
+            finishAttempt = {
+                controller.applyEndpointRecovery(
+                    attempt = attempt1,
+                    newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+                    reprepare = { nextRev, _ ->
+                        val (c, m) = sampleCompiledManifest(nextRev)
+                        Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                    },
+                    onRestartNeeded = { _, _ ->
+                        engineRunning = false
+                        controller.onStopped()
+                        throw AppFailure("connection_failed")
+                    },
+                    now = 30.0,
+                    online = true,
+                )
+            },
+            onRecovered = { fail("Must not report recovered on failed replacement start") },
+            rollbackCore = {
+                rollbackCalls++
+                engineRunning = true
+                connectionState = "connected"
+                true
+            },
+            onCoreStoppedFailure = { failureCallbacks++ },
+        )
+        assertEquals(Engine.RecoveryOutcome.STALE, out1)
+        assertEquals(1, rollbackCalls)
+        assertEquals(0, failureCallbacks)
+        assertTrue(engineRunning)
+        assertEquals("connected", connectionState)
+
+        // Subcase B: replacement start() fails AND rollback also fails -> publishes truthful failed state + schedules recovery.
+        controller.startCore(cfg1, m1, sampleSlotMap(1L), null, emptyList(), emptyList(), failed, 1L, now = 40.0, online = true, doze = false)
+        val automation = Automation(JSONObject()).apply { intent = true; online = true }
+        var failedErr: Exception? = null
+        val attempt2 = controller.endpointRecovery.begin(70.0, online = true)!!
+        Repository.handleEndpointRecoveryCompletion(
+            attempt = attempt2,
+            isGenerationCurrent = { true },
+            stopRequested = { false },
+            engineRunning = { engineRunning },
+            networkCurrent = { true },
+            abortAttempt = { controller.endpointRecovery.abort(attempt2) },
+            finishAttempt = {
+                controller.applyEndpointRecovery(
+                    attempt = attempt2,
+                    newlyResolvedByHost = mapOf("member-b.example" to Result.success(listOf(InetAddress.getByName("198.51.100.20")))),
+                    reprepare = { nextRev, _ ->
+                        val (c, m) = sampleCompiledManifest(nextRev)
+                        Engine.RepreparedRecovery(JSONObject(c), c, m, sampleSlotMap(nextRev), null, EndpointTable(emptyList()), emptyList(), false)
+                    },
+                    onRestartNeeded = { _, _ ->
+                        engineRunning = false
+                        controller.onStopped()
+                        throw AppFailure("connection_failed")
+                    },
+                    now = 70.0,
+                    online = true,
+                )
+            },
+            onRecovered = { fail("Must not report recovered") },
+            rollbackCore = { throw AppFailure("connection_failed") },
+            onCoreStoppedFailure = { err ->
+                failedErr = err
+                connectionState = "failed"
+                automation.schedule(70.0)
+            },
+        )
+        assertFalse("Engine is stopped", engineRunning)
+        assertEquals("Stopped engine must be reported failed, never connected", "failed", connectionState)
+        assertEquals("connection_failed", (failedErr as? AppFailure)?.code)
+        assertNotNull("Recovery retry must be scheduled after failed replacement + rollback", automation.retryAt)
+    }
+
+    @Test fun finding7_schedulerCutOutcomesNeverIncrementFailureCountersRestartOrTriggerRecovery() = runBlocking {
+        // 1. Liveness consumer: repeated scheduler refusals never count as failures or trigger restartInTunnel.
+        val liveness = LivenessCheck()
+        liveness.checked("srv-1:rev1", ok = true, time = 10.0) // Server passed once (eligible for DeadCore restart on 2 failures).
+        var measuredCalls = 0
+        for (code in listOf("probe_queue_timeout", "probe_busy", "probe_budget_exhausted", "probe_rate_limited", "probe_cancelled")) {
+            val attempt = spacedProbeAttempt<JSONObject>(
+                targets = listOf(obj("url" to "https://a.example/")),
+                keys = setOf("host:a"),
+                starts = ProbeStarts(),
+                nowMs = { 1_000L },
+                wait = {},
+            ) { throw AppFailure(code) }
+            assertTrue("$code must produce cut = true", attempt.cut && attempt.value == null)
+            val restart = Repository.applyLivenessProbeOutcome(
+                attempt = attempt,
+                online = true,
+                connectionWanted = true,
+                failoverEnabled = false,
+                onMeasured = { ok -> measuredCalls++; liveness.checked("srv-1:rev1", ok, 20.0) },
+            )
+            assertFalse("$code must never trigger restart", restart)
+        }
+        assertEquals("Scheduler cuts must never invoke checked()", 0, measuredCalls)
+
+        // Contrast: two genuine proxy failures (cut = false) still trigger restartInTunnel.
+        val fail1 = Repository.applyLivenessProbeOutcome(ProbeAttempt<JSONObject>(null, cut = false), true, true, false) { ok ->
+            liveness.checked("srv-1:rev1", ok, 30.0)
+        }
+        val fail2 = Repository.applyLivenessProbeOutcome(ProbeAttempt<JSONObject>(null, cut = false), true, true, false) { ok ->
+            liveness.checked("srv-1:rev1", ok, 40.0)
+        }
+        assertFalse(fail1)
+        assertTrue("Two real proxy failures must still trigger restart", fail2)
+
+        // 2. Recovery health consumer: repeated scheduler refusals never increment automation.failures or trigger Recovery.
+        val automation = Automation(JSONObject()).apply { intent = true; online = true }
+        var healthMeasured = 0
+        for (idx in 0 until 5) {
+            val code = listOf("probe_queue_timeout", "probe_busy", "probe_budget_exhausted", "probe_rate_limited", "probe_cancelled")[idx]
+            val attempt = spacedProbeAttempt(
+                targets = listOf(obj("url" to "https://a.example/")),
+                keys = setOf("host:a"),
+                starts = ProbeStarts(),
+                nowMs = { 1_000L },
+                wait = {},
+            ) { throw AppFailure(code) }
+            val outcome = Repository.applyHealthProbeOutcome(
+                stalled = false,
+                attempt = attempt,
+                engineRunning = true,
+                automation = automation,
+                selectedId = "srv-1",
+                isRussian = false,
+                time = 100.0 + idx * 10.0,
+                onMeasured = { healthMeasured++ },
+            )
+            assertTrue(outcome.skipped)
+            assertTrue(outcome.healthy)
+            assertEquals("Scheduler refusal must never increment automation.failures", 0, automation.failures)
+        }
+        assertEquals(0, healthMeasured)
+
+        // Contrast: 3 real proxy failures (cut = false) increment automation.failures to 3.
+        repeat(3) { idx ->
+            val out = Repository.applyHealthProbeOutcome(
+                stalled = false,
+                attempt = ProbeAttempt<JSONObject>(null, cut = false),
+                engineRunning = true,
+                automation = automation,
+                selectedId = "srv-1",
+                isRussian = false,
+                time = 200.0 + idx * 10.0,
+                onMeasured = { healthMeasured++ },
+            )
+            assertFalse(out.skipped)
+            assertFalse(out.healthy)
+        }
+        assertEquals(3, automation.failures)
+        assertEquals(3, healthMeasured)
+    }
+
+    @Test fun finding8_postPreparationBudgetEnforcesExact8MiBBoundaryWithoutLiveStateMutation() {
+        fun jsonOfExactBytes(totalBytes: Int): String {
+            val prefix = """{"outbounds":[{"tag":"proxy","protocol":"vless"}],"elarniPolicy":{"version":1,"revision":1},"pad":""""
+            val suffix = """"}"""
+            val padLen = totalBytes - prefix.toByteArray(Charsets.UTF_8).size - suffix.toByteArray(Charsets.UTF_8).size
+            assertTrue(padLen >= 0)
+            val result = prefix + "a".repeat(padLen) + suffix
+            assertEquals(totalBytes, result.toByteArray(Charsets.UTF_8).size)
+            return result
+        }
+
+        val exactLimitUtf8 = jsonOfExactBytes(PolicyRouting.MAX_FINAL_CONFIG_BYTES) // 8,388,608 bytes
+        val overLimitUtf8 = jsonOfExactBytes(PolicyRouting.MAX_FINAL_CONFIG_BYTES + 1) // 8,388,609 bytes
+
+        // Direct budget helper exact boundary: 8,388,608 admitted, 8,388,609 rejected.
+        PolicyRouting.enforceFinalAndroidBudget(exactLimitUtf8)
+        expectFailureCode(PolicyRouting.ERR_BUDGET_EXCEEDED) {
+            PolicyRouting.enforceFinalAndroidBudget(overLimitUtf8)
+        }
+
+        val bridge = FakePolicyBridge()
+        val controller = Engine.PolicySessionController(bridge = bridge, runtimeLock = Any())
+        val (_, manifest1) = sampleCompiledManifest(1L)
+        manifest1.put("configDigest", PolicyRouting.sha256Hex(overLimitUtf8.toByteArray(Charsets.UTF_8)))
+
+        // Start with post-preparation 8,388,609 bytes fails closed BEFORE calling runXrayFromJson.
+        expectFailureCode(PolicyRouting.ERR_BUDGET_EXCEEDED) {
+            controller.startCore(overLimitUtf8, manifest1, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+        }
+        assertEquals("Oversized post-prep config must never reach Go start", 0, bridge.startCount)
+        assertFalse(controller.policyManaged)
+
+        // Start with exact 8,388,608 bytes succeeds.
+        manifest1.put("configDigest", PolicyRouting.sha256Hex(exactLimitUtf8.toByteArray(Charsets.UTF_8)))
+        controller.startCore(exactLimitUtf8, manifest1, sampleSlotMap(1L), null, emptyList(), emptyList(), emptyList(), 1L, 0.0, online = true, doze = false)
+        assertEquals(1, bridge.startCount)
+        assertEquals(1L, controller.activeRevision)
+
+        // Reload with post-preparation 8,388,609 bytes fails closed with ZERO live state mutation.
+        val (_, manifest2Over) = sampleCompiledManifest(2L)
+        manifest2Over.put("configDigest", PolicyRouting.sha256Hex(overLimitUtf8.toByteArray(Charsets.UTF_8)))
+        expectFailureCode(PolicyRouting.ERR_BUDGET_EXCEEDED) {
+            controller.reloadRouting(overLimitUtf8, manifest2Over, sampleSlotMap(2L), emptyList(), emptySet(), 10.0, online = true)
+        }
+        assertEquals("Oversized reload must never call Go reload", 0, bridge.policyReloadCount)
+        assertEquals("Live revision must remain untouched", 1L, controller.activeRevision)
+
+        // Reload with exact 8,388,608 bytes succeeds.
+        val (_, manifest2Ok) = sampleCompiledManifest(2L)
+        manifest2Ok.put("configDigest", PolicyRouting.sha256Hex(exactLimitUtf8.toByteArray(Charsets.UTF_8)))
+        controller.reloadRouting(exactLimitUtf8, manifest2Ok, sampleSlotMap(2L), emptyList(), emptySet(), 11.0, online = true)
+        assertEquals(1, bridge.policyReloadCount)
+        assertEquals(2L, controller.activeRevision)
+    }
+
+    @Test fun finding9_policyFixedTargetHonorsOwnPreferenceAndForceIPv6UnderPrimaryIPv4Preference() {
+        val primaryNode = obj(
+            "id" to "n-primary",
+            "format" to "xrayProfile",
+            "ipPreference" to "ipv4",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "proxy", "protocol" to "vless")))),
+        )
+        val fixedForceV6Node = obj(
+            "id" to "n-fixed-forcev6",
+            "format" to "xrayProfile",
+            "ipPreference" to "",
+            "config" to obj("outbounds" to JSONArray(listOf(obj(
+                "tag" to "fixed-v6",
+                "protocol" to "vless",
+                "streamSettings" to obj("sockopt" to obj("domainStrategy" to "ForceIPv6")),
+            )))),
+        )
+        val fixedPrefV6Node = obj(
+            "id" to "n-fixed-prefv6",
+            "format" to "xrayProfile",
+            "ipPreference" to "ipv6",
+            "config" to obj("outbounds" to JSONArray(listOf(obj("tag" to "fixed-pref", "protocol" to "vless")))),
+        )
+        val appSettingsAuto = obj("preferredIP" to "automatic", "profilePreferredIP" to "inherit")
+        val appSettingsV4 = obj("preferredIP" to "ipv4", "profilePreferredIP" to "inherit")
+        val catalog = Catalog(obj(
+            "schemaVersion" to 2,
+            "revision" to 1L,
+            "selectedNodeId" to "n-primary",
+            "settings" to appSettingsAuto,
+            "subscriptions" to JSONArray(listOf(obj("id" to "sub-1", "nodes" to JSONArray(listOf(primaryNode, fixedForceV6Node, fixedPrefV6Node))))),
+        ))
+        val compiledConfig = obj(
+            "outbounds" to JSONArray(listOf(
+                obj("tag" to "proxy", "protocol" to "vless"),
+                obj("tag" to "elarni-pf-v6", "protocol" to "vless"),
+                obj("tag" to "elarni-pf-pref", "protocol" to "vless"),
+            )),
+            "routing" to obj(
+                "rules" to JSONArray(listOf(
+                    obj("ruleTag" to "elarni-policy-fixed-rule-3-domain", "outboundTag" to "elarni-pf-v6"),
+                    obj("ruleTag" to "elarni-policy-fixed-rule-4-domain", "outboundTag" to "elarni-pf-pref"),
+                )),
+            ),
+        )
+        val slotMap = PolicyRouting.PolicySlotMap(
+            revision = 1L,
+            serverSlots = listOf("sub-1" to "n-fixed-forcev6", "sub-1" to "n-fixed-prefv6"),
+            groupIds = emptyList(),
+            groupMemberIds = emptyList(),
+            groupMemberServers = emptyList(),
+            fixedRuleServersByIndex = mapOf(
+                3 to ("sub-1" to "n-fixed-forcev6"),
+                4 to ("sub-1" to "n-fixed-prefv6"),
+            ),
+        )
+        val compiled = Catalog.CompiledTunnel(compiledConfig, compiledConfig.toString(), null, obj("version" to 1), slotMap)
+        val v4 = InetAddress.getByName("198.51.100.10")
+        val v6 = InetAddress.getByName("2001:db8::10")
+
+        // 1. Primary endpoint still obeys primary's ipv4 preference.
+        val primaryEp = obj("addressPath" to "/outbounds/0/settings/vnext/0/address", "outboundTag" to "proxy", "ownerKind" to "defaultPrimary", "domainStrategy" to "")
+        val primaryReached = Engine.reachedSettingsForEndpoint(primaryEp, catalog, compiled, emptyMap(), "n-primary", appSettingsAuto)
+        assertEquals(listOf(v4), Engine.select(listOf(v4, v6), Engine.preference(primaryReached), primaryEp.string("domainStrategy")))
+
+        // 2. IPv6-only fixed policy server with ForceIPv6 resolves IPv6 even though primary uses ipPreference = "ipv4".
+        val fixedV6Ep = obj("addressPath" to "/outbounds/1/settings/vnext/0/address", "outboundTag" to "elarni-pf-v6", "ownerKind" to "policyFixed", "domainStrategy" to "ForceIPv6")
+        val fixedV6Reached = Engine.reachedSettingsForEndpoint(fixedV6Ep, catalog, compiled, emptyMap(), "n-primary", appSettingsAuto)
+        assertEquals(
+            "IPv6-only policyFixed server with ForceIPv6 must resolve IPv6 under IPv4 primary preference",
+            listOf(v6),
+            Engine.select(listOf(v6), Engine.preference(fixedV6Reached), fixedV6Ep.string("domainStrategy")),
+        )
+        assertEquals(listOf(v6), Engine.select(listOf(v4, v6), Engine.preference(fixedV6Reached), fixedV6Ep.string("domainStrategy")))
+
+        // 3. Fixed policy server with ipPreference = "ipv6" resolves IPv6 even when BOTH primary AND app settings prefer IPv4.
+        val fixedPrefEp = obj("addressPath" to "/outbounds/2/settings/vnext/0/address", "outboundTag" to "elarni-pf-pref", "ownerKind" to "policyFixed", "domainStrategy" to "ForceIPv6")
+        val fixedPrefReached = Engine.reachedSettingsForEndpoint(fixedPrefEp, catalog, compiled, emptyMap(), "n-primary", appSettingsV4)
+        assertEquals(listOf(v6), Engine.select(listOf(v4, v6), Engine.preference(fixedPrefReached), fixedPrefEp.string("domainStrategy")))
+
+        // 4. Unmapped policyFixed endpoint (e.g. backup rule set fixed outbound) still obeys ForceIPv6 instead of primary's ipv4.
+        val unmappedFixedEp = obj("addressPath" to "/outbounds/2/settings/vnext/0/address", "outboundTag" to "elarni-pf-backup", "ownerKind" to "policyFixed", "domainStrategy" to "ForceIPv6")
+        val unmappedReached = Engine.reachedSettingsForEndpoint(unmappedFixedEp, catalog, compiled, emptyMap(), "n-primary", appSettingsV4)
+        assertEquals(listOf(v6), Engine.select(listOf(v6), Engine.preference(unmappedReached), unmappedFixedEp.string("domainStrategy")))
+
+        // 5. PolicySlotInterner emits each policy server's own effective preferredIp so Rust never stamps primary's ipv4 onto fixed servers.
+        val interner = PolicyRouting.PolicySlotInterner(catalog, revision = 1L)
+        interner.internServer("sub-1" to "n-fixed-forcev6")
+        interner.internServer("sub-1" to "n-fixed-prefv6")
+        val (policyRouting, _, _) = interner.buildPolicyRouting()
+        val runtimeServers = policyRouting.objects("servers")
+        assertEquals("automatic", runtimeServers[0].getString("preferredIp"))
+        assertEquals("ipv6", runtimeServers[1].getString("preferredIp"))
     }
 }

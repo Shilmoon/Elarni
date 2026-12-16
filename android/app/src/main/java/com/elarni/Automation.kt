@@ -1088,6 +1088,16 @@ class EndpointRecoveryBackoff(
             !inDoze
 
     /**
+     * Releases an in-flight [attempt] without advancing backoff or mutating pending targets when
+     * cancelled or invalidated (e.g. command epoch change or network generation advance).
+     */
+    fun abort(attempt: Attempt): Boolean {
+        if (!isCurrent(attempt)) return false
+        inFlightToken = null
+        return true
+    }
+
+    /**
      * Completes [attempt]. Returns false without mutating state when [attempt] was invalidated by
      * session stop/restart, network move, Doze, or membership removal. Never resurrects removed targets.
      */

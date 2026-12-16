@@ -11,9 +11,14 @@ private const val PROBE_GAP_MS = 500L
 internal val PROBE_NON_FAILURE_CODES = setOf(
     "probe_queue_timeout",
     "probe_rate_limited",
+    "probe_busy",
+    "probe_budget_exhausted",
     "probe_cancelled",
     "probe_network_changed",
     "probe_scheduler_closed",
+    "queue_timeout",
+    "busy",
+    "budget_exhausted",
 )
 
 internal fun isProbeNonFailure(code: String): Boolean = code in PROBE_NON_FAILURE_CODES

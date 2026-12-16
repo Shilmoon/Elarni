@@ -74,7 +74,7 @@ object Native {
     // A download, policy, reload, or probe-scheduler failure keeps its bounded class code.
     private val passedThrough = setOf(
         "hwid_required", "hwid_limit", "invalid_target", "fetch_cancelled", "invalid_backup", "invalid_backup_password",
-        "probe_cancelled", "probe_busy", "probe_queue_timeout", "probe_rate_limited", "probe_network_changed",
+        "probe_cancelled", "probe_busy", "probe_budget_exhausted", "probe_queue_timeout", "probe_rate_limited", "probe_network_changed",
         "probe_scheduler_closed", "probe_permit_invalid", "probe_permit_expired", "probe_invalid",
         "fetch_failed", "dns_failed", "provider_unreachable", "provider_error", "rate_limited", "subscription_denied",
         "subscription_unavailable", "recording_empty", "input_too_large", "unencrypted_server", "encrypted_feed",

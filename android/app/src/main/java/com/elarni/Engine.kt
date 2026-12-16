@@ -149,6 +149,98 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 slotMap = compiled.slotMap?.copy(revision = nextRevision),
             )
         }
+
+        private val explicitIpStrategies = setOf(
+            "forceipv4", "forceipv6", "useipv4", "useipv6",
+            "forceipv4v6", "forceipv6v4", "useipv4v6", "useipv6v4",
+        )
+
+        internal fun policyGroupOwnerNodeId(endpoint: JSONObject, compiled: Catalog.CompiledTunnel): String? {
+            val slots = compiled.slotMap ?: return null
+            val memberSlots = endpoint.objects("memberSlots")
+            if (memberSlots.isNotEmpty()) {
+                val first = memberSlots.first()
+                slots.serverFor(first.optInt("group", -1), first.optInt("member", -1))?.let { return it.second }
+            }
+            val tag = endpoint.string("outboundTag")
+            val owners = compiled.policyManifest?.objects("owners").orEmpty()
+            owners.firstOrNull { it.string("tag") == tag }?.let { own ->
+                slots.serverFor(own.optInt("group", -1), own.optInt("member", -1))?.let { return it.second }
+            }
+            return null
+        }
+
+        internal fun policyFixedOwnerNodeId(endpoint: JSONObject, compiled: Catalog.CompiledTunnel): String? {
+            val slots = compiled.slotMap ?: return null
+            if (slots.fixedRuleServersByIndex.isEmpty()) return null
+            val tag = endpoint.string("outboundTag").ifEmpty { Automation.endpointOutbound(compiled.config, endpoint).orEmpty() }
+            if (tag.isEmpty()) return null
+            val rules = compiled.config.optJSONObject("routing")?.optJSONArray("rules") ?: return null
+            val prefix = "elarni-policy-fixed-rule-"
+            for (i in 0 until rules.length()) {
+                val rule = rules.optJSONObject(i) ?: continue
+                if (rule.string("outboundTag") != tag) continue
+                val ruleTag = rule.string("ruleTag")
+                if (!ruleTag.startsWith(prefix)) continue
+                val idx = ruleTag.removePrefix(prefix).substringBefore('-').toIntOrNull() ?: continue
+                slots.fixedRuleServersByIndex[idx]?.second?.let { return it }
+            }
+            return null
+        }
+
+        private fun policyFallbackSettings(endpoint: JSONObject, baseSettings: JSONObject): JSONObject {
+            val strategy = endpoint.string("domainStrategy").lowercase()
+            return if (strategy in explicitIpStrategies) {
+                baseSettings.copy().put("profilePreferredIP", "automatic")
+            } else {
+                baseSettings
+            }
+        }
+
+        /**
+         * Resolves effective IP-family settings for [endpoint] during tunnel preparation.
+         * Admitted backups, policy group members, and fixed policy servers (`ownerKind == "policyFixed"`)
+         * use their own server preference / `domainStrategy` instead of inheriting the primary server's
+         * `ipPreference`.
+         */
+        internal fun reachedSettingsForEndpoint(
+            endpoint: JSONObject,
+            catalog: Catalog,
+            compiled: Catalog.CompiledTunnel,
+            backupOwners: Map<String, String>,
+            primaryId: String,
+            baseSettings: JSONObject = catalog.settings,
+        ): JSONObject {
+            fun settingsForNode(nodeId: String, obeyExplicitStrategyWhenUnset: Boolean): JSONObject {
+                val node = catalog.nodeOrNull(nodeId) ?: return if (obeyExplicitStrategyWhenUnset) {
+                    policyFallbackSettings(endpoint, baseSettings)
+                } else baseSettings
+                val pref = node.string("ipPreference")
+                if (pref.isNotEmpty()) return baseSettings.copy().put("profilePreferredIP", pref)
+                return if (obeyExplicitStrategyWhenUnset) policyFallbackSettings(endpoint, baseSettings) else baseSettings
+            }
+            val outboundTag = endpoint.string("outboundTag").ifEmpty { Automation.endpointOutbound(compiled.config, endpoint).orEmpty() }
+            backupOwners[outboundTag]?.let { return settingsForNode(it, obeyExplicitStrategyWhenUnset = false) }
+            when (endpoint.string("ownerKind", "defaultPrimary")) {
+                "policyGroup" -> {
+                    policyGroupOwnerNodeId(endpoint, compiled)?.let {
+                        return settingsForNode(it, obeyExplicitStrategyWhenUnset = true)
+                    }
+                    return policyFallbackSettings(endpoint, baseSettings)
+                }
+                "policyFixed" -> {
+                    policyFixedOwnerNodeId(endpoint, compiled)?.let {
+                        return settingsForNode(it, obeyExplicitStrategyWhenUnset = true)
+                    }
+                    return policyFallbackSettings(endpoint, baseSettings)
+                }
+                "perApp" -> return policyFallbackSettings(endpoint, baseSettings)
+            }
+            policyGroupOwnerNodeId(endpoint, compiled)?.let {
+                return settingsForNode(it, obeyExplicitStrategyWhenUnset = true)
+            }
+            return settingsForNode(primaryId, obeyExplicitStrategyWhenUnset = false)
+        }
     }
 
     /** Policy runtime bridge allowing deterministic JVM tests alongside production `Native`/`LibXray` calls. */
@@ -193,6 +285,11 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 
     internal enum class RecoveryOutcome { STALE, STILL_FAILED, RECOVERED }
 
+    internal data class PolicySelectionResult(
+        val snapshot: JSONObject,
+        val replayed: Boolean,
+    )
+
     /**
      * Owns live policy session state, capability intersection, bounded `requestId` deduplication,
      * revision slot-map history (for immutable dispatch-time `readConnections`), atomic `ReloadRouting`,
@@ -224,12 +321,19 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         @Volatile var latestSnapshot: JSONObject? = null
             private set
 
+        private data class ReplayEntry(
+            val payloadKey: String,
+            val ack: JSONObject,
+            val compensated: Boolean = false,
+            val failureCode: String? = null,
+        )
+
         private var activeManifest: JSONObject? = null
         private val revisionSlotMaps = object : LinkedHashMap<Long, PolicyRouting.PolicySlotMap>(16, 0.75f, false) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, PolicyRouting.PolicySlotMap>) = size > MAX_REVISION_HISTORY
         }
-        private val replayCache = object : LinkedHashMap<String, Pair<String, JSONObject>>(32, 0.75f, false) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, JSONObject>>) = size > MAX_REPLAY_ENTRIES
+        private val replayCache = object : LinkedHashMap<String, ReplayEntry>(32, 0.75f, false) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ReplayEntry>) = size > MAX_REPLAY_ENTRIES
         }
         private val liveManualSelections = LinkedHashMap<String, String>()
 
@@ -278,7 +382,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
         }
 
-        /** Starts core with fail-closed capability verification and pre-listener manifest installation. */
+        /** Starts core with fail-closed capability verification, post-preparation budget check, and pre-listener manifest installation. */
         fun startCore(
             configUtf8: String,
             policyManifest: JSONObject?,
@@ -292,7 +396,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             online: Boolean,
             doze: Boolean,
         ): JSONObject? = synchronized(runtimeLock) {
-            if (policyManifest != null) verifyCapabilities(requireReload = false)
+            if (policyManifest != null) {
+                PolicyRouting.enforceFinalAndroidBudget(configUtf8)
+                verifyCapabilities(requireReload = false)
+            }
             val payload = buildStartPayload(configUtf8, policyManifest, failoverSpec, probeTargets, transferTargets)
             bridge.runXrayFromJson(payload)
             if (!bridge.xrayRunning()) throw AppFailure("connection_failed")
@@ -340,6 +447,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                 return@synchronized null
             }
             if (policyManifest == null) throw AppFailure("restart_needed")
+            PolicyRouting.enforceFinalAndroidBudget(configUtf8)
             verifyCapabilities(requireReload = true)
             val session = activeSessionId.ifEmpty { throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED) }
             val expectedRev = activeRevision
@@ -366,17 +474,17 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
 
         /**
          * Live manual policy group member selection without recreating VPN TUN interface or restarting Xray.
-         * Enforces bounded per-session `requestId` deduplication BEFORE stale-generation rejection and
-         * fails closed on mismatched payload reuse.
+         * Enforces bounded per-session `requestId` deduplication BEFORE stale-generation rejection,
+         * distinguishes fresh execution from idempotent replay, and fails closed on mismatched payload reuse.
          */
-        fun selectPolicyMember(
+        fun selectPolicyMemberWithReplay(
             groupId: String,
             memberId: String,
             requestId: String,
             expectedSession: String? = null,
             expectedRevision: Long? = null,
             expectedGroupGeneration: Long? = null,
-        ): JSONObject = synchronized(runtimeLock) {
+        ): PolicySelectionResult = synchronized(runtimeLock) {
             if (!policyManaged || activeSessionId.isEmpty()) throw AppFailure(PolicyRouting.ERR_SESSION_CHANGED)
             if (requestId.isEmpty() || requestId.toByteArray(Charsets.UTF_8).size > 128 || requestId.any(Char::isISOControl)) {
                 throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
@@ -395,9 +503,10 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val payloadKey = "$reqRev:$reqGen:$groupSlot:$memberSlot"
 
             // Exact replay returns recorded ack BEFORE stale-generation check; mismatched reuse fails closed.
-            replayCache[requestId]?.let { (recordedKey, recordedAck) ->
-                if (recordedKey != payloadKey) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
-                return@synchronized recordedAck.copy()
+            replayCache[requestId]?.let { entry ->
+                if (entry.payloadKey != payloadKey) throw AppFailure(PolicyRouting.ERR_POLICY_INVALID)
+                if (entry.compensated) throw AppFailure(entry.failureCode ?: "storage_unavailable")
+                return@synchronized PolicySelectionResult(entry.ack.copy(), replayed = true)
             }
             if (reqRev != activeRevision) throw AppFailure(PolicyRouting.ERR_REVISION_CONFLICT)
             if (expectedGroupGeneration != null && currentGen >= 0L && expectedGroupGeneration != currentGen) {
@@ -415,8 +524,26 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             val annotated = annotateSnapshotLocked(rawSnap)
             latestSnapshot = annotated
             syncManualSelectionsLocked(annotated)
-            replayCache[requestId] = payloadKey to annotated.copy()
-            annotated
+            replayCache[requestId] = ReplayEntry(payloadKey, annotated.copy())
+            PolicySelectionResult(annotated, replayed = false)
+        }
+
+        fun selectPolicyMember(
+            groupId: String,
+            memberId: String,
+            requestId: String,
+            expectedSession: String? = null,
+            expectedRevision: Long? = null,
+            expectedGroupGeneration: Long? = null,
+        ): JSONObject = selectPolicyMemberWithReplay(
+            groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration,
+        ).snapshot
+
+        /** Marks a rolled-back / compensated [requestId] so replaying it never returns an applied ack. */
+        fun invalidatePolicySelectionReplay(requestId: String, failureCode: String = "storage_unavailable") = synchronized(runtimeLock) {
+            replayCache[requestId]?.let { existing ->
+                replayCache[requestId] = existing.copy(compensated = true, failureCode = failureCode)
+            }
         }
 
         /** Triggers a coalesced live probe check for an installed fallback or url-test group (no caller URL). */
@@ -490,42 +617,92 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             onRestartNeeded: (RepreparedRecovery, Map<String, String>) -> Unit,
             now: Double,
             online: Boolean,
+            networkCurrent: () -> Boolean = { true },
         ): RecoveryOutcome = synchronized(runtimeLock) {
             if (!endpointRecovery.isCurrent(attempt)) return@synchronized RecoveryOutcome.STALE
-            val anyResolved = attempt.targets.any { target ->
-                newlyResolvedByHost[target.host]?.getOrNull()?.isNotEmpty() == true
+            if (!networkCurrent()) {
+                endpointRecovery.abort(attempt)
+                return@synchronized RecoveryOutcome.STALE
             }
-            if (!anyResolved) {
-                endpointRecovery.complete(attempt, attempt.targets, now, online)
-                return@synchronized RecoveryOutcome.STILL_FAILED
-            }
-            val liveChoices = LinkedHashMap(liveManualSelections)
-            val nextRev = maxOf(activeRevision + 1L, 1L)
-            val reprepared = reprepare(nextRev, liveChoices)
-            if (!endpointRecovery.isCurrent(attempt)) return@synchronized RecoveryOutcome.STALE
+            var settled = false
             try {
-                if (policyManaged && reprepared.policyManifest != null) {
-                    verifyCapabilities(requireReload = true)
-                    val rawSnap = bridge.reloadRoutingWithPolicy(
-                        reprepared.configUtf8, reprepared.policyManifest, activeSessionId, activeRevision,
-                    )
-                    val committedRev = rawSnap.optLong("revision", nextRev)
-                    activeRevision = committedRev
-                    activeManifest = reprepared.policyManifest.copy()
-                    reprepared.slotMap?.let { revisionSlotMaps[committedRev] = it.copy(revision = committedRev) }
-                    val annotated = annotateSnapshotLocked(rawSnap)
-                    latestSnapshot = annotated
-                    syncManualSelectionsLocked(annotated)
-                } else {
-                    bridge.reloadRouting(reprepared.configUtf8)
+                val anyResolved = attempt.targets.any { target ->
+                    newlyResolvedByHost[target.host]?.getOrNull()?.isNotEmpty() == true
                 }
-            } catch (error: AppFailure) {
-                if (error.code != "restart_needed") throw error
-                onRestartNeeded(reprepared, liveChoices)
-                return@synchronized RecoveryOutcome.RECOVERED
+                if (!anyResolved) {
+                    endpointRecovery.complete(attempt, attempt.targets, now, online)
+                    settled = true
+                    return@synchronized RecoveryOutcome.STILL_FAILED
+                }
+                val liveChoices = LinkedHashMap(liveManualSelections)
+                val nextRev = maxOf(activeRevision + 1L, 1L)
+                if (!endpointRecovery.isCurrent(attempt) || !networkCurrent()) {
+                    endpointRecovery.abort(attempt)
+                    settled = true
+                    return@synchronized RecoveryOutcome.STALE
+                }
+                val reprepared = reprepare(nextRev, liveChoices)
+                if (!endpointRecovery.isCurrent(attempt) || !networkCurrent()) {
+                    endpointRecovery.abort(attempt)
+                    settled = true
+                    return@synchronized RecoveryOutcome.STALE
+                }
+                try {
+                    if (policyManaged && reprepared.policyManifest != null) {
+                        PolicyRouting.enforceFinalAndroidBudget(reprepared.configUtf8, reprepared.config)
+                        verifyCapabilities(requireReload = true)
+                        if (!endpointRecovery.isCurrent(attempt) || !networkCurrent()) {
+                            endpointRecovery.abort(attempt)
+                            settled = true
+                            return@synchronized RecoveryOutcome.STALE
+                        }
+                        val rawSnap = bridge.reloadRoutingWithPolicy(
+                            reprepared.configUtf8, reprepared.policyManifest, activeSessionId, activeRevision,
+                        )
+                        val committedRev = rawSnap.optLong("revision", nextRev)
+                        activeRevision = committedRev
+                        activeManifest = reprepared.policyManifest.copy()
+                        reprepared.slotMap?.let { revisionSlotMaps[committedRev] = it.copy(revision = committedRev) }
+                        val annotated = annotateSnapshotLocked(rawSnap)
+                        latestSnapshot = annotated
+                        syncManualSelectionsLocked(annotated)
+                    } else {
+                        if (!endpointRecovery.isCurrent(attempt) || !networkCurrent()) {
+                            endpointRecovery.abort(attempt)
+                            settled = true
+                            return@synchronized RecoveryOutcome.STALE
+                        }
+                        bridge.reloadRouting(reprepared.configUtf8)
+                    }
+                } catch (error: AppFailure) {
+                    if (error.code != "restart_needed") throw error
+                    if (!endpointRecovery.isCurrent(attempt) || !networkCurrent()) {
+                        endpointRecovery.abort(attempt)
+                        settled = true
+                        return@synchronized RecoveryOutcome.STALE
+                    }
+                    onRestartNeeded(reprepared, liveChoices)
+                    settled = true
+                    return@synchronized RecoveryOutcome.RECOVERED
+                }
+                endpointRecovery.complete(attempt, reprepared.failedTargets, now, online)
+                settled = true
+                RecoveryOutcome.RECOVERED
+            } catch (error: Throwable) {
+                if (!settled && endpointRecovery.isCurrent(attempt)) {
+                    val droppedOrCancelled = !networkCurrent() ||
+                        error is java.util.concurrent.CancellationException ||
+                        (error is AppFailure && (error.code == PathDecision.MOVED || error.code == "cancelled"))
+                    if (droppedOrCancelled) endpointRecovery.abort(attempt)
+                    else endpointRecovery.complete(attempt, attempt.targets, now, online)
+                    settled = true
+                }
+                throw error
+            } finally {
+                if (!settled && endpointRecovery.isCurrent(attempt)) {
+                    endpointRecovery.complete(attempt, attempt.targets, now, online)
+                }
             }
-            endpointRecovery.complete(attempt, reprepared.failedTargets, now, online)
-            RecoveryOutcome.RECOVERED
         }
 
         fun onStopped() = synchronized(runtimeLock) { clearLocked() }
@@ -846,21 +1023,6 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         }
         return "tag:$fallbackTag:${endpoint.getString("addressPath")}"
     }
-    private fun policyOwnerNodeId(endpoint: JSONObject, compiled: Catalog.CompiledTunnel): String? {
-        val slots = compiled.slotMap ?: return null
-        val memberSlots = endpoint.objects("memberSlots")
-        if (memberSlots.isNotEmpty()) {
-            val first = memberSlots.first()
-            val ref = slots.serverFor(first.optInt("group", -1), first.optInt("member", -1))
-            if (ref != null) return ref.second
-        }
-        val tag = endpoint.string("outboundTag")
-        val owners = compiled.policyManifest?.objects("owners").orEmpty()
-        owners.firstOrNull { it.string("tag") == tag }?.let { own ->
-            slots.serverFor(own.optInt("group", -1), own.optInt("member", -1))?.let { return it.second }
-        }
-        return null
-    }
     /** [backups]: the servers the core may move to by itself ([Catalog.coreBackups]). The tunnel starts without one whose
      *  name has no address, as a closed outbound, and not without its own server. */
     private fun prepareTunnel(
@@ -880,22 +1042,15 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         val endpoints = physicalEndpoints(compiled)
         val resolved = JSONObject(); val unavailable = ArrayList<String>()
         val settings = catalog.settings
-        // A backup's or policy member's endpoint is reached as that server's own settings say.
+        // A backup's, policy group member's, or fixed policy server's endpoint is reached as its own settings/strategy say.
         val owners = Automation.ruleSetOwners(config, Automation.coreServers(failover, backups))
         val assetDirectory = assets.directory(catalog.routeFor(id)?.string("assetRevision") ?: "")
         val (mappings, failedMappings) = mappings(config, endpoints, assetDirectory) { endpoint ->
             if (manifest != null) endpoint.string("ownerKind", "defaultPrimary") != "defaultPrimary"
             else Automation.endpointOutbound(config, endpoint) in owners
         }
-        val reached = HashMap<String, JSONObject>()
-        fun reachedAs(endpoint: JSONObject): JSONObject {
-            val owner = owners[Automation.endpointOutbound(config, endpoint)]
-                ?: policyOwnerNodeId(endpoint, compiled)
-                ?: id
-            return reached.getOrPut(owner) {
-                if (catalog.nodeOrNull(owner) != null) nodeSettings(catalog, owner) else catalog.settings
-            }
-        }
+        fun reachedAs(endpoint: JSONObject): JSONObject =
+            reachedSettingsForEndpoint(endpoint, catalog, compiled, owners, id, settings)
         // The names nobody looked up are asked together: one after another, each would wait 5 s for a DNS that does not answer.
         val resolvable = endpoints.filter { it.getString("addressPath") !in failedMappings }
         val known = lookupNames(resolvable, mappings).filter { it !in answers }.let { if (it.isEmpty()) answers else answers + lookUp(it, bulk = bulk).await() }
@@ -975,6 +1130,7 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
             }
             preparedUtf8 = prepareReply.getString("configUtf8")
             prepared = JSONObject(preparedUtf8)
+            PolicyRouting.enforceFinalAndroidBudget(preparedUtf8, prepared)
             preparedManifest = prepareReply.getJSONObject("policyManifest")
         } else {
             prepared = prepareReply.getJSONObject("config")
@@ -1088,6 +1244,14 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         snap
     }
     fun readPolicyGroups(): JSONObject = policy.readPolicyGroups()
+    internal fun selectPolicyMemberWithReplay(
+        groupId: String,
+        memberId: String,
+        requestId: String,
+        expectedSession: String? = null,
+        expectedRevision: Long? = null,
+        expectedGroupGeneration: Long? = null,
+    ): PolicySelectionResult = policy.selectPolicyMemberWithReplay(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
     fun selectPolicyMember(
         groupId: String,
         memberId: String,
@@ -1096,6 +1260,8 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
         expectedRevision: Long? = null,
         expectedGroupGeneration: Long? = null,
     ): JSONObject = policy.selectPolicyMember(groupId, memberId, requestId, expectedSession, expectedRevision, expectedGroupGeneration)
+    internal fun invalidatePolicySelectionReplay(requestId: String, failureCode: String = "storage_unavailable") =
+        policy.invalidatePolicySelectionReplay(requestId, failureCode)
     fun checkPolicyGroup(groupId: String, expectedSession: String? = null, expectedRevision: Long? = null): JSONObject =
         policy.checkPolicyGroup(groupId, expectedSession, expectedRevision)
     fun readConnections(epoch: Long = 0L, after: Long = 0L): JSONObject = policy.readConnections(epoch, after)
@@ -1109,15 +1275,29 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
     fun beginEndpointRecovery(now: Double, online: Boolean): EndpointRecoveryBackoff.Attempt? = synchronized(Native.runtimeLock) {
         if (!running) null else policy.endpointRecovery.begin(now, online)
     }
+    internal fun abortEndpointRecovery(attempt: EndpointRecoveryBackoff.Attempt) = synchronized(Native.runtimeLock) {
+        policy.endpointRecovery.abort(attempt)
+    }
     internal fun finishEndpointRecovery(
         attempt: EndpointRecoveryBackoff.Attempt,
         answers: Map<String, Result<List<InetAddress>>>,
         now: Double,
         online: Boolean,
+        networkCurrent: () -> Boolean = { true },
         valid: () -> Unit,
     ): RecoveryOutcome = synchronized(Native.runtimeLock) {
-        if (!running) return@synchronized RecoveryOutcome.STALE
-        val ctx = recoveryContext ?: return@synchronized RecoveryOutcome.STALE
+        if (!running) {
+            policy.endpointRecovery.abort(attempt)
+            return@synchronized RecoveryOutcome.STALE
+        }
+        val ctx = recoveryContext ?: run {
+            policy.endpointRecovery.abort(attempt)
+            return@synchronized RecoveryOutcome.STALE
+        }
+        if (!networkCurrent()) {
+            policy.endpointRecovery.abort(attempt)
+            return@synchronized RecoveryOutcome.STALE
+        }
         var reloaded: RepreparedRecovery? = null
         var restarted = false
         policy.applyEndpointRecovery(
@@ -1155,10 +1335,18 @@ class Engine(private val app: ElarniApplication, private val assets: RoutingAsse
                         }
                     }
                 }
-                start(liveCatalog, keepTunnel = true, answers = answers, networkGeneration = attempt.networkGeneration, valid = valid)
+                start(
+                    liveCatalog,
+                    keepTunnel = true,
+                    answers = answers,
+                    decided = { if (!networkCurrent()) throw AppFailure(PathDecision.MOVED) },
+                    networkGeneration = attempt.networkGeneration,
+                    valid = valid,
+                )
             },
             now = now,
             online = online,
+            networkCurrent = networkCurrent,
         ).also { outcome ->
             if (outcome == RecoveryOutcome.RECOVERED && !restarted) {
                 reloaded?.let { rep ->
