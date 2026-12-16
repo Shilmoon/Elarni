@@ -6,6 +6,7 @@ Notable changes to Elarni. Versions follow `pubspec.yaml`.
 
 ### Changed
 
+- For contributors: Desktop (Windows/Linux), Android, and Apple (macOS/iOS) now compute routing geodata requirements via Rust `elarni-domain`'s v1 `geodataRequirements` operation, deleting the duplicated selector walkers (`DesktopAutomation.geodataNames`/`geodataList`, `Automation.geodataNames`/`geodataList`, and `RoutingStore.geodataLists`/`collectAssetSelectors`) while preserving iOS's strict exclusion of related profiles' selectors.
 - For contributors: `elarni-domain` gains the pure v1 `geodataRequirements` operation (`geodata_requirements` and `geodata_list` in `native/elarni-domain/src/geodata.rs`) with a golden fixture (`native/elarni-domain/tests/fixtures/geodata_requirements.json`) and cross-platform + Go `geo.Reduce` parity contract tests across Rust, Go, Dart, Android JVM, and iOS XCTest before runtime caller cutover.
 - For contributors: Android routing asset preparation and retirement (`RoutingAssets.kt`) now delegate to the shared `libXray` `invoke` handlers (`prepareRoutingAssets` and `retireRoutingAssets`), removing the Kotlin staging/hashing copy and `ReduceAndroidGeoFile`.
 - For contributors: QR image and camera luma decoding (`DecodeQRImage`, `DecodeQRLuma`) is shared in `Vendor/libXray/share` across the desktop helper and Android instead of being duplicated in each entry point.

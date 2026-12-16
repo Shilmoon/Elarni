@@ -292,134 +292,66 @@ void main() {
       'files have does not read the same lists', () {
     const links = {'Geoipurl': 'https://fixture.invalid/geoip.dat'};
     bool same({
-      List<String> held = const [],
-      List<String> own = const [],
-      List<String> ips = const [],
-      List<String> domains = const [],
-      Object? config,
-      String? heldDigest = 'geoip-v1',
-      String? ownDigest = 'geoip-v1',
+      List<String> held = const [], List<String> own = const [],
+      List<String> ips = const [], List<String> domains = const [],
+      Object? config, List<String> lists = const [],
+      String? heldDigest = 'geoip-v1', String? ownDigest = 'geoip-v1',
+      bool expectDomainCall = true,
     }) {
-      CatalogMap route(
-        String id,
-        CatalogMap rule,
-        List<String> empty,
-        String? digest,
-      ) => {
-        'id': id,
-        'enabled': true,
-        'profile': links,
-        'geofileStatus': 'ready',
-        'skippedGeodata': empty,
-        if (digest != null)
-          'geofiles': [
-            {'name': 'geoip', 'originalSha256': digest},
-          ],
-        'routeModel': {
-          'rules': [rule],
-        },
+      CatalogMap route(String id, CatalogMap rule, List<String> empty, String? digest) => {
+        'id': id, 'enabled': true, 'profile': links, 'geofileStatus': 'ready', 'skippedGeodata': empty,
+        if (digest != null) 'geofiles': [{'name': 'geoip', 'originalSha256': digest}],
+        'routeModel': {'rules': [rule]},
       };
+      final r2Route = route('r2', {'action': 'direct', 'domains': domains, 'ips': ips}, own, ownDigest);
+      final serverConfig = config ?? <String, Object?>{};
+      var calls = 0;
       final catalog = DesktopCatalog(
         {
           'selectedNodeId': 'a',
-          'profiles': [
-            route('r1', {
-              'action': 'direct',
-              'domains': <String>[],
-              'ips': ['geoip:us'],
-            }, held, heldDigest),
-            route('r2', {
-              'action': 'direct',
-              'domains': domains,
-              'ips': ips,
-            }, own, ownDigest),
-          ],
+          'profiles': [route('r1', {'action': 'direct', 'domains': <String>[], 'ips': ['geoip:us']}, held, heldDigest), r2Route],
           'assignments': {'one': 'r1', 'two': 'r2'},
           'subscriptions': [
-            {
-              'id': 'one',
-              'nodes': [
-                {
-                  'id': 'a',
-                  'format': 'xrayProfile',
-                  'config': <String, Object?>{},
-                },
-              ],
-            },
-            {
-              'id': 'two',
-              'nodes': [
-                {
-                  'id': 'b',
-                  'format': 'xrayProfile',
-                  'config': config ?? <String, Object?>{},
-                },
-              ],
-            },
+            {'id': 'one', 'nodes': [{'id': 'a', 'format': 'xrayProfile', 'config': <String, Object?>{}}]},
+            {'id': 'two', 'nodes': [{'id': 'b', 'format': 'xrayProfile', 'config': serverConfig}]},
           ],
         },
         (_, _) async => {},
-        (_, _) => {},
+        (op, payload) {
+          calls++;
+          expect(op, 'geodataRequirements');
+          expect(payload['includeRelated'], isFalse);
+          expect(payload['routeModel'], r2Route['routeModel']);
+          expect(payload['servers'], [serverConfig]);
+          return {'schemaVersion': 1, 'selectors': lists, 'optional': const <String>[], 'lists': lists, 'hasExternal': false, 'digest': 'stub-digest'};
+        },
       );
-      return DesktopAutomation.coreCandidates(catalog, [
-            'b',
-          ]).single['sameGeofiles']!
-          as bool;
+      final result = DesktopAutomation.coreCandidates(catalog, ['b']).single['sameGeofiles']! as bool;
+      expect(calls, expectDomainCall ? 1 : 0);
+      return result;
     }
 
-    expect(same(ips: ['geoip:ru']), true);
+    expect(same(ips: ['geoip:ru'], expectDomainCall: false), true);
     // Independently refreshed files from the same link with different contents
     // (or missing digests across revisions) must not be shared.
-    expect(same(ips: ['geoip:ru'], heldDigest: 'geoip-v1', ownDigest: 'geoip-v2'), false);
-    expect(same(ips: ['geoip:ru'], heldDigest: 'geoip-v1', ownDigest: null), false);
-    expect(same(ips: ['geoip:ru'], heldDigest: null, ownDigest: 'geoip-v1'), false);
-    // Empty in the files the core holds, the list itself in its own: however
-    // its rule writes the name.
-    for (final name in ['geoip:ru', '!geoip:RU', 'geoip:!ru'])
-      expect(
-        same(held: ['geoip:ru'], ips: [name]),
-        false,
-        reason: name,
-      );
-    expect(same(held: ['geosite:test'], domains: ['geosite:TEST@ads']), false);
+    expect(same(ips: ['geoip:ru'], heldDigest: 'geoip-v1', ownDigest: 'geoip-v2', expectDomainCall: false), false);
+    expect(same(ips: ['geoip:ru'], heldDigest: 'geoip-v1', ownDigest: null, expectDomainCall: false), false);
+    expect(same(ips: ['geoip:ru'], heldDigest: null, ownDigest: 'geoip-v1', expectDomainCall: false), false);
+    // Empty in the files the core holds, the list itself in its own: however its rule writes the name.
+    for (final name in ['geoip:ru', '!geoip:RU', 'geoip:!ru']) {
+      expect(same(held: ['geoip:ru'], ips: [name], lists: ['geoip:ru']), false, reason: name);
+    }
+    expect(same(held: ['geosite:test'], domains: ['geosite:TEST@ads'], lists: ['geosite:test']), false);
     // And a list its own server's profile names, in a rule or a DNS hosts key.
-    expect(
-      same(
-        held: ['geoip:ru'],
-        config: {
-          'routing': {
-            'rules': [
-              {
-                'ip': ['geoip:ru'],
-                'outboundTag': 'proxy',
-              },
-            ],
-          },
-        },
-      ),
-      false,
-    );
-    expect(
-      same(
-        held: ['geosite:ads'],
-        config: {
-          'dns': {
-            'hosts': {'GeoSite:ads': '127.0.0.1'},
-          },
-        },
-      ),
-      false,
-    );
+    expect(same(held: ['geoip:ru'], config: {'routing': {'rules': [{'ip': ['geoip:ru'], 'outboundTag': 'proxy'}]}}, lists: ['geoip:ru']), false);
+    expect(same(held: ['geosite:ads'], config: {'dns': {'hosts': {'GeoSite:ads': '127.0.0.1'}}}, lists: ['geosite:ads']), false);
     // The list itself in the files the core holds, empty in its own.
-    expect(same(own: ['geoip:ru'], ips: ['geoip:ru']), false);
-    // Empty in both, as its own tunnel reads it.
-    expect(
-      same(held: ['geoip:ru'], own: ['geoip:ru'], ips: ['geoip:ru']),
-      true,
-    );
+    expect(same(own: ['geoip:ru'], ips: ['geoip:ru'], lists: ['geoip:ru']), false);
+    // Empty in both, as its own tunnel reads it (fast-path skips domain call).
+    expect(same(held: ['geoip:ru'], own: ['geoip:ru'], ips: ['geoip:ru'], expectDomainCall: false), true);
     // A list its rules do not name, and a file they name whole.
-    expect(same(held: ['geoip:ru'], ips: ['geoip:us']), true);
-    expect(same(held: ['geoip:ru'], ips: ['ext:geoip.dat:ru']), true);
+    expect(same(held: ['geoip:ru'], ips: ['geoip:us'], lists: ['geoip:us']), true);
+    expect(same(held: ['geoip:ru'], ips: ['ext:geoip.dat:ru'], lists: const []), true);
   });
 
   // The core keeps the servers it was started with, whatever the selection has
