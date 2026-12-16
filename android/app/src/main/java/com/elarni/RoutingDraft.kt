@@ -483,7 +483,7 @@ sealed interface DnsProblem {
 /** Editor-boundary wrapper catching `AppFailure` from Rust DNS transport (e.g. `RESPONSE_TOO_LARGE` on an imported
  *  profile) so opening, preview, row actions, Undo, and Save preserve the draft, report an error, and never crash. */
 internal object DnsEditorBoundary {
-    data class Preview(val profile: JSONObject, val rows: List<DnsRow>, val problem: DnsProblem?, val transportFailed: Boolean)
+    data class Preview(val profile: JSONObject, val rows: List<DnsRow>, val transportFailed: Boolean)
     sealed interface SaveResult {
         data class Saved(val profile: JSONObject) : SaveResult
         data class Rejected(val problem: DnsProblem) : SaveResult
@@ -502,13 +502,19 @@ internal object DnsEditorBoundary {
         catch (_: AppFailure) { null }
 
     fun preview(draft: RoutingDraft): Preview {
-        if (draft.transportFailed) return Preview(draft.rawProfileCopy(), draft.dns.rows, DnsProblem.Other("dns_failed"), transportFailed = true)
+        if (draft.transportFailed) return Preview(draft.rawProfileCopy(), draft.dns.rows, transportFailed = true)
         return try {
-            Preview(draft.compose(strict = false), draft.dnsRows, draft.dnsProblem(), transportFailed = false)
+            Preview(draft.compose(strict = false), draft.dnsRows, transportFailed = false)
         } catch (_: AppFailure) {
-            Preview(draft.rawProfileCopy(), draft.dns.rows, DnsProblem.Other("dns_failed"), transportFailed = true)
+            Preview(draft.rawProfileCopy(), draft.dns.rows, transportFailed = true)
         }
     }
+
+    /** Whether leaving the editor must ask to discard unsaved edits, accounting for uncomposed DNS/host edits when
+     *  preview composition failed (where [Preview.profile] falls back to the raw profile). */
+    fun isDirty(draft: RoutingDraft, preview: Preview, baseline: JSONObject, opened: RoutingDraft, hasChanges: Boolean = false): Boolean =
+        hasChanges || !RoutingChanges.same(preview.profile, baseline) ||
+            (preview.transportFailed && (draft.dns != opened.dns || draft.hosts != opened.hosts))
 
     fun baseline(original: JSONObject?, customDns: Boolean = false, domain: (String, JSONObject) -> JSONObject = Native::domain): JSONObject =
         preview(open(original, customDns, domain)).profile

@@ -635,5 +635,48 @@ class RoutingDraftTest {
         assertNull(DnsEditorBoundary.load(original, edited, domain = alwaysFailing))
         assertTrue(DnsEditorBoundary.save(edited) is DnsEditorBoundary.SaveResult.Rejected)
         assertEquals(snapshot, original.toString())
+
+        // 3. Untouched failed preview is not dirty, while an edit whose subsequent preview fails
+        //    stays dirty in both routing and Custom DNS modes so Back still asks before discarding.
+        val untouchedBaseline = DnsEditorBoundary.baseline(original, domain = composeFailing)
+        val untouchedPreview = DnsEditorBoundary.preview(opened)
+        assertTrue(untouchedPreview.transportFailed)
+        assertFalse(DnsEditorBoundary.isDirty(opened, untouchedPreview, untouchedBaseline, opened))
+        assertTrue(DnsEditorBoundary.isDirty(edited, preview, untouchedBaseline, opened))
+
+        var failComposeOnDoH = false
+        val transitionTransport: (String, JSONObject) -> JSONObject = { op, payload ->
+            if (op == "dnsCompose" && failComposeOnDoH) throw AppFailure("invalid_input")
+            else replay(op, payload)
+        }
+        val cleanRoutingProfile = RoutingDraft.open(null, domain = replay).compose()
+        val cleanCustomProfile = obj(
+            "DnsHosts" to JSONObject(), "DomesticDNSDomain" to "", "DomesticDNSIP" to "198.51.100.53",
+            "DomesticDNSType" to "DoU", "FakeDNS" to "true", "RemoteDNSDomain" to "https://resolver.example/dns-query",
+            "RemoteDNSIP" to "192.0.2.53", "RemoteDNSType" to "DoH",
+        )
+        for (customMode in listOf(false, true)) {
+            failComposeOnDoH = false
+            val baseInput = if (customMode) cleanCustomProfile else cleanRoutingProfile
+            val cleanOpen = DnsEditorBoundary.open(baseInput, customDns = customMode, domain = transitionTransport)
+            val cleanBaseline = DnsEditorBoundary.baseline(baseInput, customDns = customMode, domain = transitionTransport)
+            val cleanPreview = DnsEditorBoundary.preview(cleanOpen)
+            assertFalse(cleanPreview.transportFailed)
+            assertFalse(DnsEditorBoundary.isDirty(cleanOpen, cleanPreview, cleanBaseline, cleanOpen))
+            // Switch resolver 1 to DoH while compose now fails (mirroring RESPONSE_TOO_LARGE after an edit):
+            // rawProfileCopy() still matches cleanBaseline, yet dirty must stay true to guard Back navigation.
+            failComposeOnDoH = true
+            val editedIntoFailure = cleanOpen.dnsRow(1) { it.copy(type = "DoH", url = "https://oversized.example/dns-query") }
+            val failedPreview = DnsEditorBoundary.preview(editedIntoFailure)
+            assertTrue(failedPreview.transportFailed)
+            assertTrue(
+                "raw fallback profile equals baseline when compose fails (customDns=$customMode)",
+                RoutingChanges.same(failedPreview.profile, cleanBaseline),
+            )
+            assertTrue(
+                "dirty must stay true when preview fails after a resolver edit (customDns=$customMode)",
+                DnsEditorBoundary.isDirty(editedIntoFailure, failedPreview, cleanBaseline, cleanOpen),
+            )
+        }
     }
 }

@@ -223,6 +223,8 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
     val id = record?.string("id") ?: ""
     val original = record?.mapObject("profile")
     var encoded by rememberDraft(activity, "routing-draft-$id") { DnsEditorBoundary.open(original).encode() }
+    val openedEncoded by rememberDraft(activity, "routing-open-$id") { encoded }
+    val openedDraft = remember(openedEncoded) { DnsEditorBoundary.decode(openedEncoded, original) }
     val draftState = remember(encoded) { encoded to DnsEditorBoundary.decode(encoded, original) }
     val draft = draftState.second
     fun update(next: RoutingDraft) { encoded = next.encode() }
@@ -234,8 +236,8 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
     val composedText = remember(composed) { composed.toString() }
     val baseline = remember(baselineText) { JSONObject(baselineText) }
     val changes = remember(composedText, baselineText) { RoutingChanges.describe(baseline, composed) }
-    // What Save would write, whether or not the change list names it.
-    val dirty = changes.isNotEmpty() || !RoutingChanges.same(composed, baseline)
+    // What Save would write, whether or not the change list names it, plus uncomposed DNS/host edits on preview failure.
+    val dirty = DnsEditorBoundary.isDirty(draft, dnsPreview, baseline, openedDraft, hasChanges = changes.isNotEmpty())
 
     // The full geofiles of the profile; a list file whose link is edited here is not downloaded yet.
     val revision = record?.let { it.string("assetRevision") + "/" + it.string("originalAssetRevision") }
@@ -413,12 +415,14 @@ internal fun dnsProblemText(problem: DnsProblem): String = when (problem) {
 @Composable fun CustomDnsEditor(catalog: Catalog, busy: Boolean, activity: MainActivity) {
     val original = remember { DnsChoice.customFields(catalog.settings.optJSONObject("customDNS") ?: DnsChoice.CUSTOM_DEFAULTS) }
     var encoded by rememberDraft(activity, "custom-dns-draft") { DnsEditorBoundary.open(original, customDns = true).encode() }
+    val openedEncoded by rememberDraft(activity, "custom-dns-open") { encoded }
+    val openedDraft = remember(openedEncoded) { DnsEditorBoundary.decode(openedEncoded, original, customDns = true) }
     val draftState = remember(encoded) { encoded to DnsEditorBoundary.decode(encoded, original, customDns = true) }
     val draft = draftState.second
     fun update(next: RoutingDraft) { encoded = next.encode() }
-    val baseline = remember { canonical(DnsEditorBoundary.baseline(original, customDns = true).toString()) }
+    val baseline = remember { DnsEditorBoundary.baseline(original, customDns = true) }
     val dnsPreview = remember(encoded) { DnsEditorBoundary.preview(draft) }
-    val dirty = remember(dnsPreview.profile, baseline) { canonical(dnsPreview.profile.toString()) != baseline }
+    val dirty = remember(draft, dnsPreview, baseline, openedDraft) { DnsEditorBoundary.isDirty(draft, dnsPreview, baseline, openedDraft) }
     var error by remember { mutableStateOf<String?>(null) }
     fun save() {
         val current = if (draftState.first == encoded) draft else DnsEditorBoundary.decode(encoded, original, customDns = true)
