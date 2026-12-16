@@ -613,7 +613,8 @@ final class RoutingDraftTests: XCTestCase {
     draft["FakeDNS"] = "true"
 
     let changes = RoutingChanges.describe(before, draft.composed(), name: { $0 })
-    let fakeDNSChange = try XCTUnwrap(changes.first { $0.text.contains("Keep domain identity") })
+    let fakeDNSLabel = RoutingChanges.settingLabel("FakeDNS")
+    let fakeDNSChange = try XCTUnwrap(changes.first { $0.text.contains(fakeDNSLabel) })
     draft.load(fakeDNSChange.revert())
 
     // Materialized DnsLookups now holds row 1 explicitly scoped with the DNS list, while pending text survives.
