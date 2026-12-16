@@ -707,9 +707,10 @@ struct AppTunnelSettings: Codable, Equatable {
     return out
   }
 
-  /// Identifies legacy IPv4-mapped IPv6 CIDR syntax (e.g. `::ffff:192.0.2.1/128`) accepted by the
-  /// former `inet_pton` parser so persisted settings load intact without falling back to `.defaults`,
-  /// while strict save and connect still refuse it via Rust `routePlan`.
+  /// Identifies legacy IPv4-mapped IPv6 CIDR syntax (both dotted `::ffff:192.0.2.1/128` and
+  /// hexadecimal `::ffff:c000:201/128`) accepted by the former `inet_pton` parser so persisted
+  /// settings load intact without falling back to `.defaults`, while strict save and connect still
+  /// refuse it via Rust `routePlan`.
   private static func isLegacyMappedIPv6CIDR(_ entry: String) -> Bool {
     let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, trimmed.utf8.count <= 64,
@@ -718,23 +719,18 @@ struct AppTunnelSettings: Codable, Equatable {
           trimmed.lastIndex(of: "/") == slash else {
       return false
     }
-    let addr = trimmed[..<slash]
+    let addr = String(trimmed[..<slash])
     let prefix = trimmed[trimmed.index(after: slash)...]
     guard !prefix.isEmpty, prefix.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
-          let bits = Int(prefix), (0...128).contains(bits),
-          addr.contains(":"), addr.contains("."),
-          let lastColon = addr.lastIndex(of: ":") else {
+          let bits = Int(prefix), (0...128).contains(bits) else {
       return false
     }
-    let ipv6Head = addr[..<lastColon]
-    let ipv4Tail = addr[addr.index(after: lastColon)...]
-    guard ipv6Head.allSatisfy({ $0 == ":" || $0.isHexDigit }) else { return false }
-    let octets = ipv4Tail.split(separator: ".", omittingEmptySubsequences: false)
-    guard octets.count == 4 else { return false }
-    return octets.allSatisfy { part in
-      !part.isEmpty && part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) &&
-        (part.count == 1 || !part.hasPrefix("0")) &&
-        (Int(part).map { (0...255).contains($0) } ?? false)
+    var raw = in6_addr()
+    guard inet_pton(AF_INET6, addr, &raw) == 1 else { return false }
+    return withUnsafeBytes(of: &raw) { bytes in
+      bytes.count == 16 &&
+        bytes[0..<10].allSatisfy({ $0 == 0 }) &&
+        bytes[10] == 0xff && bytes[11] == 0xff
     }
   }
 

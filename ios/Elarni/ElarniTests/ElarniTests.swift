@@ -710,18 +710,22 @@ final class ElarniTests: XCTestCase {
     strictZero.includedRoutes = ["10.0.0.0/08"]
     XCTAssertThrowsError(try strictZero.validate())
 
-    // 2. Legacy IPv4-mapped IPv6 route loads intact for correction, preserves protection, and refuses start/save until fixed.
+    // 2. Legacy IPv4-mapped IPv6 routes (dotted and hexadecimal) load intact for correction, preserve protection, and refuse start/save until fixed.
+    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:192.0.2.1/128"))
+    XCTAssertTrue(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("::ffff:c000:201/128"))
+    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR(":::::192.0.2.1/128"))
+    XCTAssertFalse(TunnelSettingsFactory.isLegacyMappedIPv6CIDR("2001:db8::1/128"))
     var mapped = IOSTunnelSettings()
     mapped.includeAllNetworks = true
     mapped.protectOnFailure = true
     mapped.muxEnabled = true
-    mapped.includedRoutes = ["::ffff:192.0.2.1/128", "10.0.0.0/08"]
+    mapped.includedRoutes = ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/08"]
     try JSONEncoder().encode(mapped).write(to: file)
     let mappedModel = IOSAppModel(); await mappedModel.start()
     XCTAssertTrue(mappedModel.loaded)
     XCTAssertNil(mappedModel.storageFailure)
     XCTAssertTrue(mappedModel.settings.includeAllNetworks && mappedModel.settings.protectOnFailure == true && mappedModel.settings.muxEnabled)
-    XCTAssertEqual(mappedModel.settings.includedRoutes, ["::ffff:192.0.2.1/128", "10.0.0.0/8"])
+    XCTAssertEqual(mappedModel.settings.includedRoutes, ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/8"])
     let group = try await importLocal(mappedModel, "socks://127.0.0.1:1080#LegacyMapped")
     let node = try XCTUnwrap(group.nodes.first)
     do { _ = try await mappedModel.makePlan(nodeID: node.id); XCTFail("makePlan accepted legacy mapped IPv6 route") }

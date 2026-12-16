@@ -225,7 +225,7 @@ struct NativeControlChecks {
       legacyMapped.inboundAuthEnabled = true
       legacyMapped.inboundCredentialRef = "inbound.legacy"
       legacyMapped.muxEnabled = true
-      legacyMapped.includedRoutes = ["::ffff:192.0.2.1/128", "10.0.0.0/08"]
+      legacyMapped.includedRoutes = ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/08"]
       legacyDefaults.set(try JSONEncoder().encode(legacyMapped), forKey: "ElarniTunnelSettingsV1")
       let (legacyStore, legacySelected, _) = try await twoSubscriptions(legacyDir)
       let legacyManager = SwitchManager(plan: Data("{}".utf8)); legacyManager.fixtureSession.startable = true
@@ -235,11 +235,13 @@ struct NativeControlChecks {
       defer { withExtendedLifetime(legacyController) {} }
       let loaded = legacyController.settingsStore.current
       guard loaded.includeAllNetworks, loaded.protectOnFailure, loaded.inboundAuthEnabled, loaded.muxEnabled,
-            loaded.includedRoutes == ["::ffff:192.0.2.1/128", "10.0.0.0/8"] else {
+            loaded.includedRoutes == ["::ffff:192.0.2.1/128", "::ffff:c000:201/128", "10.0.0.0/8"] else {
         throw Failure(message: "legacy mapped IPv6 / leading-zero routes discarded protection or failed to load: \(loaded)")
       }
       do { _ = try await legacyMessenger.call("connect"); throw Failure(message: "connect accepted legacy mapped IPv6 route") }
       catch let failure as Failure where failure.message == "connect: invalid_settings" {}
+      do { _ = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["::ffff:c000:201/128"]]); throw Failure(message: "save accepted hex mapped IPv6 route") }
+      catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
       do { _ = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["10.0.0.0/08"]]); throw Failure(message: "save accepted leading-zero prefix") }
       catch let failure as Failure where failure.message == "updateTunnelSettings: invalid_settings" {}
       let fixed = try await legacyMessenger.call("updateTunnelSettings", arguments: ["includedRoutes": ["10.0.0.0/8"]])
@@ -248,6 +250,16 @@ struct NativeControlChecks {
         throw Failure(message: "fixing legacy mapped route lost protection settings")
       }
       _ = try legacyController.makePlan(secretRef: legacyStore.outboundRef(nodeID: legacySelected.node))
+
+      // Malformed multi-colon address is NOT treated as a legacy IPv4-mapped IPv6 route.
+      var bogusMapped = AppTunnelSettings.defaults
+      bogusMapped.includeAllNetworks = true
+      bogusMapped.includedRoutes = [":::::192.0.2.1/128"]
+      legacyDefaults.set(try JSONEncoder().encode(bogusMapped), forKey: "ElarniTunnelSettingsV1")
+      let bogusStore = TunnelSettingsStore(defaults: legacyDefaults)
+      guard bogusStore.current == .defaults else {
+        throw Failure(message: "malformed :::::192.0.2.1/128 unexpectedly bypassed persisted-settings validation")
+      }
 
       // Leading-zero prefix alone normalizes cleanly on persisted load without resetting protection.
       var legacyZero = AppTunnelSettings.defaults
