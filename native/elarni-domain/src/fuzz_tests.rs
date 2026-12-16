@@ -623,7 +623,7 @@ fn fuzz_routing_export() {
     use crate::policy::{PolicyRule, PolicyTarget, RoutingPolicy, ServerRef, UnavailableReason};
     use crate::routing::{
         HappRoutingProfile, ManagedDestination, ManagedMatchMode, ManagedSource, RoutingImport,
-        merge_managed_routing,
+        merge_managed_routing, without_system_dns,
     };
     use crate::routing_export::{
         ExportFormat, ExportManagedListState, ExportMode, ExportRoutingRequest, ExportStatus,
@@ -675,6 +675,8 @@ fn fuzz_routing_export() {
             let urls = [
                 "https://geo.example/geoip.dat",
                 "https://u:p@geo.example/geoip.dat",
+                "https://geo.example/geoip.dat?access_token=FUZZ_SECRET_774",
+                "https://restricted.fuzz.invalid:443/%46UZZ_SECRET_774",
                 "file:///etc/passwd",
                 RESTRICTED_SENTINEL,
                 "not-a-url",
@@ -730,12 +732,20 @@ fn fuzz_routing_export() {
                 }
             };
             let pos = fuzzer.below(rules.len() + 1);
+            let ips = match fuzzer.below(10) {
+                0 => vec!["!192.0.2.0/24".into()],
+                1 => vec!["!198.51.100.0/24".into()],
+                2 => vec!["!geoip:cn".into()],
+                3 => vec!["!geoip:us".into()],
+                4 => vec!["198.51.100.0/24".into()],
+                _ => vec![],
+            };
             rules.insert(
                 pos,
                 PolicyRule::Custom {
                     id: format!("r-{k}"),
                     domains: vec![domain],
-                    ips: vec![],
+                    ips,
                     target,
                 },
             );
@@ -845,10 +855,57 @@ fn fuzz_routing_export() {
             profile: decoded_profile,
             route_model: decoded_base,
             ..
-        } = decode_routing(&payload.content).expect("exported output decodes cleanly")
+        } = without_system_dns(
+            decode_routing(&payload.content).expect("exported output decodes cleanly"),
+        )
+        .expect("public import filtering succeeds")
         else {
             panic!("expected Add");
         };
+        // Conflicting independently negated CIDRs or GeoIPs must never be merged into one rule.
+        for rule in &decoded_base.rules {
+            let has_neg_cidr_a = rule.ips.iter().any(|ip| ip == "!192.0.2.0/24");
+            let has_neg_cidr_b = rule.ips.iter().any(|ip| ip == "!198.51.100.0/24");
+            assert!(
+                !(has_neg_cidr_a && has_neg_cidr_b),
+                "conflicting negated CIDRs collapsed into one rule: {:?}",
+                rule.ips
+            );
+            let has_neg_geo_cn = rule
+                .ips
+                .iter()
+                .any(|ip| ip == "!geoip:cn" || ip == "geoip:!cn");
+            let has_neg_geo_us = rule
+                .ips
+                .iter()
+                .any(|ip| ip == "!geoip:us" || ip == "geoip:!us");
+            assert!(
+                !(has_neg_geo_cn && has_neg_geo_us),
+                "conflicting negated GeoIPs collapsed into one rule: {:?}",
+                rule.ips
+            );
+        }
+        // Any protected managed list MUST be statically snapshotted into decoded_base (empty
+        // cache), NEVER exported as a remote ManagedSource or accepted when Missing.
+        if managed_protected {
+            assert!(
+                matches!(
+                    managed_lists.get("m1"),
+                    Some(ExportManagedListState::Ready { .. })
+                ),
+                "missing protected managed list must never export"
+            );
+            assert!(
+                !decoded_profile.managed_sources.iter().any(|s| s.id == "m1"),
+                "protected managed list must not remain a remote ManagedSource"
+            );
+            let fresh_winner = decoded_base
+                .rules
+                .iter()
+                .find(|r| r.domains.contains(&managed_domain))
+                .expect("protected managed domain must be present in empty-cache RouteModel");
+            assert_eq!(fresh_winner.action, RouteAction::Block);
+        }
         let ready: BTreeMap<String, Vec<String>> = managed_lists
             .iter()
             .filter_map(|(k, v)| match v {
@@ -878,19 +935,6 @@ fn fuzz_routing_export() {
                 "protected domain {dom} downgraded to {:?}",
                 winner.action
             );
-        }
-        if managed_protected
-            && matches!(
-                managed_lists.get("m1"),
-                Some(ExportManagedListState::Ready { .. })
-            )
-        {
-            let winner = merged
-                .rules
-                .iter()
-                .find(|r| r.domains.contains(&managed_domain))
-                .expect("protected managed domain present");
-            assert_eq!(winner.action, RouteAction::Block);
         }
         // Strict relative-order preservation across every distinct-action rule pair!
         let mut expected_positions: Vec<(RouteAction, usize)> = Vec::new();

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::{Engine as _, engine::general_purpose};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -27,7 +28,7 @@ use crate::routing::{
     RouteOrder, RoutingError, RoutingImport, checked_dns_policy_target_count, decode_routing,
     deduplicate, dns_site, encoded_json_len, merge_dns_managed_list, merge_managed_routing,
     negation_beside_code, preferred_ip, profile_field_names, punycode_site, serialize_text_bool,
-    validate_effective_targets, validate_persisted_managed_domains,
+    validate_effective_targets, validate_persisted_managed_domains, without_system_dns,
 };
 
 const MAX_RESTRICTED_URLS: usize = 1_024;
@@ -105,6 +106,7 @@ string_enum! {
         ManagedSnapshotMissing => "managedSnapshotMissing",
         ManagedSnapshotConsentRequired => "managedSnapshotConsentRequired",
         LossConsentRequired => "lossConsentRequired",
+        UnknownManagedList => "unknownManagedList",
         SensitiveUrl => "sensitiveUrl",
         UnsafeProfileName => "unsafeProfileName",
         UnsupportedSelector => "unsupportedSelector",
@@ -358,6 +360,9 @@ fn validate_profile_json_shapes(map: &Map<String, Value>) -> Result<(), &'static
         if obj.values().any(Value::is_null) {
             return Err("null is not allowed in DnsLookups");
         }
+        if obj.get("Version").and_then(Value::as_u64) != Some(u64::from(DNS_LOOKUPS_VERSION)) {
+            return Err("unsupported DnsLookups.Version");
+        }
         let rows = obj
             .get("Resolvers")
             .and_then(Value::as_array)
@@ -430,6 +435,7 @@ closed_struct! {
         pub retained_managed_sources: usize,
         pub preserved_dns_managed_sources: usize,
         pub stripped_unknown_fields: usize,
+        pub stripped_system_dns_domains: usize,
         pub requires_loss_consent: bool,
         pub requires_managed_snapshot_consent: bool,
     }
@@ -450,22 +456,60 @@ redacted_debug!(
     s.byte_len
 );
 
-closed_struct! {
-    /// Response payload for `exportRoutingProfile`.
-    pub struct ExportRoutingResponse (RawExportRoutingResponse) {
-        pub policy_version: u32,
-        pub mode: ExportMode,
-        pub status: ExportStatus,
-        pub representable: bool,
-        pub loss: ExportLossSummary,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_string_enum")]
-        pub projected_route_order: Option<RouteOrder>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub refusal_code: Option<PolicyErrorCode>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub refusal_reason: Option<ExportRefusalReason>,
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
-        pub exported: Option<ExportedProfilePayload>,
+/// Response payload for `exportRoutingProfile`.
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRoutingResponse {
+    pub policy_version: u32,
+    pub mode: ExportMode,
+    pub status: ExportStatus,
+    pub representable: bool,
+    pub loss: ExportLossSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_route_order: Option<RouteOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_code: Option<PolicyErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_reason: Option<ExportRefusalReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported: Option<ExportedProfilePayload>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawExportRoutingResponse {
+    policy_version: u32,
+    mode: ExportMode,
+    status: ExportStatus,
+    representable: bool,
+    loss: ExportLossSummary,
+    #[serde(default, deserialize_with = "some_string_enum")]
+    projected_route_order: Option<RouteOrder>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    refusal_code: Option<PolicyErrorCode>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    refusal_reason: Option<ExportRefusalReason>,
+    #[serde(default, deserialize_with = "some_non_null")]
+    exported: Option<ExportedProfilePayload>,
+}
+
+impl<'de> Deserialize<'de> for ExportRoutingResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw: RawExportRoutingResponse = deserialize_object(deserializer)?;
+        if raw.policy_version != ROUTING_POLICY_VERSION {
+            return Err(de::Error::custom("unsupported policyVersion"));
+        }
+        Ok(Self {
+            policy_version: raw.policy_version,
+            mode: raw.mode,
+            status: raw.status,
+            representable: raw.representable,
+            loss: raw.loss,
+            projected_route_order: raw.projected_route_order,
+            refusal_code: raw.refusal_code,
+            refusal_reason: raw.refusal_reason,
+            exported: raw.exported,
+        })
     }
 }
 redacted_debug!(
@@ -589,30 +633,33 @@ pub fn export_routing_profile(
         return refuse(request.mode, loss, ExportRefusalReason::SizeLimitExceeded);
     }
     let managed_ctx = ManagedSourcesContext::from_sources(&profile.managed_sources)?;
-    if request
+    let has_unknown_managed_list_input = request
         .managed_lists
         .keys()
-        .any(|id| !managed_ctx.routing_ids.contains(id) && !managed_ctx.dns_ids.contains(id))
-    {
-        return Err(PolicyError::InvalidField("managedLists").into());
-    }
+        .any(|id| !managed_ctx.routing_ids.contains(id) && !managed_ctx.dns_ids.contains(id));
 
     let active_policy = match &request.policy {
-        Some(policy) => match validate_and_normalize_policy(policy, &managed_ctx, &mut loss)? {
-            Ok(normalized) => normalized,
-            Err(reason) => return refuse(request.mode, loss, reason),
-        },
+        Some(policy) => {
+            match validate_and_normalize_policy(policy, &managed_ctx, &restricted, &mut loss)? {
+                Ok(normalized) => normalized,
+                Err(reason) => return refuse(request.mode, loss, reason),
+            }
+        }
         None => {
             let mat = materialize_routing_policy(&profile)?;
             count_downgrades(&mat.rules, &mut loss);
             mat
         }
     };
+    if has_unknown_managed_list_input {
+        return refuse(request.mode, loss, ExportRefusalReason::UnknownManagedList);
+    }
 
     let outcome = project_and_verify(
         request,
         &mut profile,
         &active_policy,
+        &managed_ctx,
         &restricted,
         &mut loss,
     )?;
@@ -716,6 +763,7 @@ fn project_and_verify(
     request: &ExportRoutingRequest,
     profile: &mut HappRoutingProfile,
     active_policy: &RoutingPolicy,
+    managed_ctx: &ManagedSourcesContext,
     restricted: &[RestrictedUrl],
     loss: &mut ExportLossSummary,
 ) -> Result<Result<(RouteOrder, String), ExportRefusalReason>, PolicyError> {
@@ -724,7 +772,7 @@ fn project_and_verify(
     }
     if let Err(reason) = review_profile_name(profile, restricted)
         .and_then(|()| review_profile_urls_and_dns(profile, restricted))
-        .and_then(|()| check_profile_limits_and_selectors(profile))
+        .and_then(|()| check_profile_limits_and_selectors(profile, managed_ctx, restricted))
     {
         return Ok(Err(reason));
     }
@@ -747,6 +795,12 @@ fn project_and_verify(
             if domains.len() > MAX_ROUTING_TARGETS {
                 return Ok(Err(ExportRefusalReason::SizeLimitExceeded));
             }
+            if domains
+                .iter()
+                .any(|d| text_has_sensitive_url(d, restricted))
+            {
+                return Ok(Err(ExportRefusalReason::SensitiveUrl));
+            }
             match validate_persisted_managed_domains(domains, source_by_id[id.as_str()].match_mode)
             {
                 Ok(validated) => {
@@ -761,13 +815,15 @@ fn project_and_verify(
     }
 
     let builtin_buckets = normalized_builtin_buckets(profile);
-    let last_ordinary = active_policy.rules.iter().rposition(|rule| match rule {
+    // Any downgraded (protected) managed rule must materialize statically into built-in buckets,
+    // so any portable managed list appearing before it must also snapshot to preserve order.
+    let last_static = active_policy.rules.iter().rposition(|rule| match rule {
         PolicyRule::Builtin { action } => {
             let (d, i) = &builtin_buckets[action_slot(*action)];
             !d.is_empty() || !i.is_empty()
         }
         PolicyRule::Custom { .. } => true,
-        PolicyRule::Managed { .. } => false,
+        PolicyRule::Managed { target, .. } => project_target(target).1,
     });
 
     let (mut segments, mut retained_non_dns, mut protected_dns) =
@@ -792,7 +848,7 @@ fn project_and_verify(
             } => {
                 let (action, downgraded) = project_target(target);
                 if downgraded && !domains.is_empty() {
-                    protected_dns.push(ProtectedDomains::Matchers(domains));
+                    protected_dns.push(domains.as_slice());
                 }
                 segments.push(ProjectedSegment {
                     action,
@@ -802,10 +858,8 @@ fn project_and_verify(
             }
             PolicyRule::Managed { source_id, target } => {
                 let (action, downgraded) = project_target(target);
-                if last_ordinary.is_none_or(|last| idx > last) {
-                    if downgraded {
-                        protected_dns.push(ProtectedDomains::LiveManaged);
-                    }
+                let is_trailing = last_static.is_none_or(|last| idx > last);
+                if !downgraded && is_trailing {
                     let src = source_by_id[source_id.as_str()];
                     retained_non_dns.push(ManagedSource {
                         id: src.id.clone(),
@@ -814,6 +868,8 @@ fn project_and_verify(
                         match_mode: src.match_mode,
                     });
                 } else {
+                    // Protected (Server/Group/Unavailable) or non-trailing managed lists MUST be
+                    // materialized statically so a fresh recipient never loses protected rules.
                     let Some(domains) = ready_lists.get(source_id.as_str()) else {
                         return Ok(Err(ExportRefusalReason::ManagedSnapshotMissing));
                     };
@@ -821,7 +877,7 @@ fn project_and_verify(
                         loss.snapshotted_managed_sources.saturating_add(1);
                     loss.requires_managed_snapshot_consent = true;
                     if downgraded && !domains.is_empty() {
-                        protected_dns.push(ProtectedDomains::Matchers(domains));
+                        protected_dns.push(domains.as_slice());
                     }
                     if !domains.is_empty() {
                         segments.push(ProjectedSegment {
@@ -843,24 +899,28 @@ fn project_and_verify(
         .collect();
     loss.preserved_dns_managed_sources = managed_sources.len();
     loss.retained_managed_sources = retained_non_dns.len();
-    loss.has_loss = loss.requires_loss_consent || loss.requires_managed_snapshot_consent;
     managed_sources.extend(retained_non_dns.iter().cloned());
 
     if let Some(lookups) = &profile.dns_lookups
         && let Some(raw_system) = &lookups.system_domains
         && !raw_system.is_empty()
-        && !protected_dns.is_empty()
     {
-        let parsed: Vec<DnsName> = raw_system
-            .iter()
-            .filter_map(|name| parse_dns_name(name))
-            .collect();
-        if has_system_dns_overlap(&protected_dns, &parsed) {
-            return Ok(Err(ExportRefusalReason::DnsOverlapUnsafe));
+        loss.stripped_system_dns_domains = raw_system.len();
+        loss.requires_loss_consent = true;
+        loss.has_loss = true;
+        if !protected_dns.is_empty() {
+            let parsed: Vec<DnsName> = raw_system
+                .iter()
+                .filter_map(|name| parse_dns_name(name))
+                .collect();
+            if has_system_dns_overlap(&protected_dns, &parsed) {
+                return Ok(Err(ExportRefusalReason::DnsOverlapUnsafe));
+            }
         }
     }
+    loss.has_loss = loss.requires_loss_consent || loss.requires_managed_snapshot_consent;
 
-    let runs = match collapse_and_prove_order(segments) {
+    let runs = match collapse_and_prove_order(&segments) {
         Ok(runs) => runs,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -875,7 +935,9 @@ fn project_and_verify(
         Ok(content) => content,
         Err(reason) => return Ok(Err(reason)),
     };
-    let expected_base = match profile.to_route_model() {
+    let mut expected_profile = profile.clone();
+    expected_profile.without_system_dns();
+    let expected_base = match expected_profile.to_route_model() {
         Ok(model) => model,
         Err(RoutingError::TooLarge) => return Ok(Err(ExportRefusalReason::SizeLimitExceeded)),
         Err(_) => return Ok(Err(ExportRefusalReason::RoundTripMismatch)),
@@ -883,7 +945,7 @@ fn project_and_verify(
     if let Err(reason) = verify_legacy_round_trip(
         &wire_content,
         &portable,
-        &runs,
+        &segments,
         &retained_non_dns,
         &ready_lists,
         &expected_base,
@@ -928,6 +990,7 @@ fn build_portable_profile(
             .to_owned(),
         domestic_dns_domains: profile.domestic_dns_domains.clone(),
         dns_lookups: profile.dns_lookups.clone().map(|mut lookups| {
+            lookups.system_domains = None;
             for row in &mut lookups.resolvers {
                 if row.kind == DnsType::DoU {
                     row.url.clear();
@@ -975,19 +1038,16 @@ fn encode_and_check_size(
     Ok(wire)
 }
 
+#[derive(Clone)]
 struct ProjectedSegment {
     action: RouteAction,
     domains: Vec<String>,
     ips: Vec<String>,
 }
 
-enum ProtectedDomains<'a> {
-    Matchers(&'a [String]),
-    LiveManaged,
-}
-
 struct RestrictedUrl {
     raw_lower: String,
+    unreserved_lower: String,
     parsed: Option<NormalizedUrlKey>,
 }
 
@@ -998,20 +1058,88 @@ struct NormalizedUrlKey {
     port: Option<u16>,
     path: String,
     query: Option<String>,
+    query_pairs: Vec<(String, String)>,
+}
+
+fn decode_unreserved_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            let b = (hi << 4) | lo;
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push('%');
+                out.push(bytes[i + 1].to_ascii_uppercase() as char);
+                out.push(bytes[i + 2].to_ascii_uppercase() as char);
+            }
+            i += 3;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_url_path(raw_path: &str) -> String {
+    let decoded = decode_unreserved_percent(raw_path);
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", stack.join("/")).to_ascii_lowercase()
+    }
 }
 
 fn normalized_url_key(url: &Url) -> Option<NormalizedUrlKey> {
-    let trimmed = url.path().trim_end_matches('/');
+    let query = url
+        .query()
+        .filter(|q| !q.is_empty())
+        .map(|q| decode_unreserved_percent(q).to_ascii_lowercase());
+    let query_pairs = if query.is_some() {
+        url.query_pairs()
+            .map(|(k, v)| {
+                (
+                    decode_unreserved_percent(&k).to_ascii_lowercase(),
+                    decode_unreserved_percent(&v).to_ascii_lowercase(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Some(NormalizedUrlKey {
         scheme: url.scheme().to_ascii_lowercase(),
-        host: url.host_str()?.to_ascii_lowercase(),
+        host: url.host_str()?.trim_end_matches('.').to_ascii_lowercase(),
         port: url.port_or_known_default(),
-        path: if trimmed.is_empty() {
-            "/".to_owned()
-        } else {
-            trimmed.to_owned()
-        },
-        query: url.query().map(str::to_owned),
+        path: normalize_url_path(url.path()),
+        query,
+        query_pairs,
     })
 }
 
@@ -1027,6 +1155,7 @@ fn parse_restricted_urls(raw_urls: &[String]) -> Result<Vec<RestrictedUrl>, Poli
             }
             Ok(RestrictedUrl {
                 raw_lower: trimmed.to_ascii_lowercase(),
+                unreserved_lower: decode_unreserved_percent(trimmed).to_ascii_lowercase(),
                 parsed: Url::parse(trimmed)
                     .ok()
                     .and_then(|u| normalized_url_key(&u)),
@@ -1036,10 +1165,13 @@ fn parse_restricted_urls(raw_urls: &[String]) -> Result<Vec<RestrictedUrl>, Poli
 }
 
 fn url_is_restricted(raw: &str, parsed: Option<&Url>, restricted: &[RestrictedUrl]) -> bool {
-    let trimmed_lower = raw.trim().to_ascii_lowercase();
+    let trimmed = raw.trim();
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    let unreserved_lower = decode_unreserved_percent(trimmed).to_ascii_lowercase();
     let cand_key = parsed.and_then(normalized_url_key);
     restricted.iter().any(|r| {
         trimmed_lower == r.raw_lower
+            || unreserved_lower == r.unreserved_lower
             || matches!(
                 (&cand_key, &r.parsed),
                 (Some(c), Some(res))
@@ -1051,9 +1183,106 @@ fn url_is_restricted(raw: &str, parsed: Option<&Url>, restricted: &[RestrictedUr
                             || c.path
                                 .strip_prefix(&res.path)
                                 .is_some_and(|rest| rest.starts_with('/')))
-                        && (res.query.is_none() || c.query == res.query)
+                        && (res.query.is_none()
+                            || c.query == res.query
+                            || (!res.query_pairs.is_empty()
+                                && res
+                                    .query_pairs
+                                    .iter()
+                                    .all(|pair| c.query_pairs.contains(pair))))
             )
     })
+}
+
+fn is_credential_param_name(name: &str) -> bool {
+    let compact: String = decode_unreserved_percent(name)
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "token"
+            | "accesstoken"
+            | "authtoken"
+            | "idtoken"
+            | "refreshtoken"
+            | "sessiontoken"
+            | "bearertoken"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "secretkey"
+            | "clientsecret"
+            | "privatekey"
+            | "signingkey"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "passphrase"
+            | "auth"
+            | "authorization"
+            | "credential"
+            | "credentials"
+            | "cred"
+            | "signature"
+            | "sig"
+            | "xamzsignature"
+            | "xamzcredential"
+            | "xamzsecuritytoken"
+            | "xgoogsignature"
+            | "session"
+            | "sessionid"
+            | "sid"
+            | "jwt"
+            | "cookie"
+            | "userinfo"
+            | "username"
+            | "user"
+            | "login"
+    ) || compact.ends_with("token")
+        || compact.ends_with("secret")
+        || compact.ends_with("password")
+        || compact.ends_with("passwd")
+        || compact.ends_with("apikey")
+        || compact.ends_with("signature")
+        || compact.ends_with("credential")
+}
+
+fn query_like_has_credentials(raw: &str) -> bool {
+    raw.split(['&', ';']).any(|pair| {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k).trim();
+        !key.is_empty() && is_credential_param_name(key)
+    })
+}
+
+fn url_has_credentials(raw: &str, parsed: Option<&Url>) -> bool {
+    if has_authority_at_sign(raw) || raw.contains('\\') {
+        return true;
+    }
+    if let Some(url) = parsed {
+        if !url.username().is_empty() || url.password().is_some() {
+            return true;
+        }
+        if url.query_pairs().any(|(k, _)| is_credential_param_name(&k)) {
+            return true;
+        }
+        if url.query().is_some_and(query_like_has_credentials) {
+            return true;
+        }
+        if url
+            .fragment()
+            .is_some_and(|f| query_like_has_credentials(f) || has_authority_at_sign(f))
+        {
+            return true;
+        }
+    } else if let Some((_, tail)) = raw.split_once('?')
+        && query_like_has_credentials(tail)
+    {
+        return true;
+    }
+    false
 }
 
 fn has_authority_at_sign(raw: &str) -> bool {
@@ -1062,16 +1291,57 @@ fn has_authority_at_sign(raw: &str) -> bool {
     })
 }
 
-fn contains_credentialed_url(mut rest: &str) -> bool {
-    while let Some(idx) = rest.find("://") {
-        let after = &rest[idx + 3..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
-            .unwrap_or(after.len());
-        if after[..end].contains('@') {
-            return true;
+fn text_has_sensitive_url(text: &str, restricted: &[RestrictedUrl]) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let unreserved_lower = decode_unreserved_percent(text).to_ascii_lowercase();
+    if restricted
+        .iter()
+        .any(|r| lower.contains(&r.raw_lower) || unreserved_lower.contains(&r.unreserved_lower))
+    {
+        return true;
+    }
+    // Extract every `<scheme>://...` span embedded anywhere in `text` (including after matcher
+    // prefixes such as `full:` or inside parentheses/spaces in a profile name) and check both
+    // normalized `restrictedUrls` equivalence and credential leakage.
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find("://") {
+        let sep = search_from + rel;
+        let mut start = sep;
+        while start > 0 {
+            let b = bytes[start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+                start -= 1;
+            } else {
+                break;
+            }
         }
-        rest = after;
+        let after_sep = sep + 3;
+        let end = text[after_sep..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map_or(text.len(), |off| after_sep + off);
+        let candidate = text[start..end].trim_end_matches([',', ';']);
+        let mut starts = vec![0usize];
+        let scheme_part = &text[start..sep];
+        if let Some(pos) = scheme_part.rfind(['-', '+', '.'])
+            && pos + 1 < scheme_part.len()
+        {
+            starts.push(pos + 1);
+        }
+        for rel_start in starts {
+            let sliced = &candidate[rel_start..];
+            for cand in [sliced, sliced.trim_end_matches('.')] {
+                let parsed = Url::parse(cand).ok();
+                if url_has_credentials(cand, parsed.as_ref())
+                    || url_is_restricted(cand, parsed.as_ref(), restricted)
+                {
+                    return true;
+                }
+            }
+        }
+        search_from = after_sep;
     }
     false
 }
@@ -1084,6 +1354,7 @@ fn review_url(
     if raw.is_empty()
         || raw.len() > MAX_URL_BYTES
         || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains('\\')
         || has_authority_at_sign(raw)
     {
         return Err(ExportRefusalReason::SensitiveUrl);
@@ -1096,8 +1367,7 @@ fn review_url(
     };
     if !scheme_ok
         || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
+        || url_has_credentials(raw, Some(&parsed))
         || url_is_restricted(raw, Some(&parsed), restricted)
     {
         return Err(ExportRefusalReason::SensitiveUrl);
@@ -1113,11 +1383,10 @@ fn review_unused_doh_url(
         return Ok(());
     }
     let parsed = Url::parse(raw).ok();
-    let has_creds = has_authority_at_sign(raw)
-        || parsed
-            .as_ref()
-            .is_some_and(|u| !u.username().is_empty() || u.password().is_some());
-    if has_creds || url_is_restricted(raw, parsed.as_ref(), restricted) {
+    if url_has_credentials(raw, parsed.as_ref())
+        || url_is_restricted(raw, parsed.as_ref(), restricted)
+        || text_has_sensitive_url(raw, restricted)
+    {
         return Err(ExportRefusalReason::SensitiveUrl);
     }
     Ok(())
@@ -1133,7 +1402,6 @@ fn review_profile_name(
     let Some(name) = &profile.name else {
         return Ok(());
     };
-    let lower = name.to_ascii_lowercase();
     if name.trim().is_empty()
         || name.len() > MAX_PROFILE_NAME_BYTES
         || name.chars().any(|c| {
@@ -1143,8 +1411,7 @@ fn review_profile_name(
                     '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
                 )
         })
-        || contains_credentialed_url(name)
-        || restricted.iter().any(|r| lower.contains(&r.raw_lower))
+        || text_has_sensitive_url(name, restricted)
     {
         return Err(ExportRefusalReason::UnsafeProfileName);
     }
@@ -1161,9 +1428,22 @@ fn review_profile_urls_and_dns(
         }
     }
     for source in &profile.managed_sources {
+        if text_has_sensitive_url(&source.id, restricted) {
+            return Err(ExportRefusalReason::SensitiveUrl);
+        }
         review_url(&source.url, false, restricted)?;
     }
     profile.fill_happ_defaults();
+    for ip_field in [
+        &profile.remote_dns_ip,
+        &profile.domestic_dns_ip,
+        &profile.legacy_remote_dns,
+        &profile.legacy_domestic_dns,
+    ] {
+        if !ip_field.is_empty() && text_has_sensitive_url(ip_field, restricted) {
+            return Err(ExportRefusalReason::SensitiveUrl);
+        }
+    }
     for (kind, domain) in [
         (profile.remote_dns_type, profile.remote_dns_domain.as_str()),
         (
@@ -1178,6 +1458,9 @@ fn review_profile_urls_and_dns(
     }
     if let Some(lookups) = &profile.dns_lookups {
         for row in &lookups.resolvers {
+            if !row.ip.is_empty() && text_has_sensitive_url(&row.ip, restricted) {
+                return Err(ExportRefusalReason::SensitiveUrl);
+            }
             match row.kind {
                 DnsType::DoH => review_url(&row.url, true, restricted)?,
                 DnsType::DoU => review_unused_doh_url(&row.url, restricted)?,
@@ -1236,6 +1519,8 @@ fn check_ip_selector(t: &str) -> Result<(), ExportRefusalReason> {
 
 fn check_profile_limits_and_selectors(
     profile: &HappRoutingProfile,
+    managed_ctx: &ManagedSourcesContext,
+    restricted: &[RestrictedUrl],
 ) -> Result<(), ExportRefusalReason> {
     if profile.dns_hosts.len() > MAX_DNS_HOSTS
         || profile
@@ -1250,6 +1535,9 @@ fn check_profile_limits_and_selectors(
         .chain(&profile.direct_sites)
         .chain(&profile.proxy_sites)
     {
+        if text_has_sensitive_url(s, restricted) {
+            return Err(ExportRefusalReason::SensitiveUrl);
+        }
         check_site_selector(s)?;
     }
     for ip in profile
@@ -1258,10 +1546,16 @@ fn check_profile_limits_and_selectors(
         .chain(&profile.direct_ip)
         .chain(&profile.proxy_ip)
     {
+        if text_has_sensitive_url(ip, restricted) {
+            return Err(ExportRefusalReason::SensitiveUrl);
+        }
         check_ip_selector(ip)?;
     }
     let check_dns_list = |domains: &[String]| -> Result<(), ExportRefusalReason> {
         for d in domains {
+            if text_has_sensitive_url(d, restricted) {
+                return Err(ExportRefusalReason::SensitiveUrl);
+            }
             if !dns_site(d) {
                 return Err(ExportRefusalReason::UnsupportedSelector);
             }
@@ -1280,16 +1574,30 @@ fn check_profile_limits_and_selectors(
             if let Some(domains) = &row.domains {
                 check_dns_list(domains)?;
             }
+            for list_id in &row.lists {
+                if text_has_sensitive_url(list_id, restricted) {
+                    return Err(ExportRefusalReason::SensitiveUrl);
+                }
+                if !managed_ctx.dns_ids.contains(list_id)
+                    && !managed_ctx.routing_ids.contains(list_id)
+                {
+                    return Err(ExportRefusalReason::UnknownManagedList);
+                }
+            }
         }
-        if lookups
-            .system_domains
-            .as_ref()
-            .is_some_and(|s| s.len() > MAX_SYSTEM_DNS_NAMES)
-        {
-            return Err(ExportRefusalReason::SizeLimitExceeded);
+        if let Some(system) = &lookups.system_domains {
+            if system.len() > MAX_SYSTEM_DNS_NAMES {
+                return Err(ExportRefusalReason::SizeLimitExceeded);
+            }
+            if system.iter().any(|s| text_has_sensitive_url(s, restricted)) {
+                return Err(ExportRefusalReason::SensitiveUrl);
+            }
         }
     }
-    for host in profile.dns_hosts.keys() {
+    for (host, addr) in &profile.dns_hosts {
+        if text_has_sensitive_url(host, restricted) || text_has_sensitive_url(addr, restricted) {
+            return Err(ExportRefusalReason::SensitiveUrl);
+        }
         if crate::compiler::unreadable_geodata(host)
             || crate::compiler::invalid_regexp(host)
             || has_unsafe_ext_path(host)
@@ -1303,6 +1611,7 @@ fn check_profile_limits_and_selectors(
 fn validate_and_normalize_policy(
     policy: &RoutingPolicy,
     managed_ctx: &ManagedSourcesContext,
+    restricted: &[RestrictedUrl],
     loss: &mut ExportLossSummary,
 ) -> Result<Result<RoutingPolicy, ExportRefusalReason>, PolicyError> {
     if policy.version != ROUTING_POLICY_VERSION {
@@ -1350,6 +1659,14 @@ fn validate_and_normalize_policy(
                         continue;
                     }
                 }
+                if domains
+                    .iter()
+                    .chain(ips)
+                    .any(|m| text_has_sensitive_url(m, restricted))
+                {
+                    deferred.get_or_insert(ExportRefusalReason::SensitiveUrl);
+                    continue;
+                }
                 if deferred.is_some() {
                     continue;
                 }
@@ -1370,16 +1687,21 @@ fn validate_and_normalize_policy(
                 {
                     return Err(PolicyError::InvalidField("sourceId"));
                 }
-                if !managed_ctx.routing_ids.contains(source_id) {
-                    return Err(PolicyError::ReferenceMissing("sourceId"));
-                }
                 target.validate(ValidationMode::TrustedRepair)?;
+                if !managed_ctx.routing_ids.contains(source_id) {
+                    deferred.get_or_insert(ExportRefusalReason::UnknownManagedList);
+                    continue;
+                }
                 normalized_rules.push(rule.clone());
             }
         }
     }
     if seen_builtins.iter().any(|present| !*present) {
         return Err(PolicyError::InvalidField("builtin"));
+    }
+    count_downgrades(&policy.rules, loss);
+    if let Some(reason) = deferred {
+        return Ok(Err(reason));
     }
     if managed_ctx
         .routing_ids
@@ -1388,14 +1710,10 @@ fn validate_and_normalize_policy(
     {
         return Err(PolicyError::InvalidField("managedSources"));
     }
-    count_downgrades(&policy.rules, loss);
-    Ok(match deferred {
-        Some(reason) => Err(reason),
-        None => Ok(RoutingPolicy {
-            version: policy.version,
-            rules: normalized_rules,
-        }),
-    })
+    Ok(Ok(RoutingPolicy {
+        version: policy.version,
+        rules: normalized_rules,
+    }))
 }
 
 fn normalize_export_custom_matchers(
@@ -1500,7 +1818,7 @@ fn action_slot(action: RouteAction) -> usize {
     }
 }
 
-fn has_system_dns_overlap(protected: &[ProtectedDomains<'_>], system_names: &[DnsName]) -> bool {
+fn has_system_dns_overlap(protected: &[&[String]], system_names: &[DnsName]) -> bool {
     let ends_label = |h: &str, s: &str| h.strip_suffix(s).is_some_and(|head| head.ends_with('.'));
     let overlaps = |matcher: &str| {
         if let Some(exact) = matcher.strip_prefix("full:") {
@@ -1518,31 +1836,112 @@ fn has_system_dns_overlap(protected: &[ProtectedDomains<'_>], system_names: &[Dn
         }
         true
     };
-    protected.iter().any(|item| match item {
-        ProtectedDomains::LiveManaged => true,
-        ProtectedDomains::Matchers(ms) => ms.iter().any(|m| overlaps(m)),
-    })
+    protected.iter().any(|ms| ms.iter().any(|m| overlaps(m)))
+}
+
+/// Extracts Xray's two negated IP sub-matcher sets (`negCustom`, `negGeoip`) from one rule's `ips`
+/// list, matching `Vendor/Xray-core/common/geodata/{rule_parser,ip_matcher}.go`.
+///
+/// Within a single Xray IP rule, `buildOptimizedIPMatcher` unions all negated CIDRs into one
+/// reversed `IPSet` (`!(A ∪ B)`) and all negated GeoIP codes into one reversed `IPSet`
+/// (`!(G1 ∪ G2)`). Merging two independent rules whose `negCustom` (or `negGeoip`) sets are both
+/// non-empty and unequal would change `(!A) ∨ (!B)` into `!(A ∪ B)`.
+fn ip_negation_sets(ips: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut neg_custom, mut neg_geoip) = (BTreeSet::new(), BTreeSet::new());
+    for raw in ips {
+        let stripped = raw.trim_start_matches('!');
+        let mut reverse = (raw.len() - stripped.len()) % 2 == 1;
+        if let Some(rest) = stripped.strip_prefix("geoip:") {
+            let bare = rest.trim_start_matches('!');
+            reverse ^= (rest.len() - bare.len()) % 2 == 1;
+            if reverse {
+                neg_geoip.insert(format!("ext:geoip.dat:{}", bare.to_ascii_uppercase()));
+            }
+        } else if let Some(rest) = stripped
+            .strip_prefix("ext:")
+            .or_else(|| stripped.strip_prefix("ext-ip:"))
+        {
+            if let Some((file, code)) = rest.split_once(':') {
+                let bare = code.trim_start_matches('!');
+                reverse ^= (code.len() - bare.len()) % 2 == 1;
+                if reverse {
+                    neg_geoip.insert(format!("ext:{file}:{}", bare.to_ascii_uppercase()));
+                }
+            }
+        } else if reverse {
+            neg_custom.insert(canonical_cidr_key(stripped));
+        }
+    }
+    (neg_custom, neg_geoip)
+}
+
+fn canonical_cidr_key(bare: &str) -> String {
+    let (addr_str, prefix_opt) = bare
+        .split_once('/')
+        .map_or((bare, None), |(a, p)| (a, Some(p)));
+    let Ok(parsed) = addr_str.parse::<IpAddr>() else {
+        return bare.to_owned();
+    };
+    match (parsed, prefix_opt) {
+        (IpAddr::V4(v4), None) => format!("{v4}/32"),
+        (IpAddr::V4(v4), Some(p)) => p.parse::<u8>().ok().filter(|&bits| bits <= 32).map_or_else(
+            || bare.to_owned(),
+            |bits| {
+                let mask = if bits == 0 { 0 } else { !0u32 << (32 - bits) };
+                format!("{}/{bits}", Ipv4Addr::from(u32::from(v4) & mask))
+            },
+        ),
+        (IpAddr::V6(v6), None) => format!("{v6}/128"),
+        (IpAddr::V6(v6), Some(p)) => p
+            .parse::<u8>()
+            .ok()
+            .filter(|&bits| bits <= 128)
+            .map_or_else(
+                || bare.to_owned(),
+                |bits| {
+                    let mask = if bits == 0 { 0 } else { !0u128 << (128 - bits) };
+                    format!("{}/{bits}", Ipv6Addr::from(u128::from(v6) & mask))
+                },
+            ),
+    }
 }
 
 fn collapse_and_prove_order(
-    segments: Vec<ProjectedSegment>,
+    segments: &[ProjectedSegment],
 ) -> Result<Vec<ProjectedSegment>, ExportRefusalReason> {
-    let mut runs: Vec<ProjectedSegment> = Vec::new();
+    let mut runs: Vec<(ProjectedSegment, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
     for seg in segments {
         if seg.domains.is_empty() && seg.ips.is_empty() {
             continue;
         }
-        if let Some(last) = runs.last_mut()
+        let (seg_neg_custom, seg_neg_geoip) = ip_negation_sets(&seg.ips);
+        if let Some((last, last_neg_custom, last_neg_geoip)) = runs.last_mut()
             && last.action == seg.action
         {
-            last.domains.extend(seg.domains);
-            last.ips.extend(seg.ips);
+            if (!last_neg_custom.is_empty()
+                && !seg_neg_custom.is_empty()
+                && *last_neg_custom != seg_neg_custom)
+                || (!last_neg_geoip.is_empty()
+                    && !seg_neg_geoip.is_empty()
+                    && *last_neg_geoip != seg_neg_geoip)
+            {
+                return Err(ExportRefusalReason::UnsafeRuleOrdering);
+            }
+            if last_neg_custom.is_empty() {
+                *last_neg_custom = seg_neg_custom;
+            }
+            if last_neg_geoip.is_empty() {
+                *last_neg_geoip = seg_neg_geoip;
+            }
+            last.domains.extend(seg.domains.iter().cloned());
+            last.ips.extend(seg.ips.iter().cloned());
         } else {
-            runs.push(seg);
+            runs.push((seg.clone(), seg_neg_custom, seg_neg_geoip));
         }
     }
     let mut seen = [false; 3];
-    for run in &mut runs {
+    let mut collapsed = Vec::with_capacity(runs.len());
+    for (mut run, _, _) in runs {
         if std::mem::replace(&mut seen[action_slot(run.action)], true) {
             return Err(ExportRefusalReason::UnsafeRuleOrdering);
         }
@@ -1552,8 +1951,9 @@ fn collapse_and_prove_order(
         if run.ips.iter().any(|ip| doms.contains(ip.as_str())) {
             return Err(ExportRefusalReason::UnsupportedSelector);
         }
+        collapsed.push(run);
     }
-    Ok(runs)
+    Ok(collapsed)
 }
 
 fn derive_projected_route_order(runs: &[ProjectedSegment], preferred: RouteOrder) -> RouteOrder {
@@ -1572,23 +1972,88 @@ fn derive_projected_route_order(runs: &[ProjectedSegment], preferred: RouteOrder
     }
 }
 
+/// Independently verifies that the decoded legacy static rules preserve the exact uncollapsed
+/// projected segment sequence and Xray's per-rule negated IP/GeoIP semantics.
+fn decoded_rules_match_uncollapsed_segments(
+    decoded_rules: &[RouteRule],
+    uncollapsed_segments: &[ProjectedSegment],
+) -> bool {
+    let non_empty: Vec<&ProjectedSegment> = uncollapsed_segments
+        .iter()
+        .filter(|seg| !seg.domains.is_empty() || !seg.ips.is_empty())
+        .collect();
+    let mut groups: Vec<&[&ProjectedSegment]> = Vec::new();
+    let mut start = 0usize;
+    while start < non_empty.len() {
+        let action = non_empty[start].action;
+        let mut end = start + 1;
+        while end < non_empty.len() && non_empty[end].action == action {
+            end += 1;
+        }
+        groups.push(&non_empty[start..end]);
+        start = end;
+    }
+    if decoded_rules.len() != groups.len() {
+        return false;
+    }
+    let mut seen_actions = [false; 3];
+    for (decoded, group) in decoded_rules.iter().zip(groups) {
+        let action = group[0].action;
+        if decoded.action != action
+            || std::mem::replace(&mut seen_actions[action_slot(action)], true)
+        {
+            return false;
+        }
+        let expected_domains = deduplicate(
+            &group
+                .iter()
+                .flat_map(|seg| seg.domains.iter().cloned())
+                .collect::<Vec<_>>(),
+        );
+        let expected_ips = deduplicate(
+            &group
+                .iter()
+                .flat_map(|seg| seg.ips.iter().cloned())
+                .collect::<Vec<_>>(),
+        );
+        if decoded.domains != expected_domains || decoded.ips != expected_ips {
+            return false;
+        }
+        let (decoded_neg_custom, decoded_neg_geoip) = ip_negation_sets(&decoded.ips);
+        for seg in group {
+            let (seg_neg_custom, seg_neg_geoip) = ip_negation_sets(&seg.ips);
+            if (!seg_neg_custom.is_empty() && seg_neg_custom != decoded_neg_custom)
+                || (!seg_neg_geoip.is_empty() && seg_neg_geoip != decoded_neg_geoip)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn verify_legacy_round_trip(
     wire_content: &str,
     portable: &PortableHappProfile,
-    runs: &[ProjectedSegment],
+    uncollapsed_segments: &[ProjectedSegment],
     retained_non_dns: &[ManagedSource],
     ready_lists: &BTreeMap<String, Vec<String>>,
     expected_base: &RouteModel,
 ) -> Result<(), ExportRefusalReason> {
-    let mut expected_rules: Vec<RouteRule> = runs
-        .iter()
+    // Re-prove equivalence from the uncollapsed projected segments rather than trusting post-
+    // collapse buckets, ensuring negated IP/GeoIP semantics and ordering are verified end-to-end.
+    let proven_runs = collapse_and_prove_order(uncollapsed_segments)
+        .map_err(|_| ExportRefusalReason::RoundTripMismatch)?;
+    let expected_static_rules: Vec<RouteRule> = proven_runs
+        .into_iter()
         .map(|r| RouteRule {
             action: r.action,
-            domains: r.domains.clone(),
-            ips: r.ips.clone(),
+            domains: r.domains,
+            ips: r.ips,
         })
         .collect();
-    let (mut retained_ready, mut expected_dns_policy) =
+    let mut expected_populated_rules = expected_static_rules.clone();
+    let (mut retained_ready, mut expected_populated_dns_policy) =
         (BTreeMap::new(), expected_base.dns_policy.clone());
 
     for src in &portable.managed_sources {
@@ -1597,7 +2062,7 @@ fn verify_legacy_round_trip(
         };
         retained_ready.insert(src.id.clone(), domains.clone());
         if src.destination == ManagedDestination::Dns && !domains.is_empty() {
-            merge_dns_managed_list(&mut expected_dns_policy, &src.id, domains.clone())
+            merge_dns_managed_list(&mut expected_populated_dns_policy, &src.id, domains.clone())
                 .map_err(|_| ExportRefusalReason::RoundTripMismatch)?;
         }
     }
@@ -1611,7 +2076,7 @@ fn verify_legacy_round_trip(
             ManagedDestination::Proxy => RouteAction::Proxy,
             ManagedDestination::Dns => continue,
         };
-        expected_rules.push(RouteRule {
+        expected_populated_rules.push(RouteRule {
             action,
             domains: domains.clone(),
             ips: Vec::new(),
@@ -1638,20 +2103,20 @@ fn verify_legacy_round_trip(
     )
     .try_fold(0usize, usize::checked_add)
     .ok_or(ExportRefusalReason::SizeLimitExceeded)?;
-    let mut eff_targets = expected_rules
+    let mut eff_targets = expected_populated_rules
         .iter()
         .try_fold(0usize, |acc, r| {
             acc.checked_add(r.domains.len())?.checked_add(r.ips.len())
         })
         .ok_or(ExportRefusalReason::SizeLimitExceeded)?;
-    if let Some(dns) = &expected_dns_policy {
+    if let Some(dns) = &expected_populated_dns_policy {
         eff_targets = checked_dns_policy_target_count(dns)
             .and_then(|n| eff_targets.checked_add(n))
             .ok_or(ExportRefusalReason::SizeLimitExceeded)?;
     }
     if raw_targets > MAX_ROUTING_TARGETS
         || eff_targets > MAX_ROUTING_TARGETS
-        || expected_rules.len() > MAX_POLICY_RULES
+        || expected_populated_rules.len() > MAX_POLICY_RULES
     {
         return Err(ExportRefusalReason::SizeLimitExceeded);
     }
@@ -1660,11 +2125,15 @@ fn verify_legacy_round_trip(
         RoutingError::TooLarge => ExportRefusalReason::SizeLimitExceeded,
         _ => ExportRefusalReason::RoundTripMismatch,
     };
+    // Verify using public import filtering (`without_system_dns`) so round-trip matches what a
+    // recipient importing the exported payload actually receives.
+    let imported =
+        without_system_dns(decode_routing(wire_content).map_err(map_err)?).map_err(map_err)?;
     let RoutingImport::Add {
         activate,
         profile: decoded_profile,
         route_model: decoded_base,
-    } = decode_routing(wire_content).map_err(map_err)?
+    } = imported
     else {
         return Err(ExportRefusalReason::RoundTripMismatch);
     };
@@ -1678,28 +2147,51 @@ fn verify_legacy_round_trip(
         || decoded_profile.geoip_url != portable.geoip_url
         || decoded_profile.geosite_url != portable.geosite_url
         || decoded_profile.managed_sources != portable.managed_sources
+        || decoded_profile
+            .dns_lookups
+            .as_ref()
+            .and_then(|l| l.system_domains.as_ref())
+            .is_some()
     {
         return Err(ExportRefusalReason::RoundTripMismatch);
     }
 
-    let decoded_final = if portable.managed_sources.is_empty() {
+    // 1. Fresh-recipient verification (empty managed-list cache): all static/protected rules must
+    // already be materialized and match `expected_static_rules` with no remote fetch required.
+    let decoded_fresh = if portable.managed_sources.is_empty() {
         validate_effective_targets(&decoded_base).map_err(map_err)?;
         decoded_base
     } else {
-        merge_managed_routing(&decoded_profile, &retained_ready).map_err(map_err)?
+        merge_managed_routing(&decoded_profile, &BTreeMap::new()).map_err(map_err)?
     };
-    if !encoded_json_len(&decoded_final).is_ok_and(|len| len <= MAX_ROUTE_MODEL_BYTES) {
+    if !encoded_json_len(&decoded_fresh).is_ok_and(|len| len <= MAX_ROUTE_MODEL_BYTES) {
         return Err(ExportRefusalReason::SizeLimitExceeded);
     }
-    if decoded_final.rules != expected_rules
-        || decoded_final.fallback_action != expected_base.fallback_action
-        || decoded_final.domain_strategy != expected_base.domain_strategy
-        || decoded_final.fake_dns != expected_base.fake_dns
-        || decoded_final.dns_servers != expected_base.dns_servers
-        || decoded_final.static_hosts != expected_base.static_hosts
-        || decoded_final.dns_policy != expected_dns_policy
+    if !decoded_rules_match_uncollapsed_segments(&decoded_fresh.rules, uncollapsed_segments)
+        || decoded_fresh.rules != expected_static_rules
+        || decoded_fresh.fallback_action != expected_base.fallback_action
+        || decoded_fresh.domain_strategy != expected_base.domain_strategy
+        || decoded_fresh.fake_dns != expected_base.fake_dns
+        || decoded_fresh.dns_servers != expected_base.dns_servers
+        || decoded_fresh.static_hosts != expected_base.static_hosts
+        || decoded_fresh.dns_policy != expected_base.dns_policy
     {
         return Err(ExportRefusalReason::RoundTripMismatch);
+    }
+
+    // 2. If ready lists were supplied for retained portable (non-protected / DNS) managed sources,
+    // verify merging them stays within limits and matches the expected populated projection.
+    if !retained_ready.is_empty() {
+        let decoded_populated =
+            merge_managed_routing(&decoded_profile, &retained_ready).map_err(map_err)?;
+        if !encoded_json_len(&decoded_populated).is_ok_and(|len| len <= MAX_ROUTE_MODEL_BYTES) {
+            return Err(ExportRefusalReason::SizeLimitExceeded);
+        }
+        if decoded_populated.rules != expected_populated_rules
+            || decoded_populated.dns_policy != expected_populated_dns_policy
+        {
+            return Err(ExportRefusalReason::RoundTripMismatch);
+        }
     }
     Ok(())
 }
