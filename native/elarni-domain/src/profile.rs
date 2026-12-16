@@ -2913,12 +2913,6 @@ fn is_elarni_role_tag(tag: &str, role_segment: &str) -> bool {
         })
 }
 
-fn is_elarni_failover_balancer_tag(tag: &str) -> bool {
-    strip_elarni_namespace(tag)
-        .and_then(|rest| rest.strip_prefix("failover"))
-        .is_some_and(|suffix| suffix.bytes().all(|b| b == b'-'))
-}
-
 fn is_elarni_helper_name(tag: &str) -> bool {
     let Some(rest) = strip_elarni_namespace(tag) else {
         return false;
@@ -3054,11 +3048,28 @@ impl OutboundOwnershipMap {
                     .filter(|t| valid_fb(t))
             })
             .or_else(|| {
-                routing_balancers
+                json_array(&config[crate::rule_sets::RULE_SETS_KEY]["sets"])
                     .iter()
-                    .rev()
-                    .copied()
-                    .find(|tag| valid_fb(tag) && is_elarni_failover_balancer_tag(tag))
+                    .find_map(|set| {
+                        let members: BTreeSet<&str> = json_array(&set["members"])
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter(|m| !m.is_empty())
+                            .collect();
+                        if members.is_empty() {
+                            return None;
+                        }
+                        json_array(&set["routing"]["balancers"])
+                            .iter()
+                            .find_map(|bal| {
+                                let tag = nonempty_tag(bal.get("tag")).filter(|t| valid_fb(t))?;
+                                let matches_member = json_array(&bal["selector"])
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .any(|sel| members.iter().any(|m| selector_matches(m, sel)));
+                                matches_member.then_some(tag)
+                            })
+                    })
             })
             .map(str::to_owned);
 
@@ -3901,11 +3912,27 @@ fn is_internal_inbound_tag(tag: &str) -> bool {
 fn rule_covers_tcp_and_udp(rule: &Value) -> bool {
     match rule.get("network") {
         None | Some(Value::Null) => true,
-        Some(Value::String(s)) if s.is_empty() => true,
         Some(Value::String(s)) => {
             let (mut tcp, mut udp) = (false, false);
             for part in s.split(',') {
                 match part.trim().to_ascii_lowercase().as_str() {
+                    "tcp" => tcp = true,
+                    "udp" => udp = true,
+                    _ => {}
+                }
+            }
+            tcp && udp
+        }
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return true;
+            }
+            let (mut tcp, mut udp) = (false, false);
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return false;
+                };
+                match s.trim().to_ascii_lowercase().as_str() {
                     "tcp" => tcp = true,
                     "udp" => udp = true,
                     _ => {}
@@ -3951,86 +3978,94 @@ fn rule_is_unconditional_catchall(rule: &Value) -> bool {
     })
 }
 
-fn rule_matches_default_inbound(
-    rule: &Value,
-    hop_inbound: Option<&str>,
-    app_inbounds: &BTreeSet<&str>,
-    tun_inbounds: &BTreeSet<&str>,
-) -> bool {
+fn rule_matches_inbound(rule: &Value, inbound: Option<&str>) -> bool {
     let Some(val) = rule.get("inboundTag").filter(|v| !v.is_null()) else {
         return true;
     };
-    let Some(arr) = val.as_array() else {
-        return false;
-    };
-    if arr.is_empty() {
-        return true;
-    }
-    let tags: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-    if tags.len() != arr.len() {
-        return false;
-    }
-    match hop_inbound {
-        Some(reentry) => tags.contains(&reentry),
-        None => {
-            (!app_inbounds.is_empty() && app_inbounds.iter().all(|ib| tags.contains(ib)))
-                || (rule["ruleTag"].as_str() == Some("elarni-per-app-other")
-                    && !tun_inbounds.is_empty()
-                    && tun_inbounds.iter().all(|ib| tags.contains(ib)))
+    match val {
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return true;
+            }
+            let Some(ib) = inbound else {
+                return false;
+            };
+            let mut matched = false;
+            for item in arr {
+                let Some(tag) = item.as_str() else {
+                    return false;
+                };
+                if tag == ib {
+                    matched = true;
+                }
+            }
+            matched
         }
+        Value::String(s) => {
+            let Some(ib) = inbound else {
+                return false;
+            };
+            s.split(',').any(|tag| tag == ib)
+        }
+        _ => false,
     }
 }
 
-/// Resolves the **first** effective app-traffic catch-all target in Xray rule precedence order,
-/// following live `loopback` re-entries (such as `elarni-proxy` -> `elarni-provider` and
-/// `elarni-apps-reentry`) while ignoring domain/IP/port/protocol-scoped or narrow-inbound rules.
-fn resolve_effective_default_target<'a>(
-    config: &'a Value,
-    by_tag: &BTreeMap<&'a str, &'a Value>,
-    failed: &BTreeSet<String>,
-) -> EffectiveDefaultTarget<'a> {
-    let inbounds = json_array(&config["inbounds"]);
-    let app_inbounds: BTreeSet<&str> = inbounds
+fn collect_app_inbounds<'a>(config: &'a Value) -> Vec<Option<&'a str>> {
+    let app_inbounds: BTreeSet<&'a str> = json_array(&config["inbounds"])
         .iter()
         .filter(|ib| ib["protocol"].as_str() != Some("api"))
         .filter_map(|ib| nonempty_tag(ib.get("tag")))
         .filter(|tag| !is_internal_inbound_tag(tag))
         .collect();
-    let tun_inbounds: BTreeSet<&str> = inbounds
-        .iter()
-        .filter(|ib| ib["protocol"].as_str() == Some("tun"))
-        .filter_map(|ib| nonempty_tag(ib.get("tag")))
-        .collect();
+    if app_inbounds.is_empty() {
+        vec![None]
+    } else {
+        app_inbounds.into_iter().map(Some).collect()
+    }
+}
+
+/// Resolves the **first** effective catch-all target in Xray rule precedence order for a single
+/// inbound hop, following live `loopback` re-entries while ignoring scoped rules.
+fn resolve_effective_default_target_for_inbound<'a>(
+    config: &'a Value,
+    by_tag: &BTreeMap<&'a str, &'a Value>,
+    failed: &BTreeSet<String>,
+    initial_inbound: Option<&'a str>,
+) -> (EffectiveDefaultTarget<'a>, Option<&'a str>) {
     let rules = json_array(&config["routing"]["rules"]);
-    let mut hop_inbound: Option<&'a str> = None;
+    let mut current_inbound = initial_inbound;
     let mut seen_hops: BTreeSet<&'a str> = BTreeSet::new();
+    if let Some(ib) = current_inbound {
+        seen_hops.insert(ib);
+    }
     loop {
         let matched = rules.iter().find(|rule| {
-            rule_is_unconditional_catchall(rule)
-                && rule_matches_default_inbound(rule, hop_inbound, &app_inbounds, &tun_inbounds)
+            rule_is_unconditional_catchall(rule) && rule_matches_inbound(rule, current_inbound)
         });
         let Some(rule) = matched else {
-            return EffectiveDefaultTarget::FirstOutbound;
+            return (EffectiveDefaultTarget::FirstOutbound, current_inbound);
         };
+        // Match Xray `parseFieldRule` precedence: non-empty `outboundTag` wins over `balancerTag`.
+        if let Some(out_tag) = nonempty_tag(rule.get("outboundTag")) {
+            if !failed.contains(out_tag)
+                && let Some(ob) = by_tag.get(out_tag)
+                && ob["protocol"] == "loopback"
+                && let Some(reentry) = ob
+                    .pointer("/settings/inboundTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                && seen_hops.insert(reentry)
+            {
+                current_inbound = Some(reentry);
+                continue;
+            }
+            return (EffectiveDefaultTarget::Outbound(out_tag), current_inbound);
+        }
         if let Some(bal_tag) = nonempty_tag(rule.get("balancerTag")) {
-            return EffectiveDefaultTarget::Balancer(bal_tag);
+            return (EffectiveDefaultTarget::Balancer(bal_tag), current_inbound);
         }
-        let Some(out_tag) = nonempty_tag(rule.get("outboundTag")) else {
-            return EffectiveDefaultTarget::FirstOutbound;
-        };
-        if !failed.contains(out_tag)
-            && let Some(ob) = by_tag.get(out_tag)
-            && ob["protocol"] == "loopback"
-            && let Some(reentry) = ob
-                .pointer("/settings/inboundTag")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            && seen_hops.insert(reentry)
-        {
-            hop_inbound = Some(reentry);
-            continue;
-        }
-        return EffectiveDefaultTarget::Outbound(out_tag);
+        return (EffectiveDefaultTarget::FirstOutbound, current_inbound);
     }
 }
 
@@ -4043,18 +4078,87 @@ fn is_live_unchained_direct(outbound: &Value, failed: &BTreeSet<String>) -> bool
             .is_none_or(|tag| tag.is_empty() || !failed.contains(tag))
 }
 
+/// Returns `true` only for a genuine compiler-emitted `PerAppMode::ProxyOnly` TUN gate
+/// (`elarni-apps-<N>` loopback + `elarni-per-app-dns` + `elarni-per-app-listed-*` process gate +
+/// `elarni-per-app-other` as the first unconditional catch-all on `tun` routing to live unchained
+/// Direct). A standalone TUN-only Direct rule merely tagged `elarni-per-app-other` does NOT match.
+fn has_compiled_per_app_proxy_only_direct_gate(
+    config: &Value,
+    by_tag: &BTreeMap<&str, &Value>,
+    failed: &BTreeSet<String>,
+) -> bool {
+    let Some(tun_tag) = json_array(&config["inbounds"])
+        .iter()
+        .find(|ib| ib["protocol"].as_str() == Some("tun"))
+        .and_then(|ib| nonempty_tag(ib.get("tag")))
+    else {
+        return false;
+    };
+    let rules = json_array(&config["routing"]["rules"]);
+    let first_tun_catchall = rules.iter().find(|rule| {
+        rule_is_unconditional_catchall(rule) && rule_matches_inbound(rule, Some(tun_tag))
+    });
+    let Some(other_rule) = first_tun_catchall else {
+        return false;
+    };
+    if other_rule["ruleTag"].as_str() != Some("elarni-per-app-other") {
+        return false;
+    }
+    let Some(direct_tag) = nonempty_tag(other_rule.get("outboundTag")) else {
+        return false;
+    };
+    if !by_tag
+        .get(direct_tag)
+        .is_some_and(|ob| is_live_unchained_direct(ob, failed))
+    {
+        return false;
+    }
+    // Verify the compiled Per-App gate structure on `tun_tag`: an `elarni-apps-*` loopback
+    // outbound paired with `elarni-per-app-dns` and at least one `elarni-per-app-listed-*`
+    // process-scoped rule on `tun_tag`.
+    let dns_reentry = rules.iter().find_map(|rule| {
+        if rule["ruleTag"].as_str() != Some("elarni-per-app-dns")
+            || !rule_matches_inbound(rule, Some(tun_tag))
+        {
+            return None;
+        }
+        let tag = nonempty_tag(rule.get("outboundTag"))?;
+        let ob = by_tag.get(tag)?;
+        (tag.starts_with("elarni-apps-")
+            && !failed.contains(tag)
+            && ob["protocol"] == "loopback"
+            && ob.pointer("/settings/inboundTag").and_then(Value::as_str) == Some(tag))
+        .then_some(tag)
+    });
+    let Some(_) = dns_reentry else {
+        return false;
+    };
+    rules.iter().any(|rule| {
+        rule["ruleTag"]
+            .as_str()
+            .is_some_and(|rt| rt.starts_with("elarni-per-app-listed-"))
+            && rule_matches_inbound(rule, Some(tun_tag))
+            && rule
+                .get("process")
+                .is_some_and(|p| !value_is_empty_condition(p))
+    })
+}
+
 fn has_explicit_direct_catchall(config: &Value, failed: &BTreeSet<String>) -> bool {
     let outbounds = json_array(&config["outbounds"]);
     let by_tag = tagged_outbounds(outbounds);
-    match resolve_effective_default_target(config, &by_tag, failed) {
-        EffectiveDefaultTarget::Outbound(tag) => by_tag
-            .get(tag)
-            .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
-        EffectiveDefaultTarget::FirstOutbound => outbounds
-            .first()
-            .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
-        EffectiveDefaultTarget::Balancer(_) => false,
-    }
+    let all_inbounds_direct = collect_app_inbounds(config).into_iter().all(|ib| {
+        match resolve_effective_default_target_for_inbound(config, &by_tag, failed, ib).0 {
+            EffectiveDefaultTarget::Outbound(tag) => by_tag
+                .get(tag)
+                .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
+            EffectiveDefaultTarget::FirstOutbound => outbounds
+                .first()
+                .is_some_and(|ob| is_live_unchained_direct(ob, failed)),
+            EffectiveDefaultTarget::Balancer(_) => false,
+        }
+    });
+    all_inbounds_direct || has_compiled_per_app_proxy_only_direct_gate(config, &by_tag, failed)
 }
 
 fn is_default_responsibility_owner(kind: EndpointOwnerKind) -> bool {
@@ -4064,16 +4168,132 @@ fn is_default_responsibility_owner(kind: EndpointOwnerKind) -> bool {
     )
 }
 
-fn default_graph_has_live_client<'a>(
-    config: &'a Value,
+fn is_live_non_client_helper(
+    target: &EffectiveDefaultTarget<'_>,
     ownership: &OutboundOwnershipMap,
     failed: &BTreeSet<String>,
 ) -> bool {
-    let outbounds = json_array(&config["outbounds"]);
-    let Some(first) = outbounds.first() else {
-        return false;
-    };
-    let by_tag = tagged_outbounds(outbounds);
+    matches!(
+        target,
+        EffectiveDefaultTarget::Outbound(tag)
+            if !failed.contains(*tag)
+                && ownership.kind_of(tag) == Some(EndpointOwnerKind::Helper)
+    )
+}
+
+/// Resolves the effective targets responsible for serving Default Proxy traffic.
+/// Normally evaluates each app inbound's effective catch-all. When a compiled policy sets
+/// `requires_default_proxy` via scoped `Proxy` rules while using a `Direct` or `Block` fallback
+/// (all ingress catch-alls land on live non-client helpers), resolves the effective target of
+/// those scoped `Proxy` rules instead so healthy scoped-proxy profiles succeed and dead ones fail.
+fn resolve_effective_proxy_service_targets<'a>(
+    config: &'a Value,
+    ownership: &OutboundOwnershipMap,
+    by_tag: &BTreeMap<&'a str, &'a Value>,
+    failed: &BTreeSet<String>,
+    requires_default_proxy: bool,
+) -> Vec<EffectiveDefaultTarget<'a>> {
+    let ingress_inbounds = collect_app_inbounds(config);
+    let mut resolved_hops = Vec::with_capacity(ingress_inbounds.len());
+    let mut non_helper_targets = Vec::new();
+    for ib in &ingress_inbounds {
+        let (target, final_hop) =
+            resolve_effective_default_target_for_inbound(config, by_tag, failed, *ib);
+        resolved_hops.push(final_hop);
+        if !is_live_non_client_helper(&target, ownership, failed) {
+            non_helper_targets.push(target);
+        }
+    }
+    if !non_helper_targets.is_empty() || !requires_default_proxy {
+        return non_helper_targets;
+    }
+
+    // All ingress catch-alls landed on live helpers (for example Direct/Block fallback or
+    // ProxyOnly per-app default bypass), yet `PolicyManifest.requires_default_proxy` is true.
+    // Locate the Default Proxy service reached by scoped `Proxy` rules.
+    let first_tag = json_array(&config["outbounds"])
+        .first()
+        .and_then(|ob| nonempty_tag(ob.get("tag")));
+    let mut candidate_inbounds: Vec<Option<&'a str>> = ingress_inbounds;
+    for hop in resolved_hops {
+        if !candidate_inbounds.contains(&hop) {
+            candidate_inbounds.push(hop);
+        }
+    }
+    let rules = json_array(&config["routing"]["rules"]);
+    for rule in rules {
+        if rule["ruleTag"]
+            .as_str()
+            .is_some_and(|rt| rt.starts_with(crate::compiler::PER_APP_RULE_PREFIX))
+            && let Some(out_tag) = nonempty_tag(rule.get("outboundTag"))
+            && !failed.contains(out_tag)
+            && let Some(ob) = by_tag.get(out_tag)
+            && ob["protocol"] == "loopback"
+            && let Some(reentry) = ob
+                .pointer("/settings/inboundTag")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            && !candidate_inbounds.contains(&Some(reentry))
+        {
+            candidate_inbounds.push(Some(reentry));
+        }
+    }
+
+    let mut proxy_targets = Vec::new();
+    for rule in rules {
+        if rule["ruleTag"].as_str().is_some_and(|rt| {
+            rt.starts_with(crate::compiler::PER_APP_RULE_PREFIX)
+                || rt.starts_with(crate::outbound_registry::POLICY_RULE_PREFIX)
+        }) {
+            continue;
+        }
+        if !candidate_inbounds
+            .iter()
+            .any(|ib| rule_matches_inbound(rule, *ib))
+        {
+            continue;
+        }
+        if let Some(out_tag) = nonempty_tag(rule.get("outboundTag")) {
+            if !failed.contains(out_tag)
+                && strip_elarni_namespace(out_tag) == Some("proxy")
+                && let Some(ob) = by_tag.get(out_tag)
+                && ob["protocol"] == "loopback"
+                && let Some(reentry) = ob
+                    .pointer("/settings/inboundTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                let (target, _) = resolve_effective_default_target_for_inbound(
+                    config,
+                    by_tag,
+                    failed,
+                    Some(reentry),
+                );
+                proxy_targets.push(target);
+                break;
+            }
+            if first_tag == Some(out_tag) {
+                proxy_targets.push(EffectiveDefaultTarget::Outbound(out_tag));
+                break;
+            }
+        } else if let Some(bal_tag) = nonempty_tag(rule.get("balancerTag"))
+            && ownership.failover_balancer_tag.as_deref() == Some(bal_tag)
+        {
+            proxy_targets.push(EffectiveDefaultTarget::Balancer(bal_tag));
+            break;
+        }
+    }
+    proxy_targets
+}
+
+fn target_reaches_live_default_client<'a>(
+    config: &'a Value,
+    ownership: &OutboundOwnershipMap,
+    by_tag: &BTreeMap<&'a str, &'a Value>,
+    first: &'a Value,
+    failed: &BTreeSet<String>,
+    target: &EffectiveDefaultTarget<'a>,
+) -> bool {
     let (mut visited, mut stack): (BTreeSet<&'a str>, Vec<&'a str>) = (BTreeSet::new(), Vec::new());
     let mut enqueue_default = |tag: &str| {
         if !failed.contains(tag)
@@ -4086,7 +4306,7 @@ fn default_graph_has_live_client<'a>(
             stack.push(canonical);
         }
     };
-    match resolve_effective_default_target(config, &by_tag, failed) {
+    match target {
         EffectiveDefaultTarget::FirstOutbound => {
             if let Some(first_tag) = nonempty_tag(first.get("tag")) {
                 enqueue_default(first_tag);
@@ -4098,7 +4318,7 @@ fn default_graph_has_live_client<'a>(
             enqueue_default(tag);
         }
         EffectiveDefaultTarget::Balancer(bal_tag) => {
-            if ownership.managed_policy_balancers.contains(bal_tag) {
+            if ownership.managed_policy_balancers.contains(*bal_tag) {
                 return false;
             }
             if let Some(bal) = find_balancer(config, bal_tag) {
@@ -4157,6 +4377,30 @@ fn default_graph_has_live_client<'a>(
     false
 }
 
+fn default_graph_has_live_client(
+    config: &Value,
+    ownership: &OutboundOwnershipMap,
+    failed: &BTreeSet<String>,
+    requires_default_proxy: bool,
+) -> bool {
+    let outbounds = json_array(&config["outbounds"]);
+    let Some(first) = outbounds.first() else {
+        return false;
+    };
+    let by_tag = tagged_outbounds(outbounds);
+    let targets = resolve_effective_proxy_service_targets(
+        config,
+        ownership,
+        &by_tag,
+        failed,
+        requires_default_proxy,
+    );
+    !targets.is_empty()
+        && targets.iter().all(|target| {
+            target_reaches_live_default_client(config, ownership, &by_tag, first, failed, target)
+        })
+}
+
 fn outbound_reaches_live_client(
     root: &str,
     by_tag: &BTreeMap<&str, &Value>,
@@ -4205,15 +4449,24 @@ fn collect_usable_recovery_tags(
     original_rule_sets: &BTreeMap<String, String>,
     surviving_rule_sets: &BTreeMap<String, String>,
     failed: &BTreeSet<String>,
+    requires_default_proxy: bool,
 ) -> Vec<String> {
     let Some(fb_tag) = ownership.failover_balancer_tag.as_deref() else {
         return Vec::new();
     };
     let by_tag = tagged_outbounds(json_array(&config["outbounds"]));
-    if !matches!(
-        resolve_effective_default_target(config, &by_tag, failed),
-        EffectiveDefaultTarget::Balancer(tag) if tag == fb_tag
-    ) {
+    let targets = resolve_effective_proxy_service_targets(
+        config,
+        ownership,
+        &by_tag,
+        failed,
+        requires_default_proxy,
+    );
+    if targets.is_empty()
+        || !targets
+            .iter()
+            .all(|t| matches!(t, EffectiveDefaultTarget::Balancer(tag) if *tag == fb_tag))
+    {
         return Vec::new();
     }
     ownership
@@ -4396,7 +4649,7 @@ pub fn evaluate_prepare_config(
         OutboundOwnershipMap::from_config(&config, options.policy_manifest, options.failover);
     let original_rule_sets = rule_set_member_map(&config);
     let pre_has_default_client =
-        default_graph_has_live_client(&config, &ownership, &BTreeSet::new());
+        default_graph_has_live_client(&config, &ownership, &BTreeSet::new(), false);
 
     // Per-path precedence: explicit path unavailability > explicit path resolution >
     // host-level unavailability, so two outbounds sharing a hostname resolve/fail independently.
@@ -4463,13 +4716,15 @@ pub fn evaluate_prepare_config(
         .policy_manifest
         .map(|manifest| manifest.requires_default_proxy)
         .unwrap_or(pre_has_default_client && !explicit_direct_fallback);
-    let primary_usable = default_graph_has_live_client(&config, &ownership, &failed);
+    let primary_usable =
+        default_graph_has_live_client(&config, &ownership, &failed, requires_default_proxy);
     let usable_recovery_tags = collect_usable_recovery_tags(
         &config,
         &ownership,
         &original_rule_sets,
         &surviving_rule_sets,
         &failed,
+        requires_default_proxy,
     );
     let recovery_required = requires_default_proxy && !primary_usable;
     let selected_recovery_tag = if recovery_required {

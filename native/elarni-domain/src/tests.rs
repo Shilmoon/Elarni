@@ -4457,3 +4457,445 @@ fn ffi_pr11_round1_regressions_recovery_auth_default_route_direct_precedence_bog
     assert_eq!(p_large["readiness"]["primaryUsable"], true);
     assert_eq!(p_large["readiness"]["preparedPolicyGroups"], 1);
 }
+
+#[test]
+fn ffi_pr11_round2_regressions_network_arrays_scoped_proxy_provider_balancers_and_per_app_scope() {
+    let handle = FfiHandle::new();
+    let vless = |tag: &str, host: &str, id: &str| {
+        json!({
+            "tag": tag,
+            "protocol": "vless",
+            "settings": {
+                "address": host,
+                "port": 443,
+                "id": id,
+                "encryption": "none"
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": {"serverName": host}
+            }
+        })
+    };
+
+    // 1. P1 — Valid Xray `network` JSON arrays (`["tcp", "udp"]`) must be recognized identically
+    //    to `"tcp,udp"` across default-client, explicit-direct, and unreachable-Recovery checks.
+    for net_repr in [json!(["tcp", "udp"]), json!("tcp,udp")] {
+        // 1a. Failed A first catch-all followed by healthy B -> must fail closed.
+        let cfg_b = json!({
+            "outbounds": [
+                vless("main-a", "a.r2net.test", "60000000-0000-4000-8000-000000000001"),
+                vless("backup-b", "b.r2net.test", "60000000-0000-4000-8000-000000000002")
+            ],
+            "routing": {
+                "rules": [
+                    {"type": "field", "network": net_repr, "outboundTag": "main-a"},
+                    {"type": "field", "network": net_repr, "outboundTag": "backup-b"}
+                ]
+            }
+        });
+        let (st, rep) = handle.request(
+            json!({
+                "schemaVersion": 1,
+                "operation": "prepareConfig",
+                "payload": {
+                    "config": cfg_b,
+                    "resolved": {"b.r2net.test": "198.51.100.12"},
+                    "unavailable": ["a.r2net.test"],
+                    "pin": true
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_COMPILE_ERROR,
+            "healthy B behind failed A ({net_repr}) must fail closed: {rep:?}"
+        );
+        let body = rep.unwrap();
+        assert_eq!(body["readiness"]["primaryUsable"], false);
+        assert_eq!(body["readiness"]["defaultReady"], false);
+
+        // 1b. Failed A first catch-all followed by unreachable Direct -> must fail closed.
+        let cfg_dir = json!({
+            "outbounds": [
+                vless("main-a", "a.r2net.test", "60000000-0000-4000-8000-000000000003"),
+                {"tag": "direct", "protocol": "freedom"}
+            ],
+            "routing": {
+                "rules": [
+                    {"type": "field", "network": net_repr, "outboundTag": "main-a"},
+                    {"type": "field", "network": net_repr, "outboundTag": "direct"}
+                ]
+            }
+        });
+        let (st, rep) = handle.request(
+            json!({
+                "schemaVersion": 1,
+                "operation": "prepareConfig",
+                "payload": {
+                    "config": cfg_dir,
+                    "resolved": {},
+                    "unavailable": ["a.r2net.test"],
+                    "pin": true
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_COMPILE_ERROR,
+            "unreachable Direct behind failed A ({net_repr}) must fail closed: {rep:?}"
+        );
+        let body = rep.unwrap();
+        assert_eq!(body["readiness"]["explicitDirectFallback"], false);
+        assert_eq!(body["readiness"]["defaultReady"], false);
+
+        // 1c. Failed A first catch-all followed by unreachable Recovery balancer -> must fail closed.
+        let cfg_rec = json!({
+            "outbounds": [
+                vless("main-a", "a.r2net.test", "60000000-0000-4000-8000-000000000004"),
+                vless("rec-r", "r.r2net.test", "60000000-0000-4000-8000-000000000005")
+            ],
+            "routing": {
+                "balancers": [
+                    {"tag": "fb-pool", "selector": ["elarni-exact:main-a"]}
+                ],
+                "rules": [
+                    {"type": "field", "network": net_repr, "outboundTag": "main-a"},
+                    {"type": "field", "network": net_repr, "balancerTag": "fb-pool"}
+                ]
+            }
+        });
+        let (st, rep) = handle.request(
+            json!({
+                "schemaVersion": 1,
+                "operation": "prepareConfig",
+                "payload": {
+                    "config": cfg_rec,
+                    "failover": {
+                        "balancer": "fb-pool",
+                        "members": [{"tag": "main-a"}, {"tag": "rec-r"}]
+                    },
+                    "resolved": {"r.r2net.test": "198.51.100.15"},
+                    "unavailable": ["a.r2net.test"],
+                    "pin": true,
+                    "allowRecoveryFallback": true
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_COMPILE_ERROR,
+            "unreachable Recovery behind failed A ({net_repr}) must fail closed: {rep:?}"
+        );
+        let body = rep.unwrap();
+        assert_eq!(body["readiness"]["defaultReady"], false);
+        assert!(body["readiness"].get("selectedRecoveryTag").is_none());
+        assert!(
+            body["readiness"]
+                .get("usableRecoveryTags")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+        );
+    }
+
+    // 2. P1 — Healthy scoped Proxy policies with Direct or Block fallback must succeed when
+    //    primary A (or Recovery R) is healthy, and still fail closed when primary A fails.
+    for fallback_action in ["direct", "block"] {
+        let scoped_routes_v2 = json!({
+            "version": 2,
+            "rules": [
+                {
+                    "id": "p1",
+                    "target": {"kind": "proxy"},
+                    "domains": ["full:one.test"],
+                    "ips": [],
+                    "origin": {"kind": "custom", "index": 0}
+                }
+            ],
+            "dnsServers": ["1.1.1.1"],
+            "fallbackAction": fallback_action
+        });
+        let policy_rt = json!({
+            "version": 1,
+            "budgetClass": "desktop",
+            "revision": 21,
+            "servers": [],
+            "groups": []
+        });
+
+        // 2a/2b. Provider profile with single-site rule `b.test -> site-b` + scoped Proxy rule.
+        let compile_req = json!({
+            "schemaVersion": 1,
+            "operation": "compileProfile",
+            "payload": {
+                "policyVersion": 1,
+                "profile": {
+                    "outbounds": [
+                        vless("main-a", "a.r2scoped.test", "61000000-0000-4000-8000-000000000001"),
+                        vless("site-b", "b.r2scoped.test", "61000000-0000-4000-8000-000000000002")
+                    ],
+                    "routing": {
+                        "rules": [
+                            {"type": "field", "domain": ["full:b.test"], "outboundTag": "site-b"}
+                        ]
+                    }
+                },
+                "routesV2": scoped_routes_v2,
+                "socksPort": 1080,
+                "runtime": {"policyRouting": policy_rt}
+            }
+        });
+        let (st, rep) = handle.request(compile_req.to_string().as_bytes());
+        assert_eq!(st, ELARNI_STATUS_OK, "compile ({fallback_action}): {rep:?}");
+        let compiled = rep.unwrap();
+        assert_eq!(compiled["policyManifest"]["requiresDefaultProxy"], true);
+
+        // 2a. Healthy primary A -> OK, primaryUsable=true, defaultReady=true.
+        let (st, rep) = handle.request(
+            json!({
+                "schemaVersion": 1,
+                "operation": "prepareConfig",
+                "payload": {
+                    "configUtf8": compiled["configUtf8"],
+                    "policyManifest": compiled["policyManifest"],
+                    "resolved": {
+                        "a.r2scoped.test": "198.51.100.21",
+                        "b.r2scoped.test": "198.51.100.22"
+                    },
+                    "unavailable": [],
+                    "pin": true
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_OK,
+            "healthy scoped Proxy + {fallback_action} fallback must succeed: {rep:?}"
+        );
+        let ok_body = rep.unwrap();
+        assert_eq!(ok_body["readiness"]["requiresDefaultProxy"], true);
+        assert_eq!(ok_body["readiness"]["primaryUsable"], true);
+        assert_eq!(ok_body["readiness"]["defaultReady"], true);
+        assert_eq!(
+            ok_body["readiness"]["explicitDirectFallback"],
+            fallback_action == "direct"
+        );
+
+        // 2b. Dead primary A + healthy single-site B -> must fail closed!
+        let (st, rep) = handle.request(
+            json!({
+                "schemaVersion": 1,
+                "operation": "prepareConfig",
+                "payload": {
+                    "configUtf8": compiled["configUtf8"],
+                    "policyManifest": compiled["policyManifest"],
+                    "resolved": {"b.r2scoped.test": "198.51.100.22"},
+                    "unavailable": ["a.r2scoped.test"],
+                    "pin": true
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_COMPILE_ERROR,
+            "dead primary A with scoped Proxy + {fallback_action} fallback must fail closed: {rep:?}"
+        );
+        let fail_body = rep.unwrap();
+        assert_eq!(fail_body["readiness"]["primaryUsable"], false);
+        assert_eq!(fail_body["readiness"]["defaultReady"], false);
+
+        // 2c. Scoped Proxy + Recovery backup R: dead A promotes R and succeeds; dead A+R fails.
+        let compile_rec = json!({
+            "schemaVersion": 1,
+            "operation": "compileProfile",
+            "payload": {
+                "policyVersion": 1,
+                "profile": {
+                    "outbounds": [
+                        vless("main-a", "a.r2scoped.test", "61000000-0000-4000-8000-000000000001")
+                    ]
+                },
+                "routesV2": scoped_routes_v2,
+                "socksPort": 1080,
+                "runtime": {
+                    "failoverServers": [
+                        vless("rec-r", "r.r2scoped.test", "61000000-0000-4000-8000-000000000003")
+                    ],
+                    "policyRouting": policy_rt
+                }
+            }
+        });
+        let (st, rep) = handle.request(compile_rec.to_string().as_bytes());
+        assert_eq!(
+            st, ELARNI_STATUS_OK,
+            "compile rec ({fallback_action}): {rep:?}"
+        );
+        let compiled_rec = rep.unwrap();
+        let r_tag = compiled_rec["failover"]["members"][1]["tag"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st, rep) = handle.request(
+            json!({
+                "schemaVersion": 1,
+                "operation": "prepareConfig",
+                "payload": {
+                    "configUtf8": compiled_rec["configUtf8"],
+                    "policyManifest": compiled_rec["policyManifest"],
+                    "failover": compiled_rec["failover"],
+                    "resolved": {"r.r2scoped.test": "198.51.100.23"},
+                    "unavailable": ["a.r2scoped.test"],
+                    "pin": true,
+                    "allowRecoveryFallback": true
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        assert_eq!(
+            st, ELARNI_STATUS_OK,
+            "healthy Recovery R with scoped Proxy + {fallback_action} fallback must succeed: {rep:?}"
+        );
+        let rec_body = rep.unwrap();
+        assert_eq!(rec_body["readiness"]["primaryUsable"], false);
+        assert_eq!(rec_body["readiness"]["defaultReady"], true);
+        assert_eq!(rec_body["readiness"]["selectedRecoveryTag"], r_tag);
+    }
+
+    // 3. P1 — Provider balancer names (`elarni-failover`, `elarni9-failover`) without failover
+    //    metadata or `elarniRuleSets` must NEVER be mistaken for Recovery.
+    let provider_failover_names = json!({
+        "schemaVersion": 1,
+        "operation": "compileProfile",
+        "payload": {
+            "profile": {
+                "outbounds": [
+                    vless("main-a", "a.r2bal.test", "62000000-0000-4000-8000-000000000001"),
+                    vless("pool-b", "b.r2bal.test", "62000000-0000-4000-8000-000000000002"),
+                    vless("other-r", "r.r2bal.test", "62000000-0000-4000-8000-000000000003")
+                ],
+                "routing": {
+                    "balancers": [
+                        {"tag": "elarni-failover", "selector": ["other-r"], "strategy": {"type": "random"}},
+                        {"tag": "elarni9-failover", "selector": ["main-a", "pool-b"], "strategy": {"type": "random"}}
+                    ],
+                    "rules": [
+                        {"type": "field", "network": "tcp,udp", "balancerTag": "elarni9-failover"}
+                    ]
+                }
+            },
+            "socksPort": 1080
+        }
+    });
+    let (st, rep) = handle.request(provider_failover_names.to_string().as_bytes());
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let c3 = rep.unwrap();
+    assert!(c3.get("failover").is_none());
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "profileEndpoints",
+            "payload": {"configUtf8": c3["configUtf8"]}
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let eps3 = rep.unwrap()["endpoints"].as_array().unwrap().clone();
+    for tag in ["pool-b", "other-r"] {
+        let ep = eps3
+            .iter()
+            .find(|e| e["outboundTag"] == tag)
+            .expect("provider endpoint present");
+        assert_eq!(
+            ep["ownerKind"], "provider",
+            "{tag} must remain provider without failover metadata"
+        );
+    }
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "configUtf8": c3["configUtf8"],
+                "resolved": {
+                    "b.r2bal.test": "198.51.100.32",
+                    "r.r2bal.test": "198.51.100.33"
+                },
+                "unavailable": ["a.r2bal.test"],
+                "pin": true,
+                "allowRecoveryFallback": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(st, ELARNI_STATUS_OK, "{rep:?}");
+    let b3 = rep.unwrap();
+    assert_eq!(b3["readiness"]["primaryUsable"], true);
+    assert_eq!(b3["readiness"]["defaultReady"], true);
+    assert!(b3["readiness"].get("selectedRecoveryTag").is_none());
+    assert!(
+        b3["readiness"]
+            .get("usableRecoveryTags")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+
+    // 4. P1 — TUN-only Direct rule tagged `elarni-per-app-other` must NOT exempt a profile when
+    //    another app inbound (SOCKS) still reaches failed A.
+    let tun_only_per_app = json!({
+        "inbounds": [
+            {"tag": "elarni-socks", "protocol": "socks"},
+            {"tag": "elarni-tun", "protocol": "tun"}
+        ],
+        "outbounds": [
+            vless("main-a", "a.r2app.test", "63000000-0000-4000-8000-000000000001"),
+            {"tag": "direct", "protocol": "freedom"}
+        ],
+        "routing": {
+            "rules": [
+                {
+                    "type": "field",
+                    "ruleTag": "elarni-per-app-other",
+                    "inboundTag": ["elarni-tun"],
+                    "network": "tcp,udp",
+                    "outboundTag": "direct"
+                },
+                {
+                    "type": "field",
+                    "network": "tcp,udp",
+                    "outboundTag": "main-a"
+                }
+            ]
+        }
+    });
+    let (st, rep) = handle.request(
+        json!({
+            "schemaVersion": 1,
+            "operation": "prepareConfig",
+            "payload": {
+                "config": tun_only_per_app,
+                "resolved": {},
+                "unavailable": ["a.r2app.test"],
+                "pin": true
+            }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert_eq!(
+        st, ELARNI_STATUS_COMPILE_ERROR,
+        "TUN-only elarni-per-app-other Direct rule must not exempt SOCKS reaching failed A: {rep:?}"
+    );
+    let b4 = rep.unwrap();
+    assert_eq!(b4["readiness"]["explicitDirectFallback"], false);
+    assert_eq!(b4["readiness"]["primaryUsable"], false);
+    assert_eq!(b4["readiness"]["defaultReady"], false);
+}
