@@ -8043,16 +8043,37 @@ fn retained_snapshots_preserve_ipv6_named_doh_candidate_without_direct_routes() 
             first_failover.members[1].set.is_some(),
             "named DoH candidate must have its own rule set"
         );
-        // Confirm the candidate's rule set actually references a DNS bootstrap freedom helper.
+        // Confirm the candidate's rule set actually references a DNS bootstrap freedom helper
+        // (`protocol == "freedom"`, `targetStrategy == "AsIs"`, populated `dialerProxy`) and
+        // references no direct freedom helper without `streamSettings`.
         let rule_set = &first_cfg["elarniRuleSets"]["sets"][0];
         let rules = rule_set["routing"]["rules"].as_array().unwrap();
+        let outbounds = first_cfg["outbounds"].as_array().unwrap();
+        let referenced_outbounds: Vec<&Value> = rules
+            .iter()
+            .filter_map(|rule| rule["outboundTag"].as_str())
+            .filter_map(|tag| outbounds.iter().find(|o| o["tag"].as_str() == Some(tag)))
+            .collect();
         assert!(
-            rules.iter().any(|rule| {
-                rule["outboundTag"]
-                    .as_str()
-                    .is_some_and(|tag| tag.contains("dns-bootstrap-") || tag.contains("set-"))
+            referenced_outbounds.iter().any(|outbound| {
+                outbound["protocol"] == "freedom"
+                    && outbound["targetStrategy"] == "AsIs"
+                    && outbound.pointer("/settings/domainStrategy") == Some(&json!("AsIs"))
+                    && outbound
+                        .pointer("/streamSettings/sockopt/dialerProxy")
+                        .and_then(Value::as_str)
+                        .is_some_and(|dialer| !dialer.is_empty())
             }),
-            "expected DNS bootstrap freedom helper in candidate rule set: {rules:?}"
+            "expected referenced DNS bootstrap freedom helper in candidate rule set: {referenced_outbounds:?}"
+        );
+        assert!(
+            referenced_outbounds.iter().all(|outbound| {
+                outbound["protocol"] != "freedom"
+                    || outbound
+                        .get("streamSettings")
+                        .is_some_and(|value| !value.is_null())
+            }),
+            "candidate rule set must not reference a direct freedom helper: {referenced_outbounds:?}"
         );
 
         let recovery_tags = vec![first_backup_tag.clone()];
