@@ -2,19 +2,27 @@
 //! identity-change confirmation for local routing policies and shared server groups
 //! (PER_RULE_ROUTING_PLAN §§2.4, 3.1, 3.5, 3.8, 4.2 PR 04, 8).
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::{BuildHasher, Hasher};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::Value;
 
 use crate::catalog::is_valid_identity_digest;
 use crate::policy::{
-    CatalogNode, MAX_POLICY_GROUPS, NodeEligibility, PolicyError, PolicyErrorCode, PolicyGroup,
-    PolicyGroupMember, PolicyGroupStrategy, PolicyRule, PolicyTarget, ROUTING_POLICY_VERSION,
-    RoutingPolicy, ServerRef, UnavailableReason, ValidationMode, deserialize_object, ensure_limit,
-    some_non_null, validate_catalog_node_eligibility, validate_id, validate_managed_source_id,
+    CatalogNode, MAX_POLICY_GROUPS, ManagedSourcesContext, NodeEligibility, PolicyCatalogContext,
+    PolicyError, PolicyErrorCode, PolicyGroup, PolicyGroupMember, PolicyGroupStrategy, PolicyRule,
+    PolicyTarget, ROUTING_POLICY_VERSION, RoutingPolicy, ServerRef, UnavailableReason,
+    UniqueJsonValue, ValidationMode, deserialize_object, deserialize_unique_map, ensure_limit,
+    non_null_json_object, some_non_null, some_non_null_json_object,
+    validate_catalog_node_eligibility, validate_id, validate_managed_source_id,
     validate_policy_groups,
 };
+use crate::policy_manifest::has_duplicate_folded_keys;
+use crate::profile::{POLICY_GROUP_IMPORT_V1, validate_elarni_groups};
+use crate::routing::{MAX_MANAGED_SOURCES, RouteOrder};
 use crate::subscription::MergeMatchQuality;
 
 const MAX_IMPACT_PROFILES: usize = 512;
@@ -2673,4 +2681,1212 @@ fn find_group_mut<'a>(
         .iter_mut()
         .find(|g| g.id == group_id)
         .ok_or(PolicyError::ReferenceMissing("groupId"))
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted Backup v2 policy-graph validation, sanitization & remapping
+// (PER_RULE_ROUTING_PLAN §§3.4, 3.7 F7, 4.5 PR 26)
+// ---------------------------------------------------------------------------
+
+pub(crate) const CATALOG_BACKUP_V2_VERSION: u32 = 2;
+pub(crate) const MAX_BACKUP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BACKUP_SOURCES: usize = 1_024;
+const MAX_BACKUP_ROUTES: usize = 256;
+const MAX_BACKUP_NODES: usize = 4_096;
+const MAX_BACKUP_NAME_BYTES: usize = 1_024;
+const MAX_BACKUP_URL_BYTES: usize = 16 * 1024;
+const MAX_BACKUP_GROUP_OVERRIDES: usize = 256;
+
+string_enum! {
+    pub enum BackupSharingStatus {
+        Eligible => "eligible",
+        SharingDisabled => "sharing_disabled",
+        SharingRefreshRequired => "sharing_refresh_required",
+        Unconfirmed => "unconfirmed",
+    }
+}
+
+string_enum! {
+    pub enum BackupNodeFormat {
+        XrayProfile => "xrayProfile",
+        Telegram => "telegram",
+    }
+}
+
+closed_struct! {
+    pub struct BackupNodeV2 (RawBackupNodeV2) {
+        pub id: String,
+        pub name: String,
+        pub format: BackupNodeFormat,
+        #[serde(deserialize_with = "non_null_json_object")]
+        pub config: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null_unique_map")]
+        pub group_overrides: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub ip_preference: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub provider_name: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub favorite: bool,
+    }
+}
+redacted_debug!(BackupNodeV2, "BackupNodeV2([REDACTED], {:?})", |s| s.format);
+
+closed_struct! {
+    pub struct BackupSubscriptionV2 (RawBackupSubscriptionV2) {
+        pub id: String,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub share_link: Option<String>,
+        pub nodes: Vec<BackupNodeV2>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub fallback_hosts: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null_unique_map")]
+        pub fetch_options: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub manual_routing: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub hidden_nodes: Vec<BackupNodeV2>,
+    }
+}
+redacted_debug!(
+    BackupSubscriptionV2,
+    "BackupSubscriptionV2([REDACTED], nodes={}, hidden={})",
+    |s| s.nodes.len(),
+    s.hidden_nodes.len()
+);
+
+closed_struct! {
+    pub struct BackupRouteV2 (RawBackupRouteV2) {
+        pub id: String,
+        #[serde(deserialize_with = "non_null_json_object")]
+        pub profile: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null_json_object")]
+        pub provider_profile: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub provider_subscription_id: Option<String>,
+        pub enabled: bool,
+        pub edited: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub policy: Option<RoutingPolicy>,
+    }
+}
+redacted_debug!(
+    BackupRouteV2,
+    "BackupRouteV2([REDACTED], enabled={}, edited={}, policy={})",
+    |s| s.enabled,
+    s.edited,
+    s.policy.is_some()
+);
+
+closed_struct! {
+    /// Closed normalized backup v2 catalog graph matching Go `share.CatalogBackupV2`.
+    pub struct BackupCatalogV2 (RawBackupCatalogV2) {
+        pub version: u32,
+        #[serde(default)]
+        pub subscriptions: Vec<BackupSubscriptionV2>,
+        #[serde(default)]
+        pub routes: Vec<BackupRouteV2>,
+        #[serde(default, deserialize_with = "deserialize_unique_map")]
+        pub assignments: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub selected_node_id: Option<String>,
+        #[serde(default)]
+        pub policy_groups: Vec<PolicyGroup>,
+    }
+}
+redacted_debug!(
+    BackupCatalogV2,
+    "BackupCatalogV2(v{}, subs={}, routes={}, groups={})",
+    |s| s.version,
+    s.subscriptions.len(),
+    s.routes.len(),
+    s.policy_groups.len()
+);
+
+closed_struct! {
+    pub struct BackupExportNodeV2 (RawBackupExportNodeV2) {
+        pub id: String,
+        pub name: String,
+        pub format: BackupNodeFormat,
+        #[serde(deserialize_with = "non_null_json_object")]
+        pub config: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null_unique_map")]
+        pub group_overrides: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub ip_preference: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub provider_name: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub favorite: bool,
+        #[serde(default, rename = "hideURL", skip_serializing_if = "is_false")]
+        pub hide_url: bool,
+    }
+}
+redacted_debug!(
+    BackupExportNodeV2,
+    "BackupExportNodeV2([REDACTED], {:?}, hide={})",
+    |s| s.format,
+    s.hide_url
+);
+
+closed_struct! {
+    pub struct BackupExportSubscriptionV2 (RawBackupExportSubscriptionV2) {
+        pub id: String,
+        pub name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub share_link: Option<String>,
+        pub nodes: Vec<BackupExportNodeV2>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub fallback_hosts: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null_unique_map")]
+        pub fetch_options: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub manual_routing: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub hidden_nodes: Vec<BackupExportNodeV2>,
+        #[serde(default, rename = "hideURL", skip_serializing_if = "is_false")]
+        pub hide_url: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub sharing_status: Option<BackupSharingStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub confirmed: Option<bool>,
+    }
+}
+redacted_debug!(
+    BackupExportSubscriptionV2,
+    "BackupExportSubscriptionV2([REDACTED], nodes={}, hidden={}, hide={})",
+    |s| s.nodes.len(),
+    s.hidden_nodes.len(),
+    s.hide_url
+);
+
+closed_struct! {
+    pub struct BackupExportRouteV2 (RawBackupExportRouteV2) {
+        pub id: String,
+        #[serde(deserialize_with = "non_null_json_object")]
+        pub profile: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null_json_object")]
+        pub provider_profile: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub provider_subscription_id: Option<String>,
+        pub enabled: bool,
+        pub edited: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub policy: Option<RoutingPolicy>,
+        #[serde(default, rename = "hideURL", skip_serializing_if = "is_false")]
+        pub hide_url: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub derived_from_subscription_ids: Vec<String>,
+    }
+}
+redacted_debug!(
+    BackupExportRouteV2,
+    "BackupExportRouteV2([REDACTED], hide={}, deps={})",
+    |s| s.hide_url,
+    s.derived_from_subscription_ids.len()
+);
+
+closed_struct! {
+    /// Pre-sanitization catalog graph input carrying local source sharing/eligibility metadata.
+    pub struct BackupExportCatalogV2 (RawBackupExportCatalogV2) {
+        pub version: u32,
+        #[serde(default)]
+        pub subscriptions: Vec<BackupExportSubscriptionV2>,
+        #[serde(default)]
+        pub routes: Vec<BackupExportRouteV2>,
+        #[serde(default, deserialize_with = "deserialize_unique_map")]
+        pub assignments: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "some_non_null")]
+        pub selected_node_id: Option<String>,
+        #[serde(default)]
+        pub policy_groups: Vec<PolicyGroup>,
+    }
+}
+redacted_debug!(
+    BackupExportCatalogV2,
+    "BackupExportCatalogV2(v{}, subs={}, routes={}, groups={})",
+    |s| s.version,
+    s.subscriptions.len(),
+    s.routes.len(),
+    s.policy_groups.len()
+);
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupExclusionCounts {
+    pub total_excluded_sources: usize,
+    pub sharing_disabled_sources: usize,
+    pub sharing_refresh_required_sources: usize,
+    pub unconfirmed_sources: usize,
+    pub excluded_nodes: usize,
+    pub excluded_hidden_nodes: usize,
+    pub excluded_routes: usize,
+    pub excluded_assignments: usize,
+    pub unavailable_targets: usize,
+    pub removed_group_members: usize,
+    pub blocked_manual_groups: usize,
+    pub retained_empty_groups: usize,
+    pub dropped_empty_groups: usize,
+    pub cleared_selection: bool,
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSanitizeReply {
+    pub version: u32,
+    pub catalog: BackupCatalogV2,
+    pub excluded: BackupExclusionCounts,
+}
+redacted_debug!(
+    BackupSanitizeReply,
+    "BackupSanitizeReply(v{}, {:?}, {:?})",
+    |s| s.version,
+    s.catalog,
+    s.excluded
+);
+
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRepairSummary {
+    pub unavailable_targets: usize,
+    pub blocked_manual_groups: usize,
+    pub empty_groups: usize,
+}
+
+#[derive(Clone, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupIdRemap {
+    pub subscriptions: BTreeMap<String, String>,
+    pub nodes: BTreeMap<String, String>,
+    pub routes: BTreeMap<String, String>,
+    pub policy_groups: BTreeMap<String, String>,
+    pub group_members: BTreeMap<String, BTreeMap<String, String>>,
+    pub rules: BTreeMap<String, BTreeMap<String, String>>,
+    pub server_remaps: Vec<ServerIdRemap>,
+}
+redacted_debug!(
+    BackupIdRemap,
+    "BackupIdRemap(subs={}, nodes={}, routes={}, groups={})",
+    |s| s.subscriptions.len(),
+    s.nodes.len(),
+    s.routes.len(),
+    s.policy_groups.len()
+);
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreReply {
+    pub version: u32,
+    pub catalog: BackupCatalogV2,
+    pub remap: BackupIdRemap,
+    pub repair: BackupRepairSummary,
+}
+redacted_debug!(
+    BackupRestoreReply,
+    "BackupRestoreReply(v{}, {:?}, {:?})",
+    |s| s.version,
+    s.catalog,
+    s.repair
+);
+
+fn some_non_null_unique_map<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    deserialize_unique_map(d).map(Some)
+}
+
+fn check_backup_id(value: &str, field: &'static str) -> Result<(), PolicyError> {
+    let ok = !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    ok.then_some(()).ok_or(PolicyError::InvalidField(field))
+}
+
+fn check_backup_header(
+    version: u32,
+    subs: usize,
+    routes: usize,
+    groups: usize,
+    cap: u32,
+) -> Result<(), PolicyError> {
+    if cap > POLICY_GROUP_IMPORT_V1 {
+        return Err(PolicyError::UnsupportedVersion {
+            field: "policyGroupImportVersion",
+            version: cap,
+        });
+    }
+    if version != CATALOG_BACKUP_V2_VERSION {
+        return Err(PolicyError::UnsupportedVersion {
+            field: "version",
+            version,
+        });
+    }
+    ensure_limit("subscriptions", subs, MAX_BACKUP_SOURCES)?;
+    ensure_limit("routes", routes, MAX_BACKUP_ROUTES)?;
+    ensure_limit("policyGroups", groups, MAX_POLICY_GROUPS)
+}
+
+fn parse_strict_backup_json<T: for<'de> Deserialize<'de>>(raw: &[u8]) -> Result<T, PolicyError> {
+    ensure_limit("backupBytes", raw.len(), MAX_BACKUP_BYTES)?;
+    let unique: UniqueJsonValue =
+        serde_json::from_slice(raw).map_err(|_| PolicyError::InvalidField("backup"))?;
+    if has_duplicate_folded_keys(&unique.0) {
+        return Err(PolicyError::InvalidField("backup"));
+    }
+    serde_json::from_slice(raw).map_err(|_| PolicyError::InvalidField("backup"))
+}
+
+fn validate_backup_sub_meta(sub: &mut BackupSubscriptionV2) -> Result<(), PolicyError> {
+    if sub.name.len() > MAX_BACKUP_NAME_BYTES {
+        return Err(PolicyError::InvalidField("subscriptionName"));
+    }
+    if sub.url.as_deref() == Some("") {
+        sub.url = None;
+    }
+    if let Some(u) = &sub.url {
+        let parsed = url::Url::parse(u).map_err(|_| PolicyError::InvalidField("url"))?;
+        if u.len() > MAX_BACKUP_URL_BYTES
+            || !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(PolicyError::InvalidField("url"));
+        }
+    }
+    if sub.share_link.as_deref() == Some("") {
+        sub.share_link = None;
+    }
+    if let Some(link) = &sub.share_link
+        && (link.len() > MAX_BACKUP_URL_BYTES
+            || link.chars().any(char::is_control)
+            || sub.url.is_none())
+    {
+        return Err(PolicyError::InvalidField("shareLink"));
+    }
+    if sub.fallback_hosts.as_ref().is_some_and(Vec::is_empty) {
+        sub.fallback_hosts = None;
+    }
+    if let Some(hosts) = &sub.fallback_hosts
+        && (hosts.len() > 16
+            || hosts.iter().any(|h| {
+                h.is_empty()
+                    || h.len() > 253
+                    || h.chars().any(|c| c.is_whitespace() || c.is_control())
+            }))
+    {
+        return Err(PolicyError::InvalidField("fallbackHosts"));
+    }
+    if sub.fetch_options.as_ref().is_some_and(BTreeMap::is_empty) {
+        sub.fetch_options = None;
+    }
+    if let Some(opts) = &sub.fetch_options {
+        for (k, v) in opts {
+            match k.as_str() {
+                "userAgent" | "connectAddress" | "httpHost" | "fragmentLength"
+                | "fragmentInterval"
+                    if !v.chars().any(char::is_control) => {}
+                "refreshHours"
+                    if !v.is_empty()
+                        && !v.starts_with('0')
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && v.parse::<u16>().is_ok_and(|h| (1..=168).contains(&h)) => {}
+                _ => return Err(PolicyError::InvalidField("fetchOptions")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_backup_node(
+    node: &mut BackupNodeV2,
+    seen_nodes: &mut BTreeSet<String>,
+    cap: u32,
+) -> Result<(), PolicyError> {
+    check_backup_id(&node.id, "nodeId")?;
+    ensure_limit("nodes", seen_nodes.len() + 1, MAX_BACKUP_NODES)?;
+    if !seen_nodes.insert(node.id.clone())
+        || node.name.len() > MAX_BACKUP_NAME_BYTES
+        || node
+            .provider_name
+            .as_deref()
+            .is_some_and(|n| n.len() > MAX_BACKUP_NAME_BYTES)
+    {
+        return Err(PolicyError::InvalidField("node"));
+    }
+    if node.provider_name.as_deref() == Some("") {
+        node.provider_name = None;
+    }
+    if node.ip_preference.as_deref() == Some("") {
+        node.ip_preference = None;
+    }
+    if let Some(pref) = &node.ip_preference
+        && (node.format != BackupNodeFormat::XrayProfile
+            || !matches!(pref.as_str(), "automatic" | "ipv4" | "ipv6"))
+    {
+        return Err(PolicyError::InvalidField("ipPreference"));
+    }
+    if node
+        .group_overrides
+        .as_ref()
+        .is_some_and(BTreeMap::is_empty)
+    {
+        node.group_overrides = None;
+    }
+    if let Some(overrides) = &node.group_overrides {
+        ensure_limit(
+            "groupOverrides",
+            overrides.len(),
+            MAX_BACKUP_GROUP_OVERRIDES,
+        )?;
+        if overrides
+            .iter()
+            .any(|(k, v)| k.len() > MAX_BACKUP_NAME_BYTES || v.len() > MAX_BACKUP_NAME_BYTES)
+        {
+            return Err(PolicyError::InvalidField("groupOverrides"));
+        }
+    }
+    let Some(cfg) = (!has_duplicate_folded_keys(&node.config))
+        .then(|| node.config.as_object())
+        .flatten()
+    else {
+        return Err(PolicyError::InvalidField("config"));
+    };
+    match node.format {
+        BackupNodeFormat::XrayProfile => {
+            validate_elarni_groups(&node.config, cap)
+                .map_err(|_| PolicyError::InvalidField("elarniGroups"))?;
+            let has_out = cfg
+                .get("outbounds")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty() && a.len() <= 1024);
+            let has_proto = cfg
+                .get("protocol")
+                .and_then(Value::as_str)
+                .is_some_and(|p| !p.is_empty());
+            if !has_out && !has_proto {
+                return Err(PolicyError::InvalidField("config"));
+            }
+        }
+        BackupNodeFormat::Telegram => {
+            if cfg.len() != 1
+                || !cfg
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.starts_with("tg://proxy?"))
+            {
+                return Err(PolicyError::InvalidField("config"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_route_entry(
+    route_id: &str,
+    profile: &Value,
+    provider_sub: Option<&String>,
+    provider_profile: Option<&Value>,
+    policy: Option<&RoutingPolicy>,
+    sub_ids: &BTreeSet<String>,
+    route_ids: &mut BTreeSet<String>,
+    catalog: &PolicyCatalogContext,
+) -> Result<BTreeSet<String>, PolicyError> {
+    check_backup_id(route_id, "routeId")?;
+    if !route_ids.insert(route_id.to_owned()) {
+        return Err(PolicyError::InvalidField("routeId"));
+    }
+    match (provider_sub, provider_profile) {
+        (Some(psub), Some(pprof))
+            if sub_ids.contains(psub) && !has_duplicate_folded_keys(pprof) && pprof.is_object() => {
+        }
+        (None, None) => {}
+        (Some(_), Some(_)) => return Err(PolicyError::ReferenceMissing("providerSubscriptionId")),
+        _ => return Err(PolicyError::InvalidField("providerProfile")),
+    }
+    let Some(obj) = (!has_duplicate_folded_keys(profile))
+        .then(|| profile.as_object())
+        .flatten()
+    else {
+        return Err(PolicyError::InvalidField("profile"));
+    };
+    let profile_order = match obj.get("RouteOrder") {
+        None => None,
+        Some(v) => {
+            let s = v.as_str().ok_or(PolicyError::InvalidField("RouteOrder"))?;
+            (!s.is_empty())
+                .then(|| {
+                    serde_json::from_value::<RouteOrder>(Value::String(s.to_owned()))
+                        .map_err(|_| PolicyError::InvalidField("RouteOrder"))
+                })
+                .transpose()?
+        }
+    };
+    let Some(policy) = policy else {
+        return Ok(BTreeSet::new());
+    };
+    let mut managed = ManagedSourcesContext::empty();
+    if let Some(raw) = obj.get("ManagedSources") {
+        let arr = raw
+            .as_array()
+            .ok_or(PolicyError::InvalidField("ManagedSources"))?;
+        ensure_limit("managedSources", arr.len(), MAX_MANAGED_SOURCES)?;
+        let mut seen = BTreeSet::new();
+        for item in arr {
+            let entry = item
+                .as_object()
+                .ok_or(PolicyError::InvalidField("ManagedSources"))?;
+            let (Some(id), Some(dest)) = (
+                entry.get("id").and_then(Value::as_str),
+                entry.get("destination").and_then(Value::as_str),
+            ) else {
+                return Err(PolicyError::InvalidField("ManagedSources"));
+            };
+            validate_managed_source_id(id)?;
+            if !seen.insert(id) {
+                return Err(PolicyError::InvalidField("ManagedSources"));
+            }
+            match dest {
+                "block" | "direct" | "proxy" => {
+                    managed.routing_ids.insert(id.to_owned());
+                }
+                "dns" => {
+                    managed.dns_ids.insert(id.to_owned());
+                }
+                _ => return Err(PolicyError::InvalidField("ManagedSources")),
+            }
+        }
+    }
+    policy.validate_in_catalog(ValidationMode::TrustedRepair, catalog, &managed)?;
+    if let Some(expected) = profile_order
+        && policy.route_order() != Some(expected)
+    {
+        return Err(PolicyError::InvalidField("RouteOrder"));
+    }
+    Ok(policy
+        .referenced_groups()
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Strictly decodes, validates, and normalizes a raw JSON `BackupCatalogV2`.
+pub fn parse_backup_catalog_v2(
+    raw: &[u8],
+    policy_group_import_version: u32,
+) -> Result<BackupCatalogV2, PolicyError> {
+    if policy_group_import_version > POLICY_GROUP_IMPORT_V1 {
+        return Err(PolicyError::UnsupportedVersion {
+            field: "policyGroupImportVersion",
+            version: policy_group_import_version,
+        });
+    }
+    let parsed: BackupCatalogV2 = parse_strict_backup_json(raw)?;
+    validate_backup_catalog_v2(&parsed, policy_group_import_version)
+}
+
+/// Validates and normalizes a closed `BackupCatalogV2` graph matching Go's exact contract.
+pub fn validate_backup_catalog_v2(
+    input: &BackupCatalogV2,
+    policy_group_import_version: u32,
+) -> Result<BackupCatalogV2, PolicyError> {
+    check_backup_header(
+        input.version,
+        input.subscriptions.len(),
+        input.routes.len(),
+        input.policy_groups.len(),
+        policy_group_import_version,
+    )?;
+    let mut out = input.clone();
+    let (mut sub_ids, mut node_ids, mut route_ids, mut selectable) = (
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    let mut catalog_nodes = BTreeMap::new();
+    for sub in &mut out.subscriptions {
+        check_backup_id(&sub.id, "subscriptionId")?;
+        if !sub_ids.insert(sub.id.clone()) {
+            return Err(PolicyError::InvalidField("subscriptionId"));
+        }
+        ensure_limit(
+            "nodes",
+            sub.nodes.len().saturating_add(sub.hidden_nodes.len()),
+            MAX_BACKUP_NODES,
+        )?;
+        validate_backup_sub_meta(sub)?;
+        for node in &mut sub.nodes {
+            validate_backup_node(node, &mut node_ids, policy_group_import_version)?;
+            let eligibility = if node.format == BackupNodeFormat::XrayProfile {
+                selectable.insert(node.id.clone());
+                NodeEligibility::Eligible
+            } else {
+                NodeEligibility::Ineligible
+            };
+            catalog_nodes.insert(
+                ServerRef {
+                    subscription_id: sub.id.clone(),
+                    node_id: node.id.clone(),
+                },
+                CatalogNode {
+                    hidden: false,
+                    eligibility,
+                },
+            );
+        }
+        for node in &mut sub.hidden_nodes {
+            validate_backup_node(node, &mut node_ids, policy_group_import_version)?;
+            catalog_nodes.insert(
+                ServerRef {
+                    subscription_id: sub.id.clone(),
+                    node_id: node.id.clone(),
+                },
+                CatalogNode {
+                    hidden: true,
+                    eligibility: NodeEligibility::Eligible,
+                },
+            );
+        }
+    }
+    for group in &mut out.policy_groups {
+        group.normalize();
+    }
+    let policy_ctx = PolicyCatalogContext::from_nodes_and_groups(
+        catalog_nodes,
+        out.policy_groups.clone(),
+        ValidationMode::TrustedRepair,
+    )?;
+    let mut referenced_groups = BTreeSet::new();
+    for route in &out.routes {
+        referenced_groups.extend(validate_route_entry(
+            &route.id,
+            &route.profile,
+            route.provider_subscription_id.as_ref(),
+            route.provider_profile.as_ref(),
+            route.policy.as_ref(),
+            &sub_ids,
+            &mut route_ids,
+            &policy_ctx,
+        )?);
+    }
+    if out
+        .policy_groups
+        .iter()
+        .any(|g| g.members.is_empty() && !referenced_groups.contains(&g.id))
+    {
+        return Err(PolicyError::Code(PolicyErrorCode::PolicyGroupEmpty));
+    }
+    if out
+        .assignments
+        .iter()
+        .any(|(s, r)| !sub_ids.contains(s) || !route_ids.contains(r))
+    {
+        return Err(PolicyError::ReferenceMissing("assignments"));
+    }
+    if let Some(sel) = &out.selected_node_id
+        && (sel.is_empty() || !selectable.contains(sel))
+    {
+        return Err(PolicyError::ReferenceMissing("selectedNodeId"));
+    }
+    let serialized_len = serde_json::to_vec(&out)
+        .map_err(|_| PolicyError::InvalidField("backup"))?
+        .len();
+    ensure_limit("backupBytes", serialized_len, MAX_BACKUP_BYTES)?;
+    Ok(out)
+}
+
+fn export_source_exclusion(sub: &BackupExportSubscriptionV2) -> Option<BackupSharingStatus> {
+    if sub.hide_url
+        || sub.sharing_status == Some(BackupSharingStatus::SharingDisabled)
+        || sub.nodes.iter().any(|n| n.hide_url)
+        || sub.hidden_nodes.iter().any(|n| n.hide_url)
+    {
+        return Some(BackupSharingStatus::SharingDisabled);
+    }
+    if sub.sharing_status == Some(BackupSharingStatus::SharingRefreshRequired) {
+        return Some(BackupSharingStatus::SharingRefreshRequired);
+    }
+    if sub.sharing_status == Some(BackupSharingStatus::Unconfirmed)
+        || sub.confirmed == Some(false)
+        || (sub.url.as_deref().is_some_and(|u| !u.is_empty())
+            && sub.confirmed.is_none()
+            && sub.sharing_status.is_none())
+    {
+        return Some(BackupSharingStatus::Unconfirmed);
+    }
+    None
+}
+
+/// Strictly decodes and sanitizes raw pre-export backup v2 JSON into a normalized eligible
+/// [`BackupCatalogV2`] plus local [`BackupExclusionCounts`] (never placed inside the catalog).
+pub fn parse_and_sanitize_backup_v2(
+    raw: &[u8],
+    policy_group_import_version: u32,
+) -> Result<BackupSanitizeReply, PolicyError> {
+    if policy_group_import_version > POLICY_GROUP_IMPORT_V1 {
+        return Err(PolicyError::UnsupportedVersion {
+            field: "policyGroupImportVersion",
+            version: policy_group_import_version,
+        });
+    }
+    let parsed: BackupExportCatalogV2 = parse_strict_backup_json(raw)?;
+    sanitize_backup_catalog_v2(&parsed, policy_group_import_version)
+}
+
+/// Sanitizes a typed pre-export backup v2 catalog graph matching Go `SanitizeCatalogBackupV2`.
+pub fn sanitize_backup_catalog_v2(
+    input: &BackupExportCatalogV2,
+    policy_group_import_version: u32,
+) -> Result<BackupSanitizeReply, PolicyError> {
+    check_backup_header(
+        input.version,
+        input.subscriptions.len(),
+        input.routes.len(),
+        input.policy_groups.len(),
+        policy_group_import_version,
+    )?;
+    let (mut all_subs, mut all_nodes, mut all_routes) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut all_catalog_nodes, mut selectable_owner, mut excluded_subs) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+    let mut counts = BackupExclusionCounts::default();
+    for sub in &input.subscriptions {
+        check_backup_id(&sub.id, "subscriptionId")?;
+        if !all_subs.insert(sub.id.clone()) || sub.name.len() > MAX_BACKUP_NAME_BYTES {
+            return Err(PolicyError::InvalidField("subscriptionId"));
+        }
+        ensure_limit(
+            "nodes",
+            sub.nodes.len().saturating_add(sub.hidden_nodes.len()),
+            MAX_BACKUP_NODES,
+        )?;
+        if let Some(reason) = export_source_exclusion(sub) {
+            excluded_subs.insert(sub.id.clone());
+            counts.total_excluded_sources += 1;
+            match reason {
+                BackupSharingStatus::SharingDisabled => counts.sharing_disabled_sources += 1,
+                BackupSharingStatus::SharingRefreshRequired => {
+                    counts.sharing_refresh_required_sources += 1
+                }
+                BackupSharingStatus::Unconfirmed => counts.unconfirmed_sources += 1,
+                BackupSharingStatus::Eligible => {}
+            }
+            counts.excluded_nodes += sub.nodes.len();
+            counts.excluded_hidden_nodes += sub.hidden_nodes.len();
+        }
+        for (node, hidden) in sub
+            .nodes
+            .iter()
+            .map(|n| (n, false))
+            .chain(sub.hidden_nodes.iter().map(|n| (n, true)))
+        {
+            check_backup_id(&node.id, "nodeId")?;
+            ensure_limit("nodes", all_nodes.len() + 1, MAX_BACKUP_NODES)?;
+            if !all_nodes.insert(node.id.clone())
+                || node.name.len() > MAX_BACKUP_NAME_BYTES
+                || node
+                    .provider_name
+                    .as_deref()
+                    .is_some_and(|n| n.len() > MAX_BACKUP_NAME_BYTES)
+                || !node.config.is_object()
+            {
+                return Err(PolicyError::InvalidField("node"));
+            }
+            let eligibility = if node.format == BackupNodeFormat::XrayProfile {
+                if !hidden {
+                    selectable_owner.insert(node.id.clone(), sub.id.clone());
+                }
+                NodeEligibility::Eligible
+            } else {
+                NodeEligibility::Ineligible
+            };
+            all_catalog_nodes.insert(
+                ServerRef {
+                    subscription_id: sub.id.clone(),
+                    node_id: node.id.clone(),
+                },
+                CatalogNode {
+                    hidden,
+                    eligibility,
+                },
+            );
+        }
+    }
+    let mut normalized_groups = input.policy_groups.clone();
+    for g in &mut normalized_groups {
+        g.normalize();
+    }
+    let full_ctx = PolicyCatalogContext::from_nodes_and_groups(
+        all_catalog_nodes,
+        normalized_groups.clone(),
+        ValidationMode::TrustedRepair,
+    )?;
+    let mut excluded_routes = BTreeSet::new();
+    for route in &input.routes {
+        validate_route_entry(
+            &route.id,
+            &route.profile,
+            route.provider_subscription_id.as_ref(),
+            route.provider_profile.as_ref(),
+            route.policy.as_ref(),
+            &all_subs,
+            &mut all_routes,
+            &full_ctx,
+        )?;
+        let mut is_excluded = route.hide_url
+            || route
+                .provider_subscription_id
+                .as_ref()
+                .is_some_and(|s| excluded_subs.contains(s));
+        for dep in &route.derived_from_subscription_ids {
+            check_backup_id(dep, "derivedFromSubscriptionIds")?;
+            if !all_subs.contains(dep) {
+                return Err(PolicyError::ReferenceMissing("derivedFromSubscriptionIds"));
+            }
+            is_excluded |= excluded_subs.contains(dep);
+        }
+        if is_excluded {
+            excluded_routes.insert(route.id.clone());
+            counts.excluded_routes += 1;
+        }
+    }
+    if input
+        .assignments
+        .iter()
+        .any(|(s, r)| !all_subs.contains(s) || !all_routes.contains(r))
+    {
+        return Err(PolicyError::ReferenceMissing("assignments"));
+    }
+    if let Some(sel) = &input.selected_node_id {
+        let owner = selectable_owner
+            .get(sel)
+            .ok_or(PolicyError::ReferenceMissing("selectedNodeId"))?;
+        counts.cleared_selection = excluded_subs.contains(owner);
+    }
+
+    let strip_node = |n: BackupExportNodeV2| BackupNodeV2 {
+        id: n.id,
+        name: n.name,
+        format: n.format,
+        config: n.config,
+        group_overrides: n.group_overrides,
+        ip_preference: n.ip_preference,
+        provider_name: n.provider_name,
+        favorite: n.favorite,
+    };
+    let subscriptions = input
+        .subscriptions
+        .iter()
+        .filter(|s| !excluded_subs.contains(&s.id))
+        .cloned()
+        .map(|s| BackupSubscriptionV2 {
+            id: s.id,
+            name: s.name,
+            url: s.url,
+            share_link: s.share_link,
+            nodes: s.nodes.into_iter().map(strip_node).collect(),
+            fallback_hosts: s.fallback_hosts,
+            fetch_options: s.fetch_options,
+            manual_routing: s.manual_routing,
+            hidden_nodes: s.hidden_nodes.into_iter().map(strip_node).collect(),
+        })
+        .collect();
+
+    let (mut referenced_by_retained, mut routes) = (BTreeSet::new(), Vec::new());
+    for route in input
+        .routes
+        .iter()
+        .filter(|r| !excluded_routes.contains(&r.id))
+    {
+        let mut policy = route.policy.clone();
+        for target in policy
+            .iter_mut()
+            .flat_map(|p| &mut p.rules)
+            .filter_map(PolicyRule::target_mut)
+        {
+            match target {
+                PolicyTarget::Server { server }
+                    if excluded_subs.contains(&server.subscription_id) =>
+                {
+                    *target = PolicyTarget::Unavailable {
+                        reason: UnavailableReason::Excluded,
+                    };
+                    counts.unavailable_targets += 1;
+                }
+                PolicyTarget::Group { group_id } => {
+                    referenced_by_retained.insert(group_id.clone());
+                }
+                _ => {}
+            }
+        }
+        routes.push(BackupRouteV2 {
+            id: route.id.clone(),
+            profile: route.profile.clone(),
+            provider_profile: route.provider_profile.clone(),
+            provider_subscription_id: route.provider_subscription_id.clone(),
+            enabled: route.enabled,
+            edited: route.edited,
+            policy,
+        });
+    }
+
+    let mut policy_groups = Vec::new();
+    for mut group in normalized_groups {
+        let (mut kept, mut removed_any, mut selected_removed) =
+            (Vec::with_capacity(group.members.len()), false, false);
+        for member in group.members {
+            if excluded_subs.contains(&member.server.subscription_id) {
+                counts.removed_group_members += 1;
+                removed_any = true;
+                selected_removed |= group.strategy == PolicyGroupStrategy::Select
+                    && group.selected_member_id.as_deref() == Some(member.id.as_str());
+                continue;
+            }
+            kept.push(member);
+        }
+        group.members = kept;
+        if selected_removed {
+            group.selected_member_id = None;
+            group.blocked_reason = Some(UnavailableReason::Excluded);
+        }
+        if group.members.is_empty() {
+            if !referenced_by_retained.contains(&group.id) {
+                counts.dropped_empty_groups += 1;
+                continue;
+            }
+            if removed_any {
+                group.blocked_reason = Some(UnavailableReason::Excluded);
+            } else if group.strategy == PolicyGroupStrategy::Select
+                && group.blocked_reason.is_none()
+            {
+                group.blocked_reason = Some(UnavailableReason::Missing);
+            }
+            counts.retained_empty_groups += 1;
+        }
+        if selected_removed {
+            counts.blocked_manual_groups += 1;
+        }
+        policy_groups.push(group);
+    }
+
+    let mut assignments = BTreeMap::new();
+    for (sub_id, route_id) in &input.assignments {
+        if excluded_subs.contains(sub_id) || excluded_routes.contains(route_id) {
+            counts.excluded_assignments += 1;
+        } else {
+            assignments.insert(sub_id.clone(), route_id.clone());
+        }
+    }
+    let catalog = validate_backup_catalog_v2(
+        &BackupCatalogV2 {
+            version: CATALOG_BACKUP_V2_VERSION,
+            subscriptions,
+            routes,
+            assignments,
+            selected_node_id: (!counts.cleared_selection)
+                .then(|| input.selected_node_id.clone())
+                .flatten(),
+            policy_groups,
+        },
+        policy_group_import_version,
+    )?;
+    Ok(BackupSanitizeReply {
+        version: CATALOG_BACKUP_V2_VERSION,
+        catalog,
+        excluded: counts,
+    })
+}
+
+/// Two-pass restore remapping on a validated [`BackupCatalogV2`]: Pass 1 allocates fresh disjoint IDs;
+/// Pass 2 rewrites all entity IDs and references in place, never recovering lost rules by name.
+pub fn remap_backup_catalog_v2<F: FnMut() -> String>(
+    input: &BackupCatalogV2,
+    policy_group_import_version: u32,
+    mut alloc_id: F,
+) -> Result<BackupRestoreReply, PolicyError> {
+    let mut out = validate_backup_catalog_v2(input, policy_group_import_version)?;
+    let mut forbidden = BTreeSet::new();
+    for sub in &out.subscriptions {
+        forbidden.insert(sub.id.clone());
+        forbidden.extend(
+            sub.nodes
+                .iter()
+                .chain(&sub.hidden_nodes)
+                .map(|n| n.id.clone()),
+        );
+    }
+    for r in &out.routes {
+        forbidden.insert(r.id.clone());
+        for rule in r.policy.iter().flat_map(|p| &p.rules) {
+            if let PolicyRule::Custom { id, .. } = rule {
+                forbidden.insert(id.clone());
+            }
+        }
+    }
+    for g in &out.policy_groups {
+        forbidden.insert(g.id.clone());
+        forbidden.extend(g.members.iter().map(|m| m.id.clone()));
+    }
+    let mut allocated = BTreeSet::new();
+    let mut next_fresh = || -> Result<String, PolicyError> {
+        for _ in 0..16 {
+            let id = alloc_id();
+            if check_backup_id(&id, "id").is_ok()
+                && !forbidden.contains(&id)
+                && allocated.insert(id.clone())
+            {
+                return Ok(id);
+            }
+        }
+        Err(PolicyError::InvalidField("id"))
+    };
+
+    // Pass 1: allocate fresh disjoint IDs.
+    let mut remap = BackupIdRemap::default();
+    for sub in &out.subscriptions {
+        let new_sub = next_fresh()?;
+        remap.subscriptions.insert(sub.id.clone(), new_sub.clone());
+        for n in &sub.nodes {
+            let new_node = next_fresh()?;
+            remap.nodes.insert(n.id.clone(), new_node.clone());
+            remap.server_remaps.push(ServerIdRemap {
+                from: ServerRef {
+                    subscription_id: sub.id.clone(),
+                    node_id: n.id.clone(),
+                },
+                to: ServerRef {
+                    subscription_id: new_sub.clone(),
+                    node_id: new_node,
+                },
+            });
+        }
+        for n in &sub.hidden_nodes {
+            remap.nodes.insert(n.id.clone(), next_fresh()?);
+        }
+    }
+    for r in &out.routes {
+        remap.routes.insert(r.id.clone(), next_fresh()?);
+        let mut rm = BTreeMap::new();
+        for rule in r.policy.iter().flat_map(|p| &p.rules) {
+            if let PolicyRule::Custom { id, .. } = rule {
+                rm.insert(id.clone(), next_fresh()?);
+            }
+        }
+        if !rm.is_empty() {
+            remap.rules.insert(r.id.clone(), rm);
+        }
+    }
+    for g in &out.policy_groups {
+        remap.policy_groups.insert(g.id.clone(), next_fresh()?);
+        let mut mm = BTreeMap::new();
+        for m in &g.members {
+            mm.insert(m.id.clone(), next_fresh()?);
+        }
+        remap.group_members.insert(g.id.clone(), mm);
+    }
+
+    // Pass 2: rewrite all entities and references strictly from Pass-1 maps.
+    let mut repair = BackupRepairSummary::default();
+    out.selected_node_id = out
+        .selected_node_id
+        .as_ref()
+        .map(|id| remap.nodes[id].clone());
+    for sub in &mut out.subscriptions {
+        sub.id = remap.subscriptions[&sub.id].clone();
+        for n in sub.nodes.iter_mut().chain(&mut sub.hidden_nodes) {
+            n.id = remap.nodes[&n.id].clone();
+        }
+    }
+    for g in &mut out.policy_groups {
+        let mm = &remap.group_members[&g.id];
+        g.id = remap.policy_groups[&g.id].clone();
+        g.selected_member_id = g.selected_member_id.as_ref().map(|sel| mm[sel].clone());
+        for m in &mut g.members {
+            m.id = mm[&m.id].clone();
+            m.server.subscription_id = remap.subscriptions[&m.server.subscription_id].clone();
+            m.server.node_id = remap.nodes[&m.server.node_id].clone();
+        }
+        if g.members.is_empty() {
+            repair.empty_groups += 1;
+        }
+        if g.strategy == PolicyGroupStrategy::Select && g.selected_member_id.is_none() {
+            repair.blocked_manual_groups += 1;
+        }
+    }
+    for r in &mut out.routes {
+        let new_id = remap.routes[&r.id].clone();
+        let old_id = std::mem::replace(&mut r.id, new_id);
+        r.provider_subscription_id = r
+            .provider_subscription_id
+            .as_ref()
+            .map(|s| remap.subscriptions[s].clone());
+        for rule in r.policy.iter_mut().flat_map(|p| &mut p.rules) {
+            if let PolicyRule::Custom { id, .. } = rule {
+                *id = remap.rules[&old_id][id].clone();
+            }
+            if let Some(target) = rule.target_mut() {
+                match target {
+                    PolicyTarget::Server { server } => {
+                        server.subscription_id =
+                            remap.subscriptions[&server.subscription_id].clone();
+                        server.node_id = remap.nodes[&server.node_id].clone();
+                    }
+                    PolicyTarget::Group { group_id } => {
+                        *group_id = remap.policy_groups[group_id].clone()
+                    }
+                    PolicyTarget::Unavailable { .. } => repair.unavailable_targets += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    out.assignments = out
+        .assignments
+        .iter()
+        .map(|(s, r)| (remap.subscriptions[s].clone(), remap.routes[r].clone()))
+        .collect();
+    let catalog = validate_backup_catalog_v2(&out, policy_group_import_version)?;
+    Ok(BackupRestoreReply {
+        version: CATALOG_BACKUP_V2_VERSION,
+        catalog,
+        remap,
+        repair,
+    })
+}
+
+/// Convenience wrapper for [`remap_backup_catalog_v2`] allocating random UUID-shaped disjoint IDs.
+pub fn remap_backup_catalog_v2_fresh(
+    input: &BackupCatalogV2,
+    policy_group_import_version: u32,
+) -> Result<BackupRestoreReply, PolicyError> {
+    let mut seq = 0u64;
+    remap_backup_catalog_v2(input, policy_group_import_version, || {
+        seq = seq.wrapping_add(1);
+        let (mut h1, mut h2) = (
+            RandomState::new().build_hasher(),
+            RandomState::new().build_hasher(),
+        );
+        h1.write_u64(seq);
+        h2.write_u64(seq ^ 0x9e37_79b9_7f4a_7c15);
+        let v = (h1.finish() & 0xffff_ffff_ffff_0fff) | 0x0000_0000_0000_4000;
+        let w = (h2.finish() & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            (v >> 32) as u32,
+            ((v >> 16) & 0xffff) as u16,
+            (v & 0xffff) as u16,
+            (w >> 48) as u16,
+            w & 0xffff_ffff_ffff
+        )
+    })
 }

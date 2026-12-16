@@ -1,8 +1,12 @@
 package share
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -179,5 +183,328 @@ func TestCatalogBackupKeepsRenamesFavoritesAndHiddenServers(t *testing.T) {
 		if _, err := ValidateCatalogBackup(invalid); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+type backupV2Fixture struct {
+	ExportInput        json.RawMessage       `json:"exportInput"`
+	ForbiddenSentinels []string              `json:"forbiddenSentinels"`
+	ExpectedExcluded   BackupExclusionCounts `json:"expectedExcluded"`
+	RejectCases        []struct {
+		Name string `json:"name"`
+		JSON string `json:"json"`
+	} `json:"rejectCases"`
+}
+
+func loadBackupV2Fixture(t *testing.T) backupV2Fixture {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "native", "elarni-domain", "tests", "fixtures", "policy_backup.json"))
+	if err != nil {
+		t.Fatalf("read policy_backup.json: %v", err)
+	}
+	var f backupV2Fixture
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatalf("parse policy_backup.json: %v", err)
+	}
+	return f
+}
+
+func TestCatalogBackupV2FixtureSanitizeSealInspectAndRemap(t *testing.T) {
+	const password = "synthetic backup v2 password"
+	f := loadBackupV2Fixture(t)
+
+	sealed, err := ExportCatalogBackupV2(f.ExportInput, password, BackupOptions{})
+	if err != nil {
+		t.Fatalf("ExportCatalogBackupV2 failed: %v", err)
+	}
+	if sealed.Version != 2 || sealed.Excluded == nil || *sealed.Excluded != f.ExpectedExcluded {
+		t.Fatalf("unexpected export summary: ver=%d excluded=%+v want=%+v", sealed.Version, sealed.Excluded, f.ExpectedExcluded)
+	}
+	if strings.Contains(sealed.Text, "eligible.invalid") {
+		t.Fatal("ciphertext leaked eligible URL")
+	}
+
+	// Inspect raw decrypted plaintext bytes directly for zero forbidden sentinels & normalized DTO.
+	ver, plainBytes, err := openAuthenticatedBackupEnvelope(sealed.Text, password, backupVersionV2)
+	if err != nil || ver != 2 {
+		t.Fatalf("openAuthenticatedBackupEnvelope failed: ver=%d err=%v", ver, err)
+	}
+	plainText := string(plainBytes)
+	for _, sentinel := range f.ForbiddenSentinels {
+		if strings.Contains(plainText, sentinel) {
+			t.Fatalf("decrypted backup v2 plaintext leaked forbidden sentinel %q", sentinel)
+		}
+	}
+	if strings.Contains(plainText, "  Manual Blocked  ") || !strings.Contains(plainText, `"Manual Blocked"`) {
+		t.Fatalf("decrypted plaintext did not seal normalized group name: %s", plainText)
+	}
+	if strings.Contains(plainText, "totalExcludedSources") {
+		t.Fatal("exclusion counts must stay outside encrypted payload")
+	}
+
+	// OpenCatalogBackupV2 and OpenCatalogBackupAny both open and validate v2.
+	opened, err := OpenCatalogBackupV2(sealed.Text, password, BackupOptions{})
+	if err != nil {
+		t.Fatalf("OpenCatalogBackupV2 failed: %v", err)
+	}
+	openedAny, err := OpenCatalogBackupAny(sealed.Text, password, BackupOptions{})
+	if err != nil || openedAny.Version != 2 || openedAny.V2 == nil {
+		t.Fatalf("OpenCatalogBackupAny failed: %+v %v", openedAny, err)
+	}
+	if len(opened.Subscriptions) != 2 || len(opened.Routes) != 2 || len(opened.PolicyGroups) != 4 ||
+		len(opened.Assignments) != 2 || opened.SelectedNodeID != "" {
+		t.Fatalf("unexpected sanitized graph shape: subs=%d routes=%d groups=%d assign=%d sel=%q",
+			len(opened.Subscriptions), len(opened.Routes), len(opened.PolicyGroups), len(opened.Assignments), opened.SelectedNodeID)
+	}
+	if len(opened.Subscriptions[0].HiddenNodes) != 1 || opened.Subscriptions[0].HiddenNodes[0].ID != "node-hidden-ok" {
+		t.Fatalf("eligible hidden node lost: %+v", opened.Subscriptions[0].HiddenNodes)
+	}
+	groupByID := map[string]BackupPolicyGroup{}
+	for _, g := range opened.PolicyGroups {
+		groupByID[g.ID] = g
+	}
+	if g := groupByID["grp-manual-blocked"]; g.SelectedMemberID != "" || g.BlockedReason != "excluded" || len(g.Members) != 1 || g.Members[0].ID != "mem-mb-2" {
+		t.Fatalf("manual blocked group failed invariant: %+v", g)
+	}
+	if g := groupByID["grp-manual-ok"]; g.SelectedMemberID != "mem-mk-1" || g.BlockedReason != "" || len(g.Members) != 1 {
+		t.Fatalf("manual kept group failed invariant: %+v", g)
+	}
+	if g := groupByID["grp-auto-partial"]; len(g.Members) != 1 || g.BlockedReason != "" {
+		t.Fatalf("auto partial group failed invariant: %+v", g)
+	}
+	if g := groupByID["grp-auto-empty-ref"]; len(g.Members) != 0 || g.BlockedReason != "excluded" {
+		t.Fatalf("referenced empty group failed repair invariant: %+v", g)
+	}
+
+	// Restore two-pass remapping with fresh disjoint IDs, preserving blocked manual choice and unavailable targets.
+	opened.SelectedNodeID = "node-eu-1"
+	restored, err := RemapCatalogBackupV2(opened, BackupOptions{}, nil)
+	if err != nil {
+		t.Fatalf("RemapCatalogBackupV2 failed: %v", err)
+	}
+	wantRepair := BackupRepairSummary{UnavailableTargets: 2, BlockedManualGroups: 1, EmptyGroups: 1}
+	if restored.Repair != wantRepair {
+		t.Fatalf("repair summary = %+v, want %+v", restored.Repair, wantRepair)
+	}
+	collectIDs := func(c *CatalogBackupV2) map[string]bool {
+		ids := map[string]bool{}
+		for _, s := range c.Subscriptions {
+			ids[s.ID] = true
+			for _, n := range append(append([]BackupNode{}, s.Nodes...), s.HiddenNodes...) {
+				ids[n.ID] = true
+			}
+		}
+		for _, r := range c.Routes {
+			ids[r.ID] = true
+			if r.Policy != nil {
+				for _, rule := range r.Policy.Rules {
+					if rule.Kind == "custom" {
+						ids[rule.ID] = true
+					}
+				}
+			}
+		}
+		for _, g := range c.PolicyGroups {
+			ids[g.ID] = true
+			for _, m := range g.Members {
+				ids[m.ID] = true
+			}
+		}
+		return ids
+	}
+	origIDs, newIDs := collectIDs(opened), collectIDs(restored.Catalog)
+	if len(origIDs) != len(newIDs) {
+		t.Fatalf("ID count mismatch after remap: orig=%d new=%d", len(origIDs), len(newIDs))
+	}
+	for id := range newIDs {
+		if origIDs[id] {
+			t.Fatalf("remapped ID %q collided with original ID", id)
+		}
+	}
+	if restored.Catalog.SelectedNodeID != restored.Remap.Nodes["node-eu-1"] {
+		t.Fatalf("selectedNodeId not remapped: got %q want %q", restored.Catalog.SelectedNodeID, restored.Remap.Nodes["node-eu-1"])
+	}
+	if restored.Catalog.Assignments[restored.Remap.Subscriptions["sub-eligible"]] != restored.Remap.Routes["route-retained"] {
+		t.Fatalf("assignment not rewritten: %+v", restored.Catalog.Assignments)
+	}
+	if restored.Catalog.Routes[0].ProviderSubscriptionID != restored.Remap.Subscriptions["sub-eligible"] {
+		t.Fatalf("providerSubscriptionId not rewritten: %q", restored.Catalog.Routes[0].ProviderSubscriptionID)
+	}
+	// Verify lost manual choice stays blocked and unavailable targets are never recovered by same-name local node "Restricted-Primary".
+	for _, g := range restored.Catalog.PolicyGroups {
+		if g.ID == restored.Remap.PolicyGroups["grp-manual-blocked"] {
+			if g.SelectedMemberID != "" || g.BlockedReason != "excluded" || len(g.Members) != 1 ||
+				g.Members[0].Server.SubscriptionID != restored.Remap.Subscriptions["sub-eligible"] ||
+				g.Members[0].Server.NodeID != restored.Remap.Nodes["node-eu-1"] {
+				t.Fatalf("remapped manual blocked group broken: %+v", g)
+			}
+		}
+		if g.ID == restored.Remap.PolicyGroups["grp-manual-ok"] {
+			wantSel := restored.Remap.GroupMembers["grp-manual-ok"]["mem-mk-1"]
+			if g.SelectedMemberID != wantSel || g.BlockedReason != "" {
+				t.Fatalf("remapped manual selection broken: %+v want %q", g, wantSel)
+			}
+		}
+	}
+	unavailCount := 0
+	for _, rule := range restored.Catalog.Routes[0].Policy.Rules {
+		if rule.Target != nil && rule.Target.Kind == "unavailable" && rule.Target.Reason == "excluded" {
+			unavailCount++
+		}
+		if rule.Kind == "custom" && rule.ID == restored.Remap.Rules["route-retained"]["rule-fixed-ok"] {
+			if rule.Target.Kind != "server" || rule.Target.Server.SubscriptionID != restored.Remap.Subscriptions["sub-eligible"] ||
+				rule.Target.Server.NodeID != restored.Remap.Nodes["node-eu-1"] {
+				t.Fatalf("fixed server target not rewritten: %+v", rule.Target)
+			}
+		}
+	}
+	if unavailCount != 2 {
+		t.Fatalf("unavailable targets recovered or lost: count=%d want 2", unavailCount)
+	}
+
+	// Reject every malformed/closed-schema case in the golden fixture.
+	for _, tc := range f.RejectCases {
+		t.Run("reject/"+tc.Name, func(t *testing.T) {
+			if _, err := ValidateCatalogBackupV2(json.RawMessage(tc.JSON), BackupOptions{}); err == nil {
+				t.Fatalf("ValidateCatalogBackupV2 accepted %s", tc.Name)
+			}
+			if _, err := SealCatalogBackupV2(json.RawMessage(tc.JSON), password, BackupOptions{}); err == nil {
+				t.Fatalf("SealCatalogBackupV2 accepted %s", tc.Name)
+			}
+		})
+	}
+}
+
+func TestCatalogBackupV2CryptoAuthenticationAndVersionMismatch(t *testing.T) {
+	const password = "synthetic backup v2 password"
+	const v1Catalog = `{"version":1,"subscriptions":[{"id":"s1","name":"V1","nodes":[]}],"routes":[],"assignments":{}}`
+	const v2Catalog = `{"version":2,"subscriptions":[{"id":"s1","name":"V2","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}`
+
+	sealedV1, err := SealCatalogBackup(json.RawMessage(v1Catalog), password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealedV2, err := SealCatalogBackupV2(json.RawMessage(v2Catalog), password, BackupOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wrong password.
+	if _, err := OpenCatalogBackupV2(sealedV2, "wrong backup v2 password", BackupOptions{}); err == nil {
+		t.Fatal("wrong password accepted for v2")
+	}
+	// Cross-version API isolation (v1 API refuses v2, v2 API refuses v1, Any accepts both).
+	if _, err := OpenCatalogBackup(sealedV2, password); err == nil {
+		t.Fatal("v1 OpenCatalogBackup accepted v2 ciphertext")
+	}
+	if _, err := OpenCatalogBackupV2(sealedV1, password, BackupOptions{}); err == nil {
+		t.Fatal("v2 OpenCatalogBackupV2 accepted v1 ciphertext")
+	}
+	if opened, err := OpenCatalogBackupAny(sealedV1, password, BackupOptions{}); err != nil || opened.Version != 1 {
+		t.Fatalf("OpenCatalogBackupAny v1 failed: %+v %v", opened, err)
+	}
+	// Tampered ciphertext, nonce, salt, and swapped envelope version (AAD mismatch BEFORE plaintext decode).
+	var env backupEnvelope
+	if err := json.Unmarshal([]byte(sealedV2), &env); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*backupEnvelope){
+		"altered ciphertext": func(e *backupEnvelope) { e.Data[0] ^= 0xff },
+		"altered nonce":      func(e *backupEnvelope) { e.Nonce[0] ^= 0xff },
+		"altered salt":       func(e *backupEnvelope) { e.Salt[0] ^= 0xff },
+		"swapped version":    func(e *backupEnvelope) { e.Version = 1 },
+		"unknown version":    func(e *backupEnvelope) { e.Version = 3 },
+		"wrong format":       func(e *backupEnvelope) { e.Format = "other" },
+	} {
+		copyEnv := backupEnvelope{
+			Format: env.Format, Version: env.Version,
+			Salt: append([]byte(nil), env.Salt...), Nonce: append([]byte(nil), env.Nonce...), Data: append([]byte(nil), env.Data...),
+		}
+		mutate(&copyEnv)
+		raw, _ := json.Marshal(copyEnv)
+		if _, err := OpenCatalogBackupAny(string(raw), password, BackupOptions{}); err == nil {
+			t.Fatalf("%s unexpectedly accepted", name)
+		}
+	}
+	// Altered AAD: encrypt v2 plaintext under v1 AAD inside a version-2 envelope -> must fail auth!
+	aead, err := backupCipher(password, env.Salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongAADEnv := env
+	wrongAADEnv.Data = aead.Seal(nil, env.Nonce, []byte(v2Catalog), []byte(backupAAD))
+	wrongAADBytes, _ := json.Marshal(wrongAADEnv)
+	if _, err := OpenCatalogBackupV2(string(wrongAADBytes), password, BackupOptions{}); err == nil {
+		t.Fatal("v2 envelope sealed with v1 AAD unexpectedly accepted")
+	}
+	// Envelope duplicate/extra keys rejected.
+	if _, err := OpenCatalogBackupV2(strings.Replace(sealedV2, `"version":2`, `"version":2,"Version":2`, 1), password, BackupOptions{}); err == nil {
+		t.Fatal("duplicate case-folded envelope key accepted")
+	}
+	if _, err := OpenCatalogBackupV2(strings.Replace(sealedV2, `"version":2`, `"version":2,"extra":1`, 1), password, BackupOptions{}); err == nil {
+		t.Fatal("unknown envelope key accepted")
+	}
+	// Inner payload version mismatch (v2 envelope sealing v1 payload) rejected.
+	mismatchText, err := sealBackupBytes([]byte(v1Catalog), password, backupVersionV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenCatalogBackupV2(mismatchText, password, BackupOptions{}); err == nil {
+		t.Fatal("v2 envelope with inner version 1 accepted")
+	}
+	// Oversized (>8 MiB) input rejected.
+	huge := append([]byte(`{"version":2,"subscriptions":[{"id":"s1","name":"`), bytes.Repeat([]byte("a"), maxBackupBytes+1)...)
+	huge = append(huge, []byte(`","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}`)...)
+	if _, err := ValidateCatalogBackupV2(huge, BackupOptions{}); err == nil {
+		t.Fatal("oversized >8 MiB v2 backup accepted")
+	}
+	if _, err := SanitizeCatalogBackupV2(huge, BackupOptions{}); err == nil {
+		t.Fatal("oversized >8 MiB export v2 backup accepted")
+	}
+}
+
+func TestCatalogBackupV2CapabilityGatingF7(t *testing.T) {
+	socks := `{"tag":"one","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}}`
+	autoCfg := `{"outbounds":[` + socks + `,{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["one"],"intervalSeconds":300,"toleranceMs":50}]}`
+	selectCfg := `{"outbounds":[` + socks + `,{"tag":"PROXY","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"PROXY","type":"select","options":["one"],"selected":"one"}]}`
+	forgedCfg := `{"policyGroupImportVersion":1,"outbounds":[` + socks + `,{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["one"],"intervalSeconds":300,"toleranceMs":50}]}`
+
+	wrapVisible := func(cfg string) json.RawMessage {
+		return json.RawMessage(`{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[{"id":"n1","name":"N","format":"xrayProfile","config":` + cfg + `}]}],"routes":[],"assignments":{},"policyGroups":[]}`)
+	}
+	wrapHidden := func(cfg string) json.RawMessage {
+		return json.RawMessage(`{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[],"hiddenNodes":[{"id":"nh1","name":"H","format":"xrayProfile","config":` + cfg + `}]}],"routes":[],"assignments":{},"policyGroups":[]}`)
+	}
+	// Default capability 0 rejects automatic groups in visible AND hidden nodes, allows select-only.
+	if _, err := ValidateCatalogBackupV2(wrapVisible(autoCfg), BackupOptions{}); !errors.Is(err, ErrInvalidElarniGroups) {
+		t.Fatalf("visible auto elarniGroups v=0: got %v, want ErrInvalidElarniGroups", err)
+	}
+	if _, err := ValidateCatalogBackupV2(wrapHidden(autoCfg), BackupOptions{}); !errors.Is(err, ErrInvalidElarniGroups) {
+		t.Fatalf("hidden auto elarniGroups v=0: got %v, want ErrInvalidElarniGroups", err)
+	}
+	if _, err := ValidateCatalogBackupV2(wrapVisible(selectCfg), BackupOptions{}); err != nil {
+		t.Fatalf("select-only elarniGroups v=0 rejected: %v", err)
+	}
+	// Explicit trusted capability 1 accepts valid automatic DTOs; forged capability inside config still rejected.
+	if _, err := ValidateCatalogBackupV2(wrapVisible(autoCfg), BackupOptions{PolicyGroupImportVersion: 1}); err != nil {
+		t.Fatalf("visible auto elarniGroups v=1 failed: %v", err)
+	}
+	if _, err := ValidateCatalogBackupV2(wrapHidden(autoCfg), BackupOptions{PolicyGroupImportVersion: 1}); err != nil {
+		t.Fatalf("hidden auto elarniGroups v=1 failed: %v", err)
+	}
+	for _, capVer := range []int{0, 1} {
+		if _, err := ValidateCatalogBackupV2(wrapVisible(forgedCfg), BackupOptions{PolicyGroupImportVersion: capVer}); err == nil {
+			t.Fatalf("forged policyGroupImportVersion inside node config accepted at v=%d", capVer)
+		}
+	}
+	// Out-of-range capability versions fail closed with ErrUnsupportedPolicyGroupImport.
+	for _, badCap := range []int{-1, 2} {
+		if _, err := ValidateCatalogBackupV2(wrapVisible(selectCfg), BackupOptions{PolicyGroupImportVersion: badCap}); !errors.Is(err, ErrUnsupportedPolicyGroupImport) {
+			t.Fatalf("bad capability %d: got %v, want ErrUnsupportedPolicyGroupImport", badCap, err)
+		}
+	}
+	// Unknown derivedFromSubscriptionIds rejected during sanitization.
+	badDeriv := json.RawMessage(`{"version":2,"subscriptions":[],"routes":[{"id":"r1","profile":{},"enabled":true,"edited":false,"derivedFromSubscriptionIds":["missing-sub"]}],"assignments":{},"policyGroups":[]}`)
+	if _, err := SanitizeCatalogBackupV2(badDeriv, BackupOptions{}); err == nil {
+		t.Fatal("unknown derivedFromSubscriptionIds accepted")
 	}
 }

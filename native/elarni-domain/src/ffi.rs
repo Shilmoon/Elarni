@@ -837,10 +837,105 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
                 Err(error) => policy_error_response(error),
             }
         }
+        "sanitizeCatalogBackupV2" | "validateCatalogBackupV2" => {
+            handle_backup_v2_operation(request, &envelope.operation)
+        }
         _ => (
             ELARNI_STATUS_INVALID_ARGUMENT,
             json!({"error": "unknown operation"}),
         ),
+    }
+}
+
+fn handle_backup_v2_operation(raw_request: &[u8], operation: &str) -> (ElarniStatus, Value) {
+    let max_bytes = crate::policy_references::MAX_BACKUP_BYTES;
+    if raw_request.len() > max_bytes.saturating_add(4096) {
+        return policy_error_response(crate::policy::PolicyError::LimitExceeded {
+            field: "backupBytes",
+            actual: raw_request.len(),
+            max: max_bytes,
+        });
+    }
+    let Ok(raw_unique) = serde_json::from_slice::<crate::policy::UniqueJsonValue>(raw_request)
+    else {
+        return policy_invalid_response("invalid backup v2 payload");
+    };
+    if crate::policy_manifest::has_duplicate_folded_keys(&raw_unique.0) {
+        return policy_invalid_response("invalid backup v2 payload");
+    }
+    if let Some(cat) = raw_unique.0.get("payload").and_then(|p| p.get("catalog"))
+        && serde_json::to_vec(cat).is_ok_and(|b| b.len() > max_bytes)
+    {
+        return policy_error_response(crate::policy::PolicyError::LimitExceeded {
+            field: "backupBytes",
+            actual: max_bytes + 1,
+            max: max_bytes,
+        });
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct RawPayload<C> {
+        catalog: C,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        policy_group_import_version: Option<u32>,
+    }
+    struct Payload<C>(RawPayload<C>);
+    impl<'de, C: Deserialize<'de>> Deserialize<'de> for Payload<C> {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::policy::deserialize_object(d).map(Self)
+        }
+    }
+    if operation == "sanitizeCatalogBackupV2" {
+        let Ok(typed) = serde_json::from_slice::<
+            TypedRequestEnvelope<Payload<crate::policy_references::BackupExportCatalogV2>>,
+        >(raw_request) else {
+            return policy_invalid_response("invalid backup v2 payload");
+        };
+        return match crate::policy_references::sanitize_backup_catalog_v2(
+            &typed.payload.0.catalog,
+            typed.payload.0.policy_group_import_version.unwrap_or(0),
+        ) {
+            Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+            Err(error) => policy_error_response(error),
+        };
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct RawValidatePayload {
+        catalog: crate::policy_references::BackupCatalogV2,
+        #[serde(default, deserialize_with = "crate::policy::some_non_null")]
+        policy_group_import_version: Option<u32>,
+        #[serde(default)]
+        remap_ids: bool,
+    }
+    struct ValidatePayload(RawValidatePayload);
+    impl<'de> Deserialize<'de> for ValidatePayload {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            crate::policy::deserialize_object(d).map(Self)
+        }
+    }
+    let Ok(typed) = serde_json::from_slice::<TypedRequestEnvelope<ValidatePayload>>(raw_request)
+    else {
+        return policy_invalid_response("invalid backup v2 payload");
+    };
+    let cap = typed.payload.0.policy_group_import_version.unwrap_or(0);
+    if typed.payload.0.remap_ids {
+        match crate::policy_references::remap_backup_catalog_v2_fresh(&typed.payload.0.catalog, cap)
+        {
+            Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
+            Err(error) => policy_error_response(error),
+        }
+    } else {
+        match crate::policy_references::validate_backup_catalog_v2(&typed.payload.0.catalog, cap) {
+            Ok(catalog) => (
+                ELARNI_STATUS_OK,
+                json!({
+                    "version": crate::policy_references::CATALOG_BACKUP_V2_VERSION,
+                    "catalog": catalog,
+                }),
+            ),
+            Err(error) => policy_error_response(error),
+        }
     }
 }
 

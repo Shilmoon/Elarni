@@ -1699,3 +1699,130 @@ func TestInvokeImportClientProfilesRejectsDuplicateAndAmbiguousOuterEnvelope(t *
 		t.Fatalf("importClientProfiles with apiVersion=2 = %+v, want unsupported apiVersion", resp)
 	}
 }
+
+func TestInvokeCatalogBackupV2ContractAndHardening(t *testing.T) {
+	// Hard invariant: ClashGroupImport stays 0.
+	if caps := xray.CurrentPolicyCapabilities(); caps.ClashGroupImport != 0 {
+		t.Fatalf("ClashGroupImport = %d, want 0", caps.ClashGroupImport)
+	}
+	fixtureBytes, err := os.ReadFile(filepath.Join("..", "..", "native", "elarni-domain", "tests", "fixtures", "policy_backup.json"))
+	if err != nil {
+		t.Fatalf("read policy_backup.json: %v", err)
+	}
+	var fixture struct {
+		ExportInput        json.RawMessage             `json:"exportInput"`
+		ForbiddenSentinels []string                    `json:"forbiddenSentinels"`
+		ExpectedExcluded   share.BackupExclusionCounts `json:"expectedExcluded"`
+	}
+	if err := json.Unmarshal(fixtureBytes, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	const password = "invoke-secret-backup-pass-123"
+	callBackup := func(method LibXrayMethod, payload map[string]any) (invokeResponse, json.RawMessage) {
+		raw, _ := json.Marshal(map[string]any{"apiVersion": 1, "method": method, "payload": payload})
+		return invokePolicyCallRaw(t, string(raw))
+	}
+
+	// 1. sanitizeCatalogBackupV2 returns normalized catalog + local exclusion counts.
+	resp, data := callBackup(LibXrayMethodSanitizeCatalogBackupV2, map[string]any{"catalog": fixture.ExportInput})
+	if !resp.Success {
+		t.Fatalf("sanitizeCatalogBackupV2 failed: %+v", resp)
+	}
+	var sanReply struct {
+		Version  int                         `json:"version"`
+		Catalog  json.RawMessage             `json:"catalog"`
+		Excluded share.BackupExclusionCounts `json:"excluded"`
+	}
+	if err := json.Unmarshal(data, &sanReply); err != nil || sanReply.Version != 2 || sanReply.Excluded != fixture.ExpectedExcluded {
+		t.Fatalf("sanitizeCatalogBackupV2 unexpected reply: %s (%v)", data, err)
+	}
+	for _, s := range fixture.ForbiddenSentinels {
+		if strings.Contains(string(sanReply.Catalog), s) {
+			t.Fatalf("sanitizeCatalogBackupV2 catalog leaked %q", s)
+		}
+	}
+
+	// 2. sealCatalogBackupV2 (sanitize: true) -> openCatalogBackupV2 (remapIds: true) + validateCatalogBackupV2.
+	resp, data = callBackup(LibXrayMethodSealCatalogBackupV2, map[string]any{"catalog": fixture.ExportInput, "password": password, "sanitize": true})
+	if !resp.Success {
+		t.Fatalf("sealCatalogBackupV2(sanitize=true) failed: %+v", resp)
+	}
+	var sealed share.SealedCatalogBackupV2
+	if err := json.Unmarshal(data, &sealed); err != nil || sealed.Version != 2 || sealed.Excluded == nil || *sealed.Excluded != fixture.ExpectedExcluded {
+		t.Fatalf("sealCatalogBackupV2 unexpected reply: %s (%v)", data, err)
+	}
+	// Legacy v1 openCatalogBackup rejects v2 ciphertext without leaking secrets.
+	if v1Resp, _ := callBackup("openCatalogBackup", map[string]any{"text": sealed.Text, "password": password}); v1Resp.Success || strings.Contains(v1Resp.Err, password) {
+		t.Fatalf("v1 openCatalogBackup unexpectedly accepted v2 or leaked password: %+v", v1Resp)
+	}
+	// v2 openCatalogBackupV2 with remapIds=true allocates fresh IDs and reports repair summary.
+	resp, data = callBackup(LibXrayMethodOpenCatalogBackupV2, map[string]any{"text": sealed.Text, "password": password, "remapIds": true})
+	if !resp.Success {
+		t.Fatalf("openCatalogBackupV2(remapIds=true) failed: %+v", resp)
+	}
+	var restored struct {
+		Version int                       `json:"version"`
+		Catalog share.CatalogBackupV2     `json:"catalog"`
+		Remap   share.BackupIDRemap       `json:"remap"`
+		Repair  share.BackupRepairSummary `json:"repair"`
+	}
+	if err := json.Unmarshal(data, &restored); err != nil || restored.Version != 2 ||
+		restored.Repair != (share.BackupRepairSummary{UnavailableTargets: 2, BlockedManualGroups: 1, EmptyGroups: 1}) ||
+		restored.Remap.Subscriptions["sub-eligible"] == "sub-eligible" || restored.Remap.Subscriptions["sub-eligible"] == "" {
+		t.Fatalf("openCatalogBackupV2 remap unexpected: %s (%v)", data, err)
+	}
+	// validateCatalogBackupV2 with already-normalized catalog succeeds with & without remapIds.
+	if resp, _ := callBackup(LibXrayMethodValidateCatalogBackupV2, map[string]any{"catalog": sanReply.Catalog, "remapIds": true}); !resp.Success {
+		t.Fatalf("validateCatalogBackupV2(remapIds=true) failed: %+v", resp)
+	}
+
+	// 3. v1 backward compatibility: sealCatalogBackup -> openCatalogBackupV2 opens v1, rejects remapIds on v1.
+	const v1Raw = `{"version":1,"subscriptions":[{"id":"s1","name":"V1","nodes":[]}],"routes":[],"assignments":{}}`
+	v1SealResp, v1SealData := callBackup("sealCatalogBackup", map[string]any{"catalog": json.RawMessage(v1Raw), "password": password})
+	if !v1SealResp.Success {
+		t.Fatalf("v1 sealCatalogBackup failed: %+v", v1SealResp)
+	}
+	var v1Sealed struct{ Text string }
+	_ = json.Unmarshal(v1SealData, &v1Sealed)
+	if resp, data := callBackup(LibXrayMethodOpenCatalogBackupV2, map[string]any{"text": v1Sealed.Text, "password": password}); !resp.Success || !strings.Contains(string(data), `"version":1`) {
+		t.Fatalf("openCatalogBackupV2 failed on v1: %+v %s", resp, data)
+	}
+	if resp, _ := callBackup(LibXrayMethodOpenCatalogBackupV2, map[string]any{"text": v1Sealed.Text, "password": password, "remapIds": true}); resp.Success {
+		t.Fatalf("openCatalogBackupV2 accepted remapIds on v1: %+v", resp)
+	}
+
+	// 4. F7 capability gating & error redaction (never leak password/secret URL in errors).
+	autoCat := json.RawMessage(`{"version":2,"subscriptions":[{"id":"s1","name":"S","nodes":[{"id":"n1","name":"N","format":"xrayProfile","config":{"outbounds":[{"tag":"one","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":1080}]}},{"tag":"AUTO","protocol":"blackhole","settings":{}}],"elarniGroups":[{"name":"AUTO","type":"url-test","options":["one"],"intervalSeconds":300,"toleranceMs":50}]}}]}],"routes":[],"assignments":{},"policyGroups":[]}`)
+	if resp, _ := callBackup(LibXrayMethodValidateCatalogBackupV2, map[string]any{"catalog": autoCat}); resp.Success || !strings.Contains(resp.Err, "elarniGroups") {
+		t.Fatalf("auto elarniGroups v=0 via Invoke: %+v", resp)
+	}
+	if resp, _ := callBackup(LibXrayMethodValidateCatalogBackupV2, map[string]any{"catalog": autoCat, "policyGroupImportVersion": 1}); !resp.Success {
+		t.Fatalf("auto elarniGroups v=1 via Invoke failed: %+v", resp)
+	}
+	if resp, _ := callBackup(LibXrayMethodValidateCatalogBackupV2, map[string]any{"catalog": autoCat, "policyGroupImportVersion": 2}); resp.Success || !strings.Contains(resp.Err, "unsupported policyGroupImportVersion") {
+		t.Fatalf("bad policyGroupImportVersion=2 via Invoke: %+v", resp)
+	}
+	if resp, _ := callBackup(LibXrayMethodOpenCatalogBackupV2, map[string]any{"text": sealed.Text, "password": "wrong-super-secret-pass"}); resp.Success || strings.Contains(resp.Err, "wrong-super-secret-pass") {
+		t.Fatalf("wrong password accepted or leaked: %+v", resp)
+	}
+
+	// 5. Strict outer & inner duplicate/case-folded/Unicode-folded keys and unsupported apiVersion rejected.
+	minimalV2 := `{"version":2,"subscriptions":[],"routes":[],"assignments":{},"policyGroups":[]}`
+	for name, raw := range map[string]string{
+		"outer dup payload":  `{"apiVersion":1,"method":"validateCatalogBackupV2","payload":{"catalog":` + minimalV2 + `},"Payload":{"catalog":` + minimalV2 + `}}`,
+		"inner dup catalog":  `{"apiVersion":1,"method":"validateCatalogBackupV2","payload":{"catalog":` + minimalV2 + `,"Catalog":` + minimalV2 + `}}`,
+		"inner unicode fold": `{"apiVersion":1,"method":"validateCatalogBackupV2","payload":{"catalog":` + minimalV2 + `,"remapId\u017f":true}}`,
+		"unknown field":      `{"apiVersion":1,"method":"validateCatalogBackupV2","payload":{"catalog":` + minimalV2 + `,"extra":1}}`,
+		"apiVersion 2":       `{"apiVersion":2,"method":"validateCatalogBackupV2","payload":{"catalog":` + minimalV2 + `}}`,
+	} {
+		if resp, _ := invokePolicyCallRaw(t, raw); resp.Success {
+			t.Fatalf("strict envelope case %q unexpectedly succeeded: %+v", name, resp)
+		}
+	}
+
+	// 6. Oversized >8 MiB catalog rejected cleanly via zero-copy scanner.
+	hugeReq := `{"apiVersion":1,"method":"validateCatalogBackupV2","payload":{"catalog":{"version":2,"subscriptions":[{"id":"s1","name":"` + strings.Repeat("a", 8*1024*1024+16) + `","nodes":[]}],"routes":[],"assignments":{},"policyGroups":[]}}}`
+	if resp, _ := invokePolicyCallRaw(t, hugeReq); resp.Success {
+		t.Fatalf("oversized >8 MiB catalog accepted: %+v", resp)
+	}
+}
