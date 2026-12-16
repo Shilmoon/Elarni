@@ -61,15 +61,20 @@ func DialKCP(ctx context.Context, dest net.Destination, streamSettings *internet
 	}
 
 	kcpSettings := streamSettings.ProtocolSettings.(*Config)
+	mtu, err := kcpSettings.dialMTU(conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 
 	reader := &KCPPacketReader{}
 
 	conv := uint16(atomic.AddUint32(&globalConv, 1))
-	session := NewConnection(ConnMetadata{
+	session := newConnection(ConnMetadata{
 		LocalAddr:    conn.LocalAddr(),
 		RemoteAddr:   conn.RemoteAddr(),
 		Conversation: conv,
-	}, conn, conn, kcpSettings)
+	}, conn, conn, kcpSettings, mtu)
 
 	go fetchInput(ctx, conn, reader, session)
 

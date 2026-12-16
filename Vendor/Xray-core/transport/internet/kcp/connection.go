@@ -204,20 +204,29 @@ type Connection struct {
 	pingUpdater *Updater
 }
 
-// NewConnection create a new KCP connection between local and remote.
-func NewConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config *Config) *Connection {
-	errors.LogInfo(context.Background(), "#", meta.Conversation, " creating connection to ", meta.RemoteAddr)
-
+func (config *Config) dialMTU(writer io.Writer) (uint32, error) {
 	// A refused segment is retried at its original size. Limit outbound
 	// data and ACKs before splitting, keeping the configured windows (Elarni).
 	mtu := config.Mtu
 	if udp, ok := writer.(*xnet.PacketConnWrapper); ok {
 		if path, ok := udp.PacketConn.(interface{ MaxKCPPacketSize() int }); ok {
-			if size := path.MaxKCPPacketSize(); size > DataSegmentOverhead {
-				mtu = min(mtu, uint32(size))
+			size := path.MaxKCPPacketSize()
+			if size <= DataSegmentOverhead {
+				return 0, errors.New("query budget leaves no room for mKCP payload")
 			}
+			mtu = min(mtu, uint32(size))
 		}
 	}
+	return mtu, nil
+}
+
+// NewConnection create a new KCP connection between local and remote.
+func NewConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config *Config) *Connection {
+	return newConnection(meta, writer, closer, config, config.Mtu)
+}
+
+func newConnection(meta ConnMetadata, writer io.Writer, closer io.Closer, config *Config, mtu uint32) *Connection {
+	errors.LogInfo(context.Background(), "#", meta.Conversation, " creating connection to ", meta.RemoteAddr)
 
 	conn := &Connection{
 		meta:       meta,

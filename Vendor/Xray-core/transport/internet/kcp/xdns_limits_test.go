@@ -7,6 +7,7 @@ import (
 	"io"
 	gonet "net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -207,6 +208,22 @@ func TestXDNSLowRateAdmitsFullKCPSegment(t *testing.T) {
 	}
 	var packet [512]byte
 	if _, _, err := resolver.ReadFrom(packet[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	// A raw Xray configuration can leave room only for the mKCP header.
+	tiny := &xdns.Config{QueriesPerSecond: 1,
+		Domains:   []*xdns.DomainProto{{Name: "t.example.com", LenLimit: 64, LabelLimit: 63}},
+		Resolvers: []*xdns.ResolverProto{{Type: "udp", Addr: resolver.LocalAddr().String()}},
+	}
+	settings, err = internet.ToMemoryStreamConfig(&internet.StreamConfig{ProtocolName: ProtocolName, Udpmasks: []*serial.TypedMessage{serial.ToTypedMessage(tiny)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := DialKCP(context.Background(), net.TCPDestination(net.DomainAddress("vpn.invalid"), 443), settings); err == nil {
+		c.(*Connection).SetState(StateTerminated)
+		t.Fatal("accepted a path that cannot carry one mKCP data byte")
+	} else if !strings.Contains(err.Error(), "no room for mKCP payload") {
 		t.Fatal(err)
 	}
 }
