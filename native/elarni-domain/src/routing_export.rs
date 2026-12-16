@@ -1371,9 +1371,80 @@ fn check_single_url_candidate(
     false
 }
 
-/// Evaluates `candidate` (with `"://"` starting at `scheme_end`), preserving full RFC 3986 syntax
-/// such as `[ipv6]` brackets and apostrophes before iteratively peeling trailing enclosing
-/// punctuation (`'`, `)`, `]`, `,`, `;`, `.`).
+/// Finds bounded enclosing punctuation cut points (unmatched `)` / `]` after authority/IPv6,
+/// closing `'`, `,`, `;`) so URLs embedded like `EU(https://...)-backup` or
+/// `EU[https://[::1]/...]-backup` are still detected without truncating IPv6 brackets or
+/// apostrophes in userinfo, in a single linear pass.
+fn enclosed_url_cut_points(current: &str, after_sep: usize) -> [Option<usize>; 7] {
+    let authority_end = current[after_sep..]
+        .find(['/', '?', '#'])
+        .map_or(current.len(), |off| after_sep + off);
+    let host_start = current[after_sep..authority_end]
+        .rfind('@')
+        .map_or(after_sep, |off| after_sep + off + 1);
+    let ipv6_end = if current[host_start..].starts_with('[') {
+        current[host_start..authority_end]
+            .find(']')
+            .map_or(host_start, |off| host_start + off + 1)
+    } else {
+        host_start
+    };
+
+    let first_paren = current[after_sep..].find(')').map(|off| after_sep + off);
+    let mut unmatched_paren = None;
+    let mut paren_depth = 0usize;
+    let mut unmatched_bracket = None;
+    let mut bracket_depth = 0usize;
+    let mut first_quote = None;
+    let mut last_quote = None;
+    let mut first_comma = None;
+    let mut first_semicolon = None;
+
+    for (rel, b) in current[host_start..].bytes().enumerate() {
+        let idx = host_start + rel;
+        match b {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else if unmatched_paren.is_none() {
+                    unmatched_paren = Some(idx);
+                }
+            }
+            b'[' if idx >= ipv6_end => bracket_depth = bracket_depth.saturating_add(1),
+            b']' if idx >= ipv6_end => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else if unmatched_bracket.is_none() {
+                    unmatched_bracket = Some(idx);
+                }
+            }
+            b'\'' => {
+                if first_quote.is_none() {
+                    first_quote = Some(idx);
+                }
+                last_quote = Some(idx);
+            }
+            b',' if first_comma.is_none() => first_comma = Some(idx),
+            b';' if first_semicolon.is_none() => first_semicolon = Some(idx),
+            _ => {}
+        }
+    }
+
+    [
+        unmatched_paren,
+        first_paren.filter(|&p| Some(p) != unmatched_paren),
+        unmatched_bracket,
+        first_quote,
+        last_quote.filter(|&q| Some(q) != first_quote),
+        first_comma,
+        first_semicolon,
+    ]
+}
+
+/// Evaluates a candidate URL slice (with its full scheme and trimmed scheme prefix), preserving
+/// RFC 3986 characters such as `[ipv6]` brackets and apostrophes before iteratively peeling
+/// trailing enclosing punctuation (`'`, `)`, `]`, `,`, `;`, `.`) and checking enclosed boundaries.
 fn check_url_candidate_variants(
     candidate: &str,
     scheme_end: usize,
@@ -1387,7 +1458,9 @@ fn check_url_candidate_variants(
         .filter(|&pos| pos + 1 < scheme_part.len())
         .map(|pos| pos + 1);
     for rel_start in [Some(0usize), alt_start].into_iter().flatten() {
-        let mut current = &candidate[rel_start..];
+        let after_sep = scheme_end.saturating_sub(rel_start) + 3;
+        let full = &candidate[rel_start..];
+        let mut current = full;
         if check_single_url_candidate(current, restricted, check_nested) {
             return true;
         }
@@ -1395,7 +1468,7 @@ fn check_url_candidate_variants(
             let Some(trimmed) = current.strip_suffix(TRAILING_WRAPPERS) else {
                 break;
             };
-            if trimmed.len() <= scheme_end.saturating_sub(rel_start) + 3 {
+            if trimmed.len() <= after_sep {
                 break;
             }
             current = trimmed;
@@ -1405,10 +1478,31 @@ fn check_url_candidate_variants(
         }
         let fully_trimmed = current.trim_end_matches(TRAILING_WRAPPERS);
         if fully_trimmed.len() < current.len()
-            && fully_trimmed.len() > scheme_end.saturating_sub(rel_start) + 3
+            && fully_trimmed.len() > after_sep
             && check_single_url_candidate(fully_trimmed, restricted, check_nested)
         {
             return true;
+        }
+        if full.len() > after_sep {
+            for cut in enclosed_url_cut_points(full, after_sep)
+                .into_iter()
+                .flatten()
+            {
+                if cut <= after_sep || cut >= full.len() {
+                    continue;
+                }
+                let sliced = &full[..cut];
+                if check_single_url_candidate(sliced, restricted, check_nested) {
+                    return true;
+                }
+                let trimmed = sliced.trim_end_matches(TRAILING_WRAPPERS);
+                if trimmed.len() < sliced.len()
+                    && trimmed.len() > after_sep
+                    && check_single_url_candidate(trimmed, restricted, check_nested)
+                {
+                    return true;
+                }
+            }
         }
     }
     false

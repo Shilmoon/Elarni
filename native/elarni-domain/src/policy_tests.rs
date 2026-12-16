@@ -6765,14 +6765,21 @@ mod portable_export_tests {
 
     #[test]
     fn ipv6_and_apostrophe_embedded_urls_refused_across_fields() {
+        const RESTRICTED_HOST: &str = "https://private.invalid/sub/SECRET";
         const RESTRICTED_IPV6: &str = "https://[::1]/sub/SECRET";
-        const CASES: [&str; 6] = [
+        const CASES: [&str; 12] = [
             "https://[::1]/list?access_token=SENTINEL",
             "https://user:pa'ss@private.invalid/SECRET",
             "https://[::1]:443/%73ub/SECRET",
             "Mirror 'https://[::1]/list?access_token=SENTINEL'",
             "Copy [https://[::1]:443/%73ub/SECRET]",
             "Copy (https://user:pa'ss@private.invalid/SECRET).",
+            "EU(https://private.invalid:443/%73ub/SECRET)-backup",
+            "EU(https://private.invalid:443/%73ub/SECRET)-backup(v2)",
+            "EU[https://[::1]:443/%73ub/SECRET]-backup",
+            "EU'https://user:pa'ss@private.invalid/SECRET'-backup",
+            "EU(https://[::1]/list?access_token=SENTINEL)-backup",
+            "tag,https://private.invalid:443/%73ub/SECRET,backup",
         ];
 
         for sample in CASES {
@@ -6780,21 +6787,21 @@ mod portable_export_tests {
             let mut p_name = base_profile();
             p_name.name = Some(sample.into());
             let mut r_name = req(p_name, None, ExportMode::Export);
-            r_name.restricted_urls = vec![RESTRICTED_IPV6.into()];
+            r_name.restricted_urls = vec![RESTRICTED_HOST.into(), RESTRICTED_IPV6.into()];
             assert_refused(&r_name, ExportRefusalReason::UnsafeProfileName);
 
             // 2. BlockSites -> SensitiveUrl (Preview and Export).
             let mut p_site = base_profile();
             p_site.block_sites.push(sample.into());
             let mut r_site = req(p_site, None, ExportMode::Export);
-            r_site.restricted_urls = vec![RESTRICTED_IPV6.into()];
+            r_site.restricted_urls = vec![RESTRICTED_HOST.into(), RESTRICTED_IPV6.into()];
             assert_refused(&r_site, ExportRefusalReason::SensitiveUrl);
 
             // 3. DnsHosts key -> SensitiveUrl (Preview and Export).
             let mut p_host = base_profile();
             p_host.dns_hosts.insert(sample.into(), "192.0.2.1".into());
             let mut r_host = req(p_host, None, ExportMode::Export);
-            r_host.restricted_urls = vec![RESTRICTED_IPV6.into()];
+            r_host.restricted_urls = vec![RESTRICTED_HOST.into(), RESTRICTED_IPV6.into()];
             assert_refused(&r_host, ExportRefusalReason::SensitiveUrl);
         }
     }
