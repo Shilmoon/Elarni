@@ -50,6 +50,7 @@ struct SubscriptionChecks {
     passed += try await externalGeodataChecks(directory: directory.appendingPathComponent("routing-external-geodata"))
     passed += try await largeGeofileChecks(directory: directory.appendingPathComponent("routing-large-geodata"))
     passed += try await routingMigrationChecks(directory: directory.appendingPathComponent("routing-migration"))
+    passed += try desktopSnapshotContractChecks(directory: directory.appendingPathComponent("desktop-snapshot-contract"))
     func check(_ name: String, _ body: () throws -> Void) throws {
       currentCheck = name
       try body()
@@ -1280,6 +1281,119 @@ struct SubscriptionChecks {
       }
     }
     print("\(passed) subscription checks passed")
+  }
+
+  static func desktopSnapshotContractChecks(directory: URL) throws -> Int {
+    currentCheck = "desktop snapshot contract fixture matches SubscriptionStore and RoutingStore"
+    let fixtureURL = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+      .appendingPathComponent("test/fixtures/desktop_snapshot_contract.json")
+    let contract = try JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as! [String: Any]
+    let subContract = contract["subscriptions"] as! [String: Any]
+    let routeContract = contract["routingProfiles"] as! [String: Any]
+    let canonicalStatuses = Set(subContract["canonicalStatuses"] as! [String])
+    let requiredGroupFields = subContract["requiredGroupFields"] as! [String]
+    let requiredNodeFields = subContract["requiredNodeFields"] as! [String]
+    let statusCases = subContract["statusCases"] as! [[String: Any]]
+    let canonicalSources = Set(routeContract["canonicalSources"] as! [String])
+    let requiredProfileFields = routeContract["requiredProfileFields"] as! [String]
+    let managedCases = routeContract["managedCases"] as! [[String: Any]]
+    let clockNow = Date(timeIntervalSince1970: 1_700_000_000)
+    func encodeSchedule(_ write: (inout RefreshSchedule) -> Void) throws -> [String: Any] {
+      var schedule = RefreshSchedule(nextRefreshAt: clockNow)
+      write(&schedule)
+      return try JSONSerialization.jsonObject(with: JSONEncoder().encode(schedule)) as! [String: Any]
+    }
+
+    let subDir = directory.appendingPathComponent("subscriptions", isDirectory: true)
+    try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+    let records: [[String: Any]] = try statusCases.map { item in
+      let name = item["name"] as! String, stored = item["macosStored"] as! [String: Any]
+      var record: [String: Any] = [
+        "id": "sub-\(name)", "providerName": "Sub \(name)", "sourceRef": "synthetic-\(name)",
+        "status": stored["status"] as! String,
+        "nodes": name == "ready" ? [
+          ["id": "node-xray", "name": "Germany", "protocolName": "VLESS", "transport": "tcp", "security": "tls",
+           "outboundRef": "synthetic-xray", "format": "xrayProfile", "serverRouting": false, "probeKeys": ["example.com"]],
+          ["id": "node-tg", "name": "Telegram Proxy", "protocolName": "MTProto", "transport": "Telegram", "security": "MTProto",
+           "outboundRef": "synthetic-tg", "format": "telegram", "serverRouting": false, "probeKeys": [String]()],
+        ] : [[String: Any]](),
+      ]
+      if let category = stored["errorCategory"] as? String {
+        record["refreshSchedule"] = try encodeSchedule {
+          $0.failed(now: clockNow, interval: 4 * 3600, category: category, failure: category == "authorization" ? .approval : .other)
+        }
+      }
+      return record
+    }
+    try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "selectedNodeID": "node-xray", "subscriptions": records])
+      .write(to: subDir.appendingPathComponent("subscriptions-v1.json"))
+    let subStore = try SubscriptionStore(directory: subDir,
+      routing: RoutingStore(directory: subDir.appendingPathComponent("routing", isDirectory: true)),
+      secretAccess: MemorySecrets().access())
+    let groups = subStore.snapshot()["subscriptions"] as! [[String: Any]]
+    try expect(groups.count == statusCases.count, "unexpected subscription group count")
+    for (item, group) in zip(statusCases, groups) {
+      let name = item["name"] as! String, expectedStatus = item["expectedStatus"] as! String
+      try expect(requiredGroupFields.allSatisfy(group.keys.contains), "macOS subscription \(name) missing required field")
+      let actualStatus = group["status"] as? String
+      try expect(actualStatus == expectedStatus && canonicalStatuses.contains(actualStatus ?? ""),
+        "macOS subscription \(name) emitted status \(actualStatus ?? "nil"), expected \(expectedStatus)")
+      for node in group["nodes"] as! [[String: Any]] {
+        try expect(requiredNodeFields.allSatisfy(node.keys.contains), "macOS node missing required field")
+      }
+    }
+
+    for item in managedCases {
+      let name = item["name"] as! String, owner = item["providerSubscriptionId"] as? String
+      let lists = item["lists"] as! [[String: Any]], expectedSource = item["expectedSource"] as! String
+      let expectedCode = item["expectedManagedErrorCode"] as? String, expectedMessage = item["expectedManagedError"] as? String
+      let expectedStatus = item["expectedManagedStatus"] as! [[String: Any]]
+      let routeStore = try RoutingStore(directory: directory.appendingPathComponent("routing-\(name)", isDirectory: true))
+      routeStore.now = { clockNow }
+      let profileJSON = String(decoding: try JSONSerialization.data(withJSONObject: [
+        "Name": "Route \(name)", "RemoteDNSType": "DoU", "RemoteDNSIP": "1.1.1.1",
+        "DomesticDNSType": "DoU", "DomesticDNSIP": "8.8.8.8", "DirectSites": ["full:example.com"],
+        "ManagedSources": lists.map { ["id": $0["id"] as! String, "url": $0["url"] as! String, "destination": "direct", "matchMode": "exact"] },
+      ]), as: UTF8.self)
+      if let owner { try routeStore.importProvider(profileJSON, subscriptionID: owner) }
+      else { _ = try routeStore.importContent(profileJSON, selectedSubscriptionID: nil) }
+      var checkpoint = try JSONSerialization.jsonObject(with: routeStore.checkpoint()) as! [String: Any]
+      var storedProfiles = checkpoint["profiles"] as! [[String: Any]]
+      storedProfiles[0]["managedSources"] = try lists.map { list -> [String: Any] in
+        let category = list["error"] as? String
+        let schedule = try encodeSchedule {
+          if let category { $0.failed(now: clockNow, interval: 86400, category: category, failure: category == "authorization" ? .approval : .other) }
+          else { $0.succeeded(now: clockNow, interval: 86400, jitter: 0) }
+        }
+        var state: [String: Any] = ["source": ["id": list["id"] as! String, "url": list["url"] as! String, "destination": "direct", "matchMode": "exact"],
+          "domains": [String](), "schedule": schedule]
+        if let unix = list["lastSuccessfulFetch"] as? Double { state["lastSuccessfulFetch"] = Date(timeIntervalSince1970: unix).timeIntervalSinceReferenceDate }
+        return state
+      }
+      checkpoint["profiles"] = storedProfiles
+      try routeStore.restore(JSONSerialization.data(withJSONObject: checkpoint))
+
+      let profile = (routeStore.snapshot()["profiles"] as! [[String: Any]])[0]
+      try expect(requiredProfileFields.allSatisfy(profile.keys.contains), "macOS routing \(name) missing required field")
+      let actualSource = profile["source"] as? String
+      try expect(actualSource == expectedSource && canonicalSources.contains(actualSource ?? ""), "macOS routing \(name) source mismatch")
+      try expect(profile["managedErrorCode"] as? String == expectedCode, "macOS routing \(name) managedErrorCode mismatch")
+      try expect(profile["managedError"] as? String == expectedMessage, "macOS routing \(name) managedError mismatch")
+      let actualStatus = profile["managedStatus"] as! [[String: Any]]
+      try expect(actualStatus.count == expectedStatus.count, "macOS routing \(name) managedStatus count mismatch")
+      for ((actual, expected), input) in zip(zip(actualStatus, expectedStatus), lists) {
+        try expect(actual["id"] as? String == expected["id"] as? String && actual["error"] as? String == expected["error"] as? String,
+          "macOS routing \(name) managedStatus mismatch")
+        if let unix = input["lastSuccessfulFetch"] as? Double {
+          try expect(abs((actual["lastSuccessfulFetch"] as? Double ?? -1) - unix) < 0.001, "macOS routing \(name) lastSuccessfulFetch mismatch")
+        } else {
+          try expect(actual["lastSuccessfulFetch"] is NSNull, "macOS routing \(name) expected null lastSuccessfulFetch")
+        }
+      }
+    }
+    print("PASS desktop snapshot contract fixture matches SubscriptionStore and RoutingStore")
+    return 1
   }
 
   static func routingRefreshChecks(directory: URL) throws -> Int {

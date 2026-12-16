@@ -1959,6 +1959,31 @@ const subscriptionFailures = <String, (String, String)>{
   ),
 };
 
+/// Canonical desktop wire statuses emitted by both macOS and Windows/Linux.
+const canonicalDesktopSubscriptionStatuses = <String>{
+  'ready',
+  'refreshing',
+  'pending',
+  'approval_required',
+  'refresh_failed',
+  'device_required',
+  'device_limit',
+};
+
+/// Normalizes a desktop subscription status to the canonical wire vocabulary.
+/// Legacy Windows/Linux status words (`needsApproval`, `failed` + `refreshError`)
+/// are accepted for backwards compatibility with older snapshots and fixtures.
+String canonicalDesktopSubscriptionStatus(
+  String status, [
+  Object? refreshError,
+]) => switch ((status, refreshError)) {
+  ('needsApproval', _) => 'approval_required',
+  ('failed', 'hwid_required') => 'device_required',
+  ('failed', 'hwid_limit') => 'device_limit',
+  ('failed', _) => 'refresh_failed',
+  (final canonical, _) => canonical,
+};
+
 final class SubscriptionGroup {
   static bool validFallbackHost(String host) {
     final uri = Uri.tryParse('https://$host');
@@ -1993,21 +2018,13 @@ final class SubscriptionGroup {
 
   factory SubscriptionGroup.fromMap(Map<String, Object?> value) {
     final nodes = value['nodes'] as List<Object?>? ?? const <Object?>[];
-    // Windows and Linux use their own state words; the interface shows macOS's.
-    final status = switch ((
-      value['status']! as String,
-      value['refreshError'],
-    )) {
-      ('needsApproval', _) => 'approval_required',
-      ('failed', 'hwid_required') => 'device_required',
-      ('failed', 'hwid_limit') => 'device_limit',
-      ('failed', _) => 'refresh_failed',
-      (final status, _) => status,
-    };
     return SubscriptionGroup(
       id: value['id']! as String,
       name: value['name']! as String,
-      status: status,
+      status: canonicalDesktopSubscriptionStatus(
+        value['status']! as String,
+        value['refreshError'],
+      ),
       risks: (value['riskCodes'] as List<Object?>? ?? const <Object?>[])
           .map(_subscriptionRisk)
           .toList(growable: false),
@@ -2233,6 +2250,79 @@ final class RoutingSnapshot {
   final String? createdId;
 }
 
+/// Per-list status of a routing profile's managed domain source.
+typedef ManagedSourceStatus = ({
+  String id,
+  double? lastSuccessfulFetch,
+  String? error,
+});
+
+const desktopManagedApprovalMessage =
+    'This source needs approval before it can be contacted.';
+const desktopManagedFetchFailedMessage =
+    'The download failed. Check this device’s network, then retry.';
+
+/// Normalizes a desktop routing profile origin to `'subscription'` or `'manual'`.
+String canonicalDesktopRoutingSource(
+  Object? source, {
+  Object? providerSubscriptionId,
+}) =>
+    (providerSubscriptionId is String && providerSubscriptionId.isNotEmpty) ||
+            source == 'subscription' ||
+            source == 'provider'
+        ? 'subscription'
+        : 'manual';
+
+List<ManagedSourceStatus> parseDesktopManagedStatus(Object? raw) => [
+  for (final item in raw as List? ?? const [])
+    if (item case {'id': final String id})
+      (
+        id: id,
+        lastSuccessfulFetch: (item['lastSuccessfulFetch'] as num?)?.toDouble(),
+        error: item['error'] is String && (item['error']! as String).isNotEmpty
+            ? item['error']! as String
+            : null,
+      ),
+];
+
+/// Resolves canonical managed-list error code and summary text, falling back to
+/// per-list `managedStatus` categories for older macOS snapshots.
+({String? code, String? message}) canonicalDesktopManagedError({
+  Object? code,
+  Object? message,
+  List<ManagedSourceStatus> managedStatus = const [],
+}) {
+  final text = message is String && message.isNotEmpty ? message : null;
+  final errorCode = code is String && code.isNotEmpty ? code : null;
+  if (text != null) {
+    return (code: errorCode, message: text);
+  }
+  if (errorCode != null) {
+    return (
+      code: errorCode,
+      message: switch (errorCode) {
+        'approval_required' => desktopManagedApprovalMessage,
+        'fetch_failed' => desktopManagedFetchFailedMessage,
+        _ =>
+          subscriptionFailures[errorCode]?.$2 ??
+              desktopManagedFetchFailedMessage,
+      },
+    );
+  }
+  final category = managedStatus
+      .map((item) => item.error)
+      .whereType<String>()
+      .firstOrNull;
+  return switch (category) {
+    null => (code: null, message: null),
+    'authorization' => (
+      code: 'approval_required',
+      message: desktopManagedApprovalMessage,
+    ),
+    _ => (code: 'fetch_failed', message: desktopManagedFetchFailedMessage),
+  };
+}
+
 final class RoutingProfile {
   const RoutingProfile({
     required this.id,
@@ -2248,66 +2338,47 @@ final class RoutingProfile {
     this.reductionStatus = 'disabled',
     this.skippedGeodata = const [],
     this.providerSubscriptionId,
+    this.managedStatus = const [],
     this.managedError,
     this.managedErrorCode,
   });
 
-  // macOS reports a provider's profile as 'subscription', Windows and Linux as 'provider'.
-  bool get fromSubscription => source == 'subscription' || source == 'provider';
+  bool get fromSubscription =>
+      canonicalDesktopRoutingSource(source) == 'subscription';
 
   factory RoutingProfile.fromMap(Map<String, Object?> value) {
-    // macOS says per list how its last download went: "refresh" when it
-    // failed, "authorization" when its source needs approval.
-    final category = [
-      for (final item in value['managedStatus'] as List? ?? const [])
-        if (item case {'error': final String error} when error.isNotEmpty)
-          error,
-    ].firstOrNull;
-    final (managedCode, managedText) = switch (value['managedError']) {
-      final String text when text.isNotEmpty => (
-        value['managedErrorCode'] as String?,
-        text,
+    final managedStatus = parseDesktopManagedStatus(value['managedStatus']);
+    final managed = canonicalDesktopManagedError(
+      code: value['managedErrorCode'],
+      message: value['managedError'],
+      managedStatus: managedStatus,
+    );
+    return RoutingProfile(
+      id: value['id']! as String,
+      name: value['name']! as String,
+      source: canonicalDesktopRoutingSource(
+        value['source'],
+        providerSubscriptionId: value['providerSubscriptionId'],
       ),
-      _ => switch (category) {
-        null => (null, null),
-        'authorization' => (
-          'approval_required',
-          'This source needs approval before it can be contacted.',
-        ),
-        _ => (
-          'fetch_failed',
-          'The download failed. Check this device’s network, then retry.',
-        ),
-      },
-    };
-    return RoutingProfile._fromMap(value, managedCode, managedText);
+      edited: value['edited']! as bool,
+      enabled: value['enabled']! as bool,
+      geofileStatus: value['geofileStatus']! as String,
+      json: value['json']! as String,
+      geofiles: (value['geofiles'] as List? ?? const [])
+          .map((item) => Map<String, Object?>.from(item as Map))
+          .toList(),
+      geofileError: value['geofileError'] as String?,
+      geofileErrorCode: value['geofileErrorCode'] as String?,
+      reductionStatus: value['reductionStatus'] as String? ?? 'disabled',
+      skippedGeodata: List<String>.from(
+        value['skippedGeodata'] as List? ?? const [],
+      ),
+      providerSubscriptionId: value['providerSubscriptionId'] as String?,
+      managedStatus: managedStatus,
+      managedError: managed.message,
+      managedErrorCode: managed.code,
+    );
   }
-
-  factory RoutingProfile._fromMap(
-    Map<String, Object?> value,
-    String? managedErrorCode,
-    String? managedError,
-  ) => RoutingProfile(
-    id: value['id']! as String,
-    name: value['name']! as String,
-    source: value['source']! as String,
-    edited: value['edited']! as bool,
-    enabled: value['enabled']! as bool,
-    geofileStatus: value['geofileStatus']! as String,
-    json: value['json']! as String,
-    geofiles: (value['geofiles'] as List? ?? const [])
-        .map((item) => Map<String, Object?>.from(item as Map))
-        .toList(),
-    geofileError: value['geofileError'] as String?,
-    geofileErrorCode: value['geofileErrorCode'] as String?,
-    reductionStatus: value['reductionStatus'] as String? ?? 'disabled',
-    skippedGeodata: List<String>.from(
-      value['skippedGeodata'] as List? ?? const [],
-    ),
-    providerSubscriptionId: value['providerSubscriptionId'] as String?,
-    managedError: managedError,
-    managedErrorCode: managedErrorCode,
-  );
 
   final String id;
   final String name;
@@ -2325,6 +2396,7 @@ final class RoutingProfile {
   // Codes the geofiles lack, which Direct, Block and domestic DNS rules skip.
   final List<String> skippedGeodata;
   final String? providerSubscriptionId;
+  final List<ManagedSourceStatus> managedStatus;
   // Why the last managed list refresh failed; the lists in use are kept.
   final String? managedError;
   final String? managedErrorCode;

@@ -879,33 +879,37 @@ final class DesktopCatalog {
       'subscriptions': [
         for (final source in sources)
           {
-            for (final key in [
-              'id',
-              'name',
-              'status',
-              'riskCodes',
-              'lastSuccessfulFetch',
-              'refreshError',
-              'metadata',
-              'format',
-              'fallbackHosts',
-              'fetchOptions',
-              'notices',
-            ])
-              key: source[key],
-            'isLocal': source['url'] == null,
+            'id': source['id'],
+            'name': source['name'],
+            'status': source['status'] is String
+                ? canonicalDesktopSubscriptionStatus(
+                    source['status']! as String,
+                    source['refreshError'],
+                  )
+                : source['status'],
+            'riskCodes': source['riskCodes'] ?? const <Object?>[],
+            'lastSuccessfulFetch': source['lastSuccessfulFetch'],
             'nextRefreshAt': nextSubscriptionRefresh(source),
+            'refreshError': source['refreshError'],
+            'metadata': source['metadata'],
             'actions': catalogMap(
               source['links'] ?? {},
             ).keys.where((key) => key != 'source').toList()..sort(),
+            'format': source['format'] ?? 'source',
+            'isLocal': source['url'] == null,
+            'fallbackHosts': source['fallbackHosts'] ?? const <Object?>[],
+            'fetchOptions': source['fetchOptions'] ?? const <String, Object?>{},
+            'hiddenNodes': [
+              for (final node in catalogList(source['hiddenNodes'] ?? []))
+                {'id': node['id'], 'name': node['manualName'] ?? node['name']},
+            ],
+            'notices': source['notices'] ?? const <Object?>[],
             'nodes': [
               for (final node in catalogList(source['nodes']))
                 {
                   'id': node['id'],
                   'name': node['manualName'] ?? node['name'],
-                  if (locations[node['manualName'] ?? node['name']]
-                      case final location?)
-                    'location': location,
+                  'location': locations[node['manualName'] ?? node['name']],
                   ..._nodeDisplay(node),
                   'format': node['format'],
                   'ipPreference': node['ipPreference'],
@@ -921,10 +925,6 @@ final class DesktopCatalog {
                   'groups': catalogMap(node['config'])['elarniGroups'] ?? [],
                 },
             ],
-            'hiddenNodes': [
-              for (final node in catalogList(source['hiddenNodes'] ?? []))
-                {'id': node['id'], 'name': node['manualName'] ?? node['name']},
-            ],
           },
       ],
     };
@@ -933,9 +933,11 @@ final class DesktopCatalog {
   CatalogMap _nodeDisplay(CatalogMap node) {
     if (node['format'] == 'telegram') {
       return {
+        'serverRouting': false,
         'protocol': 'MTProto',
         'transport': 'Telegram',
         'security': 'MTProto',
+        'probeKeys': const <String>[],
       };
     }
     final outbounds = catalogList(catalogMap(node['config'])['outbounds']);
@@ -1006,32 +1008,69 @@ final class DesktopCatalog {
   // whenever it changes.
   static final _probeLanes = Expando<Set<String>>();
 
+  static List<CatalogMap> _managedStatus(CatalogMap item, String? managedCode) {
+    final profile = item['profile'] is Map
+        ? catalogMap(item['profile'])
+        : const <String, Object?>{};
+    final approvals = managedApprovalRequired(item);
+    final recorded = <String, Map<Object?, Object?>>{
+      for (final entry in item['managedStatus'] as List? ?? const [])
+        if (entry is Map && entry['id'] is String)
+          entry['id']! as String: entry,
+    };
+    final nonApprovalError =
+        managedCode != null && managedCode != 'approval_required';
+    return [
+      for (final source in catalogList(profile['ManagedSources']))
+        if (source['id'] case final String id)
+          {
+            'id': id,
+            'lastSuccessfulFetch':
+                (recorded[id]?['lastSuccessfulFetch'] as num?)?.toDouble(),
+            'error': approvals.contains(source['url'])
+                ? 'authorization'
+                : nonApprovalError
+                ? 'refresh'
+                : null,
+          },
+    ];
+  }
+
   CatalogMap routingSnapshot() => {
     'assignments': assignments,
     'profiles': [
       for (final item in routes)
-        {
-          for (final key in [
-            'id',
-            'name',
-            'source',
-            'edited',
-            'enabled',
-            'geofileStatus',
-            'geofileError',
-            'geofileErrorCode',
-            'geofiles',
-            'reductionStatus',
-            'skippedGeodata',
-            'providerSubscriptionId',
-          ])
-            key: item[key],
-          'json': jsonEncode(item['profile']),
-          if (item['managedError'] case final String code) ...{
-            'managedError': desktopError(code).message,
-            'managedErrorCode': code,
-          },
-        },
+        () {
+          final rawManaged = item['managedError'];
+          final managedCode = switch (rawManaged) {
+            'approval_required' => 'approval_required',
+            final String text when text.isNotEmpty => 'fetch_failed',
+            _ => null,
+          };
+          return {
+            'id': item['id'],
+            'name': item['name'],
+            'source': canonicalDesktopRoutingSource(
+              item['source'],
+              providerSubscriptionId: item['providerSubscriptionId'],
+            ),
+            'providerSubscriptionId': item['providerSubscriptionId'],
+            'edited': item['edited'] == true,
+            'enabled': item['enabled'] != false,
+            'geofileStatus': item['geofileStatus'] ?? 'ready',
+            'geofileError': item['geofileError'],
+            'geofileErrorCode': item['geofileErrorCode'],
+            'geofiles': item['geofiles'] ?? const <Object?>[],
+            'reductionStatus': item['reductionStatus'] ?? 'disabled',
+            'skippedGeodata': item['skippedGeodata'] ?? const <Object?>[],
+            'json': jsonEncode(item['profile']),
+            'managedStatus': _managedStatus(item, managedCode),
+            'managedError': managedCode == null
+                ? null
+                : desktopError(managedCode).message,
+            'managedErrorCode': managedCode,
+          };
+        }(),
     ],
   };
 
