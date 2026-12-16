@@ -114,6 +114,8 @@ class CheckChangedSelection(unittest.TestCase):
         self.write('native/elarni-domain/tests/fixtures/link_actions.json')
     def test_domain_fixture_edits_also_select_flutter(self):
         self.write('native/elarni-domain/tests/fixtures/sharing_eligibility.json')
+    def test_domain_fixtures_also_select_flutter(self):
+        self.write('native/elarni-domain/tests/fixtures/approval_eligibility.json', '{}\n')
         self.assertEqual(
             self.selection()[0],
             sorted(['flutter', 'rust', 'windows'] + LINT) if DESKTOP else ['flutter', 'ios', 'rust', 'swift'],

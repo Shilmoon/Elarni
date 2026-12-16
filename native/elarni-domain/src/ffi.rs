@@ -398,6 +398,23 @@ fn execute(request: &[u8]) -> (ElarniStatus, Value) {
             }
             match crate::subscription::sharing_eligibility(envelope.payload) {
                 Ok(reply) => (ELARNI_STATUS_OK, reply),
+        "approvalEligibility" => {
+            if !envelope.payload.is_object() {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid approval eligibility payload"}),
+                );
+            }
+            let Ok(payload) = serde_json::from_value::<
+                crate::subscription::ApprovalEligibilityRequest,
+            >(envelope.payload) else {
+                return (
+                    ELARNI_STATUS_INVALID_ARGUMENT,
+                    json!({"error": "invalid approval eligibility payload"}),
+                );
+            };
+            match crate::subscription::approval_eligibility(payload) {
+                Ok(reply) => (ELARNI_STATUS_OK, json!(reply)),
                 Err(error) => (
                     ELARNI_STATUS_INVALID_ARGUMENT,
                     json!({"error": error.to_string()}),

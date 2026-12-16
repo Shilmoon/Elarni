@@ -294,14 +294,25 @@ class Repository(private val app: ElarniApplication) {
             time: Double,
             clear: () -> Unit,
             onExpired: () -> Unit = {},
+            domain: (String, JSONObject) -> JSONObject = Native::domain,
         ): Approval {
             val value = current ?: throw AppFailure("approval_expired")
-            val valid = (if (isResource) value.command.isNotEmpty() else value.command.isEmpty()) &&
-                value.token == token &&
-                (!isResource || value.base == revision) &&
-                value.expires >= time
-            clear()
-            if (!valid) {
+            val verdict = domain(
+                "approvalEligibility",
+                obj(
+                    "hasEntry" to true,
+                    "tokenMatches" to (value.token == token),
+                    "subjectMatches" to (isResource == value.command.isNotEmpty()),
+                    "formatMatches" to true,
+                    "revisionMatches" to (!isResource || value.base == revision),
+                    "now" to time,
+                    "expiresAt" to value.expires,
+                    "strictExpiry" to false,
+                    "clearOnMismatch" to true,
+                ),
+            )
+            if (verdict.optBoolean("consume")) clear()
+            if (!verdict.optBoolean("allowed")) {
                 onExpired()
                 throw AppFailure("approval_expired")
             }
